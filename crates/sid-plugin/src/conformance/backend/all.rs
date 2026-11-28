@@ -98,6 +98,8 @@ macro_rules! __storage_conformance {
                 test_claimed_installation_stays_self_managed
                 test_adoption_races_claim
                 test_admin_claim_consumed_once
+                test_claim_records_the_administrative_work
+                test_registration_records_the_administrative_work
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],application:
                 test_application_roles_are_stored_together

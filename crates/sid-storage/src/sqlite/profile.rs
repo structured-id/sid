@@ -25,6 +25,34 @@ use super::{
     parse_dt_opt, parsed_col, uuid_col,
 };
 
+/// The profile the installation's claim made its administrative account,
+/// read on `executor`; `None` while it was never claimed.
+async fn administrative_work<'e, E>(executor: E) -> SidResult<Option<ProfileId>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_scalar("SELECT administrative_work FROM installation_claim")
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
+}
+
+/// Record `profile` as the result of the installation's claim on `conn`,
+/// inside the write transaction that consumed the claim.
+async fn record_installation_claim(
+    conn: &mut sqlx::SqliteConnection,
+    profile: ProfileId,
+) -> SidResult<()> {
+    sqlx::query(
+        "INSERT INTO installation_claim (scope, administrative_work) VALUES ('installation', ?)",
+    )
+    .bind(profile)
+    .execute(conn)
+    .await
+    .map_err(|e| SidError::Storage(format!("record the installation claim: {e}")))?;
+    Ok(())
+}
+
 /// The stored enrollment policy, read on `conn`; the allowed domains are a
 /// JSON array.
 pub(super) async fn stored_enrollment_policy(
@@ -544,8 +572,11 @@ impl SqliteBackend {
                 .map_err(|e| SidError::Storage(format!("consume admin claim: {e}")))?
                 .rows_affected()
                 == 1;
-            let admin_exists = super::rbac::administrator_exists(&mut *tx, None).await?;
-            if !consumed || admin_exists {
+            // An installation claimed before stays claimed, whoever
+            // administers it now.
+            let closed = super::rbac::administrator_exists(&mut *tx, None).await?
+                || administrative_work(&mut *tx).await?.is_some();
+            if !consumed || closed {
                 return Err(SidError::InvalidState(
                     "the installation has no open administrator claim".into(),
                 ));
@@ -583,6 +614,7 @@ impl SqliteBackend {
         // administrator, in the same commit.
         if instance_claim.is_some() {
             super::rbac::grant_installation_administrator(&mut tx, profile.id).await?;
+            record_installation_claim(&mut tx, profile.id).await?;
         }
 
         if let Some(email) = email {
@@ -1486,8 +1518,11 @@ impl SqliteBackend {
         if !consumed {
             return Ok(false);
         }
-        if super::rbac::administrator_exists(&mut *tx, None).await? {
-            // A claim left beside an administrator grants nothing: drop it.
+        if super::rbac::administrator_exists(&mut *tx, None).await?
+            || administrative_work(&mut *tx).await?.is_some()
+        {
+            // A claim left beside an administrator, or in an installation
+            // claimed before, grants nothing: drop it.
             tx.commit()
                 .await
                 .map_err(|e| SidError::Storage(e.to_string()))?;
@@ -1504,7 +1539,33 @@ impl SqliteBackend {
             return Ok(false);
         }
         super::rbac::grant_installation_administrator(&mut tx, profile).await?;
+        record_installation_claim(&mut tx, profile).await?;
         Self::commit_mutation(tx, &format!("profile:{profile}"), audit).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn administrative_work_impl(&self) -> SidResult<Option<ProfileId>> {
+        administrative_work(&self.pool).await
+    }
+
+    /// The PostgreSQL backend states the contract.
+    pub(crate) async fn import_administrative_work_impl(
+        &self,
+        profile: ProfileId,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        match administrative_work(&mut *tx).await? {
+            Some(held) if held == profile => return Ok(false),
+            Some(_) => {
+                return Err(SidError::Conflict(
+                    "the installation records another claim".into(),
+                ));
+            }
+            None => {}
+        }
+        record_installation_claim(&mut tx, profile).await?;
+        Self::commit_mutation(tx, "installation:claim", audit).await?;
         Ok(true)
     }
 

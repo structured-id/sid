@@ -1956,6 +1956,18 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::ProfileId>> {
+        self.administrative_work_impl().await
+    }
+
+    async fn import_administrative_work(
+        &self,
+        profile: sid_core::models::ProfileId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_administrative_work_impl(profile, ctx).await
+    }
+
     async fn service_binding(
         &self,
         profile_id: sid_core::models::ProfileId,

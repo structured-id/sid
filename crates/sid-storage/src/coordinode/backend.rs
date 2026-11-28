@@ -1301,6 +1301,18 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::claim_first_admin(self, claim_sealed, profile, ctx).await
     }
 
+    async fn administrative_work(&self) -> Result<Option<ProfileId>> {
+        CoordinodeBackend::administrative_work(self).await
+    }
+
+    async fn import_administrative_work(
+        &self,
+        profile: ProfileId,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::import_administrative_work(self, profile, ctx).await
+    }
+
     async fn instance_organization(&self) -> Result<Option<sid_core::models::Organization>> {
         CoordinodeBackend::instance_organization(self).await
     }

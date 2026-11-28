@@ -87,11 +87,21 @@ async fn unclaimed_installation_registers_only_its_first_administrator() {
         .unwrap();
     assert!(is_admin(&svc, "owner").await);
     assert!(claimed(&svc).await);
+    // The installation records the account this registration created.
+    let owner = svc
+        .storage
+        .get_principal_by_value(sid_core::models::PrincipalType::Username, "owner")
+        .await
+        .unwrap()
+        .and_then(|p| p.assigned_profile_id);
+    assert!(owner.is_some());
+    assert_eq!(svc.storage.administrative_work().await.unwrap(), owner);
 
     try_register(&svc, &svc, "member", PASSWORD, None)
         .await
         .unwrap();
     assert!(!is_admin(&svc, "member").await);
+    assert_eq!(svc.storage.administrative_work().await.unwrap(), owner);
     try_register(&svc, &svc, "late", PASSWORD, Some(token.expose_secret()))
         .await
         .unwrap();
@@ -225,6 +235,21 @@ async fn signed_in_profile_claims_the_installation() {
         .await
         .unwrap();
     assert!(administers(&svc, alice.id).await);
+    // The installation records the account its claim made, and that
+    // profile is the one it was: an ordinary one, of the same type.
+    assert_eq!(
+        svc.storage.administrative_work().await.unwrap(),
+        Some(alice.id)
+    );
+    assert_eq!(
+        svc.storage
+            .get_profile(alice.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .profile_type,
+        alice.profile_type
+    );
 
     let err = svc
         .admin
@@ -233,4 +258,15 @@ async fn signed_in_profile_claims_the_installation() {
         .unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert!(!administers(&svc, bob.id).await);
+
+    // The claimant repeating the claim, as after a lost answer, is answered
+    // as before, and the recorded account is the same.
+    svc.admin
+        .claim_instance(request(Some(&alice_token), token.expose_secret()))
+        .await
+        .expect("the repeat answers the claim's result");
+    assert_eq!(
+        svc.storage.administrative_work().await.unwrap(),
+        Some(alice.id)
+    );
 }

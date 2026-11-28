@@ -83,6 +83,97 @@ async fn claiming_makes_the_first_admin_once() {
     assert!(open_claim(&storage, keys.as_ref()).await.unwrap().is_none());
 }
 
+/// A claimed installation stays claimed when its administrator is gone: the
+/// profile removed through the administrative path takes the last
+/// assignment with it, and the installation still reads as claimed, opens
+/// no token and makes nobody administrator.
+/// Bug prevented: the claim state derived from "an administrator exists",
+/// so deleting the only administrator reopened the installation to whoever
+/// read the next token.
+#[tokio::test]
+async fn a_claimed_installation_stays_claimed_without_its_administrator() {
+    let (storage, keys) = (storage().await, key_manager());
+    let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
+    let alice = profile(&storage, "alice").await;
+    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
+    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+
+    storage
+        .delete_profile(alice, AuditEntry::system("test", "delete").into())
+        .await
+        .unwrap();
+    assert!(!storage.admin_exists().await.unwrap());
+
+    assert_eq!(state(&storage).await.unwrap(), ClaimState::Claimed);
+    assert!(!is_open(&storage).await.unwrap());
+    assert!(open_claim(&storage, keys.as_ref()).await.unwrap().is_none());
+    assert!(
+        storage
+            .get_instance_secret(InstanceSecret::AdminClaim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let bob = profile(&storage, "bob").await;
+    let err = claim(&storage, keys.as_ref(), bob, &token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClaimError::NotOpen));
+    assert!(!is_admin(&storage, bob).await);
+    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+}
+
+/// The profile the claim was made for repeating it, as after a lost answer,
+/// is answered as before and nothing is granted again; anyone else is told
+/// the claim is not open. Assigning another administrator and revoking the
+/// first assignment leave the recorded account as it was.
+#[tokio::test]
+async fn a_repeated_claim_answers_its_result() {
+    let (storage, keys) = (storage().await, key_manager());
+    let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
+    let alice = profile(&storage, "alice").await;
+    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
+    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
+    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+
+    // The claim stored the administrator role; another profile is assigned it.
+    let bob = profile(&storage, "bob").await;
+    storage
+        .create_role_assignment(
+            &RoleAssignment::new(
+                RoleAssignmentPrincipal::Profile(bob),
+                Role::installation_administrator().id,
+            )
+            .on_installation(),
+            AuditEntry::system("test", "assignment").into(),
+        )
+        .await
+        .unwrap();
+    let first = storage
+        .list_role_assignments_for_profile(alice)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(RoleAssignment::administers_installation)
+        .unwrap()
+        .id;
+    storage
+        .delete_role_assignment(first, AuditEntry::system("test", "revoke").into())
+        .await
+        .unwrap();
+    assert!(!is_admin(&storage, alice).await);
+    assert!(is_admin(&storage, bob).await);
+    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+
+    // The repeat grants nothing: the revoked assignment is not restored.
+    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
+    assert!(!is_admin(&storage, alice).await);
+    let err = claim(&storage, keys.as_ref(), bob, &token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClaimError::NotOpen));
+}
+
 /// A wrong token is refused and leaves the claim open.
 #[tokio::test]
 async fn wrong_token_is_refused() {

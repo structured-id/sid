@@ -51,16 +51,25 @@ pub enum ClaimState {
 
 /// The installation's claim state, from its bootstrap policy first: a
 /// centrally managed installation offers no claim whatever its
-/// administrators.
+/// administrators. A self-managed one is claimed once its claim left its
+/// result, and stays so when its administrators are gone since: losing the
+/// last one does not make it a fresh installation. One that holds an
+/// administrator it was given otherwise is claimed too.
 pub async fn state(storage: &dyn StorageBackend) -> Result<ClaimState, sid_core::Error> {
     if storage.bootstrap_policy().await? == BootstrapPolicy::CentrallyManaged {
         return Ok(ClaimState::Unavailable);
     }
-    Ok(if storage.admin_exists().await? {
+    Ok(if claimed(storage).await? {
         ClaimState::Claimed
     } else {
         ClaimState::Open
     })
+}
+
+/// Whether the installation's claim was made, or an administrator exists
+/// without one.
+async fn claimed(storage: &dyn StorageBackend) -> Result<bool, sid_core::Error> {
+    Ok(storage.administrative_work().await?.is_some() || storage.admin_exists().await?)
 }
 
 /// The open claim token, created while the claim is open; `None` once an
@@ -126,7 +135,7 @@ pub async fn verify(
     keys: &dyn KeyManager,
     presented: &SecretString,
 ) -> Result<Option<Vec<u8>>, ClaimError> {
-    if storage.admin_exists().await? {
+    if claimed(storage).await? {
         return Ok(None);
     }
     let Some(stored) = storage
@@ -160,7 +169,11 @@ async fn require_match(
     }
 }
 
-/// Make `profile_id` the first administrator if `presented` is the open claim.
+/// Make `profile_id` the first administrator if `presented` is the open
+/// claim. The claim leaves its result with the installation, so the profile
+/// it was made for repeating it after a lost answer is answered as before;
+/// the token, consumed with the claim, is not there to be checked again, and
+/// the repeat grants nothing.
 pub async fn claim(
     storage: &dyn StorageBackend,
     keys: &dyn KeyManager,
@@ -171,7 +184,11 @@ pub async fn claim(
         .get_instance_secret(InstanceSecret::AdminClaim)
         .await?
     else {
-        return Err(ClaimError::NotOpen);
+        return if storage.administrative_work().await? == Some(profile_id) {
+            Ok(())
+        } else {
+            Err(ClaimError::NotOpen)
+        };
     };
     require_match(keys, &stored, presented).await?;
     let claimed = storage

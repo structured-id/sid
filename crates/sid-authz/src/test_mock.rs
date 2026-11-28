@@ -1215,6 +1215,12 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn administrative_work(&self) -> Result<Option<ProfileId>> {
+        unimplemented!()
+    }
+    async fn import_administrative_work(&self, _: ProfileId, _: MutationContext) -> Result<bool> {
+        unimplemented!()
+    }
     async fn service_binding(
         &self,
         _: ProfileId,

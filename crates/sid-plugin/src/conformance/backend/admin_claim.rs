@@ -463,6 +463,146 @@ pub async fn test_adoption_races_claim(backend: &dyn StorageBackend) {
     assert!(claim_stored(backend).await.is_none());
 }
 
+/// The claim leaves its result with the installation: the profile it made
+/// the administrative account. It is recorded once, by the claim that won,
+/// and nothing afterwards changes it: not another administrator being
+/// assigned, not the first one's assignment being revoked, not the removal
+/// of that profile. An installation that lost its last administrator this
+/// way is still a claimed one: a claim stored again grants nothing.
+pub async fn test_claim_records_the_administrative_work(backend: &dyn StorageBackend) {
+    assert!(!backend.admin_exists().await.unwrap());
+    assert_eq!(backend.administrative_work().await.unwrap(), None);
+    let claim = Uuid::now_v7().as_bytes().to_vec();
+    backend
+        .insert_instance_secret(InstanceSecret::AdminClaim, &claim, test_audit())
+        .await
+        .unwrap();
+
+    // A refused claim records nothing.
+    let other = Uuid::now_v7().as_bytes().to_vec();
+    let stranger = stored_profile(backend, "work_stranger").await;
+    assert!(
+        !backend
+            .claim_first_admin(&other, stranger.id, test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(backend.administrative_work().await.unwrap(), None);
+
+    // Of two claimers racing, the one that became administrator is recorded.
+    let a = stored_profile(backend, "work_a").await;
+    let b = stored_profile(backend, "work_b").await;
+    let (ra, rb) = tokio::join!(
+        backend.claim_first_admin(&claim, a.id, test_audit()),
+        backend.claim_first_admin(&claim, b.id, test_audit()),
+    );
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert!(ra ^ rb, "claims: {ra} {rb}");
+    let (work, second) = if ra { (a.id, b.id) } else { (b.id, a.id) };
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(work));
+
+    // Another administrator is assigned and the first assignment revoked:
+    // the recorded account is the same.
+    make_admin(backend, second).await;
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(work));
+    let first = backend
+        .list_role_assignments_for_profile(work)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(RoleAssignment::administers_installation)
+        .unwrap()
+        .id;
+    backend
+        .delete_role_assignment(first, test_audit())
+        .await
+        .unwrap();
+    assert!(!administers(backend, work).await);
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(work));
+
+    // The profile itself is removed: the result stays, naming it.
+    backend.delete_profile(work, test_audit()).await.unwrap();
+    assert!(backend.get_profile(work).await.unwrap().is_none());
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(work));
+
+    // The installation loses its last administrator by the same removal:
+    // it is still a claimed one, and a claim stored again grants nothing.
+    backend.delete_profile(second, test_audit()).await.unwrap();
+    assert!(!backend.admin_exists().await.unwrap());
+    let late = Uuid::now_v7().as_bytes().to_vec();
+    backend
+        .insert_instance_secret(InstanceSecret::AdminClaim, &late, test_audit())
+        .await
+        .unwrap();
+    let latecomer = stored_profile(backend, "work_late").await;
+    assert!(
+        !backend
+            .claim_first_admin(&late, latecomer.id, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(!administers(backend, latecomer.id).await);
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(work));
+
+    // A restored store takes the same result once, and refuses another.
+    assert!(
+        !backend
+            .import_administrative_work(work, test_audit())
+            .await
+            .unwrap()
+    );
+    let conflicting = backend
+        .import_administrative_work(latecomer.id, test_audit())
+        .await;
+    assert!(
+        matches!(conflicting, Err(sid_core::Error::Conflict(_))),
+        "{conflicting:?}"
+    );
+}
+
+/// A registration presenting the claim records the profile it created as
+/// the claim's result, as the signed-in claim does.
+pub async fn test_registration_records_the_administrative_work(backend: &dyn StorageBackend) {
+    use sid_core::models::NewRegistration;
+    assert_eq!(backend.administrative_work().await.unwrap(), None);
+    let claim = Uuid::now_v7().as_bytes().to_vec();
+    backend
+        .insert_instance_secret(InstanceSecret::AdminClaim, &claim, test_audit())
+        .await
+        .unwrap();
+    let registration = NewRegistration::new(
+        create_test_profile("work_registrant"),
+        sid_core::models::SignupIdentifier::Username("work_registrant"),
+        None,
+    )
+    .unwrap()
+    .claiming_instance(claim.clone());
+    backend
+        .register_profile(&registration, test_audit())
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.administrative_work().await.unwrap(),
+        Some(registration.profile.id)
+    );
+
+    // An ordinary registration afterwards changes nothing.
+    let plain = NewRegistration::new(
+        create_test_profile("work_plain"),
+        sid_core::models::SignupIdentifier::Username("work_plain"),
+        None,
+    )
+    .unwrap();
+    backend
+        .register_profile(&plain, test_audit())
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.administrative_work().await.unwrap(),
+        Some(registration.profile.id)
+    );
+}
+
 async fn claim_stored(backend: &dyn StorageBackend) -> Option<Vec<u8>> {
     backend
         .get_instance_secret(InstanceSecret::AdminClaim)

@@ -142,6 +142,34 @@ fn held_central(tx: &Statements<'_>) -> SidResult<bool> {
     get_bool(&rows[0], "central")
 }
 
+/// The result of the installation's claim, held for the commit: the profile
+/// it made the administrative account, kept on the bootstrap node; `None`
+/// while the installation was never claimed.
+fn held_work(tx: &Statements<'_>) -> SidResult<Option<ProfileId>> {
+    let rows = tx.run(
+        "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
+         RETURN id(p) AS node, p.administrative_work AS work",
+        Params::default().with("scope", scope()),
+    )?;
+    if !hold_first(tx, &rows)? {
+        return Err(SidError::Storage("bootstrap policy node missing".into()));
+    }
+    get_opt_id::<ProfileId>(&rows[0], "work")
+}
+
+/// Record `profile` as the result of the installation's claim.
+fn record_work(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
+    tx.run(
+        "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
+         SET p.administrative_work = $work, p.claimed_at = $now",
+        Params::default()
+            .with("scope", scope())
+            .with("work", bin(profile.as_bytes()))
+            .with("now", time(Timestamp::now())),
+    )?;
+    Ok(())
+}
+
 /// Refuse storing an administrator claim on a centrally managed
 /// installation, held for the commit: it never offers a local claim.
 pub(super) fn check_claim_allowed(tx: &Statements<'_>, secret: InstanceSecret) -> SidResult<()> {
@@ -415,8 +443,11 @@ pub(super) fn register(
 
     // The first administrator's registration consumes the claim first; a
     // refusal drops the transaction with nothing written.
+    // An installation claimed before stays claimed, whoever administers it now.
     if let Some(claim) = instance_claim
-        && (!consume_claim(tx, claim)? || super::rbac::administrator_exists(tx, None)?)
+        && (!consume_claim(tx, claim)?
+            || super::rbac::administrator_exists(tx, None)?
+            || held_work(tx)?.is_some())
     {
         return Err(SidError::InvalidState(
             "the installation has no open administrator claim".into(),
@@ -431,6 +462,7 @@ pub(super) fn register(
     super::profile::insert(tx, profile)?;
     if instance_claim.is_some() {
         super::rbac::grant_installation_administrator(tx, profile.id, Some(profile.id))?;
+        record_work(tx, profile.id)?;
     }
     if let Some(email) = email {
         super::profile::insert_email(tx, email)?;
@@ -604,8 +636,9 @@ impl CoordinodeBackend {
             if !consume_claim(tx, &sealed)? {
                 return Ok(Decision::Abandon(false));
             }
-            if super::rbac::administrator_exists(tx, None)? {
-                // A claim left beside an administrator grants nothing: drop it.
+            if super::rbac::administrator_exists(tx, None)? || held_work(tx)?.is_some() {
+                // A claim left beside an administrator, or in an
+                // installation claimed before, grants nothing: drop it.
                 return Ok(Decision::Commit(false));
             }
             let held = tx.run(
@@ -618,7 +651,34 @@ impl CoordinodeBackend {
                 return Ok(Decision::Abandon(false));
             }
             super::rbac::grant_installation_administrator(tx, profile, None)?;
+            record_work(tx, profile)?;
             finalize(tx, &format!("profile:{profile}"), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn administrative_work(&self) -> SidResult<Option<ProfileId>> {
+        self.read(held_work).await
+    }
+
+    pub(super) async fn import_administrative_work(
+        &self,
+        profile: ProfileId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.transaction(move |tx| {
+            match held_work(tx)? {
+                Some(held) if held == profile => return Ok(Decision::Abandon(false)),
+                Some(_) => {
+                    return Err(SidError::Conflict(
+                        "the installation records another claim".into(),
+                    ));
+                }
+                None => {}
+            }
+            record_work(tx, profile)?;
+            finalize(tx, "installation:claim", ctx.clone())?;
             Ok(Decision::Commit(true))
         })
         .await

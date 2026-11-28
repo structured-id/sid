@@ -867,6 +867,15 @@ CREATE TABLE IF NOT EXISTS bootstrap_policy (
     adopted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 
+-- The result of the installation's claim: the profile it made the
+-- administrative account. Kept whatever happens to that profile or to the
+-- administrator assignments afterwards, so the profile is not referenced.
+CREATE TABLE IF NOT EXISTS installation_claim (
+    scope               TEXT PRIMARY KEY CHECK (scope = 'installation'),
+    administrative_work BLOB NOT NULL,
+    claimed_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+
 CREATE TRIGGER IF NOT EXISTS instance_secrets_no_claim_when_centrally_managed_insert
 BEFORE INSERT ON instance_secrets
 WHEN NEW.name = 'admin_claim' AND EXISTS (SELECT 1 FROM bootstrap_policy)

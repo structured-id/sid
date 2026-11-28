@@ -63,6 +63,8 @@ pub struct MockStorageInner {
     instance_secrets: HashMap<sid_core::models::InstanceSecret, Vec<u8>>,
     /// The installation was recorded centrally managed.
     centrally_managed: bool,
+    /// The result of the installation's claim.
+    administrative_work: Option<ProfileId>,
     enrollment_policy: Option<sid_core::models::EnrollmentPolicy>,
     enrollment_policy_revision: u64,
     invites: Vec<sid_core::models::Invite>,
@@ -2883,7 +2885,8 @@ impl StorageBackend for MockStorage {
             let key = sid_core::models::InstanceSecret::AdminClaim;
             let open = inner.instance_secrets.get(&key) == Some(claim)
                 && !inner.centrally_managed
-                && inner.administrators().is_empty();
+                && inner.administrators().is_empty()
+                && inner.administrative_work.is_none();
             if !open {
                 return Err(sid_core::Error::InvalidState(
                     "the installation has no open administrator claim".into(),
@@ -2891,6 +2894,7 @@ impl StorageBackend for MockStorage {
             }
             inner.instance_secrets.remove(&key);
             inner.grant_administrator(registration.profile.id);
+            inner.administrative_work = Some(registration.profile.id);
         }
         let profile = &registration.profile;
         if let Some(ref username) = profile.username {
@@ -4481,8 +4485,9 @@ impl StorageBackend for MockStorage {
         {
             return Ok(false);
         }
-        if !inner.administrators().is_empty() {
-            // A claim left beside an administrator grants nothing: drop it.
+        if !inner.administrators().is_empty() || inner.administrative_work.is_some() {
+            // A claim left beside an administrator, or in an installation
+            // claimed before, grants nothing: drop it.
             inner.instance_secrets.remove(&claim);
             return Ok(false);
         }
@@ -4492,7 +4497,28 @@ impl StorageBackend for MockStorage {
         }
         inner.instance_secrets.remove(&claim);
         inner.grant_administrator(profile);
+        inner.administrative_work = Some(profile);
         Ok(true)
+    }
+    async fn administrative_work(&self) -> SidResult<Option<ProfileId>> {
+        Ok(self.inner.lock().unwrap().administrative_work)
+    }
+    async fn import_administrative_work(
+        &self,
+        profile: ProfileId,
+        _ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.administrative_work {
+            Some(held) if held == profile => Ok(false),
+            Some(_) => Err(sid_core::Error::Conflict(
+                "the installation records another claim".into(),
+            )),
+            None => {
+                inner.administrative_work = Some(profile);
+                Ok(true)
+            }
+        }
     }
     async fn service_binding(
         &self,

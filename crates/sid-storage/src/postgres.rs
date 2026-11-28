@@ -952,6 +952,41 @@ impl PostgresBackend {
         .map_err(|e| SidError::Storage(format!("administrator exists: {e}")))
     }
 
+    /// The profile the installation's claim made its administrative
+    /// account, read on `executor`; `None` while it was never claimed.
+    async fn administrative_work_in<'e, E>(executor: E) -> SidResult<Option<ProfileId>>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let stored: Option<Uuid> =
+            sqlx::query_scalar("SELECT administrative_work FROM installation_claim")
+                .fetch_optional(executor)
+                .await
+                .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
+        stored
+            .map(ProfileId::from_uuid)
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
+    }
+
+    /// Record `profile` as the result of the installation's claim in `tx`.
+    /// The claim row its caller removed first serializes the claimers, so
+    /// one result is written.
+    async fn record_installation_claim_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        profile: ProfileId,
+    ) -> SidResult<()> {
+        sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work)
+             VALUES ('installation', $1)",
+        )
+        .bind(profile)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("record the installation claim: {e}")))?;
+        Ok(())
+    }
+
     /// Make `profile` an installation administrator in `tx`: the built-in
     /// role is stored if it is not, then assigned across the installation.
     /// A host commits it in its own transaction with its state, as a
@@ -2726,8 +2761,11 @@ impl StorageBackend for PostgresBackend {
                 .map_err(|e| SidError::Storage(format!("consume admin claim: {e}")))?
                 .rows_affected()
                 == 1;
-            let admin_exists = Self::administrator_exists_in(&mut *tx, None).await?;
-            if !consumed || admin_exists {
+            // An installation claimed before stays claimed, whoever
+            // administers it now.
+            let closed = Self::administrator_exists_in(&mut *tx, None).await?
+                || Self::administrative_work_in(&mut *tx).await?.is_some();
+            if !consumed || closed {
                 return Err(SidError::InvalidState(
                     "the installation has no open administrator claim".into(),
                 ));
@@ -2769,6 +2807,7 @@ impl StorageBackend for PostgresBackend {
         // administrator, in the same commit.
         if instance_claim.is_some() {
             Self::grant_installation_administrator_in_tx(&mut tx, profile.id).await?;
+            Self::record_installation_claim_in_tx(&mut tx, profile.id).await?;
         }
 
         if let Some(email) = email {
@@ -4736,8 +4775,11 @@ impl StorageBackend for PostgresBackend {
         if !consumed {
             return Ok(false);
         }
-        if Self::administrator_exists_in(&mut *tx, None).await? {
-            // A claim left beside an administrator grants nothing: drop it.
+        if Self::administrator_exists_in(&mut *tx, None).await?
+            || Self::administrative_work_in(&mut *tx).await?.is_some()
+        {
+            // A claim left beside an administrator, or in an installation
+            // claimed before, grants nothing: drop it.
             tx.commit()
                 .await
                 .map_err(|e| SidError::Storage(e.to_string()))?;
@@ -4754,7 +4796,47 @@ impl StorageBackend for PostgresBackend {
             return Ok(false);
         }
         Self::grant_installation_administrator_in_tx(&mut tx, profile).await?;
+        Self::record_installation_claim_in_tx(&mut tx, profile).await?;
         Self::audit_in_tx(&mut tx, &format!("profile:{profile}"), audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
+    async fn administrative_work(&self) -> SidResult<Option<ProfileId>> {
+        Self::administrative_work_in(&self.pool).await
+    }
+
+    async fn import_administrative_work(
+        &self,
+        profile: ProfileId,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let stored = sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work)
+             VALUES ('installation', $1) ON CONFLICT (scope) DO NOTHING",
+        )
+        .bind(profile)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("import the installation claim: {e}")))?
+        .rows_affected()
+            == 1;
+        if !stored {
+            return match Self::administrative_work_in(&mut *tx).await? {
+                Some(held) if held == profile => Ok(false),
+                _ => Err(SidError::Conflict(
+                    "the installation records another claim".into(),
+                )),
+            };
+        }
+        Self::audit_in_tx(&mut tx, "installation:claim", audit).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;

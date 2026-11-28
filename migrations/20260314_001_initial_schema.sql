@@ -398,6 +398,14 @@ CREATE TABLE flow_configs (
     CONSTRAINT flow_configs_pkey PRIMARY KEY (project_id, flow_type)
 );
 
+CREATE TABLE installation_claim (
+    scope text NOT NULL,
+    administrative_work uuid NOT NULL,
+    claimed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT installation_claim_scope_check CHECK ((scope = 'installation'::text)),
+    CONSTRAINT installation_claim_pkey PRIMARY KEY (scope)
+);
+
 CREATE TABLE instance_secrets (
     name text NOT NULL,
     sealed bytea NOT NULL,

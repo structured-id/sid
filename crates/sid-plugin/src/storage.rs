@@ -1077,15 +1077,35 @@ pub trait StorageBackend:
     async fn import_login_policy_epoch(&self, epoch: i64, ctx: MutationContext) -> Result<bool>;
 
     /// Make `profile` the first administrator, consuming the admin claim
-    /// stored as `claim_sealed`: the claim is removed and the installation
+    /// stored as `claim_sealed`: the claim is removed, the installation
     /// administrator assignment (the built-in role stored if it is not) is
-    /// created in one transaction. Returns `false`, changing nothing, when
-    /// that claim is no longer stored, an administrator already exists, the
-    /// installation is centrally managed or the profile is not stored: of
-    /// concurrent claimers exactly one succeeds.
+    /// created and the claim's result ([`Self::administrative_work`]) is
+    /// recorded in one transaction. Returns `false`, changing nothing, when
+    /// that claim is no longer stored, the installation was claimed before,
+    /// an administrator already exists, the installation is centrally
+    /// managed or the profile is not stored: of concurrent claimers exactly
+    /// one succeeds.
     async fn claim_first_admin(
         &self,
         claim_sealed: &[u8],
+        profile: ProfileId,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// The result of the installation's claim: the profile it made the
+    /// installation's own administrative account. `None` while the
+    /// installation was never claimed. Recorded once, by either claim entry
+    /// (a registration presenting the claim, [`Self::claim_first_admin`]),
+    /// and changed by nothing afterwards: not by granting or revoking the
+    /// administrator role, and not by that profile's removal. What anyone
+    /// may do now is decided by the current assignments, never by this.
+    async fn administrative_work(&self) -> Result<Option<ProfileId>>;
+
+    /// Record `profile` as the claim's result in a store restored from a
+    /// snapshot. The same profile recorded before is `false`; another one
+    /// is a `Conflict`.
+    async fn import_administrative_work(
+        &self,
         profile: ProfileId,
         ctx: MutationContext,
     ) -> Result<bool>;
