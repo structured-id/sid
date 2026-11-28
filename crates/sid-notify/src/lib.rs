@@ -42,4 +42,7 @@ pub use recipient::{RecipientSource, ResolveError};
 pub use routing::{RoutingRule, RoutingTable};
 pub use server::NotifyServer;
 pub use template::TemplateEngine;
-pub use template_store::TemplateStore;
+pub use template_store::{
+    Channel as TemplateChannel, DeliveryTemplates, StoredContent as TemplateContent,
+    TemplateCustomizations, TemplateStore,
+};
