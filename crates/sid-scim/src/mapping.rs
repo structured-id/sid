@@ -290,8 +290,8 @@ pub fn phone_type(label: &PhoneLabel) -> &'static str {
 
 /// Map SID Profile + Principals + contacts + Metadata + Groups to SCIM
 /// User response. `emails` come from the contacts, in the spelling the
-/// directory gave: a principal holds only the login key. A phone number is
-/// served with the type of its contact in `phones`. `id` is the directory
+/// directory gave: a principal holds only the login key. The phone numbers
+/// are the contacts in `phones`, each with its type. `id` is the directory
 /// resource's identifier, never the account's.
 #[allow(clippy::too_many_arguments)]
 pub fn sid_to_scim_user(
@@ -320,26 +320,30 @@ pub fn sid_to_scim_user(
     // Extract userName from federated username principal ({value}#{domain})
     let domain_suffix = format!("#{}", org_domain);
     for principal in principals {
-        match principal.principal_type {
-            PrincipalType::Username if principal.value.ends_with(&domain_suffix) => {
-                // Strip #domain to get userName
-                user.user_name = principal.value.trim_end_matches(&domain_suffix).to_string();
-            }
-            PrincipalType::Phone => {
-                // The contact of this number holds its type; a number with
-                // no contact is the organization's own.
-                let contact = phone_digits(&principal.value)
-                    .ok()
-                    .and_then(|digits| phones.iter().find(|p| p.e164 == digits));
-                user.phone_numbers.push(proto::ScimPhoneNumber {
-                    value: principal.value.clone(),
-                    r#type: contact.map_or("work", |p| phone_type(&p.label)).into(),
-                    primary: principal.is_primary,
-                });
-            }
-            _ => {}
+        if principal.principal_type == PrincipalType::Username
+            && principal.value.ends_with(&domain_suffix)
+        {
+            // Strip #domain to get userName
+            user.user_name = principal.value.trim_end_matches(&domain_suffix).to_string();
         }
     }
+    // The phone numbers are the contacts, whether or not a login is made of
+    // one: the set a replacement is compared with. A number a login holds is
+    // served in the spelling the directory gave it.
+    user.phone_numbers = phones
+        .iter()
+        .map(|contact| {
+            let given = principals.iter().find(|p| {
+                p.principal_type == PrincipalType::Phone
+                    && phone_digits(&p.value).is_ok_and(|digits| digits == contact.e164)
+            });
+            proto::ScimPhoneNumber {
+                value: given.map_or_else(|| contact.formatted_e164(), |p| p.value.clone()),
+                r#type: phone_type(&contact.label).into(),
+                primary: contact.is_primary,
+            }
+        })
+        .collect();
     user.emails = emails
         .iter()
         .map(|e| proto::ScimEmail {

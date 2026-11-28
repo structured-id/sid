@@ -2978,6 +2978,100 @@ async fn test_contacts_are_served_with_their_stored_type() {
     assert_eq!(replaced.phone_numbers[0].r#type, "mobile");
 }
 
+/// A phone number the account holds as a contact only, with no login made of
+/// it, is part of the user as served: a connector that reads the user and
+/// sends it back keeps the number, and takes no right for it.
+/// Bug prevented: the number left out of the response while a replacement
+/// compared it, so sending the user back was refused as a change of its
+/// phone numbers, or removed the number for a connector that manages them.
+#[tokio::test]
+async fn test_a_contact_only_phone_is_served_and_kept() {
+    let (service, storage, _, directory) = setup_directory().await;
+    let created = service
+        .create_user(provisioned(create_user_request(&unique_username())))
+        .await
+        .unwrap()
+        .into_inner();
+    let profile_id = account_of(&storage, &created.id).await;
+    let account = storage.get_profile(profile_id).await.unwrap().unwrap();
+    let now = jiff::Timestamp::now();
+    let digits = 15_550_000_000 + u64::from(Uuid::now_v7().as_fields().0 % 1_000_000);
+    let mut write = sid_core::models::DirectoryUserWrite::new(
+        sid_core::models::DirectoryWriteMode::Update,
+        account,
+    );
+    write
+        .add_phones
+        .push(sid_core::models::profile_phone::ProfilePhone {
+            id: sid_core::models::profile_phone::ProfilePhoneId::new(),
+            profile_id,
+            e164: digits,
+            extension: None,
+            label: sid_core::models::profile_phone::PhoneLabel::Home,
+            custom_label: None,
+            is_primary: false,
+            can_receive_sms: true,
+            can_receive_fax: false,
+            can_receive_voice: true,
+            verified: false,
+            verified_at: None,
+            created_at: now,
+            updated_at: now,
+        });
+    storage
+        .write_directory_user(&write, AuditEntry::system("test", "contact").into())
+        .await
+        .unwrap();
+
+    let held = service
+        .get_user(provisioned(proto::ScimGetUserRequest {
+            id: created.id.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let own = held
+        .phone_numbers
+        .iter()
+        .find(|p| p.value == format!("+{digits}"))
+        .expect("the contact-only number is served");
+    assert_eq!(own.r#type, "home");
+    assert!(!own.primary);
+    assert_eq!(held.phone_numbers.len(), 2);
+
+    let (_, titles) = connector_managing(
+        &storage,
+        directory,
+        &SCIM_ACTIONS,
+        DirectoryRights::of(&[DirectoryRight::Title]),
+    )
+    .await;
+    let replaced = service
+        .replace_user(with_token(
+            proto::ScimReplaceUserRequest {
+                id: held.id.clone(),
+                user_name: held.user_name.clone(),
+                name: held.name.clone(),
+                emails: held.emails.clone(),
+                phone_numbers: held.phone_numbers.clone(),
+                active: held.active,
+                department: held.department.clone(),
+                title: "Staff Engineer".into(),
+                ..Default::default()
+            },
+            &titles,
+        ))
+        .await
+        .expect("the phone numbers restated as served are no change")
+        .into_inner();
+    assert_eq!(replaced.title, "Staff Engineer");
+    assert_eq!(replaced.phone_numbers.len(), 2);
+    assert_eq!(
+        storage.list_profile_phones(profile_id).await.unwrap().len(),
+        2
+    );
+}
+
 /// A connector manages what its manager selected and nothing else: a change
 /// outside it is refused, a request mixing both is refused whole and writes
 /// nothing, and a value restated takes no right. Deleting a managed account
