@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Claim mapping model for static JWT claim configuration.
+//! Claim mapping model for static token claim configuration, and the field
+//! ownership every mapping is held to.
 //!
-//! Per-client mapping rules: profile field → JWT claim name,
-//! with optional built-in transforms and scope-based conditions.
+//! Per-client mapping rules: a source value → a claim name, with optional
+//! built-in transforms and scope-based conditions. Enrichment is additive:
+//! a mapping adds an attribute nobody else produces and never writes a field
+//! the issuer owns or one the holder's disclosure owns.
 
 use serde::{Deserialize, Serialize};
 
-/// A single claim mapping rule: profile field → JWT claim.
+/// A single claim mapping rule: a source → a token claim.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClaimMapping {
     /// Source path: "profile.email", "profile.metadata.department", "literal(acme-corp)".
     pub source: String,
-    /// Target claim name in JWT: "department", "emp_id", "org_name".
+    /// Target claim name: "department", "emp_id", "org_name".
     pub target: String,
     /// Optional built-in transform.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,90 +44,216 @@ pub enum ClaimTransform {
     Flatten,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The token fields the issuer owns: identity and routing, validity, session
+/// and token identity, authentication evidence, key and delegation binding,
+/// effective authorization, and the protocol's own fields (RFC 7519 §4.1,
+/// OpenID Connect Core §2 and §3.1.3.6, RFC 8693 §4, RFC 9449 §6, RFC 9068
+/// §2.2). Enrichment never writes one, whether or not a given token carries
+/// it.
+pub const SYSTEM_TOKEN_FIELDS: &[&str] = &[
+    "iss",
+    "sub",
+    "aud",
+    "exp",
+    "nbf",
+    "iat",
+    "jti",
+    "auth_time",
+    "acr",
+    "amr",
+    "scope",
+    "roles",
+    "sid",
+    "pid",
+    "cnf",
+    "act",
+    "azp",
+    "client_id",
+    "credential_kind",
+    "nonce",
+    "at_hash",
+    "c_hash",
+    "s_hash",
+];
 
-    #[test]
-    fn test_claim_mapping_serde_roundtrip() {
-        let mapping = ClaimMapping {
-            source: "profile.email".to_string(),
-            target: "email".to_string(),
-            transform: None,
-            condition: None,
+/// The standard claims about the holder (OpenID Connect Core §5.1). Each is
+/// owned by the holder's disclosure of it: nothing else fills it, so a value
+/// the holder did not share, or a verification nobody made, cannot appear
+/// under its name.
+pub const DISCLOSED_CLAIMS: &[&str] = &[
+    "name",
+    "given_name",
+    "family_name",
+    "middle_name",
+    "nickname",
+    "preferred_username",
+    "profile",
+    "picture",
+    "website",
+    "email",
+    "email_verified",
+    "gender",
+    "birthdate",
+    "zoneinfo",
+    "locale",
+    "phone_number",
+    "phone_number_verified",
+    "address",
+    "updated_at",
+];
+
+/// Where a mapping takes its value from. The set is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimSource<'a> {
+    /// `literal(VALUE)`: the configured text.
+    Literal(&'a str),
+    /// `profile.metadata.KEY`: an attribute the organization keeps for the
+    /// account.
+    Metadata(&'a str),
+    /// A field of the holder, taken only from the holder's approved
+    /// disclosure of `claim` to the client: its value, or whether it was
+    /// verified.
+    Disclosed {
+        claim: &'static str,
+        verification: bool,
+    },
+}
+
+impl<'a> ClaimSource<'a> {
+    /// The source `path` names; `None` for a path outside the set.
+    pub fn parse(path: &'a str) -> Option<Self> {
+        if let Some(value) = path
+            .strip_prefix("literal(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return Some(Self::Literal(value));
+        }
+        if let Some(key) = path.strip_prefix("profile.metadata.") {
+            return (!key.is_empty()).then_some(Self::Metadata(key));
+        }
+        let value = |claim| Self::Disclosed {
+            claim,
+            verification: false,
         };
-        let json = serde_json::to_string(&mapping).unwrap();
-        let parsed: ClaimMapping = serde_json::from_str(&json).unwrap();
-        assert_eq!(mapping, parsed);
-    }
-
-    #[test]
-    fn test_claim_mapping_with_transform() {
-        let mapping = ClaimMapping {
-            source: "profile.metadata.department".to_string(),
-            target: "department".to_string(),
-            transform: Some(ClaimTransform::Uppercase),
-            condition: Some("scope:hr".to_string()),
+        let verification = |claim| Self::Disclosed {
+            claim,
+            verification: true,
         };
-        let json = serde_json::to_string(&mapping).unwrap();
-        assert!(json.contains("\"when\":\"scope:hr\""));
-        let parsed: ClaimMapping = serde_json::from_str(&json).unwrap();
-        assert_eq!(mapping, parsed);
+        Some(match path.strip_prefix("profile.")? {
+            "email" => value("email"),
+            "email_verified" => verification("email"),
+            "phone" | "phone_number" => value("phone_number"),
+            "phone_verified" | "phone_number_verified" => verification("phone_number"),
+            "username" => value("preferred_username"),
+            "display_name" | "name" => value("name"),
+            "given_name" => value("given_name"),
+            "family_name" => value("family_name"),
+            "middle_name" => value("middle_name"),
+            _ => return None,
+        })
     }
 
-    #[test]
-    fn test_claim_transform_prefix_serde() {
-        let t = ClaimTransform::Prefix("ROLE_".to_string());
-        let json = serde_json::to_string(&t).unwrap();
-        let parsed: ClaimTransform = serde_json::from_str(&json).unwrap();
-        assert_eq!(t, parsed);
-    }
-
-    #[test]
-    fn test_claim_transform_join_serde() {
-        let t = ClaimTransform::Join(",".to_string());
-        let json = serde_json::to_string(&t).unwrap();
-        let parsed: ClaimTransform = serde_json::from_str(&json).unwrap();
-        assert_eq!(t, parsed);
-    }
-
-    #[test]
-    fn test_skip_none_fields() {
-        let mapping = ClaimMapping {
-            source: "profile.email".to_string(),
-            target: "email".to_string(),
-            transform: None,
-            condition: None,
-        };
-        let json = serde_json::to_string(&mapping).unwrap();
-        assert!(!json.contains("transform"));
-        assert!(!json.contains("when"));
-    }
-
-    #[test]
-    fn test_vec_claim_mappings_serde() {
-        let mappings = vec![
-            ClaimMapping {
-                source: "profile.email".to_string(),
-                target: "email".to_string(),
-                transform: None,
-                condition: None,
-            },
-            ClaimMapping {
-                source: "profile.metadata.department".to_string(),
-                target: "dept".to_string(),
-                transform: Some(ClaimTransform::Uppercase),
-                condition: Some("scope:hr".to_string()),
-            },
-            ClaimMapping {
-                source: "literal(acme-corp)".to_string(),
-                target: "org_name".to_string(),
-                transform: None,
-                condition: None,
-            },
-        ];
-        let json = serde_json::to_string(&mappings).unwrap();
-        let parsed: Vec<ClaimMapping> = serde_json::from_str(&json).unwrap();
-        assert_eq!(mappings, parsed);
+    /// The standard claim this source is the authorized producer of, when it
+    /// is a holder's disclosure.
+    fn owned_claim(self) -> Option<&'static str> {
+        match self {
+            Self::Disclosed {
+                claim,
+                verification: false,
+            } => Some(claim),
+            Self::Disclosed {
+                claim: "email",
+                verification: true,
+            } => Some("email_verified"),
+            Self::Disclosed {
+                claim: "phone_number",
+                verification: true,
+            } => Some("phone_number_verified"),
+            _ => None,
+        }
     }
 }
+
+/// The scope a mapping's condition requires: `scope:NAME`. `None` for any
+/// other form.
+pub fn condition_scope(condition: &str) -> Option<&str> {
+    condition
+        .strip_prefix("scope:")
+        .filter(|scope| !scope.is_empty())
+}
+
+/// How a claim mapping, or an attribute added to a token, breaks field
+/// ownership. It names the destination and the configured rule, never a
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaimContractError {
+    #[error("a claim mapping names no destination")]
+    NoDestination,
+    #[error("claim `{target}` is a field the issuer owns")]
+    SystemField { target: String },
+    #[error("claim `{target}` is produced only by the holder's disclosure of it")]
+    DisclosedField { target: String },
+    #[error("claim `{target}` has more than one producer")]
+    Duplicate { target: String },
+    #[error("the mapping to claim `{target}` reads an unknown source `{path}`")]
+    UnknownSource { target: String, path: String },
+    #[error("the mapping to claim `{target}` has an unknown condition `{condition}`")]
+    UnknownCondition { target: String, condition: String },
+}
+
+/// Whether `target` may be an attribute enrichment adds: not a field the
+/// issuer owns.
+pub fn additional_attribute(target: &str) -> Result<(), ClaimContractError> {
+    if target.is_empty() {
+        return Err(ClaimContractError::NoDestination);
+    }
+    if SYSTEM_TOKEN_FIELDS.contains(&target) {
+        return Err(ClaimContractError::SystemField {
+            target: target.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Hold `mappings` to field ownership: every destination is an additional
+/// attribute with one producer, a holder's standard claim comes only from
+/// the holder's disclosure of that claim, and sources and conditions are of
+/// the known forms. A configuration is checked with this where it is
+/// written, and again whenever it is used to issue.
+pub fn validate(mappings: &[ClaimMapping]) -> Result<(), ClaimContractError> {
+    let mut destinations = std::collections::HashSet::new();
+    for mapping in mappings {
+        let target = mapping.target.as_str();
+        additional_attribute(target)?;
+        let source = ClaimSource::parse(&mapping.source).ok_or_else(|| {
+            ClaimContractError::UnknownSource {
+                target: target.to_owned(),
+                path: mapping.source.clone(),
+            }
+        })?;
+        if DISCLOSED_CLAIMS.contains(&target) && source.owned_claim() != Some(target) {
+            return Err(ClaimContractError::DisclosedField {
+                target: target.to_owned(),
+            });
+        }
+        if let Some(condition) = &mapping.condition
+            && condition_scope(condition).is_none()
+        {
+            return Err(ClaimContractError::UnknownCondition {
+                target: target.to_owned(),
+                condition: condition.clone(),
+            });
+        }
+        // One producer for a destination, whatever the conditions: a second
+        // one is a conflict even when it would add an equal value.
+        if !destinations.insert(target) {
+            return Err(ClaimContractError::Duplicate {
+                target: target.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

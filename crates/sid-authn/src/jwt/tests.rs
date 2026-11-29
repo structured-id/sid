@@ -206,8 +206,9 @@ fn test_access_token_audience() {
     assert!(jwt.validate_access_token(&own).is_ok());
 }
 
-/// The credential kind is the issuer's: a claim mapping naming it is
-/// ignored, so a mapping never turns a delegated token into a client's.
+/// The credential kind is the issuer's: an added attribute naming it fails
+/// the issuance, so a mapping never turns a delegated token into a client's
+/// and never goes unreported.
 #[test]
 fn test_a_claim_mapping_cannot_set_the_credential_kind() {
     let (private_pem, public_pem) = generate_test_keys();
@@ -223,27 +224,30 @@ fn test_a_claim_mapping_cannot_set_the_credential_kind() {
         "credential_kind".to_string(),
         serde_json::json!("client"),
     )]);
-    let token = jwt
-        .access_token_signed_by(
-            &jwt,
-            TokenAudience::Resource {
-                indicator: "https://resources.example/orders",
-                client_id: "banking-app",
-                grant: UserGrant::Delegated,
-            },
-            "subject",
-            None,
-            &profile.roles,
-            &session,
-            &["openid".to_string()],
-            None,
-            Some(&mapped),
-        )
-        .unwrap();
-    let part = token.split('.').nth(1).unwrap();
-    let claims: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap();
-    assert_eq!(claims["credential_kind"], "delegated");
+    let refused = jwt.access_token_signed_by(
+        &jwt,
+        TokenAudience::Resource {
+            indicator: "https://resources.example/orders",
+            client_id: "banking-app",
+            grant: UserGrant::Delegated,
+        },
+        "subject",
+        None,
+        &profile.roles,
+        &session,
+        &["openid".to_string()],
+        None,
+        Some(&mapped),
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(SidError::ClaimContract(
+                sid_core::models::claim_mapping::ClaimContractError::SystemField { target }
+            )) if target == "credential_kind"
+        ),
+        "{refused:?}"
+    );
 }
 
 /// A client acting for itself gets an `at+jwt` for one resource that names

@@ -300,30 +300,6 @@ pub enum IssuedCredential {
     AccountApi,
 }
 
-/// Claims SID sets on access tokens (RFC 7519 §4.1 registered claims, OIDC and
-/// RFC 8693/9449 claims, and SID's own). Claim mappings may not set any of them.
-pub const RESERVED_ACCESS_TOKEN_CLAIMS: &[&str] = &[
-    "iss",
-    "sub",
-    "aud",
-    "exp",
-    "nbf",
-    "iat",
-    "jti",
-    "auth_time",
-    "acr",
-    "amr",
-    "scope",
-    "roles",
-    "sid",
-    "pid",
-    "cnf",
-    "act",
-    "azp",
-    "client_id",
-    "credential_kind",
-];
-
 /// JWS `typ` of an access token issued to an application (RFC 9068 §2.1).
 pub const ACCESS_TOKEN_TYP: &str = "at+jwt";
 
@@ -596,8 +572,9 @@ impl JwtService {
     /// When `dpop_binding` is provided, the token includes a `cnf.jkt` claim
     /// binding it to the client's DPoP key (RFC 9449).
     ///
-    /// When `custom_claims` is provided, those claims are merged into the JWT
-    /// payload after the standard claims (AUTH-017: static claim mapping).
+    /// When `custom_claims` is provided, they are added to the payload as
+    /// additional attributes; one that names a field the issuer owns fails
+    /// the issuance (`SidError::ClaimContract`).
     /// `roles` are the account's token roles ([`crate::account_roles`]).
     #[allow(clippy::too_many_arguments)]
     pub fn issue_access_token(
@@ -677,8 +654,9 @@ impl JwtService {
             credential_kind,
         };
 
-        // Merge custom claims; a registered claim is never replaced or introduced
-        // by a mapping, whether or not this token carries it.
+        // Enrichment is additive: an attribute that names a field the issuer
+        // owns, whether or not this token carries it, or one already in the
+        // payload, fails the issuance. Nothing is dropped and nothing signed.
         if let Some(custom) = custom_claims
             && !custom.is_empty()
         {
@@ -686,11 +664,15 @@ impl JwtService {
                 .map_err(|e| SidError::Internal(format!("Claims serialization failed: {}", e)))?;
             if let serde_json::Value::Object(ref mut map) = payload {
                 for (k, v) in custom {
-                    if RESERVED_ACCESS_TOKEN_CLAIMS.contains(&k.as_str()) {
-                        tracing::warn!(claim = %k, "claim mapping targets a registered claim; ignored");
-                        continue;
+                    sid_core::models::claim_mapping::additional_attribute(k)?;
+                    if map.insert(k.clone(), v.clone()).is_some() {
+                        return Err(
+                            sid_core::models::claim_mapping::ClaimContractError::Duplicate {
+                                target: k.clone(),
+                            }
+                            .into(),
+                        );
                     }
-                    map.insert(k.clone(), v.clone());
                 }
             }
             return signer.sign_claims(typ, &payload);
