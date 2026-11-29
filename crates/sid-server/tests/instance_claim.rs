@@ -440,6 +440,184 @@ async fn a_claim_ceremony_never_becomes_an_ordinary_registration() {
     assert!(login(&svc, "slow_admin", PASSWORD).await.is_err());
 }
 
+/// A signed-in profile presenting the token starts the email registration of
+/// the administrative account: the mailed code and a first passkey, through
+/// the registration's own steps, complete the claim for the account the
+/// installation prepared, which then signs in with that passkey.
+#[tokio::test]
+async fn signed_in_profile_claims_with_an_email_code_and_a_passkey() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_core::models::{CredentialType, PrincipalType, WorkKind};
+    use sid_proto::sid::v1::{
+        PasskeyRegistrationFinishRequest, PasskeyRegistrationStartRequest,
+        StartEmailRegistrationRequest, VerifyEmailRegistrationRequest,
+        WebAuthnAuthenticationFinishRequest, WebAuthnAuthenticationStartRequest,
+    };
+
+    let alice = Profile::new(Some("alice"));
+    let svc = TestServices::new(MockStorage::unclaimed().with_profile(alice.clone()));
+    let token = claim_token(&svc).await;
+    let prepared = work(&svc).await;
+    let bearer = fresh_token(&svc, &alice).await;
+    let address = "siteadmin@sid.example.com";
+
+    let response = svc
+        .admin
+        .claim_instance(signed(
+            ClaimInstanceRequest {
+                start: Some(Start::Email(StartEmailRegistrationRequest {
+                    principal: address.to_string(),
+                    invite_code: None,
+                    claim_token: Some(token.expose_secret().to_string()),
+                })),
+            },
+            Some(&bearer),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Continuation::Email(started)) = response.continuation else {
+        panic!("an email start is continued as one");
+    };
+    assert_eq!(claim_state(&svc).await, AdministratorClaim::Open);
+
+    // The code the registration mailed, read from the mail work it owes.
+    let session = sid_ids_proto::required(started.otp_session_id.as_ref())
+        .unwrap()
+        .into_uuid();
+    let codes = sid_authn::otp::OtpService::new(
+        svc.storage.clone(),
+        sid_authn::otp::CodeDelivery {
+            keys: test_key_manager(),
+        },
+    );
+    let owed = svc
+        .storage
+        .claim_work(
+            &[WorkKind::new(sid_authn::otp::OTP_EMAIL_KIND).unwrap()],
+            "test",
+            1000,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let mail = owed
+        .iter()
+        .find(|work| work.payload[..16] == *session.as_bytes())
+        .expect("the registration's code is mailed");
+    let issue = uuid::Uuid::from_slice(&mail.payload[16..]).unwrap();
+    let code = codes
+        .pending_delivery(session, issue, jiff::Timestamp::now())
+        .await
+        .unwrap()
+        .expect("the code to deliver")
+        .code
+        .expose_secret()
+        .to_owned();
+
+    // The registration's own steps, as a native client takes them.
+    let verified = svc
+        .auth
+        .verify_email_registration(Request::new(VerifyEmailRegistrationRequest {
+            otp_session_id: started.otp_session_id.clone(),
+            code,
+        }))
+        .await
+        .unwrap();
+    let context = verified
+        .metadata()
+        .get("authorization")
+        .expect("the registration context")
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        work(&svc).await,
+        prepared,
+        "nothing is claimed before the passkey"
+    );
+
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let options = svc
+        .auth
+        .passkey_registration_start(signed(
+            PasskeyRegistrationStartRequest::default(),
+            Some(&context),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .options;
+    svc.auth
+        .passkey_registration_finish(signed(
+            PasskeyRegistrationFinishRequest {
+                credential: key.register(&options),
+                label: Some("First key".to_string()),
+            },
+            Some(&context),
+        ))
+        .await
+        .expect("the claim commits with the first passkey");
+
+    // The prepared account holds the address, the passkey and the role.
+    assert!(claimed(&svc).await);
+    assert_eq!(
+        work(&svc).await,
+        AdministrativeWork {
+            claimed: true,
+            ..prepared
+        }
+    );
+    let holder = svc
+        .storage
+        .get_principal_by_value(PrincipalType::Email, address)
+        .await
+        .unwrap()
+        .and_then(|p| p.assigned_profile_id);
+    assert_eq!(holder, Some(prepared.profile));
+    assert!(administers(&svc, prepared.profile).await);
+    assert_eq!(
+        svc.storage
+            .get_credentials_by_profile(prepared.profile, Some(CredentialType::WebAuthn))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!administers(&svc, alice.id).await);
+
+    // It signs in with that passkey as the prepared account.
+    let start = svc
+        .auth
+        .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
+            principal: Some(address.to_string()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let finished = svc
+        .auth
+        .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
+            credential: key.assert(&start.options),
+            principal: Some(address.to_string()),
+        }))
+        .await
+        .expect("the first passkey signs in")
+        .into_inner();
+    let signed_in = sid_ids_proto::required(finished.session_id.as_ref()).unwrap();
+    assert_eq!(
+        svc.storage
+            .get_session(signed_in)
+            .await
+            .unwrap()
+            .unwrap()
+            .profile_id,
+        prepared.profile
+    );
+}
+
 /// Two password starts for the one prepared account may stay open together:
 /// a start left unfinished (a closed tab, a mistyped login) does not hold up
 /// a second one with another login, whichever is finished first. The first
