@@ -64,8 +64,26 @@ pub struct WebSettings {
     pub console_url: Option<String>,
     /// The session cookie's domain scope.
     pub cookie_scope: CookieScope,
+    /// The name an administrator gave the installation's site; `None` while
+    /// none was given. It names the site, never its organization.
+    pub site_name: Option<String>,
     /// Changes of these settings so far: 0 while never changed.
     pub revision: u64,
+}
+
+/// What an installation holds now, counted when its site summary is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiteCounts {
+    /// Every profile of the directory, the local records of admitted
+    /// external identities included. Accounts, not distinct people.
+    pub profiles: u64,
+    /// The local records of admitted external identities among them, one
+    /// per identity however often it signed in.
+    pub external_profiles: u64,
+    /// Sessions in force: stored and not expired.
+    pub sessions: u64,
+    /// Applications, each once whichever roles it has.
+    pub applications: u64,
 }
 
 /// The console's default base path on the public URL.

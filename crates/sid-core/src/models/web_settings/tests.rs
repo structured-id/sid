@@ -82,6 +82,7 @@ fn settings_round_trip() {
             hosts: vec!["app.example.com".into()],
             pattern: Some(r"^[a-z]+\.apps\.example\.com$".into()),
         },
+        site_name: Some("Example".into()),
         revision: 3,
     };
     let json = serde_json::to_vec(&settings).unwrap();

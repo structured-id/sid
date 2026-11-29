@@ -1788,6 +1788,10 @@ impl StorageBackend for SqliteBackend {
         self.count_profiles_impl().await
     }
 
+    async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        self.site_counts_impl(now).await
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,
@@ -1969,14 +1973,24 @@ impl StorageBackend for SqliteBackend {
         self.import_login_policy_epoch_impl(epoch, ctx).await
     }
 
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        self.administrative_work_impl().await
+    }
+
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: sid_core::models::ProfileId,
-        audit: MutationContext,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::ProfileId> {
+        self.prepare_administrative_work_impl(candidate, ctx).await
+    }
+
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
+        ctx: MutationContext,
     ) -> SidResult<bool> {
-        self.claim_first_admin_impl(claim_sealed, profile, audit)
-            .await
+        self.import_administrative_work_impl(work, ctx).await
     }
 
     async fn service_binding(

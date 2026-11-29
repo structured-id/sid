@@ -98,6 +98,11 @@ const OWN_COLUMNS: &[(&str, &str, &str)] = &[
         "when this store recorded central management; never read",
     ),
     (
+        "installation_claim",
+        "claimed_at",
+        "when this store recorded the claim's result; never read",
+    ),
+    (
         "enrollment_policy",
         "updated_at",
         "when this store recorded the policy; never read",
@@ -1151,6 +1156,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         hosts: vec!["app.sid.example.com".into()],
                         pattern: Some(r"[a-z]+\.apps\.sid\.example\.com".into()),
                     },
+                    site_name: Some("Example site".into()),
                     revision: 2,
                 },
                 None,
@@ -1186,6 +1192,19 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     assert_eq!(
         source.adopt_central_management(ctx()).await.unwrap(),
         CentralAdoption::Adopted
+    );
+    // The result of a claim, as a restore records it: the table moves whole.
+    assert!(
+        source
+            .import_administrative_work(
+                sid_core::models::AdministrativeWork {
+                    profile: ProfileId::generate(),
+                    claimed: true,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap()
     );
     // The admitted platform CA set: its publication, a held revision, a
     // withdrawn generation that revision no longer lists and a revocation.

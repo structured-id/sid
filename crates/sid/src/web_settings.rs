@@ -20,6 +20,7 @@ use sid_core::models::{
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::realm_service as keyed;
+use sid_proto::keyed::admin::site_service as keyed_site;
 use sid_proto::sid::v1::admin as wire;
 use url::Url;
 
@@ -628,6 +629,89 @@ impl WebSettingsAdmin {
             .await
             .map_err(CommandError::<WebSettingsError>::refusal)
     }
+
+    /// The name an administrator gave the site, read from the store now;
+    /// `None` while none was given.
+    pub async fn site_name(&self) -> Result<Option<String>, SidError> {
+        Ok(self
+            .storage
+            .web_settings()
+            .await?
+            .and_then(|settings| settings.site_name))
+    }
+
+    /// Name the site as `req` says (an empty name removes it) and answer
+    /// the summary `summary` reads, under that name. The addresses and the
+    /// cookie scope stay as stored, and no session ends: the name is the
+    /// site's label alone. `summary` is read only when the command runs: a
+    /// repeat of a committed rename is answered from its record, whatever
+    /// can be read by then.
+    pub async fn rename_site<F, Fut>(
+        &self,
+        caller: &Caller,
+        operation: OperationContext,
+        req: wire::UpdateSiteNameRequest,
+        summary: F,
+    ) -> Result<wire::SiteInfo, WebSettingsError>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<wire::SiteInfo, SidError>> + Send,
+    {
+        caller.require_admin()?;
+        let name = site_name(&req.site_name)?;
+        let command = KeyedCommand::by_profile::<keyed_site::UpdateSiteName>(
+            caller.profile_id,
+            operation,
+            &req,
+        );
+        command
+            .execute(&*self.storage, || async {
+                let mut summary = summary().await?;
+                summary.site_name = name.clone().unwrap_or_default();
+                for _ in 0..WRITE_ATTEMPTS {
+                    let stored = self.storage.web_settings().await?;
+                    let held = stored.clone().unwrap_or_default();
+                    let mut changed = WebSettings {
+                        site_name: name.clone(),
+                        ..held.clone()
+                    };
+                    if changed != held {
+                        changed.revision += 1;
+                    }
+                    let audit = MutationContext::from(AuditEntry::admin(
+                        caller.profile_id.to_string(),
+                        "web_settings.rename_site",
+                        "web_settings",
+                    ))
+                    .with_operation(command.completion(summary.encode_to_vec()));
+                    if self
+                        .storage
+                        .set_web_settings(&changed, stored.as_ref(), None, audit)
+                        .await?
+                    {
+                        self.hold(resolve(&self.own, Some(&changed)));
+                        tracing::info!(revision = changed.revision, "site renamed");
+                        return Ok(summary.clone());
+                    }
+                }
+                Err(WebSettingsError::Contended.into())
+            })
+            .await
+            .map_err(CommandError::<WebSettingsError>::refusal)
+    }
+}
+
+/// A site name as it is stored: trimmed, `None` when empty; a label of one
+/// line, so one carrying a control character is refused.
+fn site_name(value: &str) -> Result<Option<String>, WebSettingsError> {
+    let name = value.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().any(char::is_control) {
+        return Err(invalid("site_name", "carries a control character"));
+    }
+    Ok(Some(name.to_owned()))
 }
 
 #[cfg(test)]
