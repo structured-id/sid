@@ -5426,6 +5426,180 @@ async fn test_revoke_refresh_token_ends_its_grant() {
     assert!(grace.is_none(), "the replaced token kept its grace window");
 }
 
+/// A refresh request of `client` for `token` at the test issuer.
+fn refresh_request(svc: &TestServices, token: &str) -> Request<OAuth2TokenRequest> {
+    Request::new(OAuth2TokenRequest {
+        grant_type: "refresh_token".to_string(),
+        refresh_token: Some(token.to_string()),
+        client_id: Some("test-client".to_string()),
+        issuer_handle: svc.issuer.handle.to_string(),
+        ..Default::default()
+    })
+}
+
+/// A revocation of `token` by the test client.
+fn revoke_request(svc: &TestServices, token: &str) -> Request<OAuth2RevokeRequest> {
+    Request::new(OAuth2RevokeRequest {
+        token: token.to_string(),
+        token_type_hint: Some("refresh_token".to_string()),
+        issuer_handle: svc.issuer.handle.to_string(),
+        client_id: Some("test-client".to_string()),
+        ..Default::default()
+    })
+}
+
+/// Revoking a refresh token ends the grant it belongs to (RFC 7009 §2.1):
+/// the access tokens already issued under it are refused before they expire
+/// and neither the current refresh token nor its predecessor inside the
+/// rotation grace window renews. An independent grant of the same client
+/// stays usable, and repeating the revocation (a lost response) succeeds
+/// and ends nothing else.
+/// Bug prevented: only the refresh family was revoked, so the grant's access
+/// tokens kept authorizing requests until they expired.
+#[tokio::test]
+async fn test_revoking_a_refresh_token_ends_its_access_tokens() {
+    let profile = test_profile();
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_client(test_client())
+            .with_profile(profile.clone()),
+    );
+
+    // The grant to revoke: issued, then rotated once.
+    let code = authorize_code(&svc, &profile).await;
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .unwrap()
+        .into_inner();
+    let predecessor = issued.refresh_token.unwrap();
+    let rotated = svc
+        .auth
+        .o_auth2_token(refresh_request(&svc, &predecessor))
+        .await
+        .unwrap()
+        .into_inner();
+    let current = rotated.refresh_token.unwrap();
+
+    // An independent grant of the same client.
+    let other_code = authorize_code(&svc, &profile).await;
+    let other = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &other_code))
+        .await
+        .unwrap()
+        .into_inner();
+    let other_refresh = other.refresh_token.unwrap();
+
+    use sid_plugin::WorkStore as _;
+    // The application session each grant is, and the logout it would owe.
+    let session_of = |token: &str| {
+        let hash = sid_authn::oauth2::OAuth2Server::hash_token(token);
+        svc.mock_storage
+            .inner
+            .lock()
+            .unwrap()
+            .refresh_tokens_by_hash[&hash]
+            .session_id
+    };
+    let revoked_session = svc
+        .storage
+        .get_session(session_of(&current))
+        .await
+        .unwrap()
+        .expect("the grant's session");
+    let other_session = svc
+        .storage
+        .get_session(session_of(&other_refresh))
+        .await
+        .unwrap()
+        .expect("the other grant's session");
+    let owed = |session: &Session| {
+        sid_core::models::LogoutDelivery::for_ended_session(session)
+            .expect("a session of a client owes a logout")
+            .work()
+            .id
+    };
+
+    svc.auth
+        .o_auth2_revoke(revoke_request(&svc, &current))
+        .await
+        .expect("revocation");
+
+    assert!(
+        svc.storage
+            .get_session(revoked_session.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the revoked grant's session survived"
+    );
+    assert!(
+        svc.mock_storage
+            .get_work(owed(&revoked_session))
+            .await
+            .unwrap()
+            .is_some(),
+        "the ended grant's relying party was not owed a logout"
+    );
+
+    assert!(
+        !common::token_active(&svc, &issued.access_token).await,
+        "the grant's first access token still active after revocation"
+    );
+    assert!(
+        !common::token_active(&svc, &rotated.access_token).await,
+        "the grant's current access token still active after revocation"
+    );
+    for (name, token) in [("current", &current), ("predecessor", &predecessor)] {
+        let err = svc
+            .auth
+            .o_auth2_token(refresh_request(&svc, token))
+            .await
+            .expect_err("a revoked grant renews nothing");
+        assert_eq!(
+            oauth_error(&err).as_deref(),
+            Some("invalid_grant"),
+            "{name}"
+        );
+    }
+
+    // A lost response: the client asks again, with the same answer.
+    svc.auth
+        .o_auth2_revoke(revoke_request(&svc, &current))
+        .await
+        .expect("a repeated revocation");
+
+    // The other grant is neither ended nor owed a logout by either request;
+    // the ended one owes the single logout its session's end recorded, whose
+    // identity the session fixes, so a repeat cannot owe a second.
+    assert!(
+        svc.storage
+            .get_session(other_session.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "an independent grant's session ended with the revoked one"
+    );
+    assert!(
+        svc.mock_storage
+            .get_work(owed(&other_session))
+            .await
+            .unwrap()
+            .is_none(),
+        "an independent grant was owed a logout"
+    );
+    assert!(
+        common::token_active(&svc, &other.access_token).await,
+        "an independent grant's access token ended with the revoked one"
+    );
+    svc.auth
+        .o_auth2_token(refresh_request(&svc, &other_refresh))
+        .await
+        .expect("an independent grant still renews");
+}
+
 /// The internal id of a refresh token is not the token: sending it revokes
 /// nothing, so an id seen in an audit trail cannot end someone's session.
 #[tokio::test]

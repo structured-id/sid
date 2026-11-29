@@ -691,6 +691,29 @@ impl OAuth {
             .map_err(|e| internal("revoke a compromised session", e))
     }
 
+    /// End the application grant whose refresh token its client revoked
+    /// (RFC 7009 §2.1): the grant's session with its access and refresh
+    /// tokens, and what that session owes its relying party. The sign-in
+    /// session it was created from and other grants are left as they are. A
+    /// grant already ended (a repeated revocation) ends nothing further.
+    async fn end_revoked_grant(
+        &self,
+        session_id: SessionId,
+        client_id: &str,
+    ) -> Result<(), OAuthError> {
+        self.cascade
+            .revoke_session(
+                session_id,
+                // Asked for by the grant's own client, not a sign of replay.
+                RevocationReason::UserRequested,
+                client_id,
+                "token.revoke",
+            )
+            .await
+            .map(drop)
+            .map_err(|e| internal("end a revoked grant", e))
+    }
+
     /// Enforce a machine user's restrictions (IP allowlist and rate limit)
     /// after it authenticated, before anything is issued.
     async fn enforce_machine_restrictions(
