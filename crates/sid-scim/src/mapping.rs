@@ -249,7 +249,10 @@ pub fn phone_digits(value: &str) -> Result<u64, MappingError> {
 }
 
 /// The login made of a SCIM phone number: of the number as spelled, never
-/// of its extension, which names no account.
+/// of its extension, which names no account. The login's value therefore
+/// differs from the value the number is served as whenever that carries an
+/// extension or the canonical spelling: whoever removes a phone finds its
+/// login by the number ([`phone_digits`]), not by comparing the two texts.
 pub fn phone_login(profile_id: ProfileId, value: &str, primary: bool) -> Principal {
     let number =
         sid_core::models::profile_phone::spelled_phone(value).map_or(value, |phone| phone.number);
