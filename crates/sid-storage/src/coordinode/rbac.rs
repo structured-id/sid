@@ -500,6 +500,27 @@ pub(super) fn add_member(
     settle_member(tx, m.group_id, m.profile_id, m.added_at)
 }
 
+/// The accounts `source` assigned to `group_id`, read in `tx` under the
+/// group's turn: a change of the group's membership committed before this
+/// reading or waits for this write.
+pub(super) fn origin_members(
+    tx: &Statements<'_>,
+    group_id: GroupId,
+    source: Option<sid_core::models::ProvisioningConnectorId>,
+) -> SidResult<Vec<ProfileId>> {
+    take_turn(tx, "SidGroup", "id", bin(group_id.as_bytes()))?;
+    tx.run(
+        "MATCH (o:SidGroupOrigin) WHERE o.group_id = $group AND o.connector_id = $connector
+         RETURN o.profile_id AS profile_id",
+        Params::default()
+            .with("group", bin(group_id.as_bytes()))
+            .with("connector", bin(&origin(source))),
+    )?
+    .iter()
+    .map(|row| id(row, "profile_id", ProfileId::from_slice))
+    .collect()
+}
+
 /// Withdraw the assignment of `profile` to `group_id` made by `source` in
 /// `tx` and settle the membership: another origin's assignment keeps it.
 pub(super) fn remove_member(

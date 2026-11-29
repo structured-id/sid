@@ -1744,6 +1744,75 @@ async fn test_group_replacement_sets_the_callers_members() {
     assert_eq!(missing.code(), tonic::Code::NotFound);
 }
 
+/// Two replacements of a group's members by one connector at once leave one
+/// of the two lists, whichever committed last, never their union: a
+/// replacement states the connector's whole set, so what it does not list is
+/// withdrawn against the assignments its own write finds.
+/// Bug prevented: each request read the assignments before its write and
+/// withdrew against that reading, so two replacements that both read an
+/// empty group left both members assigned.
+#[tokio::test]
+async fn test_concurrent_group_replacements_leave_one_of_them() {
+    let (service, _, _, _) = setup_directory().await;
+    let user = async || {
+        service
+            .create_user(provisioned(create_user_request(&unique_username())))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    let (first, second) = (user().await, user().await);
+    let group = service
+        .create_group(provisioned(proto::ScimCreateGroupRequest {
+            display_name: format!("Raced_{}", Uuid::now_v7().simple()),
+            members: Vec::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let replace = |ids: &[&str]| proto::ScimReplaceGroupRequest {
+        id: group.id.clone(),
+        display_name: group.display_name.clone(),
+        members: Some(proto::ScimGroupMembers {
+            values: ids
+                .iter()
+                .map(|id| proto::ScimMemberRef {
+                    value: (*id).into(),
+                    display: String::new(),
+                })
+                .collect(),
+        }),
+    };
+    for round in 0..8 {
+        let (a, b) = tokio::join!(
+            service.replace_group(provisioned(replace(&[&first.id]))),
+            service.replace_group(provisioned(replace(&[&second.id]))),
+        );
+        a.expect("a replacement");
+        b.expect("the other replacement");
+        let held: Vec<String> = service
+            .get_group(provisioned(proto::ScimGetGroupRequest {
+                id: group.id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .members
+            .into_iter()
+            .map(|m| m.value)
+            .collect();
+        assert!(
+            held == [first.id.clone()] || held == [second.id.clone()],
+            "round {round}: two replacements left {held:?}"
+        );
+        // The next round starts from an empty group again.
+        service
+            .replace_group(provisioned(replace(&[])))
+            .await
+            .unwrap();
+    }
+}
+
 /// Regression: a client that deletes a user and then removes it from its
 /// groups was refused, with every other change of that PATCH: a member was
 /// accepted only while its resource was live. A removal names a deleted

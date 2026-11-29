@@ -427,6 +427,11 @@ pub struct DirectoryGroupWrite {
     /// it stands; a connector's stands while its resource is live and
     /// active. Removing touches this origin's assignment only.
     pub source: Option<super::ProvisioningConnectorId>,
+    /// The members added are the whole of this origin's assignments to the
+    /// group: every other assignment of the origin there is withdrawn in
+    /// the same write, against the assignments that write finds. Two
+    /// replacements at once leave one of their sets, never the union.
+    pub replaces_members: bool,
 }
 
 impl DirectoryGroupWrite {
@@ -438,7 +443,25 @@ impl DirectoryGroupWrite {
             add_members: Vec::new(),
             remove_members: Vec::new(),
             source: None,
+            replaces_members: false,
         }
+    }
+
+    /// The accounts this write withdraws of `held`, the origin's assignments
+    /// to the group as the write finds them: those it names, and for a
+    /// replacement those it does not add. In account order, so every write
+    /// takes its memberships in one order.
+    pub fn withdrawn(&self, held: &[ProfileId]) -> Vec<ProfileId> {
+        let mut withdrawn = self.remove_members.clone();
+        if self.replaces_members {
+            withdrawn.extend(
+                held.iter()
+                    .filter(|account| !self.add_members.iter().any(|m| m.profile_id == **account)),
+            );
+        }
+        withdrawn.sort();
+        withdrawn.dedup();
+        withdrawn
     }
 
     /// The same write, its members being the assignments of `connector`.

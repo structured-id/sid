@@ -203,11 +203,14 @@ macro_rules! __storage_conformance {
                 test_directory_comparison_semantics
                 test_directory_folds_unicode_case
                 test_directory_users_carry_their_attributes
+                test_directory_phone_filter_follows_the_served_numbers
                 test_directory_omits_retired_profiles
                 test_directory_active_follows_use
                 test_directory_relationship_activity
                 test_directory_relationship_activity_is_its_own
                 test_directory_membership_follows_its_grounds
+                test_directory_group_replacement_is_the_origins_whole_set
+                test_directory_management_and_a_write_at_once_both_settle
                 test_directory_membership_settles_under_races
                 test_directory_resource_assigned_with_the_account
                 test_directory_resource_deletion

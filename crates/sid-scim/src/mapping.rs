@@ -242,13 +242,8 @@ pub fn phone_contact(
 /// `)`, and spaces as written by directories) are dropped; anything else
 /// that is not a digit makes the value unreadable.
 pub fn phone_digits(value: &str) -> Result<u64, MappingError> {
-    let number = value.strip_prefix("tel:").unwrap_or(value);
-    let cleaned: String = number
-        .chars()
-        .filter(|c| !matches!(c, '-' | '.' | '(' | ')' | ' '))
-        .collect();
-    sid_core::models::registration::parse_e164(&cleaned)
-        .map_err(|_| MappingError::InvalidPhone(value.to_string()))
+    sid_core::models::profile_phone::spelled_number(value)
+        .ok_or_else(|| MappingError::InvalidPhone(value.to_string()))
 }
 
 /// Where and for whom a user resource is rendered: the organization domain
@@ -332,16 +327,10 @@ pub fn sid_to_scim_user(
     // served in the spelling the directory gave it.
     user.phone_numbers = phones
         .iter()
-        .map(|contact| {
-            let given = principals.iter().find(|p| {
-                p.principal_type == PrincipalType::Phone
-                    && phone_digits(&p.value).is_ok_and(|digits| digits == contact.e164)
-            });
-            proto::ScimPhoneNumber {
-                value: given.map_or_else(|| contact.formatted_e164(), |p| p.value.clone()),
-                r#type: phone_type(&contact.label).into(),
-                primary: contact.is_primary,
-            }
+        .map(|contact| proto::ScimPhoneNumber {
+            value: contact.served(principals),
+            r#type: phone_type(&contact.label).into(),
+            primary: contact.is_primary,
         })
         .collect();
     user.emails = emails

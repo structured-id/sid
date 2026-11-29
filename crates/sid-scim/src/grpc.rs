@@ -1441,9 +1441,9 @@ impl ScimService for ScimServiceImpl {
                 .remove_members
                 .push(self.member(member_id, true).await?);
         }
-        if patch_result.replaces_members {
-            self.withdraw_unlisted(&caller, &mut write).await?;
-        }
+        // A replacement states the caller's whole set: what it does not list
+        // is withdrawn by the write itself, against the assignments it finds.
+        write.replaces_members = patch_result.replaces_members;
         let accounts = |ids: &[ProfileId]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
         let added: Vec<ProfileId> = write.add_members.iter().map(|m| m.profile_id).collect();
         let event = Event::new("sid-scim", event_types::SCIM_GROUP_UPDATED)
@@ -1452,6 +1452,7 @@ impl ScimService for ScimServiceImpl {
                 "group_id": group_id_str,
                 "add_members": accounts(&added),
                 "remove_members": accounts(&write.remove_members),
+                "replaces_members": write.replaces_members,
                 "display_name_changed": patch_result.display_name.is_some(),
             }));
         self.storage
@@ -1510,7 +1511,9 @@ impl ScimService for ScimServiceImpl {
                     write.add_members.push(GroupMember::new(group.id, account));
                 }
             }
-            self.withdraw_unlisted(&caller, &mut write).await?;
+            // The list is the caller's whole set: the write withdraws what
+            // it does not list, against the assignments it finds.
+            write.replaces_members = true;
         }
         let accounts = |ids: &[ProfileId]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
         let added: Vec<ProfileId> = write.add_members.iter().map(|m| m.profile_id).collect();
@@ -1520,6 +1523,7 @@ impl ScimService for ScimServiceImpl {
                 "group_id": group_id_str,
                 "add_members": accounts(&added),
                 "remove_members": accounts(&write.remove_members),
+                "replaces_members": write.replaces_members,
                 "display_name_changed": renamed,
             }));
         self.storage
@@ -1729,32 +1733,6 @@ impl ScimServiceImpl {
             }
         }
         Ok(refs)
-    }
-
-    /// Make the members `write` adds the whole of `caller`'s own
-    /// assignments to its group: every other assignment the caller holds
-    /// there is withdrawn. Another source's and local ones are not read.
-    async fn withdraw_unlisted(
-        &self,
-        caller: &ConnectorCaller,
-        write: &mut DirectoryGroupWrite,
-    ) -> Result<(), Status> {
-        let held = self
-            .storage
-            .list_group_assignments(AssignmentsOf::Group(write.group.id))
-            .await
-            .map_err(storage_failure)?;
-        for assignment in held
-            .iter()
-            .filter(|a| a.source == Some(caller.connector.id))
-        {
-            let account = assignment.member.profile_id;
-            let listed = write.add_members.iter().any(|m| m.profile_id == account);
-            if !listed && !write.remove_members.contains(&account) {
-                write.remove_members.push(account);
-            }
-        }
-        Ok(())
     }
 
     /// The members `caller` itself assigned to a group, as the directory

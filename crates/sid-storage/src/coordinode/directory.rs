@@ -760,10 +760,10 @@ fn query_directory(tx: &Statements<'_>, query: &DirectoryQuery) -> SidResult<Dir
                         .map(str::to_owned)
                 })
                 .collect(),
-            phones: principals
+            // The numbers served: the contacts (`ProfilePhone::served`).
+            phones: super::profile::phones_of(tx, profile.id)?
                 .iter()
-                .filter(|p| p.principal_type == PrincipalType::Phone)
-                .map(|p| p.value.clone())
+                .map(|contact| contact.served(&principals))
                 .collect(),
             emails: super::profile::emails_of(tx, profile.id)?
                 .into_iter()
@@ -908,8 +908,15 @@ fn write_group(tx: &Statements<'_>, write: &DirectoryGroupWrite) -> SidResult<()
             }
         }
     }
-    for profile in &write.remove_members {
-        super::rbac::remove_member(tx, group_id, *profile, write.source)?;
+    // A replacement reads the origin's assignments inside its write, under
+    // the group's turn.
+    let held = if write.replaces_members {
+        super::rbac::origin_members(tx, group_id, write.source)?
+    } else {
+        Vec::new()
+    };
+    for profile in write.withdrawn(&held) {
+        super::rbac::remove_member(tx, group_id, profile, write.source)?;
     }
     for member in &write.add_members {
         if member.group_id != group_id {

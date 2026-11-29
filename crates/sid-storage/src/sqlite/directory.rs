@@ -1139,8 +1139,22 @@ impl SqliteBackend {
                 }
             }
         }
-        for profile_id in &write.remove_members {
-            remove_member(&mut tx, group_id, *profile_id, write.source).await?;
+        // A replacement reads the origin's assignments inside its write.
+        let held: Vec<ProfileId> = if write.replaces_members {
+            sqlx::query_scalar(
+                "SELECT profile_id FROM group_member_origins
+                 WHERE group_id = ? AND connector_id = ?",
+            )
+            .bind(group_id)
+            .bind(origin(write.source))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage("assignments of a group's origin"))?
+        } else {
+            Vec::new()
+        };
+        for profile_id in write.withdrawn(&held) {
+            remove_member(&mut tx, group_id, profile_id, write.source).await?;
         }
         for member in &write.add_members {
             if member.group_id != group_id {

@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::ProfileId;
+use super::{Principal, PrincipalType, ProfileId};
 
 /// Unique identifier for a profile phone entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -121,6 +121,38 @@ impl ProfilePhone {
             None => format!("+{}", self.e164),
         }
     }
+
+    /// The number as a directory serves it and a directory filter compares
+    /// it: in the spelling of the phone login made of it among `principals`,
+    /// the account's own; a number no login is made of as
+    /// [`formatted_e164`](Self::formatted_e164). Of several logins made of
+    /// the one number, the first spelling in code point order, so every
+    /// reader names the same. The SQL directory query states the same rule
+    /// (`sid-storage`, `directory_query`), held to this one by the directory
+    /// query conformance scenarios.
+    pub fn served<'a>(&self, principals: impl IntoIterator<Item = &'a Principal>) -> String {
+        principals
+            .into_iter()
+            .filter(|p| {
+                p.principal_type == PrincipalType::Phone
+                    && spelled_number(&p.value) == Some(self.e164)
+            })
+            .map(|p| p.value.as_str())
+            .min()
+            .map_or_else(|| self.formatted_e164(), str::to_owned)
+    }
+}
+
+/// The number a spelling names, as a directory gives it: an optional `tel:`,
+/// then the number with its separators (`-`, `.`, brackets, spaces). `None`
+/// when it names no number.
+pub fn spelled_number(value: &str) -> Option<u64> {
+    let number = value.strip_prefix("tel:").unwrap_or(value);
+    let cleaned: String = number
+        .chars()
+        .filter(|c| !matches!(c, '-' | '.' | '(' | ')' | ' '))
+        .collect();
+    super::registration::parse_e164(&cleaned).ok()
 }
 
 /// Predefined phone label types (matches SCIM `type` + vCard `TYPE` + Apple Contacts).

@@ -482,6 +482,95 @@ pub async fn test_directory_users_carry_their_attributes(backend: &dyn StorageBa
     );
 }
 
+/// A phone contact of `profile` holding `number`.
+fn phone_of(profile: &Profile, number: u64) -> sid_core::models::profile_phone::ProfilePhone {
+    let now = Timestamp::now();
+    sid_core::models::profile_phone::ProfilePhone {
+        id: sid_core::models::profile_phone::ProfilePhoneId::new(),
+        profile_id: profile.id,
+        e164: number,
+        extension: None,
+        label: sid_core::models::profile_phone::PhoneLabel::Mobile,
+        custom_label: None,
+        is_primary: true,
+        can_receive_sms: true,
+        can_receive_fax: false,
+        can_receive_voice: true,
+        verified: false,
+        verified_at: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// A phone filter compares the numbers the directory serves: a user's phone
+/// contacts, a number a login is made of in the spelling that login was
+/// given, any other as `+` and its digits
+/// (`ProfilePhone::served`). A number held as a contact only is found, a
+/// user without a phone is not, and a number served in a given spelling is
+/// compared in that spelling.
+/// Bug prevented: the filter read phone logins only, so a user whose
+/// response carried a contact-only number matched no phone filter, `pr`
+/// included.
+pub async fn test_directory_phone_filter_follows_the_served_numbers(backend: &dyn StorageBackend) {
+    let domain = domain();
+    // Numbers of this run only.
+    let base = 10_000_000_000 + u64::from(uuid::Uuid::now_v7().as_fields().0) * 2;
+    let (spelled, contact_only) = (base, base + 1);
+
+    // A number a login is made of, in the spelling the directory gave.
+    let erin = add_user(backend, &domain, "erin", &[], &[]).await;
+    let digits = spelled.to_string();
+    let spelling = format!("+{} ({}) {}", &digits[..1], &digits[1..4], &digits[4..]);
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Update, erin.clone());
+    write.bind.push(Principal::new(
+        erin.id,
+        PrincipalType::Phone,
+        spelling.clone(),
+    ));
+    write.add_phones.push(phone_of(&erin, spelled));
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+
+    // A number held as a contact only.
+    let frank = add_user(backend, &domain, "frank", &[], &[]).await;
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Update, frank.clone());
+    write.add_phones.push(phone_of(&frank, contact_only));
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+
+    add_user(backend, &domain, "gina", &[], &[]).await;
+
+    let found = async |filter: F| names(backend, &query(&domain, filter, 0, 10)).await.1;
+    assert_eq!(found(F::Present(Attr::Phone)).await, vec!["erin", "frank"]);
+    assert_eq!(
+        found(compare(Attr::Phone, Op::Eq, &format!("+{contact_only}"))).await,
+        vec!["frank"]
+    );
+    assert_eq!(
+        found(compare(
+            Attr::Phone,
+            Op::EndsWith,
+            &contact_only.to_string()
+        ))
+        .await,
+        vec!["frank"]
+    );
+    assert_eq!(
+        found(compare(Attr::Phone, Op::Eq, &spelling)).await,
+        vec!["erin"]
+    );
+    // Served in the spelling given, not as its digits.
+    assert_eq!(
+        found(compare(Attr::Phone, Op::Eq, &format!("+{spelled}"))).await,
+        Vec::<String>::new()
+    );
+}
+
 /// `active` tells whether the account can be used: an account in use or
 /// provisioned is active; a suspended one, one under a hold and one being
 /// closed are not, whichever of them a deactivation found it in.
@@ -669,6 +758,123 @@ pub async fn test_directory_relationship_activity_is_its_own(backend: &dyn Stora
     // The relationship is ended while the account is in use.
     write(ProfileStatus::Active, Some(false)).await;
     assert!(!shown().await);
+}
+
+/// A replacement of a group's members states the whole set of its origin:
+/// what it does not add is withdrawn by the same write, against the
+/// assignments that write finds, and another origin's assignments are not
+/// its to withdraw. Two replacements at once leave one of their sets.
+/// Bug prevented: the withdrawals were computed from a reading made before
+/// the write, so two replacements that read the same assignments left the
+/// union of their sets.
+pub async fn test_directory_group_replacement_is_the_origins_whole_set(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::{AssignmentsOf, DirectoryGroupWrite, Group, GroupMember, ProjectId};
+    backend.ensure_system_project(test_audit()).await.unwrap();
+    let mut accounts = Vec::new();
+    for _ in 0..3 {
+        let mut account = Profile::new(None::<String>);
+        account.status = ProfileStatus::Active;
+        backend
+            .create_profile(&account, test_audit())
+            .await
+            .unwrap();
+        accounts.push(account.id);
+    }
+    let (a, b, c) = (accounts[0], accounts[1], accounts[2]);
+    let source = add_source(backend).await;
+    let group = Group::new(
+        ProjectId::SYSTEM,
+        format!("replaced_{}", uuid::Uuid::now_v7().simple()),
+    );
+    backend
+        .write_directory_group(
+            &DirectoryGroupWrite::new(DirectoryWriteMode::Create, group.clone()),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let write = |origin: Option<ProvisioningConnectorId>, members: &[_], replaces: bool| {
+        let mut write = DirectoryGroupWrite::new(DirectoryWriteMode::Update, group.clone());
+        write.source = origin;
+        write.replaces_members = replaces;
+        write.add_members = members
+            .iter()
+            .map(|account| GroupMember::new(group.id, *account))
+            .collect();
+        write
+    };
+    let held = async |origin: Option<ProvisioningConnectorId>| {
+        let mut of_origin: Vec<_> = backend
+            .list_group_assignments(AssignmentsOf::Group(group.id))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|assignment| assignment.source == origin)
+            .map(|assignment| assignment.member.profile_id)
+            .collect();
+        of_origin.sort();
+        of_origin
+    };
+    let sorted = |mut accounts: Vec<_>| {
+        accounts.sort();
+        accounts
+    };
+
+    // The source assigns one member; the local replacements are not its.
+    backend
+        .write_directory_group(&write(Some(source), &[c], false), test_audit())
+        .await
+        .unwrap();
+    backend
+        .write_directory_group(&write(None, &[a, b], true), test_audit())
+        .await
+        .unwrap();
+    assert_eq!(held(None).await, sorted(vec![a, b]));
+    backend
+        .write_directory_group(&write(None, &[b], true), test_audit())
+        .await
+        .unwrap();
+    assert_eq!(held(None).await, vec![b]);
+    assert_eq!(
+        held(Some(source)).await,
+        vec![c],
+        "a replacement withdrew another origin's assignment"
+    );
+    // Adding without replacing withdraws nothing.
+    backend
+        .write_directory_group(&write(None, &[a], false), test_audit())
+        .await
+        .unwrap();
+    assert_eq!(held(None).await, sorted(vec![a, b]));
+    // An empty replacement clears the origin's assignments only.
+    backend
+        .write_directory_group(&write(None, &[], true), test_audit())
+        .await
+        .unwrap();
+    assert!(held(None).await.is_empty());
+    assert_eq!(held(Some(source)).await, vec![c]);
+
+    // Two replacements at once: one of the two sets, never both.
+    for round in 0..4 {
+        let (only_a, only_b) = (write(None, &[a], true), write(None, &[b], true));
+        let (first, second) = tokio::join!(
+            backend.write_directory_group(&only_a, test_audit()),
+            backend.write_directory_group(&only_b, test_audit()),
+        );
+        first.expect("a replacement");
+        second.expect("the other replacement");
+        let left = held(None).await;
+        assert!(
+            left == vec![a] || left == vec![b],
+            "round {round}: two replacements left {left:?}"
+        );
+        backend
+            .write_directory_group(&write(None, &[], true), test_audit())
+            .await
+            .unwrap();
+    }
 }
 
 /// A member belongs to a group while any assignment of it stands. Each
@@ -1806,6 +2012,74 @@ pub async fn test_directory_management_change_fences_a_write(backend: &dyn Stora
         .write_directory_user(&write("Current", &stored), fenced(current.revision))
         .await
         .expect("a write at the current revision commits");
+}
+
+/// A change of what a connector manages and that connector's own write of
+/// the same user, made at once, both settle: each either commits or is
+/// refused by its own rule (a stale command, a fenced write). Neither fails
+/// as a storage fault, whichever takes the user and the connector first.
+/// Bug prevented: the management command held the connector and waited for
+/// the user while the write held the user and waited for the connector, so
+/// the database ended one of them as a deadlock.
+pub async fn test_directory_management_and_a_write_at_once_both_settle(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::{
+        ActorFence, ConnectorCredentialKind, DirectoryRight as R, ManagementOutcome,
+        ProvisioningCredential,
+    };
+    let domain = domain();
+    let a = add_source(backend).await;
+    let credential =
+        ProvisioningCredential::new(a, ConnectorCredentialKind::ScimBearer, "e".repeat(64));
+    assert!(
+        backend
+            .add_provisioning_credential(&credential, test_audit())
+            .await
+            .unwrap()
+    );
+    let user = try_add_user(backend, &domain, "contended", &[], &[], Some((a, None)))
+        .await
+        .unwrap();
+    let resource = resource_of(backend, &user).await.id;
+
+    for round in 0..24 {
+        let revision = connector(backend, a).await.revision;
+        let stored = backend.get_profile(user.id).await.unwrap().unwrap();
+        // The write changes the relationship's activity, so it takes the
+        // user for itself; the command assigns or withdraws the user.
+        let mut write =
+            DirectoryUserWrite::new(DirectoryWriteMode::Update, stored).through(resource);
+        write.resource_active = Some(round % 2 == 1);
+        let rights = if round % 2 == 0 {
+            DirectoryRights::NONE.with(R::Title)
+        } else {
+            DirectoryRights::NONE
+        };
+        let fenced = test_audit().fenced_by(ActorFence::Connector {
+            connector: a,
+            revision,
+            credential: credential.id,
+        });
+        let (managed, written) = tokio::join!(
+            backend.manage_directory_user(a, revision, resource, rights, test_audit()),
+            backend.write_directory_user(&write, fenced),
+        );
+        assert!(
+            matches!(
+                managed,
+                Ok(ManagementOutcome::Applied
+                    | ManagementOutcome::Stale
+                    | ManagementOutcome::NothingToWithdraw)
+            ),
+            "round {round}: the command ended as {managed:?}"
+        );
+        assert!(
+            matches!(written, Ok(_) | Err(sid_core::Error::Fenced(_))),
+            "round {round}: the write ended as {:?}",
+            written.err()
+        );
+    }
 }
 
 /// Closed and purged profiles are retired records, not directory users.

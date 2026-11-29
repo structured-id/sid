@@ -418,7 +418,30 @@ impl Writer {
                 "e.profile_id",
                 "e.email".into(),
             ),
-            Attr::Phone => (bound("phone"), "pb.profile_id", "pr.value".into()),
+            // The numbers served (`ProfilePhone::served`): each phone
+            // contact, in the spelling of the phone login made of it, else
+            // `+` and its digits with the extension. `spelled_number` in SQL:
+            // an optional `tel:`, the separators dropped, the leading `+`
+            // dropped, compared with the contact's digits as text.
+            Attr::Phone => {
+                const DIGITS: &str = "ltrim(replace(replace(replace(replace(replace(\
+                     CASE WHEN substr(pr.value, 1, 4) = 'tel:' THEN substr(pr.value, 5) \
+                     ELSE pr.value END, '-', ''), '.', ''), '(', ''), ')', ''), ' ', ''), '+')";
+                (
+                    format!(
+                        "(SELECT ph.profile_id AS profile_id, coalesce(\
+                         (SELECT min(pr.value) FROM principals pr \
+                          JOIN principal_bindings pb ON pb.principal_id = pr.id \
+                          WHERE pb.profile_id = ph.profile_id AND pr.principal_type = 'phone' \
+                          AND {DIGITS} = CAST(ph.e164 AS TEXT)), \
+                         '+' || CAST(ph.e164 AS TEXT) \
+                         || coalesce(';ext=' || CAST(ph.extension AS TEXT), '')) AS number \
+                         FROM profile_phones ph) pv WHERE TRUE"
+                    ),
+                    "pv.profile_id",
+                    "pv.number".into(),
+                )
+            }
             Attr::UserName => {
                 // A corporate login is `{userName}#{domain}`: only logins of
                 // this domain carry a userName, the suffix stripped.

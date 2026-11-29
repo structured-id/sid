@@ -1262,8 +1262,21 @@ impl PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<ManagementOutcome> {
         let mut tx = self.pool.begin().await.map_err(storage("begin"))?;
+        // The user's resource first, the connector second: the order a
+        // connector's own write of the user takes them in (its resource at
+        // the start, the connector's fence at its commit), so the two wait
+        // for each other in turn instead of across.
+        let live = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM directory_users WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(resource.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage("directory resource"))?
+        .is_some();
         // The connector's row is held at the revision the command names: a
-        // command based on an older one changes nothing.
+        // command based on an older one changes nothing, whatever the
+        // resource is.
         let current = sqlx::query_scalar::<_, i32>(
             "SELECT 1 FROM provisioning_connectors WHERE id = $1 AND revision = $2 FOR UPDATE",
         )
@@ -1276,14 +1289,6 @@ impl PostgresBackend {
         if !current {
             return Ok(ManagementOutcome::Stale);
         }
-        let live = sqlx::query_scalar::<_, i32>(
-            "SELECT 1 FROM directory_users WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
-        )
-        .bind(resource.0)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage("directory resource"))?
-        .is_some();
         if !live {
             return Err(SidError::NotFound(format!("directory user {resource}")));
         }
@@ -1337,8 +1342,24 @@ impl PostgresBackend {
                 }
             }
         }
-        for profile_id in &write.remove_members {
-            remove_member(&mut tx, group_id, *profile_id, write.source).await?;
+        // A replacement reads the origin's assignments here, after the
+        // group's row was taken above: another write of the group committed
+        // before this reading or waits for this one.
+        let held: Vec<ProfileId> = if write.replaces_members {
+            sqlx::query_scalar(
+                "SELECT profile_id FROM group_member_origins
+                 WHERE group_id = $1 AND connector_id = $2",
+            )
+            .bind(group_id)
+            .bind(origin(write.source))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage("assignments of a group's origin"))?
+        } else {
+            Vec::new()
+        };
+        for profile_id in write.withdrawn(&held) {
+            remove_member(&mut tx, group_id, profile_id, write.source).await?;
         }
         for member in &write.add_members {
             if member.group_id != group_id {
