@@ -348,10 +348,11 @@ pub struct Snapshot {
     /// centrally managed one never takes a local administrator claim again.
     pub bootstrap_policy: BootstrapPolicy,
 
-    /// The result of the installation's claim: the profile it made the
-    /// administrative account; `None` while it was never claimed. A claimed
-    /// installation offers no claim again, whoever administers it now.
-    pub administrative_work: Option<ProfileId>,
+    /// The account the installation prepared for its first administrator
+    /// and whether its claim was completed; `None` until one is prepared. A
+    /// claimed installation offers no claim again, whoever administers it
+    /// now, and a restored one keeps the prepared identifier.
+    pub administrative_work: Option<sid_core::models::AdministrativeWork>,
 
     /// The installation's login settings (which incoming external
     /// identities it admits), when an administrator set them.

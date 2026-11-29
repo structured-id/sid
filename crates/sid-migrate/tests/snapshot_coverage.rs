@@ -1181,7 +1181,13 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     // The result of a claim, as a restore records it: the table moves whole.
     assert!(
         source
-            .import_administrative_work(ProfileId::generate(), ctx())
+            .import_administrative_work(
+                sid_core::models::AdministrativeWork {
+                    profile: ProfileId::generate(),
+                    claimed: true,
+                },
+                ctx(),
+            )
             .await
             .unwrap()
     );

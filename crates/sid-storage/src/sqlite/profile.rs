@@ -25,32 +25,42 @@ use super::{
     parse_dt_opt, parsed_col, uuid_col,
 };
 
-/// The profile the installation's claim made its administrative account,
-/// read on `executor`; `None` while it was never claimed.
-async fn administrative_work<'e, E>(executor: E) -> SidResult<Option<ProfileId>>
+/// The installation's prepared administrative account and whether its claim
+/// was completed, read on `executor`; `None` until one is prepared.
+async fn administrative_work<'e, E>(
+    executor: E,
+) -> SidResult<Option<sid_core::models::AdministrativeWork>>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_scalar("SELECT administrative_work FROM installation_claim")
-        .fetch_optional(executor)
-        .await
-        .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
+    let row: Option<(ProfileId, bool)> = sqlx::query_as(
+        "SELECT administrative_work, claimed_at IS NOT NULL FROM installation_claim",
+    )
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
+    Ok(row.map(|(profile, claimed)| sid_core::models::AdministrativeWork { profile, claimed }))
 }
 
-/// Record `profile` as the result of the installation's claim on `conn`,
-/// inside the write transaction that consumed the claim.
-async fn record_installation_claim(
+/// Complete the claim of the prepared account `profile` on `conn`, inside
+/// the write transaction that consumed the claim. `false`, with nothing
+/// written, unless `profile` is the prepared account and its claim is still
+/// open.
+async fn complete_installation_claim(
     conn: &mut sqlx::SqliteConnection,
     profile: ProfileId,
-) -> SidResult<()> {
-    sqlx::query(
-        "INSERT INTO installation_claim (scope, administrative_work) VALUES ('installation', ?)",
+) -> SidResult<bool> {
+    let completed = sqlx::query(
+        "UPDATE installation_claim
+         SET claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE administrative_work = ? AND claimed_at IS NULL",
     )
     .bind(profile)
     .execute(conn)
     .await
-    .map_err(|e| SidError::Storage(format!("record the installation claim: {e}")))?;
-    Ok(())
+    .map_err(|e| SidError::Storage(format!("complete the installation claim: {e}")))?
+    .rows_affected();
+    Ok(completed == 1)
 }
 
 /// The stored enrollment policy, read on `conn`; the allowed domains are a
@@ -572,11 +582,11 @@ impl SqliteBackend {
                 .map_err(|e| SidError::Storage(format!("consume admin claim: {e}")))?
                 .rows_affected()
                 == 1;
-            // An installation claimed before stays claimed, whoever
+            // The claim enrolls the account the installation prepared and no
+            // other; an installation claimed before stays claimed, whoever
             // administers it now.
-            let closed = super::rbac::administrator_exists(&mut *tx, None).await?
-                || administrative_work(&mut *tx).await?.is_some();
-            if !consumed || closed {
+            let closed = super::rbac::administrator_exists(&mut *tx, None).await?;
+            if !consumed || closed || !complete_installation_claim(&mut tx, profile.id).await? {
                 return Err(SidError::InvalidState(
                     "the installation has no open administrator claim".into(),
                 ));
@@ -609,12 +619,18 @@ impl SqliteBackend {
             return Err(SidError::Conflict("principal already registered".into()));
         }
 
-        super::directory::insert_profile(&mut tx, profile).await?;
-        // The claim it consumed above makes the registrant the first
-        // administrator, in the same commit.
+        // The claim it consumed above completes the profile the installation
+        // prepared, and makes it the first administrator, in the same
+        // commit; any other registration creates its profile.
         if instance_claim.is_some() {
+            if !super::directory::update_profile(&mut tx, profile).await? {
+                return Err(SidError::InvalidState(
+                    "the installation has no open administrator claim".into(),
+                ));
+            }
             super::rbac::grant_installation_administrator(&mut tx, profile.id).await?;
-            record_installation_claim(&mut tx, profile.id).await?;
+        } else {
+            super::directory::insert_profile(&mut tx, profile).await?;
         }
 
         if let Some(email) = email {
@@ -1500,71 +1516,73 @@ impl SqliteBackend {
         Self::commit_mutation(tx, "installation:enrollment_policy", audit).await
     }
 
-    pub(crate) async fn claim_first_admin_impl(
+    pub(crate) async fn administrative_work_impl(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
-        audit: MutationContext,
-    ) -> SidResult<bool> {
-        let mut tx = self.begin_write().await?;
-        let consumed = sqlx::query(CONSUME_ADMIN_CLAIM_SQL)
-            .bind(sid_core::models::InstanceSecret::AdminClaim.as_str())
-            .bind(claim_sealed)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?
-            .rows_affected()
-            == 1;
-        if !consumed {
-            return Ok(false);
-        }
-        if super::rbac::administrator_exists(&mut *tx, None).await?
-            || administrative_work(&mut *tx).await?.is_some()
-        {
-            // A claim left beside an administrator, or in an installation
-            // claimed before, grants nothing: drop it.
-            tx.commit()
-                .await
-                .map_err(|e| SidError::Storage(e.to_string()))?;
-            return Ok(false);
-        }
-        let stored: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?)")
-                .bind(profile)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| SidError::Storage(format!("claiming profile: {e}")))?;
-        if !stored {
-            // Rolled back: the claim stays for a stored claimer.
-            return Ok(false);
-        }
-        super::rbac::grant_installation_administrator(&mut tx, profile).await?;
-        record_installation_claim(&mut tx, profile).await?;
-        Self::commit_mutation(tx, &format!("profile:{profile}"), audit).await?;
-        Ok(true)
+    ) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        administrative_work(&self.pool).await
     }
 
-    pub(crate) async fn administrative_work_impl(&self) -> SidResult<Option<ProfileId>> {
-        administrative_work(&self.pool).await
+    /// The PostgreSQL backend states the contract.
+    pub(crate) async fn prepare_administrative_work_impl(
+        &self,
+        candidate: &Profile,
+        audit: MutationContext,
+    ) -> SidResult<ProfileId> {
+        let mut tx = self.begin_write().await?;
+        if let Some(held) = administrative_work(&mut *tx).await? {
+            return Ok(held.profile);
+        }
+        let central: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bootstrap_policy)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("bootstrap policy: {e}")))?;
+        if central {
+            return Err(SidError::InvalidState(
+                "a centrally managed installation prepares no administrative account".into(),
+            ));
+        }
+        super::directory::insert_profile(&mut tx, candidate).await?;
+        sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work) VALUES ('installation', ?)",
+        )
+        .bind(candidate.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("prepare the administrative account: {e}")))?;
+        Self::commit_mutation(tx, "installation:claim", audit).await?;
+        Ok(candidate.id)
     }
 
     /// The PostgreSQL backend states the contract.
     pub(crate) async fn import_administrative_work_impl(
         &self,
-        profile: ProfileId,
+        work: sid_core::models::AdministrativeWork,
         audit: MutationContext,
     ) -> SidResult<bool> {
         let mut tx = self.begin_write().await?;
         match administrative_work(&mut *tx).await? {
-            Some(held) if held == profile => return Ok(false),
+            Some(held) if held == work => return Ok(false),
+            Some(held) if held.profile == work.profile && !held.claimed => {
+                complete_installation_claim(&mut tx, work.profile).await?;
+            }
             Some(_) => {
                 return Err(SidError::Conflict(
                     "the installation records another claim".into(),
                 ));
             }
-            None => {}
+            None => {
+                sqlx::query(
+                    "INSERT INTO installation_claim (scope, administrative_work, claimed_at)
+                     VALUES ('installation', ?,
+                             CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)",
+                )
+                .bind(work.profile)
+                .bind(work.claimed)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("import the installation claim: {e}")))?;
+            }
         }
-        record_installation_claim(&mut tx, profile).await?;
         Self::commit_mutation(tx, "installation:claim", audit).await?;
         Ok(true)
     }

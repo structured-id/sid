@@ -211,6 +211,37 @@ impl EmailRegistrations {
         invite_code: Option<&str>,
         enabled: bool,
     ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
+        Self::email_address(principal)?;
+        let pending = registration
+            .begin(principal, claim_token, invite_code, enabled)
+            .await?;
+        self.start_pending(registration, codes, pending, enabled)
+            .await
+    }
+
+    /// [`Self::start`] for the installation claim a signed-in `presenter`
+    /// makes ([`Registration::begin_claim`]): the same code session,
+    /// continued by the same steps, enrolling the installation's
+    /// administrative account.
+    pub async fn start_claim(
+        &self,
+        registration: &Registration,
+        codes: &OtpService,
+        principal: &str,
+        claim_token: &str,
+        presenter: sid_core::models::ProfileId,
+    ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
+        Self::email_address(principal)?;
+        let pending = registration
+            .begin_claim(principal, claim_token, presenter)
+            .await?;
+        // The claim admits it whatever the registration switch.
+        self.start_pending(registration, codes, pending, false)
+            .await
+    }
+
+    /// Refuse a `principal` no code can be sent to.
+    fn email_address(principal: &str) -> Result<(), EmailRegistrationError> {
         let handle = sid_authn::normalize::normalize_principal(principal).map_err(|e| {
             EmailRegistrationError::InvalidField {
                 field: "principal",
@@ -223,9 +254,16 @@ impl EmailRegistrations {
                 reason: "a code is sent to an email address".to_string(),
             });
         }
-        let pending = registration
-            .begin(principal, claim_token, invite_code, enabled)
-            .await?;
+        Ok(())
+    }
+
+    async fn start_pending(
+        &self,
+        registration: &Registration,
+        codes: &OtpService,
+        pending: PendingRegistration,
+        enabled: bool,
+    ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
         let PendingRegistration::NewAccount {
             value,
             email: Some(email),

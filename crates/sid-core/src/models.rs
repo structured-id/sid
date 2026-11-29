@@ -123,7 +123,7 @@ pub use authz::{
 };
 pub use backchannel_logout::{LOGOUT_DELIVERY_ATTEMPTS, LOGOUT_DELIVERY_KIND, LogoutDelivery};
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
-pub use bootstrap_policy::{BootstrapPolicy, CentralAdoption};
+pub use bootstrap_policy::{AdministrativeWork, BootstrapPolicy, CentralAdoption};
 pub use branding::{
     BackgroundConfig, BrandingAssets, BrandingConfig, BrandingConfigId, BrandingStatus,
     BrandingText, ButtonStyle, DarkModeConfig, DarkModeTokens, DesignTokens,

@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::test_support::key_manager;
-use sid_core::models::{Profile, Role, RoleAssignment, RoleAssignmentPrincipal};
+use sid_core::models::{
+    AdministrativeWork, NewRegistration, Profile, ProfileType, Role, RoleAssignment,
+    RoleAssignmentPrincipal, SignupIdentifier,
+};
 use sid_plugin::InstanceSecretStore;
 use sid_storage::sqlite::SqliteBackend;
 
@@ -52,41 +55,106 @@ async fn is_admin(storage: &SqliteBackend, id: ProfileId) -> bool {
         .unwrap()
 }
 
-/// A fresh instance opens one claim; every start sees the same token until
-/// it is claimed.
+/// The account the open claim enrolls.
+async fn target(storage: &SqliteBackend) -> ProfileId {
+    claim_target(storage)
+        .await
+        .unwrap()
+        .expect("an open claim has a prepared account")
+}
+
+/// Enroll the login `username` for the account `work` with the stored claim
+/// `sealed`, as a registration presenting the token commits it.
+async fn enroll(
+    storage: &SqliteBackend,
+    work: ProfileId,
+    username: &str,
+    sealed: Vec<u8>,
+) -> sid_core::Result<()> {
+    let mut profile = Profile::new(Some(username));
+    profile.id = work;
+    profile.profile_type = ProfileType::Corporate;
+    let registration = NewRegistration::new(profile, SignupIdentifier::Username(username), None)
+        .unwrap()
+        .claiming_instance(sealed);
+    storage
+        .register_profile(
+            &registration,
+            AuditEntry::system("profile.admin_claimed", work.to_string()).into(),
+        )
+        .await
+}
+
+/// Present `token` and enroll `username` for the prepared account.
+async fn claim(
+    storage: &SqliteBackend,
+    keys: &dyn KeyManager,
+    username: &str,
+    token: &SecretString,
+) -> Result<ProfileId, ClaimError> {
+    let Some(sealed) = verify(storage, keys, token).await? else {
+        return Err(ClaimError::NotOpen);
+    };
+    let work = target(storage).await;
+    match enroll(storage, work, username, sealed).await {
+        Ok(()) => Ok(work),
+        Err(sid_core::Error::InvalidState(_)) => Err(ClaimError::NotOpen),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A fresh instance opens one claim and prepares one account; every start
+/// sees the same token and the same account until it is claimed.
 #[tokio::test]
 async fn fresh_instance_keeps_one_claim_across_starts() {
     let (storage, keys) = (storage().await, key_manager());
     let first = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
+    let work = target(&storage).await;
     let again = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
     assert!(first.expose_secret().starts_with(TOKEN_PREFIX));
     assert_eq!(first.expose_secret(), again.expose_secret());
+    assert_eq!(target(&storage).await, work);
+    // Prepared empty: a stored Corporate Profile with no login and no right.
+    let empty = storage.get_profile(work).await.unwrap().unwrap();
+    assert_eq!(empty.username, None);
+    assert_eq!(empty.profile_type, ProfileType::Corporate);
+    assert!(!is_admin(&storage, work).await);
 }
 
-/// Presenting the token makes the caller administrator and closes the claim:
-/// the token grants nothing a second time and no new one is opened.
+/// Presenting the token enrolls the prepared account, makes it administrator
+/// and closes the claim: the token enrolls nothing a second time and no new
+/// one is opened.
 #[tokio::test]
 async fn claiming_makes_the_first_admin_once() {
     let (storage, keys) = (storage().await, key_manager());
     let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
-    let alice = profile(&storage, "alice").await;
-    let bob = profile(&storage, "bob").await;
+    let prepared = target(&storage).await;
 
-    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
-    assert!(is_admin(&storage, alice).await);
+    let work = claim(&storage, keys.as_ref(), "alice", &token)
+        .await
+        .unwrap();
+    assert_eq!(work, prepared);
+    assert!(is_admin(&storage, work).await);
+    assert_eq!(
+        storage.administrative_work().await.unwrap(),
+        Some(AdministrativeWork {
+            profile: prepared,
+            claimed: true
+        })
+    );
 
-    let err = claim(&storage, keys.as_ref(), bob, &token)
+    let err = claim(&storage, keys.as_ref(), "bob", &token)
         .await
         .unwrap_err();
     assert!(matches!(err, ClaimError::NotOpen));
-    assert!(!is_admin(&storage, bob).await);
+    assert!(claim_target(&storage).await.unwrap().is_none());
     assert!(open_claim(&storage, keys.as_ref()).await.unwrap().is_none());
 }
 
 /// A claimed installation stays claimed when its administrator is gone: the
-/// profile removed through the administrative path takes the last
+/// account removed through the administrative path takes the last
 /// assignment with it, and the installation still reads as claimed, opens
-/// no token and makes nobody administrator.
+/// no token and enrolls nobody.
 /// Bug prevented: the claim state derived from "an administrator exists",
 /// so deleting the only administrator reopened the installation to whoever
 /// read the next token.
@@ -94,12 +162,16 @@ async fn claiming_makes_the_first_admin_once() {
 async fn a_claimed_installation_stays_claimed_without_its_administrator() {
     let (storage, keys) = (storage().await, key_manager());
     let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
-    let alice = profile(&storage, "alice").await;
-    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
-    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+    let work = claim(&storage, keys.as_ref(), "alice", &token)
+        .await
+        .unwrap();
+    let claimed = Some(AdministrativeWork {
+        profile: work,
+        claimed: true,
+    });
 
     storage
-        .delete_profile(alice, AuditEntry::system("test", "delete").into())
+        .delete_profile(work, AuditEntry::system("test", "delete").into())
         .await
         .unwrap();
     assert!(!storage.admin_exists().await.unwrap());
@@ -114,27 +186,27 @@ async fn a_claimed_installation_stays_claimed_without_its_administrator() {
             .unwrap()
             .is_none()
     );
-    let bob = profile(&storage, "bob").await;
-    let err = claim(&storage, keys.as_ref(), bob, &token)
+    let err = claim(&storage, keys.as_ref(), "bob", &token)
         .await
         .unwrap_err();
     assert!(matches!(err, ClaimError::NotOpen));
-    assert!(!is_admin(&storage, bob).await);
-    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+    assert!(!storage.admin_exists().await.unwrap());
+    assert_eq!(storage.administrative_work().await.unwrap(), claimed);
 }
 
-/// The profile the claim was made for repeating it, as after a lost answer,
-/// is answered as before and nothing is granted again; anyone else is told
-/// the claim is not open. Assigning another administrator and revoking the
-/// first assignment leave the recorded account as it was.
+/// Assigning another administrator and revoking the first assignment leave
+/// the recorded account as it was.
 #[tokio::test]
-async fn a_repeated_claim_answers_its_result() {
+async fn role_changes_leave_the_recorded_account() {
     let (storage, keys) = (storage().await, key_manager());
     let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
-    let alice = profile(&storage, "alice").await;
-    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
-    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
-    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
+    let work = claim(&storage, keys.as_ref(), "alice", &token)
+        .await
+        .unwrap();
+    let claimed = Some(AdministrativeWork {
+        profile: work,
+        claimed: true,
+    });
 
     // The claim stored the administrator role; another profile is assigned it.
     let bob = profile(&storage, "bob").await;
@@ -150,7 +222,7 @@ async fn a_repeated_claim_answers_its_result() {
         .await
         .unwrap();
     let first = storage
-        .list_role_assignments_for_profile(alice)
+        .list_role_assignments_for_profile(work)
         .await
         .unwrap()
         .into_iter()
@@ -161,17 +233,10 @@ async fn a_repeated_claim_answers_its_result() {
         .delete_role_assignment(first, AuditEntry::system("test", "revoke").into())
         .await
         .unwrap();
-    assert!(!is_admin(&storage, alice).await);
+    assert!(!is_admin(&storage, work).await);
     assert!(is_admin(&storage, bob).await);
-    assert_eq!(storage.administrative_work().await.unwrap(), Some(alice));
-
-    // The repeat grants nothing: the revoked assignment is not restored.
-    claim(&storage, keys.as_ref(), alice, &token).await.unwrap();
-    assert!(!is_admin(&storage, alice).await);
-    let err = claim(&storage, keys.as_ref(), bob, &token)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, ClaimError::NotOpen));
+    assert_eq!(storage.administrative_work().await.unwrap(), claimed);
+    assert_eq!(state(&storage).await.unwrap(), ClaimState::Claimed);
 }
 
 /// A wrong token is refused and leaves the claim open.
@@ -179,15 +244,38 @@ async fn a_repeated_claim_answers_its_result() {
 async fn wrong_token_is_refused() {
     let (storage, keys) = (storage().await, key_manager());
     let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
-    let mallory = profile(&storage, "mallory").await;
 
     let guess = SecretString::from(format!("{TOKEN_PREFIX}guess"));
-    let err = claim(&storage, keys.as_ref(), mallory, &guess)
+    let err = claim(&storage, keys.as_ref(), "mallory", &guess)
         .await
         .unwrap_err();
     assert!(matches!(err, ClaimError::Mismatch));
-    assert!(!is_admin(&storage, mallory).await);
-    claim(&storage, keys.as_ref(), mallory, &token)
+    assert!(!storage.admin_exists().await.unwrap());
+    claim(&storage, keys.as_ref(), "mallory", &token)
+        .await
+        .unwrap();
+}
+
+/// The claim enrolls the prepared account only: its stored value presented
+/// for another account creates nothing and leaves the claim open.
+#[tokio::test]
+async fn the_claim_enrolls_no_other_account() {
+    let (storage, keys) = (storage().await, key_manager());
+    let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
+    let sealed = verify(&storage, keys.as_ref(), &token)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let other = ProfileId::generate();
+    let refused = enroll(&storage, other, "eve", sealed).await;
+    assert!(
+        matches!(refused, Err(sid_core::Error::InvalidState(_))),
+        "{refused:?}"
+    );
+    assert!(storage.get_profile(other).await.unwrap().is_none());
+    assert!(is_open(&storage).await.unwrap());
+    claim(&storage, keys.as_ref(), "owner", &token)
         .await
         .unwrap();
 }
@@ -208,42 +296,54 @@ async fn instance_with_admin_opens_no_claim() {
 }
 
 /// A claim left beside an administrator (opened by a replica that started
-/// just before the claim was taken) grants nothing and is removed.
+/// just before one was assigned) enrolls nothing.
 #[tokio::test]
 async fn claim_left_beside_an_admin_grants_nothing() {
     let (storage, keys) = (storage().await, key_manager());
     let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
+    let work = target(&storage).await;
+    let sealed = verify(&storage, keys.as_ref(), &token)
+        .await
+        .unwrap()
+        .unwrap();
     administrator(&storage, "root").await;
-    let eve = profile(&storage, "eve").await;
 
-    let err = claim(&storage, keys.as_ref(), eve, &token)
+    let err = claim(&storage, keys.as_ref(), "eve", &token)
         .await
         .unwrap_err();
     assert!(matches!(err, ClaimError::NotOpen));
-    assert!(!is_admin(&storage, eve).await);
+    // The stored value itself is refused by the commit too.
+    let refused = enroll(&storage, work, "eve", sealed).await;
     assert!(
-        storage
-            .get_instance_secret(InstanceSecret::AdminClaim)
-            .await
-            .unwrap()
-            .is_none()
+        matches!(refused, Err(sid_core::Error::InvalidState(_))),
+        "{refused:?}"
     );
+    let untouched = storage.get_profile(work).await.unwrap().unwrap();
+    assert_eq!(untouched.username, None);
+    assert!(!is_admin(&storage, work).await);
 }
 
-/// Two holders racing with the token: exactly one becomes administrator.
+/// Two holders racing with the token: exactly one enrolls the account.
 #[tokio::test]
 async fn concurrent_claims_make_one_admin() {
     let (storage, keys) = (storage().await, key_manager());
     let token = open_claim(&storage, keys.as_ref()).await.unwrap().unwrap();
-    let a = profile(&storage, "a").await;
-    let b = profile(&storage, "b").await;
+    let work = target(&storage).await;
 
     let (ra, rb) = tokio::join!(
-        claim(&storage, keys.as_ref(), a, &token),
-        claim(&storage, keys.as_ref(), b, &token),
+        claim(&storage, keys.as_ref(), "a", &token),
+        claim(&storage, keys.as_ref(), "b", &token),
     );
     assert_eq!(usize::from(ra.is_ok()) + usize::from(rb.is_ok()), 1);
-    assert_ne!(is_admin(&storage, a).await, is_admin(&storage, b).await);
+    assert!(is_admin(&storage, work).await);
+    let login = storage
+        .get_profile(work)
+        .await
+        .unwrap()
+        .unwrap()
+        .username
+        .unwrap();
+    assert_eq!(login, if ra.is_ok() { "a" } else { "b" });
 }
 
 /// A registrant proving the token gets the stored sealed claim to consume with
@@ -295,6 +395,9 @@ async fn creation_refused_by_adoption_is_no_claim() {
     let refused = create_claim(&central, keys.as_ref()).await;
     assert!(refused.is_err());
     assert!(settled(&central, refused).await.unwrap().is_none());
+    // It prepares no account either, and opens nothing.
+    assert!(open_claim(&central, keys.as_ref()).await.unwrap().is_none());
+    assert!(central.administrative_work().await.unwrap().is_none());
 
     let self_managed = storage().await;
     let failed: Result<SecretString, InstanceSecretError<core::convert::Infallible>> =

@@ -1216,7 +1216,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         jwt.clone(),
         revocation_cache.clone(),
         cascade_service.clone(),
-        key_manager.clone(),
+        auth_svc.clone(),
     ));
     let branding_svc = Arc::new(crate::grpc::branding_service::BrandingServiceImpl::new(
         storage.clone(),

@@ -21,10 +21,10 @@ use sid_core::models::{
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::{
-    CoordinodeBackend, Decision, Params, Row, Statements, claim_first, finalize, get_bool,
-    get_bytes, get_id, get_int, get_opt_bytes, get_opt_id, get_opt_text, get_opt_time,
-    get_opt_uuid, get_parsed, get_text, get_texts, get_time, hold_first, key, opt_text, opt_time,
-    sorted_page, texts, time, uuid,
+    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bool, get_bytes, get_id,
+    get_int, get_opt_bytes, get_opt_id, get_opt_text, get_opt_time, get_opt_uuid, get_parsed,
+    get_text, get_texts, get_time, hold_first, key, opt_text, opt_time, sorted_page, texts, time,
+    uuid,
 };
 
 /// The scope both installation policies are recorded under.
@@ -142,32 +142,65 @@ fn held_central(tx: &Statements<'_>) -> SidResult<bool> {
     get_bool(&rows[0], "central")
 }
 
-/// The result of the installation's claim, held for the commit: the profile
-/// it made the administrative account, kept on the bootstrap node; `None`
-/// while the installation was never claimed.
-fn held_work(tx: &Statements<'_>) -> SidResult<Option<ProfileId>> {
+/// The installation's prepared administrative account and whether its claim
+/// was completed, held for the commit and kept on the bootstrap node; `None`
+/// until one is prepared.
+fn held_work(tx: &Statements<'_>) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
     let rows = tx.run(
         "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
-         RETURN id(p) AS node, p.administrative_work AS work",
+         RETURN id(p) AS node, p.administrative_work AS work, p.work_claimed AS claimed",
         Params::default().with("scope", scope()),
     )?;
     if !hold_first(tx, &rows)? {
         return Err(SidError::Storage("bootstrap policy node missing".into()));
     }
-    get_opt_id::<ProfileId>(&rows[0], "work")
+    // `work_claimed` is written with the account, so it is read only then.
+    get_opt_id::<ProfileId>(&rows[0], "work")?
+        .map(|profile| {
+            get_bool(&rows[0], "claimed")
+                .map(|claimed| sid_core::models::AdministrativeWork { profile, claimed })
+        })
+        .transpose()
 }
 
-/// Record `profile` as the result of the installation's claim.
-fn record_work(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
+/// Store `work` as the installation's administrative account.
+fn store_work(tx: &Statements<'_>, work: sid_core::models::AdministrativeWork) -> SidResult<()> {
     tx.run(
         "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
-         SET p.administrative_work = $work, p.claimed_at = $now",
+         SET p.administrative_work = $work, p.work_claimed = $claimed, p.claimed_at = $at",
         Params::default()
             .with("scope", scope())
-            .with("work", bin(profile.as_bytes()))
-            .with("now", time(Timestamp::now())),
+            .with("work", bin(work.profile.as_bytes()))
+            .with("claimed", Value::Bool(work.claimed))
+            .with(
+                "at",
+                if work.claimed {
+                    time(Timestamp::now())
+                } else {
+                    Value::Null
+                },
+            ),
     )?;
     Ok(())
+}
+
+/// Complete the claim of the prepared account `profile`. `false`, with
+/// nothing written, unless `profile` is the prepared account and its claim
+/// is still open.
+fn complete_claim(tx: &Statements<'_>, profile: ProfileId) -> SidResult<bool> {
+    match held_work(tx)? {
+        Some(work) if work.profile == profile && !work.claimed => {
+            store_work(
+                tx,
+                sid_core::models::AdministrativeWork {
+                    profile,
+                    claimed: true,
+                },
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Refuse storing an administrator claim on a centrally managed
@@ -443,11 +476,12 @@ pub(super) fn register(
 
     // The first administrator's registration consumes the claim first; a
     // refusal drops the transaction with nothing written.
-    // An installation claimed before stays claimed, whoever administers it now.
+    // The claim enrolls the account the installation prepared and no other;
+    // an installation claimed before stays claimed, whoever administers it now.
     if let Some(claim) = instance_claim
         && (!consume_claim(tx, claim)?
             || super::rbac::administrator_exists(tx, None)?
-            || held_work(tx)?.is_some())
+            || !complete_claim(tx, profile.id)?)
     {
         return Err(SidError::InvalidState(
             "the installation has no open administrator claim".into(),
@@ -459,10 +493,17 @@ pub(super) fn register(
     if super::principal::by_value(tx, principal.principal_type, &principal.value)?.is_some() {
         return Err(SidError::Conflict("principal already registered".into()));
     }
-    super::profile::insert(tx, profile)?;
+    // The claim completes the profile the installation prepared; any other
+    // registration creates its profile.
     if instance_claim.is_some() {
+        if !super::profile::update(tx, profile)? {
+            return Err(SidError::InvalidState(
+                "the installation has no open administrator claim".into(),
+            ));
+        }
         super::rbac::grant_installation_administrator(tx, profile.id, Some(profile.id))?;
-        record_work(tx, profile.id)?;
+    } else {
+        super::profile::insert(tx, profile)?;
     }
     if let Some(email) = email {
         super::profile::insert_email(tx, email)?;
@@ -625,51 +666,53 @@ impl CoordinodeBackend {
         .await
     }
 
-    pub(super) async fn claim_first_admin(
+    pub(super) async fn administrative_work(
         &self,
-        sealed: &[u8],
-        profile: ProfileId,
+    ) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        self.read(held_work).await
+    }
+
+    pub(super) async fn prepare_administrative_work(
+        &self,
+        candidate: &sid_core::models::Profile,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        let sealed = sealed.to_vec();
+    ) -> SidResult<ProfileId> {
+        let candidate = candidate.clone();
         self.transaction(move |tx| {
-            if !consume_claim(tx, &sealed)? {
-                return Ok(Decision::Abandon(false));
+            if let Some(held) = held_work(tx)? {
+                return Ok(Decision::Abandon(held.profile));
             }
-            if super::rbac::administrator_exists(tx, None)? || held_work(tx)?.is_some() {
-                // A claim left beside an administrator, or in an
-                // installation claimed before, grants nothing: drop it.
-                return Ok(Decision::Commit(false));
+            if held_central(tx)? {
+                return Err(SidError::InvalidState(
+                    "a centrally managed installation prepares no administrative account".into(),
+                ));
             }
-            let held = tx.run(
-                "MATCH (p:SidProfile) WHERE p.id = $id RETURN id(p) AS node",
-                Params::default().with("id", bin(profile.as_bytes())),
+            // The empty profile and the record naming it, together.
+            super::profile::insert(tx, &candidate)?;
+            store_work(
+                tx,
+                sid_core::models::AdministrativeWork {
+                    profile: candidate.id,
+                    claimed: false,
+                },
             )?;
-            // Claimed: the role assignment is the profile's, deleted with it.
-            if !claim_first(tx, &held)? {
-                // Dropped: the claim stays for a stored claimer.
-                return Ok(Decision::Abandon(false));
-            }
-            super::rbac::grant_installation_administrator(tx, profile, None)?;
-            record_work(tx, profile)?;
-            finalize(tx, &format!("profile:{profile}"), ctx.clone())?;
-            Ok(Decision::Commit(true))
+            finalize(tx, "installation:claim", ctx.clone())?;
+            Ok(Decision::Commit(candidate.id))
         })
         .await
     }
 
-    pub(super) async fn administrative_work(&self) -> SidResult<Option<ProfileId>> {
-        self.read(held_work).await
-    }
-
     pub(super) async fn import_administrative_work(
         &self,
-        profile: ProfileId,
+        work: sid_core::models::AdministrativeWork,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.transaction(move |tx| {
             match held_work(tx)? {
-                Some(held) if held == profile => return Ok(Decision::Abandon(false)),
+                Some(held) if held == work => return Ok(Decision::Abandon(false)),
+                // Prepared here, claimed in the snapshot: the claim is
+                // completed.
+                Some(held) if held.profile == work.profile && !held.claimed => {}
                 Some(_) => {
                     return Err(SidError::Conflict(
                         "the installation records another claim".into(),
@@ -677,7 +720,7 @@ impl CoordinodeBackend {
                 }
                 None => {}
             }
-            record_work(tx, profile)?;
+            store_work(tx, work)?;
             finalize(tx, "installation:claim", ctx.clone())?;
             Ok(Decision::Commit(true))
         })

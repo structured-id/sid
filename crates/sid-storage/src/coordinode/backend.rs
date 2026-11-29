@@ -1292,25 +1292,24 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::import_login_policy_epoch(self, epoch, ctx).await
     }
 
-    async fn claim_first_admin(
-        &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
-        ctx: MutationContext,
-    ) -> Result<bool> {
-        CoordinodeBackend::claim_first_admin(self, claim_sealed, profile, ctx).await
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>> {
+        CoordinodeBackend::administrative_work(self).await
     }
 
-    async fn administrative_work(&self) -> Result<Option<ProfileId>> {
-        CoordinodeBackend::administrative_work(self).await
+    async fn prepare_administrative_work(
+        &self,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> Result<ProfileId> {
+        CoordinodeBackend::prepare_administrative_work(self, candidate, ctx).await
     }
 
     async fn import_administrative_work(
         &self,
-        profile: ProfileId,
+        work: sid_core::models::AdministrativeWork,
         ctx: MutationContext,
     ) -> Result<bool> {
-        CoordinodeBackend::import_administrative_work(self, profile, ctx).await
+        CoordinodeBackend::import_administrative_work(self, work, ctx).await
     }
 
     async fn instance_organization(&self) -> Result<Option<sid_core::models::Organization>> {

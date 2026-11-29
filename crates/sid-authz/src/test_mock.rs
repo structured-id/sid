@@ -1207,18 +1207,21 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<()> {
         unimplemented!()
     }
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>> {
+        unimplemented!()
+    }
+    async fn prepare_administrative_work(
         &self,
-        _: &[u8],
-        _: ProfileId,
-        _audit: MutationContext,
+        _: &sid_core::models::Profile,
+        _: MutationContext,
+    ) -> Result<ProfileId> {
+        unimplemented!()
+    }
+    async fn import_administrative_work(
+        &self,
+        _: sid_core::models::AdministrativeWork,
+        _: MutationContext,
     ) -> Result<bool> {
-        unimplemented!()
-    }
-    async fn administrative_work(&self) -> Result<Option<ProfileId>> {
-        unimplemented!()
-    }
-    async fn import_administrative_work(&self, _: ProfileId, _: MutationContext) -> Result<bool> {
         unimplemented!()
     }
     async fn service_binding(

@@ -1946,26 +1946,24 @@ impl StorageBackend for SqliteBackend {
         self.import_login_policy_epoch_impl(epoch, ctx).await
     }
 
-    async fn claim_first_admin(
-        &self,
-        claim_sealed: &[u8],
-        profile: sid_core::models::ProfileId,
-        audit: MutationContext,
-    ) -> SidResult<bool> {
-        self.claim_first_admin_impl(claim_sealed, profile, audit)
-            .await
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        self.administrative_work_impl().await
     }
 
-    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::ProfileId>> {
-        self.administrative_work_impl().await
+    async fn prepare_administrative_work(
+        &self,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::ProfileId> {
+        self.prepare_administrative_work_impl(candidate, ctx).await
     }
 
     async fn import_administrative_work(
         &self,
-        profile: sid_core::models::ProfileId,
+        work: sid_core::models::AdministrativeWork,
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        self.import_administrative_work_impl(profile, ctx).await
+        self.import_administrative_work_impl(work, ctx).await
     }
 
     async fn service_binding(
