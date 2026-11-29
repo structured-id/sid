@@ -23,7 +23,7 @@ use sid_authn::oauth2::{OAuth2Server, TokenError};
 use sid_authn::resource::RequestTarget;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
-use sid_authn::subject::{SubjectRule, known_subject, resolve_subject};
+use sid_authn::subject::{SubjectRule, resolve_subject, subject_stands};
 use sid_authn::target::{Requester, Target, TargetRefusal};
 use sid_core::Error as SidError;
 use sid_core::models::dpop::DPopBinding;
@@ -401,15 +401,14 @@ impl OAuth {
             tracing::error!(error = %e, client = %client.client_id, "no subject rule for this hop");
             OAuthError::Internal
         })?;
-        let known = known_subject(self.storage.as_ref(), profile_id, client, rule)
+        let stands = subject_stands(self.storage.as_ref(), profile_id, client, rule, issued.sub)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, client = %client.client_id, "subject not read");
                 OAuthError::Internal
             })?;
-        let recorded = issued.sub.to_string();
-        if known.as_deref() == Some(recorded.as_str()) {
-            Ok(recorded)
+        if stands {
+            Ok(issued.sub.to_string())
         } else {
             Err(OAuthError::token(
                 TokenError::InvalidGrant,

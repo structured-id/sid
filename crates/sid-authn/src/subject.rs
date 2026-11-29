@@ -121,6 +121,22 @@ pub async fn known_subject(
     }
 }
 
+/// Whether `recorded`, the `sub` a session's tokens were issued, is still the
+/// subject `rule` gives `profile_id` at `client`. Nothing is allocated: a
+/// binding that is gone, or another one in its place, ends what was issued
+/// under it and is never made anew for an old grant.
+pub async fn subject_stands(
+    storage: &dyn StorageBackend,
+    profile_id: ProfileId,
+    client: &OAuth2Client,
+    rule: SubjectRule,
+    recorded: uuid::Uuid,
+) -> sid_core::Result<bool> {
+    Ok(known_subject(storage, profile_id, client, rule)
+        .await?
+        .is_some_and(|known| known == recorded.to_string()))
+}
+
 /// The scope of a client's organization bindings: its organization, so every
 /// client of one organization, in any project, sees the same subject
 /// whatever its domains, never split by a user's department or group. A
