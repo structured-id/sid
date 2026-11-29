@@ -169,6 +169,60 @@ fn the_registration_answer_carries_the_credentials() {
     assert!(answer.get("contacts").is_none(), "{answer}");
 }
 
+/// RFC 9449 §5.2 `dpop_bound_access_tokens` is a JSON boolean: read as sent,
+/// absent or `null` as not declared, and any other type refused naming the
+/// field, never read as `false`. Both the registration and its update carry
+/// it. Bug prevented: `"true"` as a string registering a client as never
+/// bound.
+#[test]
+fn the_dpop_declaration_is_a_boolean() {
+    let parse = |value: Value| Metadata::parse(Some(&body(value)));
+    for (sent, read) in [
+        (json!({ "dpop_bound_access_tokens": true }), Some(true)),
+        (json!({ "dpop_bound_access_tokens": false }), Some(false)),
+        (json!({ "dpop_bound_access_tokens": null }), None),
+        (json!({}), None),
+    ] {
+        let metadata = parse(sent.clone()).unwrap();
+        assert_eq!(metadata.dpop_bound_access_tokens, read, "{sent}");
+        assert_eq!(
+            metadata
+                .into_registration("h".into())
+                .dpop_bound_access_tokens,
+            read,
+            "{sent}"
+        );
+    }
+    let update = parse(json!({ "client_id": "dyn_1", "dpop_bound_access_tokens": true }))
+        .unwrap()
+        .into_update("dyn_1".into(), "h".into())
+        .unwrap();
+    assert_eq!(update.dpop_bound_access_tokens, Some(true));
+    for wrong in [json!("true"), json!(1), json!([true])] {
+        assert_eq!(
+            parse(json!({ "dpop_bound_access_tokens": wrong }))
+                .unwrap_err()
+                .field,
+            Some("dpop_bound_access_tokens"),
+            "{wrong}"
+        );
+    }
+}
+
+/// Every client information answer reports the boolean in effect, true or
+/// false, so a client reads back what its token requests must carry.
+#[test]
+fn the_answer_reports_the_dpop_requirement_in_effect() {
+    let answer = client_information(&application(), None);
+    assert_eq!(answer["dpop_bound_access_tokens"], json!(false));
+    let bound = OAuthClient {
+        dpop_bound_access_tokens: true,
+        ..application()
+    };
+    let answer = client_information(&bound, None);
+    assert_eq!(answer["dpop_bound_access_tokens"], json!(true));
+}
+
 /// A read or update answer has no credentials: the secret is stored only as a
 /// hash and the registration access token is not re-issued.
 #[test]

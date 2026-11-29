@@ -40,6 +40,7 @@ fn client(kind: ApplicationType) -> OAuth2Client {
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
         post_logout_redirect_uris: vec!["https://app.sid.example.com/signed-out".into()],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: sid_core::models::LoginStrategy::LocalFirst,
@@ -73,6 +74,53 @@ fn test_client_to_proto() {
     assert_eq!(
         proto.post_logout_redirect_uris,
         ["https://app.sid.example.com/signed-out"]
+    );
+}
+
+/// The view shows the issuer's settings as stored and the boolean in effect:
+/// true when the issuer requires a proof or the client registered it, without
+/// telling which, and never an unspecified mode.
+#[test]
+fn test_client_dpop_view() {
+    use sid_core::models::DpopPolicy;
+    let shown = |dpop: DpopPolicy| {
+        let mut c = client(ApplicationType::Web);
+        c.dpop = dpop;
+        let proto = client_to_proto(&c, ISSUER);
+        let settings = proto.dpop.expect("the settings are always shown");
+        (
+            settings.mode,
+            settings.proof_max_age_seconds,
+            proto.dpop_bound_access_tokens,
+        )
+    };
+    assert_eq!(
+        shown(DpopPolicy::default()),
+        (i32::from(proto::DpopMode::Accepted), None, false)
+    );
+    assert_eq!(
+        shown(DpopPolicy {
+            mode: DpopMode::Required,
+            proof_max_age: Some(20.try_into().unwrap()),
+            client_bound: false,
+        }),
+        (i32::from(proto::DpopMode::Required), Some(20), true)
+    );
+    // The client's own declaration shows only in the boolean: the issuer's
+    // mode stays what the issuer set.
+    assert_eq!(
+        shown(DpopPolicy {
+            client_bound: true,
+            ..DpopPolicy::default()
+        }),
+        (i32::from(proto::DpopMode::Accepted), None, true)
+    );
+    assert_eq!(
+        shown(DpopPolicy {
+            mode: DpopMode::Off,
+            ..DpopPolicy::default()
+        }),
+        (i32::from(proto::DpopMode::Off), None, false)
     );
 }
 

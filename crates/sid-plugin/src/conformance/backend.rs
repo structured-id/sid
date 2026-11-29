@@ -157,6 +157,7 @@ pub fn create_test_oauth2_client(client_id: &str) -> OAuth2Client {
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
@@ -2768,6 +2769,11 @@ pub async fn test_oauth2_client_full_roundtrip(backend: &dyn StorageBackend) {
             "https://app.sid.example.com/bye?a=1,2".to_string(),
             "https://app.sid.example.com/bye2".to_string(),
         ],
+        dpop: sid_core::models::DpopPolicy {
+            mode: sid_core::models::DpopMode::Off,
+            proof_max_age: Some(1.try_into().expect("inside the issuer's window")),
+            client_bound: false,
+        },
         claim_mappings: vec![ClaimMapping {
             source: "profile.email".to_string(),
             target: "mail".to_string(),
@@ -2850,6 +2856,9 @@ pub async fn test_oauth2_client_full_roundtrip(backend: &dyn StorageBackend) {
         got.post_logout_redirect_uris,
         client.post_logout_redirect_uris
     );
+    // The issuer's mode and its shortest proof age limit come back as stored,
+    // never as the default.
+    assert_eq!(got.dpop, client.dpop);
     // The consent review offers exactly the stored claim requests.
     assert_eq!(got.claim_requests, client.claim_requests);
     assert_eq!(got.claim_mappings.len(), 1);

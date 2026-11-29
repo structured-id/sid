@@ -48,6 +48,12 @@ pub enum DPopError {
     /// it accompanies.
     #[error("native proof does not bind this request")]
     NativeBindingMismatch,
+
+    /// The client's DPoP policy refuses the request as sent: a proof it
+    /// requires is missing, or a proof was sent while DPoP is turned off for
+    /// it (RFC 9449 §5).
+    #[error("{0}")]
+    Policy(#[from] sid_core::models::DpopRefusal),
 }
 
 /// JWS `typ` of a SID native proof (native_session.proto): distinct from
@@ -205,6 +211,41 @@ impl DPopValidator {
         self.first_use(&thumbprint, expected_url, &proof.jti)
             .await?;
         Ok(DPopBinding::new(thumbprint))
+    }
+
+    /// The proof of a token request of a registered OAuth client, under that
+    /// client's `policy` (RFC 9449 §5): the one rule of its authorization
+    /// code, refresh and client-credentials requests. `proof_jwt` is the
+    /// request's single `DPoP` header, None when it sent none.
+    ///
+    /// The policy decides first, before the proof is looked at or anything
+    /// the request redeems is touched: a proof the client must send and did
+    /// not, or one sent while DPoP is turned off for it, refuses the request,
+    /// so a proof never turns into a Bearer token. A proof older than the
+    /// client's own limit is refused; the replay record keeps the issuer's
+    /// window whatever that limit is. `Ok(None)` is a request without a proof
+    /// the policy admits: its tokens are Bearer.
+    pub async fn validate_for_client(
+        &self,
+        policy: &sid_core::models::DpopPolicy,
+        proof_jwt: Option<&str>,
+        expected_method: &str,
+        expected_url: &str,
+    ) -> Result<Option<DPopBinding>, DPopError> {
+        let proof_jwt = proof_jwt.filter(|proof| !proof.is_empty());
+        policy.admits(proof_jwt.is_some())?;
+        let Some(proof_jwt) = proof_jwt else {
+            return Ok(None);
+        };
+        let proof = Self::check(proof_jwt, DPOP_PROOF_TYPE, expected_method, expected_url)?;
+        let max_age = policy.max_proof_age_seconds();
+        if jiff::Timestamp::now().as_second() - proof.iat > i64::from(max_age) {
+            return Err(DPopError::Expired { max_age });
+        }
+        let thumbprint = compute_jwk_thumbprint(&proof.jwk)?;
+        self.first_use(&thumbprint, expected_url, &proof.jti)
+            .await?;
+        Ok(Some(DPopBinding::new(thumbprint)))
     }
 
     /// Validate a SID native proof (native_session.proto): RFC 9449's

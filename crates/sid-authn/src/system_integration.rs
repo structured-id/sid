@@ -7,9 +7,9 @@
 //! through explicit access; nothing about it bypasses the normal flow.
 
 use sid_core::models::{
-    Application, ApplicationId, ApplicationType, AuditEntry, ClientKeySet, EnforcementMode,
-    LoginStrategy, OAuth2Client, OidcIssuer, ProjectId, ProtectedResource, ResourceAccess,
-    ResourceId, ResourceIndicator, ResourceState, SubjectType, SystemIntegration,
+    Application, ApplicationId, ApplicationType, AuditEntry, ClientKeySet, DpopPolicy,
+    EnforcementMode, LoginStrategy, OAuth2Client, OidcIssuer, ProjectId, ProtectedResource,
+    ResourceAccess, ResourceId, ResourceIndicator, ResourceState, SubjectType, SystemIntegration,
     TokenEndpointAuthMethod,
 };
 use sid_core::{Error as SidError, Result as SidResult};
@@ -404,6 +404,9 @@ fn new_integration(
         backchannel_logout_uri: Some(settings.backchannel_logout()),
         backchannel_logout_session_required: true,
         post_logout_redirect_uris: vec![],
+        // As any client that states nothing: a proof is accepted, none
+        // required. An administrator may change it; provisioning keeps it.
+        dpop: DpopPolicy::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,

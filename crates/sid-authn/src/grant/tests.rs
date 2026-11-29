@@ -288,6 +288,7 @@ fn client() -> OAuth2Client {
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
@@ -450,8 +451,17 @@ impl GrantHost for Host {
         }
     }
 
-    async fn proof(&self) -> Result<Option<DPopBinding>, &'static str> {
-        Ok(self.proof.lock().unwrap().clone())
+    /// The request's proof as the test set it, admitted by `policy` as the
+    /// shared validator admits it: by whether one was sent.
+    async fn proof(
+        &self,
+        policy: &sid_core::models::DpopPolicy,
+    ) -> Result<Option<DPopBinding>, &'static str> {
+        let proof = self.proof.lock().unwrap().clone();
+        policy
+            .admits(proof.is_some())
+            .map_err(|_| "the DPoP policy refuses the request")?;
+        Ok(proof)
     }
 
     async fn account(&self, owner: &Account) -> Result<Option<Account>, &'static str> {

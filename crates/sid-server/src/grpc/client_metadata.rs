@@ -50,6 +50,9 @@ pub struct Metadata {
     pub jwks: Option<String>,
     /// OIDC RP-Initiated Logout 1.0 §3.1 `post_logout_redirect_uris`.
     pub post_logout_redirect_uris: Vec<String>,
+    /// RFC 9449 §5.2 `dpop_bound_access_tokens`; left out, the client
+    /// declares no requirement of its own.
+    pub dpop_bound_access_tokens: Option<bool>,
 }
 
 impl Metadata {
@@ -94,6 +97,18 @@ impl Metadata {
                 Some(_) => return Err(Invalid::field("jwks", "jwks must be a JWK Set object")),
             },
             post_logout_redirect_uris: strings(&object, "post_logout_redirect_uris")?,
+            // RFC 9449 §5.2: a JSON boolean; any other type is not read as
+            // false, since that would register a client as never bound.
+            dpop_bound_access_tokens: match object.get("dpop_bound_access_tokens") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(bound)) => Some(*bound),
+                Some(_) => {
+                    return Err(Invalid::field(
+                        "dpop_bound_access_tokens",
+                        "the value must be a boolean",
+                    ));
+                }
+            },
         })
     }
 
@@ -118,6 +133,7 @@ impl Metadata {
             issuer_handle,
             jwks: self.jwks,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
+            dpop_bound_access_tokens: self.dpop_bound_access_tokens,
         }
     }
 
@@ -152,6 +168,7 @@ impl Metadata {
             client_secret: self.client_secret,
             jwks: self.jwks,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
+            dpop_bound_access_tokens: self.dpop_bound_access_tokens,
         })
     }
 }
@@ -317,6 +334,13 @@ pub fn client_information(
             application.post_logout_redirect_uris.clone().into(),
         );
     }
+    // RFC 9449 §5.2, as it is in effect: true whether the issuer requires a
+    // proof of this client or the client registered it; the answer does not
+    // tell which.
+    body.insert(
+        "dpop_bound_access_tokens".into(),
+        application.dpop_bound_access_tokens.into(),
+    );
     // Stored only in validated form, so it parses back to the registered set.
     if let Some(jwks) = application
         .jwks

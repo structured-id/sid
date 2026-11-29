@@ -526,6 +526,9 @@ pub struct OAuth2ClientRow {
     pub backchannel_logout_uri: Option<String>,
     pub backchannel_logout_session_required: bool,
     pub post_logout_redirect_uris: Vec<String>,
+    pub dpop_mode: String,
+    pub dpop_proof_max_age: Option<i16>,
+    pub dpop_bound_access_tokens: bool,
     pub claim_mappings: Option<String>,
     pub claim_requests: Option<String>,
     pub login_strategy: String,
@@ -613,6 +616,24 @@ impl OAuth2ClientRow {
             backchannel_logout_uri: self.backchannel_logout_uri,
             backchannel_logout_session_required: self.backchannel_logout_session_required,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
+            dpop: sid_core::models::DpopPolicy {
+                mode: self.dpop_mode.parse().map_err(|e| parse("dpop_mode", e))?,
+                proof_max_age: self
+                    .dpop_proof_max_age
+                    .map(|seconds| {
+                        u32::try_from(seconds)
+                            .ok()
+                            .and_then(|seconds| seconds.try_into().ok())
+                            .ok_or_else(|| {
+                                parse(
+                                    "dpop_proof_max_age",
+                                    format!("{seconds} is outside the issuer's window"),
+                                )
+                            })
+                    })
+                    .transpose()?,
+                client_bound: self.dpop_bound_access_tokens,
+            },
             claim_mappings: self
                 .claim_mappings
                 .as_deref()

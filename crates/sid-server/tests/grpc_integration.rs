@@ -2824,6 +2824,8 @@ fn client_settings(kind: ApplicationType) -> ClientRoleSettings {
         post_logout_redirect_uris: vec![],
         participant_admission: None,
         claim_requests: vec![],
+        // No DPoP settings: the default.
+        dpop: None,
     }
 }
 
@@ -3925,6 +3927,8 @@ async fn test_admin_update_client_role() {
             claim_requests: Some(sid_proto::sid::v1::ClaimRequestList {
                 requests: vec![email_request()],
             }),
+            // Left out: the DPoP settings stay as they are.
+            dpop: None,
         },
     );
 
@@ -4680,6 +4684,7 @@ async fn test_e2e_admin_project_and_application_flow() {
                     post_logout_redirect_uris: vec![],
                     participant_admission: None,
                     claim_requests: vec![],
+                    dpop: None,
                 }),
                 resource: None,
                 org_id: None,
@@ -11701,6 +11706,257 @@ async fn test_dcr_update_replaces_the_registration() {
         .unwrap()
         .unwrap();
     assert!(stored.contacts.is_empty());
+}
+
+/// An administrator's DPoP settings on creation: left out or with no mode
+/// they are the default (a proof accepted, none required, the issuer's
+/// window), given they are stored as given, and a mode the wire does not
+/// define or a proof age outside the issuer's window is refused naming the
+/// field, with nothing created.
+#[tokio::test]
+async fn test_admin_client_dpop_settings() {
+    use sid_proto::sid::v1::{DpopMode, DpopSettings};
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let create = |name: &str, dpop: Option<DpopSettings>| {
+        svc.project.create_application(create_app(
+            &svc,
+            name,
+            Some(ClientRoleSettings {
+                dpop,
+                ..client_settings(ApplicationType::Web)
+            }),
+            None,
+        ))
+    };
+    let created = |answer: Response<sid_proto::sid::v1::CreateApplicationResponse>| {
+        answer
+            .into_inner()
+            .application
+            .unwrap()
+            .client
+            .expect("the client role")
+    };
+
+    for (name, sent) in [
+        ("no settings", None),
+        ("no mode", Some(DpopSettings::default())),
+    ] {
+        let client = created(create(name, sent).await.unwrap());
+        assert_eq!(
+            client.dpop,
+            Some(DpopSettings {
+                mode: DpopMode::Accepted.into(),
+                proof_max_age_seconds: None,
+            }),
+            "{name}"
+        );
+        assert!(!client.dpop_bound_access_tokens, "{name}");
+    }
+
+    let required = created(
+        create(
+            "required",
+            Some(DpopSettings {
+                mode: DpopMode::Required.into(),
+                proof_max_age_seconds: Some(20),
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        required.dpop,
+        Some(DpopSettings {
+            mode: DpopMode::Required.into(),
+            proof_max_age_seconds: Some(20),
+        })
+    );
+    assert!(required.dpop_bound_access_tokens);
+
+    for (name, settings, field) in [
+        (
+            "unknown mode",
+            DpopSettings {
+                mode: 99,
+                proof_max_age_seconds: None,
+            },
+            "client.dpop.mode",
+        ),
+        (
+            "zero age",
+            DpopSettings {
+                mode: DpopMode::Accepted.into(),
+                proof_max_age_seconds: Some(0),
+            },
+            "client.dpop.proof_max_age_seconds",
+        ),
+        (
+            "age beyond the window",
+            DpopSettings {
+                mode: DpopMode::Accepted.into(),
+                proof_max_age_seconds: Some(61),
+            },
+            "client.dpop.proof_max_age_seconds",
+        ),
+    ] {
+        let err = create(name, Some(settings)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{name}: {err:?}");
+        assert!(
+            format!("{err:?}").contains(field),
+            "{name}: the refusal names {field}: {err:?}"
+        );
+    }
+    let clients = svc.storage.list_oauth2_clients(0, 100).await.unwrap();
+    assert_eq!(clients.len(), 3, "a refused creation left a client");
+}
+
+/// What a client registers for itself and what its issuer sets for it stay
+/// apart (RFC 9449 §5.2, RFC 7592 §2.2). A client registered as always
+/// bound reads `true`. Its registration update replaces only its own
+/// declaration: the issuer's mode and proof age limit stay, so the value in
+/// effect remains `true` while the issuer requires DPoP, and writing that
+/// value back does not make it the client's own requirement. Declaring
+/// itself bound while the issuer turned DPoP off refuses the whole update.
+/// An administrator's update without the settings changes none of this.
+/// Bug prevented: a registration update resetting an issuer's Off, Required
+/// or proof age limit.
+#[tokio::test]
+async fn test_dcr_dpop_declaration_leaves_the_issuers_settings() {
+    use sid_core::models::DpopMode as Mode;
+    use sid_proto::sid::v1::{DpopMode, DpopSettings};
+    let storage = MockStorage::new().with_system_project();
+    let (storage, iat_token) = setup_iat_for_dcr(storage);
+    let svc = TestServices::new(storage);
+    let registered = svc
+        .project
+        .register_client(bearer_request(
+            sid_proto::sid::v1::RegisterClientRequest {
+                dpop_bound_access_tokens: Some(true),
+                ..dcr_request(&svc, "Bound")
+            },
+            &iat_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let client = registered.client.unwrap();
+    let client_id = client.client_id.clone();
+    let rat = registered.registration_access_token;
+    assert!(client.dpop_bound_access_tokens);
+    assert_eq!(
+        client.dpop.as_ref().map(|settings| settings.mode),
+        Some(DpopMode::Accepted.into()),
+        "the client's declaration is not the issuer's mode"
+    );
+    let stored = || async {
+        svc.storage
+            .get_oauth2_client(&client_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .dpop
+    };
+    let put = |bound: Option<bool>, name: &str| {
+        svc.project.update_registered_client(bearer_request(
+            sid_proto::sid::v1::UpdateRegisteredClientRequest {
+                dpop_bound_access_tokens: bound,
+                client_name: Some(name.to_string()),
+                ..full_update(&svc, &client_id)
+            },
+            &rat,
+        ))
+    };
+    let set = |settings: Option<DpopSettings>| {
+        svc.project.update_client_role(admin_request(
+            &svc,
+            UpdateClientRoleRequest {
+                client_id: client_id.clone(),
+                dpop: settings,
+                ..Default::default()
+            },
+        ))
+    };
+
+    // The issuer requires DPoP with its own proof age limit.
+    set(Some(DpopSettings {
+        mode: DpopMode::Required.into(),
+        proof_max_age_seconds: Some(20),
+    }))
+    .await
+    .unwrap();
+    let policy = stored().await;
+    assert_eq!(
+        (
+            policy.mode,
+            policy.max_proof_age_seconds(),
+            policy.client_bound
+        ),
+        (Mode::Required, 20, true)
+    );
+
+    // The client withdraws its own declaration: the issuer's settings stay
+    // and the value in effect is still true.
+    let answered = put(None, "Withdrawn").await.unwrap().into_inner();
+    assert!(answered.dpop_bound_access_tokens);
+    let policy = stored().await;
+    assert_eq!(
+        (
+            policy.mode,
+            policy.max_proof_age_seconds(),
+            policy.client_bound
+        ),
+        (Mode::Required, 20, false)
+    );
+
+    // Writing the value it read back is not a requirement of its own: once
+    // the issuer relaxes the mode, the client is not bound.
+    let answered = put(Some(true), "Read back").await.unwrap().into_inner();
+    assert!(answered.dpop_bound_access_tokens);
+    assert!(!stored().await.client_bound);
+
+    // An administrator's update without the settings keeps them.
+    set(None).await.unwrap();
+    assert_eq!(stored().await.mode, Mode::Required);
+
+    set(Some(DpopSettings {
+        mode: DpopMode::Accepted.into(),
+        proof_max_age_seconds: Some(20),
+    }))
+    .await
+    .unwrap();
+    let relaxed = put(None, "Relaxed").await.unwrap().into_inner();
+    assert!(!relaxed.dpop_bound_access_tokens);
+
+    // The issuer turns DPoP off: the client cannot declare itself bound, and
+    // the refused update changes nothing, its valid part included.
+    set(Some(DpopSettings {
+        mode: DpopMode::Off.into(),
+        proof_max_age_seconds: Some(20),
+    }))
+    .await
+    .unwrap();
+    let err = put(Some(true), "Refused").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert_eq!(
+        oauth_error(&err).as_deref(),
+        Some("invalid_client_metadata"),
+        "{err:?}"
+    );
+    let after = svc
+        .storage
+        .get_oauth2_client(&client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.client_name, "Relaxed");
+    assert_eq!(
+        (
+            after.dpop.mode,
+            after.dpop.max_proof_age_seconds(),
+            after.dpop.client_bound
+        ),
+        (Mode::Off, 20, false)
+    );
 }
 
 /// A client may send its secret back with its metadata; it must be the issued

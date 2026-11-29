@@ -445,6 +445,7 @@ pub fn test_client() -> sid_core::models::OAuth2Client {
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: sid_core::models::LoginStrategy::LocalFirst,
