@@ -104,6 +104,8 @@ pub struct CeComponents {
     /// address, session cookie scope): changed by RealmService, applied by
     /// the cookie issuer and the UI host.
     pub web_settings: Arc<sid::web_settings::WebSettingsAdmin>,
+    /// The installation's site summary, served by SiteService.
+    pub site: Arc<sid::site::Site>,
     pub grpc_addr: SocketAddr,
     /// Field encryption for stored secrets every service seals.
     pub key_manager: Arc<dyn sid_keys::KeyManager>,
@@ -468,7 +470,14 @@ pub struct CeHost {
     /// their web client is provisioned with the installation's own key,
     /// shared by every replica, in place of any other account settings.
     pub served_account: Option<String>,
+    /// What the host says of its build and installation in the site
+    /// summary; none is this server's own version and edition, with the
+    /// administrator contact read from `SID_ADMIN_CONTACT`.
+    pub site: Option<sid::site::SiteBuild>,
 }
+
+/// The edition this server's own build reports in the site summary.
+pub const CE_EDITION: &str = "CE";
 
 /// The store an installation runs over.
 struct OpenedStore {
@@ -1282,6 +1291,21 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         storage.clone(),
         &issuer_base,
     ));
+    // The site summary: what the host says of its build, else this server's
+    // own, and the administrator contact the installation's configuration
+    // names, if any.
+    let site = Arc::new(sid::site::Site::new(
+        storage.clone(),
+        web_settings.clone(),
+        match host.site {
+            Some(build) => build,
+            None => sid::site::SiteBuild {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                edition: CE_EDITION.to_string(),
+                admin_contact: env_setting("SID_ADMIN_CONTACT")?,
+            },
+        },
+    ));
 
     Ok(CeComponents {
         magic_link_mail,
@@ -1318,6 +1342,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         cache_backend,
         app_state,
         web_settings,
+        site,
         issuer,
         grpc_addr,
         key_manager,

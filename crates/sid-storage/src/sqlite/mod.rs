@@ -1765,6 +1765,10 @@ impl StorageBackend for SqliteBackend {
         self.count_profiles_impl().await
     }
 
+    async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        self.site_counts_impl(now).await
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,

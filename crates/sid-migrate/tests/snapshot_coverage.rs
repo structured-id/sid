@@ -1142,6 +1142,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         hosts: vec!["app.sid.example.com".into()],
                         pattern: Some(r"[a-z]+\.apps\.sid\.example\.com".into()),
                     },
+                    site_name: Some("Example site".into()),
                     revision: 2,
                 },
                 None,

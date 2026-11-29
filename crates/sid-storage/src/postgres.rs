@@ -4098,6 +4098,27 @@ impl StorageBackend for PostgresBackend {
         Ok(row.0 as u64)
     }
 
+    async fn site_counts(&self, now: Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        let (profiles, external, sessions, applications): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM profiles),
+                    (SELECT COUNT(*) FROM profiles WHERE profile_type = $1),
+                    (SELECT COUNT(*) FROM sessions WHERE expires_at > $2),
+                    (SELECT COUNT(*) FROM applications)",
+        )
+        .bind(sid_core::models::ProfileType::Federated.as_str())
+        .bind(now.pg())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("site counts: {e}")))?;
+        let count = |n: i64| u64::try_from(n).expect("a count is not negative");
+        Ok(sid_core::models::SiteCounts {
+            profiles: count(profiles),
+            external_profiles: count(external),
+            sessions: count(sessions),
+            applications: count(applications),
+        })
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,

@@ -1117,6 +1117,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn count_profiles(&self) -> Result<u64> {
         unimplemented!()
     }
+    async fn site_counts(&self, _: jiff::Timestamp) -> Result<sid_core::models::SiteCounts> {
+        unimplemented!()
+    }
     async fn query_directory(
         &self,
         _: &sid_core::models::DirectoryQuery,

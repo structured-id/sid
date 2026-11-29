@@ -2112,6 +2112,32 @@ impl SqliteBackend {
         Ok(row.get::<i64, _>("cnt") as u64)
     }
 
+    /// The PostgreSQL backend states the contract. Timestamps are stored in
+    /// one fixed-width UTC text form, so the comparison is by text.
+    pub(crate) async fn site_counts_impl(
+        &self,
+        now: jiff::Timestamp,
+    ) -> SidResult<sid_core::models::SiteCounts> {
+        let (profiles, external, sessions, applications): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM profiles),
+                    (SELECT COUNT(*) FROM profiles WHERE profile_type = ?),
+                    (SELECT COUNT(*) FROM sessions WHERE expires_at > ?),
+                    (SELECT COUNT(*) FROM applications)",
+        )
+        .bind(sid_core::models::ProfileType::Federated.as_str())
+        .bind(fmt_dt(&now))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("site counts: {e}")))?;
+        let count = |n: i64| u64::try_from(n).expect("a count is not negative");
+        Ok(sid_core::models::SiteCounts {
+            profiles: count(profiles),
+            external_profiles: count(external),
+            sessions: count(sessions),
+            applications: count(applications),
+        })
+    }
+
     pub(crate) async fn list_profiles_with_status_impl(
         &self,
         status: sid_core::models::ProfileStatus,

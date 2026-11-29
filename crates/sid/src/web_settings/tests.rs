@@ -17,6 +17,26 @@ fn field(e: WebSettingsError) -> &'static str {
     }
 }
 
+/// A site name is stored trimmed; an empty one removes the name; one too
+/// long or with a control character is refused.
+#[test]
+fn site_name_is_a_short_label() {
+    assert_eq!(
+        site_name("  Example site ").unwrap().as_deref(),
+        Some("Example site")
+    );
+    assert_eq!(site_name("   ").unwrap(), None);
+    assert_eq!(site_name("").unwrap(), None);
+    let longest = "й".repeat(MAX_SITE_NAME_CHARS);
+    assert_eq!(
+        site_name(&longest).unwrap().as_deref(),
+        Some(longest.as_str())
+    );
+    for bad in [format!("{longest}й"), "two\nlines".to_string()] {
+        assert_eq!(field(site_name(&bad).unwrap_err()), "site_name", "{bad:?}");
+    }
+}
+
 /// A public URL override is an https origin (http only on loopback) with no
 /// path, credentials, query or fragment: anything else would put the cookie
 /// and every built address on a URL browsers do not reach the same way.

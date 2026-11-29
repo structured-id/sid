@@ -883,6 +883,12 @@ pub trait StorageBackend:
     /// Count total profiles.
     async fn count_profiles(&self) -> Result<u64>;
 
+    /// What the installation holds at `now`, counted in the store for its
+    /// site summary: every profile, the local records of admitted external
+    /// identities among them, the sessions stored and not expired at `now`,
+    /// and the applications. Aggregates of one read, never kept counters.
+    async fn site_counts(&self, now: Timestamp) -> Result<sid_core::models::SiteCounts>;
+
     /// One page of the user directory: the users matching `query.filter`
     /// (all when none), in the order of [`list_profiles`](Self::list_profiles),
     /// with the total of the whole matching set. The filter is applied before

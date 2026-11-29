@@ -4252,6 +4252,24 @@ impl StorageBackend for MockStorage {
         Ok(inner.profiles.len() as u64)
     }
 
+    async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        let inner = self.inner.lock().unwrap();
+        Ok(sid_core::models::SiteCounts {
+            profiles: inner.profiles.len() as u64,
+            external_profiles: inner
+                .profiles
+                .values()
+                .filter(|p| p.profile_type == sid_core::models::ProfileType::Federated)
+                .count() as u64,
+            sessions: inner
+                .sessions
+                .values()
+                .filter(|s| s.expires_at > now)
+                .count() as u64,
+            applications: inner.applications.len() as u64,
+        })
+    }
+
     /// The unfiltered directory, in the trait's order. Filters are matched by
     /// the real engines only (storage conformance, the SCIM HTTP tests): a
     /// second copy of their semantics here would drift from them.

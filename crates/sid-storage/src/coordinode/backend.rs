@@ -1130,6 +1130,10 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::count_profiles(self).await
     }
 
+    async fn site_counts(&self, now: Timestamp) -> Result<sid_core::models::SiteCounts> {
+        CoordinodeBackend::site_counts(self, now).await
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,

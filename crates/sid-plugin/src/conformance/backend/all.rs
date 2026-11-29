@@ -113,6 +113,7 @@ macro_rules! __storage_conformance {
                 test_machine_user_resource_access
                 test_resource_listing_and_import
                 test_client_default_resource
+                test_site_counts
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],branding:
                 test_branding_draft_write_contract
