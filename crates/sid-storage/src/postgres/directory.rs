@@ -663,8 +663,7 @@ pub(super) async fn end_sessions(
     .map(|row| row.into_domain())
     .collect::<SidResult<_>>()?;
     for ended in &sessions {
-        ctx.work
-            .extend(end.owed(ended.id, ended.profile_id, ended.client_id.as_deref()));
+        ctx.work.extend(end.owed_by(ended));
     }
     Ok(sessions)
 }

@@ -123,6 +123,22 @@ pub fn create_test_session(profile_id: ProfileId) -> Session {
     )
 }
 
+/// A session of `profile_id` whose tokens the installation's issuer signed
+/// for `client`, naming the user by a subject of its own.
+pub async fn create_relying_party_session(
+    backend: &dyn sid_plugin::storage::StorageBackend,
+    profile_id: ProfileId,
+    client: &OAuth2Client,
+) -> Session {
+    let mut session = create_test_session(profile_id);
+    session.client_id = Some(client.client_id.clone());
+    session.issued = Some(sid_core::models::IssuedSubject {
+        issuer_id: application::instance_issuer(backend).await,
+        sub: uuid::Uuid::now_v7(),
+    });
+    session
+}
+
 pub fn create_test_oauth2_client(client_id: &str) -> OAuth2Client {
     OAuth2Client {
         client_id: client_id.to_string(),

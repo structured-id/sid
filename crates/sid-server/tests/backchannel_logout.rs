@@ -14,8 +14,8 @@ use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_authn::work_runner::{RunnerConfig, WorkHandler, WorkOutcome, WorkRunner};
 use sid_core::models::{
-    AuditEntry, ClaimedWork, LogoutDelivery, OAuth2Client, ProfileId, RevocationReason, Session,
-    SubjectType, WorkState,
+    AuditEntry, ClaimedWork, IssuedSubject, LogoutDelivery, OAuth2Client, OidcIssuer, ProfileId,
+    RevocationReason, Session, SubjectType, WorkState,
 };
 use sid_plugin::{StorageBackend, WorkStore};
 use std::sync::Arc;
@@ -91,9 +91,36 @@ async fn storage_with(client: &OAuth2Client) -> Arc<MockStorage> {
     storage
 }
 
-/// The handler over `storage`, whose installation issuer is provisioned as a
-/// server start provisions it, and the verifier its relying parties use.
-async fn handler(storage: Arc<MockStorage>) -> (BackChannelLogoutHandler, IssuerVerifier) {
+/// The logout sender of an installation: its handler, the issuer its
+/// sessions' tokens came from and the verifier that issuer's relying parties
+/// use.
+struct Sender {
+    handler: BackChannelLogoutHandler,
+    verifier: IssuerVerifier,
+    issuer: OidcIssuer,
+}
+
+impl Sender {
+    /// The logout owed for a session whose tokens this issuer signed for
+    /// client-456, naming the user `subject()`.
+    fn delivery(&self) -> LogoutDelivery {
+        LogoutDelivery {
+            client_id: "client-456".into(),
+            issuer_id: self.issuer.id,
+            sub: subject(),
+            session_id: "0192b1e0-7c3a-7f4e-8a5d-3c2b1a0f9e8e".into(),
+        }
+    }
+
+    /// One attempt at that logout.
+    async fn attempt(&self) -> WorkOutcome {
+        self.handler.handle(&claimed(&self.delivery())).await
+    }
+}
+
+/// The sender over `storage`, whose installation issuer is provisioned as a
+/// server start provisions it.
+async fn sender(storage: Arc<MockStorage>) -> Sender {
     let keys = common::test_key_manager();
     let issuer = sid_authn::issuer::ensure_local_issuer(
         storage.as_ref(),
@@ -105,12 +132,17 @@ async fn handler(storage: Arc<MockStorage>) -> (BackChannelLogoutHandler, Issuer
     .unwrap();
     let issuers = Arc::new(IssuerRegistry::new(storage.clone(), keys));
     let verifier = issuers.verifier(&issuer).await.unwrap();
-    (
-        common::crypto::with_tls(|| {
-            BackChannelLogoutHandler::new(issuers, storage, common::test_org())
-        }),
+    Sender {
+        handler: common::crypto::with_tls(|| BackChannelLogoutHandler::new(issuers, storage)),
         verifier,
-    )
+        issuer,
+    }
+}
+
+/// The subject the ended session's tokens carried: recorded at issuance, and
+/// not the Profile's id, so a logout naming it took it from the record.
+fn subject() -> uuid::Uuid {
+    uuid::Uuid::parse_str("0192b1e0-7c3a-7f4e-8a5d-3c2b1a0f9e8f").unwrap()
 }
 
 /// The logout owed for a session of `profile_id()` at client-456, as claimed.
@@ -126,14 +158,6 @@ fn claimed(delivery: &LogoutDelivery) -> ClaimedWork {
         expires_at: None,
         created_at: jiff::Timestamp::now(),
         due_at: jiff::Timestamp::now(),
-    }
-}
-
-fn delivery() -> LogoutDelivery {
-    LogoutDelivery {
-        client_id: "client-456".into(),
-        profile_id: profile_id().to_string(),
-        session_id: "0192b1e0-7c3a-7f4e-8a5d-3c2b1a0f9e8e".into(),
     }
 }
 
@@ -157,8 +181,8 @@ async fn test_delivery_posts_logout_token_for_the_session() {
     let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
     let server = tokio::spawn(async move { mock.accept_and_respond(200).await });
 
-    let (handler, verifier) = handler(storage).await;
-    let outcome = handler.handle(&claimed(&delivery())).await;
+    let sender = sender(storage).await;
+    let outcome = sender.attempt().await;
     assert!(
         matches!(&outcome, WorkOutcome::Done(Some(r)) if r == "HTTP 200"),
         "{outcome:?}"
@@ -166,13 +190,17 @@ async fn test_delivery_posts_logout_token_for_the_session() {
 
     let request = server.await.unwrap();
     assert!(request.starts_with("POST"), "should be POST");
-    let claims = verifier
+    let claims = sender
+        .verifier
         .validate_logout_token(&logout_token(&request), "client-456")
         .unwrap();
-    assert_eq!(claims.iss, verifier.issuer());
-    assert_eq!(claims.sub, profile_id().to_string());
+    assert_eq!(claims.iss, sender.verifier.issuer());
+    assert_eq!(claims.sub, subject().to_string());
     assert_eq!(claims.aud, "client-456");
-    assert_eq!(claims.sid.as_deref(), Some(delivery().session_id.as_str()));
+    assert_eq!(
+        claims.sid.as_deref(),
+        Some(sender.delivery().session_id.as_str())
+    );
     assert!(
         claims
             .events
@@ -182,26 +210,32 @@ async fn test_delivery_posts_logout_token_for_the_session() {
     );
 }
 
-/// The logout names the subject the client's ID tokens carried under the same
-/// hop, in an explicitly typed, expiring logout token (Back-Channel Logout
-/// 1.0 §2.4). At an application of the installation's own organization that
-/// is the local ProfileId even for a client stored with pairwise metadata,
-/// and the logout allocates no binding.
+/// The logout names the subject the session's tokens carried, as recorded
+/// when they were issued, in an explicitly typed, expiring logout token
+/// (Back-Channel Logout 1.0 §2.4). Nothing is recomputed from today's
+/// registration: the Profile has no binding to look up and the client's
+/// metadata says pairwise, yet the recorded subject is sent and no binding is
+/// allocated.
+/// Bug prevented: the subject was resolved again at delivery, so a binding
+/// removed since ended the logout as "client never saw this profile" and a
+/// changed registration named another subject.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_logout_subject_follows_the_hop_not_the_metadata() {
+async fn test_logout_names_the_subject_the_session_was_issued() {
     let mock = MockRp::start().await;
     let client = rp(Some(&mock.url()), SubjectType::Pairwise);
     let storage = storage_with(&client).await;
     let server = tokio::spawn(async move { mock.accept_and_respond(200).await });
 
-    let (handler, verifier) = handler(storage.clone()).await;
-    handler.handle(&claimed(&delivery())).await;
+    let sender = sender(storage.clone()).await;
+    sender.attempt().await;
     let token = logout_token(&server.await.unwrap());
 
-    let claims = verifier
+    let claims = sender
+        .verifier
         .validate_logout_token(&token, "client-456")
         .unwrap();
-    assert_eq!(claims.sub, profile_id().to_string());
+    assert_eq!(claims.sub, subject().to_string());
+    assert_ne!(claims.sub, profile_id().to_string());
     assert!(claims.exp > claims.iat, "logout token must expire");
     use base64::Engine;
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -229,7 +263,7 @@ async fn test_rp_error_is_retried() {
     let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
     let server = tokio::spawn(async move { mock.accept_and_respond(503).await });
 
-    let outcome = handler(storage).await.0.handle(&claimed(&delivery())).await;
+    let outcome = sender(storage).await.attempt().await;
     server.await.unwrap();
     assert!(
         matches!(&outcome, WorkOutcome::Retry(e) if e.contains("503")),
@@ -242,7 +276,7 @@ async fn outcome_for(status: u16) -> WorkOutcome {
     let mock = MockRp::start().await;
     let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
     let server = tokio::spawn(async move { mock.accept_and_respond(status).await });
-    let outcome = handler(storage).await.0.handle(&claimed(&delivery())).await;
+    let outcome = sender(storage).await.attempt().await;
     server.await.unwrap();
     outcome
 }
@@ -288,57 +322,75 @@ async fn test_unreachable_rp_is_retried() {
     let url = MockRp::start().await.url();
     let storage = storage_with(&rp(Some(&url), SubjectType::Public)).await;
 
-    let outcome = handler(storage).await.0.handle(&claimed(&delivery())).await;
+    let outcome = sender(storage).await.attempt().await;
     assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
 }
 
-/// A client without a back-channel endpoint, or one removed since, is owed
-/// nothing: the work ends without a request.
+/// A client whose back-channel endpoint was removed, or that was removed
+/// itself, can no longer be sent the logout: the delivery is cancelled with
+/// that reason. It is not recorded as done, since nothing tells that the
+/// relying party's session ended.
+/// Bug prevented: both cases were recorded as a completed delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_client_without_endpoint_or_removed_owes_nothing() {
+async fn test_a_removed_endpoint_or_client_cancels_the_logout() {
     let storage = storage_with(&rp(None, SubjectType::Public)).await;
-    let outcome = handler(storage).await.0.handle(&claimed(&delivery())).await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
-
-    let outcome = handler(Arc::new(MockStorage::new()))
-        .await
-        .0
-        .handle(&claimed(&delivery()))
-        .await;
+    let outcome = sender(storage).await.attempt().await;
     assert!(
-        matches!(&outcome, WorkOutcome::Done(Some(r)) if r == "client removed"),
+        matches!(&outcome, WorkOutcome::Cancelled(r) if r == "no back-channel logout endpoint"),
+        "{outcome:?}"
+    );
+
+    let outcome = sender(Arc::new(MockStorage::new())).await.attempt().await;
+    assert!(
+        matches!(&outcome, WorkOutcome::Cancelled(r) if r == "client removed"),
         "{outcome:?}"
     );
 }
 
-/// A client no issuer serves never received a token, so it is owed no
-/// logout, and nothing is signed with another issuer's key for it.
+/// The logout is signed by the issuer the session's tokens came from or not
+/// at all. A client that moved to an organization without an issuer, and a
+/// session whose issuer is not the one serving the client today, cancel the
+/// logout: no request reaches the relying party, and nothing is signed with
+/// another issuer's key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_client_without_issuer_owes_nothing() {
-    let mut client = rp(
+async fn test_a_client_no_longer_at_the_sessions_issuer_cancels_the_logout() {
+    let cancelled = |outcome: &WorkOutcome| {
+        matches!(outcome, WorkOutcome::Cancelled(r)
+            if r == "the client is no longer registered at the session's issuer")
+    };
+
+    // The client's organization has no issuer.
+    let mut moved = rp(
         Some("http://127.0.0.1:9/backchannel-logout"),
         SubjectType::Public,
     );
-    client.org_id = Some(sid_core::models::OrgId::generate());
-    let storage = storage_with(&client).await;
+    moved.org_id = Some(sid_core::models::OrgId::generate());
+    let outcome = sender(storage_with(&moved).await).await.attempt().await;
+    assert!(cancelled(&outcome), "{outcome:?}");
 
-    let outcome = handler(storage).await.0.handle(&claimed(&delivery())).await;
+    // The client's issuer today is not the one that issued the session.
+    let mock = MockRp::start().await;
+    let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let sender = sender(storage).await;
+    let mut delivery = sender.delivery();
+    delivery.issuer_id = sid_core::models::IssuerId::generate();
+    let outcome = sender.handler.handle(&claimed(&delivery)).await;
+    assert!(cancelled(&outcome), "{outcome:?}");
     assert!(
-        matches!(&outcome, WorkOutcome::Done(Some(r)) if r == "client has no issuer"),
-        "{outcome:?}"
+        tokio::time::timeout(Duration::from_millis(200), mock.listener.accept())
+            .await
+            .is_err(),
+        "a logout was sent for another issuer's session"
     );
 }
 
 /// A payload that is not a logout delivery can never succeed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_malformed_delivery_is_permanent() {
-    let mut work = claimed(&delivery());
+    let sender = sender(Arc::new(MockStorage::new())).await;
+    let mut work = claimed(&sender.delivery());
     work.payload = b"not json".to_vec();
-    let outcome = handler(Arc::new(MockStorage::new()))
-        .await
-        .0
-        .handle(&work)
-        .await;
+    let outcome = sender.handler.handle(&work).await;
     assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
 }
 
@@ -350,6 +402,11 @@ async fn test_malformed_delivery_is_permanent() {
 async fn test_revoked_session_logout_is_owed_and_delivered() {
     let mock = MockRp::start().await;
     let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let Sender {
+        handler,
+        verifier,
+        issuer,
+    } = sender(storage.clone()).await;
 
     let mut session = Session::new(
         profile_id(),
@@ -357,6 +414,10 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     session.client_id = Some("client-456".into());
+    session.issued = Some(IssuedSubject {
+        issuer_id: issuer.id,
+        sub: subject(),
+    });
     let first_party = Session::new(
         profile_id(),
         None,
@@ -399,7 +460,6 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
 
     let server = tokio::spawn(async move { mock.accept_and_respond(200).await });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let (handler, verifier) = handler(storage.clone()).await;
     let runner = WorkRunner::new(
         storage.clone(),
         "test-runner",
@@ -423,6 +483,7 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
         .validate_logout_token(&logout_token(&request), "client-456")
         .unwrap();
     assert_eq!(claims.sid.as_deref(), Some(session.id.to_string().as_str()));
+    assert_eq!(claims.sub, subject().to_string());
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -467,7 +528,7 @@ async fn run_logouts(
     let issuers = Arc::new(IssuerRegistry::new(storage.clone(), keys));
     let verifier = issuers.verifier(&issuer).await.unwrap();
     let handler =
-        common::crypto::with_tls(|| BackChannelLogoutHandler::new(issuers, storage.clone(), org));
+        common::crypto::with_tls(|| BackChannelLogoutHandler::new(issuers, storage.clone()));
     let runner = WorkRunner::new(
         storage,
         "logout-runner",
@@ -564,6 +625,20 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     session.client_id = Some("client-456".into());
+    // The installation's issuer, provisioned as its first start does, signed
+    // the session's tokens.
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        storage.as_ref(),
+        keys.as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        org,
+    )
+    .await
+    .unwrap();
+    session.issued = Some(IssuedSubject {
+        issuer_id: issuer.id,
+        sub: subject(),
+    });
     storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await
@@ -615,7 +690,7 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
         .validate_logout_token(&logout_token(&request), "client-456")
         .unwrap();
     assert_eq!(claims.sid.as_deref(), Some(session.id.to_string().as_str()));
-    assert_eq!(claims.sub, profile_id().to_string());
+    assert_eq!(claims.sub, subject().to_string());
 
     let delivered = record_when(&storage, owed, |r| r.state == WorkState::Completed).await;
     assert_eq!(delivered.result.as_deref(), Some("HTTP 200"));

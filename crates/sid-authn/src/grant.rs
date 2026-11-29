@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use sid_core::models::dpop::DPopBinding;
 use sid_core::models::{
-    ActorFence, AuditEntry, AuthCodeRedemption, MutationContext, OAuth2Client, OidcIssuer,
-    ResourceId, Session, SessionId,
+    ActorFence, AuditEntry, AuthCodeRedemption, IssuedSubject, MutationContext, OAuth2Client,
+    OidcIssuer, ResourceId, Session, SessionId,
 };
 use sid_plugin::GrantStore;
 use tracing::warn;
@@ -188,6 +188,21 @@ async fn end_compromised<H: GrantHost>(
         .map_err(GrantFailure::Host)
 }
 
+/// The issuer and `sub` an application session's tokens carry, as the session
+/// records them. A subject is the local ProfileId or a BindingId, both
+/// UUIDs: anything else is a host defect, and no tokens are issued for it.
+pub fn issued_subject<E>(issuer: &OidcIssuer, sub: &str) -> Result<IssuedSubject, GrantFailure<E>> {
+    let sub = uuid::Uuid::parse_str(sub).map_err(|e| {
+        GrantFailure::Issuance(sid_core::Error::Internal(format!(
+            "the subject is not an opaque identifier: {e}"
+        )))
+    })?;
+    Ok(IssuedSubject {
+        issuer_id: issuer.id,
+        sub,
+    })
+}
+
 /// Redeem an authorization code (RFC 6749 §4.1.3) for tokens of a new
 /// session. A code used before is refused and the session of its first use
 /// ends (RFC 6749 §4.1.2); of concurrent redemptions exactly one gets tokens.
@@ -263,6 +278,9 @@ pub async fn redeem_code<H: GrantHost>(
             )))
         })?);
     }
+    // The session keeps who its tokens name the user as, for the logout it
+    // owes this client when it ends.
+    session.issued = Some(issued_subject(&issuer, &claims.sub)?);
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, refresh) = host
         .oauth2()

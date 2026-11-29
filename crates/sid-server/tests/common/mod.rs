@@ -996,6 +996,16 @@ pub async fn federated_assignment(
     sid_core::models::PrincipalAssignmentFence::of(&stored).expect("assigned to its Profile")
 }
 
+/// What a relying party's session records of the tokens it was issued: an
+/// issuer and a subject of its own.
+#[allow(dead_code)]
+pub fn issued_subject() -> sid_core::models::IssuedSubject {
+    sid_core::models::IssuedSubject {
+        issuer_id: sid_core::models::IssuerId::generate(),
+        sub: uuid::Uuid::now_v7(),
+    }
+}
+
 /// The installation organization of every test server: applications the
 /// services register, and test clients built by hand, belong to it.
 #[allow(dead_code)]

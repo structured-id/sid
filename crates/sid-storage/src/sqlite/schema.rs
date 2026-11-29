@@ -351,8 +351,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     authenticated_by  BLOB CHECK (length(authenticated_by) = 16) REFERENCES sessions(id) ON DELETE SET NULL,
     -- The CSRF token a browser session carries.
     browser_csrf      BLOB,
+    -- The issuer and `sub` the tokens of a relying party's session carried,
+    -- recorded when they were issued; the logout it owes names the same.
+    issuer_id         BLOB CHECK (length(issuer_id) = 16) REFERENCES oidc_issuers(id),
+    issued_sub        BLOB CHECK (length(issued_sub) = 16),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
-        OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
+        OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
+    CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
+        OR (issuer_id IS NOT NULL AND issued_sub IS NOT NULL AND client_id IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_sessions_profile_id ON sessions(profile_id);

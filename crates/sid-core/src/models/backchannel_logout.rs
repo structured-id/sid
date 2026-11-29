@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::durable_work::{NewWork, WorkId, WorkKind};
+use super::oidc_issuer::IssuerId;
 
 /// Work kind delivering one back-channel logout.
 pub const LOGOUT_DELIVERY_KIND: &str = "logout.backchannel";
@@ -19,20 +20,27 @@ pub const LOGOUT_DELIVERY_ATTEMPTS: u32 = 6;
 const LOGOUT_NAMESPACE: Uuid = Uuid::from_u128(0x7c1e_52a9_03d4_4f6b_8a2e_91c0_5d37_e684);
 
 /// A back-channel logout owed to one relying party for one ended session,
-/// committed with the revocation that ends the session.
+/// committed with the revocation that ends the session. It names the user
+/// as the session's tokens did: the issuer and `sub` recorded when they were
+/// issued, never the subject today's registration would give.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogoutDelivery {
     pub client_id: String,
-    pub profile_id: String,
+    pub issuer_id: IssuerId,
+    pub sub: Uuid,
     pub session_id: String,
 }
 
 impl LogoutDelivery {
-    /// The logout an ended session owes, if it was issued to a client.
-    pub fn for_ended_session(session: &super::session::Session) -> Option<Self> {
-        session.client_id.as_ref().map(|client_id| Self {
+    /// The logout an ended session owes: one whose tokens went to a relying
+    /// party owes it; a first-party or machine session owes none.
+    pub fn for_ended_session<O>(session: &super::session::Session<O>) -> Option<Self> {
+        let client_id = session.client_id.as_ref()?;
+        let issued = session.issued?;
+        Some(Self {
             client_id: client_id.clone(),
-            profile_id: session.profile_id.to_string(),
+            issuer_id: issued.issuer_id,
+            sub: issued.sub,
             session_id: session.id.to_string(),
         })
     }

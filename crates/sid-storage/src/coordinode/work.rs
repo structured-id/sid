@@ -288,7 +288,11 @@ impl WorkStore for CoordinodeBackend {
             };
             let dead = failure.retry_at.is_none()
                 || get_int(row, "attempts")? >= get_int(row, "max_attempts")?;
-            let state = if dead {
+            // Cancelled work is neither dead nor due again: no alert.
+            let dead = dead && !failure.cancelled;
+            let state = if failure.cancelled {
+                WorkState::Cancelled
+            } else if dead {
                 WorkState::Failed
             } else {
                 WorkState::Pending

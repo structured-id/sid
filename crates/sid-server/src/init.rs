@@ -1489,7 +1489,6 @@ pub fn engine(
         maintenance,
     } = sid::work::CeWork::assemble(sid::work::CeWorkParts {
         storage: c.storage.clone(),
-        organization: c.organization.id,
         issuers: c.issuers.clone(),
         revocation: c.revocation_cache.clone(),
         event_bus: c.event_bus.clone(),

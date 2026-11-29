@@ -650,6 +650,7 @@ mod work_store {
         lease_fences_stale_worker,
         retries_then_fails,
         dead_letter_alert_commits_with_failure,
+        cancelled_work_ends_without_an_alert,
         expired_and_future_are_not_claimed,
         abandoned_last_attempt_fails,
         concurrent_claims_do_not_overlap,

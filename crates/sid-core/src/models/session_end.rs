@@ -74,26 +74,24 @@ impl SessionEnd {
 
     /// The work `ended` owes.
     pub fn owed_by(&self, ended: &Session) -> Vec<NewWork> {
-        self.owed(ended.id, ended.profile_id, ended.client_id.as_deref())
+        self.owed(
+            ended.id,
+            ended.profile_id,
+            LogoutDelivery::for_ended_session(ended),
+        )
     }
 
-    /// The work one ended session owes.
+    /// The work one ended session owes; `logout` is the logout owed to the
+    /// relying party its tokens went to, if they went to one.
     pub fn owed(
         &self,
         session_id: SessionId,
         profile_id: ProfileId,
-        client_id: Option<&str>,
+        logout: Option<LogoutDelivery>,
     ) -> Vec<NewWork> {
         let mut owed = Vec::with_capacity(3);
-        if let Some(client_id) = client_id {
-            owed.push(
-                LogoutDelivery {
-                    client_id: client_id.to_owned(),
-                    profile_id: profile_id.to_string(),
-                    session_id: session_id.to_string(),
-                }
-                .work(),
-            );
+        if let Some(logout) = logout {
+            owed.push(logout.work());
         }
         owed.push(self.revoked_event(session_id, profile_id).relay());
         owed.push(revocation(session_id));

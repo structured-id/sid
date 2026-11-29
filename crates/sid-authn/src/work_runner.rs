@@ -35,6 +35,9 @@ pub enum WorkOutcome {
     Ambiguous(String),
     /// Can never succeed (a rejected recipient): failed now, no retry.
     Permanent(String),
+    /// No longer owed (its target was removed since): recorded cancelled
+    /// with the reason, neither done nor a dead letter.
+    Cancelled(String),
 }
 
 /// Delays between attempts: the delay after attempt `n` is entry `n - 1`,
@@ -314,6 +317,20 @@ async fn attempt(
             let recorded = complete(completer, work, result, follow_up).await;
             return report(work, recorded, Settled::Completed);
         }
+        WorkOutcome::Cancelled(reason) => {
+            let failure = WorkFailure {
+                on_dead: None,
+                error: reason,
+                ambiguous: false,
+                retry_at: None,
+                cancelled: true,
+            };
+            return report(
+                work,
+                storage.fail_work(work.id, work.generation, &failure).await,
+                Settled::Cancelled,
+            );
+        }
         WorkOutcome::Retry(error) => (error, false, true),
         WorkOutcome::Ambiguous(error) => (error, true, true),
         WorkOutcome::Permanent(error) => (error, false, false),
@@ -338,6 +355,7 @@ async fn attempt(
         error,
         ambiguous,
         retry_at,
+        cancelled: false,
     };
     report(
         work,
@@ -365,6 +383,7 @@ async fn abandoned(
         error: ABANDONED_LAST_ATTEMPT.into(),
         ambiguous: true,
         retry_at: None,
+        cancelled: false,
     };
     report(
         work,

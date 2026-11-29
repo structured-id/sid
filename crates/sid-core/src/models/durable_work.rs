@@ -176,6 +176,10 @@ pub struct WorkFailure {
     /// Work enqueued in the same transaction when this failure ends the work
     /// (the dead-letter alert), so a recorded failure never lacks it.
     pub on_dead: Option<NewWork>,
+    /// The work is no longer owed (its target was removed): it ends
+    /// cancelled with `error` as the reason, whatever `retry_at` says, and
+    /// raises no dead-letter alert.
+    pub cancelled: bool,
 }
 
 /// Stored record of a piece of work.

@@ -728,6 +728,12 @@ impl OAuth {
             .collect();
         let fence = self.admitted_grant(&client, &session).await?;
         let sub = self.subject_for(&issuer, profile.id, &client).await?;
+        // The session keeps who its tokens name the user as, for the logout
+        // it owes this client when it ends.
+        session.issued = Some(sid_core::models::IssuedSubject {
+            issuer_id: issuer.id,
+            sub: uuid::Uuid::parse_str(&sub).map_err(|e| internal("issued subject", e))?,
+        });
         let signer = self.issuer_signer(&issuer).await?;
         let roles =
             sid_authn::account_roles::account_roles(self.storage.as_ref(), &profile).await?;

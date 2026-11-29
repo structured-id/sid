@@ -7577,8 +7577,11 @@ impl sid_plugin::WorkStore for MockStorage {
         let mut inner = self.inner.lock().unwrap();
         let dead = match inner.work.get_mut(&id) {
             Some((r, _, until)) if r.generation == generation && r.state == WorkState::Claimed => {
-                let dead = failure.retry_at.is_none() || r.attempts >= r.max_attempts;
-                r.state = if dead {
+                let dead = !failure.cancelled
+                    && (failure.retry_at.is_none() || r.attempts >= r.max_attempts);
+                r.state = if failure.cancelled {
+                    WorkState::Cancelled
+                } else if dead {
                     WorkState::Failed
                 } else {
                     WorkState::Pending

@@ -116,8 +116,7 @@ pub async fn test_session_limit_evicts_oldest(backend: &dyn StorageBackend) {
         .await
         .unwrap();
 
-    let mut oldest = super::create_test_session(profile.id);
-    oldest.client_id = Some(client.client_id.clone());
+    let mut oldest = super::create_relying_party_session(backend, profile.id, &client).await;
     oldest.created_at = Timestamp::now() - Duration::from_mins(2);
     backend
         .create_session_atomic(&oldest, 0, None, super::test_audit())
@@ -139,8 +138,10 @@ pub async fn test_session_limit_evicts_oldest(backend: &dyn StorageBackend) {
 }
 
 /// Every ended session owes what `SessionEnd` names, stored with the
-/// deletion: its client's back-channel logout (a first-party session owes
-/// none) and the `sid.session.revoked.v1` event with the reason and actor.
+/// deletion: its relying party's back-channel logout, naming the issuer and
+/// subject its tokens carried as the session recorded them (a first-party
+/// session, and a client session that issued no such tokens, owe none), and
+/// the `sid.session.revoked.v1` event with the reason and actor.
 /// Ending the same session again owes nothing new; work the caller owes
 /// commits with the deletion too, and deleting a missing session owes nothing.
 pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
@@ -157,12 +158,40 @@ pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
     let logout = |s: &Session| LogoutDelivery::for_ended_session(s).map(|l| l.work().id);
     let revoked = |s: &Session| end.revoked_event(s.id, s.profile_id).relay().id;
 
-    let mut single = super::create_test_session(profile.id);
-    single.client_id = Some(client.client_id.clone());
+    let single = super::create_relying_party_session(backend, profile.id, &client).await;
     backend
         .create_session(&single, super::test_audit())
         .await
         .unwrap();
+    // The store keeps who the session's tokens named the user as.
+    let stored = backend.get_session(single.id).await.unwrap().unwrap();
+    assert_eq!(stored.issued, single.issued);
+    assert!(single.issued.is_some());
+
+    // A client session whose tokens named no subject (a machine client's)
+    // owes the event and no logout.
+    let mut machine = super::create_test_session(profile.id);
+    machine.client_id = Some(client.client_id.clone());
+    backend
+        .create_session(&machine, super::test_audit())
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .get_session(machine.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .issued,
+        None
+    );
+    backend
+        .delete_session(machine.id, &end, super::test_audit())
+        .await
+        .unwrap();
+    assert!(logout(&machine).is_none());
+    assert!(backend.get_work(revoked(&machine)).await.unwrap().is_some());
+
     let caller_owed = work(&unique_kind("session_end"));
     backend
         .delete_session(
@@ -190,6 +219,21 @@ pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
     let event: Event = serde_json::from_slice(&owed_event.payload).unwrap();
     assert_eq!(event.data["reason"], "admin");
     assert_eq!(event.data["by"], "admin-actor");
+    // The logout carries the recorded issuer and subject, not a lookup made
+    // when the session ended.
+    let owed_logout = backend
+        .export_work()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| Some(w.record.id) == logout(&single))
+        .expect("the logout is exported with its payload");
+    let delivery: LogoutDelivery = serde_json::from_slice(&owed_logout.payload).unwrap();
+    assert_eq!(
+        Some(delivery),
+        LogoutDelivery::for_ended_session(&single),
+        "the owed logout does not name the session's issued subject"
+    );
 
     // A session that is already gone ends nothing and owes nothing.
     let missing = super::create_test_session(profile.id);
@@ -199,8 +243,7 @@ pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
         .unwrap();
     assert!(backend.get_work(revoked(&missing)).await.unwrap().is_none());
 
-    let mut bulk = super::create_test_session(profile.id);
-    bulk.client_id = Some(client.client_id.clone());
+    let bulk = super::create_relying_party_session(backend, profile.id, &client).await;
     let first_party = super::create_test_session(profile.id);
     for s in [&bulk, &first_party] {
         backend

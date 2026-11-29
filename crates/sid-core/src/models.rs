@@ -279,7 +279,7 @@ pub use security_policy::{
 };
 pub use service_binding::{BindingId, BindingScope, EmptyBindingScope, ServiceBinding};
 pub use session::{
-    AuthLevel, BrowserCsrfToken, BrowserSecretHash, GrantAuthentication, Session,
+    AuthLevel, BrowserCsrfToken, BrowserSecretHash, GrantAuthentication, IssuedSubject, Session,
     SessionAuthentication, SessionDecayLevel, SessionId,
 };
 pub use session_end::{

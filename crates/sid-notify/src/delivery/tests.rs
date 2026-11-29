@@ -144,6 +144,7 @@ async fn settle(
                     ambiguous: false,
                     retry_at: Some(Timestamp::now()),
                     on_dead: None,
+                    cancelled: false,
                 },
             )
             .await

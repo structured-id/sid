@@ -18,10 +18,10 @@ use jiff::Timestamp;
 use sid_core::models::session::{Elevation, SECOND_FACTOR_SCOPE};
 use sid_core::models::{
     AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken, BrowserSecretHash,
-    GrantAuthentication, MutationContext, NativeExchange, NativeGeneration, NativeGenerationState,
-    NativePresented, NativeRotation, NativeRotationOutcome, ProfileId, RefreshToken,
-    RevocationReason, Session, SessionAuthentication, SessionEnd, SessionGrants, SessionId,
-    SignInProof, StoredNativeGeneration,
+    GrantAuthentication, IssuedSubject, MutationContext, NativeExchange, NativeGeneration,
+    NativeGenerationState, NativePresented, NativeRotation, NativeRotationOutcome, ProfileId,
+    RefreshToken, RevocationReason, Session, SessionAuthentication, SessionEnd, SessionGrants,
+    SessionId, SignInProof, StoredNativeGeneration,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use uuid::Uuid;
@@ -42,7 +42,8 @@ const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS cl
     s.policy_grace AS policy_grace, s.grace_deadline AS grace_deadline,
     s.created_at AS created_at, s.expires_at AS expires_at,
     s.last_activity_at AS last_activity_at, s.browser_secret_hash AS browser_secret_hash,
-    s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by";
+    s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by,
+    s.issuer_id AS issuer_id, s.issued_sub AS issued_sub";
 
 const TOKEN: &str = "t.id AS id, t.token_hash AS token_hash, t.session_id AS session_id,
     t.profile_id AS profile_id, t.client_id AS client_id, t.scopes AS scopes,
@@ -197,7 +198,23 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
             .map(BrowserCsrfToken::try_from)
             .transpose()?,
         authenticated_by: get_opt_id(row, "authenticated_by")?,
+        issued: issued(row)?,
     })
+}
+
+/// The issuer and subject a session's tokens carried: stored together or not
+/// at all.
+fn issued(row: &Row) -> SidResult<Option<IssuedSubject>> {
+    match (
+        get_opt_id(row, "issuer_id")?,
+        get_opt_uuid(row, "issued_sub")?,
+    ) {
+        (Some(issuer_id), Some(sub)) => Ok(Some(IssuedSubject { issuer_id, sub })),
+        (None, None) => Ok(None),
+        _ => Err(SidError::Storage(
+            "a session's issuer and issued subject must be stored together".into(),
+        )),
+    }
 }
 
 /// Store a new session in `tx`; an existing id is `Conflict`.
@@ -206,7 +223,21 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
     if get(tx, session.id)?.is_some() {
         return Err(SidError::Conflict("session already exists".into()));
     }
+    // Tokens naming a subject go to a client: the SQL engines check the same.
+    if session.issued.is_some() && session.client_id.is_none() {
+        return Err(SidError::Validation(
+            "a session with an issued subject belongs to a client".into(),
+        ));
+    }
     let params = Params::default()
+        .with(
+            "issuer_id",
+            opt_uuid(session.issued.as_ref().map(|i| i.issuer_id.as_uuid())),
+        )
+        .with(
+            "issued_sub",
+            opt_uuid(session.issued.as_ref().map(|i| &i.sub)),
+        )
         .with("id", session_value(session.id))
         .with("profile_id", profile_value(session.profile_id))
         .with("client_id", opt_text(session.client_id.as_deref()))
@@ -252,7 +283,8 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             policy_grace: $policy_grace, grace_deadline: $grace_deadline,
             created_at: $created_at, expires_at: $expires_at,
             last_activity_at: $last_activity_at, browser_secret_hash: $browser_secret_hash,
-            browser_csrf: $browser_csrf, authenticated_by: $authenticated_by})",
+            browser_csrf: $browser_csrf, authenticated_by: $authenticated_by,
+            issuer_id: $issuer_id, issued_sub: $issued_sub})",
         elevation_params(params, session.elevation),
     )?;
     Ok(())

@@ -152,6 +152,23 @@ async fn test_device_flow_issues_tokens_once() {
             .count()
     };
     assert_eq!(device_sessions().await, 1, "one session for the device");
+    // The device's session records the issuer and subject of its tokens, for
+    // the logout it owes the client when it ends.
+    let device_session = svc
+        .storage
+        .list_sessions(&profile.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.client_id.as_deref() == Some(client.client_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        device_session.issued,
+        Some(sid_core::models::IssuedSubject {
+            issuer_id: svc.issuer.id,
+            sub: uuid::Uuid::parse_str(&claims.sub).unwrap(),
+        })
+    );
 
     let err = svc
         .auth

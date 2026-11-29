@@ -14,7 +14,13 @@ fn end() -> SessionEnd {
 fn test_client_session_owes_logout_and_event() {
     let (sid, pid) = (SessionId::generate(), ProfileId::generate());
 
-    let owed = end().owed(sid, pid, Some("rp"));
+    let to_rp = LogoutDelivery {
+        client_id: "rp".into(),
+        issuer_id: crate::models::IssuerId::generate(),
+        sub: Uuid::now_v7(),
+        session_id: sid.to_string(),
+    };
+    let owed = end().owed(sid, pid, Some(to_rp.clone()));
     let kinds: Vec<&str> = owed.iter().map(|w| w.kind.as_str()).collect();
     assert_eq!(
         kinds,
@@ -25,8 +31,7 @@ fn test_client_session_owes_logout_and_event() {
         ]
     );
     let logout: LogoutDelivery = serde_json::from_slice(&owed[0].payload).unwrap();
-    assert_eq!(logout.client_id, "rp");
-    assert_eq!(logout.session_id, sid.to_string());
+    assert_eq!(logout, to_rp);
 
     let first_party = end().owed(sid, pid, None);
     let kinds: Vec<&str> = first_party.iter().map(|w| w.kind.as_str()).collect();

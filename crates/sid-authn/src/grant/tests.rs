@@ -466,7 +466,7 @@ impl GrantHost for Host {
         _scopes: &[String],
     ) -> Result<AccountClaims, &'static str> {
         Ok(AccountClaims {
-            sub: format!("ref-{}", account.0),
+            sub: subject_of(account).to_string(),
             roles: vec![],
             id_token: None,
             custom_claims: None,
@@ -499,6 +499,12 @@ impl GrantHost for Host {
     }
 }
 
+/// The host's stable subject for `account`: an opaque identifier that is
+/// not the account's own.
+fn subject_of(account: &Account) -> uuid::Uuid {
+    uuid::Uuid::from_u128(0x0192_b1e0_7c3a_7f4e_8a5d_0000_0000_0000 + u128::from(account.0))
+}
+
 fn code_grant(code: &str) -> CodeGrant<'_> {
     CodeGrant {
         code: Some(code),
@@ -526,8 +532,10 @@ async fn access_claims(host: &Host, response: &TokenResponse) -> crate::jwt::Acc
 
 // One user's two sign-ins are two sessions with their own identifiers, each
 // associated with the same user; the tokens carry the host's stable subject
-// for that user and no `pid`, and a renewal keeps both the session and the
-// user.
+// for that user and no `pid`, each session records the issuer and subject
+// its tokens carried, and a renewal keeps both the session and the user.
+// Bug prevented: the session kept no record of the subject it was issued, so
+// its logout was addressed by whatever the registration said later.
 #[tokio::test]
 async fn test_user_association_is_stable_across_sessions_and_renewal() {
     let host = Host::new().await;
@@ -540,15 +548,20 @@ async fn test_user_association_is_stable_across_sessions_and_renewal() {
     assert!(first.id_token.is_none());
     for response in [&first, &second] {
         let claims = access_claims(&host, response).await;
-        assert_eq!(claims.sub, "ref-7");
+        assert_eq!(claims.sub, subject_of(&Account(7)).to_string());
         assert!(claims.pid.is_none());
     }
+    let issued = sid_core::models::IssuedSubject {
+        issuer_id: host.issuer.id,
+        sub: subject_of(&Account(7)),
+    };
     let (first_session, second_session) = host.grants.with(|g| {
         assert_eq!(g.sessions.len(), 2);
         assert_ne!(g.sessions[0].id, g.sessions[1].id);
         for session in &g.sessions {
             assert_eq!(session.profile_id, Account(7));
             assert_eq!(session.client_id.as_deref(), Some("cabinet"));
+            assert_eq!(session.issued, Some(issued));
         }
         assert!(g.refresh.iter().all(|t| t.profile_id == Account(7)));
         assert!(g.codes.iter().all(|c| c.used));
@@ -558,7 +571,10 @@ async fn test_user_association_is_stable_across_sessions_and_renewal() {
     let renewed = refresh(&host, first.refresh_token.as_deref())
         .await
         .unwrap();
-    assert_eq!(access_claims(&host, &renewed).await.sub, "ref-7");
+    assert_eq!(
+        access_claims(&host, &renewed).await.sub,
+        subject_of(&Account(7)).to_string()
+    );
     host.grants.with(|g| {
         let rotated = g
             .refresh

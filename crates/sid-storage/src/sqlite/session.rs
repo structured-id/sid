@@ -5,7 +5,7 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        AuthLevel, BrowserCsrfToken, BrowserSecretHash, MutationContext, ProfileId,
+        AuthLevel, BrowserCsrfToken, BrowserSecretHash, IssuedSubject, MutationContext, ProfileId,
         RevocationReason, Session, SessionAuthentication, SessionEnd, SessionId,
         session::Elevation,
     },
@@ -69,7 +69,20 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
             .map(BrowserCsrfToken::try_from)
             .transpose()?,
         authenticated_by: col(row, "authenticated_by")?,
+        issued: issued_col(row)?,
     })
+}
+
+/// The issuer and subject a session's tokens carried: stored together or not
+/// at all.
+fn issued_col(row: &sqlx::sqlite::SqliteRow) -> SidResult<Option<IssuedSubject>> {
+    match (col(row, "issuer_id")?, col(row, "issued_sub")?) {
+        (Some(issuer_id), Some(sub)) => Ok(Some(IssuedSubject { issuer_id, sub })),
+        (None, None) => Ok(None),
+        _ => Err(SidError::Storage(
+            "a session's issuer and issued subject must be stored together".into(),
+        )),
+    }
 }
 
 /// Insert `session` through `executor`; an existing session with its id is a
@@ -82,8 +95,9 @@ where
         "INSERT INTO sessions (id, profile_id, client_id, device_id, ip_address, user_agent,
             scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
-            expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
+            issuer_id, issued_sub)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -107,6 +121,8 @@ where
     .bind(session.browser_secret_hash.map(|h| h.as_bytes().to_vec()))
     .bind(session.browser_csrf.map(|t| t.as_bytes().to_vec()))
     .bind(session.authenticated_by)
+    .bind(session.issued.map(|i| i.issuer_id))
+    .bind(session.issued.map(|i| i.sub))
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;

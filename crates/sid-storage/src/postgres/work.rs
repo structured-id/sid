@@ -358,7 +358,8 @@ async fn complete_many(pool: &PgPool, works: &[WorkCompletion]) -> SidResult<Vec
 /// inserted only when this attempt ended the work as failed.
 const FAIL_SQL: &str = "WITH failed AS (
          UPDATE durable_work SET
-             state = CASE WHEN $10::timestamptz IS NULL OR attempts >= max_attempts
+             state = CASE WHEN $12::bool THEN 'cancelled'
+                          WHEN $10::timestamptz IS NULL OR attempts >= max_attempts
                           THEN 'failed' ELSE 'pending' END,
              not_before = COALESCE($10, not_before), last_error = $9, ambiguous = $11,
              lease_owner = NULL, lease_until = NULL, updated_at = NOW()
@@ -387,6 +388,7 @@ async fn fail(
         .bind(&failure.error)
         .bind(failure.retry_at.pg())
         .bind(failure.ambiguous)
+        .bind(failure.cancelled)
         .fetch_one(pool)
         .await
         .and_then(|row| row.try_get::<bool, _>(0))

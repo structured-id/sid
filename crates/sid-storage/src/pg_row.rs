@@ -406,6 +406,25 @@ pub struct SessionRow {
     pub browser_secret_hash: Option<Vec<u8>>,
     pub browser_csrf: Option<Vec<u8>>,
     pub authenticated_by: Option<SessionId>,
+    pub issuer_id: Option<sid_core::models::IssuerId>,
+    pub issued_sub: Option<Uuid>,
+}
+
+/// The issuer and subject a session's tokens carried: stored together or
+/// not at all.
+fn issued_subject(
+    issuer_id: Option<sid_core::models::IssuerId>,
+    sub: Option<Uuid>,
+) -> SidResult<Option<sid_core::models::IssuedSubject>> {
+    match (issuer_id, sub) {
+        (Some(issuer_id), Some(sub)) => {
+            Ok(Some(sid_core::models::IssuedSubject { issuer_id, sub }))
+        }
+        (None, None) => Ok(None),
+        _ => Err(SidError::Storage(
+            "a session's issuer and issued subject must be stored together".into(),
+        )),
+    }
 }
 
 /// A stored assurance level; an unknown one is an error, never `Basic`.
@@ -464,6 +483,7 @@ impl SessionRow {
                 .map(sid_core::models::BrowserCsrfToken::try_from)
                 .transpose()?,
             authenticated_by: self.authenticated_by,
+            issued: issued_subject(self.issuer_id, self.issued_sub)?,
         })
     }
 }

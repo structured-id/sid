@@ -278,13 +278,15 @@ impl WorkStore for SqliteBackend {
         let retry_at = failure.retry_at.as_ref().map(fmt_dt);
         let state: Option<String> = sqlx::query_scalar(
             "UPDATE durable_work SET
-                state = CASE WHEN ? IS NULL OR attempts >= max_attempts
+                state = CASE WHEN ? THEN 'cancelled'
+                             WHEN ? IS NULL OR attempts >= max_attempts
                              THEN 'failed' ELSE 'pending' END,
                 not_before = COALESCE(?, not_before), last_error = ?, ambiguous = ?,
                 lease_owner = NULL, lease_until = NULL, updated_at = ?
              WHERE id = ? AND generation = ? AND state = 'claimed'
              RETURNING state",
         )
+        .bind(failure.cancelled)
         .bind(&retry_at)
         .bind(&retry_at)
         .bind(&failure.error)

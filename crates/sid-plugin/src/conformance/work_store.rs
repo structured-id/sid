@@ -31,6 +31,7 @@ fn retry(error: &str, at: Timestamp) -> WorkFailure {
         ambiguous: false,
         retry_at: Some(at),
         on_dead: None,
+        cancelled: false,
     }
 }
 
@@ -417,6 +418,7 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         // Already due, whatever the store's clock says.
         retry_at: Some(Timestamp::now() - Duration::from_secs(5)),
         on_dead: Some(alert.clone()),
+        cancelled: false,
     };
     assert!(
         store
@@ -445,6 +447,7 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         ambiguous: false,
         retry_at: None,
         on_dead: Some(alert.clone()),
+        cancelled: false,
     };
     assert!(
         store
@@ -463,6 +466,55 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         .expect("dead work lost its alert");
     assert_eq!(stored.state, WorkState::Pending);
     assert_eq!(stored.kind, alert_kind);
+}
+
+/// Work that is no longer owed ends cancelled with its reason, whatever
+/// attempts remain: it is neither done nor a dead letter, so the alert
+/// offered with it is not stored and it is never handed out again.
+/// Bug prevented: a delivery whose target was removed was recorded as
+/// completed, reading as a delivered logout.
+pub async fn cancelled_work_ends_without_an_alert(store: &dyn WorkStore) {
+    let kind = unique_kind("cancelled");
+    let alert_kind = unique_kind("cancelled_alert");
+    let item = work(&kind);
+    store.enqueue_work(&item).await.unwrap();
+    let alert = work(&alert_kind);
+
+    let claimed = store
+        .claim_work(from_ref(&kind), "w", 10, LEASE)
+        .await
+        .unwrap();
+    let failure = WorkFailure {
+        error: "client removed".into(),
+        ambiguous: false,
+        // A retry time does not keep cancelled work alive.
+        retry_at: Some(Timestamp::now() - Duration::from_secs(5)),
+        on_dead: Some(alert.clone()),
+        cancelled: true,
+    };
+    assert!(
+        store
+            .fail_work(item.id, claimed[0].generation, &failure)
+            .await
+            .unwrap()
+    );
+
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(record.state, WorkState::Cancelled);
+    assert_eq!(record.last_error.as_deref(), Some("client removed"));
+    assert!(record.result.is_none());
+    assert!(
+        store.get_work(alert.id).await.unwrap().is_none(),
+        "cancelled work raised a dead-letter alert"
+    );
+    assert!(
+        store
+            .claim_work(from_ref(&kind), "w", 10, LEASE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "cancelled work was handed out again"
+    );
 }
 
 /// Work past its expiry is recorded expired and never handed out; work not
@@ -540,6 +592,7 @@ pub async fn abandoned_last_attempt_fails(store: &dyn WorkStore) {
         ambiguous: true,
         retry_at: None,
         on_dead: Some(alert.clone()),
+        cancelled: false,
     };
     assert!(
         store
@@ -632,6 +685,7 @@ pub async fn export_import_round_trip(store: &dyn WorkStore) {
         ambiguous: true,
         retry_at: None,
         on_dead: None,
+        cancelled: false,
     };
     store
         .fail_work(items[1].id, generation(items[1].id), &permanent)

@@ -10,9 +10,7 @@
 use crate::issuer::IssuerRegistry;
 use crate::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use async_trait::async_trait;
-use sid_core::models::{
-    ClaimedWork, LOGOUT_DELIVERY_KIND, LogoutDelivery, NewWork, OrgId, ProfileId, WorkKind,
-};
+use sid_core::models::{ClaimedWork, LOGOUT_DELIVERY_KIND, LogoutDelivery, NewWork, WorkKind};
 use sid_plugin::StorageBackend;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,19 +32,15 @@ pub struct BackChannelLogoutHandler {
     kind: WorkKind,
     issuers: Arc<IssuerRegistry>,
     storage: Arc<dyn StorageBackend>,
-    /// The organization that manages this installation's Profiles.
-    managing: OrgId,
     http: reqwest::Client,
 }
 
 impl BackChannelLogoutHandler {
-    /// A handler issuing each logout token as the client's issuer, naming the
-    /// subject as the client's ID tokens did, in the installation whose
-    /// organization `managing` manages its Profiles.
+    /// A handler issuing each logout token as the issuer of the ended
+    /// session's tokens, naming the subject those tokens carried.
     pub fn new(
         issuers: Arc<IssuerRegistry>,
         storage: Arc<dyn StorageBackend>,
-        managing: OrgId,
     ) -> Result<Self, sid_plugin::http::HttpClientError> {
         let http = sid_plugin::client_builder()?
             .timeout(DELIVERY_TIMEOUT)
@@ -55,7 +49,6 @@ impl BackChannelLogoutHandler {
             kind: WorkKind::new(LOGOUT_DELIVERY_KIND).expect("the logout kind is valid"),
             issuers,
             storage,
-            managing,
             http,
         })
     }
@@ -82,51 +75,41 @@ impl WorkHandler for BackChannelLogoutHandler {
             Ok(delivery) => delivery,
             Err(e) => return WorkOutcome::Permanent(format!("malformed logout delivery: {e}")),
         };
+        // The registration decides whether the logout may still be sent: a
+        // removed client or endpoint cancels it. The RP's session is not
+        // thereby known to have ended, so this is never recorded as done.
         let client = match self.storage.get_oauth2_client(&delivery.client_id).await {
             Ok(Some(client)) => client,
-            // A removed client holds no session to end.
-            Ok(None) => return WorkOutcome::Done(Some("client removed".into())),
+            Ok(None) => return WorkOutcome::Cancelled("client removed".into()),
             Err(e) => return WorkOutcome::Retry(format!("client lookup: {e}")),
         };
         let Some(logout_uri) = client.backchannel_logout_uri.as_deref() else {
-            return WorkOutcome::Done(Some("no back-channel logout endpoint".into()));
+            return WorkOutcome::Cancelled("no back-channel logout endpoint".into());
         };
-        let profile_id = match ProfileId::parse(&delivery.profile_id) {
-            Ok(id) => id,
-            Err(e) => return WorkOutcome::Permanent(format!("bad profile id: {e}")),
-        };
-        // Signed by the issuer the client's tokens came from, whose keys the
-        // RP trusts.
+        // Signed by the issuer the session's tokens came from, never by the
+        // one today's registration would select: the client must still be
+        // that issuer's.
         let issuer = match client.org_id {
             Some(org) => match self.issuers.of_org(org).await {
-                Ok(Some(issuer)) => issuer,
-                Ok(None) => return WorkOutcome::Done(Some("client has no issuer".into())),
+                Ok(issuer) => issuer.filter(|issuer| issuer.id == delivery.issuer_id),
                 Err(e) => return WorkOutcome::Retry(format!("issuer lookup: {e}")),
             },
-            None => return WorkOutcome::Done(Some("client has no issuer".into())),
+            None => None,
         };
-        // The subject is the one this client's ID tokens carried, under the
-        // rule of the same hop.
-        let rule = match crate::subject::SubjectRule::for_hop(&issuer, &client, self.managing) {
-            Ok(rule) => rule,
-            Err(e) => return WorkOutcome::Permanent(format!("subject rule: {e}")),
+        let Some(issuer) = issuer else {
+            return WorkOutcome::Cancelled(
+                "the client is no longer registered at the session's issuer".into(),
+            );
         };
-        let sub =
-            match crate::subject::known_subject(self.storage.as_ref(), profile_id, &client, rule)
-                .await
-            {
-                Ok(Some(sub)) => sub,
-                // No binding: the client never received a token for this profile.
-                Ok(None) => return WorkOutcome::Done(Some("client never saw this profile".into())),
-                Err(e) => return WorkOutcome::Retry(format!("subject lookup: {e}")),
-            };
         let signer = match self.issuers.signer(&issuer).await {
             Ok(signer) => signer,
             Err(e) => return WorkOutcome::Retry(format!("issuer signing key: {e}")),
         };
+        // The subject and session the client's tokens named, as recorded
+        // when they were issued (Back-Channel Logout 1.0 §2.4).
         let token = match crate::jwt::logout_token_signed_by(
             signer.as_ref(),
-            &sub,
+            &delivery.sub.to_string(),
             &client.client_id,
             Some(&delivery.session_id),
         ) {

@@ -6032,6 +6032,7 @@ async fn test_admin_suspend_ends_live_sessions() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     session.client_id = Some("rp-client".into());
+    session.issued = Some(common::issued_subject());
     let storage = MockStorage::new()
         .with_profile(profile)
         .with_session(session.clone());
@@ -6245,6 +6246,7 @@ async fn test_admin_revoke_all_sessions_stops_tokens_and_owes_logout() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     session.client_id = Some("rp-client".into());
+    session.issued = Some(common::issued_subject());
     let storage = MockStorage::new()
         .with_profile(profile)
         .with_session(session.clone());
@@ -10275,6 +10277,7 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     earlier.client_id = Some("rp-client".into());
+    earlier.issued = Some(common::issued_subject());
     use sha2::{Digest, Sha256};
     let token = "reset-token";
     let token_hash: String = Sha256::digest(token.as_bytes())
