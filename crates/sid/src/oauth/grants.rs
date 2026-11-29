@@ -1133,14 +1133,11 @@ impl OAuth {
             if refresh.client_id != client.client_id {
                 return Err(not_its_own());
             }
-            self.storage
-                .revoke_refresh_tokens_by_family(
-                    refresh.family_id,
-                    AuditEntry::system("token.revoke", refresh.id.to_string()).into(),
-                )
-                .await?;
-            // The grant is its application session: ending it stops the
-            // access tokens issued under it.
+            // The grant is its application session, and ending it is one
+            // storage transition: the session's refresh tokens (the whole
+            // family) end with it, with what it owes and its audit record,
+            // so no failure leaves the refresh token revoked while the
+            // access tokens still authorize.
             self.end_revoked_grant(refresh.session_id, &client.client_id)
                 .await?;
         }
