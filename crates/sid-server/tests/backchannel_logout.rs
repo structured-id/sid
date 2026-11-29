@@ -256,6 +256,45 @@ async fn test_logout_names_the_subject_the_session_was_issued() {
     );
 }
 
+/// Each attempt of one logout signs a token of its own: a later attempt is
+/// never an earlier token sent again, so it is valid however long after the
+/// first one it is made, and it names the same client, session and subject.
+/// Bug prevented: a retry made past the first token's two minutes carrying
+/// that expired token, which the relying party must refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_every_attempt_signs_its_own_token_for_the_same_session() {
+    let mock = MockRp::start().await;
+    let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let sender = sender(storage).await;
+
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let (request, outcome) = tokio::join!(mock.accept_and_respond(200), sender.attempt());
+        assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
+        tokens.push(logout_token(&request));
+    }
+
+    let claims: Vec<_> = tokens
+        .iter()
+        .map(|token| {
+            sender
+                .verifier
+                .validate_logout_token(token, "client-456")
+                .unwrap()
+        })
+        .collect();
+    assert_ne!(tokens[0], tokens[1]);
+    assert_ne!(claims[0].jti, claims[1].jti);
+    for claims in &claims {
+        assert_eq!(claims.sub, subject().to_string());
+        assert_eq!(
+            claims.sid.as_deref(),
+            Some(sender.delivery().session_id.as_str())
+        );
+        assert_eq!(claims.aud, "client-456");
+    }
+}
+
 /// An RP answering with an error is retried: the logout is still owed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_rp_error_is_retried() {

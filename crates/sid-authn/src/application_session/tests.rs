@@ -406,6 +406,75 @@ async fn a_sign_in_completes_across_replicas() {
     assert_eq!(read.csrf_token, session.csrf_token);
 }
 
+/// The issuer's logout of an issuer session, as its back channel posts it.
+fn logout_of(world: &World, sid: &str) -> Vec<u8> {
+    let now = jiff::Timestamp::now().as_second();
+    let token = world.registry.sign(
+        "logout+jwt",
+        &serde_json::json!({
+            "iss": ISSUER,
+            "sub": "subject-1",
+            "aud": CLIENT,
+            "iat": now,
+            "exp": now + 120,
+            "jti": random_token(),
+            "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+            "sid": sid,
+        }),
+    );
+    format!("logout_token={token}").into_bytes()
+}
+
+/// A callback that arrives after the issuer ended its issuer session opens
+/// nothing (Back-Channel Logout 1.0 §2.7): the logout reached one replica
+/// while the browser was still on its way back, and the callback completing
+/// at another replica finds it in the shared store. The sign-in is used up,
+/// no session is stored, and a logout of another issuer session does not
+/// stand in the way of this one's sign-in.
+/// Bug prevented: a delayed callback recreating the session its logout had
+/// already ended.
+#[tokio::test]
+async fn a_callback_after_its_sessions_logout_opens_nothing() {
+    const FORM: &str = "application/x-www-form-urlencoded";
+    let world = World::new();
+    let (first, second) = (world.replica(), world.replica());
+
+    // Another issuer session's logout ends nothing of this sign-in.
+    assert_eq!(
+        first
+            .receive_logout(FORM, &logout_of(&world, "issuer-session-2"))
+            .await,
+        LogoutReceipt::Recorded
+    );
+    let id = sign_in(&world, &second).await;
+    first.read(&page_call(&id, "")).await.expect("a session");
+
+    // The logout of this sign-in's issuer session arrives before its callback.
+    let start = first.start_sign_in("/home").await.unwrap();
+    assert_eq!(
+        first
+            .receive_logout(FORM, &logout_of(&world, "issuer-session-1"))
+            .await,
+        LogoutReceipt::Recorded
+    );
+    let failure = second
+        .complete_sign_in(Some(&start.browser_secret), answered(&world, &start))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(failure, SignInFailure::EndedAtIssuer),
+        "{failure:?}"
+    );
+    assert!(failure.took_the_sign_in());
+    // The session that existed before the logout ends at its next use, and
+    // nothing was stored for the late callback.
+    assert!(matches!(
+        first.read(&page_call(&id, "")).await,
+        Err(SessionFailure::NotSignedIn)
+    ));
+    assert!(world.store().get_session(&id).await.unwrap().is_none());
+}
+
 /// A callback is used once: replayed at either replica it finds no sign-in
 /// and makes no session.
 #[tokio::test]
