@@ -590,7 +590,7 @@ async fn ended_at_the_issuer(
         .unwrap();
     let work = LogoutDelivery::for_ended_session(&ended)
         .expect("a session issued to the client owes it a logout")
-        .work();
+        .work(sid_core::models::LogoutRetries::DEFAULT);
     ClaimedWork {
         id: work.id,
         kind: work.kind,

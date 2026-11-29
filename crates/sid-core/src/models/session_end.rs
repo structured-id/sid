@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What an ended session owes, committed with the deletion that ends it.
 
-use super::backchannel_logout::LogoutDelivery;
+use super::backchannel_logout::{LogoutDelivery, LogoutRetries, LogoutRetriesByClient};
 use super::durable_work::{NewWork, WorkId, WorkKind};
 use super::event::{Event, event_types};
 use super::profile::ProfileId;
@@ -73,25 +73,28 @@ impl SessionEnd {
     }
 
     /// The work `ended` owes.
-    pub fn owed_by(&self, ended: &Session) -> Vec<NewWork> {
-        self.owed(
-            ended.id,
-            ended.profile_id,
-            LogoutDelivery::for_ended_session(ended),
-        )
+    /// `retries` holds the logout retries of the clients the ended sessions
+    /// belong to, read with their end.
+    pub fn owed_by(&self, ended: &Session, retries: &LogoutRetriesByClient) -> Vec<NewWork> {
+        let logout = LogoutDelivery::for_ended_session(ended).map(|logout| {
+            let retries = retries.get(&logout.client_id).copied().unwrap_or_default();
+            (logout, retries)
+        });
+        self.owed(ended.id, ended.profile_id, logout)
     }
 
     /// The work one ended session owes; `logout` is the logout owed to the
-    /// relying party its tokens went to, if they went to one.
+    /// relying party its tokens went to, if they went to one, with the
+    /// retries its client is set to.
     pub fn owed(
         &self,
         session_id: SessionId,
         profile_id: ProfileId,
-        logout: Option<LogoutDelivery>,
+        logout: Option<(LogoutDelivery, LogoutRetries)>,
     ) -> Vec<NewWork> {
         let mut owed = Vec::with_capacity(3);
-        if let Some(logout) = logout {
-            owed.push(logout.work());
+        if let Some((logout, retries)) = logout {
+            owed.push(logout.work(retries));
         }
         owed.push(self.revoked_event(session_id, profile_id).relay());
         owed.push(revocation(session_id));

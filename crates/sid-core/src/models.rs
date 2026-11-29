@@ -121,7 +121,10 @@ pub use authz::{
     SCIM_USER_DEACTIVATE, SCIM_USER_DELETE, SCIM_USER_READ, SCIM_USER_UPDATE, ScopeType,
     SodConflictRule, TOKEN_INSPECTOR_ROLE, TOKEN_INTROSPECT, Uncovered, is_invite_action,
 };
-pub use backchannel_logout::{LOGOUT_DELIVERY_ATTEMPTS, LOGOUT_DELIVERY_KIND, LogoutDelivery};
+pub use backchannel_logout::{
+    LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutRetries, LogoutRetriesByClient,
+    TooManyLogoutRetries,
+};
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
 pub use bootstrap_policy::{BootstrapPolicy, CentralAdoption};
 pub use branding::{

@@ -14,8 +14,65 @@ use super::oidc_issuer::IssuerId;
 /// Work kind delivering one back-channel logout.
 pub const LOGOUT_DELIVERY_KIND: &str = "logout.backchannel";
 
-/// Attempts per logout delivery: the first and five retries.
-pub const LOGOUT_DELIVERY_ATTEMPTS: u32 = 6;
+/// How many times a relying party's logout is tried again after its first
+/// attempt: the issuer's setting for one client. None leaves the first
+/// attempt alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct LogoutRetries(u32);
+
+impl LogoutRetries {
+    /// Five retries, as a client registered without a setting gets.
+    pub const DEFAULT: Self = Self(5);
+
+    /// The most a client may be given: with the first attempt it still fits
+    /// the attempt count every store keeps (a signed 32-bit integer).
+    pub const MAX: u32 = i32::MAX.unsigned_abs() - 1;
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The attempts a delivery under this setting has: the first and the
+    /// retries.
+    pub const fn attempts(self) -> u32 {
+        // At most `MAX + 1`, which a u32 holds.
+        self.0 + 1
+    }
+}
+
+impl Default for LogoutRetries {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// More retries than [`LogoutRetries::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("logout retries must be at most {}", LogoutRetries::MAX)]
+pub struct TooManyLogoutRetries;
+
+impl TryFrom<u32> for LogoutRetries {
+    type Error = TooManyLogoutRetries;
+
+    fn try_from(retries: u32) -> Result<Self, Self::Error> {
+        if retries > Self::MAX {
+            return Err(TooManyLogoutRetries);
+        }
+        Ok(Self(retries))
+    }
+}
+
+impl From<LogoutRetries> for u32 {
+    fn from(retries: LogoutRetries) -> Self {
+        retries.0
+    }
+}
+
+/// The retries of the clients a set of ended sessions belongs to, by client
+/// id, as the registrations stood when the sessions ended. A client it does
+/// not hold (removed since, or never an OAuth client) has the default.
+pub type LogoutRetriesByClient = std::collections::HashMap<String, LogoutRetries>;
 
 /// Namespace of logout delivery ids.
 const LOGOUT_NAMESPACE: Uuid = Uuid::from_u128(0x7c1e_52a9_03d4_4f6b_8a2e_91c0_5d37_e684);
@@ -46,17 +103,24 @@ impl LogoutDelivery {
         })
     }
 
-    /// The durable work that delivers it. Its id follows from the session and
+    /// The id of the work that delivers it: it follows from the session and
     /// client, so ending the same session again owes nothing new.
-    pub fn work(&self) -> NewWork {
+    pub fn work_id(&self) -> WorkId {
+        WorkId(Uuid::new_v5(
+            &LOGOUT_NAMESPACE,
+            format!("{}:{}", self.session_id, self.client_id).as_bytes(),
+        ))
+    }
+
+    /// The durable work that delivers it, tried `retries` times after its
+    /// first attempt: the count is fixed here, in the work, and a later
+    /// change of the client's setting leaves this delivery as it was owed.
+    pub fn work(&self, retries: LogoutRetries) -> NewWork {
         let kind = WorkKind::new(LOGOUT_DELIVERY_KIND).expect("the logout kind is valid");
         let payload = serde_json::to_vec(self).expect("a logout delivery serializes");
         let mut work = NewWork::new(kind, payload);
-        work.id = WorkId(Uuid::new_v5(
-            &LOGOUT_NAMESPACE,
-            format!("{}:{}", self.session_id, self.client_id).as_bytes(),
-        ));
-        work.max_attempts = LOGOUT_DELIVERY_ATTEMPTS;
+        work.id = self.work_id();
+        work.max_attempts = retries.attempts();
         work
     }
 

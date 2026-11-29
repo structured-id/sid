@@ -49,22 +49,54 @@ fn test_only_relying_party_sessions_owe_a_logout() {
 fn test_work_id_follows_session_and_client() {
     let ended = relying_party_session("rp");
     let owed = LogoutDelivery::for_ended_session(&ended).unwrap();
-    assert_eq!(owed.work().id, owed.work().id);
+    // The same work whatever the client's retries are when it becomes owed.
+    assert_eq!(owed.work(LogoutRetries::DEFAULT).id, owed.work_id());
+    assert_eq!(
+        owed.work(LogoutRetries::try_from(0).unwrap()).id,
+        owed.work_id()
+    );
 
     let mut other_client = owed.clone();
     other_client.client_id = "rp-2".into();
-    assert_ne!(owed.work().id, other_client.work().id);
+    assert_ne!(owed.work_id(), other_client.work_id());
     let other_session = LogoutDelivery::for_ended_session(&relying_party_session("rp")).unwrap();
-    assert_ne!(owed.work().id, other_session.work().id);
+    assert_ne!(owed.work_id(), other_session.work_id());
 }
 
-/// The work carries the delivery and its attempt budget.
+/// The work carries the delivery and the attempts its client's retries give
+/// it: the first attempt and each retry. No retries leave the first attempt.
+/// Bug prevented: every logout tried six times whatever its client was set
+/// to.
 #[test]
-fn test_work_carries_delivery_and_attempts() {
+fn test_work_carries_delivery_and_the_clients_attempts() {
     let owed = LogoutDelivery::for_ended_session(&relying_party_session("rp")).unwrap();
-    let work = owed.work();
-    assert_eq!(work.kind.as_str(), LOGOUT_DELIVERY_KIND);
-    assert_eq!(work.max_attempts, LOGOUT_DELIVERY_ATTEMPTS);
-    let back: LogoutDelivery = serde_json::from_slice(&work.payload).unwrap();
-    assert_eq!(back, owed);
+    for (retries, attempts) in [
+        (5, 6),
+        (0, 1),
+        (12, 13),
+        (LogoutRetries::MAX, 2_147_483_647),
+    ] {
+        let work = owed.work(LogoutRetries::try_from(retries).unwrap());
+        assert_eq!(work.kind.as_str(), LOGOUT_DELIVERY_KIND);
+        assert_eq!(work.max_attempts, attempts);
+        let back: LogoutDelivery = serde_json::from_slice(&work.payload).unwrap();
+        assert_eq!(back, owed);
+    }
+}
+
+/// A client registered without a setting has five retries; more than a
+/// signed 32-bit attempt count holds with the first attempt is refused.
+#[test]
+fn test_logout_retries_have_a_default_and_a_bound() {
+    assert_eq!(LogoutRetries::default().get(), 5);
+    assert_eq!(LogoutRetries::default().attempts(), 6);
+    assert_eq!(LogoutRetries::MAX, 2_147_483_646);
+    assert!(LogoutRetries::try_from(LogoutRetries::MAX).is_ok());
+    assert_eq!(
+        LogoutRetries::try_from(LogoutRetries::MAX + 1),
+        Err(TooManyLogoutRetries)
+    );
+    // Stored and carried as the plain number.
+    assert_eq!(serde_json::to_string(&LogoutRetries::DEFAULT).unwrap(), "5");
+    assert!(serde_json::from_str::<LogoutRetries>("4294967295").is_err());
 }

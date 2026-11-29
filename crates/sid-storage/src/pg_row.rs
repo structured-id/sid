@@ -545,6 +545,7 @@ pub struct OAuth2ClientRow {
     pub require_verified_phone: Option<bool>,
     pub backchannel_logout_uri: Option<String>,
     pub backchannel_logout_session_required: bool,
+    pub backchannel_logout_retries: i32,
     pub post_logout_redirect_uris: Vec<String>,
     pub claim_mappings: Option<String>,
     pub claim_requests: Option<String>,
@@ -564,6 +565,19 @@ pub struct OAuth2ClientRow {
     pub client_secret_expires_at: Option<PgTime>,
     pub revision: i64,
     pub created_at: PgTime,
+}
+
+/// A stored count of logout retries; one outside the setting's range is an
+/// error, never the default.
+pub(crate) fn logout_retries(stored: i32) -> SidResult<sid_core::models::LogoutRetries> {
+    u32::try_from(stored)
+        .ok()
+        .and_then(|retries| sid_core::models::LogoutRetries::try_from(retries).ok())
+        .ok_or_else(|| {
+            SidError::Storage(format!(
+                "column backchannel_logout_retries: {stored} is out of range"
+            ))
+        })
 }
 
 impl OAuth2ClientRow {
@@ -632,6 +646,7 @@ impl OAuth2ClientRow {
             require_verified_phone: self.require_verified_phone,
             backchannel_logout_uri: self.backchannel_logout_uri,
             backchannel_logout_session_required: self.backchannel_logout_session_required,
+            backchannel_logout_retries: logout_retries(self.backchannel_logout_retries)?,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
             claim_mappings: self
                 .claim_mappings

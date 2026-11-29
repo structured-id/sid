@@ -2215,6 +2215,7 @@ fn client_for(app: &sid_core::models::Application) -> sid_core::models::OAuth2Cl
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::try_from(2).unwrap(),
         post_logout_redirect_uris: vec![],
         claim_mappings: vec![],
         claim_requests: vec![],

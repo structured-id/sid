@@ -6,8 +6,8 @@
 use jiff::{SignedDuration as Duration, Timestamp};
 use sid_core::Error;
 use sid_core::models::{
-    Event, LOGOUT_DELIVERY_ATTEMPTS, LogoutDelivery, NewWork, RevocationReason, Session,
-    SessionEnd, WorkKind, WorkState,
+    Event, LogoutDelivery, LogoutRetries, NewWork, RevocationReason, Session, SessionEnd, WorkKind,
+    WorkState,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -103,10 +103,12 @@ pub async fn test_magic_link_consumed_once(backend: &dyn StorageBackend) {
 }
 
 /// A session the limit evicts ends like any other: its client is owed a
-/// logout, committed with the eviction. Which session is evicted is the grant
-/// store's conformance.
+/// logout, committed with the eviction and tried as often as the client is
+/// set to. Which session is evicted is the grant store's conformance.
 pub async fn test_session_limit_evicts_oldest(backend: &dyn StorageBackend) {
-    let client = super::create_test_oauth2_client(&format!("limit_{}", Uuid::now_v7().simple()));
+    let mut client =
+        super::create_test_oauth2_client(&format!("limit_{}", Uuid::now_v7().simple()));
+    client.backchannel_logout_retries = LogoutRetries::try_from(4).unwrap();
     super::application::store_client(backend, &client, super::test_audit())
         .await
         .unwrap();
@@ -129,12 +131,16 @@ pub async fn test_session_limit_evicts_oldest(backend: &dyn StorageBackend) {
         .await
         .unwrap();
     assert_eq!(evicted, vec![oldest.id]);
-    let owed = LogoutDelivery::for_ended_session(&oldest).unwrap().work();
-    assert_eq!(
-        backend.get_work(owed.id).await.unwrap().map(|r| r.state),
-        Some(WorkState::Pending),
-        "the evicted session's client was not owed a logout"
-    );
+    let owed = LogoutDelivery::for_ended_session(&oldest)
+        .unwrap()
+        .work_id();
+    let record = backend
+        .get_work(owed)
+        .await
+        .unwrap()
+        .expect("the evicted session's client was not owed a logout");
+    assert_eq!(record.state, WorkState::Pending);
+    assert_eq!(record.max_attempts, 5);
 }
 
 /// Every ended session owes what `SessionEnd` names, stored with the
@@ -142,10 +148,17 @@ pub async fn test_session_limit_evicts_oldest(backend: &dyn StorageBackend) {
 /// subject its tokens carried as the session recorded them (a first-party
 /// session, and a client session that issued no such tokens, owe none), and
 /// the `sid.session.revoked.v1` event with the reason and actor.
+/// The logout is owed as many attempts as its client's retries give it when
+/// the session ends, whichever way it ends; a later change of the setting
+/// leaves a logout already owed as it was.
 /// Ending the same session again owes nothing new; work the caller owes
 /// commits with the deletion too, and deleting a missing session owes nothing.
+/// Bug prevented: every logout owed six attempts whatever its client was set
+/// to.
 pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
-    let client = super::create_test_oauth2_client(&format!("logout_{}", Uuid::now_v7().simple()));
+    let mut client =
+        super::create_test_oauth2_client(&format!("logout_{}", Uuid::now_v7().simple()));
+    client.backchannel_logout_retries = LogoutRetries::try_from(2).unwrap();
     super::application::store_client(backend, &client, super::test_audit())
         .await
         .unwrap();
@@ -155,7 +168,7 @@ pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
         .await
         .unwrap();
     let end = SessionEnd::new(RevocationReason::Admin, "admin-actor");
-    let logout = |s: &Session| LogoutDelivery::for_ended_session(s).map(|l| l.work().id);
+    let logout = |s: &Session| LogoutDelivery::for_ended_session(s).map(|l| l.work_id());
     let revoked = |s: &Session| end.revoked_event(s.id, s.profile_id).relay().id;
 
     let single = super::create_relying_party_session(backend, profile.id, &client).await;
@@ -209,6 +222,25 @@ pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
             "work owed by the session's end was not stored with it"
         );
     }
+    // Two retries after the first attempt, as the client was set to.
+    let attempts = |id| async move { backend.get_work(id).await.unwrap().unwrap().max_attempts };
+    assert_eq!(attempts(logout(&single).unwrap()).await, 3);
+
+    // The setting changes: logouts owed from now on follow it, the one
+    // already owed keeps what it was owed with.
+    let mut stored_client = backend
+        .get_oauth2_client(&client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_client.backchannel_logout_retries.get(), 2);
+    stored_client.backchannel_logout_retries = LogoutRetries::try_from(0).unwrap();
+    assert!(
+        backend
+            .update_oauth2_client(&stored_client, super::test_audit())
+            .await
+            .unwrap()
+    );
     let owed_event = backend
         .export_work()
         .await
@@ -262,7 +294,10 @@ pub async fn test_session_end_owes_client_logout(backend: &dyn StorageBackend) {
         .unwrap()
         .expect("the client's logout was not stored with the deletion");
     assert_eq!(record.state, WorkState::Pending);
-    assert_eq!(record.max_attempts, LOGOUT_DELIVERY_ATTEMPTS);
+    // No retries now: the first attempt alone. The earlier logout is as it
+    // was owed.
+    assert_eq!(record.max_attempts, 1);
+    assert_eq!(attempts(logout(&single).unwrap()).await, 3);
     assert!(logout(&first_party).is_none());
     for s in [&bulk, &first_party] {
         assert!(

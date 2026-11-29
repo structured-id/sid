@@ -14,8 +14,8 @@ use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_authn::work_runner::{RunnerConfig, WorkHandler, WorkOutcome, WorkRunner};
 use sid_core::models::{
-    AuditEntry, ClaimedWork, IssuedSubject, LogoutDelivery, OAuth2Client, OidcIssuer, ProfileId,
-    RevocationReason, Session, SubjectType, WorkState,
+    AuditEntry, ClaimedWork, IssuedSubject, LogoutDelivery, LogoutRetries, OAuth2Client,
+    OidcIssuer, ProfileId, RevocationReason, Session, SubjectType, WorkState,
 };
 use sid_plugin::{StorageBackend, WorkStore};
 use std::sync::Arc;
@@ -147,7 +147,7 @@ fn subject() -> uuid::Uuid {
 
 /// The logout owed for a session of `profile_id()` at client-456, as claimed.
 fn claimed(delivery: &LogoutDelivery) -> ClaimedWork {
-    let work = delivery.work();
+    let work = delivery.work(LogoutRetries::DEFAULT);
     ClaimedWork {
         id: work.id,
         kind: work.kind,
@@ -487,12 +487,10 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
         .unwrap();
 
     // Owed before any delivery runs, and only for the client's session.
-    let owed = LogoutDelivery::for_ended_session(&session).unwrap().work();
-    let record = storage
-        .get_work(owed.id)
-        .await
+    let owed = LogoutDelivery::for_ended_session(&session)
         .unwrap()
-        .expect("logout owed");
+        .work_id();
+    let record = storage.get_work(owed).await.unwrap().expect("logout owed");
     assert_eq!(record.state, WorkState::Pending);
     assert_eq!(record.max_attempts, 6);
     assert!(LogoutDelivery::for_ended_session(&first_party).is_none());
@@ -526,7 +524,7 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let record = storage.get_work(owed.id).await.unwrap().unwrap();
+        let record = storage.get_work(owed).await.unwrap().unwrap();
         if record.state == WorkState::Completed {
             assert_eq!(record.result.as_deref(), Some("HTTP 200"));
             break;
@@ -556,13 +554,13 @@ async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
     let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
     let sender = sender(storage.clone()).await;
     let delivery = sender.delivery();
-    let owed = delivery.work();
+    let owed = delivery.work(LogoutRetries::DEFAULT);
     storage.enqueue_work(&owed).await.unwrap();
     // A second logout, whose client is gone by the time it is delivered.
     let mut orphan = delivery.clone();
     orphan.client_id = "removed-client".into();
     orphan.session_id = "0192b1e0-7c3a-7f4e-8a5d-3c2b1a0f9e90".into();
-    let orphaned = orphan.work();
+    let orphaned = orphan.work(LogoutRetries::DEFAULT);
     storage.enqueue_work(&orphaned).await.unwrap();
 
     // An observer of the installation's published facts, and the shared
@@ -786,6 +784,8 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
         .unwrap();
     let mut client = rp(Some(&url), SubjectType::Public);
     client.org_id = Some(org);
+    // The issuer set this client to three retries.
+    client.backchannel_logout_retries = LogoutRetries::try_from(3).unwrap();
     common::store_client(storage.as_ref(), &client)
         .await
         .unwrap();
@@ -830,8 +830,7 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
     .unwrap();
     let owed = LogoutDelivery::for_ended_session(&session)
         .unwrap()
-        .work()
-        .id;
+        .work_id();
 
     // The RP is down: the attempt fails and the logout stays owed.
     let (stop, running, _) = run_logouts(storage.clone(), keys.clone(), org).await;
@@ -839,7 +838,9 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
         r.attempts >= 1 && r.state == WorkState::Pending && r.last_error.is_some()
     })
     .await;
-    assert_eq!(failed.max_attempts, 6);
+    // The first attempt and the client's three retries, fixed when the
+    // session ended.
+    assert_eq!(failed.max_attempts, 4);
     // The worker stops with the logout owed, and its store goes with it.
     stop.send(()).unwrap();
     running.await.unwrap();

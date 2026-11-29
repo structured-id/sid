@@ -6160,9 +6160,9 @@ async fn test_admin_suspend_ends_live_sessions() {
     );
     let owed = sid_core::models::LogoutDelivery::for_ended_session(&session)
         .unwrap()
-        .work();
+        .work_id();
     assert!(
-        svc.mock_storage.get_work(owed.id).await.unwrap().is_some(),
+        svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
 }
@@ -6368,9 +6368,9 @@ async fn test_admin_revoke_all_sessions_stops_tokens_and_owes_logout() {
     );
     let owed = sid_core::models::LogoutDelivery::for_ended_session(&session)
         .unwrap()
-        .work();
+        .work_id();
     assert!(
-        svc.mock_storage.get_work(owed.id).await.unwrap().is_some(),
+        svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
 }
@@ -10451,9 +10451,9 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
     );
     let owed = sid_core::models::LogoutDelivery::for_ended_session(&earlier)
         .unwrap()
-        .work();
+        .work_id();
     assert!(
-        svc.mock_storage.get_work(owed.id).await.unwrap().is_some(),
+        svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
     let reset = svc

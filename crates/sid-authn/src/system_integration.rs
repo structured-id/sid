@@ -403,6 +403,7 @@ fn new_integration(
         // Its sessions end with the issuer sessions they were issued under.
         backchannel_logout_uri: Some(settings.backchannel_logout()),
         backchannel_logout_session_required: true,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
         claim_mappings: vec![],
         claim_requests: vec![],

@@ -532,6 +532,10 @@ CREATE TABLE IF NOT EXISTS oauth2_clients (
     require_verified_phone              INTEGER,
     backchannel_logout_uri              TEXT,
     backchannel_logout_session_required INTEGER NOT NULL DEFAULT 0,
+    -- How many times a logout of this client is tried again after its first
+    -- attempt; with that attempt it fits a signed 32-bit attempt count.
+    backchannel_logout_retries INTEGER NOT NULL DEFAULT 5
+        CHECK (backchannel_logout_retries BETWEEN 0 AND 2147483646),
     -- Post-logout redirect URIs: a JSON array of strings.
     post_logout_redirect_uris           TEXT NOT NULL DEFAULT '[]',
     claim_mappings                      TEXT,

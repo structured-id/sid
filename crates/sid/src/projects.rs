@@ -689,6 +689,7 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
+            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
             post_logout_redirect_uris: settings.post_logout_redirect_uris,
             claim_mappings: vec![],
             // What the client asks for, as the administrator registered it;
@@ -1588,6 +1589,7 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
+            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
             post_logout_redirect_uris: req.post_logout_redirect_uris,
             claim_mappings: vec![],
             claim_requests: vec![],

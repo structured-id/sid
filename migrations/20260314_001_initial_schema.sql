@@ -1660,6 +1660,8 @@ CREATE TABLE oauth2_clients (
     jwks text,
     post_logout_redirect_uris text[] DEFAULT '{}'::text[] NOT NULL,
     participant_admission bytea,
+    backchannel_logout_retries integer DEFAULT 5 NOT NULL,
+    CONSTRAINT oauth2_clients_logout_retries CHECK (((backchannel_logout_retries >= 0) AND (backchannel_logout_retries <= 2147483646))),
     CONSTRAINT oauth2_clients_revision_non_negative CHECK ((revision >= 0)),
     CONSTRAINT oauth2_clients_application_unique UNIQUE (application_id),
     CONSTRAINT oauth2_clients_pkey PRIMARY KEY (client_id),

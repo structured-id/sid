@@ -1334,9 +1334,10 @@ impl MockStorageInner {
             // Below the limit (the new session included) nothing is evicted.
             let excess = (active.len() + 1).saturating_sub(max_sessions as usize);
             let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+            let retries = self.logout_retries();
             for oldest in active.into_iter().take(excess) {
                 for ended in self.end_with_dependents(oldest.id) {
-                    for owed in end.owed_by(&ended) {
+                    for owed in end.owed_by(&ended, &retries) {
                         self.enqueue(&owed)?;
                     }
                     evicted.push(ended.id);
@@ -1413,8 +1414,9 @@ impl GrantStore for MockStorage {
         if let Some(spend) = &ctx.spend {
             inner.check_spend(spend)?;
         }
+        let retries = inner.logout_retries();
         for ended in inner.end_with_dependents(pending) {
-            for owed in end.owed_by(&ended) {
+            for owed in end.owed_by(&ended, &retries) {
                 inner.enqueue(&owed)?;
             }
         }
@@ -1472,8 +1474,9 @@ impl GrantStore for MockStorage {
             return Err(sid_core::Error::Storage("storage unavailable".into()));
         }
         let ended = inner.end_with_dependents(id);
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         inner.owe(&ctx)?;
         Ok(ended.into_iter().map(|session| session.id).collect())
@@ -3809,8 +3812,9 @@ impl StorageBackend for MockStorage {
             .filter(|s| s.profile_id == profile_id)
             .cloned()
             .collect();
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         ctx.record_effect(&ended.len())?;
         // A completed command commits nothing, as the stores refuse it.
@@ -6480,9 +6484,10 @@ impl StorageBackend for MockStorage {
             browsers.contains(&s.id) || s.authenticated_by.is_some_and(|b| browsers.contains(&b))
         };
         if let Some(end) = end_browser {
+            let retries = inner.logout_retries();
             for session in inner.sessions.values() {
                 if ended(session) {
-                    ctx.work.extend(end.owed_by(session));
+                    ctx.work.extend(end.owed_by(session, &retries));
                 }
             }
         }
@@ -7077,8 +7082,9 @@ impl StorageBackend for MockStorage {
             .cloned()
             .collect();
         inner.sessions.retain(|_, s| s.profile_id != profile_id);
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         inner.owe(&ctx)?;
         Ok(Some(ended))
@@ -7121,8 +7127,9 @@ impl StorageBackend for MockStorage {
             .filter(|s| s.profile_id == profile_id)
             .cloned()
             .collect();
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         inner.owe(&ctx)?;
         inner.sessions.retain(|_, s| s.profile_id != profile_id);
@@ -7243,6 +7250,15 @@ impl MockStorageInner {
     /// The claim rows of principal `id`.
     fn claims(&self, id: PrincipalId) -> impl Iterator<Item = &Principal> {
         self.principals.values().filter(move |r| r.id == id)
+    }
+
+    /// The logout retries of every stored client, as a session's end reads
+    /// those of the clients it concerns.
+    fn logout_retries(&self) -> sid_core::models::LogoutRetriesByClient {
+        self.oauth2_clients
+            .iter()
+            .map(|(id, client)| (id.clone(), client.backchannel_logout_retries))
+            .collect()
     }
 
     /// Remove session `id` and the sessions it authenticated, with their

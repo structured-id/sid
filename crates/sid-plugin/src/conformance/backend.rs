@@ -172,6 +172,7 @@ pub fn create_test_oauth2_client(client_id: &str) -> OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
         claim_mappings: vec![],
         claim_requests: vec![],
@@ -2780,6 +2781,7 @@ pub async fn test_oauth2_client_full_roundtrip(backend: &dyn StorageBackend) {
         require_verified_phone: Some(false),
         backchannel_logout_uri: Some("https://app.sid.example.com/logout".to_string()),
         backchannel_logout_session_required: true,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::try_from(9).unwrap(),
         post_logout_redirect_uris: vec![
             "https://app.sid.example.com/bye?a=1,2".to_string(),
             "https://app.sid.example.com/bye2".to_string(),
@@ -2866,6 +2868,8 @@ pub async fn test_oauth2_client_full_roundtrip(backend: &dyn StorageBackend) {
         got.post_logout_redirect_uris,
         client.post_logout_redirect_uris
     );
+    // The issuer's retries of this client's logouts, not the default.
+    assert_eq!(got.backchannel_logout_retries.get(), 9);
     // The consent review offers exactly the stored claim requests.
     assert_eq!(got.claim_requests, client.claim_requests);
     assert_eq!(got.claim_mappings.len(), 1);

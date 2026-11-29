@@ -129,6 +129,46 @@ where
     Ok(())
 }
 
+/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// tried as often as its client is set to when the session ends: the
+/// distinct clients of the sessions owing a logout are read once on `conn`,
+/// the transaction ending them, and nothing is read when none owes one. A
+/// failed read fails the end; it is never taken for the default.
+pub(super) async fn owe_ends(
+    conn: &mut sqlx::SqliteConnection,
+    end: &SessionEnd,
+    ended: &[Session],
+    work: &mut Vec<sid_core::models::NewWork>,
+) -> SidResult<()> {
+    let mut clients: Vec<&str> = ended
+        .iter()
+        .filter(|session| session.issued.is_some())
+        .filter_map(|session| session.client_id.as_deref())
+        .collect();
+    clients.sort_unstable();
+    clients.dedup();
+    let mut retries = sid_core::models::LogoutRetriesByClient::new();
+    if !clients.is_empty() {
+        let named = serde_json::to_string(&clients)
+            .map_err(|e| SidError::Internal(format!("client ids: {e}")))?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT client_id, backchannel_logout_retries FROM oauth2_clients \
+             WHERE client_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(named)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| SidError::Storage(format!("logout retries of ended sessions: {e}")))?;
+        for (client_id, stored) in rows {
+            retries.insert(client_id, super::project::logout_retries(stored)?);
+        }
+    }
+    for session in ended {
+        work.extend(end.owed_by(session, &retries));
+    }
+    Ok(())
+}
+
 /// Delete session `id` and the sessions it authenticated in `tx`; returns
 /// every session ended.
 async fn end_with_dependents(
@@ -275,9 +315,7 @@ impl SqliteBackend {
             {
                 return Err(SidError::Fenced("the pending sign-in has ended".into()));
             }
-            for ended in &ended {
-                ctx.work.extend(end.owed_by(ended));
-            }
+            owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
         }
         let mut evicted = Vec::new();
         // A pending second-factor context takes no place, so it evicts nothing.
@@ -312,12 +350,12 @@ impl SqliteBackend {
                 // and so do the sessions it authenticated. Refresh tokens go
                 // with them (foreign key cascade).
                 let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+                let mut ended = Vec::new();
                 for id in oldest {
-                    for ended in end_with_dependents(&mut tx, id).await? {
-                        ctx.work.extend(end.owed_by(&ended));
-                        evicted.push(ended.id);
-                    }
+                    ended.extend(end_with_dependents(&mut tx, id).await?);
                 }
+                owe_ends(&mut tx, &end, &ended, &mut ctx.work).await?;
+                evicted.extend(ended.iter().map(|ended| ended.id));
             }
         }
         insert_session(&mut *tx, session).await?;
@@ -376,9 +414,7 @@ impl SqliteBackend {
     ) -> SidResult<Vec<SessionId>> {
         let mut tx = self.begin_write().await?;
         let ended = end_with_dependents(&mut tx, id).await?;
-        for session in &ended {
-            ctx.work.extend(end.owed_by(session));
-        }
+        owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
         Self::commit_mutation(tx, &format!("session:{id}"), ctx).await?;
         Ok(ended.into_iter().map(|session| session.id).collect())
     }

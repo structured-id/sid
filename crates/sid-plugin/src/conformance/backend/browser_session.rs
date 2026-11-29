@@ -37,7 +37,7 @@ pub async fn test_ending_a_session_ends_what_it_authenticated(backend: &dyn Stor
     let logout = LogoutDelivery::for_ended_session(&app).expect("the client is owed a logout");
     assert_eq!(
         backend
-            .get_work(logout.work().id)
+            .get_work(logout.work_id())
             .await
             .unwrap()
             .map(|w| w.state),

@@ -346,6 +346,44 @@ fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Sess
     Ok(ended)
 }
 
+/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// tried as often as its client is set to when the session ends: each
+/// distinct client of the sessions owing a logout is read once in `tx`, and
+/// nothing is read when none owes one. A failed read fails the end; it is
+/// never taken for the default.
+fn owe_ends(
+    tx: &Statements<'_>,
+    end: &SessionEnd,
+    ended: &[Session],
+    work: &mut Vec<sid_core::models::NewWork>,
+) -> SidResult<()> {
+    let mut clients: Vec<&str> = ended
+        .iter()
+        .filter(|session| session.issued.is_some())
+        .filter_map(|session| session.client_id.as_deref())
+        .collect();
+    clients.sort_unstable();
+    clients.dedup();
+    let mut retries = sid_core::models::LogoutRetriesByClient::new();
+    for client in clients {
+        let rows = tx.run(
+            "MATCH (c:SidClient) WHERE c.client_id = $id
+             RETURN c.backchannel_logout_retries AS retries",
+            Params::default().with("id", Value::String(client.to_owned())),
+        )?;
+        if let Some(row) = rows.first() {
+            retries.insert(
+                client.to_owned(),
+                super::registry::logout_retries(get_int(row, "retries")?)?,
+            );
+        }
+    }
+    for session in ended {
+        work.extend(end.owed_by(session, &retries));
+    }
+    Ok(())
+}
+
 /// End every session of `profile`, adding what each owes under `end` to
 /// `ctx`; returns them.
 pub(super) fn end_profile_sessions(
@@ -361,8 +399,8 @@ pub(super) fn end_profile_sessions(
             "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
             Params::default().with("id", session_value(ended.id)),
         )?;
-        ctx.work.extend(end.owed_by(ended));
     }
+    owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
 }
 
@@ -379,12 +417,11 @@ pub(super) fn end_browser_sessions(
     )?;
     // Each browser session with the application sessions it signed in:
     // access derived from the formerly shared secret ends too.
+    let mut ended = Vec::new();
     for browser in rows.iter().map(session).collect::<SidResult<Vec<_>>>()? {
-        for ended in end_with_dependents(tx, browser.id)? {
-            ctx.work.extend(end.owed_by(&ended));
-        }
+        ended.extend(end_with_dependents(tx, browser.id)?);
     }
-    Ok(())
+    owe_ends(tx, end, &ended, &mut ctx.work)
 }
 
 /// Delete everything a deleted profile's sessions held, owing nothing: the
@@ -500,9 +537,7 @@ fn create_limited(
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
-        for ended in &ended {
-            ctx.work.extend(end.owed_by(ended));
-        }
+        owe_ends(tx, end, &ended, &mut ctx.work)?;
     }
     let mut evicted = Vec::new();
     // A pending second-factor context takes no place, so it evicts nothing.
@@ -520,12 +555,12 @@ fn create_limited(
         // evicted, so the excess bottoms out at zero by definition.
         let excess = (counted.len() + 1).saturating_sub(max_sessions as usize);
         let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+        let mut ended = Vec::new();
         for oldest in counted.into_iter().take(excess) {
-            for ended in end_with_dependents(tx, oldest.id)? {
-                ctx.work.extend(end.owed_by(&ended));
-                evicted.push(ended.id);
-            }
+            ended.extend(end_with_dependents(tx, oldest.id)?);
         }
+        owe_ends(tx, &end, &ended, &mut ctx.work)?;
+        evicted.extend(ended.iter().map(|ended| ended.id));
     }
     insert(tx, session)?;
     Ok(evicted)
@@ -878,9 +913,7 @@ impl CoordinodeBackend {
         self.transaction(move |tx| {
             let mut ctx = ctx.clone();
             let ended = end_with_dependents(tx, id)?;
-            for session in &ended {
-                ctx.work.extend(end.owed_by(session));
-            }
+            owe_ends(tx, &end, &ended, &mut ctx.work)?;
             finalize(tx, &format!("session:{id}"), ctx)?;
             Ok(Decision::Commit(ended.into_iter().map(|s| s.id).collect()))
         })

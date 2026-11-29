@@ -582,9 +582,7 @@ pub(super) async fn end_sessions(
         .iter()
         .map(row_to_session)
         .collect::<SidResult<Vec<Session>>>()?;
-    for ended in &sessions {
-        ctx.work.extend(end.owed_by(ended));
-    }
+    super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await?;
     Ok(sessions)
 }
 

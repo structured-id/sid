@@ -4,7 +4,8 @@
 //! Every ended session issued to a client owes that client a `logout_token`
 //! POST; the storage commits the owed delivery with the session's deletion,
 //! and this handler performs one attempt of it for the durable work runner,
-//! which retries it (1 s, 2 s, 4 s, 8 s, 16 s) and records it failed after
+//! which retries it as often as the session's client was set to when the
+//! session ended, backing off from 1 s to 60 s, and records it failed after
 //! the last attempt: the durable dead-letter record.
 
 use crate::issuer::IssuerRegistry;
@@ -18,13 +19,16 @@ use std::time::Duration;
 /// How long one delivery waits for the RP before it counts as unknown.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Delays between attempts: exponential from 1 s, five retries.
+/// Delays between attempts: doubling from 1 s up to 60 s, which every later
+/// retry of a client set to more of them waits.
 pub const LOGOUT_RETRY: RetrySchedule = RetrySchedule::new(&[
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
     Duration::from_secs(8),
     Duration::from_secs(16),
+    Duration::from_secs(32),
+    Duration::from_secs(60),
 ]);
 
 /// Delivers owed back-channel logouts.

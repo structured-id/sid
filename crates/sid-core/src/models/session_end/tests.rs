@@ -20,7 +20,9 @@ fn test_client_session_owes_logout_and_event() {
         sub: Uuid::now_v7(),
         session_id: sid.to_string(),
     };
-    let owed = end().owed(sid, pid, Some(to_rp.clone()));
+    let retries = crate::models::LogoutRetries::try_from(2).unwrap();
+    let owed = end().owed(sid, pid, Some((to_rp.clone(), retries)));
+    assert_eq!(owed[0].max_attempts, 3);
     let kinds: Vec<&str> = owed.iter().map(|w| w.kind.as_str()).collect();
     assert_eq!(
         kinds,

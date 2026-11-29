@@ -365,6 +365,12 @@ pub struct OAuth2Client {
     #[serde(default)]
     pub backchannel_logout_session_required: bool,
 
+    /// How many times the issuer tries a logout of this client again after
+    /// its first attempt; fixed into each delivery when it becomes owed. A
+    /// registration that states none has five.
+    #[serde(default)]
+    pub backchannel_logout_retries: crate::models::LogoutRetries,
+
     /// Where the end-session endpoint may send the browser after logout
     /// (OIDC RP-Initiated Logout 1.0 §3.1); exact match required.
     #[serde(default)]

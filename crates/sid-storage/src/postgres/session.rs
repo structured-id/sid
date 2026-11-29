@@ -51,6 +51,44 @@ pub(super) async fn write(
     Ok(())
 }
 
+/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// tried as often as its client is set to when the session ends: the
+/// distinct clients of the sessions owing a logout are read once in `tx`,
+/// and nothing is read when none owes one. A failed read fails the end; it
+/// is never taken for the default.
+pub(super) async fn owe_ends(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    end: &sid_core::models::SessionEnd,
+    ended: &[Session],
+    work: &mut Vec<sid_core::models::NewWork>,
+) -> SidResult<()> {
+    let mut clients: Vec<&str> = ended
+        .iter()
+        .filter(|session| session.issued.is_some())
+        .filter_map(|session| session.client_id.as_deref())
+        .collect();
+    clients.sort_unstable();
+    clients.dedup();
+    let mut retries = sid_core::models::LogoutRetriesByClient::new();
+    if !clients.is_empty() {
+        let rows: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT client_id, backchannel_logout_retries FROM oauth2_clients \
+             WHERE client_id = ANY($1)",
+        )
+        .bind(&clients)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("logout retries of ended sessions: {e}")))?;
+        for (client_id, stored) in rows {
+            retries.insert(client_id, crate::pg_row::logout_retries(stored)?);
+        }
+    }
+    for session in ended {
+        work.extend(end.owed_by(session, &retries));
+    }
+    Ok(())
+}
+
 /// Delete session `id` and the sessions it authenticated in `tx`; returns
 /// every session ended.
 pub(super) async fn end_with_dependents(
