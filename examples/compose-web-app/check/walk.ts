@@ -1,7 +1,9 @@
 // Walks the recipe of ../README.md from an empty installation, in a real
 // browser, exactly as a reader does it: claim the installation, register the
 // application in the console, connect it, then sign in as two accounts and
-// read a note as its owner, as the other account and with no session.
+// read a note as its owner, as the other account and with no session. On the
+// same stand it then walks the installation's consent page beyond the
+// recipe's own path (./consent.ts).
 //
 // Run from this directory: `npm ci`, `npx playwright install chromium`,
 // `node walk.ts`. It starts the parent directory's Compose file as a project
@@ -17,6 +19,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright";
+import { consentScenarios } from "./consent.ts";
 
 const recipe = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const envFile = resolve(recipe, ".env");
@@ -248,6 +251,16 @@ try {
   await second.locator('[data-test="sign-out"]').click();
   await second.waitForURL(`${APP}/`);
   expect("after sign-out the note", (await second.goto(own))?.status(), 401);
+
+  // The consent page beyond the recipe's own path, on the same stand.
+  await consentScenarios({
+    browser,
+    app: APP,
+    expect,
+    account,
+    register,
+    applicationLog: () => compose("logs", "app"),
+  });
 } catch (caught) {
   failure = caught;
 } finally {
