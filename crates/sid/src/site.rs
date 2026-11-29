@@ -34,12 +34,9 @@ pub enum SiteError {
     /// The settings holding the site's name refused.
     #[error(transparent)]
     Settings(#[from] WebSettingsError),
-    /// The store failed.
+    /// The store failed, or holds no organization for the installation.
     #[error("store: {0}")]
     Store(#[from] SidError),
-    /// The installation has no organization yet: it was not started.
-    #[error("the installation has no organization")]
-    NoOrganization,
 }
 
 /// The site summary of one installation.
@@ -68,7 +65,7 @@ impl Site {
     pub async fn info(&self, caller: &Caller) -> Result<wire::SiteInfo, SiteError> {
         caller.require_admin().map_err(WebSettingsError::from)?;
         let name = self.settings.site_name().await?;
-        self.summary(name).await
+        Ok(self.summary(name).await?)
     }
 
     /// Name the site (an empty name removes it) and answer the summary. The
@@ -80,21 +77,19 @@ impl Site {
         operation: OperationContext,
         req: wire::UpdateSiteNameRequest,
     ) -> Result<wire::SiteInfo, SiteError> {
-        caller.require_admin().map_err(WebSettingsError::from)?;
-        let summary = self.summary(None).await?;
         Ok(self
             .settings
-            .rename_site(caller, operation, req, summary)
+            .rename_site(caller, operation, req, || self.summary(None))
             .await?)
     }
 
     /// The summary under the site name `name`.
-    async fn summary(&self, name: Option<String>) -> Result<wire::SiteInfo, SiteError> {
+    async fn summary(&self, name: Option<String>) -> Result<wire::SiteInfo, SidError> {
         let organization = self
             .storage
             .instance_organization()
             .await?
-            .ok_or(SiteError::NoOrganization)?;
+            .ok_or_else(|| SidError::Internal("the installation has no organization".into()))?;
         let counts = self.storage.site_counts(jiff::Timestamp::now()).await?;
         Ok(wire::SiteInfo {
             site_name: name.unwrap_or_default(),

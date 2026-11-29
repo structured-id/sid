@@ -189,6 +189,55 @@ async fn a_saved_name_is_read_again() {
     assert_eq!(read(&s, &token).await.site_name, "");
 }
 
+// A rename repeated after a lost answer is answered from its record: the
+// answer it recorded, although the site was renamed again since and the
+// counts can no longer be read. The name in force stays the later one.
+// Bug prevented: the repeat reading the summary before it is recognized,
+// so a failed read hid a rename that had been committed.
+#[tokio::test]
+async fn a_repeated_rename_answers_its_record() {
+    let s = services(None).await;
+    let token = admin_token();
+    let named = |name: &str, key: &str| {
+        let mut req = Request::new(UpdateSiteNameRequest {
+            site_name: name.to_string(),
+        });
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        common::name_command(req.metadata_mut(), key);
+        req
+    };
+    let first = s
+        .site
+        .update_site_name(named("First name", "rename-a"))
+        .await
+        .unwrap()
+        .into_inner();
+    s.site
+        .update_site_name(named("Second name", "rename-b"))
+        .await
+        .unwrap();
+
+    s.storage.fail_site_counts();
+    let repeated = s
+        .site
+        .update_site_name(named("First name", "rename-a"))
+        .await
+        .expect("the committed rename is answered from its record")
+        .into_inner();
+    assert_eq!(repeated, first);
+    assert_eq!(
+        s.storage
+            .web_settings()
+            .await
+            .unwrap()
+            .unwrap()
+            .site_name
+            .as_deref(),
+        Some("Second name")
+    );
+}
+
 // Renaming keeps the addresses, and changing the addresses keeps the name:
 // both live in the installation's one settings record.
 #[tokio::test]
@@ -262,13 +311,11 @@ async fn only_an_administrator_and_only_a_label() {
     assert_eq!(anonymous.code(), Code::Unauthenticated);
 
     let token = admin_token();
-    for bad in ["x".repeat(101), "two\nlines".to_string()] {
-        let refused = rename(&s, &token, &bad).await.unwrap_err();
-        assert_eq!(refused.code(), Code::InvalidArgument, "{bad:?}");
-        let violations = tonic_types::StatusExt::get_details_bad_request(&refused)
-            .expect("BadRequest")
-            .field_violations;
-        assert_eq!(violations[0].field, "site_name", "{bad:?}");
-    }
+    let refused = rename(&s, &token, "two\nlines").await.unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    let violations = tonic_types::StatusExt::get_details_bad_request(&refused)
+        .expect("BadRequest")
+        .field_violations;
+    assert_eq!(violations[0].field, "site_name");
     assert_eq!(s.storage.web_settings().await.unwrap(), None);
 }

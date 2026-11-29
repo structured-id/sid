@@ -9,8 +9,8 @@ use sid_authn::jwt::JwtService;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
+use sid_infra::grpc_error::IntoStatus;
 use sid_infra::grpc_error::refuse::{dependency_unavailable, invalid_field, storage_failure};
-use sid_infra::grpc_error::{ApiError, IntoStatus};
 use sid_proto::sid::v1::admin::site_service_server::SiteService;
 use sid_proto::sid::v1::admin::{GetSiteInfoRequest, SiteInfo, UpdateSiteNameRequest};
 use std::sync::Arc;
@@ -30,10 +30,6 @@ fn refusal(e: SiteError) -> Status {
         // repeats the command.
         SiteError::Settings(WebSettingsError::Contended) => {
             dependency_unavailable("web settings", "changed concurrently, repeat the change")
-        }
-        SiteError::NoOrganization => {
-            tracing::error!("the installation serves a site summary without its organization");
-            ApiError::internal().into()
         }
     }
 }

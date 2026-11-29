@@ -115,6 +115,8 @@ pub struct MockStorageInner {
     role_reads_fail: bool,
     /// Reading a session by id fails as a storage fault would.
     session_reads_fail: bool,
+    /// Reading the site counts fails.
+    site_counts_fail: bool,
     /// Listing a profile's principals fails as a storage fault would.
     principal_reads_fail: bool,
     /// Reading a magic link session fails as a storage fault would.
@@ -580,6 +582,12 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn fail_session_reads(&self) {
         self.inner.lock().unwrap().session_reads_fail = true;
+    }
+
+    /// From now on, reading the site counts fails.
+    #[allow(dead_code)]
+    pub fn fail_site_counts(&self) {
+        self.inner.lock().unwrap().site_counts_fail = true;
     }
 
     /// Stored role assignments that satisfy `keep`.
@@ -4254,6 +4262,9 @@ impl StorageBackend for MockStorage {
 
     async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
         let inner = self.inner.lock().unwrap();
+        if inner.site_counts_fail {
+            return Err(sid_core::Error::Storage("counts unreadable".into()));
+        }
         Ok(sid_core::models::SiteCounts {
             profiles: inner.profiles.len() as u64,
             external_profiles: inner

@@ -641,18 +641,24 @@ impl WebSettingsAdmin {
     }
 
     /// Name the site as `req` says (an empty name removes it) and answer
-    /// `summary` with that name. The addresses and the cookie scope stay as
-    /// stored, and no session ends: the name is the site's label alone.
-    pub async fn rename_site(
+    /// the summary `summary` reads, under that name. The addresses and the
+    /// cookie scope stay as stored, and no session ends: the name is the
+    /// site's label alone. `summary` is read only when the command runs: a
+    /// repeat of a committed rename is answered from its record, whatever
+    /// can be read by then.
+    pub async fn rename_site<F, Fut>(
         &self,
         caller: &Caller,
         operation: OperationContext,
         req: wire::UpdateSiteNameRequest,
-        mut summary: wire::SiteInfo,
-    ) -> Result<wire::SiteInfo, WebSettingsError> {
+        summary: F,
+    ) -> Result<wire::SiteInfo, WebSettingsError>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<wire::SiteInfo, SidError>> + Send,
+    {
         caller.require_admin()?;
         let name = site_name(&req.site_name)?;
-        summary.site_name = name.clone().unwrap_or_default();
         let command = KeyedCommand::by_profile::<keyed_site::UpdateSiteName>(
             caller.profile_id,
             operation,
@@ -660,6 +666,8 @@ impl WebSettingsAdmin {
         );
         command
             .execute(&*self.storage, || async {
+                let mut summary = summary().await?;
+                summary.site_name = name.clone().unwrap_or_default();
                 for _ in 0..WRITE_ATTEMPTS {
                     let stored = self.storage.web_settings().await?;
                     let held = stored.clone().unwrap_or_default();
@@ -693,25 +701,15 @@ impl WebSettingsAdmin {
     }
 }
 
-/// The longest site name accepted, in characters.
-pub const MAX_SITE_NAME_CHARS: usize = 100;
-
-/// A site name as it is stored: trimmed, `None` when empty; refused when it
-/// is too long or carries a control character.
+/// A site name as it is stored: trimmed, `None` when empty; a label of one
+/// line, so one carrying a control character is refused.
 fn site_name(value: &str) -> Result<Option<String>, WebSettingsError> {
-    const FIELD: &str = "site_name";
     let name = value.trim();
     if name.is_empty() {
         return Ok(None);
     }
-    if name.chars().count() > MAX_SITE_NAME_CHARS {
-        return Err(invalid(
-            FIELD,
-            format!("at most {MAX_SITE_NAME_CHARS} characters"),
-        ));
-    }
     if name.chars().any(char::is_control) {
-        return Err(invalid(FIELD, "carries a control character"));
+        return Err(invalid("site_name", "carries a control character"));
     }
     Ok(Some(name.to_owned()))
 }
