@@ -176,7 +176,18 @@ impl GrantHost for ProfileGrant<'_> {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         scopes: &[String],
+        continuing: Option<&sid_core::models::IssuedSubject>,
     ) -> Result<AccountClaims, OAuthError> {
+        // Before anything else is read: a continued session whose subject no
+        // longer stands gets nothing.
+        let sub = match continuing {
+            None => self.oauth.subject_for(issuer, profile.id, client).await?,
+            Some(issued) => {
+                self.oauth
+                    .standing_subject(issuer, profile.id, client, issued)
+                    .await?
+            }
+        };
         let custom_claims = if client.claim_mappings.is_empty() {
             None
         } else {
@@ -210,7 +221,6 @@ impl GrantHost for ProfileGrant<'_> {
             );
             (!resolved.is_empty()).then_some(resolved)
         };
-        let sub = self.oauth.subject_for(issuer, profile.id, client).await?;
         let roles = sid_authn::account_roles::account_roles(self.oauth.storage.as_ref(), profile)
             .await
             .map_err(|e| internal("token claims", e))?;

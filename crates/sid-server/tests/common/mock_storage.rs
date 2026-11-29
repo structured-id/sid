@@ -436,6 +436,18 @@ impl MockStorage {
         }
     }
 
+    /// Every stored session of a client records `issued` as what its tokens
+    /// carried, as a session issued under an earlier registration does.
+    #[allow(dead_code)]
+    pub fn sessions_issued(&self, issued: Option<sid_core::models::IssuedSubject>) {
+        let mut inner = self.inner.lock().unwrap();
+        for session in inner.sessions.values_mut() {
+            if session.client_id.is_some() {
+                session.issued = issued;
+            }
+        }
+    }
+
     /// How many reset sessions are stored, whatever their state.
     #[allow(dead_code)]
     pub fn stored_reset_sessions(&self) -> usize {

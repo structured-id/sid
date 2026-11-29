@@ -1692,6 +1692,102 @@ async fn test_e2e_refresh_token_rotation() {
     assert_ne!(refresh_token_1, refresh_token_3);
 }
 
+/// A refresh continues the session's own subject or nothing. A session that
+/// was issued another subject than today's registration gives the Profile at
+/// this client (a binding under an earlier registration), one issued by
+/// another issuer, and one recording no subject are refused with
+/// `invalid_grant`; no binding is allocated for the old grant, the session
+/// stays as it was, and the presented token is not rotated: once the
+/// recorded subject stands again the same token renews with it.
+/// Bug prevented: refresh resolved the subject anew, so one session's tokens
+/// could name two subjects and an old grant could allocate a new binding.
+#[tokio::test]
+async fn test_refresh_continues_only_the_subject_the_session_was_issued() {
+    use sid_core::models::IssuedSubject;
+
+    let profile = test_profile();
+    let client = test_client();
+    let storage = MockStorage::new()
+        .with_client(client.clone())
+        .with_profile(profile.clone());
+    let svc = TestServices::new(storage);
+    let code = authorize_code(&svc, &profile).await;
+    let first = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .unwrap()
+        .into_inner();
+    let refresh_token = first.refresh_token.unwrap();
+    let renew = || {
+        svc.auth.o_auth2_token(Request::new(OAuth2TokenRequest {
+            grant_type: "refresh_token".to_string(),
+            refresh_token: Some(refresh_token.clone()),
+            client_id: Some("test-client".to_string()),
+            issuer_handle: svc.issuer.handle.to_string(),
+            ..Default::default()
+        }))
+    };
+    let own = IssuedSubject {
+        issuer_id: svc.issuer.id,
+        sub: *profile.id.as_uuid(),
+    };
+    // The sign-in's session and the application's.
+    let sessions = svc.mock_storage.sessions_of(profile.id);
+
+    for (case, issued) in [
+        (
+            "another subject",
+            Some(IssuedSubject {
+                sub: uuid::Uuid::now_v7(),
+                ..own
+            }),
+        ),
+        (
+            "another issuer",
+            Some(IssuedSubject {
+                issuer_id: sid_core::models::IssuerId::generate(),
+                ..own
+            }),
+        ),
+        ("no subject", None),
+    ] {
+        svc.mock_storage.sessions_issued(issued);
+        let err = renew().await.expect_err(case);
+        assert_eq!(
+            common::oauth_error(&err).as_deref(),
+            Some("invalid_grant"),
+            "{case}: {err:?}"
+        );
+        assert!(
+            svc.storage
+                .find_service_binding(
+                    profile.id,
+                    &sid_authn::subject::binding_scope(&client).unwrap()
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "{case}: the old grant allocated a binding"
+        );
+        assert_eq!(svc.mock_storage.sessions_of(profile.id), sessions, "{case}");
+    }
+
+    svc.mock_storage.sessions_issued(Some(own));
+    let renewed = renew()
+        .await
+        .expect("the session's own subject")
+        .into_inner();
+    let claims = svc
+        .issuers
+        .verifier(&svc.issuer)
+        .await
+        .unwrap()
+        .validate_access_token(&renewed.access_token)
+        .unwrap();
+    assert_eq!(claims.sub, profile.id.to_string());
+}
+
 #[tokio::test]
 async fn test_e2e_refresh_token_theft_detection() {
     use sid_core::models::refresh_token::DEFAULT_GRACE_WINDOW_SECS;

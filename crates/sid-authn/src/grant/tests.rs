@@ -342,6 +342,11 @@ struct Host {
     proof: Mutex<Option<DPopBinding>>,
     /// Whether the login requirements still admit a grant's authentication.
     admitted: std::sync::atomic::AtomicBool,
+    /// How far the host's subject mapping moved since the first issuance: a
+    /// changed registration or a removed binding gives another subject.
+    remapped: std::sync::atomic::AtomicU64,
+    /// Every subject the host allocated for a first issuance.
+    allocated: Mutex<Vec<uuid::Uuid>>,
 }
 
 impl Host {
@@ -368,7 +373,15 @@ impl Host {
             ended: Mutex::new(vec![]),
             proof: Mutex::new(None),
             admitted: std::sync::atomic::AtomicBool::new(true),
+            remapped: std::sync::atomic::AtomicU64::new(0),
+            allocated: Mutex::new(vec![]),
         }
+    }
+
+    /// The subject the host's mapping gives `account` now.
+    fn current_subject(&self, account: &Account) -> uuid::Uuid {
+        let moved = self.remapped.load(std::sync::atomic::Ordering::SeqCst);
+        uuid::Uuid::from_u128(subject_of(account).as_u128() + (u128::from(moved) << 32))
     }
 
     /// The requests that follow prove the DPoP key `jkt`, or none.
@@ -464,9 +477,19 @@ impl GrantHost for Host {
         _issuer: &OidcIssuer,
         _client: &OAuth2Client,
         _scopes: &[String],
+        continuing: Option<&sid_core::models::IssuedSubject>,
     ) -> Result<AccountClaims, &'static str> {
+        let sub = self.current_subject(account);
+        match continuing {
+            // A first issuance allocates the subject.
+            None => self.allocated.lock().unwrap().push(sub),
+            // A continued session's subject must still stand; nothing is
+            // allocated for it.
+            Some(issued) if issued.sub == sub => {}
+            Some(_) => return Err("the session's subject no longer stands"),
+        }
         Ok(AccountClaims {
-            sub: subject_of(account).to_string(),
+            sub: sub.to_string(),
             roles: vec![],
             id_token: None,
             custom_claims: None,
@@ -731,6 +754,81 @@ async fn test_refresh_keeps_the_grants_kind_and_scopes() {
         assert_eq!(refreshed.credential_kind, Some(kind), "{kind:?}");
         assert_eq!(refreshed.scope, issued.scope, "{kind:?}");
         assert_eq!(refreshed.scope, "account", "{kind:?}");
+    }
+}
+
+// A refresh names the user exactly as the session's tokens did: the same
+// issuer, subject and session. When the host's mapping gives the account
+// another subject since (a changed registration, a removed binding), the old
+// grant gets no token for that other subject and the host allocates nothing
+// for it; the presented token is not rotated, so the grant resumes if the
+// mapping stands again.
+// Bug prevented: refresh resolved the subject anew, so one session could
+// carry two subjects and a removed binding was allocated again by an old
+// grant.
+#[tokio::test]
+async fn test_refresh_keeps_the_subject_the_session_was_issued() {
+    let host = Host::new().await;
+    let code = host.authorize(Account(7));
+    let first = redeem_code(&host, code_grant(&code)).await.unwrap();
+    let issued = access_claims(&host, &first).await;
+    assert_eq!(issued.sub, subject_of(&Account(7)).to_string());
+
+    // The mapping moved: refusal, nothing allocated, nothing rotated.
+    host.remapped.store(1, std::sync::atomic::Ordering::SeqCst);
+    let allocated_before = host.allocated.lock().unwrap().len();
+    let failure = refresh(&host, first.refresh_token.as_deref())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            failure,
+            GrantFailure::Host("the session's subject no longer stands")
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        host.allocated.lock().unwrap().len(),
+        allocated_before,
+        "an old grant made the host allocate a subject"
+    );
+    assert!(host.ended().is_empty());
+
+    // The mapping stands again: the same token continues, same subject.
+    host.remapped.store(0, std::sync::atomic::Ordering::SeqCst);
+    let renewed = refresh(&host, first.refresh_token.as_deref())
+        .await
+        .unwrap();
+    let refreshed = access_claims(&host, &renewed).await;
+    assert_eq!(refreshed.sub, issued.sub);
+    assert_eq!(refreshed.iss, issued.iss);
+    assert_eq!(refreshed.sid, issued.sid);
+}
+
+// A session that records no issued subject, or one issued by another
+// issuer, renews nothing: its tokens cannot be continued here.
+#[tokio::test]
+async fn test_refresh_needs_the_sessions_own_issued_subject() {
+    for case in ["none", "another issuer"] {
+        let host = Host::new().await;
+        let code = host.authorize(Account(7));
+        let first = redeem_code(&host, code_grant(&code)).await.unwrap();
+        host.grants.with(|g| {
+            g.sessions[0].issued = match case {
+                "none" => None,
+                _ => Some(sid_core::models::IssuedSubject {
+                    issuer_id: IssuerId::generate(),
+                    sub: subject_of(&Account(7)),
+                }),
+            };
+        });
+
+        let (error, _) = refused(
+            refresh(&host, first.refresh_token.as_deref())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(error, TokenError::InvalidGrant, "{case}");
     }
 }
 

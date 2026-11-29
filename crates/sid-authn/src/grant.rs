@@ -116,12 +116,20 @@ pub trait GrantHost: Send + Sync {
 
     /// The claims the tokens issued to `client` by `issuer` carry for
     /// `account` under `scopes`.
+    ///
+    /// Without `continuing` this is a first issuance: the host resolves the
+    /// subject, allocating what the hop needs. With it the tokens continue a
+    /// session that was issued that subject: the host answers with exactly
+    /// that subject while it still stands for the account at this client, and
+    /// refuses otherwise. It allocates nothing then: an old grant never
+    /// acquires a new subject.
     async fn claims(
         &self,
         account: &Self::Account,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         scopes: &[String],
+        continuing: Option<&IssuedSubject>,
     ) -> Result<AccountClaims, Self::Error>;
 
     /// Refuse unless the login requirements in force for `client`, with the
@@ -266,7 +274,7 @@ pub async fn redeem_code<H: GrantHost>(
 
     let proof = host.proof().await.map_err(GrantFailure::Host)?;
     let mut claims = host
-        .claims(&account, &issuer, &client, exchanged.scopes())
+        .claims(&account, &issuer, &client, exchanged.scopes(), None)
         .await
         .map_err(GrantFailure::Host)?;
     // The proof made when the code was authorized goes into the ID Token of
@@ -409,10 +417,31 @@ pub async fn refresh<H: GrantHost>(
         .await
         .map_err(GrantFailure::Host)?;
 
+    // The renewed tokens name the user as the session's tokens did: same
+    // issuer, same subject, same session. A session issued by another issuer,
+    // or recording no subject, has nothing to continue here.
+    let issued = session
+        .issued
+        .filter(|issued| issued.issuer_id == issuer.id)
+        .ok_or_else(|| {
+            GrantFailure::invalid_grant("the session's tokens were not issued by this issuer")
+        })?;
     let claims = host
-        .claims(&account, &issuer, &client, validated.scopes())
+        .claims(
+            &account,
+            &issuer,
+            &client,
+            validated.scopes(),
+            Some(&issued),
+        )
         .await
         .map_err(GrantFailure::Host)?;
+    // Whatever the host answered, one session carries one subject.
+    if claims.sub != issued.sub.to_string() {
+        return Err(GrantFailure::Issuance(sid_core::Error::Internal(
+            "the host answered a continued session with another subject".into(),
+        )));
+    }
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, mut rotated_to) = host
         .oauth2()

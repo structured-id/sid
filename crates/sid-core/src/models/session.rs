@@ -362,8 +362,8 @@ pub struct Session<O = ProfileId> {
 
     /// For a session whose tokens went to an OIDC relying party: who they
     /// named the user as. Recorded when the tokens are issued and never
-    /// recomputed, so the logout this session owes names the same subject.
-    #[serde(default)]
+    /// recomputed, so the logout this session owes and every renewal of its
+    /// tokens name the same subject.
     pub issued: Option<IssuedSubject>,
 }
 
