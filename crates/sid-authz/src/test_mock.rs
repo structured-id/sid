@@ -2663,6 +2663,14 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Vec<FlowAction>> {
         Ok(vec![])
     }
+    async fn replay_dead_delivery(
+        &self,
+        _: WorkId,
+        _: &WorkKind,
+        _: MutationContext,
+    ) -> Result<sid_core::models::WorkReplay> {
+        unimplemented!()
+    }
     async fn delete_flow_action(&self, _: FlowActionId, _: MutationContext) -> Result<()> {
         Ok(())
     }

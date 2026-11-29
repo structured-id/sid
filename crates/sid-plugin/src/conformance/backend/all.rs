@@ -389,6 +389,7 @@ macro_rules! __storage_conformance {
                 test_session_end_owes_client_logout
                 test_expired_role_assignments_owe_event
                 test_mutation_commits_owed_work
+                test_dead_delivery_replay_commits_once_per_command
             );
         }
     };

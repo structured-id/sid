@@ -9092,6 +9092,29 @@ impl StorageBackend for PostgresBackend {
         rows.into_iter().map(FlowActionRow::into_domain).collect()
     }
 
+    async fn replay_dead_delivery(
+        &self,
+        id: sid_core::models::WorkId,
+        kind: &sid_core::models::WorkKind,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let replay = work::replay_failed_in_tx(&mut tx, id, kind).await?;
+        if replay != sid_core::models::WorkReplay::Owed {
+            // Nothing changed: no audit and no recorded result.
+            return Ok(replay);
+        }
+        Self::audit_in_tx(&mut tx, &format!("delivery:{id}"), audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(replay)
+    }
+
     async fn delete_flow_action(
         &self,
         id: sid_core::models::FlowActionId,

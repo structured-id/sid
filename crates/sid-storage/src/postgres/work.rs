@@ -460,11 +460,25 @@ const REPLAY_SQL: &str = "UPDATE durable_work SET state = 'pending',
        AND (expires_at IS NULL OR expires_at > NOW())";
 
 async fn replay_failed(pool: &PgPool, id: WorkId, kind: &WorkKind) -> SidResult<WorkReplay> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| SidError::Storage(format!("replay work: {e}")))?;
+    replay_failed_in_tx(&mut conn, id, kind).await
+}
+
+/// Owe failed work `id` of `kind` one more attempt through `conn`, on its
+/// own or inside the transaction of the command that asks for it.
+pub(crate) async fn replay_failed_in_tx(
+    conn: &mut PgConnection,
+    id: WorkId,
+    kind: &WorkKind,
+) -> SidResult<WorkReplay> {
     let storage = |e: sqlx::Error| SidError::Storage(format!("replay work: {e}"));
     let owed = sqlx::query(REPLAY_SQL)
         .bind(id.0)
         .bind(kind.as_str())
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage)?
         .rows_affected()
@@ -479,7 +493,7 @@ async fn replay_failed(pool: &PgPool, id: WorkId, kind: &WorkKind) -> SidResult<
         sqlx::query_as("SELECT state, attempts FROM durable_work WHERE id = $1 AND kind = $2")
             .bind(id.0)
             .bind(kind.as_str())
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(storage)?;
     match found {

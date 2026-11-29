@@ -12,6 +12,8 @@ use sid_core::models::{
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
+const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn unique_kind(scenario: &str) -> WorkKind {
     WorkKind::new(&format!("test.{scenario}.{}", Uuid::now_v7().simple())).unwrap()
 }
@@ -100,6 +102,115 @@ pub async fn test_magic_link_consumed_once(backend: &dyn StorageBackend) {
         .filter(|r| r.as_ref().unwrap().is_some())
         .count();
     assert_eq!(winners, 1, "concurrent consumptions of one link");
+}
+
+/// An administrator's replay of a dead delivery commits its attempt with the
+/// command's recorded result, once per command: the same command again
+/// commits nothing, also after the attempt it scheduled has failed, and a
+/// replay that changes nothing records nothing.
+/// Bug prevented: a command repeated after a lost reply found the delivery
+/// failed again and scheduled a second attempt nobody asked for.
+pub async fn test_dead_delivery_replay_commits_once_per_command(backend: &dyn StorageBackend) {
+    use sid_core::models::{OperationCompletion, OperationKey, WorkFailure, WorkReplay};
+    const METHOD: &str = "sid.v1.admin.DeliveryManagementService/ReplayDlqMessage";
+    let kind = unique_kind("dead_replay");
+    let item = work(&kind);
+    backend.enqueue_work(&item).await.unwrap();
+    let dead = WorkFailure {
+        error: "refused".into(),
+        ambiguous: false,
+        retry_at: None,
+        on_dead: None,
+        cancelled: false,
+    };
+    let end = || async {
+        let claim = backend
+            .claim_work(std::slice::from_ref(&kind), "w", 1, LEASE)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(
+            backend
+                .fail_work(item.id, claim.generation, &dead)
+                .await
+                .unwrap()
+        );
+    };
+    let namespace = format!("profile:{}", Uuid::now_v7());
+    let command = |key: &OperationKey| {
+        super::test_audit().with_operation(OperationCompletion::new(
+            &namespace,
+            key.clone(),
+            METHOD,
+            item.id.0.as_bytes(),
+            Vec::new(),
+        ))
+    };
+    let key = || OperationKey::parse(&Uuid::new_v4().to_string()).unwrap();
+
+    // Not failed yet: nothing changes and nothing is recorded.
+    let early = key();
+    assert_eq!(
+        backend
+            .replay_dead_delivery(item.id, &kind, command(&early))
+            .await
+            .unwrap(),
+        WorkReplay::NotFailed
+    );
+    assert!(
+        backend
+            .get_operation_result(&namespace, &early)
+            .await
+            .unwrap()
+            .is_none(),
+        "a replay that changed nothing recorded a result"
+    );
+
+    end().await;
+    let first = key();
+    assert_eq!(
+        backend
+            .replay_dead_delivery(item.id, &kind, command(&first))
+            .await
+            .unwrap(),
+        WorkReplay::Owed
+    );
+    assert!(
+        backend
+            .get_operation_result(&namespace, &first)
+            .await
+            .unwrap()
+            .is_some(),
+        "the replay committed without its command's result"
+    );
+
+    // The scheduled attempt fails; the same command comes again.
+    end().await;
+    let err = backend
+        .replay_dead_delivery(item.id, &kind, command(&first))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::OperationCompleted(_)), "{err:?}");
+    let record = backend.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (record.state, record.attempts, record.max_attempts),
+        (WorkState::Failed, 2, 2),
+        "a repeated command scheduled another attempt"
+    );
+
+    // A new command for the new failure is its own replay.
+    assert_eq!(
+        backend
+            .replay_dead_delivery(item.id, &kind, command(&key()))
+            .await
+            .unwrap(),
+        WorkReplay::Owed
+    );
+    let record = backend.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (record.state, record.attempts, record.max_attempts),
+        (WorkState::Pending, 2, 3)
+    );
 }
 
 /// A session the limit evicts ends like any other: its client is owed a

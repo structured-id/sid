@@ -140,6 +140,29 @@ pub(super) fn replay_failed(tx: &Statements<'_>, id: WorkId, kind: &str) -> SidR
     Ok(WorkReplay::Owed)
 }
 
+impl CoordinodeBackend {
+    /// Owe failed work one more attempt with the command's audit and
+    /// operation result in the same transaction; anything but an owed
+    /// attempt commits nothing.
+    pub(super) async fn replay_dead_delivery(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<WorkReplay> {
+        let kind = kind.as_str().to_owned();
+        self.transaction(move |tx| {
+            let replay = replay_failed(tx, id, &kind)?;
+            if replay != WorkReplay::Owed {
+                return Ok(Decision::Abandon(replay));
+            }
+            super::finalize(tx, &format!("delivery:{id}"), ctx.clone())?;
+            Ok(Decision::Commit(replay))
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl WorkStore for CoordinodeBackend {
     async fn enqueue_work(&self, work: &NewWork) -> SidResult<bool> {

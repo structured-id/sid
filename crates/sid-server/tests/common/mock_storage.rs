@@ -6710,6 +6710,18 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<Vec<sid_core::models::FlowAction>> {
         Ok(vec![])
     }
+    async fn replay_dead_delivery(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        let replay = sid_plugin::WorkStore::replay_failed_work(self, id, kind).await?;
+        if replay == sid_core::models::WorkReplay::Owed {
+            self.inner.lock().unwrap().complete(&ctx)?;
+        }
+        Ok(replay)
+    }
     async fn delete_flow_action(
         &self,
         _: sid_core::models::FlowActionId,
