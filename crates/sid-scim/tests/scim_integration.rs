@@ -3087,6 +3087,13 @@ async fn test_a_contact_only_phone_is_served_and_kept() {
             created_at: now,
             updated_at: now,
         });
+    // Another, with an extension: served as the RFC 3966 `;ext=` parameter,
+    // which a replacement reads back.
+    let mut extended = write.add_phones[0].clone();
+    extended.id = sid_core::models::profile_phone::ProfilePhoneId::new();
+    extended.e164 = digits + 1;
+    extended.extension = Some(42);
+    write.add_phones.push(extended);
     storage
         .write_directory_user(&write, AuditEntry::system("test", "contact").into())
         .await
@@ -3106,7 +3113,14 @@ async fn test_a_contact_only_phone_is_served_and_kept() {
         .expect("the contact-only number is served");
     assert_eq!(own.r#type, "home");
     assert!(!own.primary);
-    assert_eq!(held.phone_numbers.len(), 2);
+    assert!(
+        held.phone_numbers
+            .iter()
+            .any(|p| p.value == format!("+{};ext=42", digits + 1)),
+        "the extension is served: {:?}",
+        held.phone_numbers
+    );
+    assert_eq!(held.phone_numbers.len(), 3);
 
     let (_, titles) = connector_managing(
         &storage,
@@ -3134,10 +3148,13 @@ async fn test_a_contact_only_phone_is_served_and_kept() {
         .expect("the phone numbers restated as served are no change")
         .into_inner();
     assert_eq!(replaced.title, "Staff Engineer");
-    assert_eq!(replaced.phone_numbers.len(), 2);
-    assert_eq!(
-        storage.list_profile_phones(profile_id).await.unwrap().len(),
-        2
+    assert_eq!(replaced.phone_numbers.len(), 3);
+    let kept = storage.list_profile_phones(profile_id).await.unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(
+        kept.iter()
+            .any(|p| p.e164 == digits + 1 && p.extension == Some(42)),
+        "the extension was kept"
     );
 }
 

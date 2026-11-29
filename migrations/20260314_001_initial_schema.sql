@@ -1412,6 +1412,10 @@ CREATE TABLE group_member_origins (
 
 CREATE INDEX idx_group_member_origins_resource ON group_member_origins USING btree (resource_id) WHERE resource_id IS NOT NULL;
 
+-- The assignments of one account, read with every user of the directory, in
+-- the order they are answered.
+CREATE INDEX idx_group_member_origins_profile ON group_member_origins USING btree (profile_id, group_id, connector_id);
+
 CREATE TABLE impersonation_grants (
     id uuid NOT NULL,
     machine_user_id uuid NOT NULL,

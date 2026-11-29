@@ -125,12 +125,16 @@ impl ProfilePhone {
     /// The number as a directory serves it and a directory filter compares
     /// it: in the spelling of the phone login made of it among `principals`,
     /// the account's own; a number no login is made of as
-    /// [`formatted_e164`](Self::formatted_e164). Of several logins made of
+    /// [`formatted_e164`](Self::formatted_e164), and so is a number with an
+    /// extension: a login names the number alone. Of several logins made of
     /// the one number, the first spelling in code point order, so every
     /// reader names the same. The SQL directory query states the same rule
     /// (`sid-storage`, `directory_query`), held to this one by the directory
     /// query conformance scenarios.
     pub fn served<'a>(&self, principals: impl IntoIterator<Item = &'a Principal>) -> String {
+        if self.extension.is_some() {
+            return self.formatted_e164();
+        }
         principals
             .into_iter()
             .filter(|p| {
@@ -148,11 +152,52 @@ impl ProfilePhone {
 /// when it names no number.
 pub fn spelled_number(value: &str) -> Option<u64> {
     let number = value.strip_prefix("tel:").unwrap_or(value);
-    let cleaned: String = number
-        .chars()
+    super::registration::parse_e164(&without_separators(number)).ok()
+}
+
+/// `text` without the visual separators of RFC 3966 section 3 and the spaces
+/// directories write.
+fn without_separators(text: &str) -> String {
+    text.chars()
         .filter(|c| !matches!(c, '-' | '.' | '(' | ')' | ' '))
-        .collect();
-    super::registration::parse_e164(&cleaned).ok()
+        .collect()
+}
+
+/// A phone as a directory spells a contact: a number, and optionally its
+/// extension as the `;ext=` parameter (RFC 3966 section 3), the form
+/// [`ProfilePhone::formatted_e164`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpelledPhone<'a> {
+    /// The number's own spelling, without the extension: what a login is
+    /// made of.
+    pub number: &'a str,
+    pub e164: u64,
+    pub extension: Option<u32>,
+}
+
+/// The contact `value` spells. `None` when it names no number, carries an
+/// extension that is not digits, or carries any other parameter: none is
+/// kept, so none is silently dropped.
+pub fn spelled_phone(value: &str) -> Option<SpelledPhone<'_>> {
+    let (number, extension) = match value.split_once(';') {
+        None => (value, None),
+        Some((number, parameter)) => {
+            let (name, digits) = parameter.split_once('=')?;
+            if !name.eq_ignore_ascii_case("ext") {
+                return None;
+            }
+            let digits = without_separators(digits);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (number, Some(digits.parse().ok()?))
+        }
+    };
+    Some(SpelledPhone {
+        number,
+        e164: spelled_number(number)?,
+        extension,
+    })
 }
 
 /// Predefined phone label types (matches SCIM `type` + vCard `TYPE` + Apple Contacts).

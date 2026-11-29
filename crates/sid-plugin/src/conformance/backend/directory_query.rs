@@ -545,8 +545,37 @@ pub async fn test_directory_phone_filter_follows_the_served_numbers(backend: &dy
 
     add_user(backend, &domain, "gina", &[], &[]).await;
 
+    // A number with an extension is served with it, as `;ext=`, whatever
+    // login is made of the number: a login names the number alone.
+    let hana = add_user(backend, &domain, "hana", &[], &[]).await;
+    let extended = base + 2;
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Update, hana.clone());
+    write.bind.push(Principal::new(
+        hana.id,
+        PrincipalType::Phone,
+        format!("+{extended}"),
+    ));
+    let mut contact = phone_of(&hana, extended);
+    contact.extension = Some(7);
+    write.add_phones.push(contact);
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+
     let found = async |filter: F| names(backend, &query(&domain, filter, 0, 10)).await.1;
-    assert_eq!(found(F::Present(Attr::Phone)).await, vec!["erin", "frank"]);
+    assert_eq!(
+        found(F::Present(Attr::Phone)).await,
+        vec!["erin", "frank", "hana"]
+    );
+    assert_eq!(
+        found(compare(Attr::Phone, Op::Eq, &format!("+{extended};ext=7"))).await,
+        vec!["hana"]
+    );
+    assert_eq!(
+        found(compare(Attr::Phone, Op::Eq, &format!("+{extended}"))).await,
+        Vec::<String>::new()
+    );
     assert_eq!(
         found(compare(Attr::Phone, Op::Eq, &format!("+{contact_only}"))).await,
         vec!["frank"]
@@ -2043,14 +2072,20 @@ pub async fn test_directory_management_and_a_write_at_once_both_settle(
         .unwrap();
     let resource = resource_of(backend, &user).await.id;
 
-    for round in 0..24 {
+    for round in 0..48 {
         let revision = connector(backend, a).await.revision;
         let stored = backend.get_profile(user.id).await.unwrap().unwrap();
-        // The write changes the relationship's activity, so it takes the
-        // user for itself; the command assigns or withdraws the user.
+        // The command assigns or withdraws the user. The write, in the first
+        // half, changes the relationship's activity, so it takes the user
+        // for itself; in the second it gives the connector's correlation its
+        // identifier, the row the command changes too.
         let mut write =
             DirectoryUserWrite::new(DirectoryWriteMode::Update, stored).through(resource);
-        write.resource_active = Some(round % 2 == 1);
+        if round < 24 {
+            write.resource_active = Some(round % 2 == 1);
+        } else {
+            write = write.by_source(a, Some(format!("contended-{round}")));
+        }
         let rights = if round % 2 == 0 {
             DirectoryRights::NONE.with(R::Title)
         } else {

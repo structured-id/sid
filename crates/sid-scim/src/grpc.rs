@@ -31,7 +31,7 @@ use tracing::{instrument, warn};
 use crate::filter;
 use crate::mapping::{
     CreateUserMapping, MappingError, ScimOrgContext, check_single_primary, corporate_contact,
-    email_binding, email_key, phone_contact, phone_digits, scim_create_group_to_sid,
+    email_binding, email_key, phone_contact, phone_digits, phone_login, scim_create_group_to_sid,
     scim_create_user_to_sid, sid_to_scim_group, sid_to_scim_user,
 };
 use crate::patch;
@@ -809,7 +809,10 @@ impl ScimService for ScimServiceImpl {
         let numbers = |contacts: &[sid_core::models::ProfilePhone]| {
             let mut set: Vec<_> = contacts
                 .iter()
-                .map(|c| (c.e164, c.is_primary, crate::mapping::phone_type(&c.label)))
+                .map(|c| {
+                    let served = crate::mapping::phone_type(&c.label);
+                    (c.e164, c.extension, c.is_primary, served)
+                })
                 .collect();
             set.sort();
             set
@@ -828,14 +831,7 @@ impl ScimService for ScimServiceImpl {
                 req.phone_numbers
                     .iter()
                     .filter(|p| !p.value.is_empty())
-                    .map(|p| {
-                        corporate_contact(
-                            profile_id,
-                            PrincipalType::Phone,
-                            p.value.clone(),
-                            p.primary,
-                        )
-                    }),
+                    .map(|p| phone_login(profile_id, &p.value, p.primary)),
             );
         }
         write.bind = new_identifiers;
@@ -1130,12 +1126,9 @@ impl ScimService for ScimServiceImpl {
                     write.add_emails.push(contact);
                 }
                 PrincipalType::Phone => {
-                    write.bind.push(corporate_contact(
-                        profile_id,
-                        pi.id_type,
-                        pi.value.clone(),
-                        pi.is_primary,
-                    ));
+                    write
+                        .bind
+                        .push(phone_login(profile_id, &pi.value, pi.is_primary));
                     write.add_phones.push(
                         phone_contact(profile_id, &pi.value, "work", pi.is_primary, now)
                             .map_err(refusal::mapping)?,

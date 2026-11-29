@@ -1262,10 +1262,14 @@ impl PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<ManagementOutcome> {
         let mut tx = self.pool.begin().await.map_err(storage("begin"))?;
-        // The user's resource first, the connector second: the order a
-        // connector's own write of the user takes them in (its resource at
-        // the start, the connector's fence at its commit), so the two wait
-        // for each other in turn instead of across.
+        // The user's rows first (its resource, then the connector's
+        // correlation with it), the connector last: the order a connector's
+        // own write of the user takes them in (the resource and the
+        // correlation as it goes, the connector's fence at its commit), so
+        // the two wait for each other in turn instead of across. What is
+        // changed before the connector is held is not kept unless the
+        // command turns out current: every other outcome leaves the
+        // transaction uncommitted.
         let live = sqlx::query_scalar::<_, i32>(
             "SELECT 1 FROM directory_users WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
         )
@@ -1274,6 +1278,42 @@ impl PostgresBackend {
         .await
         .map_err(storage("directory resource"))?
         .is_some();
+        let changed = if !live {
+            false
+        } else if rights.is_empty() {
+            sqlx::query(
+                "UPDATE directory_user_sources SET managed = 0
+                 WHERE resource_id = $1 AND connector_id = $2 AND NOT retired AND managed <> 0",
+            )
+            .bind(resource.0)
+            .bind(connector)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage("withdraw directory user"))?
+            .rows_affected()
+                > 0
+        } else {
+            // A connector that already knows the user keeps its identifier.
+            let assigned = sqlx::query(
+                "INSERT INTO directory_user_sources (resource_id, connector_id, managed)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (resource_id, connector_id)
+                 DO UPDATE SET managed = excluded.managed",
+            )
+            .bind(resource.0)
+            .bind(connector)
+            .bind(rights.bits())
+            .execute(&mut *tx)
+            .await;
+            match assigned {
+                Ok(_) => true,
+                // No such connector: no revision of it is current.
+                Err(sqlx::Error::Database(db)) if db.is_foreign_key_violation() => {
+                    return Ok(ManagementOutcome::Stale);
+                }
+                Err(e) => return Err(storage("assign directory user")(e)),
+            }
+        };
         // The connector's row is held at the revision the command names: a
         // command based on an older one changes nothing, whatever the
         // resource is.
@@ -1292,34 +1332,8 @@ impl PostgresBackend {
         if !live {
             return Err(SidError::NotFound(format!("directory user {resource}")));
         }
-        if rights.is_empty() {
-            let withdrawn = sqlx::query(
-                "UPDATE directory_user_sources SET managed = 0
-                 WHERE resource_id = $1 AND connector_id = $2 AND NOT retired AND managed <> 0",
-            )
-            .bind(resource.0)
-            .bind(connector)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage("withdraw directory user"))?
-            .rows_affected();
-            if withdrawn == 0 {
-                return Ok(ManagementOutcome::NothingToWithdraw);
-            }
-        } else {
-            // A connector that already knows the user keeps its identifier.
-            sqlx::query(
-                "INSERT INTO directory_user_sources (resource_id, connector_id, managed)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (resource_id, connector_id)
-                 DO UPDATE SET managed = excluded.managed",
-            )
-            .bind(resource.0)
-            .bind(connector)
-            .bind(rights.bits())
-            .execute(&mut *tx)
-            .await
-            .map_err(storage("assign directory user"))?;
+        if !changed {
+            return Ok(ManagementOutcome::NothingToWithdraw);
         }
         Self::bump_connector_revision(&mut tx, connector).await?;
         Self::audit_in_tx(&mut tx, &format!("provisioning_connector:{connector}"), ctx).await?;

@@ -111,12 +111,7 @@ pub fn scim_create_user_to_sid(
 
     // phoneNumbers → Principal(Phone) + ProfilePhone
     for phone in req.phone_numbers.iter().filter(|p| !p.value.is_empty()) {
-        principals.push(corporate_contact(
-            profile_id,
-            PrincipalType::Phone,
-            phone.value.clone(),
-            phone.primary,
-        ));
+        principals.push(phone_login(profile_id, &phone.value, phone.primary));
         phones.push(phone_contact(
             profile_id,
             &phone.value,
@@ -219,11 +214,12 @@ pub fn phone_contact(
     primary: bool,
     now: Timestamp,
 ) -> Result<ProfilePhone, MappingError> {
+    let spelled = spelled(value)?;
     Ok(ProfilePhone {
         id: ProfilePhoneId::new(),
         profile_id,
-        e164: phone_digits(value)?,
-        extension: None,
+        e164: spelled.e164,
+        extension: spelled.extension,
         label: scim_phone_type_to_label(scim_type),
         custom_label: None,
         is_primary: primary,
@@ -237,13 +233,32 @@ pub fn phone_contact(
     })
 }
 
-/// The digits of a SCIM phone number. RFC 7643 §4.1.2 recommends RFC 3966
-/// form: a `tel:` prefix and visual separators (RFC 3966 §3 `-`, `.`, `(`,
-/// `)`, and spaces as written by directories) are dropped; anything else
-/// that is not a digit makes the value unreadable.
-pub fn phone_digits(value: &str) -> Result<u64, MappingError> {
-    sid_core::models::profile_phone::spelled_number(value)
+/// A SCIM phone number as spelled. RFC 7643 §4.1.2 recommends RFC 3966 form:
+/// a `tel:` prefix and visual separators (RFC 3966 §3 `-`, `.`, `(`, `)`,
+/// and spaces as written by directories) are dropped, and an extension is
+/// the `;ext=` parameter, the form this service serves one in. Anything
+/// else that is not a digit makes the value unreadable.
+fn spelled(value: &str) -> Result<sid_core::models::profile_phone::SpelledPhone<'_>, MappingError> {
+    sid_core::models::profile_phone::spelled_phone(value)
         .ok_or_else(|| MappingError::InvalidPhone(value.to_string()))
+}
+
+/// The digits of a SCIM phone number ([`spelled`]), its extension aside.
+pub fn phone_digits(value: &str) -> Result<u64, MappingError> {
+    spelled(value).map(|phone| phone.e164)
+}
+
+/// The login made of a SCIM phone number: of the number as spelled, never
+/// of its extension, which names no account.
+pub fn phone_login(profile_id: ProfileId, value: &str, primary: bool) -> Principal {
+    let number =
+        sid_core::models::profile_phone::spelled_phone(value).map_or(value, |phone| phone.number);
+    corporate_contact(
+        profile_id,
+        PrincipalType::Phone,
+        number.to_string(),
+        primary,
+    )
 }
 
 /// Where and for whom a user resource is rendered: the organization domain

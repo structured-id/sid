@@ -419,8 +419,9 @@ impl Writer {
                 "e.email".into(),
             ),
             // The numbers served (`ProfilePhone::served`): each phone
-            // contact, in the spelling of the phone login made of it, else
-            // `+` and its digits with the extension. `spelled_number` in SQL:
+            // contact, in the spelling of the phone login made of it when it
+            // has no extension, else `+` and its digits with the extension.
+            // `spelled_number` in SQL:
             // an optional `tel:`, the separators dropped, the leading `+`
             // dropped, compared with the contact's digits as text.
             Attr::Phone => {
@@ -433,6 +434,7 @@ impl Writer {
                          (SELECT min(pr.value) FROM principals pr \
                           JOIN principal_bindings pb ON pb.principal_id = pr.id \
                           WHERE pb.profile_id = ph.profile_id AND pr.principal_type = 'phone' \
+                          AND ph.extension IS NULL \
                           AND {DIGITS} = CAST(ph.e164 AS TEXT)), \
                          '+' || CAST(ph.e164 AS TEXT) \
                          || coalesce(';ext=' || CAST(ph.extension AS TEXT), '')) AS number \

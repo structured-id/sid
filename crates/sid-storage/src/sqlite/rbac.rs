@@ -1370,3 +1370,6 @@ impl SqliteBackend {
         rows.iter().map(row_to_cedar_policy).collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

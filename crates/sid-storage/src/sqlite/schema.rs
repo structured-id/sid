@@ -1035,6 +1035,11 @@ CREATE TABLE IF NOT EXISTS group_member_origins (
 CREATE INDEX IF NOT EXISTS idx_group_member_origins_resource
     ON group_member_origins(resource_id) WHERE resource_id IS NOT NULL;
 
+-- The assignments of one account, read with every user of the directory, in
+-- the order they are answered.
+CREATE INDEX IF NOT EXISTS idx_group_member_origins_profile
+    ON group_member_origins(profile_id, group_id, connector_id);
+
 --------------------------------------------------------------------------------
 -- role_assignments
 --------------------------------------------------------------------------------

@@ -402,6 +402,34 @@ fn test_phone_digits() {
     assert!(phone_digits("+0").is_err());
 }
 
+/// A phone value carries its extension as the RFC 3966 `;ext=` parameter,
+/// the form the service serves: the contact keeps it, the login is made of
+/// the number alone, and any other parameter is refused, not dropped.
+#[test]
+fn test_phone_extension_is_kept_and_no_login_is_made_of_it() {
+    let profile = ProfileId::generate();
+    let now = Timestamp::now();
+    let contact = phone_contact(profile, "+12025550123;ext=42", "work", false, now).unwrap();
+    assert_eq!((contact.e164, contact.extension), (12025550123, Some(42)));
+    assert_eq!(contact.formatted_e164(), "+12025550123;ext=42");
+    assert_eq!(
+        phone_login(profile, "+1 (202) 555-0123;ext=42", false).value,
+        "+1 (202) 555-0123"
+    );
+    assert_eq!(phone_digits("tel:+1-202-555-0123;EXT=42"), Ok(12025550123));
+    for refused in [
+        "+12025550123;ext=",
+        "+12025550123;ext=4x",
+        "+12025550123;isub=1",
+        "+12025550123;ext=1;ext=2",
+    ] {
+        assert!(
+            phone_contact(profile, refused, "work", false, now).is_err(),
+            "{refused}"
+        );
+    }
+}
+
 #[test]
 fn test_scim_email_type_to_label_variants() {
     assert_eq!(scim_email_type_to_label("work"), EmailLabel::Work);
