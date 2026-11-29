@@ -3,24 +3,18 @@
 
 [advisories]
 ignore = [
-    # rustls-pemfile unmaintained — transitive via async-nats → rustls-native-certs.
-    # No action needed until async-nats migrates.
-    "RUSTSEC-2025-0134",
-    # atomic-polyfill unmaintained (no vulnerability): phonenumber 0.3.10, the
-    # latest release, takes postcard with its default features, which enable
-    # heapless 0.7 "cas" and with it atomic-polyfill. On every target this
-    # server builds for, atomic-polyfill re-exports the native core atomics.
-    "RUSTSEC-2023-0089",
-    # emSign roots in webpki-roots: 0.26.11 is matched by version only. It
-    # re-exports TLS_SERVER_ROOTS from webpki-roots 1, which the lock keeps at
-    # the fixed 1.0.10; async-nats 0.50 → tokio-websockets 0.10 still asks
-    # for 0.26.
-    "RUSTSEC-2026-0381",
     # chrono unmaintained (no vulnerability). This workspace no longer uses
     # it; it stays only as a dependency of cedar-policy-core 4.15 (sid-authz)
     # and of coordinode-query 0.9 (sid-storage). Remove once cedar drops
     # chrono and a crates.io release of coordinode without it is taken.
     "RUSTSEC-2026-0543",
+    # curve25519-dalek AVX-512 scalar multiplication. The workspace's own
+    # line is on the patched 5.1. What remains is 4.1.3 under nkeys 0.4.5
+    # (async-nats), the latest nkeys release, still on ed25519-dalek 2. In
+    # 4.0.0-4.1.3 that backend is compiled only by a nightly compiler, and
+    # every x86_64 build of this workspace uses stable. Remove once nkeys
+    # moves to ed25519-dalek 3.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
@@ -55,9 +49,7 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# sqlx main until a release admits the fixed SQLite, and the SDK's main until
-# its release publishes the identifiers SID uses (see [patch] in Cargo.toml).
+# sqlx main until a release admits the fixed SQLite (see [patch] in Cargo.toml).
 allow-git = [
   "https://github.com/launchbadge/sqlx",
-  "https://github.com/structured-id/sdk",
 ]
