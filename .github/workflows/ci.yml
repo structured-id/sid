@@ -268,12 +268,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny,cargo-cyclonedx
-      # RUSTSEC-2026-0381 names webpki-roots 0.26.11 only by version: that
-      # release re-exports TLS_SERVER_ROOTS from webpki-roots 1, which the lock
-      # keeps at the fixed 1.0.10 (async-nats → tokio-websockets still asks
-      # for 0.26).
+      # RUSTSEC-2026-0620 remains only for curve25519-dalek 4.1.3 under nkeys
+      # (async-nats): there the AVX-512 backend needs a nightly compiler, and
+      # x86_64 builds here use stable. The workspace's own line is on 5.1.
       - name: Vulnerability audit
-        run: cargo audit --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0381
+        run: cargo audit --ignore RUSTSEC-2026-0620
       - name: License and ban check
         run: cargo deny check
       - name: SBOM (CycloneDX)
