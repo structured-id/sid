@@ -125,6 +125,52 @@ async fn test_a_dead_logout_is_listed_without_its_payload_or_the_transports_word
     assert!(!shown.contains("s3cret") && !shown.contains("rp.sid.example.com"));
 }
 
+/// A relying party that was never reached and one whose answer was lost
+/// after the logout went out are told apart for the administrator: the
+/// first as a clean failure, the second as an unknown outcome.
+/// Bug prevented: both were listed as an unreachable recipient, which says
+/// no connection was made when the logout may have been applied.
+#[tokio::test]
+async fn test_a_lost_answer_is_listed_apart_from_an_unreachable_relying_party() {
+    let (deliveries, admin, storage) = deliveries().await;
+    let said = "error sending request for url (https://rp.sid.example.com/out)";
+    let unreached = owed_logout(&storage, "rp-down").await;
+    fail_attempt(
+        &storage,
+        unreached,
+        LogoutFailure::Unreachable.recorded(Some(&said)),
+        false,
+    )
+    .await;
+    let cut = owed_logout(&storage, "rp-cut").await;
+    fail_attempt(
+        &storage,
+        cut,
+        LogoutFailure::AnswerLost.recorded(Some(&said)),
+        true,
+    )
+    .await;
+
+    let listed = deliveries.list(&admin, list(0, "")).await.unwrap();
+    let of = |client: &str| {
+        listed
+            .messages
+            .iter()
+            .find(|m| m.client_id == client)
+            .unwrap()
+    };
+    assert_eq!(
+        of("rp-down").reason,
+        pb::DeliveryFailureReason::RecipientUnreachable as i32
+    );
+    assert!(!of("rp-down").ambiguous);
+    assert_eq!(
+        of("rp-cut").reason,
+        pb::DeliveryFailureReason::RecipientAnswerLost as i32
+    );
+    assert!(of("rp-cut").ambiguous);
+}
+
 /// The listing is read in pages that neither repeat nor skip a delivery;
 /// a token this service did not issue and a missing kind are refused.
 #[tokio::test]

@@ -561,6 +561,54 @@ pub async fn failed_work_is_listed_from_the_latest(store: &dyn WorkStore) {
     );
 }
 
+/// Work that failed at one and the same instant is still listed page by page
+/// without a repeat or a gap: the id places items the time does not.
+/// Bug prevented: a page boundary inside a group of equal failure times
+/// skipped the rest of the group or gave it again.
+pub async fn failed_work_of_one_instant_is_paged_by_id(store: &dyn WorkStore) {
+    use sid_core::models::{FailedWorkCursor, WorkRecord, WorkSnapshot};
+    let kind = unique_kind("failed_same_instant");
+    // A whole second, kept exactly by every store's time precision.
+    let at = Timestamp::from_second(Timestamp::now().as_second() - 60).unwrap();
+    let mut ids = Vec::new();
+    for n in 0..5u8 {
+        let id = WorkId::new();
+        let record = WorkRecord {
+            id,
+            kind: kind.clone(),
+            state: WorkState::Failed,
+            attempts: 1,
+            max_attempts: 1,
+            generation: 1,
+            last_error: Some("gone".into()),
+            ambiguous: false,
+            result: None,
+            not_before: at,
+            expires_at: None,
+            created_at: at,
+            updated_at: at,
+        };
+        let moved = WorkSnapshot {
+            record,
+            payload: vec![n],
+        };
+        assert!(store.import_work(&moved).await.unwrap());
+        ids.push(id);
+    }
+
+    let mut listed = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.list_failed_work(&kind, after, 2).await.unwrap();
+        assert!(page.len() <= 2, "a page exceeded its limit");
+        let Some(last) = page.last() else { break };
+        after = Some(FailedWorkCursor::after(&last.record));
+        listed.extend(page.into_iter().map(|w| w.record.id));
+    }
+    ids.sort_unstable_by_key(|id| std::cmp::Reverse(id.0));
+    assert_eq!(listed, ids);
+}
+
 /// Replayed failed work is the same work due again for exactly one attempt:
 /// it keeps its id, payload, recorded attempts and last error, leaves the
 /// failed listing, and fails again, with its alert, when that attempt does.

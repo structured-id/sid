@@ -171,8 +171,11 @@ pub enum LogoutFailure {
     NotConfirmed { status: u16 },
     /// The relying party did not answer in time.
     TimedOut,
-    /// No connection to the relying party was made.
+    /// No connection to the relying party was made: nothing was sent.
     Unreachable,
+    /// The connection was made and it ended without an answer: the logout
+    /// may have reached the relying party.
+    AnswerLost,
     /// The attempt's outcome was never recorded: its worker stopped.
     Abandoned,
     /// The installation could not prepare the logout (its storage or
@@ -185,6 +188,7 @@ impl LogoutFailure {
     const NOT_CONFIRMED: &'static str = "RP answered HTTP ";
     const TIMED_OUT: &'static str = "RP timed out";
     const UNREACHABLE: &'static str = "RP unreachable";
+    const ANSWER_LOST: &'static str = "RP answer lost";
 
     /// The error an attempt that failed this way records, followed by
     /// `detail` when the transport said more. Not for
@@ -196,6 +200,7 @@ impl LogoutFailure {
             Self::NotConfirmed { status } => format!("{}{status}", Self::NOT_CONFIRMED),
             Self::TimedOut => Self::TIMED_OUT.to_owned(),
             Self::Unreachable => Self::UNREACHABLE.to_owned(),
+            Self::AnswerLost => Self::ANSWER_LOST.to_owned(),
             Self::Abandoned => super::ABANDONED_LAST_ATTEMPT.to_owned(),
             Self::NotPrepared => "not prepared".to_owned(),
         };
@@ -220,6 +225,8 @@ impl LogoutFailure {
             Self::TimedOut
         } else if error.starts_with(Self::UNREACHABLE) {
             Self::Unreachable
+        } else if error.starts_with(Self::ANSWER_LOST) {
+            Self::AnswerLost
         } else if error == super::ABANDONED_LAST_ATTEMPT {
             Self::Abandoned
         } else {

@@ -117,6 +117,7 @@ fn test_a_recorded_logout_error_reads_back_without_the_transports_words() {
         (LogoutFailure::NotConfirmed { status: 202 }, None),
         (LogoutFailure::TimedOut, Some(said)),
         (LogoutFailure::Unreachable, Some(said)),
+        (LogoutFailure::AnswerLost, Some(said)),
         (LogoutFailure::Abandoned, None),
     ] {
         let recorded = failure.recorded(detail.as_ref().map(|d| d as &dyn std::fmt::Display));

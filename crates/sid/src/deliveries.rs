@@ -129,6 +129,7 @@ fn message(work: &WorkSnapshot, kind: pb::DeliveryKind) -> pb::DlqMessage {
         }
         LogoutFailure::TimedOut => (pb::DeliveryFailureReason::RecipientTimeout, 0),
         LogoutFailure::Unreachable => (pb::DeliveryFailureReason::RecipientUnreachable, 0),
+        LogoutFailure::AnswerLost => (pb::DeliveryFailureReason::RecipientAnswerLost, 0),
         LogoutFailure::Abandoned => (pb::DeliveryFailureReason::AttemptAbandoned, 0),
         LogoutFailure::NotPrepared => (pb::DeliveryFailureReason::NotPrepared, 0),
     };

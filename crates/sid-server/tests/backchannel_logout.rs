@@ -354,7 +354,9 @@ async fn test_a_refused_request_is_not_retried() {
     );
 }
 
-/// An unreachable RP is retried.
+/// An RP no connection reaches is retried as a clean failure: nothing was
+/// sent, so its outcome is known. (An answer lost after the request went out
+/// is the unknown outcome, in `account_bff_e2e`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unreachable_rp_is_retried() {
     // Bound, then dropped: nothing listens on the port.
@@ -362,7 +364,14 @@ async fn test_unreachable_rp_is_retried() {
     let storage = storage_with(&rp(Some(&url), SubjectType::Public)).await;
 
     let outcome = sender(storage).await.attempt().await;
-    assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
+    let WorkOutcome::Retry(recorded) = &outcome else {
+        panic!("a refused connection is not a clean failure: {outcome:?}");
+    };
+    assert_eq!(
+        sid_core::models::LogoutFailure::of(recorded),
+        sid_core::models::LogoutFailure::Unreachable,
+        "{recorded}"
+    );
 }
 
 /// A client whose back-channel endpoint was removed, or that was removed

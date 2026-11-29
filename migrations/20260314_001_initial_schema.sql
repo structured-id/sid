@@ -1918,6 +1918,8 @@ CREATE INDEX idx_durable_work_due ON durable_work USING btree (kind, not_before)
 
 CREATE INDEX idx_durable_work_expiry ON durable_work USING btree (kind, expires_at) WHERE ((state = ANY (ARRAY['pending'::text, 'claimed'::text])) AND (expires_at IS NOT NULL));
 
+CREATE INDEX idx_durable_work_failed ON durable_work USING btree (kind, updated_at DESC, id DESC) WHERE (state = 'failed'::text);
+
 CREATE INDEX idx_durable_work_lease ON durable_work USING btree (kind, lease_until) WHERE (state = 'claimed'::text);
 
 CREATE INDEX idx_entity_attributes_entity_id ON entity_attributes USING btree (entity_id);

@@ -145,12 +145,19 @@ impl WorkHandler for BackChannelLogoutHandler {
                 // nothing: the logout is still owed.
                 status => WorkOutcome::Retry(LogoutFailure::NotConfirmed { status }.recorded(None)),
             },
-            // The request may have reached the RP; a repeated logout of an
-            // ended session is harmless to it.
+            // No connection was made (refused, unresolved, or timed out
+            // while connecting): nothing was sent, so this is a clean
+            // failure.
+            Err(e) if e.is_connect() => {
+                WorkOutcome::Retry(LogoutFailure::Unreachable.recorded(Some(&e)))
+            }
+            // Past the connection the request may have reached the RP,
+            // whether the answer was late or the connection ended without
+            // one; a repeated logout of an ended session is harmless to it.
             Err(e) if e.is_timeout() => {
                 WorkOutcome::Ambiguous(LogoutFailure::TimedOut.recorded(Some(&e)))
             }
-            Err(e) => WorkOutcome::Retry(LogoutFailure::Unreachable.recorded(Some(&e))),
+            Err(e) => WorkOutcome::Ambiguous(LogoutFailure::AnswerLost.recorded(Some(&e))),
         }
     }
 }

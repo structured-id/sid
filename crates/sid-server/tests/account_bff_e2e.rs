@@ -703,9 +703,16 @@ async fn a_logout_whose_answer_was_lost_is_delivered_again_and_changes_nothing()
     logouts_go_to(&deployment, &lossy).await;
     let owed = ended_at_the_issuer(&deployment, &earlier).await;
     let outcome = deliver(&deployment, &owed).await;
-    assert!(
-        matches!(outcome, WorkOutcome::Retry(_) | WorkOutcome::Ambiguous(_)),
-        "an attempt whose answer was lost: {outcome:?}"
+    // The request went out on an open connection and no answer came back:
+    // what the relying party did is not known, which is neither a relying
+    // party that was never reached nor a clean failure.
+    let WorkOutcome::Ambiguous(recorded) = &outcome else {
+        panic!("an attempt whose answer was lost is not an unknown outcome: {outcome:?}");
+    };
+    assert_eq!(
+        sid_core::models::LogoutFailure::of(recorded),
+        sid_core::models::LogoutFailure::AnswerLost,
+        "{recorded}"
     );
     // The relying party applied it all the same.
     assert_eq!(read_session(&first, &earlier.cookie).await.1, "16");

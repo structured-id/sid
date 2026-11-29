@@ -515,6 +515,7 @@ mod work_store {
         dead_letter_alert_commits_with_failure,
         cancelled_work_ends_without_an_alert,
         failed_work_is_listed_from_the_latest,
+        failed_work_of_one_instant_is_paged_by_id,
         replayed_failed_work_is_owed_one_more_attempt,
         only_failed_work_in_its_validity_is_replayed,
         concurrent_replays_owe_one_attempt,

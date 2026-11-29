@@ -400,32 +400,61 @@ impl WorkStore for CoordinodeBackend {
     ) -> SidResult<Vec<WorkSnapshot>> {
         let kind = kind.as_str().to_owned();
         self.transaction(move |tx| {
-            // A kind's failed work is read whole and ordered here: it is what
-            // its owner has not purged yet, and an id is not ordered by the
-            // query language.
+            // The page is chosen from the places alone, a failure time and
+            // an id each; the time bound of the cursor is applied by the
+            // query, and items failed at that same instant are told apart
+            // here by id, which this code orders rather than the query
+            // language. No payload is read for work outside the page.
+            let mut places = Params::default().with("kind", Value::String(kind.clone()));
+            let bound = match after {
+                Some(after) => {
+                    places = places.with("at", time(after.failed_at));
+                    "AND w.updated_at <= $at"
+                }
+                None => "",
+            };
             let rows = tx.run(
                 &format!(
-                    "MATCH (w:SidWork) WHERE w.kind = $kind AND w.state = 'failed'
-                     RETURN {FIELDS}"
+                    "MATCH (w:SidWork) WHERE w.kind = $kind AND w.state = 'failed' {bound}
+                     RETURN w.id AS id, w.updated_at AS updated_at"
                 ),
-                Params::default().with("kind", Value::String(kind.clone())),
+                places,
             )?;
             let mut failed = rows
                 .iter()
                 .map(|row| {
-                    Ok(WorkSnapshot {
-                        record: record(row)?,
-                        payload: get_bytes(row, "payload")?,
-                    })
+                    let id = get_bytes(row, "id")?;
+                    let id = uuid::Uuid::from_slice(&id)
+                        .map_err(|e| SidError::Storage(format!("bad work id: {e}")))?;
+                    Ok((get_time(row, "updated_at")?, id))
                 })
                 .collect::<SidResult<Vec<_>>>()?;
-            let place = |w: &WorkSnapshot| (w.record.updated_at, w.record.id.0);
-            failed.sort_unstable_by_key(|w| std::cmp::Reverse(place(w)));
-            let page = failed
+            failed.sort_unstable_by_key(|place| std::cmp::Reverse(*place));
+            let chosen = failed
                 .into_iter()
-                .filter(|w| after.is_none_or(|after| place(w) < (after.failed_at, after.id.0)))
-                .take(usize::try_from(limit).unwrap_or(usize::MAX))
-                .collect();
+                .filter(|place| after.is_none_or(|after| *place < (after.failed_at, after.id.0)))
+                .take(usize::try_from(limit).unwrap_or(usize::MAX));
+            let mut page = Vec::new();
+            for (failed_at, id) in chosen {
+                // Read as it was chosen: work replayed or purged since, or
+                // failed again at another time, belongs to a later listing.
+                let rows = tx.run(
+                    &format!(
+                        "MATCH (w:SidWork) WHERE w.id = $id AND w.state = 'failed'
+                           AND w.updated_at = $at
+                         RETURN {FIELDS}"
+                    ),
+                    Params::default()
+                        .with("id", id_value(WorkId(id)))
+                        .with("at", time(failed_at)),
+                )?;
+                if let Some(row) = rows.first() {
+                    page.push(WorkSnapshot {
+                        record: record(row)?,
+                        payload: get_bytes(row, "payload")?,
+                    });
+                }
+            }
             Ok(Decision::Abandon(page))
         })
         .await
