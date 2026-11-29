@@ -666,6 +666,45 @@ async fn test_a_used_code_ends_nothing_for_a_request_that_could_not_redeem_it() 
     assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
 }
 
+// A used code presented again after its lifetime ended, while its record is
+// still kept, is the same repeated exchange: the session of this grant ends
+// for the request that could have redeemed it and for no other. A code that
+// expired unused gives no tokens.
+// Bug prevented: an expiry check ahead of the reuse branch would let a
+// replay made after the code's lifetime leave the session it produced alive.
+#[tokio::test]
+async fn test_a_used_code_repeated_after_its_expiry_still_ends_its_session() {
+    let host = Host::new().await;
+    let code = host.authorize(Account(7));
+    redeem_code(&host, code_grant(&code)).await.unwrap();
+    let first = host.grants.with(|g| g.sessions[0].id);
+    let unused = host.authorize(Account(7));
+    let past = Timestamp::now() - SignedDuration::from_secs(1);
+    host.grants.with(|g| {
+        for stored in &mut g.codes {
+            stored.expires_at = past;
+        }
+    });
+
+    let stranger = CodeGrant {
+        code: Some(&code),
+        redirect_uri: Some(REDIRECT),
+        code_verifier: Some("another-verifier-another-verifier-another-ve"),
+    };
+    let (error, _) = refused(redeem_code(&host, stranger).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert!(host.ended().is_empty(), "a stranger ended the session");
+
+    let (error, _) = refused(redeem_code(&host, code_grant(&unused)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert!(host.ended().is_empty(), "an unused code ended a session");
+    assert_eq!(host.grants.with(|g| g.sessions.len()), 1);
+
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
+}
+
 // A code without its parameters is an `invalid_request` naming the missing
 // one, before the client is even looked at.
 #[tokio::test]
