@@ -565,12 +565,34 @@ async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
     let orphaned = orphan.work();
     storage.enqueue_work(&orphaned).await.unwrap();
 
+    // An observer of the installation's published facts, and the shared
+    // relay every owed fact is published through.
+    let bus: Arc<dyn sid_plugin::event_bus::EventBus> =
+        Arc::new(sid_plugin::event_bus::InProcessEventBus::new());
+    let mut published = bus
+        .subscribe(sid_core::models::event::EventFilter {
+            event_types: vec![event_types::NOTIFY_DLQ.to_string()],
+            attributes: Default::default(),
+        })
+        .await
+        .unwrap();
+
     let server = tokio::spawn(async move { mock.accept_and_respond(400).await });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let runner = WorkRunner::new(
         storage.clone(),
         "test-runner",
-        vec![Arc::new(sender.handler) as Arc<dyn WorkHandler>],
+        vec![
+            Arc::new(sender.handler) as Arc<dyn WorkHandler>,
+            Arc::new(sid_authn::event_relay::EventRelayHandler::new(
+                storage.clone(),
+                Vec::new(),
+            )),
+            Arc::new(sid_authn::event_relay::EventFanoutHandler::new(
+                bus.clone(),
+                storage.clone(),
+            )),
+        ],
         RunnerConfig {
             concurrency: 2,
             lease: Duration::from_secs(30),
@@ -599,6 +621,21 @@ async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
     };
     let failed = settled(owed.id).await;
     let cancelled = settled(orphaned.id).await;
+    // The fact is published by the shared relay, to whoever observes the
+    // installation's facts: once, for the failed logout alone.
+    let observed = tokio::time::timeout(Duration::from_secs(10), published.recv())
+        .await
+        .expect("the dead logout's fact is published")
+        .expect("the bus is open");
+    assert_eq!(observed.event_type, event_types::NOTIFY_DLQ);
+    assert_eq!(observed.data["client_id"], "client-456");
+    assert_eq!(observed.data["work_id"], owed.id.to_string());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), published.recv())
+            .await
+            .is_err(),
+        "a second dead-letter fact was published"
+    );
     stop.send(()).unwrap();
     running.await.unwrap();
 

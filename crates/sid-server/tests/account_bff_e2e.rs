@@ -629,6 +629,97 @@ fn assert_delivered(outcome: &sid_authn::work_runner::WorkOutcome) {
     );
 }
 
+/// A network path to `replica` that delivers each request and loses its
+/// answer: the request reaches the replica whole, the replica answers, and
+/// the caller's connection is closed without a byte. Its URL.
+async fn losing_the_answer(replica: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = replica.trim_start_matches("http://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut caller, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                // The whole request: its head and the body its length names.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = caller.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the caller closed before its request ended");
+                    request.extend_from_slice(&chunk[..n]);
+                    let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = String::from_utf8_lossy(&request[..head])
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+                let mut replica = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+                replica.write_all(&request).await.unwrap();
+                // The replica answered: it has done what it does with the
+                // request. The answer goes no further.
+                let n = replica.read(&mut chunk).await.unwrap();
+                assert!(
+                    chunk[..n].starts_with(b"HTTP/1.1 200"),
+                    "{}",
+                    String::from_utf8_lossy(&chunk[..n])
+                );
+                drop(caller);
+            });
+        }
+    });
+    url
+}
+
+/// The relying party ends the session and its answer is lost on the way
+/// back. The issuer cannot tell the logout was applied, so it stays owed:
+/// the attempt is not recorded as delivered. The session is nevertheless
+/// signed out already, a later session of the same user is not, and the next
+/// attempt, a newly signed token for the same session, is confirmed without
+/// changing either.
+/// Bug prevented: a logout whose answer was lost recorded as delivered, or
+/// its redelivery signing another session out.
+#[tokio::test]
+async fn a_logout_whose_answer_was_lost_is_delivered_again_and_changes_nothing() {
+    use sid_authn::work_runner::WorkOutcome;
+
+    let deployment = deploy().await;
+    let first = replica(&deployment).await;
+    let second = replica(&deployment).await;
+    let earlier = sign_in(&deployment, &first).await;
+    let later = sign_in(&deployment, &second).await;
+    let lossy = losing_the_answer(&second).await;
+
+    logouts_go_to(&deployment, &lossy).await;
+    let owed = ended_at_the_issuer(&deployment, &earlier).await;
+    let outcome = deliver(&deployment, &owed).await;
+    assert!(
+        matches!(outcome, WorkOutcome::Retry(_) | WorkOutcome::Ambiguous(_)),
+        "an attempt whose answer was lost: {outcome:?}"
+    );
+    // The relying party applied it all the same.
+    assert_eq!(read_session(&first, &earlier.cookie).await.1, "16");
+    assert_eq!(read_session(&first, &later.cookie).await.1, "0");
+
+    // The next attempt reaches the other replica and is confirmed.
+    logouts_go_to(&deployment, &first).await;
+    assert_delivered(&deliver(&deployment, &owed).await);
+    for replica in [&first, &second] {
+        assert_eq!(read_session(replica, &earlier.cookie).await.1, "16");
+        assert_eq!(read_session(replica, &later.cookie).await.1, "0");
+    }
+}
+
 /// One user signed in twice: the issuer ends the first session and the
 /// second stays signed in on every replica. The logout names its own issuer
 /// session, never the subject, so a later sign-in of the same user is not

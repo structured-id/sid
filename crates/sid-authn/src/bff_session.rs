@@ -43,7 +43,7 @@ const PENDING: &str = "bff_pending_4";
 /// Namespace of refresh claims, keyed by session and refresh token version.
 const REFRESH: &str = "bff_refresh_1";
 /// Namespace of the issuer sessions the issuer's back-channel logouts ended.
-const ENDED: &str = "bff_ended_1";
+pub(crate) const ENDED: &str = "bff_ended_1";
 /// How many times a token replacement is applied again over concurrent idle
 /// pushes before it is reported: each push is one write per half idle window
 /// per replica, so a few attempts outlast any real interleaving.
