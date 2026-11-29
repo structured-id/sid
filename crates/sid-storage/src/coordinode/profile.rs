@@ -792,6 +792,41 @@ impl CoordinodeBackend {
         .await
     }
 
+    /// The installation's counts at `now`, read in one snapshot.
+    pub(super) async fn site_counts(
+        &self,
+        now: jiff::Timestamp,
+    ) -> SidResult<sid_core::models::SiteCounts> {
+        self.read(move |tx| {
+            let profiles = get_count(&tx.run(
+                "MATCH (p:SidProfile) RETURN count(p) AS n",
+                Params::default(),
+            )?)?;
+            let external_profiles = get_count(&tx.run(
+                "MATCH (p:SidProfile) WHERE p.profile_type = $kind RETURN count(p) AS n",
+                Params::default().with(
+                    "kind",
+                    Value::String(sid_core::models::ProfileType::Federated.as_str().into()),
+                ),
+            )?)?;
+            let sessions = get_count(&tx.run(
+                "MATCH (s:SidSession) WHERE s.expires_at > $now RETURN count(s) AS n",
+                Params::default().with("now", super::time(now)),
+            )?)?;
+            let applications = get_count(&tx.run(
+                "MATCH (a:SidApplication) RETURN count(a) AS n",
+                Params::default(),
+            )?)?;
+            Ok(sid_core::models::SiteCounts {
+                profiles,
+                external_profiles,
+                sessions,
+                applications,
+            })
+        })
+        .await
+    }
+
     pub(super) async fn count_profiles(&self) -> SidResult<u64> {
         self.read(|tx| {
             get_count(&tx.run(

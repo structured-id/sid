@@ -1136,6 +1136,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn count_profiles(&self) -> Result<u64> {
         unimplemented!()
     }
+    async fn site_counts(&self, _: jiff::Timestamp) -> Result<sid_core::models::SiteCounts> {
+        unimplemented!()
+    }
     async fn query_directory(
         &self,
         _: &sid_core::models::DirectoryQuery,
@@ -1226,11 +1229,20 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<()> {
         unimplemented!()
     }
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>> {
+        unimplemented!()
+    }
+    async fn prepare_administrative_work(
         &self,
-        _: &[u8],
-        _: ProfileId,
-        _audit: MutationContext,
+        _: &sid_core::models::Profile,
+        _: MutationContext,
+    ) -> Result<ProfileId> {
+        unimplemented!()
+    }
+    async fn import_administrative_work(
+        &self,
+        _: sid_core::models::AdministrativeWork,
+        _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()
     }

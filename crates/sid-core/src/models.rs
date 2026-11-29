@@ -123,7 +123,7 @@ pub use authz::{
 };
 pub use backchannel_logout::{LOGOUT_DELIVERY_ATTEMPTS, LOGOUT_DELIVERY_KIND, LogoutDelivery};
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
-pub use bootstrap_policy::{BootstrapPolicy, CentralAdoption};
+pub use bootstrap_policy::{AdministrativeWork, BootstrapPolicy, CentralAdoption};
 pub use branding::{
     BackgroundConfig, BrandingAssets, BrandingConfig, BrandingConfigId, BrandingStatus,
     BrandingText, ButtonStyle, DarkModeConfig, DarkModeTokens, DesignTokens,
@@ -297,5 +297,5 @@ pub use upstream_provider::{
 pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
-pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, WebSettings, is_ui_mount};
+pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, SiteCounts, WebSettings, is_ui_mount};
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};

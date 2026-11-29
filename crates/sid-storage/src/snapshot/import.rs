@@ -488,6 +488,15 @@ pub async fn import(
             }
         }
     }
+    // The claim's result moves as recorded: the restored installation is a
+    // claimed one from here on, before any administrator is imported.
+    if let Some(work) = snapshot.administrative_work
+        && backend
+            .import_administrative_work(work, audit("import_installation_claim", "installation"))
+            .await?
+    {
+        result.policies += 1;
+    }
     if let Some(policy) = &snapshot.enrollment_policy {
         match backend.enrollment_policy().await? {
             Some(held) if held == *policy => {}

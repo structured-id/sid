@@ -914,6 +914,12 @@ pub trait StorageBackend:
     /// Count total profiles.
     async fn count_profiles(&self) -> Result<u64>;
 
+    /// What the installation holds at `now`, counted in the store for its
+    /// site summary: every profile, the local records of admitted external
+    /// identities among them, the sessions stored and not expired at `now`,
+    /// and the applications. Aggregates of one read, never kept counters.
+    async fn site_counts(&self, now: Timestamp) -> Result<sid_core::models::SiteCounts>;
+
     /// One page of the user directory: the users matching `query.filter`
     /// (all when none), in the order of [`list_profiles`](Self::list_profiles),
     /// with the total of the whole matching set. The filter is applied before
@@ -1107,17 +1113,38 @@ pub trait StorageBackend:
     /// same epoch stored before is `false`; another one is a `Conflict`.
     async fn import_login_policy_epoch(&self, epoch: i64, ctx: MutationContext) -> Result<bool>;
 
-    /// Make `profile` the first administrator, consuming the admin claim
-    /// stored as `claim_sealed`: the claim is removed and the installation
-    /// administrator assignment (the built-in role stored if it is not) is
-    /// created in one transaction. Returns `false`, changing nothing, when
-    /// that claim is no longer stored, an administrator already exists, the
-    /// installation is centrally managed or the profile is not stored: of
-    /// concurrent claimers exactly one succeeds.
-    async fn claim_first_admin(
+    /// The account the installation prepared for its first administrator,
+    /// and whether its claim was completed; `None` until one is prepared.
+    /// The identifier never changes once prepared. The prepared account is a
+    /// stored profile with no login, credential or right. The claim is
+    /// completed by the registration that consumes it
+    /// ([`sid_core::models::NewRegistration::instance_claim`]): that commit
+    /// completes this very profile with its sign-in and the administrator
+    /// assignment, and creates no other. Nothing afterwards changes this
+    /// record: not granting or revoking the administrator role, and not the
+    /// account's removal. What anyone may do now is decided by the current
+    /// assignments, never by this.
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>>;
+
+    /// Prepare the installation's administrative account when none is
+    /// prepared: `candidate` is stored as its empty profile and recorded as
+    /// the account, in one transaction. Answers the prepared identifier:
+    /// concurrent first starts agree on the first one stored, and a losing
+    /// candidate is not stored. Refused (`InvalidState`) on a centrally
+    /// managed installation, which prepares none.
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> Result<ProfileId>;
+
+    /// Record `work` in a store restored from a snapshot. The same record
+    /// held before is `false`; a prepared one whose claim the snapshot
+    /// completed becomes claimed; another account, or a claimed record the
+    /// snapshot holds unclaimed, is a `Conflict`.
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
         ctx: MutationContext,
     ) -> Result<bool>;
 

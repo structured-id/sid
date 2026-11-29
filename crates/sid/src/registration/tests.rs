@@ -259,21 +259,38 @@ async fn a_verified_finish_is_written_or_refused_as_the_finish_is() {
         second.refusal(refused),
         RegistrationError::Restricted("instance_claim")
     ));
-    assert!(
-        storage
-            .get_credentials_by_profile(second.profile_id(), Some(CredentialType::Opaque))
-            .await
-            .unwrap()
-            .is_empty(),
+    // Both contenders enroll the one account the installation prepared: it
+    // holds the winner's credential and nothing of the loser's.
+    assert_eq!(first.profile_id(), second.profile_id());
+    let held: Vec<_> = storage
+        .get_credentials_by_profile(first.profile_id(), Some(CredentialType::Opaque))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|credential| credential.id)
+        .collect();
+    assert_eq!(
+        held,
+        [first.credential_id()],
         "no credential is left behind"
     );
-    assert_eq!(
+    assert_ne!(first.credential_id(), second.credential_id());
+    let account = storage
+        .get_profile(first.profile_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
         storage
-            .get_credentials_by_profile(first.profile_id(), Some(CredentialType::Opaque))
+            .get_principal_by_value(PrincipalType::Email, "second@example.com")
             .await
             .unwrap()
-            .len(),
-        1
+            .is_none(),
+        "the loser's login is not registered"
+    );
+    assert_eq!(
+        account.profile_type,
+        sid_core::models::ProfileType::Corporate
     );
 
     // A repeat of the committed finish is answered from its record.

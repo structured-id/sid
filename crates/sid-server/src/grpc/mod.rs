@@ -33,6 +33,7 @@ pub mod provisioning_service;
 pub mod public_ui_settings_service;
 pub mod realm_service;
 pub mod security_service;
+pub mod site_service;
 pub mod system_integration_service;
 pub mod trace_context;
 pub mod upstream_service;
