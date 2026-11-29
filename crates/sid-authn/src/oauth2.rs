@@ -470,10 +470,12 @@ impl OAuth2Server {
     /// The refresh token's owner is the session's.
     ///
     /// The access token is for `target` alone: its `aud` is the resource
-    /// indicator and its scope the part of `scopes` the target grants
-    /// (RFC 8707, auth/oauth-resource-model.md). `scopes` are the client's
-    /// granted scopes; `openid` among them adds an ID token for the client.
-    /// The refresh token keeps `scopes` and the target.
+    /// indicator and its scope is `token_scopes`, the part of `scopes` the
+    /// target grants (RFC 8707), which the caller computes once
+    /// ([`crate::target::Target::granted_scopes`]) and resolves the added
+    /// attributes by as well. `scopes` are the client's granted scopes;
+    /// `openid` among them adds an ID token for the client. The refresh
+    /// token keeps `scopes` and the target.
     ///
     /// When `dpop_binding` is provided, the access token includes `cnf.jkt`
     /// and `token_type` is "DPoP" instead of "Bearer" (RFC 9449).
@@ -494,12 +496,12 @@ impl OAuth2Server {
         client: &OAuth2Client,
         target: &crate::target::Target,
         scopes: &[String],
+        token_scopes: &[String],
         nonce: Option<&str>,
         dpop_binding: Option<&DPopBinding>,
         custom_claims: Option<&crate::claim_mapping::AddedClaims>,
         id_token: Option<IdTokenSource<'_>>,
     ) -> SidResult<(TokenResponse, RefreshToken<O>)> {
-        let token_scopes = target.granted_scopes(scopes);
         let access_token = self.jwt.access_token_signed_by(
             issuer,
             crate::jwt::TokenAudience::Resource {
@@ -511,7 +513,7 @@ impl OAuth2Server {
             None,
             roles,
             session,
-            &token_scopes,
+            token_scopes,
             dpop_binding,
             custom_claims,
         )?;

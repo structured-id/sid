@@ -744,6 +744,7 @@ impl OAuth {
                 &client,
                 &target,
                 &session.scopes,
+                &target.granted_scopes(&session.scopes),
                 None,
                 None,
                 None,

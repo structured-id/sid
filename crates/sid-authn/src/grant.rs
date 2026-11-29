@@ -251,15 +251,11 @@ pub async fn redeem_code<H: GrantHost>(
         .map_err(GrantFailure::Host)?;
 
     let proof = host.proof().await.map_err(GrantFailure::Host)?;
-    // The claims are resolved for the scopes the access token carries: an
-    // attribute conditional on a scope is in the token only with that scope.
+    // The scopes the access token carries, computed once: its `scope` and
+    // the attributes conditional on a scope go by the same set.
+    let token_scopes = target.granted_scopes(exchanged.scopes());
     let mut claims = host
-        .claims(
-            &account,
-            &issuer,
-            &client,
-            &target.granted_scopes(exchanged.scopes()),
-        )
+        .claims(&account, &issuer, &client, &token_scopes)
         .await
         .map_err(GrantFailure::Host)?;
     // The proof made when the code was authorized goes into the ID Token of
@@ -282,6 +278,7 @@ pub async fn redeem_code<H: GrantHost>(
             &client,
             &target,
             exchanged.scopes(),
+            &token_scopes,
             exchanged.nonce(),
             proof.as_ref(),
             claims.custom_claims.as_ref(),
@@ -399,15 +396,11 @@ pub async fn refresh<H: GrantHost>(
         .await
         .map_err(GrantFailure::Host)?;
 
-    // Resolved for the scopes the access token carries now: a scope the
+    // The scopes the access token carries now, computed once: a scope the
     // resource no longer grants takes its conditional attributes with it.
+    let token_scopes = target.granted_scopes(validated.scopes());
     let claims = host
-        .claims(
-            &account,
-            &issuer,
-            &client,
-            &target.granted_scopes(validated.scopes()),
-        )
+        .claims(&account, &issuer, &client, &token_scopes)
         .await
         .map_err(GrantFailure::Host)?;
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
@@ -421,6 +414,7 @@ pub async fn refresh<H: GrantHost>(
             &client,
             &target,
             validated.scopes(),
+            &token_scopes,
             None,
             proof.as_ref(),
             claims.custom_claims.as_ref(),
