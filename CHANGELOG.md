@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.61](https://github.com/structured-id/sid/compare/v0.2.60...v0.2.61) - 2026-11-29
+
+### Added
+
+- *(scim)* connectors change only what they manage ([#871](https://github.com/structured-id/sid/pull/871))
+
+### Fixed
+
+- *(ui)* ship the account application 0.2.1 ([#882](https://github.com/structured-id/sid/pull/882))
+
+### Other
+
+- update Cargo.lock dependencies
+- update Cargo.toml dependencies
+
 ## [0.2.60](https://github.com/structured-id/sid/compare/v0.2.59...v0.2.60) - 2026-11-28
 
 ### Added
