@@ -2249,6 +2249,14 @@ async fn a_snapshot_with_mappings_that_break_field_ownership_is_refused() {
         ],
         vec![mapping("profile.roles", "roles_text")],
         vec![mapping("literal(true)", "email_verified")],
+        vec![mapping(
+            "literal(forged)",
+            "https://structured.id/claims/binding-presentation",
+        )],
+        vec![ClaimMapping {
+            transform: Some(sid_core::models::claim_mapping::ClaimTransform::Uppercase),
+            ..mapping("profile.display_name", "name")
+        }],
     ] {
         let mut snapshot = valid.clone();
         snapshot

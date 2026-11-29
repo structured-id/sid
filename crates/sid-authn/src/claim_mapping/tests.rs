@@ -78,6 +78,7 @@ fn resolved(mappings: &[ClaimMapping], scopes: &[&str]) -> HashMap<String, serde
     let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
     resolve_claims(mappings, &metadata(), &scopes, &approved())
         .expect("the mappings satisfy field ownership")
+        .0
 }
 
 /// Only a mapping of a holder's field needs the holder's disclosure.
@@ -115,6 +116,80 @@ fn a_holder_field_comes_only_from_the_disclosure() {
     assert!(!shared.contains_key("middle_name"), "not shared");
 }
 
+/// Under its standard name a holder's claim is the approved value as
+/// approved: a transform there is refused, while the same transform under a
+/// name of the organization's own is an additional attribute.
+/// Bug prevented: `name` or `email` signed in a form the holder never
+/// approved, under the name that says it is the approved one.
+#[test]
+fn a_standard_claim_is_the_approved_value_unchanged() {
+    for (source, target) in [
+        ("profile.display_name", "name"),
+        ("profile.email", "email"),
+        ("profile.username", "preferred_username"),
+    ] {
+        assert_eq!(
+            resolve_claims(
+                &[transformed(source, target, ClaimTransform::Uppercase)],
+                &[],
+                &[],
+                &approved()
+            ),
+            Err(ClaimContractError::TransformedDisclosure {
+                target: target.to_string()
+            }),
+        );
+    }
+    let claims = resolved(
+        &[
+            mapping("profile.display_name", "name"),
+            transformed("profile.display_name", "shout", ClaimTransform::Uppercase),
+        ],
+        &[],
+    );
+    assert_eq!(claims["name"], "Alice Smith");
+    assert_eq!(claims["shout"], "ALICE SMITH");
+}
+
+/// Attributes given without an origin are additional attributes only: a
+/// field the issuer owns (also one a token would not carry, and the
+/// issuer's own named claim) and a holder's standard claim are refused, so
+/// no bare map of names and values reaches token assembly.
+/// Bug prevented: `email_verified` or `cnf` handed straight to assembly and
+/// signed with nothing saying where it came from.
+#[test]
+fn attributes_without_an_origin_are_additional_only() {
+    let one = |name: &str| {
+        AddedClaims::additional(HashMap::from([
+            ("department".to_string(), serde_json::json!("finance")),
+            (name.to_string(), serde_json::json!(true)),
+        ]))
+    };
+    for field in sid_core::models::claim_mapping::SYSTEM_TOKEN_FIELDS {
+        assert_eq!(
+            one(field),
+            Err(ClaimContractError::SystemField {
+                target: (*field).to_string()
+            })
+        );
+    }
+    assert!(
+        sid_core::models::claim_mapping::SYSTEM_TOKEN_FIELDS
+            .contains(&crate::federated_entry::PRESENTATION_CLAIM)
+    );
+    for claim in DISCLOSED_CLAIMS {
+        assert_eq!(
+            one(claim),
+            Err(ClaimContractError::DisclosedField {
+                target: (*claim).to_string()
+            })
+        );
+    }
+    let added = one("org_unit").expect("additional attributes");
+    assert_eq!(added.len(), 2);
+    assert_eq!(added.get("department"), Some(&serde_json::json!("finance")));
+}
+
 #[test]
 fn the_phone_and_its_verification_come_from_their_disclosure() {
     let mappings = [
@@ -128,7 +203,8 @@ fn the_phone_and_its_verification_come_from_their_disclosure() {
         &[],
         &[grant("phone_number", "+380501234567", Some(true))],
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(claims["phone_number"], "+380501234567");
     assert_eq!(claims["phone_number_verified"], true);
 }

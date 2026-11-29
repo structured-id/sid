@@ -141,6 +141,46 @@ fn a_disclosed_claim_has_only_its_own_producer() {
     }
 }
 
+/// Under its standard name a holder's claim is the approved value as
+/// approved: every transform is refused there and allowed under a name of
+/// the organization's own.
+#[test]
+fn a_standard_claim_takes_no_transform() {
+    for transform in [
+        ClaimTransform::Uppercase,
+        ClaimTransform::Lowercase,
+        ClaimTransform::Prefix("x".to_string()),
+    ] {
+        let standard = ClaimMapping {
+            transform: Some(transform.clone()),
+            ..mapping("profile.email", "email")
+        };
+        assert_eq!(
+            validate(&[standard]),
+            Err(ClaimContractError::TransformedDisclosure {
+                target: "email".to_string()
+            }),
+        );
+        validate(&[ClaimMapping {
+            transform: Some(transform),
+            ..mapping("profile.email", "mail")
+        }])
+        .unwrap();
+    }
+}
+
+/// The issuer's own named claim is one of its fields, although only the ID
+/// Token carries it.
+#[test]
+fn the_binding_presentation_is_an_issuer_field() {
+    assert_eq!(
+        validate(&[mapping("literal(forged)", PRESENTATION_CLAIM)]),
+        Err(ClaimContractError::SystemField {
+            target: PRESENTATION_CLAIM.to_string()
+        }),
+    );
+}
+
 /// A destination has one producer: a second mapping to it is a conflict,
 /// with another condition and with an equal value too. Bug prevented: the
 /// later mapping silently replaced the earlier one.

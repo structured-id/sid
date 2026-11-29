@@ -7,13 +7,60 @@
 //! [`sid_core::models::claim_mapping`] defines.
 
 use sid_core::models::claim_mapping::{
-    ClaimContractError, ClaimMapping, ClaimSource, ClaimTransform, condition_scope, validate,
+    ClaimContractError, ClaimMapping, ClaimSource, ClaimTransform, DISCLOSED_CLAIMS,
+    additional_attribute, condition_scope, validate,
 };
 use sid_core::models::consent::{ClaimGrant, ClaimType};
 use sid_core::models::profile_metadata::ProfileMetadata;
 use std::collections::HashMap;
 
-/// Resolve `mappings` into a map of claim name → JSON value.
+/// The attributes a token is enriched with, each with its origin
+/// established: only values of this type reach token assembly. They come
+/// from a resolved configuration ([`resolve_claims`]), where a holder's
+/// standard claim is the holder's approved value, or are plain additional
+/// attributes ([`Self::additional`]), which name neither an issuer field nor
+/// a holder's standard claim. A bare map of names and values cannot be
+/// signed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AddedClaims(HashMap<String, serde_json::Value>);
+
+impl AddedClaims {
+    /// `attributes` as additional attributes of no particular origin: none
+    /// may name a field the issuer owns or a holder's standard claim, whose
+    /// value and verification only the holder's disclosure establishes.
+    pub fn additional(
+        attributes: HashMap<String, serde_json::Value>,
+    ) -> Result<Self, ClaimContractError> {
+        for name in attributes.keys() {
+            additional_attribute(name)?;
+            if DISCLOSED_CLAIMS.contains(&name.as_str()) {
+                return Err(ClaimContractError::DisclosedField {
+                    target: name.clone(),
+                });
+            }
+        }
+        Ok(Self(attributes))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The attribute `name`, when it is added.
+    pub fn get(&self, name: &str) -> Option<&serde_json::Value> {
+        self.0.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &serde_json::Value)> {
+        self.0.iter()
+    }
+}
+
+/// Resolve `mappings` into the attributes they add.
 ///
 /// The mappings are held to field ownership first: a configuration that
 /// breaks it resolves to nothing and fails with the contract error, so the
@@ -23,7 +70,8 @@ use std::collections::HashMap;
 /// `disclosed`, the active grants of the holder's consent to this client
 /// with their approved values: a mapping, whatever its target name or
 /// transform, cannot take it from the current Profile after a refusal or an
-/// edit. Organization attributes and literals map as configured. A source
+/// edit, and under its standard name it is that value unchanged.
+/// Organization attributes and literals map as configured. A source
 /// that holds no value for this account (an attribute not set, a field not
 /// shared) and a condition that does not apply add nothing: an absent
 /// optional attribute is no violation.
@@ -32,7 +80,7 @@ pub fn resolve_claims(
     metadata: &[ProfileMetadata],
     scopes: &[String],
     disclosed: &[ClaimGrant],
-) -> Result<HashMap<String, serde_json::Value>, ClaimContractError> {
+) -> Result<AddedClaims, ClaimContractError> {
     validate(mappings)?;
     let mut claims = HashMap::with_capacity(mappings.len());
     for mapping in mappings {
@@ -55,7 +103,7 @@ pub fn resolve_claims(
         // One producer per destination, checked by `validate`.
         claims.insert(mapping.target.clone(), value);
     }
-    Ok(claims)
+    Ok(AddedClaims(claims))
 }
 
 /// Whether any of `mappings` reads a holder's field, so resolving them needs

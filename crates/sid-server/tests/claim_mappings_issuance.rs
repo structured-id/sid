@@ -110,6 +110,20 @@ fn broken() -> Vec<(&'static str, Vec<ClaimMapping>)> {
             "fabricate a verification",
             vec![mapping("literal(true)", "email_verified")],
         ),
+        (
+            "forge the issuer's own named claim",
+            vec![mapping(
+                "literal(forged)",
+                "https://structured.id/claims/binding-presentation",
+            )],
+        ),
+        (
+            "change a holder's approved value under its standard name",
+            vec![ClaimMapping {
+                transform: Some(sid_core::models::claim_mapping::ClaimTransform::Uppercase),
+                ..mapping("profile.display_name", "name")
+            }],
+        ),
     ]
 }
 
@@ -156,6 +170,53 @@ async fn valid_mappings_enrich_and_leave_the_issuer_fields() {
         assert_eq!(resource(token), resource(unmapped));
         assert!(token.get("cnf").is_none(), "{token}");
         assert!(unmapped.get("org_name").is_none());
+    }
+}
+
+/// A conditional attribute goes by the scopes the access token carries, not
+/// by those the client was granted. The client holds `hr`, which the
+/// resource the token is for does not grant: the token carries neither the
+/// scope nor the attribute conditional on it, at the code exchange and at
+/// the refresh, while the ID Token is still issued for `openid`.
+/// Bug prevented: the condition was read against the grant's scopes, so the
+/// attribute stayed in a token whose scope no longer named `hr`.
+#[tokio::test]
+async fn a_conditional_attribute_leaves_with_its_scope() {
+    let profile = test_profile();
+    let mut client = test_client();
+    client.allowed_scopes.push("hr".into());
+    let mut with_hr = mapping("literal(payroll)", "hr_unit");
+    with_hr.condition = Some("scope:hr".to_string());
+    let mut with_openid = mapping("literal(member)", "tier");
+    with_openid.condition = Some("scope:openid".to_string());
+    client.claim_mappings = vec![with_hr, with_openid];
+    let svc = services(client, &profile);
+
+    let code = common::oauth_client::authorize_code_for(&svc, &profile, "openid hr").await;
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .expect("the code exchange")
+        .into_inner();
+    assert!(issued.id_token.is_some(), "openid still yields an ID Token");
+    let refreshed = svc
+        .auth
+        .o_auth2_token(refresh(&svc, issued.refresh_token.clone()))
+        .await
+        .expect("the refresh")
+        .into_inner();
+    for token in [
+        claims(&issued.access_token),
+        claims(&refreshed.access_token),
+    ] {
+        let scope = token["scope"].as_str().expect("scope");
+        assert!(
+            !scope.split(' ').any(|s| s == "hr"),
+            "the resource does not grant hr: {scope}"
+        );
+        assert!(token.get("hr_unit").is_none(), "{token}");
+        assert_eq!(token["tier"], "member");
     }
 }
 

@@ -6,7 +6,6 @@
 //! the refresh token family.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -78,7 +77,7 @@ pub struct AccountClaims {
     pub roles: Vec<String>,
     /// Present when the account can be described in an ID token.
     pub id_token: Option<IdTokenAccount>,
-    pub custom_claims: Option<HashMap<String, serde_json::Value>>,
+    pub custom_claims: Option<crate::claim_mapping::AddedClaims>,
 }
 
 /// What a token endpoint host supplies to a grant. One value serves one
@@ -115,7 +114,9 @@ pub trait GrantHost: Send + Sync {
     async fn account(&self, owner: &Self::Owner) -> Result<Option<Self::Account>, Self::Error>;
 
     /// The claims the tokens issued to `client` by `issuer` carry for
-    /// `account` under `scopes`.
+    /// `account`. `scopes` are those the access token carries for its
+    /// resource, the ones its conditional attributes go by; whether an ID
+    /// Token is issued is the grant's own decision, not read from them.
     async fn claims(
         &self,
         account: &Self::Account,
@@ -250,8 +251,15 @@ pub async fn redeem_code<H: GrantHost>(
         .map_err(GrantFailure::Host)?;
 
     let proof = host.proof().await.map_err(GrantFailure::Host)?;
+    // The claims are resolved for the scopes the access token carries: an
+    // attribute conditional on a scope is in the token only with that scope.
     let mut claims = host
-        .claims(&account, &issuer, &client, exchanged.scopes())
+        .claims(
+            &account,
+            &issuer,
+            &client,
+            &target.granted_scopes(exchanged.scopes()),
+        )
         .await
         .map_err(GrantFailure::Host)?;
     // The proof made when the code was authorized goes into the ID Token of
@@ -391,8 +399,15 @@ pub async fn refresh<H: GrantHost>(
         .await
         .map_err(GrantFailure::Host)?;
 
+    // Resolved for the scopes the access token carries now: a scope the
+    // resource no longer grants takes its conditional attributes with it.
     let claims = host
-        .claims(&account, &issuer, &client, validated.scopes())
+        .claims(
+            &account,
+            &issuer,
+            &client,
+            &target.granted_scopes(validated.scopes()),
+        )
         .await
         .map_err(GrantFailure::Host)?;
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;

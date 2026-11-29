@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Attributes added to an access token never write a field the issuer owns:
-//! such an attribute fails the issuance.
+//! token assembly takes only attributes whose origin is established, and
+//! such attributes cannot name one.
 
 use std::collections::HashMap;
 
 use jiff::{SignedDuration, Timestamp};
+use sid_authn::claim_mapping::AddedClaims;
 use sid_authn::jwt::JwtService;
 use sid_core::models::claim_mapping::ClaimContractError;
 use sid_core::models::{Profile, Session};
@@ -18,39 +20,16 @@ fn jwt() -> JwtService {
     .expect("test keys")
 }
 
-fn issue(
-    jwt: &JwtService,
-    profile: &Profile,
-    session: &Session,
-    custom: &HashMap<String, serde_json::Value>,
-) -> sid_core::Result<String> {
-    let sub = profile.id.to_string();
-    jwt.issue_access_token(
-        &sub,
-        Some(&sub),
-        &profile.roles,
-        session,
-        &[],
-        None,
-        Some(custom),
-    )
-}
-
-/// An added attribute that names a field the issuer owns fails the issuance,
-/// for a field this token carries (`sub`, `exp`, `aud`, `acr`, `pid`) and
-/// for one it does not (`cnf` without a bound key, `act`, `nbf`): no token
-/// is signed, with or without the other attributes.
+/// An attribute that names a field the issuer owns cannot be handed to
+/// token assembly at all, for a field an access token carries (`sub`,
+/// `exp`, `aud`, `acr`, `pid`) and for one it does not (`cnf` without a
+/// bound key, `act`, `nbf`, the binding presentation of the ID Token), and
+/// neither can a holder's standard claim without its disclosure.
 /// Bug prevented: the attribute was dropped with a log line and the token
-/// issued, so a broken configuration went unreported.
+/// issued, so a broken configuration went unreported; and a bare
+/// `email_verified` was signed with nothing saying who verified it.
 #[test]
-fn an_attribute_naming_an_issuer_field_fails_the_issuance() {
-    let jwt = jwt();
-    let profile = Profile::new(Some("alice"));
-    let session = Session::new(
-        profile.id,
-        None,
-        Timestamp::now() + SignedDuration::from_hours(1),
-    );
+fn an_attribute_naming_an_issuer_field_cannot_be_added() {
     let far_future = (Timestamp::now() + SignedDuration::from_hours(3650 * 24)).as_second();
     for (field, value) in [
         ("sub", serde_json::json!("attacker")),
@@ -61,17 +40,30 @@ fn an_attribute_naming_an_issuer_field_fails_the_issuance() {
         ("cnf", serde_json::json!({"jkt": "attacker-key"})),
         ("act", serde_json::json!({"sub": "attacker"})),
         ("nbf", serde_json::json!(0)),
+        (
+            "https://structured.id/claims/binding-presentation",
+            serde_json::json!("forged"),
+        ),
     ] {
         let mut custom = HashMap::new();
         custom.insert(field.to_string(), value);
         custom.insert("department".to_string(), serde_json::json!("finance"));
-        match issue(&jwt, &profile, &session, &custom) {
-            Err(sid_core::Error::ClaimContract(ClaimContractError::SystemField { target })) => {
-                assert_eq!(target, field);
-            }
-            other => panic!("{field}: {other:?}"),
-        }
+        assert_eq!(
+            AddedClaims::additional(custom),
+            Err(ClaimContractError::SystemField {
+                target: field.to_string()
+            }),
+        );
     }
+    assert_eq!(
+        AddedClaims::additional(HashMap::from([(
+            "email_verified".to_string(),
+            serde_json::json!(true)
+        )])),
+        Err(ClaimContractError::DisclosedField {
+            target: "email_verified".to_string()
+        }),
+    );
 }
 
 /// Permitted attributes are added, and the issuer's fields are as issued
@@ -85,13 +77,25 @@ fn additional_attributes_leave_the_issuer_fields_as_issued() {
         None,
         Timestamp::now() + SignedDuration::from_hours(1),
     );
-    let mut custom = HashMap::new();
-    custom.insert("department".to_string(), serde_json::json!("finance"));
-    custom.insert("org_name".to_string(), serde_json::json!("acme"));
+    let custom = AddedClaims::additional(HashMap::from([
+        ("department".to_string(), serde_json::json!("finance")),
+        ("org_name".to_string(), serde_json::json!("acme")),
+    ]))
+    .unwrap();
 
-    let token = issue(&jwt, &profile, &session, &custom).unwrap();
-    let claims = jwt.validate_access_token(&token).unwrap();
     let sub = profile.id.to_string();
+    let token = jwt
+        .issue_access_token(
+            &sub,
+            Some(&sub),
+            &profile.roles,
+            &session,
+            &[],
+            None,
+            Some(&custom),
+        )
+        .unwrap();
+    let claims = jwt.validate_access_token(&token).unwrap();
     assert_eq!(claims.sub, sub);
     assert_eq!(claims.pid.as_deref(), Some(sub.as_str()));
     assert_eq!(claims.aud, vec!["https://sid.example.com".to_string()]);

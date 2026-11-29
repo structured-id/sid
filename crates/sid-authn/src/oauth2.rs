@@ -478,8 +478,8 @@ impl OAuth2Server {
     /// When `dpop_binding` is provided, the access token includes `cnf.jkt`
     /// and `token_type` is "DPoP" instead of "Bearer" (RFC 9449).
     ///
-    /// When `custom_claims` is provided, they are merged into the access token
-    /// JWT payload (AUTH-017: static claim mapping).
+    /// When `custom_claims` is provided, they are added to the access token
+    /// alone.
     ///
     /// The tokens belong to the session's account, whatever its type, with
     /// its `roles`. An ID token needs `id_token`, the account's Profile and
@@ -496,7 +496,7 @@ impl OAuth2Server {
         scopes: &[String],
         nonce: Option<&str>,
         dpop_binding: Option<&DPopBinding>,
-        custom_claims: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        custom_claims: Option<&crate::claim_mapping::AddedClaims>,
         id_token: Option<IdTokenSource<'_>>,
     ) -> SidResult<(TokenResponse, RefreshToken<O>)> {
         let token_scopes = target.granted_scopes(scopes);

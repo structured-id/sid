@@ -44,13 +44,18 @@ pub enum ClaimTransform {
     Flatten,
 }
 
+/// The ID Token claim that carries the proof a holder's executor made for a
+/// federated entry. The issuer places it, in the ID Token alone.
+pub const PRESENTATION_CLAIM: &str = "https://structured.id/claims/binding-presentation";
+
 /// The token fields the issuer owns: identity and routing, validity, session
 /// and token identity, authentication evidence, key and delegation binding,
-/// effective authorization, and the protocol's own fields (RFC 7519 §4.1,
+/// effective authorization, the protocol's own fields (RFC 7519 §4.1,
 /// OpenID Connect Core §2 and §3.1.3.6, RFC 8693 §4, RFC 9449 §6, RFC 9068
-/// §2.2). Enrichment never writes one, whether or not a given token carries
-/// it.
+/// §2.2) and the issuer's own named claims. Enrichment never writes one,
+/// whether or not a given token carries it.
 pub const SYSTEM_TOKEN_FIELDS: &[&str] = &[
+    PRESENTATION_CLAIM,
     "iss",
     "sub",
     "aud",
@@ -193,6 +198,8 @@ pub enum ClaimContractError {
     SystemField { target: String },
     #[error("claim `{target}` is produced only by the holder's disclosure of it")]
     DisclosedField { target: String },
+    #[error("claim `{target}` carries the holder's approved value as approved: no transform")]
+    TransformedDisclosure { target: String },
     #[error("claim `{target}` has more than one producer")]
     Duplicate { target: String },
     #[error("the mapping to claim `{target}` reads an unknown source `{path}`")]
@@ -231,10 +238,20 @@ pub fn validate(mappings: &[ClaimMapping]) -> Result<(), ClaimContractError> {
                 path: mapping.source.clone(),
             }
         })?;
-        if DISCLOSED_CLAIMS.contains(&target) && source.owned_claim() != Some(target) {
-            return Err(ClaimContractError::DisclosedField {
-                target: target.to_owned(),
-            });
+        if DISCLOSED_CLAIMS.contains(&target) {
+            if source.owned_claim() != Some(target) {
+                return Err(ClaimContractError::DisclosedField {
+                    target: target.to_owned(),
+                });
+            }
+            // Under its standard name the claim is exactly what the holder
+            // approved. A changed form of it is another attribute, under a
+            // name of its own.
+            if mapping.transform.is_some() {
+                return Err(ClaimContractError::TransformedDisclosure {
+                    target: target.to_owned(),
+                });
+            }
         }
         if let Some(condition) = &mapping.condition
             && condition_scope(condition).is_none()
