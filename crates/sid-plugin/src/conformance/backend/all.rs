@@ -211,6 +211,7 @@ macro_rules! __storage_conformance {
                 test_directory_membership_follows_its_grounds
                 test_directory_group_replacement_is_the_origins_whole_set
                 test_directory_management_and_a_write_at_once_both_settle
+                test_directory_two_assignments_at_once_leave_one
                 test_directory_membership_settles_under_races
                 test_directory_resource_assigned_with_the_account
                 test_directory_resource_deletion

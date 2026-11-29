@@ -2117,6 +2117,44 @@ pub async fn test_directory_management_and_a_write_at_once_both_settle(
     }
 }
 
+/// Two users assigned to one connector at once by commands based on the same
+/// revision: one command is applied and the other is stale, as for any two
+/// commands on one revision. Neither fails as a storage fault.
+/// Bug prevented: each command made the connector's correlation with its
+/// user first, which holds the connector's row as a referenced key, and then
+/// asked for that row exclusively: each waited for the other's reference
+/// and the database ended one as a deadlock.
+pub async fn test_directory_two_assignments_at_once_leave_one(backend: &dyn StorageBackend) {
+    use sid_core::models::{DirectoryRight as R, ManagementOutcome};
+    let domain = domain();
+    let a = add_source(backend).await;
+    let rights = DirectoryRights::NONE.with(R::Title);
+    for round in 0..12 {
+        // Two users the connector has no correlation with yet.
+        let mut resources = Vec::new();
+        for which in ["left", "right"] {
+            let user = add_user(backend, &domain, &format!("{which}-{round}"), &[], &[]).await;
+            resources.push(resource_of(backend, &user).await.id);
+        }
+        let revision = connector(backend, a).await.revision;
+        let (left, right) = tokio::join!(
+            backend.manage_directory_user(a, revision, resources[0], rights, test_audit()),
+            backend.manage_directory_user(a, revision, resources[1], rights, test_audit()),
+        );
+        let mut outcomes = [
+            left.unwrap_or_else(|e| panic!("round {round}: a command ended as {e:?}")),
+            right.unwrap_or_else(|e| panic!("round {round}: a command ended as {e:?}")),
+        ];
+        outcomes.sort_by_key(|outcome| *outcome != ManagementOutcome::Applied);
+        assert_eq!(
+            outcomes,
+            [ManagementOutcome::Applied, ManagementOutcome::Stale],
+            "round {round}"
+        );
+        assert_eq!(connector(backend, a).await.revision, revision + 1);
+    }
+}
+
 /// Closed and purged profiles are retired records, not directory users.
 pub async fn test_directory_omits_retired_profiles(backend: &dyn StorageBackend) {
     let domain = domain();

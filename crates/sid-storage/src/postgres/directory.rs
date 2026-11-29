@@ -1316,9 +1316,14 @@ impl PostgresBackend {
         };
         // The connector's row is held at the revision the command names: a
         // command based on an older one changes nothing, whatever the
-        // resource is.
+        // resource is. `FOR NO KEY UPDATE`, the lock the revision's own
+        // update takes: it excludes another command and a write's fence
+        // (`FOR SHARE`), and admits the key references two commands that
+        // each made a correlation hold on this row, which `FOR UPDATE`
+        // would make them wait for in each other.
         let current = sqlx::query_scalar::<_, i32>(
-            "SELECT 1 FROM provisioning_connectors WHERE id = $1 AND revision = $2 FOR UPDATE",
+            "SELECT 1 FROM provisioning_connectors
+             WHERE id = $1 AND revision = $2 FOR NO KEY UPDATE",
         )
         .bind(connector)
         .bind(revision)

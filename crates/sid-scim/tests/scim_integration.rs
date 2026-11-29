@@ -1252,6 +1252,134 @@ async fn test_patch_user_remove_email() {
     );
 }
 
+/// A phone number with an extension is removed by the value the service
+/// serves it as: its contact goes, and so does the login made of the number.
+/// Bug prevented: the login is made of the number alone, in the spelling
+/// the directory gave, while the removal looked for a login spelled as the
+/// served value with its extension, so the login stayed bound to an account
+/// whose response no longer listed the number.
+#[tokio::test]
+async fn test_patch_user_remove_phone_with_extension() {
+    let (service, storage) = setup().await;
+    let created = service
+        .create_user(provisioned(create_user_request(&unique_username())))
+        .await
+        .unwrap()
+        .into_inner();
+    let profile_id = account_of(&storage, &created.id).await;
+    let digits = 12_025_000_000 + u64::from(Uuid::now_v7().as_fields().0 % 1_000_000);
+    let text = digits.to_string();
+    // Spelled as a directory spells it, with the extension.
+    let spelled = format!("+{} ({}) {};ext=42", &text[..1], &text[1..4], &text[4..]);
+    let mut phones = created.phone_numbers.clone();
+    phones.push(proto::ScimPhoneNumber {
+        value: spelled,
+        r#type: "work".into(),
+        primary: false,
+    });
+    service
+        .replace_user(provisioned(proto::ScimReplaceUserRequest {
+            id: created.id.clone(),
+            user_name: created.user_name.clone(),
+            name: created.name.clone(),
+            emails: created.emails.clone(),
+            phone_numbers: phones,
+            active: created.active,
+            department: created.department.clone(),
+            title: created.title.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("a phone with an extension is accepted");
+    let served = format!("+{digits};ext=42");
+    let logins = async || {
+        storage
+            .get_principals_by_profile(profile_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.principal_type == PrincipalType::Phone)
+            .filter(|p| {
+                p.value
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+                    == text
+            })
+            .count()
+    };
+    assert_eq!(logins().await, 1, "a login is made of the number");
+
+    let patched = service
+        .patch_user(provisioned(proto::ScimPatchUserRequest {
+            id: created.id.clone(),
+            operations: vec![proto::ScimPatchOp {
+                op: "remove".into(),
+                path: format!(r#"phoneNumbers[value eq "{served}"]"#),
+                value: String::new(),
+            }],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(patched.phone_numbers.iter().all(|p| p.value != served));
+    assert!(
+        storage
+            .list_profile_phones(profile_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.e164 != digits),
+        "the contact is removed"
+    );
+    assert_eq!(logins().await, 0, "the login made of the number stayed");
+}
+
+/// An account already suspended whose access was not ended with the
+/// suspension (the two are separate steps of an administrator's update) is
+/// stated inactive again by a connector that may deactivate it: the request
+/// ends what is still live.
+/// Bug prevented: a suspended account answered "unchanged" whatever access
+/// it still had, so the request reported success and ended nothing.
+#[tokio::test]
+async fn test_restated_suspension_ends_remaining_access() {
+    let (service, storage, _, _) = setup_directory().await;
+    let (id, profile_id, session, _pat) = signed_in_employee(&service, &storage).await;
+    let held = service
+        .get_user(provisioned(proto::ScimGetUserRequest { id: id.clone() }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut account = storage.get_profile(profile_id).await.unwrap().unwrap();
+    account.status = ProfileStatus::Suspended;
+    assert!(
+        storage
+            .update_profile(&account, AuditEntry::system("test.state", "suspend").into())
+            .await
+            .unwrap()
+    );
+    assert!(storage.get_session(session.id).await.unwrap().is_some());
+
+    service
+        .replace_user(provisioned(proto::ScimReplaceUserRequest {
+            id,
+            user_name: held.user_name.clone(),
+            name: held.name.clone(),
+            emails: held.emails.clone(),
+            phone_numbers: held.phone_numbers.clone(),
+            active: false,
+            department: held.department.clone(),
+            title: held.title.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("a connector that may deactivate restates the suspension");
+    assert!(
+        storage.get_session(session.id).await.unwrap().is_none(),
+        "the suspended account kept its sign-in"
+    );
+}
+
 #[tokio::test]
 async fn test_patch_user_immutable_field_rejected() {
     let (service, _) = setup().await;

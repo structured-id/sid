@@ -465,13 +465,11 @@ fn set_active(
         // Restated; when the identity's own account is what holds the user
         // inactive, that is no directory client's to lift.
         (Target::Relationship, _) => Activity::Unchanged,
-        // The deactivation already stands: its access ended with it.
-        (Target::Account, false) if before.status == ProfileStatus::Suspended => {
-            Activity::Unchanged
-        }
-        // Only an account in use is suspended: a closure under way, a
-        // terminal state or a legal hold is not the directory's to rewrite.
-        // It stays, and the access ends all the same.
+        // Only an account in use is suspended: a suspension already stored,
+        // a closure under way, a terminal state or a legal hold is not the
+        // directory's to rewrite. It stays, and the access that is still
+        // live ends all the same: a suspension and the end of its access
+        // are separate steps, and the first may stand without the second.
         (Target::Account, false) => {
             if before.status.is_in_use() {
                 account.status = ProfileStatus::Suspended;
@@ -1041,17 +1039,28 @@ impl ScimService for ScimServiceImpl {
         // Remove identifiers and their contact records by value.
         for (id_type, value) in &patch_result.remove_identifier_values {
             // An email is matched by its resolution key: the principal holds
-            // it, and the contact's spelling folds to it.
+            // it, and the contact's spelling folds to it. A phone is matched
+            // by its number: the login is made of the number alone, in the
+            // spelling the directory gave, while the value served may carry
+            // an extension or another spelling.
             let key = match id_type {
                 PrincipalType::Email => email_key(value),
                 _ => Some(value.clone()),
             };
-            if let Some(ident) = identifiers
-                .iter()
-                .find(|i| i.principal_type == *id_type && Some(&i.value) == key.as_ref())
-            {
-                write.unbind.push(ident.id);
-            }
+            let number = match id_type {
+                PrincipalType::Phone => phone_digits(value).ok(),
+                _ => None,
+            };
+            let names = |held: &Principal| match number {
+                Some(e164) => phone_digits(&held.value).ok() == Some(e164),
+                None => Some(&held.value) == key.as_ref(),
+            };
+            write.unbind.extend(
+                identifiers
+                    .iter()
+                    .filter(|i| i.principal_type == *id_type && names(i))
+                    .map(|i| i.id),
+            );
             match id_type {
                 PrincipalType::Email => write.remove_emails.extend(
                     emails
@@ -1060,7 +1069,7 @@ impl ScimService for ScimServiceImpl {
                         .map(|e| e.id),
                 ),
                 PrincipalType::Phone => {
-                    if let Ok(e164) = phone_digits(value) {
+                    if let Some(e164) = number {
                         write
                             .remove_phones
                             .extend(phones.iter().filter(|p| p.e164 == e164).map(|p| p.id));
