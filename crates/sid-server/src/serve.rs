@@ -306,6 +306,16 @@ impl CeServices {
                 ),
             ))
             .await
+            .add(
+                sid_proto::sid::v1::admin::site_service_server::SiteServiceServer::new(
+                    crate::grpc::site_service::SiteServiceImpl::new(
+                        c.jwt.clone(),
+                        c.revocation_cache.clone(),
+                        c.site.clone(),
+                    ),
+                ),
+            )
+            .await
             .add(OperationServiceServer::new(
                 sid_infra::authn::operation::OperationPeriods::new(c.storage.clone()),
             ))

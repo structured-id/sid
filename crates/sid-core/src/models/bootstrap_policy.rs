@@ -38,6 +38,21 @@ impl core::fmt::Display for BootstrapPolicy {
     }
 }
 
+/// The account a self-managed installation prepared for its first
+/// administrator (enrollment-policy.md, Claim binds the prepared
+/// administrator account). Its identifier is fixed when the claim opens and
+/// never changes: not by the claim, a repeat of it, a restore, a later
+/// administrator or the account's removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdministrativeWork {
+    /// The prepared account. No profile holds this identifier before the
+    /// claim.
+    pub profile: super::ProfileId,
+    /// Whether the claim was completed: the account got its sign-in and the
+    /// first administrator assignment together.
+    pub claimed: bool,
+}
+
 /// The outcome of recording an installation as centrally managed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CentralAdoption {

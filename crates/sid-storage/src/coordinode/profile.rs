@@ -571,6 +571,10 @@ pub(super) fn emails_of(tx: &Statements<'_>, owner: ProfileId) -> SidResult<Vec<
     contacts(tx, "SidEmail", EMAIL, owner, email)
 }
 
+pub(super) fn phones_of(tx: &Statements<'_>, owner: ProfileId) -> SidResult<Vec<ProfilePhone>> {
+    contacts(tx, "SidPhone", PHONE, owner, phone)
+}
+
 /// `profile`'s contacts of `label`, primary first, then oldest first.
 fn contacts<T>(
     tx: &Statements<'_>,
@@ -784,6 +788,41 @@ impl CoordinodeBackend {
                 offset,
                 limit,
             ))
+        })
+        .await
+    }
+
+    /// The installation's counts at `now`, read in one snapshot.
+    pub(super) async fn site_counts(
+        &self,
+        now: jiff::Timestamp,
+    ) -> SidResult<sid_core::models::SiteCounts> {
+        self.read(move |tx| {
+            let profiles = get_count(&tx.run(
+                "MATCH (p:SidProfile) RETURN count(p) AS n",
+                Params::default(),
+            )?)?;
+            let external_profiles = get_count(&tx.run(
+                "MATCH (p:SidProfile) WHERE p.profile_type = $kind RETURN count(p) AS n",
+                Params::default().with(
+                    "kind",
+                    Value::String(sid_core::models::ProfileType::Federated.as_str().into()),
+                ),
+            )?)?;
+            let sessions = get_count(&tx.run(
+                "MATCH (s:SidSession) WHERE s.expires_at > $now RETURN count(s) AS n",
+                Params::default().with("now", super::time(now)),
+            )?)?;
+            let applications = get_count(&tx.run(
+                "MATCH (a:SidApplication) RETURN count(a) AS n",
+                Params::default(),
+            )?)?;
+            Ok(sid_core::models::SiteCounts {
+                profiles,
+                external_profiles,
+                sessions,
+                applications,
+            })
         })
         .await
     }

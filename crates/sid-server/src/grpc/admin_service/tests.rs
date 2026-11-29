@@ -33,11 +33,6 @@ fn refusals_keep_their_status() {
             "INVALID_STATE",
         ),
         (
-            AdminError::ClaimMismatch,
-            Code::PermissionDenied,
-            "INSUFFICIENT_PERMISSIONS",
-        ),
-        (
             AdminError::InvalidField {
                 field: "roles",
                 reason: "installation administration is granted by role assignment".into(),

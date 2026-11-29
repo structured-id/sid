@@ -41,9 +41,17 @@ pub enum PendingRegistration {
         /// registrant's spelling (the new contact stores it, while `value` is
         /// the resolution key) and the policy revision of the key.
         email: Option<sid_authn::email::EmailHandle>,
-        /// The sealed instance claim the start verified: the account becomes
-        /// the first administrator and consumes it when it is committed.
+        /// The sealed instance claim the start verified: the registration
+        /// enrolls the administrative account the installation prepared
+        /// (`profile_id` is its identifier), which becomes the first
+        /// administrator and consumes the claim when it is committed.
         instance_claim: Option<Vec<u8>>,
+        /// The signed-in profile that presented the claim, when the
+        /// registration was started through its own session: the actor its
+        /// commit is audited under. It keeps its own account and gets
+        /// nothing from the commit.
+        #[serde(default)]
+        presenter: Option<ProfileId>,
         /// The invite code presented, spent with the account when the
         /// enrollment mode is invite-only.
         #[serde(default)]
@@ -238,6 +246,32 @@ impl Registration {
         invite_code: Option<&str>,
         enabled: bool,
     ) -> Result<PendingRegistration, RegistrationError> {
+        self.begin_as(principal, claim_token, invite_code, enabled, None)
+            .await
+    }
+
+    /// [`Self::begin`] for the installation claim a signed-in `presenter`
+    /// makes: the claim alone admits it, whatever the enrollment policy, so
+    /// it never becomes an ordinary account, also when another registration
+    /// completed the claim first.
+    pub async fn begin_claim(
+        &self,
+        principal: &str,
+        claim_token: &str,
+        presenter: ProfileId,
+    ) -> Result<PendingRegistration, RegistrationError> {
+        self.begin_as(principal, Some(claim_token), None, false, Some(presenter))
+            .await
+    }
+
+    async fn begin_as(
+        &self,
+        principal: &str,
+        claim_token: Option<&str>,
+        invite_code: Option<&str>,
+        enabled: bool,
+        presenter: Option<ProfileId>,
+    ) -> Result<PendingRegistration, RegistrationError> {
         let invite_code = invite_code.map(str::trim).filter(|c| !c.is_empty());
         let handle = normalize_principal(principal)
             .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?;
@@ -251,6 +285,18 @@ impl Registration {
                 enabled,
             )
             .await?;
+        // The presenter's entry is the claim's and nothing else's.
+        if presenter.is_some() && instance_claim.is_none() {
+            return Err(RegistrationError::Restricted("instance_claim"));
+        }
+        // The claim enrolls the account the installation prepared.
+        let profile_id = match &instance_claim {
+            Some(_) => sid_authn::admin_claim::claim_target(self.storage.as_ref())
+                .await
+                .map_err(|e| internal("read the administrative account", e))?
+                .ok_or(RegistrationError::Restricted("instance_claim"))?,
+            None => ProfileId::generate(),
+        };
         let existing = PendingRegistration::ExistingAccount {
             principal_type,
             value: handle.normalized.clone(),
@@ -270,11 +316,12 @@ impl Registration {
             return Ok(existing);
         }
         Ok(PendingRegistration::NewAccount {
-            profile_id: ProfileId::generate(),
+            profile_id,
             principal_type,
             value: handle.normalized,
             email: handle.email,
             instance_claim,
+            presenter,
             invite_code: invite_code.map(str::to_string),
         })
     }
@@ -418,6 +465,7 @@ impl Registration {
             value,
             email,
             instance_claim,
+            presenter,
             invite_code,
         } = pending
         else {
@@ -451,6 +499,10 @@ impl Registration {
         let username = matches!(principal_type, PrincipalType::Username).then_some(value.as_str());
         let mut profile = Profile::new(username);
         profile.id = profile_id;
+        // The claim enrolls the installation's own administrative account.
+        if instance_claim.is_some() {
+            profile.profile_type = sid_core::models::ProfileType::Corporate;
+        }
         let mut registration = NewRegistration::new(profile, identifier, Some(credential))
             .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?;
         if track_source {
@@ -492,8 +544,10 @@ impl Registration {
         let created = Event::new(&self.issuer, event_types::USER_CREATED)
             .with_subject(format!("profile/{}", profile_id))
             .with_data(serde_json::json!({ "profile_id": profile_id.to_string() }));
+        // A claim a signed-in profile presented is audited under that
+        // profile; the account it enrolls is the resource either way.
         let mut ctx = MutationContext::from(AuditEntry::user(
-            profile_id.to_string(),
+            presenter.unwrap_or(profile_id).to_string(),
             action,
             profile_id.to_string(),
         ))
@@ -530,13 +584,50 @@ impl Registration {
         registration_request: Vec<u8>,
         enabled: bool,
     ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
-        let charged = normalize_principal(principal)
-            .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
-            .normalized;
         let pending = self
             .begin(principal, claim_token, invite_code, enabled)
             .await?;
+        self.start_pending(operations, zkpp, principal, pending, registration_request)
+            .await
+    }
+
+    /// [`Self::start`] for the installation claim a signed-in `presenter`
+    /// makes ([`Self::begin_claim`]): the same operation, continued by the
+    /// same finish, enrolling the installation's administrative account.
+    pub async fn start_claim(
+        &self,
+        operations: &PasswordOperations,
+        zkpp: &ZkppOpaqueServer,
+        principal: &str,
+        claim_token: &str,
+        registration_request: Vec<u8>,
+        presenter: ProfileId,
+    ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
+        let pending = self.begin_claim(principal, claim_token, presenter).await?;
+        self.start_pending(operations, zkpp, principal, pending, registration_request)
+            .await
+    }
+
+    async fn start_pending(
+        &self,
+        operations: &PasswordOperations,
+        zkpp: &ZkppOpaqueServer,
+        principal: &str,
+        pending: PendingRegistration,
+        registration_request: Vec<u8>,
+    ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
+        let charged = normalize_principal(principal)
+            .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
+            .normalized;
         let owner = match &pending {
+            // The claim installs the first password of the profile the
+            // installation prepared: a stored owner with its own (still
+            // empty) history, shared by every contender for the claim.
+            PendingRegistration::NewAccount {
+                profile_id,
+                instance_claim: Some(_),
+                ..
+            } => OperationOwner::Existing(*profile_id),
             PendingRegistration::NewAccount { profile_id, .. } => OperationOwner::New(*profile_id),
             PendingRegistration::ExistingAccount { .. } => {
                 OperationOwner::Decoy(ProfileId::generate())

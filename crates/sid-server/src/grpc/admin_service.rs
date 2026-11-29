@@ -49,11 +49,6 @@ fn refusal(e: AdminError) -> Status {
         )
         .with_precondition("INSTANCE_CLAIM", "installation", "claimed")
         .into(),
-        AdminError::ClaimMismatch => ApiError::new(
-            ErrorReason::InsufficientPermissions,
-            "the claim token does not match",
-        )
-        .into(),
         AdminError::ChangedConcurrently => changed_concurrently(),
     }
 }
@@ -62,20 +57,25 @@ pub struct AdminServiceImpl {
     jwt: Arc<JwtService>,
     revocation: Arc<RevocationCache>,
     admin: Admin,
+    /// The registration ceremonies the installation claim starts.
+    ceremonies: Arc<super::auth_service::AuthServiceImpl>,
 }
 
 impl AdminServiceImpl {
+    /// `ceremonies` serves the registration ceremonies: the claim a
+    /// signed-in caller presents starts one of them and is finished there.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         jwt: Arc<JwtService>,
         revocation: Arc<RevocationCache>,
         cascade: Arc<RevocationCascadeService>,
-        key_manager: Arc<dyn sid_keys::KeyManager>,
+        ceremonies: Arc<super::auth_service::AuthServiceImpl>,
     ) -> Self {
         Self {
             jwt,
             revocation,
-            admin: Admin::new(storage, cascade, key_manager),
+            admin: Admin::new(storage, cascade),
+            ceremonies,
         }
     }
 
@@ -94,20 +94,30 @@ impl AdminServiceImpl {
 
 #[tonic::async_trait]
 impl AdminService for AdminServiceImpl {
-    /// The signed-in caller becomes the first administrator with the claim
-    /// token from the service log (enrollment-policy.md, First Administrator).
+    /// The signed-in caller presenting the claim token from the service log
+    /// starts the registration ceremony of the installation's administrative
+    /// account (enrollment-policy.md, Claim binds the prepared administrator
+    /// account); that ceremony's own finish completes the claim.
     #[instrument(skip_all, name = "admin.claim_instance")]
     async fn claim_instance(
         &self,
         request: Request<ClaimInstanceRequest>,
-    ) -> Result<Response<()>, Status> {
+    ) -> Result<Response<ClaimInstanceResponse>, Status> {
         let caller = self.caller(&request).await?;
-        let token = secrecy::SecretString::from(request.into_inner().claim_token);
-        self.admin
-            .claim_instance(&caller, &token)
+        let presenter = self.admin.claim_presenter(&caller).await.map_err(refusal)?;
+        match self
+            .ceremonies
+            .start_claim(presenter, request.into_inner())
             .await
-            .map(Response::new)
-            .map_err(refusal)
+        {
+            Ok(response) => Ok(Response::new(response)),
+            // Claimed by another ceremony meanwhile: the same refusal as a
+            // claim that was closed when the call arrived.
+            Err(status) => match self.admin.claim_presenter(&caller).await {
+                Ok(_) => Err(status),
+                Err(e) => Err(refusal(e)),
+            },
+        }
     }
 
     #[instrument(skip_all, name = "admin.update_profile")]

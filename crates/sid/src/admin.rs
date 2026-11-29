@@ -8,9 +8,8 @@
 use std::sync::Arc;
 
 use prost::Message;
-use secrecy::SecretString;
 use sid_authn::account_roles::ADMIN_ROLE_CLAIM;
-use sid_authn::admin_claim::{self, ClaimError};
+use sid_authn::admin_claim;
 use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_authn::revocation_cascade::RevocationCascadeService;
@@ -59,12 +58,10 @@ pub enum AdminError {
     StatusNotChangeable(ProfileId),
     #[error("metadata {key} of profile {profile} not found")]
     MetadataNotFound { profile: ProfileId, key: String },
-    /// The installation already has its first administrator.
+    /// The installation offers no claim: it has its first administrator, or
+    /// is centrally managed.
     #[error("the installation is already claimed")]
     AlreadyClaimed,
-    /// The claim token does not match.
-    #[error("the claim token does not match")]
-    ClaimMismatch,
     /// The record changed since it was read.
     #[error("changed concurrently")]
     ChangedConcurrently,
@@ -108,47 +105,24 @@ fn admin_command<M: sid_proto::KeyedMethod>(
 pub struct Admin {
     storage: Arc<dyn StorageBackend>,
     cascade: Arc<RevocationCascadeService>,
-    /// Opens the sealed instance claim.
-    keys: Arc<dyn sid_keys::KeyManager>,
 }
 
 impl Admin {
-    pub fn new(
-        storage: Arc<dyn StorageBackend>,
-        cascade: Arc<RevocationCascadeService>,
-        keys: Arc<dyn sid_keys::KeyManager>,
-    ) -> Self {
-        Self {
-            storage,
-            cascade,
-            keys,
-        }
+    pub fn new(storage: Arc<dyn StorageBackend>, cascade: Arc<RevocationCascadeService>) -> Self {
+        Self { storage, cascade }
     }
 
-    /// The signed-in caller becomes the first administrator with the claim
-    /// token from the service log. Whether the installation is claimed is
-    /// public (the enrollment policy shows it), so its refusals may differ.
-    pub async fn claim_instance(
-        &self,
-        caller: &Caller,
-        token: &SecretString,
-    ) -> Result<(), AdminError> {
+    /// The signed-in caller presenting the installation's claim: the profile
+    /// its registration ceremony for the administrative account is audited
+    /// under, while the claim is open. The caller's own account gets
+    /// nothing. Whether the installation is claimed is public (the
+    /// enrollment policy shows it), so this refusal may differ from a
+    /// mismatched token's.
+    pub async fn claim_presenter(&self, caller: &Caller) -> Result<ProfileId, AdminError> {
         caller.require_interactive()?;
-        match admin_claim::claim(
-            self.storage.as_ref(),
-            self.keys.as_ref(),
-            caller.profile_id,
-            token,
-        )
-        .await
-        {
-            Ok(()) => {
-                info!("Instance claimed by profile {}", caller.profile_id);
-                Ok(())
-            }
-            Err(ClaimError::NotOpen) => Err(AdminError::AlreadyClaimed),
-            Err(ClaimError::Mismatch) => Err(AdminError::ClaimMismatch),
-            Err(ClaimError::UnknownProfile(id)) => Err(AdminError::ProfileNotFound(id)),
+        match admin_claim::is_open(self.storage.as_ref()).await {
+            Ok(true) => Ok(caller.profile_id),
+            Ok(false) => Err(AdminError::AlreadyClaimed),
             Err(e) => {
                 tracing::error!(operation = "claim instance", error = %e, "internal failure");
                 Err(AdminError::Internal)
