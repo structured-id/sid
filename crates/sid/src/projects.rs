@@ -2100,17 +2100,24 @@ impl Projects {
                 .map_err(|e| invalid_field("claim_requests", e))?;
         }
         // The issuer's DPoP settings, replaced as a whole when given. What
-        // the client registered for itself is its own and stays, unless the
-        // issuer now turns DPoP off: a client cannot stay declared bound to a
-        // proof the issuer refuses. Tokens already bound keep their key.
+        // the client registered for itself is its own and is not edited
+        // here. While the client declares that it always sends a proof, DPoP
+        // cannot be turned off for it: that would drop the client's own
+        // requirement and let its next request through without a proof. Off
+        // is available once the client withdrew its declaration. Tokens
+        // already bound keep their key whatever the mode becomes.
         if let Some(settings) = req.dpop {
             let (mode, proof_max_age) =
                 issuer_dpop(Some(settings), "dpop.mode", "dpop.proof_max_age_seconds")?;
+            if mode == model::DpopMode::Off && client.dpop.client_bound {
+                return Err(invalid_field(
+                    "dpop.mode",
+                    "the client registered that it always sends a DPoP proof",
+                )
+                .into());
+            }
             client.dpop.mode = mode;
             client.dpop.proof_max_age = proof_max_age;
-            if mode == model::DpopMode::Off {
-                client.dpop.client_bound = false;
-            }
         }
         // Registration metadata A: only `public` is a supported value, and a
         // settings edit never changes an application's subjects; that is an

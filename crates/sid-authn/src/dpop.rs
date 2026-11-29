@@ -224,7 +224,9 @@ impl DPopValidator {
     /// so a proof never turns into a Bearer token. A proof older than the
     /// client's own limit is refused; the replay record keeps the issuer's
     /// window whatever that limit is. `Ok(None)` is a request without a proof
-    /// the policy admits: its tokens are Bearer.
+    /// the policy admits: its tokens are Bearer. A header that is present
+    /// and empty is a proof, one that does not verify: it is never read as
+    /// a request without one.
     pub async fn validate_for_client(
         &self,
         policy: &sid_core::models::DpopPolicy,
@@ -232,7 +234,6 @@ impl DPopValidator {
         expected_method: &str,
         expected_url: &str,
     ) -> Result<Option<DPopBinding>, DPopError> {
-        let proof_jwt = proof_jwt.filter(|proof| !proof.is_empty());
         policy.admits(proof_jwt.is_some())?;
         let Some(proof_jwt) = proof_jwt else {
             return Ok(None);

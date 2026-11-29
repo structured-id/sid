@@ -210,6 +210,15 @@ pub async fn redeem_code<H: GrantHost>(
         .map_err(GrantFailure::Storage)?
         .ok_or_else(|| GrantFailure::invalid_grant("authorization code not found"))?;
     if auth_code.used {
+        // A used code ends the session of its first use only for a request
+        // that could have redeemed it: the code's client with its redirect
+        // URI and PKCE verifier, under the client's DPoP policy (the proof
+        // is admitted here, once). Anyone else merely knows the code's
+        // value, and ending a session is not theirs to cause.
+        host.oauth2()
+            .check_repeated_exchange(&client, &auth_code, request.code_verifier, redirect_uri)
+            .map_err(|e| GrantFailure::invalid_grant(e.to_string()))?;
+        host.proof(&client.dpop).await.map_err(GrantFailure::Host)?;
         end_compromised(host, auth_code.session_id, "auth_code.reuse").await?;
         return Err(GrantFailure::invalid_grant(
             "authorization code already used",

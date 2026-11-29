@@ -11877,6 +11877,34 @@ async fn test_dcr_dpop_declaration_leaves_the_issuers_settings() {
         ))
     };
 
+    // While the client itself declares that it always sends a proof, the
+    // issuer cannot turn DPoP off for it: that would drop the client's own
+    // requirement and let its next request through without a proof. The
+    // refused update changes nothing, the revision included.
+    let before = svc
+        .storage
+        .get_oauth2_client(&client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = set(Some(DpopSettings {
+        mode: DpopMode::Off.into(),
+        proof_max_age_seconds: Some(5),
+    }))
+    .await
+    .expect_err("Off over the client's own declaration");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(format!("{err:?}").contains("dpop.mode"), "{err:?}");
+    let after = svc
+        .storage
+        .get_oauth2_client(&client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.dpop, before.dpop);
+    assert_eq!(after.revision, before.revision);
+    assert!(after.dpop.client_bound);
+
     // The issuer requires DPoP with its own proof age limit.
     set(Some(DpopSettings {
         mode: DpopMode::Required.into(),

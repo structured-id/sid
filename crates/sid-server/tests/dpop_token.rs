@@ -217,6 +217,29 @@ async fn without_a_proof_an_ordinary_client_gets_bearer() {
     assert!(claims(&issued.access_token).get("cnf").is_none());
 }
 
+/// A `DPoP` header that is present and empty is a proof that does not
+/// verify, not a request without one: an ordinary client gets no Bearer
+/// token for it, and the refusal consumes nothing.
+/// Bug prevented: an empty header read as absent and answered with Bearer.
+#[tokio::test]
+async fn an_empty_dpop_header_is_not_a_request_without_one() {
+    let (svc, code) = services().await;
+    let err = svc
+        .auth
+        .o_auth2_token(with_dpop(code_exchange(&svc, &code), ""))
+        .await
+        .expect_err("an empty DPoP header");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .expect("the refused request consumed the code")
+        .into_inner();
+    assert_eq!(issued.token_type, "Bearer");
+}
+
 /// The services with the test client under the DPoP policy `dpop`, and an
 /// authorization code for it.
 async fn services_under(dpop: DpopPolicy) -> (TestServices, String) {

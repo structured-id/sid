@@ -568,7 +568,7 @@ impl OAuth {
             .ok_or(OAuthError::ClientRefused)?;
         // The SCIM resource takes no DPoP proof, so a sender-constrained
         // token would be unusable there (RFC 9449 §7.1).
-        if proof.is_some_and(|p| !p.is_empty()) {
+        if proof.is_some() {
             return Err(OAuthError::token(
                 TokenError::InvalidRequest,
                 "a provisioning connector's token is a bearer token",

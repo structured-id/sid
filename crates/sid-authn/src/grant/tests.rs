@@ -598,6 +598,74 @@ async fn test_reused_code_ends_its_first_session() {
     assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
 }
 
+// A used code ends its first session only for a request that could have
+// redeemed it: the code's client, with its redirect URI and PKCE verifier,
+// under the client's DPoP policy. A request failing any of these is refused
+// and the session stays; the genuine repeat still ends it, once.
+// Bug prevented: anyone who learned a used code's value ended the session
+// it was redeemed into, without the client's credentials or verifier.
+#[tokio::test]
+async fn test_a_used_code_ends_nothing_for_a_request_that_could_not_redeem_it() {
+    let mut host = Host::new().await;
+    let code = host.authorize(Account(7));
+    redeem_code(&host, code_grant(&code)).await.unwrap();
+    let first = host.grants.with(|g| g.sessions[0].id);
+
+    for (case, request) in [
+        (
+            "another verifier",
+            CodeGrant {
+                code: Some(&code),
+                redirect_uri: Some(REDIRECT),
+                code_verifier: Some("another-verifier-another-verifier-another-ve"),
+            },
+        ),
+        (
+            "no verifier",
+            CodeGrant {
+                code: Some(&code),
+                redirect_uri: Some(REDIRECT),
+                code_verifier: None,
+            },
+        ),
+        (
+            "another redirect URI",
+            CodeGrant {
+                code: Some(&code),
+                redirect_uri: Some("https://other.sid.example.com/callback"),
+                code_verifier: Some(VERIFIER),
+            },
+        ),
+    ] {
+        let (error, _) = refused(redeem_code(&host, request).await.unwrap_err());
+        assert_eq!(error, TokenError::InvalidGrant, "{case}");
+        assert!(host.ended().is_empty(), "{case} ended the session");
+    }
+
+    // Another client presenting the code.
+    let own = host.client.client_id.clone();
+    host.client.client_id = "another-client".into();
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert!(host.ended().is_empty(), "another client ended the session");
+    host.client.client_id = own;
+
+    // The client's DPoP policy refuses the request as sent.
+    host.client.dpop.mode = sid_core::models::DpopMode::Required;
+    let failure = redeem_code(&host, code_grant(&code)).await.unwrap_err();
+    assert!(matches!(failure, GrantFailure::Host(_)), "{failure:?}");
+    assert!(
+        host.ended().is_empty(),
+        "a request the DPoP policy refuses ended the session"
+    );
+    host.client.dpop.mode = sid_core::models::DpopMode::Accepted;
+
+    // The genuine repeat: the session of the first use ends.
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
+}
+
 // A code without its parameters is an `invalid_request` naming the missing
 // one, before the client is even looked at.
 #[tokio::test]
