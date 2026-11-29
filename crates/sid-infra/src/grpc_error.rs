@@ -69,6 +69,7 @@ pub enum ErrorReason {
     OrganizationNotFound,
     ProvisioningConnectorNotFound,
     EntryConnectionNotFound,
+    DeliveryNotFound,
 
     // UNAUTHENTICATED
     AuthenticationFailed,
@@ -127,6 +128,7 @@ pub enum ErrorReason {
     RoleAssignmentSetChanged,
     SiteAdmissionRevisionConflict,
     SiteAdmissionSuperseded,
+    DeliveryNotReplayable,
 
     // RESOURCE_EXHAUSTED
     RateLimitExceeded,
@@ -153,7 +155,9 @@ pub enum ErrorReason {
 
 impl ErrorReason {
     /// Every reason, for exhaustive checks against the proto enum.
-    pub const ALL: [ErrorReason; 90] = [
+    pub const ALL: [ErrorReason; 92] = [
+        Self::DeliveryNotFound,
+        Self::DeliveryNotReplayable,
         Self::SiteAdmissionNotAuthentic,
         Self::SiteAdmissionRevisionConflict,
         Self::SiteAdmissionSuperseded,
@@ -336,6 +340,8 @@ impl ErrorReason {
             Self::SiteAdmissionNotAuthentic => "SITE_ADMISSION_NOT_AUTHENTIC",
             Self::SiteAdmissionRevisionConflict => "SITE_ADMISSION_REVISION_CONFLICT",
             Self::SiteAdmissionSuperseded => "SITE_ADMISSION_SUPERSEDED",
+            Self::DeliveryNotFound => "DELIVERY_NOT_FOUND",
+            Self::DeliveryNotReplayable => "DELIVERY_NOT_REPLAYABLE",
             Self::ServiceMaintenance => "SERVICE_MAINTENANCE",
             Self::DependencyUnavailable => "DEPENDENCY_UNAVAILABLE",
             Self::InternalError => "INTERNAL_ERROR",
@@ -376,7 +382,8 @@ impl ErrorReason {
             | Self::InviteNotFound
             | Self::OrganizationNotFound
             | Self::ProvisioningConnectorNotFound
-            | Self::EntryConnectionNotFound => Code::NotFound,
+            | Self::EntryConnectionNotFound
+            | Self::DeliveryNotFound => Code::NotFound,
 
             Self::AuthenticationFailed | Self::TokenExpired | Self::TokenInvalid => {
                 Code::Unauthenticated
@@ -429,7 +436,8 @@ impl ErrorReason {
             | Self::RegistrationDisabled
             | Self::RoleAssignmentSetChanged
             | Self::SiteAdmissionRevisionConflict
-            | Self::SiteAdmissionSuperseded => Code::FailedPrecondition,
+            | Self::SiteAdmissionSuperseded
+            | Self::DeliveryNotReplayable => Code::FailedPrecondition,
 
             Self::PasswordHistoryUnavailable
             | Self::ServiceMaintenance

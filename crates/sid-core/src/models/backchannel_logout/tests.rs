@@ -102,6 +102,43 @@ fn test_each_death_of_a_logout_owes_its_own_dead_letter_fact() {
     );
 }
 
+/// A recorded error reads back as the failure that wrote it, whatever the
+/// transport added after it, and the dead-letter fact carries the reason
+/// without those words.
+/// Bug prevented: the transport's text, which names the relying party's
+/// endpoint with its query, was published in the fact and would be shown to
+/// an administrator.
+#[test]
+fn test_a_recorded_logout_error_reads_back_without_the_transports_words() {
+    let said = "error sending request for url (https://rp.sid.example.com/out?key=s3cret)";
+    for (failure, detail) in [
+        (LogoutFailure::Refused { status: 400 }, None),
+        (LogoutFailure::NotConfirmed { status: 503 }, None),
+        (LogoutFailure::NotConfirmed { status: 202 }, None),
+        (LogoutFailure::TimedOut, Some(said)),
+        (LogoutFailure::Unreachable, Some(said)),
+        (LogoutFailure::Abandoned, None),
+    ] {
+        let recorded = failure.recorded(detail.as_ref().map(|d| d as &dyn std::fmt::Display));
+        assert_eq!(LogoutFailure::of(&recorded), failure, "{recorded}");
+    }
+    for ours in [
+        "client lookup: pool timed out",
+        "issuer signing key: gone",
+        "",
+    ] {
+        assert_eq!(LogoutFailure::of(ours), LogoutFailure::NotPrepared);
+    }
+
+    let owed = LogoutDelivery::for_ended_session(&relying_party_session("rp")).unwrap();
+    let recorded = LogoutFailure::Unreachable.recorded(Some(&said));
+    let fact = LogoutDelivery::dead_letter(Some(&owed), owed.work_id(), 6, &recorded);
+    let published = serde_json::to_string(&fact).unwrap();
+    assert!(!published.contains("s3cret"), "{published}");
+    assert!(!published.contains("rp.sid.example.com"), "{published}");
+    assert!(published.contains("RP unreachable"), "{published}");
+}
+
 /// A client registered without a setting has five retries; more than a
 /// signed 32-bit attempt count holds with the first attempt is refused.
 #[test]

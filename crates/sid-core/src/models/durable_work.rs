@@ -163,6 +163,10 @@ pub struct WorkCompletion {
     pub owed: Vec<NewWork>,
 }
 
+/// The error recorded on work whose last attempt was claimed and never
+/// answered: its lease ran out, and what the attempt did is not known.
+pub const ABANDONED_LAST_ATTEMPT: &str = "lease expired on the last attempt";
+
 /// A failed attempt as recorded on its work.
 #[derive(Debug, Clone)]
 pub struct WorkFailure {

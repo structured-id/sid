@@ -171,6 +171,7 @@ pub struct CeComponents {
     pub branding_svc: Arc<crate::grpc::branding_service::BrandingServiceImpl>,
     pub flow_config_svc: Arc<crate::grpc::flow_service::FlowConfigServiceImpl>,
     pub flow_action_svc: Arc<crate::grpc::flow_service::FlowActionServiceImpl>,
+    pub delivery_svc: Arc<crate::grpc::delivery_service::DeliveryManagementServiceImpl>,
     pub enrollment_svc: Arc<crate::grpc::enrollment_service::EnrollmentServiceImpl>,
     /// The installation's public UI settings, in memory: what the pages
     /// follow before anyone signs in.
@@ -1233,6 +1234,13 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         jwt.clone(),
         revocation_cache.clone(),
     ));
+    let delivery_svc = Arc::new(
+        crate::grpc::delivery_service::DeliveryManagementServiceImpl::new(
+            storage.clone(),
+            jwt.clone(),
+            revocation_cache.clone(),
+        ),
+    );
     // Invite-issuing services authenticate with their own tokens for the
     // enrollment API.
     let invite_services = crate::grpc::enrollment_service::InviteServices {
@@ -1331,6 +1339,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         branding_svc,
         flow_config_svc,
         flow_action_svc,
+        delivery_svc,
         enrollment_svc,
         public_settings,
         security_svc,

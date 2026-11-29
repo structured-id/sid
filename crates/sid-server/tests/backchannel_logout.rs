@@ -735,39 +735,16 @@ async fn record_when(
     }
 }
 
-/// An ended session's logout, owed in the same SQL commit that ended it, is
-/// still owed after its relying party could not be reached and the worker
-/// that tried stopped; a worker started afresh on the same database delivers
-/// it to the same ended session, under the same work, once. Composes the
-/// real SQLite store, the revocation cascade, the runner and the handler;
-/// the store's own durability is the backend conformance's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
-    let dir = tempfile::tempdir().expect("data directory");
-    let path = dir
-        .path()
-        .join("sid.db")
-        .to_str()
-        .expect("UTF-8 path")
-        .to_owned();
-    let open = || async {
-        Arc::new(
-            sid_storage::sqlite::SqliteBackend::new(&path)
-                .await
-                .expect("SQLite store"),
-        )
-    };
-    // The installation's key material outlives its processes.
-    let keys = common::test_key_manager();
-    // The RP's address, with nothing listening on it yet.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let url = format!("http://127.0.0.1:{port}/backchannel-logout");
-
-    let storage = open().await;
+/// A session of `profile_id()` at client-456, whose logout endpoint is `url`
+/// and whose logouts are retried `retries` times, signed by the
+/// installation's issuer and then ended by an administrator, in `storage`:
+/// the session, the logout its end owes and the installation's organization.
+async fn ended_session(
+    storage: &Arc<sid_storage::sqlite::SqliteBackend>,
+    keys: &Arc<dyn sid_keys::KeyManager>,
+    url: &str,
+    retries: u32,
+) -> (Session, sid_core::models::WorkId, sid_core::models::OrgId) {
     let org = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
         .await
         .unwrap()
@@ -782,10 +759,9 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
         .create_profile(&profile, AuditEntry::system("test", "profile").into())
         .await
         .unwrap();
-    let mut client = rp(Some(&url), SubjectType::Public);
+    let mut client = rp(Some(url), SubjectType::Public);
     client.org_id = Some(org);
-    // The issuer set this client to three retries.
-    client.backchannel_logout_retries = LogoutRetries::try_from(3).unwrap();
+    client.backchannel_logout_retries = LogoutRetries::try_from(retries).unwrap();
     common::store_client(storage.as_ref(), &client)
         .await
         .unwrap();
@@ -831,6 +807,212 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
     let owed = LogoutDelivery::for_ended_session(&session)
         .unwrap()
         .work_id();
+    (session, owed, org)
+}
+
+/// A dead logout is found and tried again through the delivery management
+/// service, end to end: the relying party refuses the logout of an ended
+/// session, the administrator sees the dead delivery and replays it, the
+/// worker sends the same session's logout once more and it is refused
+/// again; the same command retried after that schedules nothing; a new
+/// command does, and this time the relying party confirms. A caller who is
+/// not an administrator is served neither operation. Composes the real
+/// SQLite store, the revocation cascade, the runner, the handler and the
+/// gRPC service.
+/// Bug prevented: a dead logout stayed dead with no way to see or retry it,
+/// and a retried replay command re-ran a delivery that had failed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_dead_logout_is_listed_and_replayed_by_an_administrator() {
+    use sid_proto::sid::v1::admin::delivery_management_service_server::DeliveryManagementService;
+    use sid_proto::sid::v1::admin::{
+        DeliveryFailureReason, DeliveryKind, ListDlqRequest, ReplayDlqRequest,
+    };
+    use sid_server::grpc::delivery_service::DeliveryManagementServiceImpl;
+
+    let dir = tempfile::tempdir().expect("data directory");
+    let path = dir
+        .path()
+        .join("sid.db")
+        .to_str()
+        .expect("UTF-8 path")
+        .to_owned();
+    let storage = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new(&path)
+            .await
+            .expect("SQLite store"),
+    );
+    common::adopt_operation_period(storage.as_ref()).await;
+    let keys = common::test_key_manager();
+    let mock = Arc::new(MockRp::start().await);
+    // No retries: the first refusal ends the delivery.
+    let (session, owed, org) = ended_session(&storage, &keys, &mock.url(), 0).await;
+    let (stop, running, verifier) = run_logouts(storage.clone(), keys, org).await;
+
+    let jwt = common::test_jwt();
+    let admin = common::issue_admin_token(&jwt, ProfileId::generate());
+    let member = common::issue_token(
+        &jwt,
+        &sid_core::models::Profile::new(Some("member")),
+        &["openid".to_string()],
+    );
+    let service =
+        DeliveryManagementServiceImpl::new(storage.clone(), jwt, common::test_revocation());
+    let authed = |token: &str| {
+        let value: tonic::metadata::MetadataValue<_> = format!("Bearer {token}").parse().unwrap();
+        move |req: &mut tonic::metadata::MetadataMap| {
+            req.insert("authorization", value.clone());
+        }
+    };
+    let list = |token: &str| {
+        let mut req = tonic::Request::new(ListDlqRequest {
+            kind: DeliveryKind::BackchannelLogout as i32,
+            page_size: 0,
+            page_token: String::new(),
+        });
+        authed(token)(req.metadata_mut());
+        service.list_dlq_messages(req)
+    };
+    let replay = |token: &str, key: &str| {
+        let mut req = tonic::Request::new(ReplayDlqRequest {
+            delivery_id: owed.0.as_bytes().to_vec(),
+        });
+        authed(token)(req.metadata_mut());
+        common::name_command(req.metadata_mut(), key);
+        service.replay_dlq_message(req)
+    };
+    let refuse =
+        |mock: Arc<MockRp>| tokio::spawn(async move { mock.accept_and_respond(400).await });
+    let attempted = |server: tokio::task::JoinHandle<String>| async {
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the RP is sent the logout")
+            .unwrap()
+    };
+
+    // The RP refuses the logout: the delivery is dead after its one attempt.
+    attempted(refuse(mock.clone())).await;
+    let dead = record_when(&storage, owed, |r| r.state == WorkState::Failed).await;
+    assert_eq!((dead.attempts, dead.max_attempts), (1, 1));
+
+    // Not an administrator: neither operation, and nothing changes.
+    assert_eq!(
+        list(&member).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        replay(&member, "9d0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+
+    // The administrator sees it: the relying party and why, nothing else.
+    let listed = list(&admin).await.unwrap().into_inner();
+    assert_eq!(listed.messages.len(), 1);
+    let message = &listed.messages[0];
+    assert_eq!(message.delivery_id, owed.0.as_bytes());
+    assert_eq!(message.client_id, "client-456");
+    assert_eq!(message.attempts, 1);
+    assert_eq!(
+        message.reason,
+        DeliveryFailureReason::RecipientRefused as i32
+    );
+    assert_eq!(message.http_status, 400);
+    let shown = format!("{message:?}");
+    assert!(
+        !shown.contains(&session.id.to_string()) && !shown.contains(&subject().to_string()),
+        "the listing names the session or the user: {shown}"
+    );
+
+    // Replayed: the worker sends the same session's logout once more, and
+    // the RP refuses it again.
+    let first = "9d0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02";
+    let server = refuse(mock.clone());
+    replay(&admin, first).await.unwrap();
+    let request = attempted(server).await;
+    let claims = verifier
+        .validate_logout_token(&logout_token(&request), "client-456")
+        .unwrap();
+    assert_eq!(claims.sid.as_deref(), Some(session.id.to_string().as_str()));
+    assert_eq!(claims.sub, subject().to_string());
+    let dead = record_when(&storage, owed, |r| {
+        r.state == WorkState::Failed && r.attempts == 2
+    })
+    .await;
+    assert_eq!(dead.max_attempts, 2);
+
+    // The same command again, after its attempt failed: answered as the
+    // first call was, and no attempt is scheduled.
+    replay(&admin, first).await.unwrap();
+    let still = storage.get_work(owed).await.unwrap().unwrap();
+    assert_eq!(
+        (still.state, still.attempts, still.max_attempts),
+        (WorkState::Failed, 2, 2),
+        "the retried command scheduled another attempt"
+    );
+
+    // A new command: one more attempt, and the RP confirms.
+    let confirm = {
+        let mock = mock.clone();
+        tokio::spawn(async move { mock.accept_and_respond(200).await })
+    };
+    replay(&admin, "9d0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a03")
+        .await
+        .unwrap();
+    attempted(confirm).await;
+    let delivered = record_when(&storage, owed, |r| r.state == WorkState::Completed).await;
+    assert_eq!(delivered.attempts, 3);
+    assert_eq!(delivered.result.as_deref(), Some("HTTP 200"));
+    assert!(list(&admin).await.unwrap().into_inner().messages.is_empty());
+
+    // Delivered: nothing is left to replay.
+    assert_eq!(
+        replay(&admin, "9d0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a04")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    stop.send(()).unwrap();
+    running.await.unwrap();
+}
+
+/// An ended session's logout, owed in the same SQL commit that ended it, is
+/// still owed after its relying party could not be reached and the worker
+/// that tried stopped; a worker started afresh on the same database delivers
+/// it to the same ended session, under the same work, once. Composes the
+/// real SQLite store, the revocation cascade, the runner and the handler;
+/// the store's own durability is the backend conformance's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
+    let dir = tempfile::tempdir().expect("data directory");
+    let path = dir
+        .path()
+        .join("sid.db")
+        .to_str()
+        .expect("UTF-8 path")
+        .to_owned();
+    let open = || async {
+        Arc::new(
+            sid_storage::sqlite::SqliteBackend::new(&path)
+                .await
+                .expect("SQLite store"),
+        )
+    };
+    // The installation's key material outlives its processes.
+    let keys = common::test_key_manager();
+    // The RP's address, with nothing listening on it yet.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/backchannel-logout");
+
+    let storage = open().await;
+    // The issuer set this client to three retries.
+    let (session, owed, org) = ended_session(&storage, &keys, &url, 3).await;
 
     // The RP is down: the attempt fails and the logout stays owed.
     let (stop, running, _) = run_logouts(storage.clone(), keys.clone(), org).await;

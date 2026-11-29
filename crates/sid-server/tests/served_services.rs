@@ -24,6 +24,7 @@ const CE_SERVICES: &[&str] = &[
     pb::branding_service_server::SERVICE_NAME,
     pb::flow_config_service_server::SERVICE_NAME,
     pb::flow_action_service_server::SERVICE_NAME,
+    pb::delivery_management_service_server::SERVICE_NAME,
     pb::admin::enrollment_service_server::SERVICE_NAME,
     pb::admin::security_service_server::SERVICE_NAME,
     pb::admin::realm_service_server::SERVICE_NAME,

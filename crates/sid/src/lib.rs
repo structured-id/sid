@@ -11,6 +11,7 @@ pub mod admin;
 pub mod auth_mail;
 pub mod authorization;
 pub mod branding;
+pub mod deliveries;
 pub mod devices;
 pub mod email_provider;
 pub mod email_registration;

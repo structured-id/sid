@@ -122,7 +122,7 @@ pub use authz::{
     SodConflictRule, TOKEN_INSPECTOR_ROLE, TOKEN_INTROSPECT, Uncovered, is_invite_action,
 };
 pub use backchannel_logout::{
-    LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutRetries, LogoutRetriesByClient,
+    LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, LogoutRetries, LogoutRetriesByClient,
     TooManyLogoutRetries,
 };
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
@@ -162,8 +162,8 @@ pub use directory_query::{
 };
 pub use dpop::{DPopBinding, DPopProof, HttpMethod};
 pub use durable_work::{
-    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
+    ABANDONED_LAST_ATTEMPT, ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure,
+    WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 pub use email_provider::{
     EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,

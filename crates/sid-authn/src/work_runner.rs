@@ -296,7 +296,7 @@ async fn commit_completions(
 }
 
 /// Why work whose last attempt was abandoned ended.
-pub const ABANDONED_LAST_ATTEMPT: &str = "lease expired on the last attempt";
+pub use sid_core::models::ABANDONED_LAST_ATTEMPT;
 
 /// Run one attempt and record its outcome.
 async fn attempt(

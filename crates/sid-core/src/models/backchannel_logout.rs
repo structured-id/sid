@@ -140,7 +140,9 @@ impl LogoutDelivery {
             "work_id": work_id.to_string(),
             "kind": LOGOUT_DELIVERY_KIND,
             "attempts": attempts,
-            "error": error,
+            // The reason without the transport's words: they can hold the
+            // relying party's address, and the fact is published.
+            "error": LogoutFailure::of(error).recorded(None),
         });
         let mut event = Event::new("sid-logout", event_types::NOTIFY_DLQ);
         if let Some(delivery) = delivery {
@@ -154,6 +156,75 @@ impl LogoutDelivery {
         )
         .to_string();
         event
+    }
+}
+
+/// Why an attempt to deliver a logout failed. The text recorded on the work
+/// starts with what [`Self::recorded`] writes and may go on with the
+/// transport's own words, which can hold the relying party's address; this
+/// is the part of it that is safe to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoutFailure {
+    /// The relying party refused the logout for good (HTTP 400).
+    Refused { status: u16 },
+    /// The relying party answered without confirming the logout.
+    NotConfirmed { status: u16 },
+    /// The relying party did not answer in time.
+    TimedOut,
+    /// No connection to the relying party was made.
+    Unreachable,
+    /// The attempt's outcome was never recorded: its worker stopped.
+    Abandoned,
+    /// The installation could not prepare the logout (its storage or
+    /// signing failed, or the stored delivery could not be read).
+    NotPrepared,
+}
+
+impl LogoutFailure {
+    const REFUSED: &'static str = "RP refused the logout: HTTP ";
+    const NOT_CONFIRMED: &'static str = "RP answered HTTP ";
+    const TIMED_OUT: &'static str = "RP timed out";
+    const UNREACHABLE: &'static str = "RP unreachable";
+
+    /// The error an attempt that failed this way records, followed by
+    /// `detail` when the transport said more. Not for
+    /// [`Self::Abandoned`] and [`Self::NotPrepared`], whose text their own
+    /// sources write.
+    pub fn recorded(self, detail: Option<&dyn std::fmt::Display>) -> String {
+        let head = match self {
+            Self::Refused { status } => format!("{}{status}", Self::REFUSED),
+            Self::NotConfirmed { status } => format!("{}{status}", Self::NOT_CONFIRMED),
+            Self::TimedOut => Self::TIMED_OUT.to_owned(),
+            Self::Unreachable => Self::UNREACHABLE.to_owned(),
+            Self::Abandoned => super::ABANDONED_LAST_ATTEMPT.to_owned(),
+            Self::NotPrepared => "not prepared".to_owned(),
+        };
+        match detail {
+            Some(detail) => format!("{head}: {detail}"),
+            None => head,
+        }
+    }
+
+    /// The failure a recorded error names. Text no attempt at the relying
+    /// party wrote is the installation's own failure.
+    pub fn of(error: &str) -> Self {
+        let status = |rest: &str| {
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse::<u16>().ok()
+        };
+        if let Some(status) = error.strip_prefix(Self::REFUSED).and_then(status) {
+            Self::Refused { status }
+        } else if let Some(status) = error.strip_prefix(Self::NOT_CONFIRMED).and_then(status) {
+            Self::NotConfirmed { status }
+        } else if error.starts_with(Self::TIMED_OUT) {
+            Self::TimedOut
+        } else if error.starts_with(Self::UNREACHABLE) {
+            Self::Unreachable
+        } else if error == super::ABANDONED_LAST_ATTEMPT {
+            Self::Abandoned
+        } else {
+            Self::NotPrepared
+        }
     }
 }
 

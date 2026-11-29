@@ -11,7 +11,9 @@
 use crate::issuer::IssuerRegistry;
 use crate::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use async_trait::async_trait;
-use sid_core::models::{ClaimedWork, LOGOUT_DELIVERY_KIND, LogoutDelivery, NewWork, WorkKind};
+use sid_core::models::{
+    ClaimedWork, LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, NewWork, WorkKind,
+};
 use sid_plugin::StorageBackend;
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,15 +138,19 @@ impl WorkHandler for BackChannelLogoutHandler {
                 status @ (200 | 204) => WorkOutcome::Done(Some(format!("HTTP {status}"))),
                 // The RP refuses the request or could not log out (§2.8):
                 // repeating the same logout cannot succeed.
-                400 => WorkOutcome::Permanent("RP refused the logout: HTTP 400".into()),
+                status @ 400 => {
+                    WorkOutcome::Permanent(LogoutFailure::Refused { status }.recorded(None))
+                }
                 // Any other answer, 202 and other 2xx included, confirms
                 // nothing: the logout is still owed.
-                status => WorkOutcome::Retry(format!("RP answered HTTP {status}")),
+                status => WorkOutcome::Retry(LogoutFailure::NotConfirmed { status }.recorded(None)),
             },
             // The request may have reached the RP; a repeated logout of an
             // ended session is harmless to it.
-            Err(e) if e.is_timeout() => WorkOutcome::Ambiguous(format!("RP timed out: {e}")),
-            Err(e) => WorkOutcome::Retry(format!("RP unreachable: {e}")),
+            Err(e) if e.is_timeout() => {
+                WorkOutcome::Ambiguous(LogoutFailure::TimedOut.recorded(Some(&e)))
+            }
+            Err(e) => WorkOutcome::Retry(LogoutFailure::Unreachable.recorded(Some(&e))),
         }
     }
 }

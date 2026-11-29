@@ -12,6 +12,7 @@ pub mod authz_service;
 pub mod branding_service;
 mod client_metadata;
 pub(crate) mod convert;
+pub mod delivery_service;
 pub mod enrollment_service;
 pub mod entry_connection_service;
 pub mod event_stream_service;
