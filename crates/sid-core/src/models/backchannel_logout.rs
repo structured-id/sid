@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::durable_work::{NewWork, WorkId, WorkKind};
+use super::event::{Event, event_types};
 use super::oidc_issuer::IssuerId;
 
 /// Work kind delivering one back-channel logout.
@@ -57,6 +58,33 @@ impl LogoutDelivery {
         ));
         work.max_attempts = LOGOUT_DELIVERY_ATTEMPTS;
         work
+    }
+
+    /// The dead-letter fact of logout work `work_id`, failed after `attempts`
+    /// with `error`: `sid.notify.dlq.v1` naming the logout kind and, when
+    /// the work's delivery could be read, the relying party; never the user
+    /// or the session. Its id follows from the work, so a repeated failure
+    /// owes the same fact.
+    pub fn dead_letter(
+        delivery: Option<&Self>,
+        work_id: WorkId,
+        attempts: u32,
+        error: &str,
+    ) -> Event {
+        let mut data = serde_json::json!({
+            "work_id": work_id.to_string(),
+            "kind": LOGOUT_DELIVERY_KIND,
+            "attempts": attempts,
+            "error": error,
+        });
+        let mut event = Event::new("sid-logout", event_types::NOTIFY_DLQ);
+        if let Some(delivery) = delivery {
+            data["client_id"] = serde_json::Value::String(delivery.client_id.clone());
+            event = event.with_subject(format!("client/{}", delivery.client_id));
+        }
+        event = event.with_data(data);
+        event.id = Uuid::new_v5(&LOGOUT_NAMESPACE, format!("dlq:{work_id}").as_bytes()).to_string();
+        event
     }
 }
 

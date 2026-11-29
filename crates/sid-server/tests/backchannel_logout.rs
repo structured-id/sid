@@ -541,6 +541,100 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
     running.await.unwrap();
 }
 
+/// A logout the relying party refuses ends failed, and with that failure the
+/// installation is owed its dead-letter fact: `sid.notify.dlq.v1` naming the
+/// logout kind, the relying party, the attempts and the refusal, and neither
+/// the user nor the session. A cancelled delivery (its client removed) fails
+/// nothing and owes no such fact.
+/// Bug prevented: a relying party left signed in with nothing telling the
+/// installation, the failed work being the only trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
+    use sid_core::models::event::{Event, event_types};
+
+    let mock = MockRp::start().await;
+    let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let sender = sender(storage.clone()).await;
+    let delivery = sender.delivery();
+    let owed = delivery.work();
+    storage.enqueue_work(&owed).await.unwrap();
+    // A second logout, whose client is gone by the time it is delivered.
+    let mut orphan = delivery.clone();
+    orphan.client_id = "removed-client".into();
+    orphan.session_id = "0192b1e0-7c3a-7f4e-8a5d-3c2b1a0f9e90".into();
+    let orphaned = orphan.work();
+    storage.enqueue_work(&orphaned).await.unwrap();
+
+    let server = tokio::spawn(async move { mock.accept_and_respond(400).await });
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let runner = WorkRunner::new(
+        storage.clone(),
+        "test-runner",
+        vec![Arc::new(sender.handler) as Arc<dyn WorkHandler>],
+        RunnerConfig {
+            concurrency: 2,
+            lease: Duration::from_secs(30),
+            scan_interval: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    let running = tokio::spawn(runner.run(async move {
+        stopped.await.unwrap_or(());
+    }));
+    server.await.unwrap();
+
+    let settled = |id| {
+        let storage = storage.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let record = storage.get_work(id).await.unwrap().unwrap();
+                if !matches!(record.state, WorkState::Pending | WorkState::Claimed) {
+                    return record;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{record:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let failed = settled(owed.id).await;
+    let cancelled = settled(orphaned.id).await;
+    stop.send(()).unwrap();
+    running.await.unwrap();
+
+    assert_eq!(failed.state, WorkState::Failed);
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(cancelled.state, WorkState::Cancelled);
+
+    let letter = LogoutDelivery::dead_letter(Some(&delivery), owed.id, 1, "");
+    let stored = storage
+        .export_work()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.record.id == letter.relay().id)
+        .expect("the dead logout owes its fact");
+    let event: Event = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(event.event_type, event_types::NOTIFY_DLQ);
+    assert_eq!(event.data["kind"], "logout.backchannel");
+    assert_eq!(event.data["client_id"], "client-456");
+    assert_eq!(event.data["attempts"], 1);
+    assert!(
+        event.data["error"].as_str().unwrap().contains("400"),
+        "{}",
+        event.data
+    );
+    let text = serde_json::to_string(&event).unwrap();
+    assert!(!text.contains(&subject().to_string()), "{text}");
+    assert!(!text.contains(&delivery.session_id), "{text}");
+
+    let none = LogoutDelivery::dead_letter(Some(&orphan), orphaned.id, 1, "");
+    assert!(
+        storage.get_work(none.relay().id).await.unwrap().is_none(),
+        "a cancelled logout raised a dead-letter fact"
+    );
+}
+
 // ── Through a SQL store, an outage and a restart ──
 
 /// A logout runner over `storage`, with its installation issuer for `org`

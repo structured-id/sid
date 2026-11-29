@@ -64,10 +64,13 @@ impl WorkHandler for BackChannelLogoutHandler {
         LOGOUT_RETRY
     }
 
-    /// The failed work is the durable dead-letter record; an administrator
-    /// alert event is not raised here.
-    fn on_dead(&self, _work: &ClaimedWork, _error: &str) -> Option<NewWork> {
-        None
+    /// The failed work is the durable dead-letter record. With it commits
+    /// the relay of its `sid.notify.dlq.v1` fact, by which the installation
+    /// is told that a relying party was not signed out; a delivery that
+    /// cannot be read names no relying party.
+    fn on_dead(&self, work: &ClaimedWork, error: &str) -> Option<NewWork> {
+        let delivery = serde_json::from_slice::<LogoutDelivery>(&work.payload).ok();
+        Some(LogoutDelivery::dead_letter(delivery.as_ref(), work.id, work.attempt, error).relay())
     }
 
     async fn handle(&self, work: &ClaimedWork) -> WorkOutcome {
