@@ -217,21 +217,31 @@ async fn get(url: String) -> reqwest::Response {
 /// The provider behind the transcoder, as the server serves it (the same
 /// transcoder, calling the provider in process): returns the HTTP base URL.
 async fn over_http(provider: OidcProviderServiceImpl) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let proxy = sid_server::serve::http_transcoder(Some("127.0.0.1:0"), None, None)
-        .unwrap()
-        .expect("a bind address gives a transcoder");
-    // The server's own composition of what the transcoder calls. No browser
-    // call is addressed to an issuer here, so the route's registry is empty.
-    let routes = sid_server::serve::transcoder_upstream(
+    // No browser call is addressed to an issuer here, so the route's registry
+    // is empty.
+    serving(
         tonic::service::Routes::new(OidcProviderServiceServer::new(provider)),
         Arc::new(sid_authn::issuer::IssuerRegistry::new(
             Arc::new(MockStorage::new()),
             common::test_key_manager(),
         )),
-        Vec::new(),
-    );
+    )
+    .await
+}
+
+/// `routes` behind the transcoder, browser calls addressed to an issuer of
+/// `issuers`: returns the HTTP base URL.
+async fn serving(
+    routes: tonic::service::Routes,
+    issuers: Arc<sid_authn::issuer::IssuerRegistry>,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let proxy = sid_server::serve::http_transcoder(Some("127.0.0.1:0"), None, None)
+        .unwrap()
+        .expect("a bind address gives a transcoder");
+    // The server's own composition of what the transcoder calls.
+    let routes = sid_server::serve::transcoder_upstream(routes, issuers, Vec::new());
     // Bound before the task starts: a request queues until it is accepted.
     // Serves until the test's runtime ends.
     tokio::spawn(async move {
@@ -549,6 +559,12 @@ async fn signed_in() -> SignedIn {
 
 /// A signed-in user of an authority whose browser-session cookie is `cookie`.
 async fn signed_in_with_cookie(cookie: sid_authn::browser_session::BrowserCookie) -> SignedIn {
+    signed_in_at(cookie, false).await
+}
+
+/// A signed-in user of an authority whose browser-session cookie is `cookie`
+/// and whose base issuer is root-addressed when `root`.
+async fn signed_in_at(cookie: sid_authn::browser_session::BrowserCookie, root: bool) -> SignedIn {
     let mut profile = sid_core::models::Profile::new(Some("alice"));
     profile.given_name = Some("Alice".into());
     profile.family_name = Some("Smith".into());
@@ -562,12 +578,20 @@ async fn signed_in_with_cookie(cookie: sid_authn::browser_session::BrowserCookie
     // As a sign-in stores it: the session's CSRF token, which the consent
     // interaction binds its values to.
     session.browser_csrf = Some(sid_authn::browser_session::BrowserCsrf::generate());
-    let svc = TestServices::with_browser_cookie(
-        MockStorage::new()
-            .with_profile(profile.clone())
-            .with_session(session.clone()),
-        cookie.clone(),
-    );
+    let storage = MockStorage::new()
+        .with_profile(profile.clone())
+        .with_session(session.clone());
+    if root {
+        sid_authn::issuer::ensure_base_issuer(
+            &storage,
+            common::test_key_manager().as_ref(),
+            &url::Url::parse("https://sid.example.com").unwrap(),
+            common::test_org(),
+        )
+        .await
+        .unwrap();
+    }
+    let svc = TestServices::with_browser_cookie(storage, cookie.clone());
     let now = jiff::Timestamp::now();
     svc.storage
         .create_profile_email(
@@ -2504,6 +2528,493 @@ async fn the_consent_service_records_the_reviewed_decision() {
         .into_inner();
     assert_eq!(done.step, AuthorizationStep::Completed as i32);
     assert!(done.continuation_uri.is_none());
+}
+
+/// Who a consent call over the transcoder comes from: the page's Origin and
+/// the browser's cookie, either of which a call may lack.
+#[derive(Clone, Copy)]
+struct Caller<'a> {
+    origin: Option<&'a str>,
+    cookie: Option<&'a str>,
+}
+
+impl Caller<'_> {
+    fn headers(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(origin) = self.origin {
+            request = request.header("origin", origin);
+        }
+        if let Some(cookie) = self.cookie {
+            request = request.header("cookie", cookie);
+        }
+        request
+    }
+}
+
+/// The reason a refusal names (google.rpc.ErrorInfo).
+fn refusal_reason(status: &tonic::Status) -> String {
+    use tonic_types::StatusExt;
+    status
+        .get_details_error_info()
+        .map(|info| info.reason)
+        .unwrap_or_else(|| format!("{:?} without a reason", status.code()))
+}
+
+/// The consent method `method` called as the page's generated client calls
+/// it: gRPC-Web under the API path of `base` (gRPC-Web protocol: a frame is a
+/// flag byte, a 4-byte length and the payload; trailers carry flag 0x80).
+/// Returns the answer with its `cache-control`, or the refusal's reason.
+async fn consent_grpc_web<Q: prost::Message, A: prost::Message + Default>(
+    base: &str,
+    method: &str,
+    caller: Caller<'_>,
+    message: &Q,
+) -> Result<(A, Option<String>), String> {
+    use base64::Engine as _;
+    let payload = message.encode_to_vec();
+    let mut framed = vec![0u8];
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    let response = caller
+        .headers(
+            no_redirects()
+                .post(format!("{base}/api/sid.v1.authn.AuthFlowService/{method}"))
+                .header("content-type", "application/grpc-web+proto")
+                .header("x-grpc-web", "1"),
+        )
+        .body(framed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{method}");
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    let cache = header("cache-control");
+    let mut trailers: std::collections::HashMap<String, String> = ["grpc-status", "grpc-message"]
+        .into_iter()
+        .chain(["grpc-status-details-bin"])
+        .filter_map(|name| Some((name.to_owned(), header(name)?)))
+        .collect();
+    let body = response.bytes().await.unwrap();
+    let mut answer = None;
+    let mut rest = &body[..];
+    while rest.len() >= 5 {
+        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        let (frame, next) = rest[5..].split_at(len);
+        if rest[0] & 0x80 == 0 {
+            answer = Some(A::decode(frame).unwrap());
+        } else {
+            for line in std::str::from_utf8(frame).unwrap().split("\r\n") {
+                if let Some((name, value)) = line.split_once(':') {
+                    trailers.insert(name.trim().to_owned(), value.trim().to_owned());
+                }
+            }
+        }
+        rest = next;
+    }
+    let code: i32 = trailers["grpc-status"].parse().unwrap();
+    if code == 0 {
+        return Ok((answer.expect("an OK answer carries its message"), cache));
+    }
+    let details = trailers
+        .get("grpc-status-details-bin")
+        .map(|encoded| {
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(encoded.trim_end_matches('='))
+                .unwrap()
+        })
+        .unwrap_or_default();
+    Err(refusal_reason(&tonic::Status::with_details(
+        Code::from(code),
+        trailers.get("grpc-message").cloned().unwrap_or_default(),
+        details.into(),
+    )))
+}
+
+/// The consent call at `path` of `base` over its annotated HTTP binding, its
+/// ProtoJSON `body` sent as a page's script sends it. Returns the answer with
+/// its `cache-control`, or the refusal's reason.
+async fn consent_http(
+    base: &str,
+    path: &str,
+    caller: Caller<'_>,
+    body: Value,
+) -> Result<(Value, Option<String>), String> {
+    let response = caller
+        .headers(no_redirects().post(format!("{base}{path}")))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let ok = response.status() == 200;
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let answer: Value = response.json().await.unwrap();
+    if ok {
+        return Ok((answer, cache));
+    }
+    Err(answer["details"][0]["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a refusal without a reason: {answer}"))
+        .to_owned())
+}
+
+/// How a consent call reaches the service through the transcoder.
+#[derive(Clone, Copy, Debug)]
+enum ConsentTransport {
+    /// gRPC-Web under the API path, as the page's generated client calls.
+    GeneratedClient,
+    /// The annotated HTTP binding with a ProtoJSON body.
+    AnnotatedHttp,
+}
+
+/// What a review answers, as either transport carries it.
+#[derive(Debug, PartialEq)]
+struct Reviewed {
+    revision: u64,
+    csrf: Vec<u8>,
+    issuer: String,
+    client_id: String,
+    client_name: String,
+    resource: String,
+    scopes: Vec<String>,
+    claims: usize,
+    identity: String,
+    expires_at: jiff::Timestamp,
+    cache: Option<String>,
+}
+
+/// The state of an operation, as either transport carries it.
+#[derive(Debug, PartialEq)]
+struct Flow {
+    step: sid_proto::sid::v1::authn::AuthorizationStep,
+    continuation: Option<String>,
+    cache: Option<String>,
+}
+
+/// The consent calls about one operation, at the transcoder's `base`.
+struct ConsentCalls<'a> {
+    base: &'a str,
+    operation: sid_core::models::AuthorizationOperationId,
+}
+
+impl ConsentCalls<'_> {
+    /// The annotated path of this operation's `verb`: a `bytes` path variable
+    /// is base64 (ProtoJSON), URL-safe so it stays one segment.
+    fn path(&self, verb: &str) -> String {
+        use base64::Engine as _;
+        let id =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wire(self.operation).value);
+        format!("/v1/auth/flows/{id}/{verb}")
+    }
+
+    fn flow_of_wire(
+        (state, cache): (sid_proto::sid::v1::authn::FlowState, Option<String>),
+    ) -> Flow {
+        Flow {
+            step: state.step(),
+            continuation: state.continuation_uri,
+            cache,
+        }
+    }
+
+    fn flow_of_json((state, cache): (Value, Option<String>)) -> Flow {
+        Flow {
+            step: sid_proto::sid::v1::authn::AuthorizationStep::from_str_name(
+                state["step"].as_str().unwrap(),
+            )
+            .unwrap(),
+            continuation: state
+                .get("continuationUri")
+                .map(|uri| uri.as_str().unwrap().to_owned()),
+            cache,
+        }
+    }
+
+    async fn review(
+        &self,
+        transport: ConsentTransport,
+        caller: Caller<'_>,
+    ) -> Result<Reviewed, String> {
+        use base64::Engine as _;
+        use sid_proto::sid::v1::authn::{ConsentDetails, GetConsentRequest};
+        match transport {
+            ConsentTransport::GeneratedClient => {
+                let (review, cache) = consent_grpc_web::<_, ConsentDetails>(
+                    self.base,
+                    "GetConsent",
+                    caller,
+                    &GetConsentRequest {
+                        operation_id: Some(wire(self.operation)),
+                    },
+                )
+                .await?;
+                let expires = review.expires_at.unwrap();
+                Ok(Reviewed {
+                    revision: review.revision,
+                    csrf: review.csrf_token,
+                    issuer: review.issuer,
+                    client_id: review.client_id,
+                    client_name: review.client_name,
+                    resource: review.resource,
+                    scopes: review.scopes,
+                    claims: review.claims.len(),
+                    identity: review.identity_display_name,
+                    expires_at: jiff::Timestamp::new(expires.seconds, expires.nanos).unwrap(),
+                    cache,
+                })
+            }
+            ConsentTransport::AnnotatedHttp => {
+                let (review, cache) =
+                    consent_http(self.base, &self.path("consent:review"), caller, json!({}))
+                        .await?;
+                let text = |name: &str| review[name].as_str().unwrap().to_owned();
+                Ok(Reviewed {
+                    revision: text("revision").parse().unwrap(),
+                    csrf: base64::engine::general_purpose::STANDARD
+                        .decode(text("csrfToken"))
+                        .unwrap(),
+                    issuer: text("issuer"),
+                    client_id: text("clientId"),
+                    client_name: text("clientName"),
+                    resource: text("resource"),
+                    scopes: review["scopes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_str().unwrap().to_owned())
+                        .collect(),
+                    claims: review["claims"].as_array().unwrap().len(),
+                    identity: text("identityDisplayName"),
+                    expires_at: text("expiresAt").parse().unwrap(),
+                    cache,
+                })
+            }
+        }
+    }
+
+    async fn state(&self, transport: ConsentTransport, caller: Caller<'_>) -> Result<Flow, String> {
+        use sid_proto::sid::v1::authn::GetFlowStateRequest;
+        match transport {
+            ConsentTransport::GeneratedClient => consent_grpc_web(
+                self.base,
+                "GetFlowState",
+                caller,
+                &GetFlowStateRequest {
+                    operation_id: Some(wire(self.operation)),
+                },
+            )
+            .await
+            .map(Self::flow_of_wire),
+            ConsentTransport::AnnotatedHttp => {
+                consent_http(self.base, &self.path("state:read"), caller, json!({}))
+                    .await
+                    .map(Self::flow_of_json)
+            }
+        }
+    }
+
+    /// Approve revision 0 with the review's `csrf`.
+    async fn approve(
+        &self,
+        transport: ConsentTransport,
+        caller: Caller<'_>,
+        csrf: &[u8],
+    ) -> Result<Flow, String> {
+        use base64::Engine as _;
+        use sid_proto::sid::v1::authn::{ConsentDecision, SubmitConsentRequest};
+        match transport {
+            ConsentTransport::GeneratedClient => consent_grpc_web(
+                self.base,
+                "SubmitConsent",
+                caller,
+                &SubmitConsentRequest {
+                    operation_id: Some(wire(self.operation)),
+                    revision: 0,
+                    csrf_token: csrf.to_vec(),
+                    decision: ConsentDecision::Approve as i32,
+                    choices: vec![],
+                },
+            )
+            .await
+            .map(Self::flow_of_wire),
+            ConsentTransport::AnnotatedHttp => consent_http(
+                self.base,
+                &self.path("consent"),
+                caller,
+                json!({
+                    "revision": "0",
+                    "csrfToken": base64::engine::general_purpose::STANDARD.encode(csrf),
+                    "decision": ConsentDecision::Approve.as_str_name(),
+                }),
+            )
+            .await
+            .map(Self::flow_of_json),
+        }
+    }
+}
+
+/// The consent interaction answers the same over its annotated HTTP binding
+/// and to the page's generated client: an operation's review and state read
+/// both ways agree, a refusal names the same reason, and a decision made over
+/// either is the committed state the other reads. Each operation gets one
+/// decision. Bug prevented: a binding that parses, addresses or authenticates
+/// the call differently from the client the page ships with.
+#[tokio::test]
+async fn the_consent_http_binding_answers_as_the_generated_client() {
+    use ConsentTransport::{AnnotatedHttp, GeneratedClient};
+    use sid_proto::sid::v1::authn::AuthorizationStep;
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowServiceServer;
+    let user = signed_in_at(sid_authn::browser_session::BrowserCookie::default(), true).await;
+    common::store_client(&*user.svc.storage, &common::test_client())
+        .await
+        .unwrap();
+    common::open_userinfo_to_clients(&user.svc).await;
+    let base = serving(
+        tonic::service::Routes::new(OidcProviderServiceServer::new(provider_signing_in_at(
+            &user.svc,
+            Some(LOGIN_URL),
+        )))
+        .add_service(AuthFlowServiceServer::new(
+            sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(user.svc.auth.clone()),
+        )),
+        user.svc.issuers.clone(),
+    )
+    .await;
+    let browser = Browser {
+        authorize: format!("{base}/oauth2/authorize"),
+        end_session: format!("{base}/oauth2/end-session"),
+        user,
+    };
+    // Two authorization requests of one session: an operation each.
+    let mut operations = Vec::new();
+    for _ in 0..2 {
+        let got = browser
+            .get(&with_query(
+                &browser.authorize,
+                &authorize_query(REDIRECT_URI),
+            ))
+            .await;
+        operations.push(ConsentCalls {
+            base: &base,
+            operation: consent_redirect(&browser, &got).0,
+        });
+    }
+    let [first, second] = &operations[..] else {
+        unreachable!()
+    };
+    assert_ne!(first.operation, second.operation);
+    let page = Caller {
+        origin: Some("https://login.sid.example.com"),
+        cookie: Some(&browser.user.cookie),
+    };
+
+    // Read both ways, an undecided operation is the same review and state.
+    let review = first.review(GeneratedClient, page).await.unwrap();
+    assert_eq!(first.review(AnnotatedHttp, page).await.unwrap(), review);
+    assert_eq!(review.client_id, "test-client");
+    assert_eq!(review.issuer, "https://sid.example.com");
+    assert_eq!(review.cache.as_deref(), Some("no-store"));
+    let waiting = first.state(GeneratedClient, page).await.unwrap();
+    assert_eq!(first.state(AnnotatedHttp, page).await.unwrap(), waiting);
+    assert_eq!(waiting.step, AuthorizationStep::AwaitingConsent);
+    assert_eq!(waiting.continuation, None);
+
+    // A caller the interaction refuses is refused the same way: another
+    // site's page, a browser without the session, and a CSRF value that is
+    // not the review's.
+    let foreign = Caller {
+        origin: Some("https://evil.example.com"),
+        ..page
+    };
+    let signed_out = Caller {
+        cookie: None,
+        ..page
+    };
+    for (caller, reason) in [
+        (foreign, "SIGN_IN_REFUSED"),
+        (signed_out, "CONSENT_NOT_FOUND"),
+    ] {
+        for transport in [GeneratedClient, AnnotatedHttp] {
+            assert_eq!(
+                first.review(transport, caller).await.unwrap_err(),
+                reason,
+                "{transport:?}"
+            );
+            assert_eq!(
+                first.state(transport, caller).await.unwrap_err(),
+                reason,
+                "{transport:?}"
+            );
+            assert_eq!(
+                first
+                    .approve(transport, caller, &review.csrf)
+                    .await
+                    .unwrap_err(),
+                reason,
+                "{transport:?}"
+            );
+        }
+    }
+    let forged = vec![0u8; review.csrf.len()];
+    for transport in [GeneratedClient, AnnotatedHttp] {
+        assert_eq!(
+            first.approve(transport, page, &forged).await.unwrap_err(),
+            "CSRF_TOKEN_INVALID",
+            "{transport:?}"
+        );
+    }
+    assert_eq!(first.state(AnnotatedHttp, page).await.unwrap(), waiting);
+
+    // The first operation is approved over HTTP with the value the generated
+    // client's review gave; the same approval repeated by the generated
+    // client answers that committed state.
+    let approved = first
+        .approve(AnnotatedHttp, page, &review.csrf)
+        .await
+        .unwrap();
+    assert_eq!(approved.step, AuthorizationStep::Approved);
+    assert_eq!(approved.cache.as_deref(), Some("no-store"));
+    assert_eq!(
+        first
+            .approve(GeneratedClient, page, &review.csrf)
+            .await
+            .unwrap(),
+        approved
+    );
+    assert_eq!(first.state(GeneratedClient, page).await.unwrap(), approved);
+    assert_eq!(first.state(AnnotatedHttp, page).await.unwrap(), approved);
+
+    // The second, the other way round: reviewed over HTTP, approved by the
+    // generated client, and read back over HTTP.
+    let other = second.review(AnnotatedHttp, page).await.unwrap();
+    assert_ne!(other.csrf, review.csrf);
+    let other_approved = second
+        .approve(GeneratedClient, page, &other.csrf)
+        .await
+        .unwrap();
+    assert_eq!(other_approved.step, AuthorizationStep::Approved);
+    assert_eq!(
+        second.state(AnnotatedHttp, page).await.unwrap(),
+        other_approved
+    );
+
+    // Each continuation gives its client the code, after which both read the
+    // operation as completed, with nowhere to continue.
+    for (calls, flow) in [(first, &approved), (second, &other_approved)] {
+        let continuation = browser.local(flow.continuation.as_deref().unwrap());
+        let query = redirect_query(&browser.get(&continuation).await, REDIRECT_URI);
+        assert!(query.contains_key("code"), "{query:?}");
+        let done = calls.state(GeneratedClient, page).await.unwrap();
+        assert_eq!(calls.state(AnnotatedHttp, page).await.unwrap(), done);
+        assert_eq!(done.step, AuthorizationStep::Completed);
+        assert_eq!(done.continuation, None);
+    }
 }
 
 /// The review shows what each claim request discloses: a request for an
