@@ -470,12 +470,10 @@ impl OAuth2Server {
     /// The refresh token's owner is the session's.
     ///
     /// The access token is for `target` alone: its `aud` is the resource
-    /// indicator and its scope is `token_scopes`, the part of `scopes` the
-    /// target grants (RFC 8707), which the caller computes once
-    /// ([`crate::target::Target::granted_scopes`]) and resolves the added
-    /// attributes by as well. `scopes` are the client's granted scopes;
-    /// `openid` among them adds an ID token for the client. The refresh
-    /// token keeps `scopes` and the target.
+    /// indicator and its scope the part of `scopes` the target grants
+    /// (RFC 8707), computed here from the target. `scopes` are the client's
+    /// granted scopes; `openid` among them adds an ID token for the client.
+    /// The refresh token keeps `scopes` and the target.
     ///
     /// When `dpop_binding` is provided, the access token includes `cnf.jkt`
     /// and `token_type` is "DPoP" instead of "Bearer" (RFC 9449).
@@ -488,6 +486,42 @@ impl OAuth2Server {
     /// contacts: a grant with `openid` and no such source is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn issue_tokens<O: Clone>(
+        &self,
+        issuer: &IssuerSigner,
+        sub: &str,
+        roles: &[String],
+        session: &Session<O>,
+        client: &OAuth2Client,
+        target: &crate::target::Target,
+        scopes: &[String],
+        nonce: Option<&str>,
+        dpop_binding: Option<&DPopBinding>,
+        custom_claims: Option<&crate::claim_mapping::AddedClaims>,
+        id_token: Option<IdTokenSource<'_>>,
+    ) -> SidResult<(TokenResponse, RefreshToken<O>)> {
+        self.issue_tokens_for(
+            issuer,
+            sub,
+            roles,
+            session,
+            client,
+            target,
+            scopes,
+            &target.granted_scopes(scopes),
+            nonce,
+            dpop_binding,
+            custom_claims,
+            id_token,
+        )
+    }
+
+    /// [`Self::issue_tokens`] with the access token's scopes already
+    /// computed: `token_scopes` is `target.granted_scopes(scopes)`, which a
+    /// grant of this crate computes once and also resolves the added
+    /// attributes by. Not offered outside the crate: a caller there gives
+    /// the grant's scopes and the target bounds them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn issue_tokens_for<O: Clone>(
         &self,
         issuer: &IssuerSigner,
         sub: &str,

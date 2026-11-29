@@ -270,7 +270,7 @@ pub async fn redeem_code<H: GrantHost>(
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, refresh) = host
         .oauth2()
-        .issue_tokens(
+        .issue_tokens_for(
             &signer,
             &claims.sub,
             &claims.roles,
@@ -406,7 +406,7 @@ pub async fn refresh<H: GrantHost>(
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, mut rotated_to) = host
         .oauth2()
-        .issue_tokens(
+        .issue_tokens_for(
             &signer,
             &claims.sub,
             &claims.roles,
