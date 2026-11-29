@@ -84,6 +84,24 @@ fn test_work_carries_delivery_and_the_clients_attempts() {
     }
 }
 
+/// The dead-letter fact is one per death of the work: recorded again for the
+/// same ending attempt it is the same fact, and work replayed and failed on
+/// a later attempt owes another.
+/// Bug prevented: a fact identified by the work alone was stored once, so a
+/// delivery that died again after a replay raised no alert.
+#[test]
+fn test_each_death_of_a_logout_owes_its_own_dead_letter_fact() {
+    let owed = LogoutDelivery::for_ended_session(&relying_party_session("rp")).unwrap();
+    let fact = |attempts| LogoutDelivery::dead_letter(Some(&owed), owed.work_id(), attempts, "503");
+    assert_eq!(fact(6).id, fact(6).id);
+    assert_ne!(fact(6).id, fact(7).id);
+    let other = LogoutDelivery::for_ended_session(&relying_party_session("rp")).unwrap();
+    assert_ne!(
+        fact(6).id,
+        LogoutDelivery::dead_letter(Some(&other), other.work_id(), 6, "503").id
+    );
+}
+
 /// A client registered without a setting has five retries; more than a
 /// signed 32-bit attempt count holds with the first attempt is refused.
 #[test]

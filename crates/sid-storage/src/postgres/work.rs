@@ -7,7 +7,8 @@ use super::PostgresBackend;
 use crate::pg_time::{FromPg, PgTime, ToPg};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClaimedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkRecord, WorkSnapshot,
+    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
+    WorkRecord, WorkReplay, WorkSnapshot,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -408,6 +409,89 @@ async fn get(pool: &PgPool, id: WorkId) -> SidResult<Option<WorkRecord>> {
     row.as_ref().map(record).transpose()
 }
 
+/// The first page of a kind's failed work, read in order from its index.
+const FAILED_SQL: &str = "SELECT id, kind, payload, state, attempts, max_attempts, generation,
+        last_error, ambiguous, result, not_before, expires_at, created_at, updated_at
+     FROM durable_work WHERE kind = $1 AND state = 'failed'
+     ORDER BY updated_at DESC, id DESC LIMIT $2";
+
+/// A later page: the failed work after the item at `($3, $4)`, compared as
+/// the index orders it.
+const FAILED_AFTER_SQL: &str = "SELECT id, kind, payload, state, attempts, max_attempts,
+        generation, last_error, ambiguous, result, not_before, expires_at, created_at, updated_at
+     FROM durable_work WHERE kind = $1 AND state = 'failed' AND (updated_at, id) < ($3, $4)
+     ORDER BY updated_at DESC, id DESC LIMIT $2";
+
+async fn list_failed(
+    pool: &PgPool,
+    kind: &WorkKind,
+    after: Option<FailedWorkCursor>,
+    limit: u32,
+) -> SidResult<Vec<WorkSnapshot>> {
+    let query = match after {
+        None => sqlx::query(FAILED_SQL)
+            .bind(kind.as_str())
+            .bind(i64::from(limit)),
+        Some(after) => sqlx::query(FAILED_AFTER_SQL)
+            .bind(kind.as_str())
+            .bind(i64::from(limit))
+            .bind(after.failed_at.pg())
+            .bind(after.id.0),
+    };
+    let rows = query
+        .fetch_all(pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list failed work: {e}")))?;
+    rows.iter()
+        .map(|row| {
+            Ok(WorkSnapshot {
+                record: record(row)?,
+                payload: col(row, "payload")?,
+            })
+        })
+        .collect()
+}
+
+/// Failed work within its validity due again for one attempt more than it
+/// has used. The work keeps its id, payload and recorded failure.
+const REPLAY_SQL: &str = "UPDATE durable_work SET state = 'pending',
+        max_attempts = attempts + 1, not_before = NOW(), updated_at = NOW()
+     WHERE id = $1 AND kind = $2 AND state = 'failed' AND attempts < 2147483647
+       AND (expires_at IS NULL OR expires_at > NOW())";
+
+async fn replay_failed(pool: &PgPool, id: WorkId, kind: &WorkKind) -> SidResult<WorkReplay> {
+    let storage = |e: sqlx::Error| SidError::Storage(format!("replay work: {e}"));
+    let owed = sqlx::query(REPLAY_SQL)
+        .bind(id.0)
+        .bind(kind.as_str())
+        .execute(pool)
+        .await
+        .map_err(storage)?
+        .rows_affected()
+        == 1;
+    if owed {
+        return Ok(WorkReplay::Owed);
+    }
+    // Nothing changed; the answer says why. Failed work that was not taken
+    // has no attempt count left to give, or is past its validity: those were
+    // the statement's other conditions.
+    let found: Option<(String, i32)> =
+        sqlx::query_as("SELECT state, attempts FROM durable_work WHERE id = $1 AND kind = $2")
+            .bind(id.0)
+            .bind(kind.as_str())
+            .fetch_optional(pool)
+            .await
+            .map_err(storage)?;
+    match found {
+        None => Ok(WorkReplay::Absent),
+        Some((state, i32::MAX)) if state == "failed" => {
+            Err(SidError::Validation("attempts out of range".into()))
+        }
+        Some((state, _)) if state == "failed" => Ok(WorkReplay::Expired),
+        Some(_) => Ok(WorkReplay::NotFailed),
+    }
+}
+
 /// The work record in `row`.
 fn record(row: &sqlx::postgres::PgRow) -> SidResult<WorkRecord> {
     Ok(WorkRecord {
@@ -535,6 +619,23 @@ macro_rules! work_store_over_pool {
 
             async fn get_work(&self, id: WorkId) -> SidResult<Option<WorkRecord>> {
                 get(&self.pool, id).await
+            }
+
+            async fn list_failed_work(
+                &self,
+                kind: &WorkKind,
+                after: Option<FailedWorkCursor>,
+                limit: u32,
+            ) -> SidResult<Vec<WorkSnapshot>> {
+                list_failed(&self.pool, kind, after, limit).await
+            }
+
+            async fn replay_failed_work(
+                &self,
+                id: WorkId,
+                kind: &WorkKind,
+            ) -> SidResult<WorkReplay> {
+                replay_failed(&self.pool, id, kind).await
             }
 
             async fn export_work(&self) -> SidResult<Vec<WorkSnapshot>> {

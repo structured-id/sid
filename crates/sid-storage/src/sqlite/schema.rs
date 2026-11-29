@@ -860,6 +860,9 @@ CREATE INDEX IF NOT EXISTS idx_durable_work_lease
 CREATE INDEX IF NOT EXISTS idx_durable_work_expiry
     ON durable_work (kind, expires_at)
     WHERE state IN ('pending', 'claimed') AND expires_at IS NOT NULL;
+-- The listing of a kind's failed work, from the most recently failed.
+CREATE INDEX IF NOT EXISTS idx_durable_work_failed
+    ON durable_work (kind, updated_at DESC, id DESC) WHERE state = 'failed';
 
 --------------------------------------------------------------------------------
 -- instance_secrets (sealed secrets every replica shares; written once)

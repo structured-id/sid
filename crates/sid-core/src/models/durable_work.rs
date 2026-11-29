@@ -202,6 +202,39 @@ pub struct WorkRecord {
     pub updated_at: Timestamp,
 }
 
+/// Where a listing of failed work continues: the last item of the page
+/// before. Failed work is listed from the most recently failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedWorkCursor {
+    /// When that item failed (its record's `updated_at`).
+    pub failed_at: Timestamp,
+    pub id: WorkId,
+}
+
+impl FailedWorkCursor {
+    /// The cursor after `record`, the last item of a page.
+    pub fn after(record: &WorkRecord) -> Self {
+        Self {
+            failed_at: record.updated_at,
+            id: record.id,
+        }
+    }
+}
+
+/// What asking for failed work to be attempted again did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkReplay {
+    /// The work is due again, under its own id, for one more attempt.
+    Owed,
+    /// The work is not failed (a repeat of a replay finds it due already):
+    /// nothing changed.
+    NotFailed,
+    /// Its validity ended: it is never attempted again.
+    Expired,
+    /// No work of that kind has this id.
+    Absent,
+}
+
 /// A piece of work as carried from one store to another: its record and
 /// its payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]

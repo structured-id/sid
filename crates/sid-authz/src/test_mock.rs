@@ -121,6 +121,21 @@ impl sid_plugin::WorkStore for MockStorage {
     async fn get_work(&self, _: WorkId) -> Result<Option<WorkRecord>> {
         unimplemented!()
     }
+    async fn list_failed_work(
+        &self,
+        _: &WorkKind,
+        _: Option<sid_core::models::FailedWorkCursor>,
+        _: u32,
+    ) -> Result<Vec<WorkSnapshot>> {
+        unimplemented!()
+    }
+    async fn replay_failed_work(
+        &self,
+        _: WorkId,
+        _: &WorkKind,
+    ) -> Result<sid_core::models::WorkReplay> {
+        unimplemented!()
+    }
     async fn export_work(&self) -> Result<Vec<WorkSnapshot>> {
         unimplemented!()
     }

@@ -127,8 +127,9 @@ impl LogoutDelivery {
     /// The dead-letter fact of logout work `work_id`, failed after `attempts`
     /// with `error`: `sid.notify.dlq.v1` naming the logout kind and, when
     /// the work's delivery could be read, the relying party; never the user
-    /// or the session. Its id follows from the work, so a repeated failure
-    /// owes the same fact.
+    /// or the session. Its id follows from the work and the attempt that
+    /// ended it: the same death recorded again owes the same fact, and work
+    /// replayed by an administrator that fails once more owes a new one.
     pub fn dead_letter(
         delivery: Option<&Self>,
         work_id: WorkId,
@@ -147,7 +148,11 @@ impl LogoutDelivery {
             event = event.with_subject(format!("client/{}", delivery.client_id));
         }
         event = event.with_data(data);
-        event.id = Uuid::new_v5(&LOGOUT_NAMESPACE, format!("dlq:{work_id}").as_bytes()).to_string();
+        event.id = Uuid::new_v5(
+            &LOGOUT_NAMESPACE,
+            format!("dlq:{work_id}:{attempts}").as_bytes(),
+        )
+        .to_string();
         event
     }
 }

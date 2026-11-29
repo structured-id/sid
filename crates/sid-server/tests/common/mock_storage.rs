@@ -7641,6 +7641,57 @@ impl sid_plugin::WorkStore for MockStorage {
             .map(|(r, _, _)| r.clone()))
     }
 
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<sid_core::models::FailedWorkCursor>,
+        limit: u32,
+    ) -> SidResult<Vec<WorkSnapshot>> {
+        let inner = self.inner.lock().unwrap();
+        let mut failed: Vec<WorkSnapshot> = inner
+            .work
+            .values()
+            .filter(|(r, _, _)| r.kind == *kind && r.state == WorkState::Failed)
+            .map(|(record, payload, _)| WorkSnapshot {
+                record: record.clone(),
+                payload: payload.clone(),
+            })
+            .collect();
+        let place = |w: &WorkSnapshot| (w.record.updated_at, w.record.id.0);
+        failed.sort_unstable_by_key(|w| std::cmp::Reverse(place(w)));
+        Ok(failed
+            .into_iter()
+            .filter(|w| after.is_none_or(|after| place(w) < (after.failed_at, after.id.0)))
+            .take(limit as usize)
+            .collect())
+    }
+
+    async fn replay_failed_work(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        use sid_core::models::WorkReplay;
+        let now = jiff::Timestamp::now();
+        let mut inner = self.inner.lock().unwrap();
+        Ok(match inner.work.get_mut(&id) {
+            Some((r, _, _)) if r.kind == *kind => {
+                if r.state != WorkState::Failed {
+                    WorkReplay::NotFailed
+                } else if r.expires_at.is_some_and(|e| e <= now) {
+                    WorkReplay::Expired
+                } else {
+                    r.state = WorkState::Pending;
+                    r.max_attempts = r.attempts + 1;
+                    r.not_before = now;
+                    r.updated_at = now;
+                    WorkReplay::Owed
+                }
+            }
+            _ => WorkReplay::Absent,
+        })
+    }
+
     async fn export_work(&self) -> SidResult<Vec<WorkSnapshot>> {
         Ok(self
             .inner
