@@ -1129,6 +1129,25 @@ fn logout_token(
     sid: Option<&str>,
     iat: i64,
 ) -> String {
+    logout_token_until(
+        key,
+        client,
+        typ,
+        sid,
+        iat,
+        jiff::Timestamp::now().as_second() + 120,
+    )
+}
+
+/// [`logout_token`] expiring at `exp`.
+fn logout_token_until(
+    key: &jsonwebtoken::EncodingKey,
+    client: &str,
+    typ: &str,
+    sid: Option<&str>,
+    iat: i64,
+    exp: i64,
+) -> String {
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
     header.typ = Some(typ.into());
     header.kid = Some("issuer-key-1".into());
@@ -1137,7 +1156,7 @@ fn logout_token(
         "sub": "subject-1",
         "aud": client,
         "iat": iat,
-        "exp": jiff::Timestamp::now().as_second() + 120,
+        "exp": exp,
         "jti": random_token(),
         "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
     });
@@ -1212,6 +1231,59 @@ async fn a_back_channel_logout_ends_the_application_session() {
             .unwrap();
         assert_eq!(status(&again), "200");
     }
+}
+
+/// A logout delivered again long after its first attempt: the first token,
+/// signed for two minutes, has expired by then. Presented after its expiry
+/// it is `invalid_request` (Back-Channel Logout 1.0 §2.6 validates the token
+/// as an ID Token, whose `exp` has passed), and the token the issuer signs
+/// for that attempt, naming the same client and issuer session, is answered
+/// 200. Neither touches the ended session's state or another issuer
+/// session, which stays signed in throughout.
+/// Bug prevented: a late retry accepted on an expired token, or refused
+/// although its own token is fresh.
+#[tokio::test]
+async fn a_late_redelivery_needs_its_own_unexpired_token() {
+    let (f, key) = issuing_fixture(memory());
+    let (ended, _) = signed_in(&f, false).await;
+    let mut other_claims = claims();
+    other_claims.sid = "issuer-session-2".into();
+    let (kept, _) = f
+        .sessions
+        .create_session("access".into(), None, other_claims, &connection().binding())
+        .await
+        .unwrap();
+    let post = |token: String| {
+        let f = &f;
+        async move {
+            f.adapter
+                .receive_back_channel_logout(logout_post(&token))
+                .await
+                .unwrap()
+        }
+    };
+    let now = jiff::Timestamp::now().as_second();
+    let sid = Some("issuer-session-1");
+
+    // The first attempt: applied, its answer never reached the issuer.
+    let first = logout_token_until(&key, "ops-web", "logout+jwt", sid, now - 600, now - 480);
+    let applied = logout_token(&key, "ops-web", "logout+jwt", sid, now);
+    assert_eq!(status(&post(applied).await), "200");
+    assert_eq!(
+        session_read(&f, &ended).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+
+    // That attempt's token, eight minutes past its expiry.
+    assert_eq!(status(&post(first).await), "400");
+    // The retry's own token for the same client and issuer session.
+    let retried = logout_token(&key, "ops-web", "logout+jwt", sid, now);
+    assert_eq!(status(&post(retried).await), "200");
+
+    session_read(&f, &kept)
+        .await
+        .expect("another issuer session stays signed in");
+    assert!(f.sessions.get_session(&ended).await.unwrap().is_none());
 }
 
 /// The client is registered with the session required (Back-Channel Logout
