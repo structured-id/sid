@@ -51,6 +51,9 @@ impl MockRp {
 
         let status_text = match status {
             200 => "OK",
+            202 => "Accepted",
+            204 => "No Content",
+            400 => "Bad Request",
             500 => "Internal Server Error",
             503 => "Service Unavailable",
             _ => "Error",
@@ -230,6 +233,50 @@ async fn test_rp_error_is_retried() {
     server.await.unwrap();
     assert!(
         matches!(&outcome, WorkOutcome::Retry(e) if e.contains("503")),
+        "{outcome:?}"
+    );
+}
+
+/// The attempt's outcome when the RP answers the logout with `status`.
+async fn outcome_for(status: u16) -> WorkOutcome {
+    let mock = MockRp::start().await;
+    let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let server = tokio::spawn(async move { mock.accept_and_respond(status).await });
+    let outcome = handler(storage).await.0.handle(&claimed(&delivery())).await;
+    server.await.unwrap();
+    outcome
+}
+
+/// 204 confirms the logout like 200 (Back-Channel Logout 1.0 §2.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_no_content_confirms_the_logout() {
+    let outcome = outcome_for(204).await;
+    assert!(
+        matches!(&outcome, WorkOutcome::Done(Some(r)) if r == "HTTP 204"),
+        "{outcome:?}"
+    );
+}
+
+/// 202 says the RP queued the request, not that the session ended: the
+/// logout stays owed and is tried again.
+/// Bug prevented: every 2xx was recorded as a delivered logout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_accepted_request_is_not_a_delivered_logout() {
+    let outcome = outcome_for(202).await;
+    assert!(
+        matches!(&outcome, WorkOutcome::Retry(e) if e.contains("202")),
+        "{outcome:?}"
+    );
+}
+
+/// 400 is the RP refusing the request (Back-Channel Logout 1.0 §2.8): it is
+/// recorded failed at once, with the refusal, and not tried again.
+/// Bug prevented: a refusal was retried like an outage until attempts ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_refused_request_is_not_retried() {
+    let outcome = outcome_for(400).await;
+    assert!(
+        matches!(&outcome, WorkOutcome::Permanent(e) if e.contains("400")),
         "{outcome:?}"
     );
 }

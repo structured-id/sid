@@ -140,10 +140,17 @@ impl WorkHandler for BackChannelLogoutHandler {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                WorkOutcome::Done(Some(format!("HTTP {}", resp.status().as_u16())))
-            }
-            Ok(resp) => WorkOutcome::Retry(format!("RP answered HTTP {}", resp.status().as_u16())),
+            Ok(resp) => match resp.status().as_u16() {
+                // The RP confirms the logout with 200; 204 is accepted too
+                // (Back-Channel Logout 1.0 §2.8).
+                status @ (200 | 204) => WorkOutcome::Done(Some(format!("HTTP {status}"))),
+                // The RP refuses the request or could not log out (§2.8):
+                // repeating the same logout cannot succeed.
+                400 => WorkOutcome::Permanent("RP refused the logout: HTTP 400".into()),
+                // Any other answer, 202 and other 2xx included, confirms
+                // nothing: the logout is still owed.
+                status => WorkOutcome::Retry(format!("RP answered HTTP {status}")),
+            },
             // The request may have reached the RP; a repeated logout of an
             // ended session is harmless to it.
             Err(e) if e.is_timeout() => WorkOutcome::Ambiguous(format!("RP timed out: {e}")),
