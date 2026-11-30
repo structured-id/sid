@@ -1024,7 +1024,7 @@ impl Served {
             method: "POST".into(),
             uri: format!("{ISSUER}/oauth2/token"),
         };
-        self.oauth.token(&request, None, None, &target).await
+        self.oauth.token(&request, None, None, None, &target).await
     }
 
     /// The authorization code `caller`'s sign-in grants `client_id` for
@@ -1338,7 +1338,7 @@ impl Served {
             method: "POST".into(),
             uri: format!("{ISSUER}/oauth2/token"),
         };
-        self.oauth.token(&request, None, None, &target).await
+        self.oauth.token(&request, None, None, None, &target).await
     }
 
     async fn administrator(&self, password: &[u8]) -> Result<InstallationAdministrator, Failure> {
