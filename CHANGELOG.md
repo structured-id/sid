@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.62](https://github.com/structured-id/sid/compare/v0.2.61...v0.2.62) - 2026-11-30
+
+### Added
+
+- *(oauth)* per-client DPoP policy at the token endpoint ([#888](https://github.com/structured-id/sid/pull/888))
+- *(notify)* deliver with a host's own customizations ([#885](https://github.com/structured-id/sid/pull/885))
+
+### Fixed
+
+- *(oauth)* end the grant when its refresh token is revoked ([#887](https://github.com/structured-id/sid/pull/887))
+- *(token)* fail issuance on a mapping that breaks field ownership ([#886](https://github.com/structured-id/sid/pull/886))
+- *(claim)* keep the claim's result and serve the site summary ([#883](https://github.com/structured-id/sid/pull/883))
+
 ## [0.2.61](https://github.com/structured-id/sid/compare/v0.2.60...v0.2.61) - 2026-11-29
 
 ### Added
