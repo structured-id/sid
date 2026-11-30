@@ -477,6 +477,102 @@ async fn client_credentials_follow_the_clients_policy() {
     }
 }
 
+/// An approved device request of a client under `dpop`: the services and the
+/// device's poll at the token endpoint.
+async fn approved_device(
+    dpop: DpopPolicy,
+) -> (TestServices, impl Fn() -> Request<OAuth2TokenRequest>) {
+    const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+    let profile = test_profile();
+    let mut client = OAuth2Client {
+        dpop,
+        ..test_client()
+    };
+    client.grant_types.push(DEVICE_GRANT.into());
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_client(client.clone())
+            .with_profile(profile.clone()),
+    );
+    let issuer_handle = svc.issuer.handle.to_string();
+    let started = svc
+        .auth
+        .start_device_authorization(Request::new(DeviceAuthorizationRequest {
+            client_id: Some(client.client_id.clone()),
+            scope: Some("openid".to_string()),
+            issuer_handle: issuer_handle.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("device authorization starts")
+        .into_inner();
+    let session = common::authenticated_session(&profile, sid_core::models::AuthLevel::Basic, 0);
+    let bearer = common::stored_session_token(&svc, &profile, session).await;
+    let mut approval = Request::new(SubmitDeviceUserCodeRequest {
+        user_code: started.user_code,
+        approve: true,
+    });
+    approval
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    svc.auth
+        .submit_device_user_code(approval)
+        .await
+        .expect("the user approves");
+    let poll = move || {
+        Request::new(OAuth2TokenRequest {
+            grant_type: DEVICE_GRANT.to_string(),
+            device_code: Some(started.device_code.clone()),
+            client_id: Some(client.client_id.clone()),
+            issuer_handle: issuer_handle.clone(),
+            ..Default::default()
+        })
+    };
+    (svc, poll)
+}
+
+/// A device's poll follows its client's policy like the other grants. Under
+/// a required proof a poll without one is refused and takes nothing, neither
+/// the approved code nor its poll interval: the next poll, with a proof, gets
+/// a token bound to its key. While DPoP is off a poll carrying a proof is
+/// refused, and the next one without it gets Bearer.
+/// Bug prevented: a client that must use DPoP issued a Bearer token through
+/// the device authorization grant, its proof ignored.
+#[tokio::test]
+async fn the_device_grant_follows_the_clients_policy() {
+    let (svc, poll) = approved_device(mode(DpopMode::Required)).await;
+    let err = svc
+        .auth
+        .o_auth2_token(poll())
+        .await
+        .expect_err("a poll without the required proof");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+    let issued = svc
+        .auth
+        .o_auth2_token(with_dpop(poll(), &proof(&token_rpc())))
+        .await
+        .expect("the refused poll took the code or its interval")
+        .into_inner();
+    assert_eq!(issued.token_type, "DPoP");
+    assert_eq!(claims(&issued.access_token)["cnf"]["jkt"], TEST_JKT);
+
+    let (svc, poll) = approved_device(mode(DpopMode::Off)).await;
+    let err = svc
+        .auth
+        .o_auth2_token(with_dpop(poll(), &proof(&token_rpc())))
+        .await
+        .expect_err("a proof while DPoP is off");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+    let issued = svc
+        .auth
+        .o_auth2_token(poll())
+        .await
+        .expect("the refused poll took the code or its interval")
+        .into_inner();
+    assert_eq!(issued.token_type, "Bearer");
+    assert!(claims(&issued.access_token).get("cnf").is_none());
+}
+
 /// A proof for another endpoint is refused with `invalid_dpop_proof`.
 #[tokio::test]
 async fn invalid_proof_is_reported_as_invalid_dpop_proof() {

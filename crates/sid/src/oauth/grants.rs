@@ -350,7 +350,7 @@ impl OAuth {
             "urn:ietf:params:oauth:grant-type:token-exchange" => {
                 self.token_exchange(req, &client()?, client_ip).await
             }
-            DEVICE_CODE_GRANT => self.device_code(req, &client()?).await,
+            DEVICE_CODE_GRANT => self.device_code(req, &client()?, proof, proof_target).await,
             _ => Err(OAuthError::token(
                 TokenError::UnsupportedGrantType,
                 "unsupported grant_type",
@@ -652,11 +652,15 @@ impl OAuth {
 
     /// The device_code grant (RFC 8628 §3.4): a device's poll, answered with
     /// tokens once, after the user approved, or with the state of the request
-    /// as an RFC 8628 §3.5 error.
+    /// as an RFC 8628 §3.5 error. Every poll goes by the client's DPoP policy
+    /// before it is counted or redeems anything, and the tokens are bound to
+    /// the key of the poll that gets them.
     async fn device_code(
         &self,
         req: &OAuth2TokenRequest,
         auth: &ClientAuthentication,
+        proof: Option<&str>,
+        proof_target: &RequestTarget,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
         let raw_code = req
             .device_code
@@ -670,6 +674,9 @@ impl OAuth {
                 "the client may not use the device authorization grant",
             ));
         }
+        let dpop_binding = self
+            .validate_dpop_proof(&client.dpop, proof, proof_target)
+            .await?;
         let code_hash = device_auth::hash_device_code(raw_code);
         let unknown = || OAuthError::token(TokenError::InvalidGrant, "unknown device code");
         let code = self
@@ -788,7 +795,7 @@ impl OAuth {
                 &target,
                 &session.scopes,
                 None,
-                None,
+                dpop_binding.as_ref(),
                 None,
                 Some(IdTokenSource { presentation: None }),
             )
