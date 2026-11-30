@@ -1920,7 +1920,7 @@ impl TestServices {
             jwt.clone(),
             revocation_cache.clone(),
             cascade_service,
-            test_key_manager(),
+            auth.clone(),
         );
         let flow_config =
             FlowConfigServiceImpl::new(storage.clone(), jwt.clone(), revocation_cache.clone());

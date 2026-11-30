@@ -1352,6 +1352,29 @@ impl StorageBackend for SqliteBackend {
         self.export_directory_sources_impl().await
     }
 
+    async fn set_directory_rights(
+        &self,
+        connector: sid_core::models::ProvisioningConnectorId,
+        revision: i64,
+        rights: sid_core::models::DirectoryRights,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.connector_set_directory_rights(connector, revision, rights, ctx)
+            .await
+    }
+
+    async fn manage_directory_user(
+        &self,
+        connector: sid_core::models::ProvisioningConnectorId,
+        revision: i64,
+        resource: sid_core::models::DirectoryUserId,
+        rights: sid_core::models::DirectoryRights,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::ManagementOutcome> {
+        self.connector_manage_directory_user(connector, revision, resource, rights, ctx)
+            .await
+    }
+
     async fn write_directory_group(
         &self,
         write: &sid_core::models::DirectoryGroupWrite,
@@ -1765,6 +1788,10 @@ impl StorageBackend for SqliteBackend {
         self.count_profiles_impl().await
     }
 
+    async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        self.site_counts_impl(now).await
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,
@@ -1946,14 +1973,24 @@ impl StorageBackend for SqliteBackend {
         self.import_login_policy_epoch_impl(epoch, ctx).await
     }
 
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        self.administrative_work_impl().await
+    }
+
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: sid_core::models::ProfileId,
-        audit: MutationContext,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::ProfileId> {
+        self.prepare_administrative_work_impl(candidate, ctx).await
+    }
+
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
+        ctx: MutationContext,
     ) -> SidResult<bool> {
-        self.claim_first_admin_impl(claim_sealed, profile, audit)
-            .await
+        self.import_administrative_work_impl(work, ctx).await
     }
 
     async fn service_binding(
@@ -2172,6 +2209,13 @@ impl StorageBackend for SqliteBackend {
         profile_id: sid_core::models::ProfileId,
     ) -> SidResult<Vec<sid_core::models::Group>> {
         self.list_groups_for_profile_impl(profile_id).await
+    }
+
+    async fn list_group_assignments(
+        &self,
+        of: sid_core::models::AssignmentsOf,
+    ) -> SidResult<Vec<sid_core::models::GroupAssignment>> {
+        self.list_group_assignments_impl(of).await
     }
 
     async fn create_role_assignment(

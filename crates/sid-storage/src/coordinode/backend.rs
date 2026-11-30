@@ -592,6 +592,28 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::export_directory_sources(self).await
     }
 
+    async fn set_directory_rights(
+        &self,
+        connector: sid_core::models::ProvisioningConnectorId,
+        revision: i64,
+        rights: sid_core::models::DirectoryRights,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::set_directory_rights(self, connector, revision, rights, ctx).await
+    }
+
+    async fn manage_directory_user(
+        &self,
+        connector: sid_core::models::ProvisioningConnectorId,
+        revision: i64,
+        resource: sid_core::models::DirectoryUserId,
+        rights: sid_core::models::DirectoryRights,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::ManagementOutcome> {
+        CoordinodeBackend::manage_directory_user(self, connector, revision, resource, rights, ctx)
+            .await
+    }
+
     async fn write_directory_group(
         &self,
         write: &DirectoryGroupWrite,
@@ -1130,6 +1152,10 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::count_profiles(self).await
     }
 
+    async fn site_counts(&self, now: Timestamp) -> Result<sid_core::models::SiteCounts> {
+        CoordinodeBackend::site_counts(self, now).await
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,
@@ -1292,13 +1318,24 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::import_login_policy_epoch(self, epoch, ctx).await
     }
 
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>> {
+        CoordinodeBackend::administrative_work(self).await
+    }
+
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> Result<ProfileId> {
+        CoordinodeBackend::prepare_administrative_work(self, candidate, ctx).await
+    }
+
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
         ctx: MutationContext,
     ) -> Result<bool> {
-        CoordinodeBackend::claim_first_admin(self, claim_sealed, profile, ctx).await
+        CoordinodeBackend::import_administrative_work(self, work, ctx).await
     }
 
     async fn instance_organization(&self) -> Result<Option<sid_core::models::Organization>> {
@@ -1492,6 +1529,13 @@ impl StorageBackend for CoordinodeBackend {
 
     async fn list_groups_for_profile(&self, profile_id: ProfileId) -> Result<Vec<Group>> {
         CoordinodeBackend::list_groups_for_profile(self, profile_id).await
+    }
+
+    async fn list_group_assignments(
+        &self,
+        of: sid_core::models::AssignmentsOf,
+    ) -> Result<Vec<sid_core::models::GroupAssignment>> {
+        CoordinodeBackend::list_group_assignments(self, of).await
     }
 
     // === ROLE ASSIGNMENTS ===

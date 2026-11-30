@@ -63,6 +63,8 @@ pub struct MockStorageInner {
     instance_secrets: HashMap<sid_core::models::InstanceSecret, Vec<u8>>,
     /// The installation was recorded centrally managed.
     centrally_managed: bool,
+    /// The result of the installation's claim.
+    administrative_work: Option<sid_core::models::AdministrativeWork>,
     enrollment_policy: Option<sid_core::models::EnrollmentPolicy>,
     enrollment_policy_revision: u64,
     invites: Vec<sid_core::models::Invite>,
@@ -113,6 +115,8 @@ pub struct MockStorageInner {
     role_reads_fail: bool,
     /// Reading a session by id fails as a storage fault would.
     session_reads_fail: bool,
+    /// Reading the site counts fails.
+    site_counts_fail: bool,
     /// Listing a profile's principals fails as a storage fault would.
     principal_reads_fail: bool,
     /// Reading a magic link session fails as a storage fault would.
@@ -578,6 +582,12 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn fail_session_reads(&self) {
         self.inner.lock().unwrap().session_reads_fail = true;
+    }
+
+    /// From now on, reading the site counts fails.
+    #[allow(dead_code)]
+    pub fn fail_site_counts(&self) {
+        self.inner.lock().unwrap().site_counts_fail = true;
     }
 
     /// Stored role assignments that satisfy `keep`.
@@ -2881,9 +2891,17 @@ impl StorageBackend for MockStorage {
         }
         if let Some(ref claim) = registration.instance_claim {
             let key = sid_core::models::InstanceSecret::AdminClaim;
+            // The claim enrolls the account the installation prepared and no
+            // other.
+            let prepared = sid_core::models::AdministrativeWork {
+                profile: registration.profile.id,
+                claimed: false,
+            };
             let open = inner.instance_secrets.get(&key) == Some(claim)
                 && !inner.centrally_managed
-                && inner.administrators().is_empty();
+                && inner.administrators().is_empty()
+                && inner.administrative_work == Some(prepared)
+                && inner.profiles.contains_key(&prepared.profile);
             if !open {
                 return Err(sid_core::Error::InvalidState(
                     "the installation has no open administrator claim".into(),
@@ -2891,6 +2909,10 @@ impl StorageBackend for MockStorage {
             }
             inner.instance_secrets.remove(&key);
             inner.grant_administrator(registration.profile.id);
+            inner.administrative_work = Some(sid_core::models::AdministrativeWork {
+                claimed: true,
+                ..prepared
+            });
         }
         let profile = &registration.profile;
         if let Some(ref username) = profile.username {
@@ -2978,6 +3000,27 @@ impl StorageBackend for MockStorage {
 
     async fn export_directory_sources(&self) -> SidResult<Vec<sid_core::models::DirectorySource>> {
         unimplemented!("directory sources are exercised by the storage conformance suite")
+    }
+
+    async fn set_directory_rights(
+        &self,
+        _: sid_core::models::ProvisioningConnectorId,
+        _: i64,
+        _: sid_core::models::DirectoryRights,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("directory management is exercised by the storage conformance suite")
+    }
+
+    async fn manage_directory_user(
+        &self,
+        _: sid_core::models::ProvisioningConnectorId,
+        _: i64,
+        _: sid_core::models::DirectoryUserId,
+        _: sid_core::models::DirectoryRights,
+        _: MutationContext,
+    ) -> SidResult<sid_core::models::ManagementOutcome> {
+        unimplemented!("directory management is exercised by the storage conformance suite")
     }
 
     async fn write_directory_group(
@@ -4238,6 +4281,27 @@ impl StorageBackend for MockStorage {
         Ok(inner.profiles.len() as u64)
     }
 
+    async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        let inner = self.inner.lock().unwrap();
+        if inner.site_counts_fail {
+            return Err(sid_core::Error::Storage("counts unreadable".into()));
+        }
+        Ok(sid_core::models::SiteCounts {
+            profiles: inner.profiles.len() as u64,
+            external_profiles: inner
+                .profiles
+                .values()
+                .filter(|p| p.profile_type == sid_core::models::ProfileType::Federated)
+                .count() as u64,
+            sessions: inner
+                .sessions
+                .values()
+                .filter(|s| s.expires_at > now)
+                .count() as u64,
+            applications: inner.applications.len() as u64,
+        })
+    }
+
     /// The unfiltered directory, in the trait's order. Filters are matched by
     /// the real engines only (storage conformance, the SCIM HTTP tests): a
     /// second copy of their semantics here would drift from them.
@@ -4275,8 +4339,10 @@ impl StorageBackend for MockStorage {
                 )),
                 // And no source correlations either.
                 external_id: None,
+                active: profile.status.is_in_use(),
                 principals: self.get_principals_by_profile(profile.id).await?,
                 emails: self.list_profile_emails(profile.id).await?,
+                phones: self.list_profile_phones(profile.id).await?,
                 metadata: self.list_profile_metadata(profile.id).await?,
                 profile,
             });
@@ -4468,31 +4534,46 @@ impl StorageBackend for MockStorage {
         Ok(())
     }
 
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        Ok(self.inner.lock().unwrap().administrative_work)
+    }
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
+        candidate: &Profile,
+        _ctx: MutationContext,
+    ) -> SidResult<ProfileId> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(held) = inner.administrative_work {
+            return Ok(held.profile);
+        }
+        if inner.centrally_managed {
+            return Err(sid_core::Error::InvalidState(
+                "a centrally managed installation prepares no administrative account".into(),
+            ));
+        }
+        inner.profiles.insert(candidate.id, candidate.clone());
+        inner.administrative_work = Some(sid_core::models::AdministrativeWork {
+            profile: candidate.id,
+            claimed: false,
+        });
+        Ok(candidate.id)
+    }
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
         _ctx: MutationContext,
     ) -> SidResult<bool> {
         let mut inner = self.inner.lock().unwrap();
-        let claim = sid_core::models::InstanceSecret::AdminClaim;
-        if inner.centrally_managed
-            || inner.instance_secrets.get(&claim).map(Vec::as_slice) != Some(claim_sealed)
-        {
-            return Ok(false);
+        match inner.administrative_work {
+            Some(held) if held == work => Ok(false),
+            Some(held) if held.profile != work.profile || held.claimed => Err(
+                sid_core::Error::Conflict("the installation records another claim".into()),
+            ),
+            _ => {
+                inner.administrative_work = Some(work);
+                Ok(true)
+            }
         }
-        if !inner.administrators().is_empty() {
-            // A claim left beside an administrator grants nothing: drop it.
-            inner.instance_secrets.remove(&claim);
-            return Ok(false);
-        }
-        // The engines roll the removal back when the profile is not stored.
-        if !inner.profiles.contains_key(&profile) {
-            return Ok(false);
-        }
-        inner.instance_secrets.remove(&claim);
-        inner.grant_administrator(profile);
-        Ok(true)
     }
     async fn service_binding(
         &self,
@@ -4936,6 +5017,13 @@ impl StorageBackend for MockStorage {
         Ok(vec![])
     }
     async fn list_groups_for_profile(&self, _p: ProfileId) -> SidResult<Vec<Group>> {
+        Ok(vec![])
+    }
+
+    async fn list_group_assignments(
+        &self,
+        _of: sid_core::models::AssignmentsOf,
+    ) -> SidResult<Vec<sid_core::models::GroupAssignment>> {
         Ok(vec![])
     }
 
