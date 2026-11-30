@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.63](https://github.com/structured-id/sid/compare/v0.2.62...v0.2.63) - 2026-11-30
+
+### Fixed
+
+- *(logout)* record only confirmed logouts, keep and replay failed ones ([#889](https://github.com/structured-id/sid/pull/889))
+
+### Other
+
+- *(recipes)* walk consent denial, reload and a second tab ([#891](https://github.com/structured-id/sid/pull/891))
+
 ## [0.2.62](https://github.com/structured-id/sid/compare/v0.2.61...v0.2.62) - 2026-11-30
 
 ### Added
