@@ -201,13 +201,16 @@ impl GrantHost for ProfileGrant<'_> {
             } else {
                 Vec::new()
             };
+            // A configuration that breaks field ownership fails the grant:
+            // no token is issued without, or with only part of, what the
+            // application's mappings say.
             let resolved = sid_authn::claim_mapping::resolve_claims(
                 &client.claim_mappings,
-                profile,
                 &metadata,
                 scopes,
                 &disclosed,
-            );
+            )
+            .map_err(|e| internal("token claims", e))?;
             (!resolved.is_empty()).then_some(resolved)
         };
         let sub = self.oauth.subject_for(issuer, profile.id, client).await?;

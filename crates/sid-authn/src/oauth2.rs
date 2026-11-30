@@ -471,15 +471,15 @@ impl OAuth2Server {
     ///
     /// The access token is for `target` alone: its `aud` is the resource
     /// indicator and its scope the part of `scopes` the target grants
-    /// (RFC 8707, auth/oauth-resource-model.md). `scopes` are the client's
+    /// (RFC 8707), computed here from the target. `scopes` are the client's
     /// granted scopes; `openid` among them adds an ID token for the client.
     /// The refresh token keeps `scopes` and the target.
     ///
     /// When `dpop_binding` is provided, the access token includes `cnf.jkt`
     /// and `token_type` is "DPoP" instead of "Bearer" (RFC 9449).
     ///
-    /// When `custom_claims` is provided, they are merged into the access token
-    /// JWT payload (AUTH-017: static claim mapping).
+    /// When `custom_claims` is provided, they are added to the access token
+    /// alone.
     ///
     /// The tokens belong to the session's account, whatever its type, with
     /// its `roles`. An ID token needs `id_token`, the account's Profile and
@@ -496,10 +496,46 @@ impl OAuth2Server {
         scopes: &[String],
         nonce: Option<&str>,
         dpop_binding: Option<&DPopBinding>,
-        custom_claims: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        custom_claims: Option<&crate::claim_mapping::AddedClaims>,
         id_token: Option<IdTokenSource<'_>>,
     ) -> SidResult<(TokenResponse, RefreshToken<O>)> {
-        let token_scopes = target.granted_scopes(scopes);
+        self.issue_tokens_for(
+            issuer,
+            sub,
+            roles,
+            session,
+            client,
+            target,
+            scopes,
+            &target.granted_scopes(scopes),
+            nonce,
+            dpop_binding,
+            custom_claims,
+            id_token,
+        )
+    }
+
+    /// [`Self::issue_tokens`] with the access token's scopes already
+    /// computed: `token_scopes` is `target.granted_scopes(scopes)`, which a
+    /// grant of this crate computes once and also resolves the added
+    /// attributes by. Not offered outside the crate: a caller there gives
+    /// the grant's scopes and the target bounds them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn issue_tokens_for<O: Clone>(
+        &self,
+        issuer: &IssuerSigner,
+        sub: &str,
+        roles: &[String],
+        session: &Session<O>,
+        client: &OAuth2Client,
+        target: &crate::target::Target,
+        scopes: &[String],
+        token_scopes: &[String],
+        nonce: Option<&str>,
+        dpop_binding: Option<&DPopBinding>,
+        custom_claims: Option<&crate::claim_mapping::AddedClaims>,
+        id_token: Option<IdTokenSource<'_>>,
+    ) -> SidResult<(TokenResponse, RefreshToken<O>)> {
         let access_token = self.jwt.access_token_signed_by(
             issuer,
             crate::jwt::TokenAudience::Resource {
@@ -511,7 +547,7 @@ impl OAuth2Server {
             None,
             roles,
             session,
-            &token_scopes,
+            token_scopes,
             dpop_binding,
             custom_claims,
         )?;

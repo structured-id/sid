@@ -2181,6 +2181,121 @@ async fn applications_resources_and_access_survive_migration() {
 }
 
 /// A client role of `app`, as an administrator registers one.
+/// A snapshot writes applications' claim mappings, so it is held to the same
+/// field ownership as issuance: one whose application maps to a field the
+/// issuer owns, gives a destination two producers, reads an unknown source
+/// or fabricates a holder's standard claim is refused whole, and nothing of
+/// it reaches the target. Mappings that satisfy the contract move with it.
+/// Bug prevented: an import stored mappings that every later issuance of the
+/// application would have to skip or fail on.
+#[tokio::test]
+async fn a_snapshot_with_mappings_that_break_field_ownership_is_refused() {
+    use sid_core::models::claim_mapping::ClaimMapping;
+    use sid_core::models::{
+        Application, ApplicationId, IssuerAuthority, IssuerHandle, IssuerId, OidcIssuer,
+        Organization, ProjectId,
+    };
+
+    let org = Organization::implicit_community("sid.example.com");
+    let handle = IssuerHandle::generate();
+    let now = now_in(jiff::Unit::Millisecond);
+    let issuer = OidcIssuer {
+        id: IssuerId::generate(),
+        canonical_url: format!("https://sid.example.com/i/{handle}"),
+        handle,
+        authority: IssuerAuthority::Local,
+        recipient_org: org.id,
+        created_at: now,
+    };
+    let source = SqliteBackend::new_in_memory().await.unwrap();
+    provision_issuer(&source, &org, &issuer).await;
+    let web_app = Application {
+        id: ApplicationId::generate(),
+        project_id: ProjectId::SYSTEM,
+        name: "Web".into(),
+        system: None,
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let mapping = |source: &str, target: &str| ClaimMapping {
+        source: source.to_string(),
+        target: target.to_string(),
+        transform: None,
+        condition: None,
+    };
+    let mut web = client_for(&web_app);
+    web.org_id = Some(org.id);
+    web.claim_mappings = vec![
+        mapping("literal(acme)", "org_name"),
+        mapping("profile.email", "email"),
+    ];
+    source
+        .create_application(
+            &web_app,
+            Some(&web),
+            None,
+            AuditEntry::system("test", "app").into(),
+        )
+        .await
+        .unwrap();
+    let valid = export(&source).await.expect("valid mappings export");
+
+    for broken in [
+        vec![mapping("literal(attacker)", "sub")],
+        vec![
+            mapping("literal(acme)", "org_name"),
+            mapping("literal(other)", "org_name"),
+        ],
+        vec![mapping("profile.roles", "roles_text")],
+        vec![mapping("literal(true)", "email_verified")],
+        vec![mapping(
+            "literal(forged)",
+            "https://structured.id/claims/binding-presentation",
+        )],
+        vec![ClaimMapping {
+            transform: Some(sid_core::models::claim_mapping::ClaimTransform::Uppercase),
+            ..mapping("profile.display_name", "name")
+        }],
+    ] {
+        let mut snapshot = valid.clone();
+        snapshot
+            .oauth2_clients
+            .iter_mut()
+            .find(|client| client.client_id == web.client_id)
+            .expect("the application's client")
+            .claim_mappings = broken.clone();
+        let target = uninitialized().await;
+        let refused = import(&target, &snapshot).await;
+        assert!(
+            matches!(&refused, Err(SnapshotError::Invalid(why)) if why.contains(&web.client_id)),
+            "{broken:?}: {refused:?}"
+        );
+        assert!(
+            target
+                .get_oauth2_client(&web.client_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing of a refused snapshot is written"
+        );
+    }
+
+    let target = uninitialized().await;
+    import(&target, &valid)
+        .await
+        .expect("valid mappings import");
+    assert_eq!(
+        target
+            .get_oauth2_client(&web.client_id)
+            .await
+            .unwrap()
+            .expect("the application's client")
+            .claim_mappings,
+        web.claim_mappings
+    );
+}
+
 fn client_for(app: &sid_core::models::Application) -> sid_core::models::OAuth2Client {
     use sid_core::models::*;
     OAuth2Client {
