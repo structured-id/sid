@@ -108,7 +108,6 @@ fn installation(storage: Arc<dyn StorageBackend>, pool: sqlx::PgPool) -> Install
         maintenance,
     } = CeWork::assemble(CeWorkParts {
         storage: storage.clone(),
-        organization: sid_core::models::OrgId::generate(),
         issuers: Arc::new(sid_authn::issuer::IssuerRegistry::new(
             storage.clone(),
             keys.clone(),

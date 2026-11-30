@@ -32,6 +32,8 @@ pub(super) enum Settled {
     Ambiguous,
     /// Failed with no attempt left, or permanently: the dead-letter outcome.
     Failed,
+    /// No longer owed: its target was removed since.
+    Cancelled,
     /// Another worker holds the work now; this outcome was refused.
     Reclaimed,
     /// Recording the outcome failed; the lease runs out and the work is retried.
@@ -43,11 +45,12 @@ pub(super) enum Settled {
 }
 
 impl Settled {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Completed,
         Self::Retried,
         Self::Ambiguous,
         Self::Failed,
+        Self::Cancelled,
         Self::Reclaimed,
         Self::Unrecorded,
         Self::Abandoned,
@@ -59,6 +62,7 @@ impl Settled {
             Self::Retried => "retried",
             Self::Ambiguous => "ambiguous",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
             Self::Reclaimed => "reclaimed",
             Self::Unrecorded => "unrecorded",
             Self::Abandoned => "abandoned",

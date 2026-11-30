@@ -18,10 +18,10 @@ use jiff::Timestamp;
 use sid_core::models::session::{Elevation, SECOND_FACTOR_SCOPE};
 use sid_core::models::{
     AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken, BrowserSecretHash,
-    GrantAuthentication, MutationContext, NativeExchange, NativeGeneration, NativeGenerationState,
-    NativePresented, NativeRotation, NativeRotationOutcome, ProfileId, RefreshToken,
-    RevocationReason, Session, SessionAuthentication, SessionEnd, SessionGrants, SessionId,
-    SignInProof, StoredNativeGeneration,
+    GrantAuthentication, IssuedSubject, MutationContext, NativeExchange, NativeGeneration,
+    NativeGenerationState, NativePresented, NativeRotation, NativeRotationOutcome, ProfileId,
+    RefreshToken, RevocationReason, Session, SessionAuthentication, SessionEnd, SessionGrants,
+    SessionId, SignInProof, StoredNativeGeneration,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use uuid::Uuid;
@@ -42,7 +42,8 @@ const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS cl
     s.policy_grace AS policy_grace, s.grace_deadline AS grace_deadline,
     s.created_at AS created_at, s.expires_at AS expires_at,
     s.last_activity_at AS last_activity_at, s.browser_secret_hash AS browser_secret_hash,
-    s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by";
+    s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by,
+    s.issuer_id AS issuer_id, s.issued_sub AS issued_sub";
 
 const TOKEN: &str = "t.id AS id, t.token_hash AS token_hash, t.session_id AS session_id,
     t.profile_id AS profile_id, t.client_id AS client_id, t.scopes AS scopes,
@@ -197,7 +198,23 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
             .map(BrowserCsrfToken::try_from)
             .transpose()?,
         authenticated_by: get_opt_id(row, "authenticated_by")?,
+        issued: issued(row)?,
     })
+}
+
+/// The issuer and subject a session's tokens carried: stored together or not
+/// at all.
+fn issued(row: &Row) -> SidResult<Option<IssuedSubject>> {
+    match (
+        get_opt_id(row, "issuer_id")?,
+        get_opt_uuid(row, "issued_sub")?,
+    ) {
+        (Some(issuer_id), Some(sub)) => Ok(Some(IssuedSubject { issuer_id, sub })),
+        (None, None) => Ok(None),
+        _ => Err(SidError::Storage(
+            "a session's issuer and issued subject must be stored together".into(),
+        )),
+    }
 }
 
 /// Store a new session in `tx`; an existing id is `Conflict`.
@@ -206,7 +223,21 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
     if get(tx, session.id)?.is_some() {
         return Err(SidError::Conflict("session already exists".into()));
     }
+    // Tokens naming a subject go to a client: the SQL engines check the same.
+    if session.issued.is_some() && session.client_id.is_none() {
+        return Err(SidError::Validation(
+            "a session with an issued subject belongs to a client".into(),
+        ));
+    }
     let params = Params::default()
+        .with(
+            "issuer_id",
+            opt_uuid(session.issued.as_ref().map(|i| i.issuer_id.as_uuid())),
+        )
+        .with(
+            "issued_sub",
+            opt_uuid(session.issued.as_ref().map(|i| &i.sub)),
+        )
         .with("id", session_value(session.id))
         .with("profile_id", profile_value(session.profile_id))
         .with("client_id", opt_text(session.client_id.as_deref()))
@@ -252,7 +283,8 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             policy_grace: $policy_grace, grace_deadline: $grace_deadline,
             created_at: $created_at, expires_at: $expires_at,
             last_activity_at: $last_activity_at, browser_secret_hash: $browser_secret_hash,
-            browser_csrf: $browser_csrf, authenticated_by: $authenticated_by})",
+            browser_csrf: $browser_csrf, authenticated_by: $authenticated_by,
+            issuer_id: $issuer_id, issued_sub: $issued_sub})",
         elevation_params(params, session.elevation),
     )?;
     Ok(())
@@ -314,6 +346,44 @@ fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Sess
     Ok(ended)
 }
 
+/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// tried as often as its client is set to when the session ends: each
+/// distinct client of the sessions owing a logout is read once in `tx`, and
+/// nothing is read when none owes one. A failed read fails the end; it is
+/// never taken for the default.
+fn owe_ends(
+    tx: &Statements<'_>,
+    end: &SessionEnd,
+    ended: &[Session],
+    work: &mut Vec<sid_core::models::NewWork>,
+) -> SidResult<()> {
+    let mut clients: Vec<&str> = ended
+        .iter()
+        .filter(|session| session.issued.is_some())
+        .filter_map(|session| session.client_id.as_deref())
+        .collect();
+    clients.sort_unstable();
+    clients.dedup();
+    let mut retries = sid_core::models::LogoutRetriesByClient::new();
+    for client in clients {
+        let rows = tx.run(
+            "MATCH (c:SidClient) WHERE c.client_id = $id
+             RETURN c.backchannel_logout_retries AS retries",
+            Params::default().with("id", Value::String(client.to_owned())),
+        )?;
+        if let Some(row) = rows.first() {
+            retries.insert(
+                client.to_owned(),
+                super::registry::logout_retries(get_int(row, "retries")?)?,
+            );
+        }
+    }
+    for session in ended {
+        work.extend(end.owed_by(session, &retries));
+    }
+    Ok(())
+}
+
 /// End every session of `profile`, adding what each owes under `end` to
 /// `ctx`; returns them.
 pub(super) fn end_profile_sessions(
@@ -329,8 +399,8 @@ pub(super) fn end_profile_sessions(
             "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
             Params::default().with("id", session_value(ended.id)),
         )?;
-        ctx.work.extend(end.owed_by(ended));
     }
+    owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
 }
 
@@ -347,12 +417,11 @@ pub(super) fn end_browser_sessions(
     )?;
     // Each browser session with the application sessions it signed in:
     // access derived from the formerly shared secret ends too.
+    let mut ended = Vec::new();
     for browser in rows.iter().map(session).collect::<SidResult<Vec<_>>>()? {
-        for ended in end_with_dependents(tx, browser.id)? {
-            ctx.work.extend(end.owed_by(&ended));
-        }
+        ended.extend(end_with_dependents(tx, browser.id)?);
     }
-    Ok(())
+    owe_ends(tx, end, &ended, &mut ctx.work)
 }
 
 /// Delete everything a deleted profile's sessions held, owing nothing: the
@@ -468,9 +537,7 @@ fn create_limited(
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
-        for ended in &ended {
-            ctx.work.extend(end.owed_by(ended));
-        }
+        owe_ends(tx, end, &ended, &mut ctx.work)?;
     }
     let mut evicted = Vec::new();
     // A pending second-factor context takes no place, so it evicts nothing.
@@ -488,12 +555,12 @@ fn create_limited(
         // evicted, so the excess bottoms out at zero by definition.
         let excess = (counted.len() + 1).saturating_sub(max_sessions as usize);
         let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+        let mut ended = Vec::new();
         for oldest in counted.into_iter().take(excess) {
-            for ended in end_with_dependents(tx, oldest.id)? {
-                ctx.work.extend(end.owed_by(&ended));
-                evicted.push(ended.id);
-            }
+            ended.extend(end_with_dependents(tx, oldest.id)?);
         }
+        owe_ends(tx, &end, &ended, &mut ctx.work)?;
+        evicted.extend(ended.iter().map(|ended| ended.id));
     }
     insert(tx, session)?;
     Ok(evicted)
@@ -846,9 +913,7 @@ impl CoordinodeBackend {
         self.transaction(move |tx| {
             let mut ctx = ctx.clone();
             let ended = end_with_dependents(tx, id)?;
-            for session in &ended {
-                ctx.work.extend(end.owed_by(session));
-            }
+            owe_ends(tx, &end, &ended, &mut ctx.work)?;
             finalize(tx, &format!("session:{id}"), ctx)?;
             Ok(Decision::Commit(ended.into_iter().map(|s| s.id).collect()))
         })

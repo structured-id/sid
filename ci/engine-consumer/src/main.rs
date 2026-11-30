@@ -286,6 +286,10 @@ enum Proof {
 struct Client {
     provers: BTreeMap<usize, ZkppProver>,
     operations: BTreeMap<uuid::Uuid, [u8; 32]>,
+    /// Those of them started with the installation's claim: they install
+    /// the first password of the account the installation prepared, so no
+    /// new account's enrollment is admitted for them.
+    claiming: std::collections::BTreeSet<uuid::Uuid>,
 }
 
 impl Client {
@@ -481,7 +485,7 @@ impl Served {
                 storage.clone(),
                 installation.key_manager.clone(),
             ),
-            admin: Admin::new(storage.clone(), cascade, installation.key_manager.clone()),
+            admin: Admin::new(storage.clone(), cascade),
             authorization: installation.authorization(sid_authz::cedar::CedarService::new()),
             registration: Registration::new(
                 storage,
@@ -529,10 +533,13 @@ impl Served {
             .await?;
         let context = start.history.ok_or("the start names its operation")?;
         let operation = sid_authn::password_operation::operation_id(context.operation_id.as_ref())?;
-        client.operations.insert(
-            uuid::Uuid::from_bytes(*operation.as_bytes()),
-            array32(&context.owner_domain, "owner domain")?,
-        );
+        let operation = uuid::Uuid::from_bytes(*operation.as_bytes());
+        client
+            .operations
+            .insert(operation, array32(&context.owner_domain, "owner domain")?);
+        if claim.is_some() {
+            client.claiming.insert(operation);
+        }
         let proof = match proof {
             Proof::Made => Some(
                 self.proof(client, &context, password, started.blind(), &request)
@@ -1017,7 +1024,7 @@ impl Served {
             method: "POST".into(),
             uri: format!("{ISSUER}/oauth2/token"),
         };
-        self.oauth.token(&request, None, None, &target).await
+        self.oauth.token(&request, None, None, None, &target).await
     }
 
     /// The authorization code `caller`'s sign-in grants `client_id` for
@@ -1331,7 +1338,7 @@ impl Served {
             method: "POST".into(),
             uri: format!("{ISSUER}/oauth2/token"),
         };
-        self.oauth.token(&request, None, None, &target).await
+        self.oauth.token(&request, None, None, None, &target).await
     }
 
     async fn administrator(&self, password: &[u8]) -> Result<InstallationAdministrator, Failure> {
@@ -1468,7 +1475,6 @@ fn engine(
         maintenance,
     } = CeWork::assemble(CeWorkParts {
         storage: storage.clone(),
-        organization: installation.organization.id,
         issuers: installation.issuers.clone(),
         revocation: installation.revocation_cache.clone(),
         event_bus: Arc::new(sid_plugin::event_bus::InProcessEventBus::new()),
@@ -1561,8 +1567,9 @@ fn is_admission(
 
 /// The installation's CE work (every kind but the host's own) as it stands:
 /// the kinds of the completed pieces, and the operations whose enrollment
-/// admission is scheduled (pending, not yet due). Refused when any other
-/// piece ended, or is owed, otherwise than completed.
+/// admission is scheduled (pending, not yet due). A logout owed to a client
+/// without a logout endpoint ends cancelled. Refused when any other piece
+/// ended, or is owed, otherwise than completed.
 async fn ce_work_settled(
     storage: &dyn StorageBackend,
     operations: &BTreeMap<uuid::Uuid, [u8; 32]>,
@@ -1589,6 +1596,12 @@ async fn ce_work_settled(
                 scheduled.insert(record.id.0);
             }
             WorkState::Pending if owed_to_account_pages(&work) => {}
+            // The host's clients register no back-channel logout endpoint:
+            // their ended sessions' logouts are cancelled, never recorded
+            // as delivered.
+            WorkState::Cancelled
+                if record.kind.as_str() == sid_core::models::LOGOUT_DELIVERY_KIND
+                    && record.last_error.as_deref() == Some("no back-channel logout endpoint") => {}
             state => {
                 return Err(format!(
                     "CE work {} ({}) stands {state:?}: {:?}",
@@ -2600,15 +2613,22 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
             "the CE handlers complete every piece of CE work the installation owes: {completed:?}"
         ),
     )?;
-    // Each registration operation's enrollment admission settles once the
-    // operation can no longer commit; until then it is scheduled, and it
-    // travels with the installation.
+    // Each new account's registration has an enrollment admission, settled
+    // once the operation can no longer commit; until then it is scheduled,
+    // and it travels with the installation. The claim's registrations admit
+    // no new account.
     check(
-        client.operations.len() == 4 && scheduled.iter().eq(client.operations.keys()),
+        client.operations.len() == 4
+            && client.claiming.len() == 2
+            && scheduled.iter().eq(client
+                .operations
+                .keys()
+                .filter(|operation| !client.claiming.contains(operation))),
         &format!(
-            "each registration operation leaves exactly its enrollment admission scheduled \
-             ({} operations, {} scheduled)",
+            "each new account's registration leaves exactly its enrollment admission scheduled \
+             ({} operations, {} of the claim, {} scheduled)",
             client.operations.len(),
+            client.claiming.len(),
             scheduled.len()
         ),
     )?;

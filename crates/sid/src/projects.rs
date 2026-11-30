@@ -629,6 +629,11 @@ impl Projects {
         }
         dcr::validate_post_logout_redirect_uris(&settings.post_logout_redirect_uris, app_type)
             .map_err(|e| invalid_field("client.post_logout_redirect_uris", e.to_string()))?;
+        let (dpop_mode, dpop_proof_max_age) = issuer_dpop(
+            settings.dpop,
+            "client.dpop.mode",
+            "client.dpop.proof_max_age_seconds",
+        )?;
         let client_secret = (!public && jwks.is_none()).then(generate_client_secret);
         let secret_hash = client_secret
             .as_ref()
@@ -689,7 +694,15 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
+            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
             post_logout_redirect_uris: settings.post_logout_redirect_uris,
+            // The issuer's settings as the administrator gave them; the
+            // client itself declared nothing.
+            dpop: model::DpopPolicy {
+                mode: dpop_mode,
+                proof_max_age: dpop_proof_max_age,
+                client_bound: false,
+            },
             claim_mappings: vec![],
             // What the client asks for, as the administrator registered it;
             // the holder decides on each in the consent review.
@@ -1588,7 +1601,15 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
+            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
             post_logout_redirect_uris: req.post_logout_redirect_uris,
+            // The issuer's default settings, and what the client declares for
+            // itself (RFC 9449 §5.2): true requires a proof of it, absent or
+            // false requires none.
+            dpop: model::DpopPolicy {
+                client_bound: req.dpop_bound_access_tokens.unwrap_or(false),
+                ..model::DpopPolicy::default()
+            },
             claim_mappings: vec![],
             claim_requests: vec![],
             login_strategy: LoginStrategy::LocalFirst,
@@ -1709,6 +1730,14 @@ impl Projects {
         client.contacts = req.contacts;
         client.allowed_scopes = req.scope;
         client.post_logout_redirect_uris = req.post_logout_redirect_uris;
+        // The client's own DPoP declaration is replaced like any metadata it
+        // sends (left out: none); the issuer's mode and proof age limit are
+        // not the client's to edit and stay. Declaring itself bound while the
+        // issuer turned DPoP off refuses the whole update (RFC 7592 §2.2).
+        client
+            .dpop
+            .declare(req.dpop_bound_access_tokens.unwrap_or(false))
+            .map_err(|e| metadata_refusal("dpop_bound_access_tokens", e.to_string()))?;
 
         self.check_client_update(&current, &client).await?;
 
@@ -2072,6 +2101,26 @@ impl Projects {
             client.claim_requests = crate::oauth::consent::claim_requests_from_wire(list.requests)
                 .map_err(|e| invalid_field("claim_requests", e))?;
         }
+        // The issuer's DPoP settings, replaced as a whole when given. What
+        // the client registered for itself is its own and is not edited
+        // here. While the client declares that it always sends a proof, DPoP
+        // cannot be turned off for it: that would drop the client's own
+        // requirement and let its next request through without a proof. Off
+        // is available once the client withdrew its declaration. Tokens
+        // already bound keep their key whatever the mode becomes.
+        if let Some(settings) = req.dpop {
+            let (mode, proof_max_age) =
+                issuer_dpop(Some(settings), "dpop.mode", "dpop.proof_max_age_seconds")?;
+            if mode == model::DpopMode::Off && client.dpop.client_bound {
+                return Err(invalid_field(
+                    "dpop.mode",
+                    "the client registered that it always sends a DPoP proof",
+                )
+                .into());
+            }
+            client.dpop.mode = mode;
+            client.dpop.proof_max_age = proof_max_age;
+        }
         // Registration metadata A: only `public` is a supported value, and a
         // settings edit never changes an application's subjects; that is an
         // explicit identity migration (pairwise-binding.md, migration path).
@@ -2424,6 +2473,36 @@ fn requested_subject_type(proto: i32) -> Result<model::SubjectType, ProjectError
             "subject_type is not a known value. Supported value: 'public'.",
         )),
     }
+}
+
+/// The issuer's DPoP settings an administrator sends for a client, set as a
+/// whole: an absent block or an unspecified mode is the default mode, an
+/// absent age limit the issuer's own window. `prefix` names the block in a
+/// refusal (`client.dpop` on creation, `dpop` on update). A mode the wire
+/// does not define and an age limit outside the issuer's window are refused.
+fn issuer_dpop(
+    settings: Option<v1::DpopSettings>,
+    mode_field: &'static str,
+    age_field: &'static str,
+) -> Result<(model::DpopMode, Option<model::ProofMaxAge>), ProjectError> {
+    let Some(settings) = settings else {
+        return Ok((model::DpopMode::default(), None));
+    };
+    let mode = match v1::DpopMode::try_from(settings.mode) {
+        Ok(v1::DpopMode::Unspecified) => model::DpopMode::default(),
+        Ok(v1::DpopMode::Off) => model::DpopMode::Off,
+        Ok(v1::DpopMode::Accepted) => model::DpopMode::Accepted,
+        Ok(v1::DpopMode::Required) => model::DpopMode::Required,
+        Err(_) => return Err(invalid_field(mode_field, "not a DPoP mode")),
+    };
+    let proof_max_age = settings
+        .proof_max_age_seconds
+        .map(|seconds| {
+            model::ProofMaxAge::try_from(seconds)
+                .map_err(|e| invalid_field(age_field, e.to_string()))
+        })
+        .transpose()?;
+    Ok((mode, proof_max_age))
 }
 
 /// The key set a registration sends in `jwks` (RFC 7591 §2); left out, none.

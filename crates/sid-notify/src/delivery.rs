@@ -17,7 +17,7 @@ use crate::dispatcher::NotificationDispatcher;
 use crate::recipient::{RecipientSource, ResolveError};
 use crate::routing::RoutingTable;
 use crate::template::render_message;
-use crate::template_store::{Channel, TemplateStore};
+use crate::template_store::{Channel, DeliveryTemplates};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
@@ -368,7 +368,7 @@ impl WorkHandler for PlanHandler {
 pub struct DeliverHandler {
     kind: WorkKind,
     dispatcher: Arc<NotificationDispatcher>,
-    templates: Arc<TemplateStore>,
+    templates: DeliveryTemplates,
     recipients: Arc<dyn RecipientSource>,
 }
 
@@ -377,7 +377,7 @@ impl DeliverHandler {
     /// still confirms, rendered from `templates` as stored when it delivers.
     pub fn new(
         dispatcher: Arc<NotificationDispatcher>,
-        templates: Arc<TemplateStore>,
+        templates: DeliveryTemplates,
         recipients: Arc<dyn RecipientSource>,
     ) -> Self {
         Self {
@@ -395,7 +395,7 @@ impl DeliverHandler {
         let channel = Channel::of_delivery(&job.channel).unwrap_or(Channel::Email);
         let content = match self
             .templates
-            .delivery_content(&job.template, channel, &job.recipient.locale)
+            .content(&job.template, channel, &job.recipient.locale)
             .await
         {
             Ok(Some(content)) => content,

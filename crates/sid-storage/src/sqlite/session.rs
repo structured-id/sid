@@ -5,7 +5,7 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        AuthLevel, BrowserCsrfToken, BrowserSecretHash, MutationContext, ProfileId,
+        AuthLevel, BrowserCsrfToken, BrowserSecretHash, IssuedSubject, MutationContext, ProfileId,
         RevocationReason, Session, SessionAuthentication, SessionEnd, SessionId,
         session::Elevation,
     },
@@ -69,7 +69,20 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
             .map(BrowserCsrfToken::try_from)
             .transpose()?,
         authenticated_by: col(row, "authenticated_by")?,
+        issued: issued_col(row)?,
     })
+}
+
+/// The issuer and subject a session's tokens carried: stored together or not
+/// at all.
+fn issued_col(row: &sqlx::sqlite::SqliteRow) -> SidResult<Option<IssuedSubject>> {
+    match (col(row, "issuer_id")?, col(row, "issued_sub")?) {
+        (Some(issuer_id), Some(sub)) => Ok(Some(IssuedSubject { issuer_id, sub })),
+        (None, None) => Ok(None),
+        _ => Err(SidError::Storage(
+            "a session's issuer and issued subject must be stored together".into(),
+        )),
+    }
 }
 
 /// Insert `session` through `executor`; an existing session with its id is a
@@ -82,8 +95,9 @@ where
         "INSERT INTO sessions (id, profile_id, client_id, device_id, ip_address, user_agent,
             scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
-            expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
+            issuer_id, issued_sub)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -107,9 +121,51 @@ where
     .bind(session.browser_secret_hash.map(|h| h.as_bytes().to_vec()))
     .bind(session.browser_csrf.map(|t| t.as_bytes().to_vec()))
     .bind(session.authenticated_by)
+    .bind(session.issued.map(|i| i.issuer_id))
+    .bind(session.issued.map(|i| i.sub))
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;
+    Ok(())
+}
+
+/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// tried as often as its client is set to when the session ends: the
+/// distinct clients of the sessions owing a logout are read once on `conn`,
+/// the transaction ending them, and nothing is read when none owes one. A
+/// failed read fails the end; it is never taken for the default.
+pub(super) async fn owe_ends(
+    conn: &mut sqlx::SqliteConnection,
+    end: &SessionEnd,
+    ended: &[Session],
+    work: &mut Vec<sid_core::models::NewWork>,
+) -> SidResult<()> {
+    let mut clients: Vec<&str> = ended
+        .iter()
+        .filter(|session| session.issued.is_some())
+        .filter_map(|session| session.client_id.as_deref())
+        .collect();
+    clients.sort_unstable();
+    clients.dedup();
+    let mut retries = sid_core::models::LogoutRetriesByClient::new();
+    if !clients.is_empty() {
+        let named = serde_json::to_string(&clients)
+            .map_err(|e| SidError::Internal(format!("client ids: {e}")))?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT client_id, backchannel_logout_retries FROM oauth2_clients \
+             WHERE client_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(named)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| SidError::Storage(format!("logout retries of ended sessions: {e}")))?;
+        for (client_id, stored) in rows {
+            retries.insert(client_id, super::project::logout_retries(stored)?);
+        }
+    }
+    for session in ended {
+        work.extend(end.owed_by(session, &retries));
+    }
     Ok(())
 }
 
@@ -259,9 +315,7 @@ impl SqliteBackend {
             {
                 return Err(SidError::Fenced("the pending sign-in has ended".into()));
             }
-            for ended in &ended {
-                ctx.work.extend(end.owed_by(ended));
-            }
+            owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
         }
         let mut evicted = Vec::new();
         // A pending second-factor context takes no place, so it evicts nothing.
@@ -296,12 +350,12 @@ impl SqliteBackend {
                 // and so do the sessions it authenticated. Refresh tokens go
                 // with them (foreign key cascade).
                 let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+                let mut ended = Vec::new();
                 for id in oldest {
-                    for ended in end_with_dependents(&mut tx, id).await? {
-                        ctx.work.extend(end.owed_by(&ended));
-                        evicted.push(ended.id);
-                    }
+                    ended.extend(end_with_dependents(&mut tx, id).await?);
                 }
+                owe_ends(&mut tx, &end, &ended, &mut ctx.work).await?;
+                evicted.extend(ended.iter().map(|ended| ended.id));
             }
         }
         insert_session(&mut *tx, session).await?;
@@ -360,9 +414,7 @@ impl SqliteBackend {
     ) -> SidResult<Vec<SessionId>> {
         let mut tx = self.begin_write().await?;
         let ended = end_with_dependents(&mut tx, id).await?;
-        for session in &ended {
-            ctx.work.extend(end.owed_by(session));
-        }
+        owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
         Self::commit_mutation(tx, &format!("session:{id}"), ctx).await?;
         Ok(ended.into_iter().map(|session| session.id).collect())
     }

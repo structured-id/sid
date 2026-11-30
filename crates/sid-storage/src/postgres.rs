@@ -320,10 +320,12 @@ const OAUTH2_CLIENT_CREATE: &str = "INSERT INTO oauth2_clients (client_id, proje
         registration_access_token_hash, org_id,
         client_id_issued_at, client_secret_expires_at,
         created_at, revision, application_id, default_resource, jwks,
-        post_logout_redirect_uris, participant_admission, claim_requests)
+        post_logout_redirect_uris, participant_admission, claim_requests,
+        dpop_mode, dpop_proof_max_age, dpop_bound_access_tokens,
+        backchannel_logout_retries)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
-        $36, $37, $38, $39, $40, $41)
+        $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)
     ON CONFLICT DO NOTHING";
 
 /// Update of a stored client at revision `$35`, with the parameters of
@@ -345,6 +347,8 @@ const OAUTH2_CLIENT_UPDATE: &str = "UPDATE oauth2_clients SET
         client_secret_expires_at = $33, default_resource = $37, jwks = $38,
         post_logout_redirect_uris = $39, participant_admission = $40,
         claim_requests = $41,
+        dpop_mode = $42, dpop_proof_max_age = $43, dpop_bound_access_tokens = $44,
+        backchannel_logout_retries = $45,
         revision = revision + 1
     WHERE client_id = $1 AND revision = $35
       AND registration_iat IS NOT DISTINCT FROM $29
@@ -807,14 +811,14 @@ impl PostgresBackend {
             .map_err(|e| SidError::Storage(format!("list evictable: {e}")))?;
 
             let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+            let mut ended = Vec::new();
             for (sid, _) in &rows {
                 // An evicted session ends like any other and owes the same,
                 // and so do the sessions it authenticated.
-                for ended in session::end_with_dependents(tx, *sid).await? {
-                    audit.work.extend(end.owed_by(&ended));
-                    evicted.push(ended.id);
-                }
+                ended.extend(session::end_with_dependents(tx, *sid).await?);
             }
+            session::owe_ends(tx, &end, &ended, &mut audit.work).await?;
+            evicted.extend(ended.iter().map(|ended| ended.id));
         }
 
         // Insert the new session within the same transaction.
@@ -950,6 +954,50 @@ impl PostgresBackend {
         .fetch_one(executor)
         .await
         .map_err(|e| SidError::Storage(format!("administrator exists: {e}")))
+    }
+
+    /// The installation's prepared administrative account and whether its
+    /// claim was completed, read on `executor`; `None` until one is
+    /// prepared.
+    async fn administrative_work_in<'e, E>(
+        executor: E,
+    ) -> SidResult<Option<sid_core::models::AdministrativeWork>>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let stored: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT administrative_work, claimed_at IS NOT NULL FROM installation_claim",
+        )
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
+        stored
+            .map(|(profile, claimed)| {
+                ProfileId::from_uuid(profile)
+                    .map(|profile| sid_core::models::AdministrativeWork { profile, claimed })
+            })
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
+    }
+
+    /// Complete the claim of the prepared account `profile` in `tx`.
+    /// `false`, with nothing written, unless `profile` is the prepared
+    /// account and its claim is still open. The claim row its caller removed
+    /// first serializes the claimers, so one completion is written.
+    async fn complete_installation_claim_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        profile: ProfileId,
+    ) -> SidResult<bool> {
+        let completed = sqlx::query(
+            "UPDATE installation_claim SET claimed_at = now()
+             WHERE administrative_work = $1 AND claimed_at IS NULL",
+        )
+        .bind(profile)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("complete the installation claim: {e}")))?
+        .rows_affected();
+        Ok(completed == 1)
     }
 
     /// Make `profile` an installation administrator in `tx`: the built-in
@@ -1431,6 +1479,9 @@ impl PostgresBackend {
         };
         let revision = i64::try_from(client.revision)
             .map_err(|e| SidError::Validation(format!("client revision: {e}")))?;
+        // At most `LogoutRetries::MAX`, which an i32 holds.
+        let logout_retries = i32::try_from(client.backchannel_logout_retries.get())
+            .map_err(|e| SidError::Validation(format!("logout retries: {e}")))?;
         let written = sqlx::query(sql)
             .bind(&client.client_id)
             .bind(client.project_id)
@@ -1473,6 +1524,11 @@ impl PostgresBackend {
             .bind(&client.post_logout_redirect_uris)
             .bind(client.participant_admission.as_deref())
             .bind(&claim_requests_json)
+            .bind(client.dpop.mode.as_str())
+            // At most the issuer's window (60 s), so it fits a smallint.
+            .bind(client.dpop.proof_max_age.map(|age| age.seconds() as i16))
+            .bind(client.dpop.client_bound)
+            .bind(logout_retries)
             .execute(&mut **tx)
             .await
             .map_err(|e| SidError::Storage(format!("write oauth2 client: {e}")))?
@@ -2232,9 +2288,7 @@ impl GrantStore for PostgresBackend {
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
-        for ended in &ended {
-            audit.work.extend(end.owed_by(ended));
-        }
+        session::owe_ends(&mut tx, end, &ended, &mut audit.work).await?;
         let evicted =
             Self::store_session_in_tx(&mut tx, session, max_sessions, proved_by, &mut audit)
                 .await?;
@@ -2306,9 +2360,7 @@ impl GrantStore for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         // What each ended session owes commits in this transaction.
         let ended = session::end_with_dependents(&mut tx, id).await?;
-        for session in &ended {
-            audit.work.extend(end.owed_by(session));
-        }
+        session::owe_ends(&mut tx, end, &ended, &mut audit.work).await?;
         Self::audit_in_tx(&mut tx, &format!("session:{id}"), audit).await?;
         tx.commit()
             .await
@@ -2726,8 +2778,14 @@ impl StorageBackend for PostgresBackend {
                 .map_err(|e| SidError::Storage(format!("consume admin claim: {e}")))?
                 .rows_affected()
                 == 1;
-            let admin_exists = Self::administrator_exists_in(&mut *tx, None).await?;
-            if !consumed || admin_exists {
+            // The claim enrolls the account the installation prepared and no
+            // other; an installation claimed before stays claimed, whoever
+            // administers it now.
+            let closed = Self::administrator_exists_in(&mut *tx, None).await?;
+            if !consumed
+                || closed
+                || !Self::complete_installation_claim_in_tx(&mut tx, profile.id).await?
+            {
                 return Err(SidError::InvalidState(
                     "the installation has no open administrator claim".into(),
                 ));
@@ -2764,11 +2822,18 @@ impl StorageBackend for PostgresBackend {
             return Err(SidError::Conflict("principal already registered".into()));
         }
 
-        directory::insert_profile(&mut tx, profile).await?;
-        // The claim it consumed above makes the registrant the first
-        // administrator, in the same commit.
+        // The claim it consumed above completes the profile the installation
+        // prepared, and makes it the first administrator, in the same
+        // commit; any other registration creates its profile.
         if instance_claim.is_some() {
+            if !directory::update_profile(&mut tx, profile).await? {
+                return Err(SidError::InvalidState(
+                    "the installation has no open administrator claim".into(),
+                ));
+            }
             Self::grant_installation_administrator_in_tx(&mut tx, profile.id).await?;
+        } else {
+            directory::insert_profile(&mut tx, profile).await?;
         }
 
         if let Some(email) = email {
@@ -4064,6 +4129,27 @@ impl StorageBackend for PostgresBackend {
         Ok(row.0 as u64)
     }
 
+    async fn site_counts(&self, now: Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        let (profiles, external, sessions, applications): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM profiles),
+                    (SELECT COUNT(*) FROM profiles WHERE profile_type = $1),
+                    (SELECT COUNT(*) FROM sessions WHERE expires_at > $2),
+                    (SELECT COUNT(*) FROM applications)",
+        )
+        .bind(sid_core::models::ProfileType::Federated.as_str())
+        .bind(now.pg())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("site counts: {e}")))?;
+        let count = |n: i64| u64::try_from(n).expect("a count is not negative");
+        Ok(sid_core::models::SiteCounts {
+            profiles: count(profiles),
+            external_profiles: count(external),
+            sessions: count(sessions),
+            applications: count(applications),
+        })
+    }
+
     async fn query_directory(
         &self,
         query: &sid_core::models::DirectoryQuery,
@@ -4746,10 +4832,55 @@ impl StorageBackend for PostgresBackend {
         self.import_login_policy_epoch_impl(epoch, ctx).await
     }
 
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        Self::administrative_work_in(&self.pool).await
+    }
+
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
+        candidate: &Profile,
+        audit: MutationContext,
+    ) -> SidResult<ProfileId> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        // The bootstrap policy row, when there is one, is read in the same
+        // statement: an installation adopted centrally prepares nothing.
+        let prepared = sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work)
+             SELECT 'installation', $1
+             WHERE NOT EXISTS (SELECT 1 FROM bootstrap_policy)
+             ON CONFLICT (scope) DO NOTHING",
+        )
+        .bind(candidate.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("prepare the administrative account: {e}")))?
+        .rows_affected()
+            == 1;
+        if !prepared {
+            return match Self::administrative_work_in(&mut *tx).await? {
+                Some(held) => Ok(held.profile),
+                None => Err(SidError::InvalidState(
+                    "a centrally managed installation prepares no administrative account".into(),
+                )),
+            };
+        }
+        // The record's row serializes the preparations: the one that wrote
+        // it stores its empty profile with it.
+        directory::insert_profile(&mut tx, candidate).await?;
+        Self::audit_in_tx(&mut tx, "installation:claim", audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(candidate.id)
+    }
+
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
         audit: MutationContext,
     ) -> SidResult<bool> {
         let mut tx = self
@@ -4757,38 +4888,34 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        // Removing the claim row first locks it: a concurrent claimer waits
-        // here and then finds nothing to remove.
-        let consumed = sqlx::query(CONSUME_ADMIN_CLAIM_SQL)
-            .bind(sid_core::models::InstanceSecret::AdminClaim.as_str())
-            .bind(claim_sealed)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| SidError::Storage(format!("consume admin claim: {e}")))?
-            .rows_affected()
+        let stored = sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work, claimed_at)
+             VALUES ('installation', $1, CASE WHEN $2 THEN now() END)
+             ON CONFLICT (scope) DO NOTHING",
+        )
+        .bind(work.profile)
+        .bind(work.claimed)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("import the installation claim: {e}")))?
+        .rows_affected()
             == 1;
-        if !consumed {
-            return Ok(false);
-        }
-        if Self::administrator_exists_in(&mut *tx, None).await? {
-            // A claim left beside an administrator grants nothing: drop it.
-            tx.commit()
-                .await
-                .map_err(|e| SidError::Storage(e.to_string()))?;
-            return Ok(false);
-        }
-        let stored: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM profiles WHERE id = $1)")
-                .bind(profile)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| SidError::Storage(format!("claiming profile: {e}")))?;
         if !stored {
-            // Rolled back: the claim stays for a stored claimer.
-            return Ok(false);
+            match Self::administrative_work_in(&mut *tx).await? {
+                Some(held) if held == work => return Ok(false),
+                // Prepared here, claimed in the snapshot: the claim is
+                // completed.
+                Some(held) if held.profile == work.profile && !held.claimed => {
+                    Self::complete_installation_claim_in_tx(&mut tx, work.profile).await?;
+                }
+                _ => {
+                    return Err(SidError::Conflict(
+                        "the installation records another claim".into(),
+                    ));
+                }
+            }
         }
-        Self::grant_installation_administrator_in_tx(&mut tx, profile).await?;
-        Self::audit_in_tx(&mut tx, &format!("profile:{profile}"), audit).await?;
+        Self::audit_in_tx(&mut tx, "installation:claim", audit).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
@@ -9160,6 +9287,29 @@ impl StorageBackend for PostgresBackend {
         }
         .map_err(|e| SidError::Storage(format!("Query failed: {e}")))?;
         rows.into_iter().map(FlowActionRow::into_domain).collect()
+    }
+
+    async fn replay_dead_delivery(
+        &self,
+        id: sid_core::models::WorkId,
+        kind: &sid_core::models::WorkKind,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let replay = work::replay_failed_in_tx(&mut tx, id, kind).await?;
+        if replay != sid_core::models::WorkReplay::Owed {
+            // Nothing changed: no audit and no recorded result.
+            return Ok(replay);
+        }
+        Self::audit_in_tx(&mut tx, &format!("delivery:{id}"), audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(replay)
     }
 
     async fn delete_flow_action(

@@ -93,7 +93,9 @@ pub fn client() -> OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
@@ -148,7 +150,15 @@ pub async fn client_found_by_id<H: RegistryHarness>(h: &H) {
         require_verified_email: Some(true),
         backchannel_logout_uri: Some("https://app.sid.example.com/logout".into()),
         backchannel_logout_session_required: true,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::try_from(9).unwrap(),
         post_logout_redirect_uris: vec!["https://app.sid.example.com/signed-out".into()],
+        // The issuer's DPoP settings and the client's own declaration, each
+        // away from its default.
+        dpop: sid_core::models::DpopPolicy {
+            mode: sid_core::models::DpopMode::Required,
+            proof_max_age: Some(30.try_into().expect("inside the issuer's window")),
+            client_bound: true,
+        },
         // What the consent review offers.
         claim_requests: vec![sid_core::models::ClaimRequest::optional(
             "phone",

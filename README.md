@@ -109,6 +109,7 @@ another account and a request with no session are refused.
 | `SID_DATABASE_MAX_CONNECTIONS` | `20` | Most connections one process opens to PostgreSQL; each replica opens its own |
 | `SID_BIND` | `0.0.0.0:8080` | HTTP address: sign-in, the account pages, the console, SCIM |
 | `SID_GRPC_BIND` | `0.0.0.0:50051` | gRPC address of the API |
+| `SID_ADMIN_CONTACT` | unset | Optional administrator contact shown in the site's admin settings |
 | `RUST_LOG` | `sid=info` | Log level |
 
 ## Security

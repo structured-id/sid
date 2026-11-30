@@ -2,10 +2,11 @@
 //! Claiming the first administrator of an instance.
 //!
 //! While the instance has no administrator it holds one claim token, shared
-//! by every replica and written to the log at start. A signed-in profile that
-//! presents it becomes the first administrator, and the token is removed in
-//! the same transaction. Knowing a username or restarting the server grants
-//! nothing.
+//! by every replica and written to the log at start, and one prepared
+//! administrative account. A registration that presents the token enrolls
+//! that account's sign-in; its commit makes the account the first
+//! administrator and removes the token in the same transaction. Knowing a
+//! username or restarting the server grants nothing.
 
 use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
@@ -29,8 +30,6 @@ pub enum ClaimError {
     NotOpen,
     #[error("administrator claim token does not match")]
     Mismatch,
-    #[error("profile {0} not found")]
-    UnknownProfile(ProfileId),
     #[error(transparent)]
     Sealed(#[from] SealedSecretError),
     #[error(transparent)]
@@ -51,19 +50,33 @@ pub enum ClaimState {
 
 /// The installation's claim state, from its bootstrap policy first: a
 /// centrally managed installation offers no claim whatever its
-/// administrators.
+/// administrators. A self-managed one is claimed once its claim left its
+/// result, and stays so when its administrators are gone since: losing the
+/// last one does not make it a fresh installation. One that holds an
+/// administrator it was given otherwise is claimed too.
 pub async fn state(storage: &dyn StorageBackend) -> Result<ClaimState, sid_core::Error> {
     if storage.bootstrap_policy().await? == BootstrapPolicy::CentrallyManaged {
         return Ok(ClaimState::Unavailable);
     }
-    Ok(if storage.admin_exists().await? {
+    Ok(if claimed(storage).await? {
         ClaimState::Claimed
     } else {
         ClaimState::Open
     })
 }
 
-/// The open claim token, created while the claim is open; `None` once an
+/// Whether the installation's claim was completed, or an administrator
+/// exists without one.
+async fn claimed(storage: &dyn StorageBackend) -> Result<bool, sid_core::Error> {
+    Ok(storage
+        .administrative_work()
+        .await?
+        .is_some_and(|work| work.claimed)
+        || storage.admin_exists().await?)
+}
+
+/// The open claim token, created while the claim is open, with the
+/// installation's administrative account prepared before it; `None` once an
 /// administrator exists or when the installation offers no claim.
 pub async fn open_claim(
     storage: &dyn StorageBackend,
@@ -72,8 +85,47 @@ pub async fn open_claim(
     if state(storage).await? != ClaimState::Open {
         return Ok(None);
     }
-    let created = create_claim(storage, keys).await;
+    let created = match prepare_work(storage).await {
+        Ok(_) => create_claim(storage, keys).await,
+        Err(e) => Err(e.into()),
+    };
     settled(storage, created).await
+}
+
+/// The account the claim enrolls, prepared when it is not: the
+/// installation's own Corporate Profile, stored empty (no login, credential
+/// or right) until the claim completes it. Every replica agrees on the first
+/// one stored, and its identifier never changes afterwards.
+async fn prepare_work(storage: &dyn StorageBackend) -> Result<ProfileId, sid_core::Error> {
+    if let Some(work) = storage.administrative_work().await? {
+        return Ok(work.profile);
+    }
+    storage
+        .prepare_administrative_work(
+            &empty_work(),
+            AuditEntry::system("installation.administrative_work_prepared", "installation").into(),
+        )
+        .await
+}
+
+/// A candidate for the installation's empty administrative account.
+pub fn empty_work() -> sid_core::models::Profile {
+    let mut work = sid_core::models::Profile::new(None::<&str>);
+    work.profile_type = sid_core::models::ProfileType::Corporate;
+    work
+}
+
+/// The account a registration presenting the open claim enrolls: the one the
+/// installation prepared. `None` when no claim is open.
+pub async fn claim_target(storage: &dyn StorageBackend) -> Result<Option<ProfileId>, ClaimError> {
+    if state(storage).await? != ClaimState::Open {
+        return Ok(None);
+    }
+    Ok(storage
+        .administrative_work()
+        .await?
+        .filter(|work| !work.claimed)
+        .map(|work| work.profile))
 }
 
 /// The stored claim token, created when there is none.
@@ -126,7 +178,7 @@ pub async fn verify(
     keys: &dyn KeyManager,
     presented: &SecretString,
 ) -> Result<Option<Vec<u8>>, ClaimError> {
-    if storage.admin_exists().await? {
+    if claimed(storage).await? {
         return Ok(None);
     }
     let Some(stored) = storage
@@ -157,47 +209,6 @@ async fn require_match(
         Ok(())
     } else {
         Err(ClaimError::Mismatch)
-    }
-}
-
-/// Make `profile_id` the first administrator if `presented` is the open claim.
-pub async fn claim(
-    storage: &dyn StorageBackend,
-    keys: &dyn KeyManager,
-    profile_id: ProfileId,
-    presented: &SecretString,
-) -> Result<(), ClaimError> {
-    let Some(stored) = storage
-        .get_instance_secret(InstanceSecret::AdminClaim)
-        .await?
-    else {
-        return Err(ClaimError::NotOpen);
-    };
-    require_match(keys, &stored, presented).await?;
-    let claimed = storage
-        .claim_first_admin(
-            &stored,
-            profile_id,
-            AuditEntry::user(
-                profile_id.to_string(),
-                "profile.admin_claimed",
-                profile_id.to_string(),
-            )
-            .into(),
-        )
-        .await?;
-    if claimed {
-        return Ok(());
-    }
-    // Still stored: the profile is not. Gone: someone claimed it.
-    if storage
-        .get_instance_secret(InstanceSecret::AdminClaim)
-        .await?
-        .is_some_and(|now| now == stored)
-    {
-        Err(ClaimError::UnknownProfile(profile_id))
-    } else {
-        Err(ClaimError::NotOpen)
     }
 }
 

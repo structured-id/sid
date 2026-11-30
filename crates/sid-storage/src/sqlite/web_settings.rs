@@ -74,9 +74,11 @@ impl SqliteBackend {
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(format!("end browser sessions: {e}")))?;
-            for row in &ended {
-                ctx.work.extend(end.owed_by(&row_to_session(row)?));
-            }
+            let ended = ended
+                .iter()
+                .map(row_to_session)
+                .collect::<SidResult<Vec<_>>>()?;
+            super::session::owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
         }
         Self::commit_mutation(tx, "installation:web_settings", ctx).await?;
         Ok(true)

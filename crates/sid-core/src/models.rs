@@ -121,9 +121,12 @@ pub use authz::{
     SCIM_USER_DEACTIVATE, SCIM_USER_DELETE, SCIM_USER_READ, SCIM_USER_UPDATE, ScopeType,
     SodConflictRule, TOKEN_INSPECTOR_ROLE, TOKEN_INTROSPECT, Uncovered, is_invite_action,
 };
-pub use backchannel_logout::{LOGOUT_DELIVERY_ATTEMPTS, LOGOUT_DELIVERY_KIND, LogoutDelivery};
+pub use backchannel_logout::{
+    LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, LogoutRetries, LogoutRetriesByClient,
+    TooManyLogoutRetries,
+};
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
-pub use bootstrap_policy::{BootstrapPolicy, CentralAdoption};
+pub use bootstrap_policy::{AdministrativeWork, BootstrapPolicy, CentralAdoption};
 pub use branding::{
     BackgroundConfig, BrandingAssets, BrandingConfig, BrandingConfigId, BrandingStatus,
     BrandingText, ButtonStyle, DarkModeConfig, DarkModeTokens, DesignTokens,
@@ -160,8 +163,8 @@ pub use directory_query::{
 };
 pub use dpop::{DPopBinding, DPopProof, HttpMethod};
 pub use durable_work::{
-    ClaimedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkRecord, WorkSnapshot,
-    WorkState,
+    ABANDONED_LAST_ATTEMPT, ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure,
+    WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 pub use email_provider::{
     EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
@@ -210,8 +213,9 @@ pub use notification::{
     NotificationRequest,
 };
 pub use oauth2_client::{
-    ApplicationType, ClientKeySet, InitialAccessToken, InitialAccessTokenId, LoginStrategy,
-    OAuth2Client, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
+    ApplicationType, ClientKeySet, DeclaredWhileOff, DpopMode, DpopPolicy, DpopRefusal,
+    InitialAccessToken, InitialAccessTokenId, LoginStrategy, OAuth2Client, ProofMaxAge,
+    ProofMaxAgeOutOfRange, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
 };
 pub use oidc_issuer::{IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, OidcIssuer};
 pub use operation::{
@@ -280,7 +284,7 @@ pub use security_policy::{
 };
 pub use service_binding::{BindingId, BindingScope, EmptyBindingScope, ServiceBinding};
 pub use session::{
-    AuthLevel, BrowserCsrfToken, BrowserSecretHash, GrantAuthentication, Session,
+    AuthLevel, BrowserCsrfToken, BrowserSecretHash, GrantAuthentication, IssuedSubject, Session,
     SessionAuthentication, SessionDecayLevel, SessionId,
 };
 pub use session_end::{
@@ -297,5 +301,5 @@ pub use upstream_provider::{
 pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
-pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, WebSettings, is_ui_mount};
+pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, SiteCounts, WebSettings, is_ui_mount};
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};

@@ -57,7 +57,9 @@ fn create_test_client() -> OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
@@ -653,6 +655,51 @@ async fn test_issue_tokens_for_another_user_representation() {
         .unwrap();
     assert_eq!(claims.sub, "account-session-reference");
     assert!(claims.pid.is_none());
+}
+
+/// The public entry bounds the signed scope by the target itself: a grant
+/// wider than the resource yields an access token with only what the
+/// resource grants, while the refresh token keeps the grant's scopes.
+/// Bug prevented: an entry that signs whatever scope list its caller hands
+/// it, so a caller's mistake widens the token past its resource.
+#[tokio::test]
+async fn test_issue_tokens_bounds_the_scope_by_the_target() {
+    let server = OAuth2Server::new(create_test_jwt());
+    let (issuers, issuer) = crate::test_support::installation_issuer().await;
+    let signer = issuers.signer(&issuer).await.unwrap();
+    let session = Session::new(
+        OtherAccount(7),
+        None,
+        Timestamp::now() + SignedDuration::from_hours(1),
+    );
+    let client = create_test_client();
+    let target = orders_target(&client);
+    let granted = ["orders.read".to_string(), "hr".to_string()];
+
+    let (response, refresh) = server
+        .issue_tokens(
+            &signer,
+            "account-session-reference",
+            &[],
+            &session,
+            &client,
+            &target,
+            &granted,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tokens");
+
+    let claims = issuers
+        .verifier(&issuer)
+        .await
+        .unwrap()
+        .validate_access_token_for(&response.access_token, ORDERS)
+        .unwrap();
+    assert_eq!(claims.scope, "orders.read");
+    assert_eq!(refresh.scopes, granted);
 }
 
 // A user representation that is not `Copy` gets tokens too, and its refresh

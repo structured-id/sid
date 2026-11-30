@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Custom claims from claim mappings never replace the registered claims of an
-//! access token.
+//! Attributes added to an access token never write a field the issuer owns:
+//! token assembly takes only attributes whose origin is established, and
+//! such attributes cannot name one.
 
 use std::collections::HashMap;
 
 use jiff::{SignedDuration, Timestamp};
+use sid_authn::claim_mapping::AddedClaims;
 use sid_authn::jwt::JwtService;
+use sid_core::models::claim_mapping::ClaimContractError;
 use sid_core::models::{Profile, Session};
 
 fn jwt() -> JwtService {
@@ -17,11 +20,56 @@ fn jwt() -> JwtService {
     .expect("test keys")
 }
 
-/// Regression: a mapping targeting `sub`, `exp`, `aud`, `acr` or `pid` must not
-/// change the subject, extend the lifetime or widen the audience of the token;
-/// other custom claims are still added.
+/// An attribute that names a field the issuer owns cannot be handed to
+/// token assembly at all, for a field an access token carries (`sub`,
+/// `exp`, `aud`, `acr`, `pid`) and for one it does not (`cnf` without a
+/// bound key, `act`, `nbf`, the binding presentation of the ID Token), and
+/// neither can a holder's standard claim without its disclosure.
+/// Bug prevented: the attribute was dropped with a log line and the token
+/// issued, so a broken configuration went unreported; and a bare
+/// `email_verified` was signed with nothing saying who verified it.
 #[test]
-fn custom_claims_cannot_override_registered_claims() {
+fn an_attribute_naming_an_issuer_field_cannot_be_added() {
+    let far_future = (Timestamp::now() + SignedDuration::from_hours(3650 * 24)).as_second();
+    for (field, value) in [
+        ("sub", serde_json::json!("attacker")),
+        ("pid", serde_json::json!("attacker")),
+        ("exp", serde_json::json!(far_future)),
+        ("aud", serde_json::json!(["https://evil.example.com"])),
+        ("acr", serde_json::json!("urn:sid:acr:critical")),
+        ("cnf", serde_json::json!({"jkt": "attacker-key"})),
+        ("act", serde_json::json!({"sub": "attacker"})),
+        ("nbf", serde_json::json!(0)),
+        (
+            "https://structured.id/claims/binding-presentation",
+            serde_json::json!("forged"),
+        ),
+    ] {
+        let mut custom = HashMap::new();
+        custom.insert(field.to_string(), value);
+        custom.insert("department".to_string(), serde_json::json!("finance"));
+        assert_eq!(
+            AddedClaims::additional(custom),
+            Err(ClaimContractError::SystemField {
+                target: field.to_string()
+            }),
+        );
+    }
+    assert_eq!(
+        AddedClaims::additional(HashMap::from([(
+            "email_verified".to_string(),
+            serde_json::json!(true)
+        )])),
+        Err(ClaimContractError::DisclosedField {
+            target: "email_verified".to_string()
+        }),
+    );
+}
+
+/// Permitted attributes are added, and the issuer's fields are as issued
+/// without them.
+#[test]
+fn additional_attributes_leave_the_issuer_fields_as_issued() {
     let jwt = jwt();
     let profile = Profile::new(Some("alice"));
     let session = Session::new(
@@ -29,17 +77,11 @@ fn custom_claims_cannot_override_registered_claims() {
         None,
         Timestamp::now() + SignedDuration::from_hours(1),
     );
-    let far_future = (Timestamp::now() + SignedDuration::from_hours(3650 * 24)).as_second();
-    let mut custom = HashMap::new();
-    custom.insert("sub".to_string(), serde_json::json!("attacker"));
-    custom.insert("pid".to_string(), serde_json::json!("attacker"));
-    custom.insert("exp".to_string(), serde_json::json!(far_future));
-    custom.insert(
-        "aud".to_string(),
-        serde_json::json!(["https://evil.example.com"]),
-    );
-    custom.insert("acr".to_string(), serde_json::json!("urn:sid:acr:critical"));
-    custom.insert("department".to_string(), serde_json::json!("finance"));
+    let custom = AddedClaims::additional(HashMap::from([
+        ("department".to_string(), serde_json::json!("finance")),
+        ("org_name".to_string(), serde_json::json!("acme")),
+    ]))
+    .unwrap();
 
     let sub = profile.id.to_string();
     let token = jwt
@@ -54,12 +96,10 @@ fn custom_claims_cannot_override_registered_claims() {
         )
         .unwrap();
     let claims = jwt.validate_access_token(&token).unwrap();
-
     assert_eq!(claims.sub, sub);
     assert_eq!(claims.pid.as_deref(), Some(sub.as_str()));
-    assert!(claims.exp < far_future);
     assert_eq!(claims.aud, vec!["https://sid.example.com".to_string()]);
-    assert_ne!(claims.acr, "urn:sid:acr:critical");
+    assert!(claims.cnf.is_none());
 
     let payload = token.split('.').nth(1).unwrap();
     use base64::Engine;
@@ -68,4 +108,5 @@ fn custom_claims_cannot_override_registered_claims() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(json["department"], "finance");
+    assert_eq!(json["org_name"], "acme");
 }

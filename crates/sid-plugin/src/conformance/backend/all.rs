@@ -98,6 +98,8 @@ macro_rules! __storage_conformance {
                 test_claimed_installation_stays_self_managed
                 test_adoption_races_claim
                 test_admin_claim_consumed_once
+                test_claim_records_the_administrative_work
+                test_restore_keeps_the_prepared_work
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],application:
                 test_application_roles_are_stored_together
@@ -111,6 +113,7 @@ macro_rules! __storage_conformance {
                 test_machine_user_resource_access
                 test_resource_listing_and_import
                 test_client_default_resource
+                test_site_counts
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],branding:
                 test_branding_draft_write_contract
@@ -399,6 +402,7 @@ macro_rules! __storage_conformance {
                 test_session_end_owes_client_logout
                 test_expired_role_assignments_owe_event
                 test_mutation_commits_owed_work
+                test_dead_delivery_replay_commits_once_per_command
             );
         }
     };

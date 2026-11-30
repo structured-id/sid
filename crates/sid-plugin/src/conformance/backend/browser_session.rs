@@ -22,9 +22,9 @@ pub async fn test_ending_a_session_ends_what_it_authenticated(backend: &dyn Stor
         .unwrap();
     let end = SessionEnd::new(RevocationReason::UserRequested, "user");
     let sso = create_test_session(profile.id);
-    let mut app =
-        create_test_session(profile.id).with_grant_authentication(&sso.grant_authentication());
-    app.client_id = Some(client.client_id.clone());
+    let app = super::create_relying_party_session(backend, profile.id, &client)
+        .await
+        .with_grant_authentication(&sso.grant_authentication());
     for s in [&sso, &app] {
         backend.create_session(s, test_audit()).await.unwrap();
     }
@@ -37,7 +37,7 @@ pub async fn test_ending_a_session_ends_what_it_authenticated(backend: &dyn Stor
     let logout = LogoutDelivery::for_ended_session(&app).expect("the client is owed a logout");
     assert_eq!(
         backend
-            .get_work(logout.work().id)
+            .get_work(logout.work_id())
             .await
             .unwrap()
             .map(|w| w.state),

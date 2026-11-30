@@ -287,7 +287,9 @@ fn client() -> OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
@@ -342,6 +344,11 @@ struct Host {
     proof: Mutex<Option<DPopBinding>>,
     /// Whether the login requirements still admit a grant's authentication.
     admitted: std::sync::atomic::AtomicBool,
+    /// How far the host's subject mapping moved since the first issuance: a
+    /// changed registration or a removed binding gives another subject.
+    remapped: std::sync::atomic::AtomicU64,
+    /// Every subject the host allocated for a first issuance.
+    allocated: Mutex<Vec<uuid::Uuid>>,
 }
 
 impl Host {
@@ -368,7 +375,15 @@ impl Host {
             ended: Mutex::new(vec![]),
             proof: Mutex::new(None),
             admitted: std::sync::atomic::AtomicBool::new(true),
+            remapped: std::sync::atomic::AtomicU64::new(0),
+            allocated: Mutex::new(vec![]),
         }
+    }
+
+    /// The subject the host's mapping gives `account` now.
+    fn current_subject(&self, account: &Account) -> uuid::Uuid {
+        let moved = self.remapped.load(std::sync::atomic::Ordering::SeqCst);
+        uuid::Uuid::from_u128(subject_of(account).as_u128() + (u128::from(moved) << 32))
     }
 
     /// The requests that follow prove the DPoP key `jkt`, or none.
@@ -450,8 +465,17 @@ impl GrantHost for Host {
         }
     }
 
-    async fn proof(&self) -> Result<Option<DPopBinding>, &'static str> {
-        Ok(self.proof.lock().unwrap().clone())
+    /// The request's proof as the test set it, admitted by `policy` as the
+    /// shared validator admits it: by whether one was sent.
+    async fn proof(
+        &self,
+        policy: &sid_core::models::DpopPolicy,
+    ) -> Result<Option<DPopBinding>, &'static str> {
+        let proof = self.proof.lock().unwrap().clone();
+        policy
+            .admits(proof.is_some())
+            .map_err(|_| "the DPoP policy refuses the request")?;
+        Ok(proof)
     }
 
     async fn account(&self, owner: &Account) -> Result<Option<Account>, &'static str> {
@@ -464,9 +488,19 @@ impl GrantHost for Host {
         _issuer: &OidcIssuer,
         _client: &OAuth2Client,
         _scopes: &[String],
+        continuing: Option<&sid_core::models::IssuedSubject>,
     ) -> Result<AccountClaims, &'static str> {
+        let sub = self.current_subject(account);
+        match continuing {
+            // A first issuance allocates the subject.
+            None => self.allocated.lock().unwrap().push(sub),
+            // A continued session's subject must still stand; nothing is
+            // allocated for it.
+            Some(issued) if issued.sub == sub => {}
+            Some(_) => return Err("the session's subject no longer stands"),
+        }
         Ok(AccountClaims {
-            sub: format!("ref-{}", account.0),
+            sub: sub.to_string(),
             roles: vec![],
             id_token: None,
             custom_claims: None,
@@ -499,6 +533,12 @@ impl GrantHost for Host {
     }
 }
 
+/// The host's stable subject for `account`: an opaque identifier that is
+/// not the account's own.
+fn subject_of(account: &Account) -> uuid::Uuid {
+    uuid::Uuid::from_u128(0x0192_b1e0_7c3a_7f4e_8a5d_0000_0000_0000 + u128::from(account.0))
+}
+
 fn code_grant(code: &str) -> CodeGrant<'_> {
     CodeGrant {
         code: Some(code),
@@ -526,8 +566,10 @@ async fn access_claims(host: &Host, response: &TokenResponse) -> crate::jwt::Acc
 
 // One user's two sign-ins are two sessions with their own identifiers, each
 // associated with the same user; the tokens carry the host's stable subject
-// for that user and no `pid`, and a renewal keeps both the session and the
-// user.
+// for that user and no `pid`, each session records the issuer and subject
+// its tokens carried, and a renewal keeps both the session and the user.
+// Bug prevented: the session kept no record of the subject it was issued, so
+// its logout was addressed by whatever the registration said later.
 #[tokio::test]
 async fn test_user_association_is_stable_across_sessions_and_renewal() {
     let host = Host::new().await;
@@ -540,15 +582,20 @@ async fn test_user_association_is_stable_across_sessions_and_renewal() {
     assert!(first.id_token.is_none());
     for response in [&first, &second] {
         let claims = access_claims(&host, response).await;
-        assert_eq!(claims.sub, "ref-7");
+        assert_eq!(claims.sub, subject_of(&Account(7)).to_string());
         assert!(claims.pid.is_none());
     }
+    let issued = sid_core::models::IssuedSubject {
+        issuer_id: host.issuer.id,
+        sub: subject_of(&Account(7)),
+    };
     let (first_session, second_session) = host.grants.with(|g| {
         assert_eq!(g.sessions.len(), 2);
         assert_ne!(g.sessions[0].id, g.sessions[1].id);
         for session in &g.sessions {
             assert_eq!(session.profile_id, Account(7));
             assert_eq!(session.client_id.as_deref(), Some("cabinet"));
+            assert_eq!(session.issued, Some(issued));
         }
         assert!(g.refresh.iter().all(|t| t.profile_id == Account(7)));
         assert!(g.codes.iter().all(|c| c.used));
@@ -558,7 +605,10 @@ async fn test_user_association_is_stable_across_sessions_and_renewal() {
     let renewed = refresh(&host, first.refresh_token.as_deref())
         .await
         .unwrap();
-    assert_eq!(access_claims(&host, &renewed).await.sub, "ref-7");
+    assert_eq!(
+        access_claims(&host, &renewed).await.sub,
+        subject_of(&Account(7)).to_string()
+    );
     host.grants.with(|g| {
         let rotated = g
             .refresh
@@ -584,6 +634,113 @@ async fn test_reused_code_ends_its_first_session() {
 
     let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
 
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
+}
+
+// A used code ends its first session only for a request that could have
+// redeemed it: the code's client, with its redirect URI and PKCE verifier,
+// under the client's DPoP policy. A request failing any of these is refused
+// and the session stays; the genuine repeat still ends it, once.
+// Bug prevented: anyone who learned a used code's value ended the session
+// it was redeemed into, without the client's credentials or verifier.
+#[tokio::test]
+async fn test_a_used_code_ends_nothing_for_a_request_that_could_not_redeem_it() {
+    let mut host = Host::new().await;
+    let code = host.authorize(Account(7));
+    redeem_code(&host, code_grant(&code)).await.unwrap();
+    let first = host.grants.with(|g| g.sessions[0].id);
+
+    for (case, request) in [
+        (
+            "another verifier",
+            CodeGrant {
+                code: Some(&code),
+                redirect_uri: Some(REDIRECT),
+                code_verifier: Some("another-verifier-another-verifier-another-ve"),
+            },
+        ),
+        (
+            "no verifier",
+            CodeGrant {
+                code: Some(&code),
+                redirect_uri: Some(REDIRECT),
+                code_verifier: None,
+            },
+        ),
+        (
+            "another redirect URI",
+            CodeGrant {
+                code: Some(&code),
+                redirect_uri: Some("https://other.sid.example.com/callback"),
+                code_verifier: Some(VERIFIER),
+            },
+        ),
+    ] {
+        let (error, _) = refused(redeem_code(&host, request).await.unwrap_err());
+        assert_eq!(error, TokenError::InvalidGrant, "{case}");
+        assert!(host.ended().is_empty(), "{case} ended the session");
+    }
+
+    // Another client presenting the code.
+    let own = host.client.client_id.clone();
+    host.client.client_id = "another-client".into();
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert!(host.ended().is_empty(), "another client ended the session");
+    host.client.client_id = own;
+
+    // The client's DPoP policy refuses the request as sent.
+    host.client.dpop.mode = sid_core::models::DpopMode::Required;
+    let failure = redeem_code(&host, code_grant(&code)).await.unwrap_err();
+    assert!(matches!(failure, GrantFailure::Host(_)), "{failure:?}");
+    assert!(
+        host.ended().is_empty(),
+        "a request the DPoP policy refuses ended the session"
+    );
+    host.client.dpop.mode = sid_core::models::DpopMode::Accepted;
+
+    // The genuine repeat: the session of the first use ends.
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
+}
+
+// A used code presented again after its lifetime ended, while its record is
+// still kept, is the same repeated exchange: the session of this grant ends
+// for the request that could have redeemed it and for no other. A code that
+// expired unused gives no tokens.
+// Bug prevented: an expiry check ahead of the reuse branch would let a
+// replay made after the code's lifetime leave the session it produced alive.
+#[tokio::test]
+async fn test_a_used_code_repeated_after_its_expiry_still_ends_its_session() {
+    let host = Host::new().await;
+    let code = host.authorize(Account(7));
+    redeem_code(&host, code_grant(&code)).await.unwrap();
+    let first = host.grants.with(|g| g.sessions[0].id);
+    let unused = host.authorize(Account(7));
+    let past = Timestamp::now() - SignedDuration::from_secs(1);
+    host.grants.with(|g| {
+        for stored in &mut g.codes {
+            stored.expires_at = past;
+        }
+    });
+
+    let stranger = CodeGrant {
+        code: Some(&code),
+        redirect_uri: Some(REDIRECT),
+        code_verifier: Some("another-verifier-another-verifier-another-ve"),
+    };
+    let (error, _) = refused(redeem_code(&host, stranger).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert!(host.ended().is_empty(), "a stranger ended the session");
+
+    let (error, _) = refused(redeem_code(&host, code_grant(&unused)).await.unwrap_err());
+    assert_eq!(error, TokenError::InvalidGrant);
+    assert!(host.ended().is_empty(), "an unused code ended a session");
+    assert_eq!(host.grants.with(|g| g.sessions.len()), 1);
+
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
     assert_eq!(error, TokenError::InvalidGrant);
     assert_eq!(host.ended(), vec![(first, "auth_code.reuse")]);
 }
@@ -715,6 +872,81 @@ async fn test_refresh_keeps_the_grants_kind_and_scopes() {
         assert_eq!(refreshed.credential_kind, Some(kind), "{kind:?}");
         assert_eq!(refreshed.scope, issued.scope, "{kind:?}");
         assert_eq!(refreshed.scope, "account", "{kind:?}");
+    }
+}
+
+// A refresh names the user exactly as the session's tokens did: the same
+// issuer, subject and session. When the host's mapping gives the account
+// another subject since (a changed registration, a removed binding), the old
+// grant gets no token for that other subject and the host allocates nothing
+// for it; the presented token is not rotated, so the grant resumes if the
+// mapping stands again.
+// Bug prevented: refresh resolved the subject anew, so one session could
+// carry two subjects and a removed binding was allocated again by an old
+// grant.
+#[tokio::test]
+async fn test_refresh_keeps_the_subject_the_session_was_issued() {
+    let host = Host::new().await;
+    let code = host.authorize(Account(7));
+    let first = redeem_code(&host, code_grant(&code)).await.unwrap();
+    let issued = access_claims(&host, &first).await;
+    assert_eq!(issued.sub, subject_of(&Account(7)).to_string());
+
+    // The mapping moved: refusal, nothing allocated, nothing rotated.
+    host.remapped.store(1, std::sync::atomic::Ordering::SeqCst);
+    let allocated_before = host.allocated.lock().unwrap().len();
+    let failure = refresh(&host, first.refresh_token.as_deref())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            failure,
+            GrantFailure::Host("the session's subject no longer stands")
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        host.allocated.lock().unwrap().len(),
+        allocated_before,
+        "an old grant made the host allocate a subject"
+    );
+    assert!(host.ended().is_empty());
+
+    // The mapping stands again: the same token continues, same subject.
+    host.remapped.store(0, std::sync::atomic::Ordering::SeqCst);
+    let renewed = refresh(&host, first.refresh_token.as_deref())
+        .await
+        .unwrap();
+    let refreshed = access_claims(&host, &renewed).await;
+    assert_eq!(refreshed.sub, issued.sub);
+    assert_eq!(refreshed.iss, issued.iss);
+    assert_eq!(refreshed.sid, issued.sid);
+}
+
+// A session that records no issued subject, or one issued by another
+// issuer, renews nothing: its tokens cannot be continued here.
+#[tokio::test]
+async fn test_refresh_needs_the_sessions_own_issued_subject() {
+    for case in ["none", "another issuer"] {
+        let host = Host::new().await;
+        let code = host.authorize(Account(7));
+        let first = redeem_code(&host, code_grant(&code)).await.unwrap();
+        host.grants.with(|g| {
+            g.sessions[0].issued = match case {
+                "none" => None,
+                _ => Some(sid_core::models::IssuedSubject {
+                    issuer_id: IssuerId::generate(),
+                    sub: subject_of(&Account(7)),
+                }),
+            };
+        });
+
+        let (error, _) = refused(
+            refresh(&host, first.refresh_token.as_deref())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(error, TokenError::InvalidGrant, "{case}");
     }
 }
 

@@ -33,6 +33,7 @@ use sid_proto::sid::v1::test_service_server::TestServiceServer;
 use sid_proto::sid::v1::{
     admin_service_server::AdminServiceServer, auth_service_server::AuthServiceServer,
     authz_service_server::AuthzServiceServer, branding_service_server::BrandingServiceServer,
+    delivery_management_service_server::DeliveryManagementServiceServer,
     entry_connection_service_server::EntryConnectionServiceServer,
     federated_entry_service_server::FederatedEntryServiceServer,
     federation_site_service_server::FederationSiteServiceServer,
@@ -232,6 +233,10 @@ impl CeServices {
             .await
             .add(FlowActionServiceServer::from_arc(c.flow_action_svc.clone()))
             .await
+            .add(DeliveryManagementServiceServer::from_arc(
+                c.delivery_svc.clone(),
+            ))
+            .await
             .add(EnrollmentServiceServer::from_arc(c.enrollment_svc.clone()))
             .await
             .add(
@@ -305,6 +310,16 @@ impl CeServices {
                     c.web_settings.clone(),
                 ),
             ))
+            .await
+            .add(
+                sid_proto::sid::v1::admin::site_service_server::SiteServiceServer::new(
+                    crate::grpc::site_service::SiteServiceImpl::new(
+                        c.jwt.clone(),
+                        c.revocation_cache.clone(),
+                        c.site.clone(),
+                    ),
+                ),
+            )
             .await
             .add(OperationServiceServer::new(
                 sid_infra::authn::operation::OperationPeriods::new(c.storage.clone()),

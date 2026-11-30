@@ -4,8 +4,8 @@
 //! shows them.
 
 use sid_core::models::{
-    Application, ApplicationType, InitialAccessToken, OAuth2Client, Project, ProtectedResource,
-    ResourceAccess, ResourceState, Role, SubjectType, TokenEndpointAuthMethod,
+    Application, ApplicationType, DpopMode, InitialAccessToken, OAuth2Client, Project,
+    ProtectedResource, ResourceAccess, ResourceState, Role, SubjectType, TokenEndpointAuthMethod,
 };
 use sid_proto::sid::v1 as proto;
 
@@ -77,6 +77,18 @@ pub(super) fn client_to_proto(c: &OAuth2Client, issuer: &str) -> proto::OAuthCli
             .iter()
             .map(crate::oauth::consent::claim_request_to_wire)
             .collect(),
+        // The issuer's settings as stored, and the boolean in effect, which
+        // does not tell whether the issuer or the client requires the proof.
+        dpop: Some(proto::DpopSettings {
+            mode: match c.dpop.mode {
+                DpopMode::Off => proto::DpopMode::Off,
+                DpopMode::Accepted => proto::DpopMode::Accepted,
+                DpopMode::Required => proto::DpopMode::Required,
+            }
+            .into(),
+            proof_max_age_seconds: c.dpop.proof_max_age.map(|age| age.seconds()),
+        }),
+        dpop_bound_access_tokens: c.dpop.bound_access_tokens(),
     }
 }
 

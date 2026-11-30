@@ -10,7 +10,8 @@
 use async_trait::async_trait;
 use sid_core::Result;
 use sid_core::models::{
-    ClaimedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkRecord, WorkSnapshot,
+    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
+    WorkRecord, WorkReplay, WorkSnapshot,
 };
 
 #[async_trait]
@@ -93,6 +94,23 @@ pub trait WorkStore: Send + Sync {
 
     /// The stored record of a piece of work.
     async fn get_work(&self, id: WorkId) -> Result<Option<WorkRecord>>;
+
+    /// Failed (dead-letter) work of `kind` from the most recently failed, at
+    /// most `limit` items after `after` (the whole listing from its start
+    /// when `None`). Work that failed while a listing is read may be missed
+    /// by that listing; none is given twice.
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<FailedWorkCursor>,
+        limit: u32,
+    ) -> Result<Vec<WorkSnapshot>>;
+
+    /// Owe failed work of `kind` one more attempt: the same work, under its
+    /// own id and payload, is due at once and fails again when that attempt
+    /// does. Its recorded attempts and last error stay. Only failed work
+    /// within its validity changes; the caller is the one authorized to ask.
+    async fn replay_failed_work(&self, id: WorkId, kind: &WorkKind) -> Result<WorkReplay>;
 
     /// Drop work of `kind` that ended (completed, failed, expired or
     /// cancelled) before `before`; open work is never touched. Its kind's

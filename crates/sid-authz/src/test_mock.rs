@@ -121,6 +121,21 @@ impl sid_plugin::WorkStore for MockStorage {
     async fn get_work(&self, _: WorkId) -> Result<Option<WorkRecord>> {
         unimplemented!()
     }
+    async fn list_failed_work(
+        &self,
+        _: &WorkKind,
+        _: Option<sid_core::models::FailedWorkCursor>,
+        _: u32,
+    ) -> Result<Vec<WorkSnapshot>> {
+        unimplemented!()
+    }
+    async fn replay_failed_work(
+        &self,
+        _: WorkId,
+        _: &WorkKind,
+    ) -> Result<sid_core::models::WorkReplay> {
+        unimplemented!()
+    }
     async fn export_work(&self) -> Result<Vec<WorkSnapshot>> {
         unimplemented!()
     }
@@ -1136,6 +1151,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn count_profiles(&self) -> Result<u64> {
         unimplemented!()
     }
+    async fn site_counts(&self, _: jiff::Timestamp) -> Result<sid_core::models::SiteCounts> {
+        unimplemented!()
+    }
     async fn query_directory(
         &self,
         _: &sid_core::models::DirectoryQuery,
@@ -1226,11 +1244,20 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<()> {
         unimplemented!()
     }
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>> {
+        unimplemented!()
+    }
+    async fn prepare_administrative_work(
         &self,
-        _: &[u8],
-        _: ProfileId,
-        _audit: MutationContext,
+        _: &sid_core::models::Profile,
+        _: MutationContext,
+    ) -> Result<ProfileId> {
+        unimplemented!()
+    }
+    async fn import_administrative_work(
+        &self,
+        _: sid_core::models::AdministrativeWork,
+        _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()
     }
@@ -2685,6 +2712,14 @@ impl sid_plugin::StorageBackend for MockStorage {
         _: Option<ActionPoint>,
     ) -> Result<Vec<FlowAction>> {
         Ok(vec![])
+    }
+    async fn replay_dead_delivery(
+        &self,
+        _: WorkId,
+        _: &WorkKind,
+        _: MutationContext,
+    ) -> Result<sid_core::models::WorkReplay> {
+        unimplemented!()
     }
     async fn delete_flow_action(&self, _: FlowActionId, _: MutationContext) -> Result<()> {
         Ok(())

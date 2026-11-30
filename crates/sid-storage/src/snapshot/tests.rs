@@ -47,6 +47,32 @@ fn test_a_snapshot_before_references_is_refused_by_its_version() {
     assert!(matches!(refused, SnapshotError::Format(13)), "{refused}");
 }
 
+// A snapshot of the format before sessions recorded the subject their tokens
+// were issued (18) is refused by its version. Its relying-party sessions
+// carry no such record, and reading them as this format's would take them
+// for sessions that owe no logout.
+// Bug prevented: an 18 snapshot imported under an unchanged version lost the
+// logout of every session it carried.
+#[test]
+fn test_a_snapshot_before_issued_subjects_is_refused_by_its_version() {
+    let mut session = Session::new(
+        sid_core::models::ProfileId::generate(),
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    session.client_id = Some("relying-party".into());
+    let mut snapshot = Snapshot::new("sqlite");
+    snapshot.sessions.push(session);
+    let mut earlier = serde_json::to_value(&snapshot).unwrap();
+    earlier["metadata"]["version"] = serde_json::json!(18);
+    earlier["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("issued");
+    let refused = Snapshot::parse(earlier.to_string().as_bytes()).unwrap_err();
+    assert!(matches!(refused, SnapshotError::Format(18)), "{refused}");
+}
+
 // A session exported in a snapshot names its Profile as `profile_id` and is
 // read back with the same Profile and session.
 #[test]

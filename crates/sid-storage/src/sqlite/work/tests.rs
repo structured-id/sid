@@ -48,6 +48,18 @@ async fn a_claim_reads_only_due_work_through_its_indexes() {
             vec!["kind.a", now, "32"],
             "idx_durable_work_lease (kind=? AND lease_until",
         ),
+        (
+            "failed",
+            FAILED_SQL,
+            vec!["kind.a", "32"],
+            "idx_durable_work_failed (kind=?",
+        ),
+        (
+            "failed after",
+            FAILED_AFTER_SQL,
+            vec!["kind.a", now, "id", "32"],
+            "idx_durable_work_failed (kind=?",
+        ),
     ] {
         let details = plan(&backend, sql, &params).await;
         assert!(

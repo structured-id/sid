@@ -26,6 +26,11 @@ pub const REDIRECT_URI: &str = "https://app.sid.example.com/callback";
 /// An authorization code for `profile` from the test client, authorized by a
 /// fresh stored session of a holder who already approved the client.
 pub async fn authorize_code(svc: &TestServices, profile: &Profile) -> String {
+    authorize_code_for(svc, profile, "openid").await
+}
+
+/// [`authorize_code`] asking for `scope`.
+pub async fn authorize_code_for(svc: &TestServices, profile: &Profile, scope: &str) -> String {
     super::consented(&*svc.storage, profile.id, "test-client").await;
     let bearer = fresh_token(svc, profile).await;
     let req = authed_request(
@@ -33,7 +38,7 @@ pub async fn authorize_code(svc: &TestServices, profile: &Profile) -> String {
             client_id: "test-client".to_string(),
             redirect_uri: REDIRECT_URI.to_string(),
             response_type: "code".to_string(),
-            scope: Some("openid".to_string()),
+            scope: Some(scope.to_string()),
             code_challenge: Some(CODE_CHALLENGE.to_string()),
             code_challenge_method: Some("S256".to_string()),
             state: Some("test-state".to_string()),

@@ -444,7 +444,9 @@ pub fn test_client() -> sid_core::models::OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: sid_core::models::LoginStrategy::LocalFirst,
@@ -994,6 +996,16 @@ pub async fn federated_assignment(
         .unwrap()
         .expect("the stored principal");
     sid_core::models::PrincipalAssignmentFence::of(&stored).expect("assigned to its Profile")
+}
+
+/// What a relying party's session records of the tokens it was issued: an
+/// issuer and a subject of its own.
+#[allow(dead_code)]
+pub fn issued_subject() -> sid_core::models::IssuedSubject {
+    sid_core::models::IssuedSubject {
+        issuer_id: sid_core::models::IssuerId::generate(),
+        sub: uuid::Uuid::now_v7(),
+    }
 }
 
 /// The installation organization of every test server: applications the
@@ -1920,7 +1932,7 @@ impl TestServices {
             jwt.clone(),
             revocation_cache.clone(),
             cascade_service,
-            test_key_manager(),
+            auth.clone(),
         );
         let flow_config =
             FlowConfigServiceImpl::new(storage.clone(), jwt.clone(), revocation_cache.clone());

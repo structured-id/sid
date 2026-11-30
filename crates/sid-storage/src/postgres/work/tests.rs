@@ -97,6 +97,54 @@ async fn a_claim_reads_only_due_work_through_its_indexes() {
     assert!(!sweep.contains("Seq Scan on durable_work"), "{sweep}");
 }
 
+/// The listing of a kind's failed work reads its pages in order from the
+/// failed index: no read of the kind's whole history and no sort, however
+/// many dead letters and finished items it holds.
+#[tokio::test]
+async fn failed_work_is_listed_through_its_index() {
+    let pool = pool().await;
+    let kind = fresh_kind();
+    for state in ["failed", "completed"] {
+        sqlx::query(
+            "INSERT INTO durable_work (id, kind, payload, max_attempts, state, not_before,
+                 updated_at)
+             SELECT gen_random_uuid(), $1, '\\x00', 1, $2, NOW(),
+                 NOW() - (g || ' ms')::interval
+             FROM generate_series(1, 3000) g",
+        )
+        .bind(kind.as_str())
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("ANALYZE durable_work")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {FAILED_SQL}")))
+            .bind(kind.as_str())
+            .bind(32_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let later: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {FAILED_AFTER_SQL}")))
+            .bind(kind.as_str())
+            .bind(32_i64)
+            .bind(jiff::Timestamp::now().pg())
+            .bind(uuid::Uuid::now_v7())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for (name, plan) in [("first", first.join("\n")), ("later", later.join("\n"))] {
+        assert!(plan.contains("idx_durable_work_failed"), "{name}: {plan}");
+        assert!(!plan.contains("Seq Scan on durable_work"), "{name}: {plan}");
+        assert!(!plan.contains("Sort"), "{name}: {plan}");
+    }
+}
+
 /// The claim statement itself never hands out work past its validity: such
 /// work can lapse after the sweep ran and before the claim, which runs as
 /// its own statement with a later clock (it once relied on the sweep, and

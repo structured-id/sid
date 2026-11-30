@@ -453,6 +453,41 @@ async fn test_attempt_settles_as_the_store_records_it() {
         settle(WorkOutcome::Permanent("rejected".into()), 3).await,
         (Settled::Failed, WorkState::Failed)
     );
+    assert_eq!(
+        settle(WorkOutcome::Cancelled("target removed".into()), 3).await,
+        (Settled::Cancelled, WorkState::Cancelled)
+    );
+}
+
+/// Cancelled work ends on its first attempt with its reason and without the
+/// kind's dead-letter alert: nothing failed, the work is merely no longer
+/// owed.
+/// Bug prevented: a handler could only report such work as done.
+#[tokio::test]
+async fn test_runner_cancelled_work_raises_no_alert() {
+    let storage = storage().await;
+    let id = enqueue(storage.as_ref(), 5).await;
+    let probe = Probe::new(
+        WorkOutcome::Cancelled("target removed".into()),
+        Duration::ZERO,
+    );
+    let runner = WorkRunner::new(
+        Arc::clone(&storage),
+        "w",
+        vec![probe.clone()],
+        fast_config(),
+    )
+    .unwrap();
+    let (stop, handle) = start(runner);
+
+    wait_for_state(storage.as_ref(), id, WorkState::Cancelled).await;
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+    let record = storage.get_work(id).await.unwrap().unwrap();
+    assert_eq!(record.attempts, 1);
+    assert_eq!(record.last_error.as_deref(), Some("target removed"));
+    assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
+    assert!(dead_alert(storage.as_ref(), id).await.is_none());
 }
 
 /// Work whose last attempt was abandoned (its worker gone with the lease)

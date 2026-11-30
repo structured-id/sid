@@ -63,6 +63,8 @@ pub struct MockStorageInner {
     instance_secrets: HashMap<sid_core::models::InstanceSecret, Vec<u8>>,
     /// The installation was recorded centrally managed.
     centrally_managed: bool,
+    /// The result of the installation's claim.
+    administrative_work: Option<sid_core::models::AdministrativeWork>,
     enrollment_policy: Option<sid_core::models::EnrollmentPolicy>,
     enrollment_policy_revision: u64,
     invites: Vec<sid_core::models::Invite>,
@@ -113,6 +115,8 @@ pub struct MockStorageInner {
     role_reads_fail: bool,
     /// Reading a session by id fails as a storage fault would.
     session_reads_fail: bool,
+    /// Reading the site counts fails.
+    site_counts_fail: bool,
     /// Listing a profile's principals fails as a storage fault would.
     principal_reads_fail: bool,
     /// Reading a magic link session fails as a storage fault would.
@@ -436,6 +440,18 @@ impl MockStorage {
         }
     }
 
+    /// Every stored session of a client records `issued` as what its tokens
+    /// carried, as a session issued under an earlier registration does.
+    #[allow(dead_code)]
+    pub fn sessions_issued(&self, issued: Option<sid_core::models::IssuedSubject>) {
+        let mut inner = self.inner.lock().unwrap();
+        for session in inner.sessions.values_mut() {
+            if session.client_id.is_some() {
+                session.issued = issued;
+            }
+        }
+    }
+
     /// How many reset sessions are stored, whatever their state.
     #[allow(dead_code)]
     pub fn stored_reset_sessions(&self) -> usize {
@@ -578,6 +594,12 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn fail_session_reads(&self) {
         self.inner.lock().unwrap().session_reads_fail = true;
+    }
+
+    /// From now on, reading the site counts fails.
+    #[allow(dead_code)]
+    pub fn fail_site_counts(&self) {
+        self.inner.lock().unwrap().site_counts_fail = true;
     }
 
     /// Stored role assignments that satisfy `keep`.
@@ -1322,9 +1344,10 @@ impl MockStorageInner {
             // Below the limit (the new session included) nothing is evicted.
             let excess = (active.len() + 1).saturating_sub(max_sessions as usize);
             let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+            let retries = self.logout_retries();
             for oldest in active.into_iter().take(excess) {
                 for ended in self.end_with_dependents(oldest.id) {
-                    for owed in end.owed_by(&ended) {
+                    for owed in end.owed_by(&ended, &retries) {
                         self.enqueue(&owed)?;
                     }
                     evicted.push(ended.id);
@@ -1401,8 +1424,9 @@ impl GrantStore for MockStorage {
         if let Some(spend) = &ctx.spend {
             inner.check_spend(spend)?;
         }
+        let retries = inner.logout_retries();
         for ended in inner.end_with_dependents(pending) {
-            for owed in end.owed_by(&ended) {
+            for owed in end.owed_by(&ended, &retries) {
                 inner.enqueue(&owed)?;
             }
         }
@@ -1460,8 +1484,9 @@ impl GrantStore for MockStorage {
             return Err(sid_core::Error::Storage("storage unavailable".into()));
         }
         let ended = inner.end_with_dependents(id);
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         inner.owe(&ctx)?;
         Ok(ended.into_iter().map(|session| session.id).collect())
@@ -2881,9 +2906,17 @@ impl StorageBackend for MockStorage {
         }
         if let Some(ref claim) = registration.instance_claim {
             let key = sid_core::models::InstanceSecret::AdminClaim;
+            // The claim enrolls the account the installation prepared and no
+            // other.
+            let prepared = sid_core::models::AdministrativeWork {
+                profile: registration.profile.id,
+                claimed: false,
+            };
             let open = inner.instance_secrets.get(&key) == Some(claim)
                 && !inner.centrally_managed
-                && inner.administrators().is_empty();
+                && inner.administrators().is_empty()
+                && inner.administrative_work == Some(prepared)
+                && inner.profiles.contains_key(&prepared.profile);
             if !open {
                 return Err(sid_core::Error::InvalidState(
                     "the installation has no open administrator claim".into(),
@@ -2891,6 +2924,10 @@ impl StorageBackend for MockStorage {
             }
             inner.instance_secrets.remove(&key);
             inner.grant_administrator(registration.profile.id);
+            inner.administrative_work = Some(sid_core::models::AdministrativeWork {
+                claimed: true,
+                ..prepared
+            });
         }
         let profile = &registration.profile;
         if let Some(ref username) = profile.username {
@@ -3818,8 +3855,9 @@ impl StorageBackend for MockStorage {
             .filter(|s| s.profile_id == profile_id)
             .cloned()
             .collect();
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         ctx.record_effect(&ended.len())?;
         // A completed command commits nothing, as the stores refuse it.
@@ -4259,6 +4297,27 @@ impl StorageBackend for MockStorage {
         Ok(inner.profiles.len() as u64)
     }
 
+    async fn site_counts(&self, now: jiff::Timestamp) -> SidResult<sid_core::models::SiteCounts> {
+        let inner = self.inner.lock().unwrap();
+        if inner.site_counts_fail {
+            return Err(sid_core::Error::Storage("counts unreadable".into()));
+        }
+        Ok(sid_core::models::SiteCounts {
+            profiles: inner.profiles.len() as u64,
+            external_profiles: inner
+                .profiles
+                .values()
+                .filter(|p| p.profile_type == sid_core::models::ProfileType::Federated)
+                .count() as u64,
+            sessions: inner
+                .sessions
+                .values()
+                .filter(|s| s.expires_at > now)
+                .count() as u64,
+            applications: inner.applications.len() as u64,
+        })
+    }
+
     /// The unfiltered directory, in the trait's order. Filters are matched by
     /// the real engines only (storage conformance, the SCIM HTTP tests): a
     /// second copy of their semantics here would drift from them.
@@ -4491,31 +4550,46 @@ impl StorageBackend for MockStorage {
         Ok(())
     }
 
-    async fn claim_first_admin(
+    async fn administrative_work(&self) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
+        Ok(self.inner.lock().unwrap().administrative_work)
+    }
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
+        candidate: &Profile,
+        _ctx: MutationContext,
+    ) -> SidResult<ProfileId> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(held) = inner.administrative_work {
+            return Ok(held.profile);
+        }
+        if inner.centrally_managed {
+            return Err(sid_core::Error::InvalidState(
+                "a centrally managed installation prepares no administrative account".into(),
+            ));
+        }
+        inner.profiles.insert(candidate.id, candidate.clone());
+        inner.administrative_work = Some(sid_core::models::AdministrativeWork {
+            profile: candidate.id,
+            claimed: false,
+        });
+        Ok(candidate.id)
+    }
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
         _ctx: MutationContext,
     ) -> SidResult<bool> {
         let mut inner = self.inner.lock().unwrap();
-        let claim = sid_core::models::InstanceSecret::AdminClaim;
-        if inner.centrally_managed
-            || inner.instance_secrets.get(&claim).map(Vec::as_slice) != Some(claim_sealed)
-        {
-            return Ok(false);
+        match inner.administrative_work {
+            Some(held) if held == work => Ok(false),
+            Some(held) if held.profile != work.profile || held.claimed => Err(
+                sid_core::Error::Conflict("the installation records another claim".into()),
+            ),
+            _ => {
+                inner.administrative_work = Some(work);
+                Ok(true)
+            }
         }
-        if !inner.administrators().is_empty() {
-            // A claim left beside an administrator grants nothing: drop it.
-            inner.instance_secrets.remove(&claim);
-            return Ok(false);
-        }
-        // The engines roll the removal back when the profile is not stored.
-        if !inner.profiles.contains_key(&profile) {
-            return Ok(false);
-        }
-        inner.instance_secrets.remove(&claim);
-        inner.grant_administrator(profile);
-        Ok(true)
     }
     async fn service_binding(
         &self,
@@ -6498,9 +6572,10 @@ impl StorageBackend for MockStorage {
             browsers.contains(&s.id) || s.authenticated_by.is_some_and(|b| browsers.contains(&b))
         };
         if let Some(end) = end_browser {
+            let retries = inner.logout_retries();
             for session in inner.sessions.values() {
                 if ended(session) {
-                    ctx.work.extend(end.owed_by(session));
+                    ctx.work.extend(end.owed_by(session, &retries));
                 }
             }
         }
@@ -6722,6 +6797,18 @@ impl StorageBackend for MockStorage {
         _: Option<sid_core::models::ActionPoint>,
     ) -> SidResult<Vec<sid_core::models::FlowAction>> {
         Ok(vec![])
+    }
+    async fn replay_dead_delivery(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        let replay = sid_plugin::WorkStore::replay_failed_work(self, id, kind).await?;
+        if replay == sid_core::models::WorkReplay::Owed {
+            self.inner.lock().unwrap().complete(&ctx)?;
+        }
+        Ok(replay)
     }
     async fn delete_flow_action(
         &self,
@@ -7095,8 +7182,9 @@ impl StorageBackend for MockStorage {
             .cloned()
             .collect();
         inner.sessions.retain(|_, s| s.profile_id != profile_id);
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         inner.owe(&ctx)?;
         Ok(Some(ended))
@@ -7139,8 +7227,9 @@ impl StorageBackend for MockStorage {
             .filter(|s| s.profile_id == profile_id)
             .cloned()
             .collect();
+        let retries = inner.logout_retries();
         for session in &ended {
-            ctx.work.extend(end.owed_by(session));
+            ctx.work.extend(end.owed_by(session, &retries));
         }
         inner.owe(&ctx)?;
         inner.sessions.retain(|_, s| s.profile_id != profile_id);
@@ -7261,6 +7350,15 @@ impl MockStorageInner {
     /// The claim rows of principal `id`.
     fn claims(&self, id: PrincipalId) -> impl Iterator<Item = &Principal> {
         self.principals.values().filter(move |r| r.id == id)
+    }
+
+    /// The logout retries of every stored client, as a session's end reads
+    /// those of the clients it concerns.
+    fn logout_retries(&self) -> sid_core::models::LogoutRetriesByClient {
+        self.oauth2_clients
+            .iter()
+            .map(|(id, client)| (id.clone(), client.backchannel_logout_retries))
+            .collect()
     }
 
     /// Remove session `id` and the sessions it authenticated, with their
@@ -7607,8 +7705,11 @@ impl sid_plugin::WorkStore for MockStorage {
         let mut inner = self.inner.lock().unwrap();
         let dead = match inner.work.get_mut(&id) {
             Some((r, _, until)) if r.generation == generation && r.state == WorkState::Claimed => {
-                let dead = failure.retry_at.is_none() || r.attempts >= r.max_attempts;
-                r.state = if dead {
+                let dead = !failure.cancelled
+                    && (failure.retry_at.is_none() || r.attempts >= r.max_attempts);
+                r.state = if failure.cancelled {
+                    WorkState::Cancelled
+                } else if dead {
                     WorkState::Failed
                 } else {
                     WorkState::Pending
@@ -7638,6 +7739,57 @@ impl sid_plugin::WorkStore for MockStorage {
             .work
             .get(&id)
             .map(|(r, _, _)| r.clone()))
+    }
+
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<sid_core::models::FailedWorkCursor>,
+        limit: u32,
+    ) -> SidResult<Vec<WorkSnapshot>> {
+        let inner = self.inner.lock().unwrap();
+        let mut failed: Vec<WorkSnapshot> = inner
+            .work
+            .values()
+            .filter(|(r, _, _)| r.kind == *kind && r.state == WorkState::Failed)
+            .map(|(record, payload, _)| WorkSnapshot {
+                record: record.clone(),
+                payload: payload.clone(),
+            })
+            .collect();
+        let place = |w: &WorkSnapshot| (w.record.updated_at, w.record.id.0);
+        failed.sort_unstable_by_key(|w| std::cmp::Reverse(place(w)));
+        Ok(failed
+            .into_iter()
+            .filter(|w| after.is_none_or(|after| place(w) < (after.failed_at, after.id.0)))
+            .take(limit as usize)
+            .collect())
+    }
+
+    async fn replay_failed_work(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        use sid_core::models::WorkReplay;
+        let now = jiff::Timestamp::now();
+        let mut inner = self.inner.lock().unwrap();
+        Ok(match inner.work.get_mut(&id) {
+            Some((r, _, _)) if r.kind == *kind => {
+                if r.state != WorkState::Failed {
+                    WorkReplay::NotFailed
+                } else if r.expires_at.is_some_and(|e| e <= now) {
+                    WorkReplay::Expired
+                } else {
+                    r.state = WorkState::Pending;
+                    r.max_attempts = r.attempts + 1;
+                    r.not_before = now;
+                    r.updated_at = now;
+                    WorkReplay::Owed
+                }
+            }
+            _ => WorkReplay::Absent,
+        })
     }
 
     async fn export_work(&self) -> SidResult<Vec<WorkSnapshot>> {

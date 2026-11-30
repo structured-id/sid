@@ -41,6 +41,7 @@ pub fn validate(snapshot: &Snapshot, rules: &dyn SnapshotRules) -> Result<()> {
     }
     validate_identity(snapshot)?;
     validate_audit(snapshot)?;
+    validate_claim_mappings(snapshot)?;
     validate_opaque_setup(snapshot, rules)?;
     // A held site certificate certifies the site's own key: without it the
     // restored installation could neither read its enrollment nor sign.
@@ -56,6 +57,18 @@ pub fn validate(snapshot: &Snapshot, rules: &dyn SnapshotRules) -> Result<()> {
         "sealed federation site key is oversized",
     )?;
     validate_history(snapshot, rules)
+}
+
+/// Every application's claim mappings satisfy field ownership
+/// ([`sid_core::models::claim_mapping::validate`]): a snapshot is a way to
+/// write that configuration, so one that would fail every issuance of the
+/// application is refused before anything is written.
+fn validate_claim_mappings(snapshot: &Snapshot) -> Result<()> {
+    for client in &snapshot.oauth2_clients {
+        sid_core::models::claim_mapping::validate(&client.claim_mappings)
+            .map_err(|e| invalid(format!("application {}: {e}", client.client_id)))?;
+    }
+    Ok(())
 }
 
 /// Every audit chain verifies on its own, and each chain appears once.
@@ -487,6 +500,15 @@ pub async fn import(
                 return Err(target("the target has a local administrator"));
             }
         }
+    }
+    // The claim's result moves as recorded: the restored installation is a
+    // claimed one from here on, before any administrator is imported.
+    if let Some(work) = snapshot.administrative_work
+        && backend
+            .import_administrative_work(work, audit("import_installation_claim", "installation"))
+            .await?
+    {
+        result.policies += 1;
     }
     if let Some(policy) = &snapshot.enrollment_policy {
         match backend.enrollment_policy().await? {

@@ -2,6 +2,7 @@
 use super::*;
 use crate::recipient_resolver::RecipientResolver;
 use crate::template::TemplateEngine;
+use crate::template_store::{StoredContent, TemplateCustomizations, TemplateStore};
 use jiff::Timestamp;
 use sid_authn::event_relay::{EventFanoutHandler, EventRelayHandler};
 use sid_authn::work_runner::{RunnerConfig, WorkRunner};
@@ -144,6 +145,7 @@ async fn settle(
                     ambiguous: false,
                     retry_at: Some(Timestamp::now()),
                     on_dead: None,
+                    cancelled: false,
                 },
             )
             .await
@@ -521,7 +523,7 @@ async fn test_deliver_outcomes() {
     let busy = ScriptedChannel::new("busy", || Err(DeliveryError::Failed("421".into())));
     let handler = DeliverHandler::new(
         dispatcher(&[Arc::clone(&email), rejected, lost, busy]),
-        templates().await,
+        templates().await.delivery(),
         standalone(),
     );
 
@@ -589,7 +591,11 @@ async fn test_another_instance_delivers_a_committed_customization() {
     .await
     .unwrap();
     let email = ScriptedChannel::new("email", accepted);
-    let handler = DeliverHandler::new(dispatcher(&[Arc::clone(&email)]), other, standalone());
+    let handler = DeliverHandler::new(
+        dispatcher(&[Arc::clone(&email)]),
+        other.delivery(),
+        standalone(),
+    );
     assert!(matches!(
         handler.handle(&delivery_to(owner(), "email")).await,
         WorkOutcome::Done(_)
@@ -599,6 +605,120 @@ async fn test_another_instance_delivers_a_committed_customization() {
         Some("Custom: sid.security.brute_force.v1"),
         "the shipped default was delivered"
     );
+}
+
+/// A host's own source of customizations: what it holds for (channel,
+/// locale) of `security_alert`, or no answer at all.
+struct HostCustomizations {
+    held: Vec<(Channel, &'static str, &'static str)>,
+    answers: bool,
+    /// The candidates each read was asked for.
+    asked: Mutex<Vec<Vec<(Channel, String)>>>,
+}
+
+#[async_trait]
+impl TemplateCustomizations for HostCustomizations {
+    async fn first_customization(
+        &self,
+        _template_id: &str,
+        candidates: &[(Channel, &str)],
+    ) -> sid_core::Result<Option<StoredContent>> {
+        self.asked.lock().unwrap().push(
+            candidates
+                .iter()
+                .map(|(channel, locale)| (*channel, (*locale).to_owned()))
+                .collect(),
+        );
+        if !self.answers {
+            return Err(sid_core::Error::Storage("the host's store is down".into()));
+        }
+        Ok(candidates.iter().find_map(|(channel, locale)| {
+            self.held
+                .iter()
+                .find(|(c, l, _)| c == channel && l == locale)
+                .map(|(_, _, subject)| customized(subject, "<p>host</p>", ""))
+        }))
+    }
+}
+
+/// Deliveries render what a host's own source of customizations holds, by
+/// the same order of choice as over the service's database: the channel in
+/// the recipient's locale, then in `en`, then the email one the same way,
+/// each asked once. With nothing held the shipped text is delivered; a
+/// source that does not answer keeps the delivery owed and sends nothing.
+/// Bug prevented: the shipped default delivered because a host's store
+/// could not be read, or a host bound to PostgreSQL to customize a template.
+#[tokio::test]
+async fn test_a_hosts_customizations_are_delivered() {
+    let engine = || Arc::new(RwLock::new(TemplateEngine::with_default_ce_templates()));
+    let deliver = async |source: Arc<HostCustomizations>, recipient: Recipient, channel: &str| {
+        let sent = ScriptedChannel::new(if channel == "sms" { "sms" } else { "email" }, accepted);
+        let handler = DeliverHandler::new(
+            dispatcher(&[Arc::clone(&sent)]),
+            DeliveryTemplates::new(engine(), source),
+            standalone(),
+        );
+        let outcome = handler.handle(&delivery_to(recipient, channel)).await;
+        let subject = sent.sent.lock().unwrap().first().map(|m| m.1.clone());
+        (outcome, subject)
+    };
+    let host = |held, answers| {
+        Arc::new(HostCustomizations {
+            held,
+            answers,
+            asked: Mutex::new(Vec::new()),
+        })
+    };
+    let french = Recipient {
+        locale: "fr".into(),
+        ..owner()
+    };
+
+    // The recipient's locale wins over `en`.
+    let source = host(
+        vec![
+            (Channel::Email, "en", "Host en"),
+            (Channel::Email, "fr", "Host fr"),
+        ],
+        true,
+    );
+    let (outcome, subject) = deliver(source.clone(), french.clone(), "email").await;
+    assert!(matches!(outcome, WorkOutcome::Done(_)));
+    assert_eq!(subject, Some(Some("Host fr".to_owned())));
+    assert_eq!(
+        *source.asked.lock().unwrap(),
+        [vec![
+            (Channel::Email, "fr".to_owned()),
+            (Channel::Email, "en".to_owned())
+        ]],
+        "each candidate once, in order"
+    );
+
+    // A channel without its own customization renders the email one.
+    let source = host(vec![(Channel::Email, "en", "Host en")], true);
+    let (outcome, subject) = deliver(source.clone(), french, "sms").await;
+    assert!(matches!(outcome, WorkOutcome::Done(_)));
+    assert_eq!(subject, Some(Some("Host en".to_owned())));
+    assert_eq!(
+        *source.asked.lock().unwrap(),
+        [vec![
+            (Channel::Sms, "fr".to_owned()),
+            (Channel::Sms, "en".to_owned()),
+            (Channel::Email, "fr".to_owned()),
+            (Channel::Email, "en".to_owned()),
+        ]]
+    );
+
+    // Nothing held: the shipped text.
+    let (outcome, subject) = deliver(host(Vec::new(), true), owner(), "email").await;
+    assert!(matches!(outcome, WorkOutcome::Done(_)));
+    let shipped = subject.flatten().expect("the shipped subject");
+    assert!(!shipped.starts_with("Host"), "{shipped}");
+
+    // No answer: owed, nothing sent.
+    let (outcome, subject) = deliver(host(Vec::new(), false), owner(), "email").await;
+    assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
+    assert_eq!(subject, None);
 }
 
 /// Regression: only the email `en` customization ever reached delivery. An
@@ -635,7 +755,7 @@ async fn test_channel_and_locale_customizations_are_delivered() {
     );
     let handler = DeliverHandler::new(
         dispatcher(&[Arc::clone(&email), Arc::clone(&sms)]),
-        templates,
+        templates.delivery(),
         standalone(),
     );
     let french = Recipient {
@@ -732,7 +852,7 @@ async fn test_delivery_rechecks_the_recipient_before_sending() {
         let source = Arc::new(HostSource::new(Ok(owner()), still));
         let handler = DeliverHandler::new(
             dispatcher(&[Arc::clone(&email)]),
-            templates().await,
+            templates().await.delivery(),
             Arc::clone(&source) as Arc<dyn RecipientSource>,
         );
         let outcome = handler.handle(&delivery_to(owner(), "email")).await;
@@ -751,7 +871,7 @@ async fn test_delivery_rechecks_the_recipient_before_sending() {
     let source = Arc::new(HostSource::new(Ok(owner()), Ok(true)));
     let handler = DeliverHandler::new(
         dispatcher(&[Arc::clone(&email)]),
-        templates().await,
+        templates().await.delivery(),
         Arc::clone(&source) as Arc<dyn RecipientSource>,
     );
     assert!(matches!(
@@ -785,7 +905,7 @@ async fn test_runner_delivers_and_alerts_dead_letters() {
         Arc::new(PlanHandler::new()),
         Arc::new(DeliverHandler::new(
             dispatcher(&[Arc::clone(&email), webhook]),
-            templates().await,
+            templates().await.delivery(),
             standalone(),
         )),
         Arc::new(EventRelayHandler::new(
@@ -914,6 +1034,23 @@ impl WorkStore for SlowStore {
 
     async fn purge_ended_work(&self, kind: &WorkKind, before: Timestamp) -> sid_core::Result<u64> {
         self.inner.purge_ended_work(kind, before).await
+    }
+
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<sid_core::models::FailedWorkCursor>,
+        limit: u32,
+    ) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {
+        self.inner.list_failed_work(kind, after, limit).await
+    }
+
+    async fn replay_failed_work(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+    ) -> sid_core::Result<sid_core::models::WorkReplay> {
+        self.inner.replay_failed_work(id, kind).await
     }
 
     async fn export_work(&self) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {

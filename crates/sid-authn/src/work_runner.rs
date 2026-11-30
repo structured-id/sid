@@ -35,6 +35,9 @@ pub enum WorkOutcome {
     Ambiguous(String),
     /// Can never succeed (a rejected recipient): failed now, no retry.
     Permanent(String),
+    /// No longer owed (its target was removed since): recorded cancelled
+    /// with the reason, neither done nor a dead letter.
+    Cancelled(String),
 }
 
 /// Delays between attempts: the delay after attempt `n` is entry `n - 1`,
@@ -293,7 +296,7 @@ async fn commit_completions(
 }
 
 /// Why work whose last attempt was abandoned ended.
-pub const ABANDONED_LAST_ATTEMPT: &str = "lease expired on the last attempt";
+pub use sid_core::models::ABANDONED_LAST_ATTEMPT;
 
 /// Run one attempt and record its outcome.
 async fn attempt(
@@ -313,6 +316,20 @@ async fn attempt(
         WorkOutcome::DoneWith { result, follow_up } => {
             let recorded = complete(completer, work, result, follow_up).await;
             return report(work, recorded, Settled::Completed);
+        }
+        WorkOutcome::Cancelled(reason) => {
+            let failure = WorkFailure {
+                on_dead: None,
+                error: reason,
+                ambiguous: false,
+                retry_at: None,
+                cancelled: true,
+            };
+            return report(
+                work,
+                storage.fail_work(work.id, work.generation, &failure).await,
+                Settled::Cancelled,
+            );
         }
         WorkOutcome::Retry(error) => (error, false, true),
         WorkOutcome::Ambiguous(error) => (error, true, true),
@@ -338,6 +355,7 @@ async fn attempt(
         error,
         ambiguous,
         retry_at,
+        cancelled: false,
     };
     report(
         work,
@@ -365,6 +383,7 @@ async fn abandoned(
         error: ABANDONED_LAST_ATTEMPT.into(),
         ambiguous: true,
         retry_at: None,
+        cancelled: false,
     };
     report(
         work,

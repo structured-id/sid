@@ -62,7 +62,10 @@ const CLIENT: &str = "c.client_id AS client_id, c.project_id AS project_id,
     c.require_verified_phone AS require_verified_phone,
     c.backchannel_logout_uri AS backchannel_logout_uri,
     c.backchannel_logout_session_required AS backchannel_logout_session_required,
+    c.backchannel_logout_retries AS backchannel_logout_retries,
     c.post_logout_redirect_uris AS post_logout_redirect_uris,
+    c.dpop_mode AS dpop_mode, c.dpop_proof_max_age AS dpop_proof_max_age,
+    c.dpop_bound_access_tokens AS dpop_bound_access_tokens,
     c.claim_mappings AS claim_mappings, c.claim_requests AS claim_requests,
     c.login_strategy AS login_strategy,
     c.show_federation_button AS show_federation_button,
@@ -417,6 +420,19 @@ fn insert_resource(
 
 // === OAuth clients ===
 
+/// A stored count of logout retries; one outside the setting's range is an
+/// error, never the default.
+pub(super) fn logout_retries(stored: i64) -> SidResult<sid_core::models::LogoutRetries> {
+    u32::try_from(stored)
+        .ok()
+        .and_then(|retries| sid_core::models::LogoutRetries::try_from(retries).ok())
+        .ok_or_else(|| {
+            SidError::Storage(format!(
+                "backchannel_logout_retries: {stored} is out of range"
+            ))
+        })
+}
+
 fn client(row: &Row) -> SidResult<OAuth2Client> {
     let federation_timeout_ms = get_int(row, "federation_timeout_ms")?;
     let required_acr = get_opt_text(row, "required_acr")?
@@ -438,6 +454,28 @@ fn client(row: &Row) -> SidResult<OAuth2Client> {
             None | Some(Value::Null) => Ok(None),
             Some(_) => get_bool(row, name).map(Some),
         }
+    };
+    // A client stored before the DPoP policy existed carries none of its
+    // properties and reads as the default: a proof accepted, none required.
+    let dpop = sid_core::models::DpopPolicy {
+        mode: get_opt_parsed(row, "dpop_mode")?.unwrap_or_default(),
+        proof_max_age: match row.get("dpop_proof_max_age") {
+            None | Some(Value::Null) => None,
+            Some(_) => {
+                let seconds = get_int(row, "dpop_proof_max_age")?;
+                Some(
+                    u32::try_from(seconds)
+                        .ok()
+                        .and_then(|seconds| seconds.try_into().ok())
+                        .ok_or_else(|| {
+                            SidError::Storage(format!(
+                                "dpop_proof_max_age: {seconds} is outside the issuer's window"
+                            ))
+                        })?,
+                )
+            }
+        },
+        client_bound: opt_bool("dpop_bound_access_tokens")?.unwrap_or(false),
     };
     Ok(OAuth2Client {
         client_id: get_text(row, "client_id")?,
@@ -481,7 +519,9 @@ fn client(row: &Row) -> SidResult<OAuth2Client> {
         require_verified_phone: opt_bool("require_verified_phone")?,
         backchannel_logout_uri: get_opt_text(row, "backchannel_logout_uri")?,
         backchannel_logout_session_required: get_bool(row, "backchannel_logout_session_required")?,
+        backchannel_logout_retries: logout_retries(get_int(row, "backchannel_logout_retries")?)?,
         post_logout_redirect_uris: get_texts(row, "post_logout_redirect_uris")?,
+        dpop,
         claim_mappings,
         claim_requests,
         login_strategy: get_parsed(row, "login_strategy")?,
@@ -602,8 +642,24 @@ fn client_params(client: &OAuth2Client) -> SidResult<Params> {
             Value::Bool(client.backchannel_logout_session_required),
         )
         .with(
+            "backchannel_logout_retries",
+            Value::Int(i64::from(client.backchannel_logout_retries.get())),
+        )
+        .with(
             "post_logout_redirect_uris",
             texts(&client.post_logout_redirect_uris),
+        )
+        .with("dpop_mode", text(client.dpop.mode.as_str()))
+        .with(
+            "dpop_proof_max_age",
+            client
+                .dpop
+                .proof_max_age
+                .map_or(Value::Null, |age| Value::Int(i64::from(age.seconds()))),
+        )
+        .with(
+            "dpop_bound_access_tokens",
+            Value::Bool(client.dpop.client_bound),
         )
         .with("claim_mappings", claim_mappings)
         .with("claim_requests", claim_requests)
@@ -635,6 +691,7 @@ const CLIENT_SET: &str = "c.client_secret_hash = $client_secret_hash,
     c.require_verified_phone = $require_verified_phone,
     c.backchannel_logout_uri = $backchannel_logout_uri,
     c.backchannel_logout_session_required = $backchannel_logout_session_required,
+    c.backchannel_logout_retries = $backchannel_logout_retries,
     c.claim_mappings = $claim_mappings, c.claim_requests = $claim_requests,
     c.logo_uri = $logo_uri,
     c.token_endpoint_auth_method = $token_endpoint_auth_method,
@@ -646,7 +703,9 @@ const CLIENT_SET: &str = "c.client_secret_hash = $client_secret_hash,
     c.federation_timeout_ms = $federation_timeout_ms, c.unified_input = $unified_input,
     c.org_id = $org_id, c.default_resource = $default_resource,
     c.post_logout_redirect_uris = $post_logout_redirect_uris, c.jwks = $jwks,
-    c.participant_admission = $participant_admission";
+    c.participant_admission = $participant_admission,
+    c.dpop_mode = $dpop_mode, c.dpop_proof_max_age = $dpop_proof_max_age,
+    c.dpop_bound_access_tokens = $dpop_bound_access_tokens";
 
 fn get_client(tx: &Statements<'_>, client_id: &str) -> SidResult<Option<OAuth2Client>> {
     let rows = tx.run(
@@ -728,7 +787,10 @@ pub(super) fn insert_client(
             require_verified_phone: $require_verified_phone,
             backchannel_logout_uri: $backchannel_logout_uri,
             backchannel_logout_session_required: $backchannel_logout_session_required,
+            backchannel_logout_retries: $backchannel_logout_retries,
             post_logout_redirect_uris: $post_logout_redirect_uris,
+            dpop_mode: $dpop_mode, dpop_proof_max_age: $dpop_proof_max_age,
+            dpop_bound_access_tokens: $dpop_bound_access_tokens,
             claim_mappings: $claim_mappings, claim_requests: $claim_requests,
             login_strategy: $login_strategy,
             show_federation_button: $show_federation_button,

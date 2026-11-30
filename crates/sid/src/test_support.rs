@@ -115,6 +115,15 @@ pub(crate) async fn stored_credential(
 
 /// An installation administrator signed in as `profile`.
 pub(crate) fn administrator(profile: ProfileId) -> sid_authn::caller::Caller {
+    signed_in(profile, sid_authn::account_roles::ADMIN_ROLE_CLAIM)
+}
+
+/// `profile` signed in without the administrator role.
+pub(crate) fn member(profile: ProfileId) -> sid_authn::caller::Caller {
+    signed_in(profile, "")
+}
+
+fn signed_in(profile: ProfileId, roles: &str) -> sid_authn::caller::Caller {
     let now = jiff::Timestamp::now().as_second();
     sid_authn::caller::Caller::from_claims(&sid_authn::jwt::AccessTokenClaims {
         sub: profile.to_string(),
@@ -127,7 +136,7 @@ pub(crate) fn administrator(profile: ProfileId) -> sid_authn::caller::Caller {
         auth_time: now,
         acr: "standard".into(),
         scope: "openid".into(),
-        roles: sid_authn::account_roles::ADMIN_ROLE_CLAIM.into(),
+        roles: roles.into(),
         sid: uuid::Uuid::now_v7().to_string(),
         amr: vec!["pwd".into()],
         jti: uuid::Uuid::now_v7().to_string(),
