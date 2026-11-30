@@ -98,6 +98,11 @@ const OWN_COLUMNS: &[(&str, &str, &str)] = &[
         "when this store recorded central management; never read",
     ),
     (
+        "installation_claim",
+        "claimed_at",
+        "when this store recorded the claim's result; never read",
+    ),
+    (
         "enrollment_policy",
         "updated_at",
         "when this store recorded the policy; never read",
@@ -327,6 +332,7 @@ fn client_for(app: &Application, org: OrgId) -> OAuth2Client {
         backchannel_logout_session_required: false,
         backchannel_logout_retries: sid_core::models::LogoutRetries::try_from(2).unwrap(),
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
@@ -1062,17 +1068,31 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             .unwrap()
     );
     // A user the connector created, known to it by its own identifier.
+    let provisioned = Profile::new(None::<String>);
     source
         .write_directory_user(
             &sid_core::models::DirectoryUserWrite::new(
                 sid_core::models::DirectoryWriteMode::Create,
-                Profile::new(None::<String>),
+                provisioned.clone(),
             )
             .by_source(connector.id, Some("HR-1".into())),
             ctx(),
         )
         .await
         .unwrap();
+    // A group the connector assigned that user to: the assignment is the
+    // connector's own and rests on the user's resource.
+    let provisioned_group = sid_core::models::Group::new(ProjectId::SYSTEM, "provisioned");
+    let mut assign = sid_core::models::DirectoryGroupWrite::new(
+        sid_core::models::DirectoryWriteMode::Create,
+        provisioned_group.clone(),
+    )
+    .by_source(connector.id);
+    assign.add_members.push(sid_core::models::GroupMember::new(
+        provisioned_group.id,
+        provisioned.id,
+    ));
+    source.write_directory_group(&assign, ctx()).await.unwrap();
     // A role the connector holds: its revision counts the grant, and the
     // restored connector keeps that revision.
     let provisioner = Role::new(ProjectId::SYSTEM, "provisioner", "Provisioner");
@@ -1138,6 +1158,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         hosts: vec!["app.sid.example.com".into()],
                         pattern: Some(r"[a-z]+\.apps\.sid\.example\.com".into()),
                     },
+                    site_name: Some("Example site".into()),
                     revision: 2,
                 },
                 None,
@@ -1173,6 +1194,19 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     assert_eq!(
         source.adopt_central_management(ctx()).await.unwrap(),
         CentralAdoption::Adopted
+    );
+    // The result of a claim, as a restore records it: the table moves whole.
+    assert!(
+        source
+            .import_administrative_work(
+                sid_core::models::AdministrativeWork {
+                    profile: ProfileId::generate(),
+                    claimed: true,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap()
     );
     // The admitted platform CA set: its publication, a held revision, a
     // withdrawn generation that revision no longer lists and a revocation.

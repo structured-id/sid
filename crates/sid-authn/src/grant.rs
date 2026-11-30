@@ -6,7 +6,6 @@
 //! the refresh token family.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -14,8 +13,8 @@ use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use sid_core::models::dpop::DPopBinding;
 use sid_core::models::{
-    ActorFence, AuditEntry, AuthCodeRedemption, IssuedSubject, MutationContext, OAuth2Client,
-    OidcIssuer, ResourceId, Session, SessionId,
+    ActorFence, AuditEntry, AuthCodeRedemption, DpopMode, DpopPolicy, IssuedSubject,
+    MutationContext, OAuth2Client, OidcIssuer, ResourceId, Session, SessionId,
 };
 use sid_plugin::GrantStore;
 use tracing::warn;
@@ -78,7 +77,7 @@ pub struct AccountClaims {
     pub roles: Vec<String>,
     /// Present when the account can be described in an ID token.
     pub id_token: Option<IdTokenAccount>,
-    pub custom_claims: Option<HashMap<String, serde_json::Value>>,
+    pub custom_claims: Option<crate::claim_mapping::AddedClaims>,
 }
 
 /// What a token endpoint host supplies to a grant. One value serves one
@@ -108,14 +107,19 @@ pub trait GrantHost: Send + Sync {
         bound: ResourceId,
     ) -> Result<Target, Self::Error>;
 
-    /// The request's DPoP proof, validated; `None` without one.
-    async fn proof(&self) -> Result<Option<DPopBinding>, Self::Error>;
+    /// The request's DPoP proof, validated under `policy`, the DPoP policy
+    /// that applies to this request
+    /// ([`crate::dpop::DPopValidator::validate_for_client`]); `None` for a
+    /// request without one that the policy admits.
+    async fn proof(&self, policy: &DpopPolicy) -> Result<Option<DPopBinding>, Self::Error>;
 
     /// The account `owner` names; `None` when it no longer exists.
     async fn account(&self, owner: &Self::Owner) -> Result<Option<Self::Account>, Self::Error>;
 
     /// The claims the tokens issued to `client` by `issuer` carry for
-    /// `account` under `scopes`.
+    /// `account`. `scopes` are those the access token carries for its
+    /// resource, the ones its conditional attributes go by; whether an ID
+    /// Token is issued is the grant's own decision, not read from them.
     ///
     /// Without `continuing` this is a first issuance: the host resolves the
     /// subject, allocating what the hop needs. With it the tokens continue a
@@ -230,6 +234,15 @@ pub async fn redeem_code<H: GrantHost>(
         .map_err(GrantFailure::Storage)?
         .ok_or_else(|| GrantFailure::invalid_grant("authorization code not found"))?;
     if auth_code.used {
+        // A used code ends the session of its first use only for a request
+        // that could have redeemed it: the code's client with its redirect
+        // URI and PKCE verifier, under the client's DPoP policy (the proof
+        // is admitted here, once). Anyone else merely knows the code's
+        // value, and ending a session is not theirs to cause.
+        host.oauth2()
+            .check_repeated_exchange(&client, &auth_code, request.code_verifier, redirect_uri)
+            .map_err(|e| GrantFailure::invalid_grant(e.to_string()))?;
+        host.proof(&client.dpop).await.map_err(GrantFailure::Host)?;
         end_compromised(host, auth_code.session_id, "auth_code.reuse").await?;
         return Err(GrantFailure::invalid_grant(
             "authorization code already used",
@@ -272,9 +285,12 @@ pub async fn redeem_code<H: GrantHost>(
         .await
         .map_err(GrantFailure::Host)?;
 
-    let proof = host.proof().await.map_err(GrantFailure::Host)?;
+    let proof = host.proof(&client.dpop).await.map_err(GrantFailure::Host)?;
+    // The scopes the access token carries, computed once: its `scope` and
+    // the attributes conditional on a scope go by the same set.
+    let token_scopes = target.granted_scopes(exchanged.scopes());
     let mut claims = host
-        .claims(&account, &issuer, &client, exchanged.scopes(), None)
+        .claims(&account, &issuer, &client, &token_scopes, None)
         .await
         .map_err(GrantFailure::Host)?;
     // The proof made when the code was authorized goes into the ID Token of
@@ -292,7 +308,7 @@ pub async fn redeem_code<H: GrantHost>(
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, refresh) = host
         .oauth2()
-        .issue_tokens(
+        .issue_tokens_for(
             &signer,
             &claims.sub,
             &claims.roles,
@@ -300,6 +316,7 @@ pub async fn redeem_code<H: GrantHost>(
             &client,
             &target,
             exchanged.scopes(),
+            &token_scopes,
             exchanged.nonce(),
             proof.as_ref(),
             claims.custom_claims.as_ref(),
@@ -357,8 +374,21 @@ pub async fn refresh<H: GrantHost>(
     // A key-bound refresh token is used only with a proof for its key
     // (RFC 9449 §5), checked before its rotation state: without the key a
     // copied token neither rotates nor, when retired, ends its family and
-    // session, so token-only theft is no sign-out primitive.
-    let proof = host.proof().await.map_err(GrantFailure::Host)?;
+    // session, so token-only theft is no sign-out primitive. The binding
+    // outlives the client's settings: a token already bound takes the proof
+    // for its key whatever the client's mode is now, DPoP turned off
+    // included, and the key check below refuses a request without one; only
+    // a token never bound follows the mode.
+    let policy = if presented.dpop_jkt.is_some() {
+        DpopPolicy {
+            mode: DpopMode::Accepted,
+            client_bound: false,
+            ..client.dpop
+        }
+    } else {
+        client.dpop
+    };
+    let proof = host.proof(&policy).await.map_err(GrantFailure::Host)?;
     if let Some(bound) = presented.dpop_jkt.as_deref()
         && proof.as_ref().map(|b| b.jkt.as_str()) != Some(bound)
     {
@@ -426,14 +456,11 @@ pub async fn refresh<H: GrantHost>(
         .ok_or_else(|| {
             GrantFailure::invalid_grant("the session's tokens were not issued by this issuer")
         })?;
+    // The scopes the access token carries now, computed once: a scope the
+    // resource no longer grants takes its conditional attributes with it.
+    let token_scopes = target.granted_scopes(validated.scopes());
     let claims = host
-        .claims(
-            &account,
-            &issuer,
-            &client,
-            validated.scopes(),
-            Some(&issued),
-        )
+        .claims(&account, &issuer, &client, &token_scopes, Some(&issued))
         .await
         .map_err(GrantFailure::Host)?;
     // Whatever the host answered, one session carries one subject.
@@ -445,7 +472,7 @@ pub async fn refresh<H: GrantHost>(
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, mut rotated_to) = host
         .oauth2()
-        .issue_tokens(
+        .issue_tokens_for(
             &signer,
             &claims.sub,
             &claims.roles,
@@ -453,6 +480,7 @@ pub async fn refresh<H: GrantHost>(
             &client,
             &target,
             validated.scopes(),
+            &token_scopes,
             None,
             proof.as_ref(),
             claims.custom_claims.as_ref(),

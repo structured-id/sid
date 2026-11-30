@@ -12,6 +12,7 @@ use common::TestServices;
 use common::mock_storage::MockStorage;
 use common::oauth_client::{authorize_code, code_exchange};
 use common::{test_client, test_profile};
+use sid_core::models::{DpopMode, DpopPolicy, OAuth2Client};
 use sid_proto::sid::v1::auth_service_server::AuthService;
 use sid_proto::sid::v1::*;
 use tonic::{Code, Request};
@@ -60,6 +61,12 @@ fn proof(htu: &str) -> String {
 
 /// A DPoP proof for `htm htu`, signed with the test ES256 key.
 fn proof_for(htm: &str, htu: &str) -> String {
+    proof_made(htm, htu, 0)
+}
+
+/// A DPoP proof for `htm htu` made `seconds_ago`, signed with the test ES256
+/// key.
+fn proof_made(htm: &str, htu: &str, seconds_ago: i64) -> String {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(serde_json::json!({
         "kty": "EC",
@@ -75,7 +82,7 @@ fn proof_for(htm: &str, htu: &str) -> String {
         "jti": uuid::Uuid::now_v7().to_string(),
         "htm": htm,
         "htu": htu,
-        "iat": jiff::Timestamp::now().as_second(),
+        "iat": jiff::Timestamp::now().as_second() - seconds_ago,
     });
     let key = EncodingKey::from_ec_pem(include_bytes!(
         "../../sid-authn/tests/fixtures/test_es256_private.pem"
@@ -193,15 +200,375 @@ async fn proof_for_the_root_endpoint_is_refused_at_the_issuers() {
     assert_eq!(err.code(), Code::InvalidArgument);
 }
 
-/// The body is not where a proof travels: one placed there binds nothing.
+/// A client that states nothing about DPoP sends no proof and gets a Bearer
+/// token bound to no key: the proof is its choice on each request.
 #[tokio::test]
-async fn proof_in_body_is_ignored() {
+async fn without_a_proof_an_ordinary_client_gets_bearer() {
     let (svc, code) = services().await;
-    let mut req = code_exchange(&svc, &code);
-    req.get_mut().dpop_proof = Some(proof(&token_endpoint(&svc)));
 
-    let issued = svc.auth.o_auth2_token(req).await.unwrap().into_inner();
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .unwrap()
+        .into_inner();
 
+    assert_eq!(issued.token_type, "Bearer");
+    assert!(claims(&issued.access_token).get("cnf").is_none());
+}
+
+/// A `DPoP` header that is present and empty is a proof that does not
+/// verify, not a request without one: an ordinary client gets no Bearer
+/// token for it, and the refusal consumes nothing.
+/// Bug prevented: an empty header read as absent and answered with Bearer.
+#[tokio::test]
+async fn an_empty_dpop_header_is_not_a_request_without_one() {
+    let (svc, code) = services().await;
+    let err = svc
+        .auth
+        .o_auth2_token(with_dpop(code_exchange(&svc, &code), ""))
+        .await
+        .expect_err("an empty DPoP header");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .expect("the refused request consumed the code")
+        .into_inner();
+    assert_eq!(issued.token_type, "Bearer");
+}
+
+/// The services with the test client under the DPoP policy `dpop`, and an
+/// authorization code for it.
+async fn services_under(dpop: DpopPolicy) -> (TestServices, String) {
+    let profile = test_profile();
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_client(OAuth2Client {
+                dpop,
+                ..test_client()
+            })
+            .with_profile(profile.clone()),
+    );
+    let code = authorize_code(&svc, &profile).await;
+    (svc, code)
+}
+
+fn mode(mode: DpopMode) -> DpopPolicy {
+    DpopPolicy {
+        mode,
+        ..DpopPolicy::default()
+    }
+}
+
+/// The OAuth `error` of a refused token request.
+fn oauth_error(err: &tonic::Status) -> Option<String> {
+    tonic_types::StatusExt::get_error_details(err)
+        .error_info()
+        .and_then(|info| info.metadata.get("oauthError").cloned())
+}
+
+/// A client whose issuer requires DPoP gets nothing without a proof, and the
+/// refusal consumes nothing: the same code is then redeemed with a proof and
+/// its token is bound. The requirement is the issuer's or the client's own
+/// registered `dpop_bound_access_tokens` (RFC 9449 §5.2) alike.
+/// Bug prevented: a client that must use DPoP issued a Bearer token.
+#[tokio::test]
+async fn a_required_proof_is_required() {
+    for (case, policy) in [
+        ("the issuer requires it", mode(DpopMode::Required)),
+        (
+            "the client registered it",
+            DpopPolicy {
+                client_bound: true,
+                ..DpopPolicy::default()
+            },
+        ),
+    ] {
+        let (svc, code) = services_under(policy).await;
+        let err = svc
+            .auth
+            .o_auth2_token(code_exchange(&svc, &code))
+            .await
+            .expect_err("a request without the required proof");
+        assert_eq!(
+            oauth_error(&err).as_deref(),
+            Some("invalid_dpop_proof"),
+            "{case}"
+        );
+
+        let issued = svc
+            .auth
+            .o_auth2_token(with_dpop(code_exchange(&svc, &code), &proof(&token_rpc())))
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the refused request consumed the code: {e:?}"))
+            .into_inner();
+        assert_eq!(issued.token_type, "DPoP", "{case}");
+        assert_eq!(claims(&issued.access_token)["cnf"]["jkt"], TEST_JKT);
+    }
+}
+
+/// A client whose issuer turned DPoP off gets nothing for a request carrying
+/// a proof: the proof is neither used nor dropped into a Bearer token, and
+/// the refusal consumes nothing. Without a proof the client gets Bearer.
+/// Bug prevented: a refused proof silently treated as absent.
+#[tokio::test]
+async fn a_proof_is_refused_while_dpop_is_off() {
+    let (svc, code) = services_under(mode(DpopMode::Off)).await;
+    let err = svc
+        .auth
+        .o_auth2_token(with_dpop(code_exchange(&svc, &code), &proof(&token_rpc())))
+        .await
+        .expect_err("a proof while DPoP is off");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .expect("the refused request consumed the code")
+        .into_inner();
+    assert_eq!(issued.token_type, "Bearer");
+    assert!(claims(&issued.access_token).get("cnf").is_none());
+}
+
+/// A client's proof age limit shortens what the issuer accepts from it: a
+/// proof older than the limit is refused there and accepted from a client
+/// without one, and a fresh proof passes the limit.
+#[tokio::test]
+async fn a_proof_older_than_the_clients_limit_is_refused() {
+    let limited = DpopPolicy {
+        proof_max_age: Some(10.try_into().unwrap()),
+        ..DpopPolicy::default()
+    };
+    let (svc, code) = services_under(limited).await;
+    let err = svc
+        .auth
+        .o_auth2_token(with_dpop(
+            code_exchange(&svc, &code),
+            &proof_made("POST", &token_rpc(), 30),
+        ))
+        .await
+        .expect_err("a proof older than the client's limit");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+    let issued = svc
+        .auth
+        .o_auth2_token(with_dpop(code_exchange(&svc, &code), &proof(&token_rpc())))
+        .await
+        .expect("a fresh proof inside the limit")
+        .into_inner();
+    assert_eq!(issued.token_type, "DPoP");
+
+    // The same age is inside the issuer's own window.
+    let (svc, code) = services().await;
+    let issued = svc
+        .auth
+        .o_auth2_token(with_dpop(
+            code_exchange(&svc, &code),
+            &proof_made("POST", &token_rpc(), 30),
+        ))
+        .await
+        .expect("inside the issuer's window")
+        .into_inner();
+    assert_eq!(issued.token_type, "DPoP");
+}
+
+/// The binding of a public client's refresh token outlives the client's
+/// settings: after its issuer turns DPoP off, the token already bound still
+/// renews only with a proof for its key, and its tokens stay bound.
+/// Bug prevented: turning DPoP off left a bound refresh token unusable, or
+/// usable without its key.
+#[tokio::test]
+async fn a_bound_refresh_token_keeps_its_key_after_dpop_is_turned_off() {
+    let (svc, code) = services().await;
+    let issued = svc
+        .auth
+        .o_auth2_token(with_dpop(code_exchange(&svc, &code), &proof(&token_rpc())))
+        .await
+        .unwrap()
+        .into_inner();
+    let bound = issued.refresh_token.unwrap();
+
+    let mut client = svc
+        .storage
+        .get_oauth2_client("test-client")
+        .await
+        .unwrap()
+        .unwrap();
+    client.dpop.mode = DpopMode::Off;
+    assert!(
+        svc.storage
+            .update_oauth2_client(
+                &client,
+                sid_core::models::AuditEntry::system("test", "dpop off").into()
+            )
+            .await
+            .unwrap()
+    );
+
+    let err = svc
+        .auth
+        .o_auth2_token(refresh(&svc, &bound))
+        .await
+        .expect_err("a bound refresh token without its key");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+
+    let renewed = svc
+        .auth
+        .o_auth2_token(with_dpop(refresh(&svc, &bound), &proof(&token_rpc())))
+        .await
+        .expect("a bound refresh token with its key")
+        .into_inner();
+    assert_eq!(renewed.token_type, "DPoP");
+    assert_eq!(claims(&renewed.access_token)["cnf"]["jkt"], TEST_JKT);
+}
+
+/// A registered confidential client asking for its own token follows the
+/// same policy as its code and refresh requests: required refuses a request
+/// without a proof, off refuses one with a proof, and the default takes
+/// either.
+#[tokio::test]
+async fn client_credentials_follow_the_clients_policy() {
+    let service = |dpop: DpopPolicy| OAuth2Client {
+        dpop,
+        grant_types: vec!["client_credentials".into()],
+        ..common::confidential_client()
+    };
+    let ask = |svc: &TestServices| {
+        common::as_client(
+            OAuth2TokenRequest {
+                grant_type: "client_credentials".to_string(),
+                issuer_handle: svc.issuer.handle.to_string(),
+                ..Default::default()
+            },
+            common::CONFIDENTIAL_CLIENT,
+            common::CONFIDENTIAL_SECRET,
+        )
+    };
+    for (policy, without, with) in [
+        (DpopPolicy::default(), Some("Bearer"), Some("DPoP")),
+        (mode(DpopMode::Required), None, Some("DPoP")),
+        (mode(DpopMode::Off), Some("Bearer"), None),
+    ] {
+        let svc = TestServices::new(MockStorage::new().with_client(service(policy)));
+        for (request, expected) in [
+            (ask(&svc), without),
+            (with_dpop(ask(&svc), &proof(&token_rpc())), with),
+        ] {
+            let answered = svc.auth.o_auth2_token(request).await;
+            match expected {
+                Some(token_type) => assert_eq!(
+                    answered
+                        .unwrap_or_else(|e| panic!("{policy:?}: {e:?}"))
+                        .into_inner()
+                        .token_type,
+                    token_type,
+                    "{policy:?}"
+                ),
+                None => assert_eq!(
+                    oauth_error(&answered.expect_err("refused by the policy")).as_deref(),
+                    Some("invalid_dpop_proof"),
+                    "{policy:?}"
+                ),
+            }
+        }
+    }
+}
+
+/// An approved device request of a client under `dpop`: the services and the
+/// device's poll at the token endpoint.
+async fn approved_device(
+    dpop: DpopPolicy,
+) -> (TestServices, impl Fn() -> Request<OAuth2TokenRequest>) {
+    const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+    let profile = test_profile();
+    let mut client = OAuth2Client {
+        dpop,
+        ..test_client()
+    };
+    client.grant_types.push(DEVICE_GRANT.into());
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_client(client.clone())
+            .with_profile(profile.clone()),
+    );
+    let issuer_handle = svc.issuer.handle.to_string();
+    let started = svc
+        .auth
+        .start_device_authorization(Request::new(DeviceAuthorizationRequest {
+            client_id: Some(client.client_id.clone()),
+            scope: Some("openid".to_string()),
+            issuer_handle: issuer_handle.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("device authorization starts")
+        .into_inner();
+    let session = common::authenticated_session(&profile, sid_core::models::AuthLevel::Basic, 0);
+    let bearer = common::stored_session_token(&svc, &profile, session).await;
+    let mut approval = Request::new(SubmitDeviceUserCodeRequest {
+        user_code: started.user_code,
+        approve: true,
+    });
+    approval
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    svc.auth
+        .submit_device_user_code(approval)
+        .await
+        .expect("the user approves");
+    let poll = move || {
+        Request::new(OAuth2TokenRequest {
+            grant_type: DEVICE_GRANT.to_string(),
+            device_code: Some(started.device_code.clone()),
+            client_id: Some(client.client_id.clone()),
+            issuer_handle: issuer_handle.clone(),
+            ..Default::default()
+        })
+    };
+    (svc, poll)
+}
+
+/// A device's poll follows its client's policy like the other grants. Under
+/// a required proof a poll without one is refused and takes nothing, neither
+/// the approved code nor its poll interval: the next poll, with a proof, gets
+/// a token bound to its key. While DPoP is off a poll carrying a proof is
+/// refused, and the next one without it gets Bearer.
+/// Bug prevented: a client that must use DPoP issued a Bearer token through
+/// the device authorization grant, its proof ignored.
+#[tokio::test]
+async fn the_device_grant_follows_the_clients_policy() {
+    let (svc, poll) = approved_device(mode(DpopMode::Required)).await;
+    let err = svc
+        .auth
+        .o_auth2_token(poll())
+        .await
+        .expect_err("a poll without the required proof");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+    let issued = svc
+        .auth
+        .o_auth2_token(with_dpop(poll(), &proof(&token_rpc())))
+        .await
+        .expect("the refused poll took the code or its interval")
+        .into_inner();
+    assert_eq!(issued.token_type, "DPoP");
+    assert_eq!(claims(&issued.access_token)["cnf"]["jkt"], TEST_JKT);
+
+    let (svc, poll) = approved_device(mode(DpopMode::Off)).await;
+    let err = svc
+        .auth
+        .o_auth2_token(with_dpop(poll(), &proof(&token_rpc())))
+        .await
+        .expect_err("a proof while DPoP is off");
+    assert_eq!(oauth_error(&err).as_deref(), Some("invalid_dpop_proof"));
+    let issued = svc
+        .auth
+        .o_auth2_token(poll())
+        .await
+        .expect("the refused poll took the code or its interval")
+        .into_inner();
     assert_eq!(issued.token_type, "Bearer");
     assert!(claims(&issued.access_token).get("cnf").is_none());
 }

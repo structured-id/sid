@@ -446,6 +446,7 @@ pub fn test_client() -> sid_core::models::OAuth2Client {
         backchannel_logout_session_required: false,
         backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: sid_core::models::LoginStrategy::LocalFirst,
@@ -1931,7 +1932,7 @@ impl TestServices {
             jwt.clone(),
             revocation_cache.clone(),
             cascade_service,
-            test_key_manager(),
+            auth.clone(),
         );
         let flow_config =
             FlowConfigServiceImpl::new(storage.clone(), jwt.clone(), revocation_cache.clone());

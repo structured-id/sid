@@ -14,7 +14,11 @@ use super::security_policy::EnforcementMode;
 use super::session::AuthLevel;
 use super::{ApplicationId, ProfileId, ProjectId, ResourceId};
 
+mod dpop;
 mod keys;
+pub use dpop::{
+    DeclaredWhileOff, DpopMode, DpopPolicy, DpopRefusal, ProofMaxAge, ProofMaxAgeOutOfRange,
+};
 pub use keys::ClientKeySet;
 
 fn default_true() -> bool {
@@ -375,6 +379,12 @@ pub struct OAuth2Client {
     /// (OIDC RP-Initiated Logout 1.0 §3.1); exact match required.
     #[serde(default)]
     pub post_logout_redirect_uris: Vec<String>,
+
+    // ─── DPoP (RFC 9449) ───────────────────────────────────────
+    /// The client's DPoP policy at the token endpoint: the issuer's
+    /// settings and the client's own declaration.
+    #[serde(default)]
+    pub dpop: DpopPolicy,
 
     // ─── Claim Mappings (AUTH-017) ────────────────────────────────
     /// Per-client claim mappings: profile field → JWT claim.

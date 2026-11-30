@@ -286,6 +286,10 @@ enum Proof {
 struct Client {
     provers: BTreeMap<usize, ZkppProver>,
     operations: BTreeMap<uuid::Uuid, [u8; 32]>,
+    /// Those of them started with the installation's claim: they install
+    /// the first password of the account the installation prepared, so no
+    /// new account's enrollment is admitted for them.
+    claiming: std::collections::BTreeSet<uuid::Uuid>,
 }
 
 impl Client {
@@ -481,7 +485,7 @@ impl Served {
                 storage.clone(),
                 installation.key_manager.clone(),
             ),
-            admin: Admin::new(storage.clone(), cascade, installation.key_manager.clone()),
+            admin: Admin::new(storage.clone(), cascade),
             authorization: installation.authorization(sid_authz::cedar::CedarService::new()),
             registration: Registration::new(
                 storage,
@@ -529,10 +533,13 @@ impl Served {
             .await?;
         let context = start.history.ok_or("the start names its operation")?;
         let operation = sid_authn::password_operation::operation_id(context.operation_id.as_ref())?;
-        client.operations.insert(
-            uuid::Uuid::from_bytes(*operation.as_bytes()),
-            array32(&context.owner_domain, "owner domain")?,
-        );
+        let operation = uuid::Uuid::from_bytes(*operation.as_bytes());
+        client
+            .operations
+            .insert(operation, array32(&context.owner_domain, "owner domain")?);
+        if claim.is_some() {
+            client.claiming.insert(operation);
+        }
         let proof = match proof {
             Proof::Made => Some(
                 self.proof(client, &context, password, started.blind(), &request)
@@ -1017,7 +1024,7 @@ impl Served {
             method: "POST".into(),
             uri: format!("{ISSUER}/oauth2/token"),
         };
-        self.oauth.token(&request, None, None, &target).await
+        self.oauth.token(&request, None, None, None, &target).await
     }
 
     /// The authorization code `caller`'s sign-in grants `client_id` for
@@ -1331,7 +1338,7 @@ impl Served {
             method: "POST".into(),
             uri: format!("{ISSUER}/oauth2/token"),
         };
-        self.oauth.token(&request, None, None, &target).await
+        self.oauth.token(&request, None, None, None, &target).await
     }
 
     async fn administrator(&self, password: &[u8]) -> Result<InstallationAdministrator, Failure> {
@@ -2600,15 +2607,22 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
             "the CE handlers complete every piece of CE work the installation owes: {completed:?}"
         ),
     )?;
-    // Each registration operation's enrollment admission settles once the
-    // operation can no longer commit; until then it is scheduled, and it
-    // travels with the installation.
+    // Each new account's registration has an enrollment admission, settled
+    // once the operation can no longer commit; until then it is scheduled,
+    // and it travels with the installation. The claim's registrations admit
+    // no new account.
     check(
-        client.operations.len() == 4 && scheduled.iter().eq(client.operations.keys()),
+        client.operations.len() == 4
+            && client.claiming.len() == 2
+            && scheduled.iter().eq(client
+                .operations
+                .keys()
+                .filter(|operation| !client.claiming.contains(operation))),
         &format!(
-            "each registration operation leaves exactly its enrollment admission scheduled \
-             ({} operations, {} scheduled)",
+            "each new account's registration leaves exactly its enrollment admission scheduled \
+             ({} operations, {} of the claim, {} scheduled)",
             client.operations.len(),
+            client.claiming.len(),
             scheduled.len()
         ),
     )?;

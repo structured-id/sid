@@ -2920,6 +2920,8 @@ fn client_settings(kind: ApplicationType) -> ClientRoleSettings {
         post_logout_redirect_uris: vec![],
         participant_admission: None,
         claim_requests: vec![],
+        // No DPoP settings: the default.
+        dpop: None,
     }
 }
 
@@ -4021,6 +4023,8 @@ async fn test_admin_update_client_role() {
             claim_requests: Some(sid_proto::sid::v1::ClaimRequestList {
                 requests: vec![email_request()],
             }),
+            // Left out: the DPoP settings stay as they are.
+            dpop: None,
         },
     );
 
@@ -4776,6 +4780,7 @@ async fn test_e2e_admin_project_and_application_flow() {
                     post_logout_redirect_uris: vec![],
                     participant_admission: None,
                     claim_requests: vec![],
+                    dpop: None,
                 }),
                 resource: None,
                 org_id: None,
@@ -5396,13 +5401,33 @@ async fn test_revoke_refresh_token() {
     assert!(result.is_ok());
 }
 
-/// A stored refresh token whose value is `raw`.
+/// A stored refresh token whose value is `raw`, with the application session
+/// it belongs to: a refresh token exists only as part of its session.
 async fn stored_refresh_token(svc: &TestServices, raw: &str) -> sid_core::models::RefreshToken {
+    let mut session = Session::new(
+        test_profile().id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24),
+    );
+    session.client_id = Some("test-client".into());
+    svc.storage
+        .create_session(&session, AuditEntry::system("test", "session").into())
+        .await
+        .unwrap();
+    refresh_token_of(svc, raw, session.id).await
+}
+
+/// A stored refresh token whose value is `raw`, of the session `session_id`.
+async fn refresh_token_of(
+    svc: &TestServices,
+    raw: &str,
+    session_id: sid_core::models::SessionId,
+) -> sid_core::models::RefreshToken {
     let id = uuid::Uuid::now_v7();
     let token = sid_core::models::RefreshToken {
         id,
         token_hash: sid_authn::oauth2::OAuth2Server::hash_token(raw),
-        session_id: sid_core::models::SessionId::generate(),
+        session_id,
         profile_id: test_profile().id,
         client_id: "test-client".to_string(),
         scopes: vec!["openid".to_string()],
@@ -5422,13 +5447,16 @@ async fn stored_refresh_token(svc: &TestServices, raw: &str) -> sid_core::models
     token
 }
 
+/// Whether the refresh token `raw` can renew nothing any more: it ended with
+/// its session, or is revoked with no grace window left.
 fn refresh_revoked(svc: &TestServices, raw: &str) -> bool {
     svc.mock_storage
         .inner
         .lock()
         .unwrap()
-        .refresh_tokens_by_hash[&sid_authn::oauth2::OAuth2Server::hash_token(raw)]
-        .revoked
+        .refresh_tokens_by_hash
+        .get(&sid_authn::oauth2::OAuth2Server::hash_token(raw))
+        .is_none_or(|token| token.revoked && token.grace_expires_at.is_none())
 }
 
 /// Revoking a refresh token by its value revokes it (RFC 7009 §2.1).
@@ -5488,7 +5516,7 @@ async fn test_revoke_refresh_token_only_by_its_client() {
 async fn test_revoke_refresh_token_ends_its_grant() {
     let svc = TestServices::new(MockStorage::new().with_client(test_client()));
     let current = stored_refresh_token(&svc, "refresh-current").await;
-    let mut previous = stored_refresh_token(&svc, "refresh-previous").await;
+    let mut previous = refresh_token_of(&svc, "refresh-previous", current.session_id).await;
     previous.family_id = current.family_id;
     previous.revoked = true;
     previous.replaced_by = Some(current.id);
@@ -5512,14 +5540,183 @@ async fn test_revoke_refresh_token_ends_its_grant() {
         .unwrap();
 
     assert!(refresh_revoked(&svc, "refresh-current"));
-    let grace = svc
-        .mock_storage
-        .inner
-        .lock()
+    assert!(
+        refresh_revoked(&svc, "refresh-previous"),
+        "the replaced token kept its grace window"
+    );
+}
+
+/// A refresh request of `client` for `token` at the test issuer.
+fn refresh_request(svc: &TestServices, token: &str) -> Request<OAuth2TokenRequest> {
+    Request::new(OAuth2TokenRequest {
+        grant_type: "refresh_token".to_string(),
+        refresh_token: Some(token.to_string()),
+        client_id: Some("test-client".to_string()),
+        issuer_handle: svc.issuer.handle.to_string(),
+        ..Default::default()
+    })
+}
+
+/// A revocation of `token` by the test client.
+fn revoke_request(svc: &TestServices, token: &str) -> Request<OAuth2RevokeRequest> {
+    Request::new(OAuth2RevokeRequest {
+        token: token.to_string(),
+        token_type_hint: Some("refresh_token".to_string()),
+        issuer_handle: svc.issuer.handle.to_string(),
+        client_id: Some("test-client".to_string()),
+        ..Default::default()
+    })
+}
+
+/// Revoking a refresh token ends the grant it belongs to (RFC 7009 §2.1):
+/// the access tokens already issued under it are refused before they expire
+/// and neither the current refresh token nor its predecessor inside the
+/// rotation grace window renews. An independent grant of the same client
+/// stays usable, and repeating the revocation (a lost response) succeeds
+/// and ends nothing else.
+/// Bug prevented: only the refresh family was revoked, so the grant's access
+/// tokens kept authorizing requests until they expired.
+#[tokio::test]
+async fn test_revoking_a_refresh_token_ends_its_access_tokens() {
+    let profile = test_profile();
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_client(test_client())
+            .with_profile(profile.clone()),
+    );
+
+    // The grant to revoke: issued, then rotated once.
+    let code = authorize_code(&svc, &profile).await;
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
         .unwrap()
-        .refresh_tokens_by_hash[&sid_authn::oauth2::OAuth2Server::hash_token("refresh-previous")]
-        .grace_expires_at;
-    assert!(grace.is_none(), "the replaced token kept its grace window");
+        .into_inner();
+    let predecessor = issued.refresh_token.unwrap();
+    let rotated = svc
+        .auth
+        .o_auth2_token(refresh_request(&svc, &predecessor))
+        .await
+        .unwrap()
+        .into_inner();
+    let current = rotated.refresh_token.unwrap();
+
+    // An independent grant of the same client.
+    let other_code = authorize_code(&svc, &profile).await;
+    let other = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &other_code))
+        .await
+        .unwrap()
+        .into_inner();
+    let other_refresh = other.refresh_token.unwrap();
+
+    use sid_plugin::WorkStore as _;
+    // The application session each grant is, and the logout it would owe.
+    let session_of = |token: &str| {
+        let hash = sid_authn::oauth2::OAuth2Server::hash_token(token);
+        svc.mock_storage
+            .inner
+            .lock()
+            .unwrap()
+            .refresh_tokens_by_hash[&hash]
+            .session_id
+    };
+    let revoked_session = svc
+        .storage
+        .get_session(session_of(&current))
+        .await
+        .unwrap()
+        .expect("the grant's session");
+    let other_session = svc
+        .storage
+        .get_session(session_of(&other_refresh))
+        .await
+        .unwrap()
+        .expect("the other grant's session");
+    let owed = |session: &Session| {
+        sid_core::models::LogoutDelivery::for_ended_session(session)
+            .expect("a session of a client owes a logout")
+            .work_id()
+    };
+
+    svc.auth
+        .o_auth2_revoke(revoke_request(&svc, &current))
+        .await
+        .expect("revocation");
+
+    assert!(
+        svc.storage
+            .get_session(revoked_session.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the revoked grant's session survived"
+    );
+    assert!(
+        svc.mock_storage
+            .get_work(owed(&revoked_session))
+            .await
+            .unwrap()
+            .is_some(),
+        "the ended grant's relying party was not owed a logout"
+    );
+
+    assert!(
+        !common::token_active(&svc, &issued.access_token).await,
+        "the grant's first access token still active after revocation"
+    );
+    assert!(
+        !common::token_active(&svc, &rotated.access_token).await,
+        "the grant's current access token still active after revocation"
+    );
+    for (name, token) in [("current", &current), ("predecessor", &predecessor)] {
+        let err = svc
+            .auth
+            .o_auth2_token(refresh_request(&svc, token))
+            .await
+            .expect_err("a revoked grant renews nothing");
+        assert_eq!(
+            oauth_error(&err).as_deref(),
+            Some("invalid_grant"),
+            "{name}"
+        );
+    }
+
+    // A lost response: the client asks again, with the same answer.
+    svc.auth
+        .o_auth2_revoke(revoke_request(&svc, &current))
+        .await
+        .expect("a repeated revocation");
+
+    // The other grant is neither ended nor owed a logout by either request;
+    // the ended one owes the single logout its session's end recorded, whose
+    // identity the session fixes, so a repeat cannot owe a second.
+    assert!(
+        svc.storage
+            .get_session(other_session.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "an independent grant's session ended with the revoked one"
+    );
+    assert!(
+        svc.mock_storage
+            .get_work(owed(&other_session))
+            .await
+            .unwrap()
+            .is_none(),
+        "an independent grant was owed a logout"
+    );
+    assert!(
+        common::token_active(&svc, &other.access_token).await,
+        "an independent grant's access token ended with the revoked one"
+    );
+    svc.auth
+        .o_auth2_token(refresh_request(&svc, &other_refresh))
+        .await
+        .expect("an independent grant still renews");
 }
 
 /// The internal id of a refresh token is not the token: sending it revokes
@@ -5550,7 +5747,8 @@ async fn test_revoke_refresh_token_storage_failure_is_reported() {
     let svc = TestServices::new(
         MockStorage::new()
             .with_client(test_client())
-            .with_failing_refresh_revocation(),
+            // The revocation's one write is the end of the grant's session.
+            .with_failing_session_end(),
     );
     stored_refresh_token(&svc, "refresh-value-three").await;
 
@@ -11800,6 +11998,285 @@ async fn test_dcr_update_replaces_the_registration() {
         .unwrap()
         .unwrap();
     assert!(stored.contacts.is_empty());
+}
+
+/// An administrator's DPoP settings on creation: left out or with no mode
+/// they are the default (a proof accepted, none required, the issuer's
+/// window), given they are stored as given, and a mode the wire does not
+/// define or a proof age outside the issuer's window is refused naming the
+/// field, with nothing created.
+#[tokio::test]
+async fn test_admin_client_dpop_settings() {
+    use sid_proto::sid::v1::{DpopMode, DpopSettings};
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let create = |name: &str, dpop: Option<DpopSettings>| {
+        svc.project.create_application(create_app(
+            &svc,
+            name,
+            Some(ClientRoleSettings {
+                dpop,
+                ..client_settings(ApplicationType::Web)
+            }),
+            None,
+        ))
+    };
+    let created = |answer: Response<sid_proto::sid::v1::CreateApplicationResponse>| {
+        answer
+            .into_inner()
+            .application
+            .unwrap()
+            .client
+            .expect("the client role")
+    };
+
+    for (name, sent) in [
+        ("no settings", None),
+        ("no mode", Some(DpopSettings::default())),
+    ] {
+        let client = created(create(name, sent).await.unwrap());
+        assert_eq!(
+            client.dpop,
+            Some(DpopSettings {
+                mode: DpopMode::Accepted.into(),
+                proof_max_age_seconds: None,
+            }),
+            "{name}"
+        );
+        assert!(!client.dpop_bound_access_tokens, "{name}");
+    }
+
+    let required = created(
+        create(
+            "required",
+            Some(DpopSettings {
+                mode: DpopMode::Required.into(),
+                proof_max_age_seconds: Some(20),
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        required.dpop,
+        Some(DpopSettings {
+            mode: DpopMode::Required.into(),
+            proof_max_age_seconds: Some(20),
+        })
+    );
+    assert!(required.dpop_bound_access_tokens);
+
+    for (name, settings, field) in [
+        (
+            "unknown mode",
+            DpopSettings {
+                mode: 99,
+                proof_max_age_seconds: None,
+            },
+            "client.dpop.mode",
+        ),
+        (
+            "zero age",
+            DpopSettings {
+                mode: DpopMode::Accepted.into(),
+                proof_max_age_seconds: Some(0),
+            },
+            "client.dpop.proof_max_age_seconds",
+        ),
+        (
+            "age beyond the window",
+            DpopSettings {
+                mode: DpopMode::Accepted.into(),
+                proof_max_age_seconds: Some(61),
+            },
+            "client.dpop.proof_max_age_seconds",
+        ),
+    ] {
+        let err = create(name, Some(settings)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{name}: {err:?}");
+        assert!(
+            format!("{err:?}").contains(field),
+            "{name}: the refusal names {field}: {err:?}"
+        );
+    }
+    let clients = svc.storage.list_oauth2_clients(0, 100).await.unwrap();
+    assert_eq!(clients.len(), 3, "a refused creation left a client");
+}
+
+/// What a client registers for itself and what its issuer sets for it stay
+/// apart (RFC 9449 §5.2, RFC 7592 §2.2). A client registered as always
+/// bound reads `true`. Its registration update replaces only its own
+/// declaration: the issuer's mode and proof age limit stay, so the value in
+/// effect remains `true` while the issuer requires DPoP, and writing that
+/// value back does not make it the client's own requirement. Declaring
+/// itself bound while the issuer turned DPoP off refuses the whole update.
+/// An administrator's update without the settings changes none of this.
+/// Bug prevented: a registration update resetting an issuer's Off, Required
+/// or proof age limit.
+#[tokio::test]
+async fn test_dcr_dpop_declaration_leaves_the_issuers_settings() {
+    use sid_core::models::DpopMode as Mode;
+    use sid_proto::sid::v1::{DpopMode, DpopSettings};
+    let storage = MockStorage::new().with_system_project();
+    let (storage, iat_token) = setup_iat_for_dcr(storage);
+    let svc = TestServices::new(storage);
+    let registered = svc
+        .project
+        .register_client(bearer_request(
+            sid_proto::sid::v1::RegisterClientRequest {
+                dpop_bound_access_tokens: Some(true),
+                ..dcr_request(&svc, "Bound")
+            },
+            &iat_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let client = registered.client.unwrap();
+    let client_id = client.client_id.clone();
+    let rat = registered.registration_access_token;
+    assert!(client.dpop_bound_access_tokens);
+    assert_eq!(
+        client.dpop.as_ref().map(|settings| settings.mode),
+        Some(DpopMode::Accepted.into()),
+        "the client's declaration is not the issuer's mode"
+    );
+    let stored = || async {
+        svc.storage
+            .get_oauth2_client(&client_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .dpop
+    };
+    let put = |bound: Option<bool>, name: &str| {
+        svc.project.update_registered_client(bearer_request(
+            sid_proto::sid::v1::UpdateRegisteredClientRequest {
+                dpop_bound_access_tokens: bound,
+                client_name: Some(name.to_string()),
+                ..full_update(&svc, &client_id)
+            },
+            &rat,
+        ))
+    };
+    let set = |settings: Option<DpopSettings>| {
+        svc.project.update_client_role(admin_request(
+            &svc,
+            UpdateClientRoleRequest {
+                client_id: client_id.clone(),
+                dpop: settings,
+                ..Default::default()
+            },
+        ))
+    };
+
+    // While the client itself declares that it always sends a proof, the
+    // issuer cannot turn DPoP off for it: that would drop the client's own
+    // requirement and let its next request through without a proof. The
+    // refused update changes nothing, the revision included.
+    let before = svc
+        .storage
+        .get_oauth2_client(&client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = set(Some(DpopSettings {
+        mode: DpopMode::Off.into(),
+        proof_max_age_seconds: Some(5),
+    }))
+    .await
+    .expect_err("Off over the client's own declaration");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert!(format!("{err:?}").contains("dpop.mode"), "{err:?}");
+    let after = svc
+        .storage
+        .get_oauth2_client(&client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.dpop, before.dpop);
+    assert_eq!(after.revision, before.revision);
+    assert!(after.dpop.client_bound);
+
+    // The issuer requires DPoP with its own proof age limit.
+    set(Some(DpopSettings {
+        mode: DpopMode::Required.into(),
+        proof_max_age_seconds: Some(20),
+    }))
+    .await
+    .unwrap();
+    let policy = stored().await;
+    assert_eq!(
+        (
+            policy.mode,
+            policy.max_proof_age_seconds(),
+            policy.client_bound
+        ),
+        (Mode::Required, 20, true)
+    );
+
+    // The client withdraws its own declaration: the issuer's settings stay
+    // and the value in effect is still true.
+    let answered = put(None, "Withdrawn").await.unwrap().into_inner();
+    assert!(answered.dpop_bound_access_tokens);
+    let policy = stored().await;
+    assert_eq!(
+        (
+            policy.mode,
+            policy.max_proof_age_seconds(),
+            policy.client_bound
+        ),
+        (Mode::Required, 20, false)
+    );
+
+    // Writing the value it read back is not a requirement of its own: once
+    // the issuer relaxes the mode, the client is not bound.
+    let answered = put(Some(true), "Read back").await.unwrap().into_inner();
+    assert!(answered.dpop_bound_access_tokens);
+    assert!(!stored().await.client_bound);
+
+    // An administrator's update without the settings keeps them.
+    set(None).await.unwrap();
+    assert_eq!(stored().await.mode, Mode::Required);
+
+    set(Some(DpopSettings {
+        mode: DpopMode::Accepted.into(),
+        proof_max_age_seconds: Some(20),
+    }))
+    .await
+    .unwrap();
+    let relaxed = put(None, "Relaxed").await.unwrap().into_inner();
+    assert!(!relaxed.dpop_bound_access_tokens);
+
+    // The issuer turns DPoP off: the client cannot declare itself bound, and
+    // the refused update changes nothing, its valid part included.
+    set(Some(DpopSettings {
+        mode: DpopMode::Off.into(),
+        proof_max_age_seconds: Some(20),
+    }))
+    .await
+    .unwrap();
+    let err = put(Some(true), "Refused").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert_eq!(
+        oauth_error(&err).as_deref(),
+        Some("invalid_client_metadata"),
+        "{err:?}"
+    );
+    let after = svc
+        .storage
+        .get_oauth2_client(&client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.client_name, "Relaxed");
+    assert_eq!(
+        (
+            after.dpop.mode,
+            after.dpop.max_proof_age_seconds(),
+            after.dpop.client_bound
+        ),
+        (Mode::Off, 20, false)
+    );
 }
 
 /// A client may send its secret back with its metadata; it must be the issued

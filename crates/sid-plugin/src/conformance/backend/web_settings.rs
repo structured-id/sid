@@ -17,6 +17,7 @@ fn settings(console: Option<&str>, scope: CookieScope, revision: u64) -> WebSett
         public_url: None,
         console_url: console.map(str::to_owned),
         cookie_scope: scope,
+        site_name: None,
         revision,
     }
 }
@@ -52,6 +53,7 @@ pub async fn test_web_settings_stored_and_replaced(backend: &dyn StorageBackend)
 
     let second = WebSettings {
         public_url: Some("https://sid.example.com/".into()),
+        site_name: Some("Example site".into()),
         ..settings(None, CookieScope::AllSubdomains, 2)
     };
     for stale in [None, Some(second.clone())] {

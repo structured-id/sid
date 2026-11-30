@@ -212,7 +212,7 @@ impl NotifyServer {
             Arc::new(delivery::PlanHandler::new()),
             Arc::new(delivery::DeliverHandler::new(
                 self.dispatcher.clone(),
-                self.store.clone(),
+                self.store.delivery(),
                 self.resolver.clone(),
             )),
             // This service's own facts (dead-letter alerts) are relayed as

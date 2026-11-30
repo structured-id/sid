@@ -300,30 +300,6 @@ pub enum IssuedCredential {
     AccountApi,
 }
 
-/// Claims SID sets on access tokens (RFC 7519 §4.1 registered claims, OIDC and
-/// RFC 8693/9449 claims, and SID's own). Claim mappings may not set any of them.
-pub const RESERVED_ACCESS_TOKEN_CLAIMS: &[&str] = &[
-    "iss",
-    "sub",
-    "aud",
-    "exp",
-    "nbf",
-    "iat",
-    "jti",
-    "auth_time",
-    "acr",
-    "amr",
-    "scope",
-    "roles",
-    "sid",
-    "pid",
-    "cnf",
-    "act",
-    "azp",
-    "client_id",
-    "credential_kind",
-];
-
 /// JWS `typ` of an access token issued to an application (RFC 9068 §2.1).
 pub const ACCESS_TOKEN_TYP: &str = "at+jwt";
 
@@ -596,8 +572,10 @@ impl JwtService {
     /// When `dpop_binding` is provided, the token includes a `cnf.jkt` claim
     /// binding it to the client's DPoP key (RFC 9449).
     ///
-    /// When `custom_claims` is provided, those claims are merged into the JWT
-    /// payload after the standard claims (AUTH-017: static claim mapping).
+    /// When `custom_claims` is provided, they are added to the payload. They
+    /// are attributes whose origin is established
+    /// ([`crate::claim_mapping::AddedClaims`]), so none names a field the
+    /// issuer owns.
     /// `roles` are the account's token roles ([`crate::account_roles`]).
     #[allow(clippy::too_many_arguments)]
     pub fn issue_access_token(
@@ -608,7 +586,7 @@ impl JwtService {
         session: &Session,
         scopes: &[String],
         dpop_binding: Option<&DPopBinding>,
-        custom_claims: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        custom_claims: Option<&crate::claim_mapping::AddedClaims>,
     ) -> SidResult<String> {
         self.access_token_signed_by(
             self,
@@ -638,7 +616,7 @@ impl JwtService {
         session: &Session<O>,
         scopes: &[String],
         dpop_binding: Option<&DPopBinding>,
-        custom_claims: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        custom_claims: Option<&crate::claim_mapping::AddedClaims>,
     ) -> SidResult<String> {
         let now = Timestamp::now();
         let (acr, exp) = token_assurance(session, now, now + self.access_token_ttl);
@@ -677,20 +655,26 @@ impl JwtService {
             credential_kind,
         };
 
-        // Merge custom claims; a registered claim is never replaced or introduced
-        // by a mapping, whether or not this token carries it.
+        // Enrichment is additive. The added attributes arrive with their
+        // origin established (`AddedClaims`): none names a field the issuer
+        // owns, whether or not this token carries it. One that is already in
+        // the payload all the same fails the issuance: nothing is replaced,
+        // nothing dropped and nothing signed.
         if let Some(custom) = custom_claims
             && !custom.is_empty()
         {
             let mut payload = serde_json::to_value(&claims)
                 .map_err(|e| SidError::Internal(format!("Claims serialization failed: {}", e)))?;
             if let serde_json::Value::Object(ref mut map) = payload {
-                for (k, v) in custom {
-                    if RESERVED_ACCESS_TOKEN_CLAIMS.contains(&k.as_str()) {
-                        tracing::warn!(claim = %k, "claim mapping targets a registered claim; ignored");
-                        continue;
+                for (k, v) in custom.iter() {
+                    if map.insert(k.clone(), v.clone()).is_some() {
+                        return Err(
+                            sid_core::models::claim_mapping::ClaimContractError::Duplicate {
+                                target: k.clone(),
+                            }
+                            .into(),
+                        );
                     }
-                    map.insert(k.clone(), v.clone());
                 }
             }
             return signer.sign_claims(typ, &payload);

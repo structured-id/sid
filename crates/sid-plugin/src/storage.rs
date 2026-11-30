@@ -232,6 +232,37 @@ pub trait StorageBackend:
     /// resource.
     async fn export_directory_sources(&self) -> Result<Vec<sid_core::models::DirectorySource>>;
 
+    /// Set what `connector`, still at `revision`, may change of every user
+    /// of the directory, the ones it creates later included (empty: nothing
+    /// directory-wide). The connector's revision moves in the same commit,
+    /// so a write it was authorized for before no longer commits. False,
+    /// with nothing changed, when the connector is unknown or moved past
+    /// `revision`.
+    async fn set_directory_rights(
+        &self,
+        connector: sid_core::models::ProvisioningConnectorId,
+        revision: i64,
+        rights: sid_core::models::DirectoryRights,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// Assign the live user `resource` to `connector`, still at `revision`,
+    /// with `rights` over that one user, or withdraw it when `rights` is
+    /// empty. An assignment replaces the rights assigned before, records the
+    /// connector as a source of the user when it was none and keeps the
+    /// identifier it already has; a withdrawal keeps the correlation. Either
+    /// moves the connector's revision in the same commit, except a
+    /// withdrawal that finds no assignment, which changes nothing.
+    /// `Error::NotFound` for an unknown or deleted user.
+    async fn manage_directory_user(
+        &self,
+        connector: sid_core::models::ProvisioningConnectorId,
+        revision: i64,
+        resource: sid_core::models::DirectoryUserId,
+        rights: sid_core::models::DirectoryRights,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::ManagementOutcome>;
+
     /// Apply one directory write to a group in one transaction, with its
     /// audit entry and owed work (`Error::Conflict` on create over an
     /// existing group, `Error::NotFound` on update of a missing one).
@@ -883,6 +914,12 @@ pub trait StorageBackend:
     /// Count total profiles.
     async fn count_profiles(&self) -> Result<u64>;
 
+    /// What the installation holds at `now`, counted in the store for its
+    /// site summary: every profile, the local records of admitted external
+    /// identities among them, the sessions stored and not expired at `now`,
+    /// and the applications. Aggregates of one read, never kept counters.
+    async fn site_counts(&self, now: Timestamp) -> Result<sid_core::models::SiteCounts>;
+
     /// One page of the user directory: the users matching `query.filter`
     /// (all when none), in the order of [`list_profiles`](Self::list_profiles),
     /// with the total of the whole matching set. The filter is applied before
@@ -1076,17 +1113,38 @@ pub trait StorageBackend:
     /// same epoch stored before is `false`; another one is a `Conflict`.
     async fn import_login_policy_epoch(&self, epoch: i64, ctx: MutationContext) -> Result<bool>;
 
-    /// Make `profile` the first administrator, consuming the admin claim
-    /// stored as `claim_sealed`: the claim is removed and the installation
-    /// administrator assignment (the built-in role stored if it is not) is
-    /// created in one transaction. Returns `false`, changing nothing, when
-    /// that claim is no longer stored, an administrator already exists, the
-    /// installation is centrally managed or the profile is not stored: of
-    /// concurrent claimers exactly one succeeds.
-    async fn claim_first_admin(
+    /// The account the installation prepared for its first administrator,
+    /// and whether its claim was completed; `None` until one is prepared.
+    /// The identifier never changes once prepared. The prepared account is a
+    /// stored profile with no login, credential or right. The claim is
+    /// completed by the registration that consumes it
+    /// ([`sid_core::models::NewRegistration::instance_claim`]): that commit
+    /// completes this very profile with its sign-in and the administrator
+    /// assignment, and creates no other. Nothing afterwards changes this
+    /// record: not granting or revoking the administrator role, and not the
+    /// account's removal. What anyone may do now is decided by the current
+    /// assignments, never by this.
+    async fn administrative_work(&self) -> Result<Option<sid_core::models::AdministrativeWork>>;
+
+    /// Prepare the installation's administrative account when none is
+    /// prepared: `candidate` is stored as its empty profile and recorded as
+    /// the account, in one transaction. Answers the prepared identifier:
+    /// concurrent first starts agree on the first one stored, and a losing
+    /// candidate is not stored. Refused (`InvalidState`) on a centrally
+    /// managed installation, which prepares none.
+    async fn prepare_administrative_work(
         &self,
-        claim_sealed: &[u8],
-        profile: ProfileId,
+        candidate: &sid_core::models::Profile,
+        ctx: MutationContext,
+    ) -> Result<ProfileId>;
+
+    /// Record `work` in a store restored from a snapshot. The same record
+    /// held before is `false`; a prepared one whose claim the snapshot
+    /// completed becomes claimed; another account, or a claimed record the
+    /// snapshot holds unclaimed, is a `Conflict`.
+    async fn import_administrative_work(
+        &self,
+        work: sid_core::models::AdministrativeWork,
         ctx: MutationContext,
     ) -> Result<bool>;
 
@@ -1276,6 +1334,16 @@ pub trait StorageBackend:
 
     /// List groups a profile belongs to.
     async fn list_groups_for_profile(&self, profile_id: ProfileId) -> Result<Vec<Group>>;
+
+    /// The assignments on record to a group or of an account, each with
+    /// whose it is, whether or not it gives membership now (a connector's
+    /// gives none while the directory resource it rests on is inactive or
+    /// deleted). [`Self::list_group_members`] and
+    /// [`Self::list_groups_for_profile`] are the memberships they give.
+    async fn list_group_assignments(
+        &self,
+        of: sid_core::models::AssignmentsOf,
+    ) -> Result<Vec<sid_core::models::GroupAssignment>>;
 
     // === ROLE ASSIGNMENT OPERATIONS ===
 

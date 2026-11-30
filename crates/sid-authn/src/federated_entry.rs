@@ -34,8 +34,9 @@ pub const PENDING_TTL: Duration = Duration::from_secs(600);
 
 /// The ID Token claim in which a SID issuer returns the presentation of the
 /// Binding it signed in: proof that the Binding's holder was present for
-/// this entry. A claim name, not an address to fetch.
-pub const PRESENTATION_CLAIM: &str = "https://structured.id/claims/binding-presentation";
+/// this entry. A claim name, not an address to fetch. It is one of the
+/// issuer's own fields, which no enrichment writes.
+pub use sid_core::models::claim_mapping::PRESENTATION_CLAIM;
 
 /// The cache namespace of pending entries.
 const NAMESPACE: &str = "federated-entry";

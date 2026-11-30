@@ -785,7 +785,7 @@ fn runner_over(
         Arc::new(PlanHandler::new()),
         Arc::new(DeliverHandler::new(
             Arc::new(dispatcher),
-            templates.clone(),
+            templates.delivery(),
             source,
         )),
     ];

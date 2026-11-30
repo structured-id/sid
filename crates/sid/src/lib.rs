@@ -41,6 +41,7 @@ pub mod registration;
 pub mod second_factor;
 pub mod security;
 pub mod sign_in;
+pub mod site;
 pub mod snapshot;
 pub mod upstream;
 pub mod web_settings;

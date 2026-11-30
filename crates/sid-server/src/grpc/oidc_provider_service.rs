@@ -752,7 +752,6 @@ impl OidcProviderService for OidcProviderServiceImpl {
             client_secret: form.take("client_secret"),
             refresh_token: form.take("refresh_token"),
             code_verifier: form.take("code_verifier"),
-            dpop_proof: None,
             scope: form.take("scope"),
             client_assertion: form.take("client_assertion"),
             client_assertion_type: form.take("client_assertion_type"),

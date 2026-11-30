@@ -126,7 +126,7 @@ pub use backchannel_logout::{
     TooManyLogoutRetries,
 };
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
-pub use bootstrap_policy::{BootstrapPolicy, CentralAdoption};
+pub use bootstrap_policy::{AdministrativeWork, BootstrapPolicy, CentralAdoption};
 pub use branding::{
     BackgroundConfig, BrandingAssets, BrandingConfig, BrandingConfigId, BrandingStatus,
     BrandingText, ButtonStyle, DarkModeConfig, DarkModeTokens, DesignTokens,
@@ -153,8 +153,9 @@ pub use device_authorization::{
     DevicePoll, USER_CODE_LENGTH,
 };
 pub use directory::{
-    DirectoryGroupWrite, DirectoryResource, DirectorySource, DirectoryUserId, DirectoryUserWrite,
-    DirectoryWriteMode, SourceWrite,
+    AssignmentsOf, DirectoryGroupWrite, DirectoryResource, DirectoryRight, DirectoryRights,
+    DirectorySource, DirectoryTarget, DirectoryUserId, DirectoryUserWrite, DirectoryWriteMode,
+    GroupAssignment, ManagementOutcome, SourceWrite,
 };
 pub use directory_query::{
     DirectoryAttribute, DirectoryFilter, DirectoryOperator, DirectoryPage, DirectoryQuery,
@@ -212,8 +213,9 @@ pub use notification::{
     NotificationRequest,
 };
 pub use oauth2_client::{
-    ApplicationType, ClientKeySet, InitialAccessToken, InitialAccessTokenId, LoginStrategy,
-    OAuth2Client, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
+    ApplicationType, ClientKeySet, DeclaredWhileOff, DpopMode, DpopPolicy, DpopRefusal,
+    InitialAccessToken, InitialAccessTokenId, LoginStrategy, OAuth2Client, ProofMaxAge,
+    ProofMaxAgeOutOfRange, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
 };
 pub use oidc_issuer::{IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, OidcIssuer};
 pub use operation::{
@@ -299,5 +301,5 @@ pub use upstream_provider::{
 pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
-pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, WebSettings, is_ui_mount};
+pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, SiteCounts, WebSettings, is_ui_mount};
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};
