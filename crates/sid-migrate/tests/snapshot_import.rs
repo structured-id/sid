@@ -2181,6 +2181,121 @@ async fn applications_resources_and_access_survive_migration() {
 }
 
 /// A client role of `app`, as an administrator registers one.
+/// A snapshot writes applications' claim mappings, so it is held to the same
+/// field ownership as issuance: one whose application maps to a field the
+/// issuer owns, gives a destination two producers, reads an unknown source
+/// or fabricates a holder's standard claim is refused whole, and nothing of
+/// it reaches the target. Mappings that satisfy the contract move with it.
+/// Bug prevented: an import stored mappings that every later issuance of the
+/// application would have to skip or fail on.
+#[tokio::test]
+async fn a_snapshot_with_mappings_that_break_field_ownership_is_refused() {
+    use sid_core::models::claim_mapping::ClaimMapping;
+    use sid_core::models::{
+        Application, ApplicationId, IssuerAuthority, IssuerHandle, IssuerId, OidcIssuer,
+        Organization, ProjectId,
+    };
+
+    let org = Organization::implicit_community("sid.example.com");
+    let handle = IssuerHandle::generate();
+    let now = now_in(jiff::Unit::Millisecond);
+    let issuer = OidcIssuer {
+        id: IssuerId::generate(),
+        canonical_url: format!("https://sid.example.com/i/{handle}"),
+        handle,
+        authority: IssuerAuthority::Local,
+        recipient_org: org.id,
+        created_at: now,
+    };
+    let source = SqliteBackend::new_in_memory().await.unwrap();
+    provision_issuer(&source, &org, &issuer).await;
+    let web_app = Application {
+        id: ApplicationId::generate(),
+        project_id: ProjectId::SYSTEM,
+        name: "Web".into(),
+        system: None,
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let mapping = |source: &str, target: &str| ClaimMapping {
+        source: source.to_string(),
+        target: target.to_string(),
+        transform: None,
+        condition: None,
+    };
+    let mut web = client_for(&web_app);
+    web.org_id = Some(org.id);
+    web.claim_mappings = vec![
+        mapping("literal(acme)", "org_name"),
+        mapping("profile.email", "email"),
+    ];
+    source
+        .create_application(
+            &web_app,
+            Some(&web),
+            None,
+            AuditEntry::system("test", "app").into(),
+        )
+        .await
+        .unwrap();
+    let valid = export(&source).await.expect("valid mappings export");
+
+    for broken in [
+        vec![mapping("literal(attacker)", "sub")],
+        vec![
+            mapping("literal(acme)", "org_name"),
+            mapping("literal(other)", "org_name"),
+        ],
+        vec![mapping("profile.roles", "roles_text")],
+        vec![mapping("literal(true)", "email_verified")],
+        vec![mapping(
+            "literal(forged)",
+            "https://structured.id/claims/binding-presentation",
+        )],
+        vec![ClaimMapping {
+            transform: Some(sid_core::models::claim_mapping::ClaimTransform::Uppercase),
+            ..mapping("profile.display_name", "name")
+        }],
+    ] {
+        let mut snapshot = valid.clone();
+        snapshot
+            .oauth2_clients
+            .iter_mut()
+            .find(|client| client.client_id == web.client_id)
+            .expect("the application's client")
+            .claim_mappings = broken.clone();
+        let target = uninitialized().await;
+        let refused = import(&target, &snapshot).await;
+        assert!(
+            matches!(&refused, Err(SnapshotError::Invalid(why)) if why.contains(&web.client_id)),
+            "{broken:?}: {refused:?}"
+        );
+        assert!(
+            target
+                .get_oauth2_client(&web.client_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing of a refused snapshot is written"
+        );
+    }
+
+    let target = uninitialized().await;
+    import(&target, &valid)
+        .await
+        .expect("valid mappings import");
+    assert_eq!(
+        target
+            .get_oauth2_client(&web.client_id)
+            .await
+            .unwrap()
+            .expect("the application's client")
+            .claim_mappings,
+        web.claim_mappings
+    );
+}
+
 fn client_for(app: &sid_core::models::Application) -> sid_core::models::OAuth2Client {
     use sid_core::models::*;
     OAuth2Client {
@@ -2579,6 +2694,59 @@ async fn a_resumed_import_refuses_a_changed_target_record() {
         .expect_err("a changed device is refused");
     assert_eq!(target.get_device(device.id).await.unwrap(), trusted);
     assert_ne!(trusted.as_ref(), Some(&device));
+}
+
+/// A resumed import restores a member's assignment to one group when the
+/// target already holds the same member's assignment to another: an
+/// assignment is compared with the target's record of that group only.
+/// Bug prevented: the target's record of another group taken for a changed
+/// record of this one, refusing the import.
+#[tokio::test]
+async fn a_resumed_import_restores_one_of_a_members_groups() {
+    use sid_core::models::{Group, GroupMember, ProjectId};
+    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let source = installation(&org).await;
+    let ctx = || AuditEntry::system("test", "groups").into();
+    let profile = Profile::new(Some("two-groups"));
+    source.create_profile(&profile, ctx()).await.unwrap();
+    source.ensure_system_project(ctx()).await.unwrap();
+    let groups = [
+        Group::new(ProjectId::SYSTEM, "resumed-first"),
+        Group::new(ProjectId::SYSTEM, "resumed-second"),
+    ];
+    for group in &groups {
+        source.create_group(group, ctx()).await.unwrap();
+        source
+            .add_to_group(&GroupMember::new(group.id, profile.id), ctx())
+            .await
+            .unwrap();
+    }
+    let snapshot = export(&source).await.unwrap();
+
+    // Whichever group the archive lists first, the other is restored beside
+    // it.
+    for lost in &groups {
+        let target = uninitialized().await;
+        import(&target, &snapshot).await.unwrap();
+        target
+            .remove_from_group(lost.id, profile.id, ctx())
+            .await
+            .unwrap();
+        let resumed = import(&target, &snapshot)
+            .await
+            .expect("the missing assignment is restored");
+        assert_eq!(resumed.group_members, 1);
+        for group in &groups {
+            assert!(
+                target
+                    .list_group_members(group.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.profile_id == profile.id)
+            );
+        }
+    }
 }
 
 /// A store lists sessions and groups in no dependency order: an application

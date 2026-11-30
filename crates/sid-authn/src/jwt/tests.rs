@@ -206,44 +206,24 @@ fn test_access_token_audience() {
     assert!(jwt.validate_access_token(&own).is_ok());
 }
 
-/// The credential kind is the issuer's: a claim mapping naming it is
-/// ignored, so a mapping never turns a delegated token into a client's.
+/// The credential kind is the issuer's: no added attribute can name it, so
+/// a mapping never turns a delegated token into a client's and never goes
+/// unreported. Token assembly takes only attributes built this way.
 #[test]
 fn test_a_claim_mapping_cannot_set_the_credential_kind() {
-    let (private_pem, public_pem) = generate_test_keys();
-    let jwt = JwtService::new(
-        &private_pem,
-        &public_pem,
-        "https://sid.example.com".to_string(),
-    )
-    .unwrap();
-    let profile = create_test_profile();
-    let session = create_test_session(&profile);
-    let mapped = std::collections::HashMap::from([(
-        "credential_kind".to_string(),
-        serde_json::json!("client"),
-    )]);
-    let token = jwt
-        .access_token_signed_by(
-            &jwt,
-            TokenAudience::Resource {
-                indicator: "https://resources.example/orders",
-                client_id: "banking-app",
-                grant: UserGrant::Delegated,
-            },
-            "subject",
-            None,
-            &profile.roles,
-            &session,
-            &["openid".to_string()],
-            None,
-            Some(&mapped),
+    let refused =
+        crate::claim_mapping::AddedClaims::additional(std::collections::HashMap::from([(
+            "credential_kind".to_string(),
+            serde_json::json!("client"),
+        )]));
+    assert_eq!(
+        refused,
+        Err(
+            sid_core::models::claim_mapping::ClaimContractError::SystemField {
+                target: "credential_kind".to_string()
+            }
         )
-        .unwrap();
-    let part = token.split('.').nth(1).unwrap();
-    let claims: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap();
-    assert_eq!(claims["credential_kind"], "delegated");
+    );
 }
 
 /// A client acting for itself gets an `at+jwt` for one resource that names
@@ -606,6 +586,7 @@ fn test_access_token_with_custom_claims() {
     let mut custom = std::collections::HashMap::new();
     custom.insert("department".to_string(), serde_json::json!("engineering"));
     custom.insert("employee_id".to_string(), serde_json::json!("EMP-42"));
+    let custom = crate::claim_mapping::AddedClaims::additional(custom).unwrap();
 
     let token = jwt
         .issue_access_token(
@@ -646,7 +627,7 @@ fn test_access_token_empty_custom_claims_same_as_none() {
 
     let profile = create_test_profile();
     let session = create_test_session(&profile);
-    let empty = std::collections::HashMap::new();
+    let empty = crate::claim_mapping::AddedClaims::default();
 
     // Both should succeed and produce valid tokens
     let t1 = jwt

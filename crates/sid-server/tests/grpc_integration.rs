@@ -5305,13 +5305,33 @@ async fn test_revoke_refresh_token() {
     assert!(result.is_ok());
 }
 
-/// A stored refresh token whose value is `raw`.
+/// A stored refresh token whose value is `raw`, with the application session
+/// it belongs to: a refresh token exists only as part of its session.
 async fn stored_refresh_token(svc: &TestServices, raw: &str) -> sid_core::models::RefreshToken {
+    let mut session = Session::new(
+        test_profile().id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24),
+    );
+    session.client_id = Some("test-client".into());
+    svc.storage
+        .create_session(&session, AuditEntry::system("test", "session").into())
+        .await
+        .unwrap();
+    refresh_token_of(svc, raw, session.id).await
+}
+
+/// A stored refresh token whose value is `raw`, of the session `session_id`.
+async fn refresh_token_of(
+    svc: &TestServices,
+    raw: &str,
+    session_id: sid_core::models::SessionId,
+) -> sid_core::models::RefreshToken {
     let id = uuid::Uuid::now_v7();
     let token = sid_core::models::RefreshToken {
         id,
         token_hash: sid_authn::oauth2::OAuth2Server::hash_token(raw),
-        session_id: sid_core::models::SessionId::generate(),
+        session_id,
         profile_id: test_profile().id,
         client_id: "test-client".to_string(),
         scopes: vec!["openid".to_string()],
@@ -5331,13 +5351,16 @@ async fn stored_refresh_token(svc: &TestServices, raw: &str) -> sid_core::models
     token
 }
 
+/// Whether the refresh token `raw` can renew nothing any more: it ended with
+/// its session, or is revoked with no grace window left.
 fn refresh_revoked(svc: &TestServices, raw: &str) -> bool {
     svc.mock_storage
         .inner
         .lock()
         .unwrap()
-        .refresh_tokens_by_hash[&sid_authn::oauth2::OAuth2Server::hash_token(raw)]
-        .revoked
+        .refresh_tokens_by_hash
+        .get(&sid_authn::oauth2::OAuth2Server::hash_token(raw))
+        .is_none_or(|token| token.revoked && token.grace_expires_at.is_none())
 }
 
 /// Revoking a refresh token by its value revokes it (RFC 7009 §2.1).
@@ -5397,7 +5420,7 @@ async fn test_revoke_refresh_token_only_by_its_client() {
 async fn test_revoke_refresh_token_ends_its_grant() {
     let svc = TestServices::new(MockStorage::new().with_client(test_client()));
     let current = stored_refresh_token(&svc, "refresh-current").await;
-    let mut previous = stored_refresh_token(&svc, "refresh-previous").await;
+    let mut previous = refresh_token_of(&svc, "refresh-previous", current.session_id).await;
     previous.family_id = current.family_id;
     previous.revoked = true;
     previous.replaced_by = Some(current.id);
@@ -5421,14 +5444,184 @@ async fn test_revoke_refresh_token_ends_its_grant() {
         .unwrap();
 
     assert!(refresh_revoked(&svc, "refresh-current"));
-    let grace = svc
-        .mock_storage
-        .inner
-        .lock()
+    assert!(
+        refresh_revoked(&svc, "refresh-previous"),
+        "the replaced token kept its grace window"
+    );
+}
+
+/// A refresh request of `client` for `token` at the test issuer.
+fn refresh_request(svc: &TestServices, token: &str) -> Request<OAuth2TokenRequest> {
+    Request::new(OAuth2TokenRequest {
+        grant_type: "refresh_token".to_string(),
+        refresh_token: Some(token.to_string()),
+        client_id: Some("test-client".to_string()),
+        issuer_handle: svc.issuer.handle.to_string(),
+        ..Default::default()
+    })
+}
+
+/// A revocation of `token` by the test client.
+fn revoke_request(svc: &TestServices, token: &str) -> Request<OAuth2RevokeRequest> {
+    Request::new(OAuth2RevokeRequest {
+        token: token.to_string(),
+        token_type_hint: Some("refresh_token".to_string()),
+        issuer_handle: svc.issuer.handle.to_string(),
+        client_id: Some("test-client".to_string()),
+        ..Default::default()
+    })
+}
+
+/// Revoking a refresh token ends the grant it belongs to (RFC 7009 §2.1):
+/// the access tokens already issued under it are refused before they expire
+/// and neither the current refresh token nor its predecessor inside the
+/// rotation grace window renews. An independent grant of the same client
+/// stays usable, and repeating the revocation (a lost response) succeeds
+/// and ends nothing else.
+/// Bug prevented: only the refresh family was revoked, so the grant's access
+/// tokens kept authorizing requests until they expired.
+#[tokio::test]
+async fn test_revoking_a_refresh_token_ends_its_access_tokens() {
+    let profile = test_profile();
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_client(test_client())
+            .with_profile(profile.clone()),
+    );
+
+    // The grant to revoke: issued, then rotated once.
+    let code = authorize_code(&svc, &profile).await;
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
         .unwrap()
-        .refresh_tokens_by_hash[&sid_authn::oauth2::OAuth2Server::hash_token("refresh-previous")]
-        .grace_expires_at;
-    assert!(grace.is_none(), "the replaced token kept its grace window");
+        .into_inner();
+    let predecessor = issued.refresh_token.unwrap();
+    let rotated = svc
+        .auth
+        .o_auth2_token(refresh_request(&svc, &predecessor))
+        .await
+        .unwrap()
+        .into_inner();
+    let current = rotated.refresh_token.unwrap();
+
+    // An independent grant of the same client.
+    let other_code = authorize_code(&svc, &profile).await;
+    let other = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &other_code))
+        .await
+        .unwrap()
+        .into_inner();
+    let other_refresh = other.refresh_token.unwrap();
+
+    use sid_plugin::WorkStore as _;
+    // The application session each grant is, and the logout it would owe.
+    let session_of = |token: &str| {
+        let hash = sid_authn::oauth2::OAuth2Server::hash_token(token);
+        svc.mock_storage
+            .inner
+            .lock()
+            .unwrap()
+            .refresh_tokens_by_hash[&hash]
+            .session_id
+    };
+    let revoked_session = svc
+        .storage
+        .get_session(session_of(&current))
+        .await
+        .unwrap()
+        .expect("the grant's session");
+    let other_session = svc
+        .storage
+        .get_session(session_of(&other_refresh))
+        .await
+        .unwrap()
+        .expect("the other grant's session");
+    let owed = |session: &Session| {
+        sid_core::models::LogoutDelivery::for_ended_session(session)
+            .expect("a session of a client owes a logout")
+            .work()
+            .id
+    };
+
+    svc.auth
+        .o_auth2_revoke(revoke_request(&svc, &current))
+        .await
+        .expect("revocation");
+
+    assert!(
+        svc.storage
+            .get_session(revoked_session.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the revoked grant's session survived"
+    );
+    assert!(
+        svc.mock_storage
+            .get_work(owed(&revoked_session))
+            .await
+            .unwrap()
+            .is_some(),
+        "the ended grant's relying party was not owed a logout"
+    );
+
+    assert!(
+        !common::token_active(&svc, &issued.access_token).await,
+        "the grant's first access token still active after revocation"
+    );
+    assert!(
+        !common::token_active(&svc, &rotated.access_token).await,
+        "the grant's current access token still active after revocation"
+    );
+    for (name, token) in [("current", &current), ("predecessor", &predecessor)] {
+        let err = svc
+            .auth
+            .o_auth2_token(refresh_request(&svc, token))
+            .await
+            .expect_err("a revoked grant renews nothing");
+        assert_eq!(
+            oauth_error(&err).as_deref(),
+            Some("invalid_grant"),
+            "{name}"
+        );
+    }
+
+    // A lost response: the client asks again, with the same answer.
+    svc.auth
+        .o_auth2_revoke(revoke_request(&svc, &current))
+        .await
+        .expect("a repeated revocation");
+
+    // The other grant is neither ended nor owed a logout by either request;
+    // the ended one owes the single logout its session's end recorded, whose
+    // identity the session fixes, so a repeat cannot owe a second.
+    assert!(
+        svc.storage
+            .get_session(other_session.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "an independent grant's session ended with the revoked one"
+    );
+    assert!(
+        svc.mock_storage
+            .get_work(owed(&other_session))
+            .await
+            .unwrap()
+            .is_none(),
+        "an independent grant was owed a logout"
+    );
+    assert!(
+        common::token_active(&svc, &other.access_token).await,
+        "an independent grant's access token ended with the revoked one"
+    );
+    svc.auth
+        .o_auth2_token(refresh_request(&svc, &other_refresh))
+        .await
+        .expect("an independent grant still renews");
 }
 
 /// The internal id of a refresh token is not the token: sending it revokes
@@ -5459,7 +5652,8 @@ async fn test_revoke_refresh_token_storage_failure_is_reported() {
     let svc = TestServices::new(
         MockStorage::new()
             .with_client(test_client())
-            .with_failing_refresh_revocation(),
+            // The revocation's one write is the end of the grant's session.
+            .with_failing_session_end(),
     );
     stored_refresh_token(&svc, "refresh-value-three").await;
 

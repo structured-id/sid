@@ -6,7 +6,6 @@
 //! the refresh token family.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -78,7 +77,7 @@ pub struct AccountClaims {
     pub roles: Vec<String>,
     /// Present when the account can be described in an ID token.
     pub id_token: Option<IdTokenAccount>,
-    pub custom_claims: Option<HashMap<String, serde_json::Value>>,
+    pub custom_claims: Option<crate::claim_mapping::AddedClaims>,
 }
 
 /// What a token endpoint host supplies to a grant. One value serves one
@@ -118,7 +117,9 @@ pub trait GrantHost: Send + Sync {
     async fn account(&self, owner: &Self::Owner) -> Result<Option<Self::Account>, Self::Error>;
 
     /// The claims the tokens issued to `client` by `issuer` carry for
-    /// `account` under `scopes`.
+    /// `account`. `scopes` are those the access token carries for its
+    /// resource, the ones its conditional attributes go by; whether an ID
+    /// Token is issued is the grant's own decision, not read from them.
     async fn claims(
         &self,
         account: &Self::Account,
@@ -262,8 +263,11 @@ pub async fn redeem_code<H: GrantHost>(
         .map_err(GrantFailure::Host)?;
 
     let proof = host.proof(&client.dpop).await.map_err(GrantFailure::Host)?;
+    // The scopes the access token carries, computed once: its `scope` and
+    // the attributes conditional on a scope go by the same set.
+    let token_scopes = target.granted_scopes(exchanged.scopes());
     let mut claims = host
-        .claims(&account, &issuer, &client, exchanged.scopes())
+        .claims(&account, &issuer, &client, &token_scopes)
         .await
         .map_err(GrantFailure::Host)?;
     // The proof made when the code was authorized goes into the ID Token of
@@ -278,7 +282,7 @@ pub async fn redeem_code<H: GrantHost>(
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, refresh) = host
         .oauth2()
-        .issue_tokens(
+        .issue_tokens_for(
             &signer,
             &claims.sub,
             &claims.roles,
@@ -286,6 +290,7 @@ pub async fn redeem_code<H: GrantHost>(
             &client,
             &target,
             exchanged.scopes(),
+            &token_scopes,
             exchanged.nonce(),
             proof.as_ref(),
             claims.custom_claims.as_ref(),
@@ -416,14 +421,17 @@ pub async fn refresh<H: GrantHost>(
         .await
         .map_err(GrantFailure::Host)?;
 
+    // The scopes the access token carries now, computed once: a scope the
+    // resource no longer grants takes its conditional attributes with it.
+    let token_scopes = target.granted_scopes(validated.scopes());
     let claims = host
-        .claims(&account, &issuer, &client, validated.scopes())
+        .claims(&account, &issuer, &client, &token_scopes)
         .await
         .map_err(GrantFailure::Host)?;
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
     let (response, mut rotated_to) = host
         .oauth2()
-        .issue_tokens(
+        .issue_tokens_for(
             &signer,
             &claims.sub,
             &claims.roles,
@@ -431,6 +439,7 @@ pub async fn refresh<H: GrantHost>(
             &client,
             &target,
             validated.scopes(),
+            &token_scopes,
             None,
             proof.as_ref(),
             claims.custom_claims.as_ref(),

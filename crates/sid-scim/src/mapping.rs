@@ -92,8 +92,11 @@ pub fn scim_create_user_to_sid(
 
     // userName → Principal(Username, "{userName}#{domain}") — federated org login
     if !req.user_name.is_empty() {
-        let corporate_login = format!("{}#{}", req.user_name, ctx.org_domain);
-        principals.push(Principal::new_corporate_login(profile_id, corporate_login));
+        principals.push(organization_login(
+            profile_id,
+            &req.user_name,
+            &ctx.org_domain,
+        ));
     }
 
     let mut emails = Vec::new();
@@ -108,12 +111,7 @@ pub fn scim_create_user_to_sid(
 
     // phoneNumbers → Principal(Phone) + ProfilePhone
     for phone in req.phone_numbers.iter().filter(|p| !p.value.is_empty()) {
-        principals.push(corporate_contact(
-            profile_id,
-            PrincipalType::Phone,
-            phone.value.clone(),
-            phone.primary,
-        ));
+        principals.push(phone_login(profile_id, &phone.value, phone.primary));
         phones.push(phone_contact(
             profile_id,
             &phone.value,
@@ -216,11 +214,12 @@ pub fn phone_contact(
     primary: bool,
     now: Timestamp,
 ) -> Result<ProfilePhone, MappingError> {
+    let spelled = spelled(value)?;
     Ok(ProfilePhone {
         id: ProfilePhoneId::new(),
         profile_id,
-        e164: phone_digits(value)?,
-        extension: None,
+        e164: spelled.e164,
+        extension: spelled.extension,
         label: scim_phone_type_to_label(scim_type),
         custom_label: None,
         is_primary: primary,
@@ -234,18 +233,35 @@ pub fn phone_contact(
     })
 }
 
-/// The digits of a SCIM phone number. RFC 7643 §4.1.2 recommends RFC 3966
-/// form: a `tel:` prefix and visual separators (RFC 3966 §3 `-`, `.`, `(`,
-/// `)`, and spaces as written by directories) are dropped; anything else
-/// that is not a digit makes the value unreadable.
+/// A SCIM phone number as spelled. RFC 7643 §4.1.2 recommends RFC 3966 form:
+/// a `tel:` prefix and visual separators (RFC 3966 §3 `-`, `.`, `(`, `)`,
+/// and spaces as written by directories) are dropped, and an extension is
+/// the `;ext=` parameter, the form this service serves one in. Anything
+/// else that is not a digit makes the value unreadable.
+fn spelled(value: &str) -> Result<sid_core::models::profile_phone::SpelledPhone<'_>, MappingError> {
+    sid_core::models::profile_phone::spelled_phone(value)
+        .ok_or_else(|| MappingError::InvalidPhone(value.to_string()))
+}
+
+/// The digits of a SCIM phone number ([`spelled`]), its extension aside.
 pub fn phone_digits(value: &str) -> Result<u64, MappingError> {
-    let number = value.strip_prefix("tel:").unwrap_or(value);
-    let cleaned: String = number
-        .chars()
-        .filter(|c| !matches!(c, '-' | '.' | '(' | ')' | ' '))
-        .collect();
-    sid_core::models::registration::parse_e164(&cleaned)
-        .map_err(|_| MappingError::InvalidPhone(value.to_string()))
+    spelled(value).map(|phone| phone.e164)
+}
+
+/// The login made of a SCIM phone number: of the number as spelled, never
+/// of its extension, which names no account. The login's value therefore
+/// differs from the value the number is served as whenever that carries an
+/// extension or the canonical spelling: whoever removes a phone finds its
+/// login by the number ([`phone_digits`]), not by comparing the two texts.
+pub fn phone_login(profile_id: ProfileId, value: &str, primary: bool) -> Principal {
+    let number =
+        sid_core::models::profile_phone::spelled_phone(value).map_or(value, |phone| phone.number);
+    corporate_contact(
+        profile_id,
+        PrincipalType::Phone,
+        number.to_string(),
+        primary,
+    )
 }
 
 /// Where and for whom a user resource is rendered: the organization domain
@@ -256,17 +272,47 @@ pub struct ScimPlace<'a> {
     pub org_domain: &'a str,
     pub base_url: &'a str,
     pub external_id: Option<&'a str>,
+    /// SCIM `active` of the user: its directory relationship is active and
+    /// its account can be used (`DirectoryResource::shows_active`).
+    pub active: bool,
 }
 
-/// Map SID Profile + Principals + email contacts + Metadata + Groups to SCIM
+/// The SCIM `type` an email contact is served under (RFC 7643 4.1.2). A
+/// label SCIM has no word for is served as `other`; a request that restates
+/// it compares equal and leaves the stored label as it is.
+pub fn email_type(label: &EmailLabel) -> &'static str {
+    match label {
+        EmailLabel::Work => "work",
+        EmailLabel::Personal => "home",
+        EmailLabel::School => "school",
+        EmailLabel::Other | EmailLabel::Custom => "other",
+    }
+}
+
+/// The SCIM `type` a phone contact is served under, as [`email_type`].
+pub fn phone_type(label: &PhoneLabel) -> &'static str {
+    match label {
+        PhoneLabel::Work => "work",
+        PhoneLabel::Home => "home",
+        PhoneLabel::Mobile => "mobile",
+        PhoneLabel::Fax => "fax",
+        PhoneLabel::Pager => "pager",
+        PhoneLabel::Main | PhoneLabel::Other | PhoneLabel::Custom => "other",
+    }
+}
+
+/// Map SID Profile + Principals + contacts + Metadata + Groups to SCIM
 /// User response. `emails` come from the contacts, in the spelling the
-/// directory gave: a principal holds only the login key. `id` is the
-/// directory resource's identifier, never the account's.
+/// directory gave: a principal holds only the login key. The phone numbers
+/// are the contacts in `phones`, each with its type. `id` is the directory
+/// resource's identifier, never the account's.
+#[allow(clippy::too_many_arguments)]
 pub fn sid_to_scim_user(
     id: DirectoryUserId,
     profile: &Profile,
     principals: &[Principal],
     emails: &[ProfileEmail],
+    phones: &[ProfilePhone],
     metadata: &[ProfileMetadata],
     group_memberships: &[(GroupId, String)], // (group_id, group_display_name)
     place: ScimPlace<'_>,
@@ -275,37 +321,41 @@ pub fn sid_to_scim_user(
         org_domain,
         base_url,
         external_id,
+        active,
     } = place;
     let mut user = proto::ScimUser {
         id: id.to_string(),
         display_name: profile.formatted_name().unwrap_or_default(),
-        active: profile.status.is_in_use(),
+        active,
         ..Default::default()
     };
 
     // Extract userName from federated username principal ({value}#{domain})
     let domain_suffix = format!("#{}", org_domain);
     for principal in principals {
-        match principal.principal_type {
-            PrincipalType::Username if principal.value.ends_with(&domain_suffix) => {
-                // Strip #domain to get userName
-                user.user_name = principal.value.trim_end_matches(&domain_suffix).to_string();
-            }
-            PrincipalType::Phone => {
-                user.phone_numbers.push(proto::ScimPhoneNumber {
-                    value: principal.value.clone(),
-                    r#type: "work".into(),
-                    primary: principal.is_primary,
-                });
-            }
-            _ => {}
+        if principal.principal_type == PrincipalType::Username
+            && principal.value.ends_with(&domain_suffix)
+        {
+            // Strip #domain to get userName
+            user.user_name = principal.value.trim_end_matches(&domain_suffix).to_string();
         }
     }
+    // The phone numbers are the contacts, whether or not a login is made of
+    // one: the set a replacement is compared with. A number a login holds is
+    // served in the spelling the directory gave it.
+    user.phone_numbers = phones
+        .iter()
+        .map(|contact| proto::ScimPhoneNumber {
+            value: contact.served(principals),
+            r#type: phone_type(&contact.label).into(),
+            primary: contact.is_primary,
+        })
+        .collect();
     user.emails = emails
         .iter()
         .map(|e| proto::ScimEmail {
             value: e.email.clone(),
-            r#type: "work".into(),
+            r#type: email_type(&e.label).into(),
             primary: e.is_primary,
         })
         .collect();
@@ -511,17 +561,13 @@ impl ProfileExt for Profile {
     }
 }
 
-trait PrincipalExt {
-    /// Create a corporate login principal (Username, verified=false).
-    fn new_corporate_login(profile_id: ProfileId, value: String) -> Principal;
-}
-
-impl PrincipalExt for Principal {
-    fn new_corporate_login(profile_id: ProfileId, value: String) -> Principal {
-        let mut login = corporate_contact(profile_id, PrincipalType::Username, value, true);
-        login.source_field = None;
-        login
-    }
+/// The organization's login of `profile_id` for SCIM `userName`:
+/// `{userName}#{domain}`, the one form a create and a rename assign.
+pub fn organization_login(profile_id: ProfileId, user_name: &str, org_domain: &str) -> Principal {
+    let value = format!("{user_name}#{org_domain}");
+    let mut login = corporate_contact(profile_id, PrincipalType::Username, value, true);
+    login.source_field = None;
+    login
 }
 
 #[cfg(test)]

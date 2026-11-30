@@ -1099,6 +1099,59 @@ impl AuthServiceImpl {
             .map_err(registration_refusal)
     }
 
+    /// Start the registration ceremony `request` names for the
+    /// installation's administrative account, on behalf of the signed-in
+    /// `presenter` of the claim: the same operation or code session an
+    /// ordinary start opens, finished by the ceremony's own finish. The
+    /// claim alone admits it, whatever the enrollment policy.
+    pub(crate) async fn start_claim(
+        &self,
+        presenter: sid_core::models::ProfileId,
+        request: sid_proto::sid::v1::ClaimInstanceRequest,
+    ) -> Result<sid_proto::sid::v1::ClaimInstanceResponse, Status> {
+        use sid_proto::sid::v1::claim_instance_request::Start;
+        use sid_proto::sid::v1::claim_instance_response::Continuation;
+        self.check_maintenance().await?;
+        let continuation = match request.start {
+            Some(Start::Password(start)) => {
+                let zkpp = self.require_zkpp()?;
+                self.registration
+                    .start_claim(
+                        &self.password_ops,
+                        &zkpp,
+                        &start.principal,
+                        start.claim_token.as_deref().unwrap_or_default(),
+                        start.registration_request,
+                        presenter,
+                    )
+                    .await
+                    .map(Continuation::Password)
+                    .map_err(registration_refusal)?
+            }
+            Some(Start::Email(start)) => self
+                .email_registrations
+                .start_claim(
+                    &self.registration,
+                    &self.otp,
+                    &start.principal,
+                    start.claim_token.as_deref().unwrap_or_default(),
+                    presenter,
+                )
+                .await
+                .map(Continuation::Email)
+                .map_err(email_registration_refusal)?,
+            None => {
+                return Err(sid_infra::grpc_error::refuse::invalid_field(
+                    "start",
+                    "names the registration ceremony to start",
+                ));
+            }
+        };
+        Ok(sid_proto::sid::v1::ClaimInstanceResponse {
+            continuation: Some(continuation),
+        })
+    }
+
     /// SERVICE_MAINTENANCE while the installation is in maintenance mode.
     pub(crate) async fn check_maintenance(&self) -> Result<(), Status> {
         if self.feature_flags.is_maintenance_mode().await {

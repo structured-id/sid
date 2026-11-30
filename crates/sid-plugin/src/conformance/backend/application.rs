@@ -1080,3 +1080,87 @@ pub async fn test_client_default_resource(backend: &dyn StorageBackend) {
             .is_err()
     );
 }
+
+/// The installation's counts for its site summary, read at one moment: every
+/// profile, the admitted external identities among them, the sessions not
+/// expired and the applications, each application once whichever roles it
+/// has. Bug prevented: an application with only a resource missed because
+/// clients were counted, an expired session counted as in force, an external
+/// identity counted per sign-in.
+pub async fn test_site_counts(backend: &dyn StorageBackend) {
+    use super::{create_test_profile, create_test_session};
+    use sid_core::models::{ProfileType, Session, SiteCounts};
+    let now = Timestamp::now();
+    let before = backend.site_counts(now).await.unwrap();
+
+    let local = create_test_profile("counted_local");
+    let mut external = create_test_profile("counted_external");
+    external.profile_type = ProfileType::Federated;
+    external.username = None;
+    for profile in [&local, &external] {
+        backend.create_profile(profile, test_audit()).await.unwrap();
+    }
+    // Two sessions of the external identity in force, one of the local
+    // profile expired.
+    for owner in [external.id, external.id] {
+        backend
+            .create_session(&create_test_session(owner), test_audit())
+            .await
+            .unwrap();
+    }
+    backend
+        .create_session(
+            &Session::new(local.id, None, now - SignedDuration::from_hours(1)),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    // A resource-only application, one with both roles and one with a
+    // client only.
+    let issuer = instance_issuer(backend).await;
+    let project = system_project(backend).await;
+    let api_app = application(project, "Counted API");
+    backend
+        .create_application(
+            &api_app,
+            None,
+            Some(&resource(&api_app, issuer)),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let both = application(project, "Counted both");
+    backend
+        .create_application(
+            &both,
+            Some(&client_of(&both)),
+            Some(&resource(&both, issuer)),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    store_client(
+        backend,
+        &client_of(&application(project, "Counted web")),
+        test_audit(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        backend.site_counts(Timestamp::now()).await.unwrap(),
+        SiteCounts {
+            profiles: before.profiles + 2,
+            external_profiles: before.external_profiles + 1,
+            sessions: before.sessions + 2,
+            applications: before.applications + 3,
+        }
+    );
+    // Read an hour later, the sessions in force now have expired too.
+    let later = backend
+        .site_counts(Timestamp::now() + SignedDuration::from_hours(2))
+        .await
+        .unwrap();
+    assert_eq!(later.sessions, 0);
+    assert_eq!(later.profiles, before.profiles + 2);
+}

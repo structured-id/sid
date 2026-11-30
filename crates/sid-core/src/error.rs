@@ -88,6 +88,12 @@ pub enum Error {
     #[error("Registration restricted: {0}")]
     RegistrationRestricted(crate::enrollment::EnrollmentDenialReason),
 
+    /// A token's enrichment breaks field ownership (a claim mapping or an
+    /// added attribute writes a field it does not own): nothing is signed.
+    /// The stored configuration is at fault, not the caller.
+    #[error("Token claim contract: {0}")]
+    ClaimContract(#[from] crate::models::claim_mapping::ClaimContractError),
+
     /// Upstream dependency unavailable (database, cache, external service).
     #[error("Unavailable: {0}")]
     Unavailable(String),
@@ -136,7 +142,7 @@ impl Error {
     pub fn is_server_error(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable(_) | Self::Storage(_) | Self::Internal(_)
+            Self::Unavailable(_) | Self::Storage(_) | Self::Internal(_) | Self::ClaimContract(_)
         )
     }
 }

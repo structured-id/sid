@@ -23,10 +23,10 @@ use sid_core::models::{
 use sid_core::models::{
     Application, BrandingConfig, CedarPolicy, ClosureRequest, Credential, Device,
     DeviceAttestation, DeviceAuthorizationCode, EmailPolicyActivation, ExportJob, Group,
-    GroupMember, ImpersonationGrant, InitialAccessToken, IssuerSigningKey, MachineUser,
-    MachineUserCredential, MagicLinkSession, OAuth2Client, OidcIssuer, OperationPeriodState,
-    OperationRecord, OperationResourceBinding, Organization, OutboundDlqEntry, PersonalAccessToken,
-    Profile, ProfileEmail, ProfileGrant, ProfileMetadata, ProfilePhone, Project, ProtectedResource,
+    ImpersonationGrant, InitialAccessToken, IssuerSigningKey, MachineUser, MachineUserCredential,
+    MagicLinkSession, OAuth2Client, OidcIssuer, OperationPeriodState, OperationRecord,
+    OperationResourceBinding, Organization, OutboundDlqEntry, PersonalAccessToken, Profile,
+    ProfileEmail, ProfileGrant, ProfileMetadata, ProfilePhone, Project, ProtectedResource,
     QuarantinedPrincipal, ResourceAccess, Role, RoleAssignment, ScimOutboundRecord,
     ScimOutboundTarget, ServiceBinding, Session, SessionGrants, StoredPrincipal, StoredUserHandle,
     UpstreamIdentity, UpstreamProvider, WorkSnapshot,
@@ -228,8 +228,9 @@ pub struct Snapshot {
     /// RBAC groups.
     pub groups: Vec<Group>,
 
-    /// Group membership records.
-    pub group_members: Vec<GroupMember>,
+    /// Group assignments, each with whose it is (an inbound provisioning
+    /// connector's, or one made locally): the memberships follow from them.
+    pub group_members: Vec<sid_core::models::GroupAssignment>,
 
     /// Role assignments (profile→role and group→role).
     pub role_assignments: Vec<RoleAssignment>,
@@ -348,6 +349,12 @@ pub struct Snapshot {
     /// centrally managed one never takes a local administrator claim again.
     pub bootstrap_policy: BootstrapPolicy,
 
+    /// The account the installation prepared for its first administrator
+    /// and whether its claim was completed; `None` until one is prepared. A
+    /// claimed installation offers no claim again, whoever administers it
+    /// now, and a restored one keeps the prepared identifier.
+    pub administrative_work: Option<sid_core::models::AdministrativeWork>,
+
     /// The installation's login settings (which incoming external
     /// identities it admits), when an administrator set them.
     pub login_settings: Option<LoginSettings>,
@@ -422,7 +429,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 18;
+pub const FORMAT_VERSION: u32 = 21;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused
@@ -557,6 +564,7 @@ impl Snapshot {
             access_requests: Vec::new(),
             enrollment_policy: None,
             bootstrap_policy: BootstrapPolicy::SelfManaged,
+            administrative_work: None,
             login_settings: None,
             web_settings: None,
             site_enrollment: None,
@@ -660,6 +668,7 @@ impl Snapshot {
             self.access_requests.len() as u64,
             u64::from(self.enrollment_policy.is_some()),
             u64::from(self.bootstrap_policy == BootstrapPolicy::CentrallyManaged),
+            u64::from(self.administrative_work.is_some()),
             u64::from(self.login_settings.is_some()),
             u64::from(self.web_settings.is_some()),
             u64::from(self.site_enrollment.is_some()),

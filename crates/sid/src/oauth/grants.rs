@@ -213,13 +213,16 @@ impl GrantHost for ProfileGrant<'_> {
             } else {
                 Vec::new()
             };
+            // A configuration that breaks field ownership fails the grant:
+            // no token is issued without, or with only part of, what the
+            // application's mappings say.
             let resolved = sid_authn::claim_mapping::resolve_claims(
                 &client.claim_mappings,
-                profile,
                 &metadata,
                 scopes,
                 &disclosed,
-            );
+            )
+            .map_err(|e| internal("token claims", e))?;
             (!resolved.is_empty()).then_some(resolved)
         };
         let sub = self.oauth.subject_for(issuer, profile.id, client).await?;
@@ -1168,18 +1171,20 @@ impl OAuth {
         }
         // Revoke as a refresh token, found by its value: the whole grant
         // ends with it, the token it replaced still inside its rotation grace
-        // window included (RFC 7009 §2.1). An unknown value is not an error
-        // (§2.2), a storage fault is.
+        // window and the access tokens already issued under it included
+        // (RFC 7009 §2.1). An unknown value is not an error (§2.2), a
+        // storage fault is.
         let token_hash = OAuth2Server::hash_token(&req.token);
         if let Some(refresh) = self.storage.get_refresh_token_by_hash(&token_hash).await? {
             if refresh.client_id != client.client_id {
                 return Err(not_its_own());
             }
-            self.storage
-                .revoke_refresh_tokens_by_family(
-                    refresh.family_id,
-                    AuditEntry::system("token.revoke", refresh.id.to_string()).into(),
-                )
+            // The grant is its application session, and ending it is one
+            // storage transition: the session's refresh tokens (the whole
+            // family) end with it, with what it owes and its audit record,
+            // so no failure leaves the refresh token revoked while the
+            // access tokens still authorize.
+            self.end_revoked_grant(refresh.session_id, &client.client_id)
                 .await?;
         }
         Ok(())
