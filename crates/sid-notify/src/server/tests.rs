@@ -115,7 +115,8 @@ async fn test_customized_template_reaches_delivery() {
         .unwrap();
     let content = server
         .store
-        .delivery_content("security_alert", Channel::Email, "en")
+        .delivery()
+        .content("security_alert", Channel::Email, "en")
         .await
         .unwrap()
         .expect("a shipped template");
