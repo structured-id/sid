@@ -1567,8 +1567,9 @@ fn is_admission(
 
 /// The installation's CE work (every kind but the host's own) as it stands:
 /// the kinds of the completed pieces, and the operations whose enrollment
-/// admission is scheduled (pending, not yet due). Refused when any other
-/// piece ended, or is owed, otherwise than completed.
+/// admission is scheduled (pending, not yet due). A logout owed to a client
+/// without a logout endpoint ends cancelled. Refused when any other piece
+/// ended, or is owed, otherwise than completed.
 async fn ce_work_settled(
     storage: &dyn StorageBackend,
     operations: &BTreeMap<uuid::Uuid, [u8; 32]>,
@@ -1595,6 +1596,12 @@ async fn ce_work_settled(
                 scheduled.insert(record.id.0);
             }
             WorkState::Pending if owed_to_account_pages(&work) => {}
+            // The host's clients register no back-channel logout endpoint:
+            // their ended sessions' logouts are cancelled, never recorded
+            // as delivered.
+            WorkState::Cancelled
+                if record.kind.as_str() == sid_core::models::LOGOUT_DELIVERY_KIND
+                    && record.last_error.as_deref() == Some("no back-channel logout endpoint") => {}
             state => {
                 return Err(format!(
                     "CE work {} ({}) stands {state:?}: {:?}",
