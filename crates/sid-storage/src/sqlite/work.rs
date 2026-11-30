@@ -6,8 +6,8 @@
 use super::{SqliteBackend, col, fmt_dt};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClaimedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkRecord, WorkSnapshot,
-    WorkState,
+    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
+    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -102,6 +102,66 @@ async fn complete_claimed(
         }
     }
     Ok(completed)
+}
+
+/// The first page of a kind's failed work, read in order from its index.
+const FAILED_SQL: &str = "SELECT id, kind, payload, state, attempts, max_attempts, generation,
+        last_error, ambiguous, result, not_before, expires_at, created_at, updated_at
+     FROM durable_work WHERE kind = ? AND state = 'failed'
+     ORDER BY updated_at DESC, id DESC LIMIT ?";
+
+/// A later page: the failed work after the item at the bound time and id.
+const FAILED_AFTER_SQL: &str = "SELECT id, kind, payload, state, attempts, max_attempts,
+        generation, last_error, ambiguous, result, not_before, expires_at, created_at, updated_at
+     FROM durable_work WHERE kind = ? AND state = 'failed' AND (updated_at, id) < (?, ?)
+     ORDER BY updated_at DESC, id DESC LIMIT ?";
+
+/// Owe failed work `id` of `kind` one more attempt through `conn`, inside the
+/// caller's write transaction: failed work within its validity is due at once
+/// for one attempt more than it has used.
+pub(crate) async fn replay_failed_in_tx(
+    conn: &mut SqliteConnection,
+    id: WorkId,
+    kind: &WorkKind,
+) -> SidResult<WorkReplay> {
+    let found: Option<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT state, attempts, expires_at FROM durable_work WHERE id = ? AND kind = ?",
+    )
+    .bind(id.0)
+    .bind(kind.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(storage)?;
+    let Some((state, attempts, expires_at)) = found else {
+        return Ok(WorkReplay::Absent);
+    };
+    if state != WorkState::Failed.as_str() {
+        return Ok(WorkReplay::NotFailed);
+    }
+    let now = jiff::Timestamp::now();
+    // Compared as instants, as every validity check of this store is.
+    if time_opt(expires_at)?.is_some_and(|expires_at| expires_at <= now) {
+        return Ok(WorkReplay::Expired);
+    }
+    // The attempt count is a signed 32-bit number in every store.
+    let max_attempts = i32::try_from(attempts)
+        .ok()
+        .and_then(|attempts| attempts.checked_add(1))
+        .ok_or_else(|| SidError::Validation("attempts out of range".into()))?;
+    let now = fmt_dt(&now);
+    sqlx::query(
+        "UPDATE durable_work SET state = 'pending', max_attempts = ?, not_before = ?,
+            updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(i64::from(max_attempts))
+    .bind(&now)
+    .bind(&now)
+    .bind(id.0)
+    .execute(&mut *conn)
+    .await
+    .map_err(storage)?;
+    Ok(WorkReplay::Owed)
 }
 
 #[async_trait]
@@ -278,13 +338,15 @@ impl WorkStore for SqliteBackend {
         let retry_at = failure.retry_at.as_ref().map(fmt_dt);
         let state: Option<String> = sqlx::query_scalar(
             "UPDATE durable_work SET
-                state = CASE WHEN ? IS NULL OR attempts >= max_attempts
+                state = CASE WHEN ? THEN 'cancelled'
+                             WHEN ? IS NULL OR attempts >= max_attempts
                              THEN 'failed' ELSE 'pending' END,
                 not_before = COALESCE(?, not_before), last_error = ?, ambiguous = ?,
                 lease_owner = NULL, lease_until = NULL, updated_at = ?
              WHERE id = ? AND generation = ? AND state = 'claimed'
              RETURNING state",
         )
+        .bind(failure.cancelled)
         .bind(&retry_at)
         .bind(&retry_at)
         .bind(&failure.error)
@@ -320,6 +382,47 @@ impl WorkStore for SqliteBackend {
         .await
         .map_err(storage)?;
         row.as_ref().map(record).transpose()
+    }
+
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<FailedWorkCursor>,
+        limit: u32,
+    ) -> SidResult<Vec<WorkSnapshot>> {
+        // A failure time is always written by this store in one fixed-width
+        // form, so the index orders it as text the way it orders in time.
+        let query = match after {
+            None => sqlx::query(FAILED_SQL)
+                .bind(kind.as_str())
+                .bind(i64::from(limit)),
+            Some(after) => sqlx::query(FAILED_AFTER_SQL)
+                .bind(kind.as_str())
+                .bind(fmt_dt(&after.failed_at))
+                .bind(after.id.0)
+                .bind(i64::from(limit)),
+        };
+        let rows = query.fetch_all(&self.pool).await.map_err(storage)?;
+        rows.iter()
+            .map(|row| {
+                Ok(WorkSnapshot {
+                    record: record(row)?,
+                    payload: col(row, "payload")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn replay_failed_work(&self, id: WorkId, kind: &WorkKind) -> SidResult<WorkReplay> {
+        let mut conn = self.writer.acquire().await.map_err(storage)?;
+        let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let replay = replay_failed_in_tx(&mut tx, id, kind).await?;
+        if replay == WorkReplay::Owed {
+            tx.commit().await.map_err(storage)?;
+        }
+        Ok(replay)
     }
 
     async fn export_work(&self) -> SidResult<Vec<WorkSnapshot>> {

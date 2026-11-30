@@ -306,7 +306,7 @@ pub async fn test_directory_user_deprovision_ends_access(backend: &dyn StorageBa
         backend.get_pat(pat.id).await.unwrap().unwrap().status,
         PatStatus::Revoked
     );
-    for owed in end.owed_by(&ended[0]) {
+    for owed in end.owed_by(&ended[0], &Default::default()) {
         assert!(backend.get_work(owed.id).await.unwrap().is_some());
     }
     assert_eq!(

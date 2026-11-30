@@ -188,7 +188,18 @@ impl GrantHost for ProfileGrant<'_> {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         scopes: &[String],
+        continuing: Option<&sid_core::models::IssuedSubject>,
     ) -> Result<AccountClaims, OAuthError> {
+        // Before anything else is read: a continued session whose subject no
+        // longer stands gets nothing.
+        let sub = match continuing {
+            None => self.oauth.subject_for(issuer, profile.id, client).await?,
+            Some(issued) => {
+                self.oauth
+                    .standing_subject(issuer, profile.id, client, issued)
+                    .await?
+            }
+        };
         let custom_claims = if client.claim_mappings.is_empty() {
             None
         } else {
@@ -225,7 +236,6 @@ impl GrantHost for ProfileGrant<'_> {
             .map_err(|e| internal("token claims", e))?;
             (!resolved.is_empty()).then_some(resolved)
         };
-        let sub = self.oauth.subject_for(issuer, profile.id, client).await?;
         let roles = sid_authn::account_roles::account_roles(self.oauth.storage.as_ref(), profile)
             .await
             .map_err(|e| internal("token claims", e))?;
@@ -781,6 +791,12 @@ impl OAuth {
             .collect();
         let fence = self.admitted_grant(&client, &session).await?;
         let sub = self.subject_for(&issuer, profile.id, &client).await?;
+        // The session keeps who its tokens name the user as, for the logout
+        // it owes this client when it ends.
+        session.issued = Some(sid_core::models::IssuedSubject {
+            issuer_id: issuer.id,
+            sub: uuid::Uuid::parse_str(&sub).map_err(|e| internal("issued subject", e))?,
+        });
         let signer = self.issuer_signer(&issuer).await?;
         let roles =
             sid_authn::account_roles::account_roles(self.storage.as_ref(), &profile).await?;

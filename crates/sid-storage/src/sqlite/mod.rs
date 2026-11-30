@@ -3439,6 +3439,22 @@ impl StorageBackend for SqliteBackend {
         self.list_flow_actions_impl(project_id, flow_type, action_point)
             .await
     }
+    async fn replay_dead_delivery(
+        &self,
+        id: sid_core::models::WorkId,
+        kind: &sid_core::models::WorkKind,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        let mut tx = self.begin_write().await?;
+        let replay = work::replay_failed_in_tx(&mut tx, id, kind).await?;
+        if replay != sid_core::models::WorkReplay::Owed {
+            // Nothing changed: no audit and no recorded result.
+            return Ok(replay);
+        }
+        Self::commit_mutation(tx, &format!("delivery:{id}"), ctx).await?;
+        Ok(replay)
+    }
+
     async fn delete_flow_action(
         &self,
         id: sid_core::models::FlowActionId,

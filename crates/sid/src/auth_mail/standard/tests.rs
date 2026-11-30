@@ -128,6 +128,7 @@ async fn the_hosts_answer_settles_the_work_like_the_servers() {
             WorkOutcome::Ambiguous(_) => "ambiguous",
             WorkOutcome::Retry(_) => "retry",
             WorkOutcome::Done(_) | WorkOutcome::DoneWith { .. } => "done",
+            WorkOutcome::Cancelled(_) => "cancelled",
         };
         assert_eq!(got, expected);
     }

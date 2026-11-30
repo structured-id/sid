@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 use coordinode_core::graph::types::Value;
 use sid_core::models::{
-    ClaimedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkRecord, WorkSnapshot,
-    WorkState,
+    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
+    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -100,6 +100,67 @@ fn complete_claimed(
         }
     }
     Ok(completed)
+}
+
+/// Owe failed work `id` of `kind` one more attempt in the open transaction
+/// `tx`: failed work within its validity is due at once for one attempt more
+/// than it has used.
+pub(super) fn replay_failed(tx: &Statements<'_>, id: WorkId, kind: &str) -> SidResult<WorkReplay> {
+    let found = tx.run(
+        "MATCH (w:SidWork) WHERE w.id = $id AND w.kind = $kind
+         RETURN w.state AS state, w.attempts AS attempts, w.expires_at AS expires_at",
+        Params::default()
+            .with("id", id_value(id))
+            .with("kind", Value::String(kind.to_owned())),
+    )?;
+    let Some(row) = found.first() else {
+        return Ok(WorkReplay::Absent);
+    };
+    if get_text(row, "state")? != WorkState::Failed.as_str() {
+        return Ok(WorkReplay::NotFailed);
+    }
+    let now = jiff::Timestamp::now();
+    if get_opt_time(row, "expires_at")?.is_some_and(|expires_at| expires_at <= now) {
+        return Ok(WorkReplay::Expired);
+    }
+    // The attempt count is a signed 32-bit number in every store.
+    let max_attempts = i32::try_from(get_int(row, "attempts")?)
+        .ok()
+        .and_then(|attempts| attempts.checked_add(1))
+        .ok_or_else(|| SidError::Validation("attempts out of range".into()))?;
+    tx.run(
+        "MATCH (w:SidWork) WHERE w.id = $id
+         SET w.state = 'pending', w.max_attempts = $max_attempts, w.not_before = $now,
+             w.updated_at = $now",
+        Params::default()
+            .with("id", id_value(id))
+            .with("max_attempts", Value::Int(i64::from(max_attempts)))
+            .with("now", time(now)),
+    )?;
+    Ok(WorkReplay::Owed)
+}
+
+impl CoordinodeBackend {
+    /// Owe failed work one more attempt with the command's audit and
+    /// operation result in the same transaction; anything but an owed
+    /// attempt commits nothing.
+    pub(super) async fn replay_dead_delivery(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<WorkReplay> {
+        let kind = kind.as_str().to_owned();
+        self.transaction(move |tx| {
+            let replay = replay_failed(tx, id, &kind)?;
+            if replay != WorkReplay::Owed {
+                return Ok(Decision::Abandon(replay));
+            }
+            super::finalize(tx, &format!("delivery:{id}"), ctx.clone())?;
+            Ok(Decision::Commit(replay))
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -288,7 +349,11 @@ impl WorkStore for CoordinodeBackend {
             };
             let dead = failure.retry_at.is_none()
                 || get_int(row, "attempts")? >= get_int(row, "max_attempts")?;
-            let state = if dead {
+            // Cancelled work is neither dead nor due again: no alert.
+            let dead = dead && !failure.cancelled;
+            let state = if failure.cancelled {
+                WorkState::Cancelled
+            } else if dead {
                 WorkState::Failed
             } else {
                 WorkState::Pending
@@ -323,6 +388,87 @@ impl WorkStore for CoordinodeBackend {
                 Params::default().with("id", id_value(id)),
             )?;
             Ok(Decision::Abandon(rows.first().map(record).transpose()?))
+        })
+        .await
+    }
+
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<FailedWorkCursor>,
+        limit: u32,
+    ) -> SidResult<Vec<WorkSnapshot>> {
+        let kind = kind.as_str().to_owned();
+        self.transaction(move |tx| {
+            // The page is chosen from the places alone, a failure time and
+            // an id each; the time bound of the cursor is applied by the
+            // query, and items failed at that same instant are told apart
+            // here by id, which this code orders rather than the query
+            // language. No payload is read for work outside the page.
+            let mut places = Params::default().with("kind", Value::String(kind.clone()));
+            let bound = match after {
+                Some(after) => {
+                    places = places.with("at", time(after.failed_at));
+                    "AND w.updated_at <= $at"
+                }
+                None => "",
+            };
+            let rows = tx.run(
+                &format!(
+                    "MATCH (w:SidWork) WHERE w.kind = $kind AND w.state = 'failed' {bound}
+                     RETURN w.id AS id, w.updated_at AS updated_at"
+                ),
+                places,
+            )?;
+            let mut failed = rows
+                .iter()
+                .map(|row| {
+                    let id = get_bytes(row, "id")?;
+                    let id = uuid::Uuid::from_slice(&id)
+                        .map_err(|e| SidError::Storage(format!("bad work id: {e}")))?;
+                    Ok((get_time(row, "updated_at")?, id))
+                })
+                .collect::<SidResult<Vec<_>>>()?;
+            failed.sort_unstable_by_key(|place| std::cmp::Reverse(*place));
+            let chosen = failed
+                .into_iter()
+                .filter(|place| after.is_none_or(|after| *place < (after.failed_at, after.id.0)))
+                .take(usize::try_from(limit).unwrap_or(usize::MAX));
+            let mut page = Vec::new();
+            for (failed_at, id) in chosen {
+                // Read as it was chosen: work replayed or purged since, or
+                // failed again at another time, belongs to a later listing.
+                let rows = tx.run(
+                    &format!(
+                        "MATCH (w:SidWork) WHERE w.id = $id AND w.state = 'failed'
+                           AND w.updated_at = $at
+                         RETURN {FIELDS}"
+                    ),
+                    Params::default()
+                        .with("id", id_value(WorkId(id)))
+                        .with("at", time(failed_at)),
+                )?;
+                if let Some(row) = rows.first() {
+                    page.push(WorkSnapshot {
+                        record: record(row)?,
+                        payload: get_bytes(row, "payload")?,
+                    });
+                }
+            }
+            Ok(Decision::Abandon(page))
+        })
+        .await
+    }
+
+    async fn replay_failed_work(&self, id: WorkId, kind: &WorkKind) -> SidResult<WorkReplay> {
+        let kind = kind.as_str().to_owned();
+        self.transaction(move |tx| {
+            let replay = replay_failed(tx, id, &kind)?;
+            Ok(if replay == WorkReplay::Owed {
+                Decision::Commit(replay)
+            } else {
+                Decision::Abandon(replay)
+            })
         })
         .await
     }

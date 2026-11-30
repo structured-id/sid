@@ -23,7 +23,7 @@ use sid_authn::oauth2::{OAuth2Server, TokenError};
 use sid_authn::resource::RequestTarget;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
-use sid_authn::subject::{SubjectRule, resolve_subject};
+use sid_authn::subject::{SubjectRule, resolve_subject, subject_stands};
 use sid_authn::target::{Requester, Target, TargetRefusal};
 use sid_core::Error as SidError;
 use sid_core::models::dpop::DPopBinding;
@@ -382,6 +382,39 @@ impl OAuth {
                 tracing::error!(error = %e, client = %client.client_id, "subject not resolved");
                 OAuthError::Internal
             })
+    }
+
+    /// The `sub` a session's tokens were issued, while it still stands: the
+    /// subject the hop's rule gives `profile_id` at `client` today, looked up
+    /// without allocating, is the one recorded. A binding removed since, or
+    /// a registration under which the rule gives another subject, ends the
+    /// old grant (RFC 6749 §5.2 `invalid_grant`): it is never given a new
+    /// binding or a token for another subject.
+    pub async fn standing_subject(
+        &self,
+        issuer: &OidcIssuer,
+        profile_id: ProfileId,
+        client: &OAuth2Client,
+        issued: &sid_core::models::IssuedSubject,
+    ) -> Result<String, OAuthError> {
+        let rule = SubjectRule::for_hop(issuer, client, self.installation_org).map_err(|e| {
+            tracing::error!(error = %e, client = %client.client_id, "no subject rule for this hop");
+            OAuthError::Internal
+        })?;
+        let stands = subject_stands(self.storage.as_ref(), profile_id, client, rule, issued.sub)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, client = %client.client_id, "subject not read");
+                OAuthError::Internal
+            })?;
+        if stands {
+            Ok(issued.sub.to_string())
+        } else {
+            Err(OAuthError::token(
+                TokenError::InvalidGrant,
+                "the grant's subject no longer stands",
+            ))
+        }
     }
 
     /// A Profile's primary email and phone for token claims; a failed read

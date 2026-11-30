@@ -757,6 +757,7 @@ async fn test_a_terminal_outcome_after_handoff_is_not_revived() {
                     ambiguous: false,
                     retry_at: Some(jiff::Timestamp::now()),
                     on_dead: None,
+                    cancelled: false,
                 },
             )
             .await

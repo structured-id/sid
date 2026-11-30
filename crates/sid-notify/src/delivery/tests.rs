@@ -145,6 +145,7 @@ async fn settle(
                     ambiguous: false,
                     retry_at: Some(Timestamp::now()),
                     on_dead: None,
+                    cancelled: false,
                 },
             )
             .await
@@ -1033,6 +1034,23 @@ impl WorkStore for SlowStore {
 
     async fn purge_ended_work(&self, kind: &WorkKind, before: Timestamp) -> sid_core::Result<u64> {
         self.inner.purge_ended_work(kind, before).await
+    }
+
+    async fn list_failed_work(
+        &self,
+        kind: &WorkKind,
+        after: Option<sid_core::models::FailedWorkCursor>,
+        limit: u32,
+    ) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {
+        self.inner.list_failed_work(kind, after, limit).await
+    }
+
+    async fn replay_failed_work(
+        &self,
+        id: WorkId,
+        kind: &WorkKind,
+    ) -> sid_core::Result<sid_core::models::WorkReplay> {
+        self.inner.replay_failed_work(id, kind).await
     }
 
     async fn export_work(&self) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {

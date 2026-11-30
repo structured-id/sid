@@ -2330,6 +2330,7 @@ fn client_for(app: &sid_core::models::Application) -> sid_core::models::OAuth2Cl
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::try_from(2).unwrap(),
         post_logout_redirect_uris: vec![],
         dpop: Default::default(),
         claim_mappings: vec![],
@@ -2766,6 +2767,34 @@ async fn dependents_listed_first_restore_after_their_references() {
     source.create_session(&idp, ctx()).await.unwrap();
     let mut application = Session::new(profile.id, None, expires);
     application.authenticated_by = Some(idp.id);
+    // A relying party's session: it names the issuer and subject of its
+    // tokens, which travel with it.
+    application.client_id = Some("relying-party".into());
+    let handle = sid_core::models::IssuerHandle::generate();
+    let issuer = sid_core::models::OidcIssuer {
+        id: sid_core::models::IssuerId::generate(),
+        canonical_url: format!("https://sid.example.com/i/{handle}"),
+        handle,
+        authority: sid_core::models::IssuerAuthority::Local,
+        recipient_org: org.id,
+        created_at: now_in(jiff::Unit::Millisecond),
+    };
+    let key = sid_core::models::IssuerSigningKey {
+        issuer_id: issuer.id,
+        generation: 1,
+        key_id: "kid".into(),
+        public_key: [3; 32],
+        sealed_private_key: vec![1],
+        created_at: issuer.created_at,
+    };
+    source
+        .insert_oidc_issuer(&issuer, &key, ctx())
+        .await
+        .unwrap();
+    application.issued = Some(sid_core::models::IssuedSubject {
+        issuer_id: issuer.id,
+        sub: uuid::Uuid::now_v7(),
+    });
     source.create_session(&application, ctx()).await.unwrap();
     source.ensure_system_project(ctx()).await.unwrap();
     let parent = Group::new(ProjectId::SYSTEM, "parent");
@@ -2787,13 +2816,11 @@ async fn dependents_listed_first_restore_after_their_references() {
     let restored = import(&target, &snapshot).await.unwrap();
     assert_eq!(restored.sessions, 2);
     assert_eq!(restored.groups, 2);
+    let restored_application = target.get_session(application.id).await.unwrap().unwrap();
+    assert_eq!(restored_application.authenticated_by, Some(idp.id));
     assert_eq!(
-        target
-            .get_session(application.id)
-            .await
-            .unwrap()
-            .and_then(|s| s.authenticated_by),
-        Some(idp.id)
+        restored_application.issued, application.issued,
+        "the session lost the subject its tokens were issued"
     );
     assert_eq!(
         target

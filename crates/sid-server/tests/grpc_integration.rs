@@ -1692,6 +1692,102 @@ async fn test_e2e_refresh_token_rotation() {
     assert_ne!(refresh_token_1, refresh_token_3);
 }
 
+/// A refresh continues the session's own subject or nothing. A session that
+/// was issued another subject than today's registration gives the Profile at
+/// this client (a binding under an earlier registration), one issued by
+/// another issuer, and one recording no subject are refused with
+/// `invalid_grant`; no binding is allocated for the old grant, the session
+/// stays as it was, and the presented token is not rotated: once the
+/// recorded subject stands again the same token renews with it.
+/// Bug prevented: refresh resolved the subject anew, so one session's tokens
+/// could name two subjects and an old grant could allocate a new binding.
+#[tokio::test]
+async fn test_refresh_continues_only_the_subject_the_session_was_issued() {
+    use sid_core::models::IssuedSubject;
+
+    let profile = test_profile();
+    let client = test_client();
+    let storage = MockStorage::new()
+        .with_client(client.clone())
+        .with_profile(profile.clone());
+    let svc = TestServices::new(storage);
+    let code = authorize_code(&svc, &profile).await;
+    let first = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .unwrap()
+        .into_inner();
+    let refresh_token = first.refresh_token.unwrap();
+    let renew = || {
+        svc.auth.o_auth2_token(Request::new(OAuth2TokenRequest {
+            grant_type: "refresh_token".to_string(),
+            refresh_token: Some(refresh_token.clone()),
+            client_id: Some("test-client".to_string()),
+            issuer_handle: svc.issuer.handle.to_string(),
+            ..Default::default()
+        }))
+    };
+    let own = IssuedSubject {
+        issuer_id: svc.issuer.id,
+        sub: *profile.id.as_uuid(),
+    };
+    // The sign-in's session and the application's.
+    let sessions = svc.mock_storage.sessions_of(profile.id);
+
+    for (case, issued) in [
+        (
+            "another subject",
+            Some(IssuedSubject {
+                sub: uuid::Uuid::now_v7(),
+                ..own
+            }),
+        ),
+        (
+            "another issuer",
+            Some(IssuedSubject {
+                issuer_id: sid_core::models::IssuerId::generate(),
+                ..own
+            }),
+        ),
+        ("no subject", None),
+    ] {
+        svc.mock_storage.sessions_issued(issued);
+        let err = renew().await.expect_err(case);
+        assert_eq!(
+            common::oauth_error(&err).as_deref(),
+            Some("invalid_grant"),
+            "{case}: {err:?}"
+        );
+        assert!(
+            svc.storage
+                .find_service_binding(
+                    profile.id,
+                    &sid_authn::subject::binding_scope(&client).unwrap()
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "{case}: the old grant allocated a binding"
+        );
+        assert_eq!(svc.mock_storage.sessions_of(profile.id), sessions, "{case}");
+    }
+
+    svc.mock_storage.sessions_issued(Some(own));
+    let renewed = renew()
+        .await
+        .expect("the session's own subject")
+        .into_inner();
+    let claims = svc
+        .issuers
+        .verifier(&svc.issuer)
+        .await
+        .unwrap()
+        .validate_access_token(&renewed.access_token)
+        .unwrap();
+    assert_eq!(claims.sub, profile.id.to_string());
+}
+
 #[tokio::test]
 async fn test_e2e_refresh_token_theft_detection() {
     use sid_core::models::refresh_token::DEFAULT_GRACE_WINDOW_SECS;
@@ -5542,8 +5638,7 @@ async fn test_revoking_a_refresh_token_ends_its_access_tokens() {
     let owed = |session: &Session| {
         sid_core::models::LogoutDelivery::for_ended_session(session)
             .expect("a session of a client owes a logout")
-            .work()
-            .id
+            .work_id()
     };
 
     svc.auth
@@ -6231,6 +6326,7 @@ async fn test_admin_suspend_ends_live_sessions() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     session.client_id = Some("rp-client".into());
+    session.issued = Some(common::issued_subject());
     let storage = MockStorage::new()
         .with_profile(profile)
         .with_session(session.clone());
@@ -6262,9 +6358,9 @@ async fn test_admin_suspend_ends_live_sessions() {
     );
     let owed = sid_core::models::LogoutDelivery::for_ended_session(&session)
         .unwrap()
-        .work();
+        .work_id();
     assert!(
-        svc.mock_storage.get_work(owed.id).await.unwrap().is_some(),
+        svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
 }
@@ -6444,6 +6540,7 @@ async fn test_admin_revoke_all_sessions_stops_tokens_and_owes_logout() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     session.client_id = Some("rp-client".into());
+    session.issued = Some(common::issued_subject());
     let storage = MockStorage::new()
         .with_profile(profile)
         .with_session(session.clone());
@@ -6469,9 +6566,9 @@ async fn test_admin_revoke_all_sessions_stops_tokens_and_owes_logout() {
     );
     let owed = sid_core::models::LogoutDelivery::for_ended_session(&session)
         .unwrap()
-        .work();
+        .work_id();
     assert!(
-        svc.mock_storage.get_work(owed.id).await.unwrap().is_some(),
+        svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
 }
@@ -10474,6 +10571,7 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     earlier.client_id = Some("rp-client".into());
+    earlier.issued = Some(common::issued_subject());
     use sha2::{Digest, Sha256};
     let token = "reset-token";
     let token_hash: String = Sha256::digest(token.as_bytes())
@@ -10551,9 +10649,9 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
     );
     let owed = sid_core::models::LogoutDelivery::for_ended_session(&earlier)
         .unwrap()
-        .work();
+        .work_id();
     assert!(
-        svc.mock_storage.get_work(owed.id).await.unwrap().is_some(),
+        svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
     let reset = svc

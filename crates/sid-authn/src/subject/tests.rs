@@ -72,6 +72,7 @@ fn make_client(subject_type: SubjectType) -> OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
         dpop: Default::default(),
         claim_mappings: vec![],
@@ -271,6 +272,74 @@ async fn test_known_subject_allocates_nothing() {
     assert_eq!(
         known(SubjectRule::ManagedProfile).await.unwrap(),
         Some(pid.to_string())
+    );
+}
+
+/// A session's recorded subject stands only while the Profile's binding to
+/// the recipient organization is that very binding. Under the organization
+/// binding rule a recorded binding the store does not hold (removed, or never
+/// this Profile's) does not stand and is not made anew by the check; the
+/// binding the Profile does hold stands, and another value beside it does
+/// not and leaves it as it was.
+/// Bug prevented: an old grant resolving its subject again allocated a new
+/// binding in place of the one it was issued.
+#[tokio::test]
+async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
+    let (storage, pid) = storage_with_profile().await;
+    let client = make_client(SubjectType::Pairwise);
+    let rule = SubjectRule::OrganizationBinding;
+    let scope = binding_scope(&client).unwrap();
+
+    // The binding the session was issued is not held: it does not stand, and
+    // the check allocates none.
+    let gone = uuid::Uuid::now_v7();
+    assert!(
+        !subject_stands(&storage, pid, &client, rule, gone)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .find_service_binding(pid, &scope)
+            .await
+            .unwrap()
+            .is_none(),
+        "the check allocated a binding for an old grant"
+    );
+
+    // The binding the Profile holds stands; another value does not, and the
+    // held binding is unchanged.
+    let held = uuid::Uuid::parse_str(&binding_sub(&storage, pid, &client).await).unwrap();
+    assert!(
+        subject_stands(&storage, pid, &client, rule, held)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !subject_stands(&storage, pid, &client, rule, gone)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .find_service_binding(pid, &scope)
+            .await
+            .unwrap()
+            .map(|b| *b.binding_id.as_uuid()),
+        Some(held)
+    );
+
+    // Under the managed Profile rule the ProfileId stands and nothing else.
+    let managed = SubjectRule::ManagedProfile;
+    assert!(
+        subject_stands(&storage, pid, &client, managed, *pid.as_uuid())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !subject_stands(&storage, pid, &client, managed, held)
+            .await
+            .unwrap()
     );
 }
 

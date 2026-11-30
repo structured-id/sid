@@ -62,6 +62,7 @@ const CLIENT: &str = "c.client_id AS client_id, c.project_id AS project_id,
     c.require_verified_phone AS require_verified_phone,
     c.backchannel_logout_uri AS backchannel_logout_uri,
     c.backchannel_logout_session_required AS backchannel_logout_session_required,
+    c.backchannel_logout_retries AS backchannel_logout_retries,
     c.post_logout_redirect_uris AS post_logout_redirect_uris,
     c.dpop_mode AS dpop_mode, c.dpop_proof_max_age AS dpop_proof_max_age,
     c.dpop_bound_access_tokens AS dpop_bound_access_tokens,
@@ -419,6 +420,19 @@ fn insert_resource(
 
 // === OAuth clients ===
 
+/// A stored count of logout retries; one outside the setting's range is an
+/// error, never the default.
+pub(super) fn logout_retries(stored: i64) -> SidResult<sid_core::models::LogoutRetries> {
+    u32::try_from(stored)
+        .ok()
+        .and_then(|retries| sid_core::models::LogoutRetries::try_from(retries).ok())
+        .ok_or_else(|| {
+            SidError::Storage(format!(
+                "backchannel_logout_retries: {stored} is out of range"
+            ))
+        })
+}
+
 fn client(row: &Row) -> SidResult<OAuth2Client> {
     let federation_timeout_ms = get_int(row, "federation_timeout_ms")?;
     let required_acr = get_opt_text(row, "required_acr")?
@@ -505,6 +519,7 @@ fn client(row: &Row) -> SidResult<OAuth2Client> {
         require_verified_phone: opt_bool("require_verified_phone")?,
         backchannel_logout_uri: get_opt_text(row, "backchannel_logout_uri")?,
         backchannel_logout_session_required: get_bool(row, "backchannel_logout_session_required")?,
+        backchannel_logout_retries: logout_retries(get_int(row, "backchannel_logout_retries")?)?,
         post_logout_redirect_uris: get_texts(row, "post_logout_redirect_uris")?,
         dpop,
         claim_mappings,
@@ -627,6 +642,10 @@ fn client_params(client: &OAuth2Client) -> SidResult<Params> {
             Value::Bool(client.backchannel_logout_session_required),
         )
         .with(
+            "backchannel_logout_retries",
+            Value::Int(i64::from(client.backchannel_logout_retries.get())),
+        )
+        .with(
             "post_logout_redirect_uris",
             texts(&client.post_logout_redirect_uris),
         )
@@ -672,6 +691,7 @@ const CLIENT_SET: &str = "c.client_secret_hash = $client_secret_hash,
     c.require_verified_phone = $require_verified_phone,
     c.backchannel_logout_uri = $backchannel_logout_uri,
     c.backchannel_logout_session_required = $backchannel_logout_session_required,
+    c.backchannel_logout_retries = $backchannel_logout_retries,
     c.claim_mappings = $claim_mappings, c.claim_requests = $claim_requests,
     c.logo_uri = $logo_uri,
     c.token_endpoint_auth_method = $token_endpoint_auth_method,
@@ -767,6 +787,7 @@ pub(super) fn insert_client(
             require_verified_phone: $require_verified_phone,
             backchannel_logout_uri: $backchannel_logout_uri,
             backchannel_logout_session_required: $backchannel_logout_session_required,
+            backchannel_logout_retries: $backchannel_logout_retries,
             post_logout_redirect_uris: $post_logout_redirect_uris,
             dpop_mode: $dpop_mode, dpop_proof_max_age: $dpop_proof_max_age,
             dpop_bound_access_tokens: $dpop_bound_access_tokens,

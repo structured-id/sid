@@ -694,6 +694,7 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
+            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
             post_logout_redirect_uris: settings.post_logout_redirect_uris,
             // The issuer's settings as the administrator gave them; the
             // client itself declared nothing.
@@ -1600,6 +1601,7 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
+            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
             post_logout_redirect_uris: req.post_logout_redirect_uris,
             // The issuer's default settings, and what the client declares for
             // itself (RFC 9449 §5.2): true requires a proof of it, absent or

@@ -121,7 +121,10 @@ pub use authz::{
     SCIM_USER_DEACTIVATE, SCIM_USER_DELETE, SCIM_USER_READ, SCIM_USER_UPDATE, ScopeType,
     SodConflictRule, TOKEN_INSPECTOR_ROLE, TOKEN_INTROSPECT, Uncovered, is_invite_action,
 };
-pub use backchannel_logout::{LOGOUT_DELIVERY_ATTEMPTS, LOGOUT_DELIVERY_KIND, LogoutDelivery};
+pub use backchannel_logout::{
+    LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, LogoutRetries, LogoutRetriesByClient,
+    TooManyLogoutRetries,
+};
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
 pub use bootstrap_policy::{AdministrativeWork, BootstrapPolicy, CentralAdoption};
 pub use branding::{
@@ -160,8 +163,8 @@ pub use directory_query::{
 };
 pub use dpop::{DPopBinding, DPopProof, HttpMethod};
 pub use durable_work::{
-    ClaimedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkRecord, WorkSnapshot,
-    WorkState,
+    ABANDONED_LAST_ATTEMPT, ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure,
+    WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 pub use email_provider::{
     EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
@@ -281,7 +284,7 @@ pub use security_policy::{
 };
 pub use service_binding::{BindingId, BindingScope, EmptyBindingScope, ServiceBinding};
 pub use session::{
-    AuthLevel, BrowserCsrfToken, BrowserSecretHash, GrantAuthentication, Session,
+    AuthLevel, BrowserCsrfToken, BrowserSecretHash, GrantAuthentication, IssuedSubject, Session,
     SessionAuthentication, SessionDecayLevel, SessionId,
 };
 pub use session_end::{

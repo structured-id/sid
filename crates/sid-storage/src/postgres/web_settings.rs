@@ -77,9 +77,11 @@ impl PostgresBackend {
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(format!("end browser sessions: {e}")))?;
-            for row in ended {
-                ctx.work.extend(end.owed_by(&row.into_domain()?));
-            }
+            let ended = ended
+                .into_iter()
+                .map(crate::pg_row::SessionRow::into_domain)
+                .collect::<SidResult<Vec<_>>>()?;
+            super::session::owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
         }
         Self::audit_in_tx(&mut tx, "installation:web_settings", ctx).await?;
         tx.commit().await.map_err(storage)?;

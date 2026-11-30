@@ -406,6 +406,25 @@ pub struct SessionRow {
     pub browser_secret_hash: Option<Vec<u8>>,
     pub browser_csrf: Option<Vec<u8>>,
     pub authenticated_by: Option<SessionId>,
+    pub issuer_id: Option<sid_core::models::IssuerId>,
+    pub issued_sub: Option<Uuid>,
+}
+
+/// The issuer and subject a session's tokens carried: stored together or
+/// not at all.
+fn issued_subject(
+    issuer_id: Option<sid_core::models::IssuerId>,
+    sub: Option<Uuid>,
+) -> SidResult<Option<sid_core::models::IssuedSubject>> {
+    match (issuer_id, sub) {
+        (Some(issuer_id), Some(sub)) => {
+            Ok(Some(sid_core::models::IssuedSubject { issuer_id, sub }))
+        }
+        (None, None) => Ok(None),
+        _ => Err(SidError::Storage(
+            "a session's issuer and issued subject must be stored together".into(),
+        )),
+    }
 }
 
 /// A stored assurance level; an unknown one is an error, never `Basic`.
@@ -464,6 +483,7 @@ impl SessionRow {
                 .map(sid_core::models::BrowserCsrfToken::try_from)
                 .transpose()?,
             authenticated_by: self.authenticated_by,
+            issued: issued_subject(self.issuer_id, self.issued_sub)?,
         })
     }
 }
@@ -525,6 +545,7 @@ pub struct OAuth2ClientRow {
     pub require_verified_phone: Option<bool>,
     pub backchannel_logout_uri: Option<String>,
     pub backchannel_logout_session_required: bool,
+    pub backchannel_logout_retries: i32,
     pub post_logout_redirect_uris: Vec<String>,
     pub dpop_mode: String,
     pub dpop_proof_max_age: Option<i16>,
@@ -547,6 +568,19 @@ pub struct OAuth2ClientRow {
     pub client_secret_expires_at: Option<PgTime>,
     pub revision: i64,
     pub created_at: PgTime,
+}
+
+/// A stored count of logout retries; one outside the setting's range is an
+/// error, never the default.
+pub(crate) fn logout_retries(stored: i32) -> SidResult<sid_core::models::LogoutRetries> {
+    u32::try_from(stored)
+        .ok()
+        .and_then(|retries| sid_core::models::LogoutRetries::try_from(retries).ok())
+        .ok_or_else(|| {
+            SidError::Storage(format!(
+                "column backchannel_logout_retries: {stored} is out of range"
+            ))
+        })
 }
 
 impl OAuth2ClientRow {
@@ -615,6 +649,7 @@ impl OAuth2ClientRow {
             require_verified_phone: self.require_verified_phone,
             backchannel_logout_uri: self.backchannel_logout_uri,
             backchannel_logout_session_required: self.backchannel_logout_session_required,
+            backchannel_logout_retries: logout_retries(self.backchannel_logout_retries)?,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
             dpop: sid_core::models::DpopPolicy {
                 mode: self.dpop_mode.parse().map_err(|e| parse("dpop_mode", e))?,

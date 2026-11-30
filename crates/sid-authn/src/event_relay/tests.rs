@@ -149,6 +149,21 @@ impl WorkStore for RecordingStore {
     async fn get_work(&self, _: WorkId) -> sid_core::Result<Option<sid_core::models::WorkRecord>> {
         unimplemented!()
     }
+    async fn list_failed_work(
+        &self,
+        _: &WorkKind,
+        _: Option<sid_core::models::FailedWorkCursor>,
+        _: u32,
+    ) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {
+        unimplemented!()
+    }
+    async fn replay_failed_work(
+        &self,
+        _: WorkId,
+        _: &WorkKind,
+    ) -> sid_core::Result<sid_core::models::WorkReplay> {
+        unimplemented!()
+    }
     async fn export_work(&self) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {
         unimplemented!()
     }

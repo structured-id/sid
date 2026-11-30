@@ -31,6 +31,7 @@ fn retry(error: &str, at: Timestamp) -> WorkFailure {
         ambiguous: false,
         retry_at: Some(at),
         on_dead: None,
+        cancelled: false,
     }
 }
 
@@ -417,6 +418,7 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         // Already due, whatever the store's clock says.
         retry_at: Some(Timestamp::now() - Duration::from_secs(5)),
         on_dead: Some(alert.clone()),
+        cancelled: false,
     };
     assert!(
         store
@@ -445,6 +447,7 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         ambiguous: false,
         retry_at: None,
         on_dead: Some(alert.clone()),
+        cancelled: false,
     };
     assert!(
         store
@@ -463,6 +466,341 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         .expect("dead work lost its alert");
     assert_eq!(stored.state, WorkState::Pending);
     assert_eq!(stored.kind, alert_kind);
+}
+
+/// End `item` of `kind` failed for good with `error`, by one claimed attempt.
+async fn kill(store: &dyn WorkStore, kind: &WorkKind, id: WorkId, error: &str) {
+    let claimed = store
+        .claim_work(from_ref(kind), "w", 100, LEASE)
+        .await
+        .unwrap();
+    let claim = claimed
+        .iter()
+        .find(|c| c.id == id)
+        .expect("the work to end was not claimable");
+    let failure = WorkFailure {
+        error: error.into(),
+        ambiguous: false,
+        retry_at: None,
+        on_dead: None,
+        cancelled: false,
+    };
+    assert!(
+        store
+            .fail_work(id, claim.generation, &failure)
+            .await
+            .unwrap()
+    );
+}
+
+/// Failed work of a kind is listed from the most recently failed, page by
+/// page without a repeat or a gap, with its payload; work in any other state
+/// and failed work of another kind are not in it.
+/// Bug prevented: a dead letter existed only as a state on its row, with no
+/// way to find it.
+pub async fn failed_work_is_listed_from_the_latest(store: &dyn WorkStore) {
+    let kind = unique_kind("failed_list");
+    let other = unique_kind("failed_list_other");
+    let mut dead = Vec::new();
+    for n in 0..5u8 {
+        let mut item = work(&kind);
+        item.payload = vec![n];
+        store.enqueue_work(&item).await.unwrap();
+        kill(store, &kind, item.id, "gone").await;
+        dead.push(item);
+    }
+    // Still open, done, and dead under another kind: none is listed.
+    store.enqueue_work(&work(&kind)).await.unwrap();
+    let done = work(&kind);
+    store.enqueue_work(&done).await.unwrap();
+    let claimed = store
+        .claim_work(from_ref(&kind), "w", 100, LEASE)
+        .await
+        .unwrap();
+    let claim = claimed.iter().find(|c| c.id == done.id).unwrap();
+    assert!(
+        store
+            .complete_work(done.id, claim.generation, None)
+            .await
+            .unwrap()
+    );
+    let foreign = work(&other);
+    store.enqueue_work(&foreign).await.unwrap();
+    kill(store, &other, foreign.id, "gone").await;
+
+    let mut listed = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.list_failed_work(&kind, after, 2).await.unwrap();
+        assert!(page.len() <= 2, "a page exceeded its limit");
+        let Some(last) = page.last() else { break };
+        after = Some(sid_core::models::FailedWorkCursor::after(&last.record));
+        listed.extend(page);
+    }
+    assert_eq!(listed.len(), 5, "{listed:?}");
+    let ids: HashSet<WorkId> = listed.iter().map(|w| w.record.id).collect();
+    assert_eq!(ids, dead.iter().map(|w| w.id).collect::<HashSet<_>>());
+    for item in &listed {
+        assert_eq!(item.record.state, WorkState::Failed);
+        assert_eq!(item.record.last_error.as_deref(), Some("gone"));
+        let owed = dead.iter().find(|w| w.id == item.record.id).unwrap();
+        assert_eq!(item.payload, owed.payload);
+    }
+    assert!(
+        listed.windows(2).all(|w| {
+            (w[0].record.updated_at, w[0].record.id.0) > (w[1].record.updated_at, w[1].record.id.0)
+        }),
+        "failed work was not listed from the latest"
+    );
+    assert!(
+        store
+            .list_failed_work(&kind, None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Work that failed at one and the same instant is still listed page by page
+/// without a repeat or a gap: the id places items the time does not.
+/// Bug prevented: a page boundary inside a group of equal failure times
+/// skipped the rest of the group or gave it again.
+pub async fn failed_work_of_one_instant_is_paged_by_id(store: &dyn WorkStore) {
+    use sid_core::models::{FailedWorkCursor, WorkRecord, WorkSnapshot};
+    let kind = unique_kind("failed_same_instant");
+    // A whole second, kept exactly by every store's time precision.
+    let at = Timestamp::from_second(Timestamp::now().as_second() - 60).unwrap();
+    let mut ids = Vec::new();
+    for n in 0..5u8 {
+        let id = WorkId::new();
+        let record = WorkRecord {
+            id,
+            kind: kind.clone(),
+            state: WorkState::Failed,
+            attempts: 1,
+            max_attempts: 1,
+            generation: 1,
+            last_error: Some("gone".into()),
+            ambiguous: false,
+            result: None,
+            not_before: at,
+            expires_at: None,
+            created_at: at,
+            updated_at: at,
+        };
+        let moved = WorkSnapshot {
+            record,
+            payload: vec![n],
+        };
+        assert!(store.import_work(&moved).await.unwrap());
+        ids.push(id);
+    }
+
+    let mut listed = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.list_failed_work(&kind, after, 2).await.unwrap();
+        assert!(page.len() <= 2, "a page exceeded its limit");
+        let Some(last) = page.last() else { break };
+        after = Some(FailedWorkCursor::after(&last.record));
+        listed.extend(page.into_iter().map(|w| w.record.id));
+    }
+    ids.sort_unstable_by_key(|id| std::cmp::Reverse(id.0));
+    assert_eq!(listed, ids);
+}
+
+/// Replayed failed work is the same work due again for exactly one attempt:
+/// it keeps its id, payload, recorded attempts and last error, leaves the
+/// failed listing, and fails again, with its alert, when that attempt does.
+/// Bug prevented: a dead letter could only be re-sent as new work, losing
+/// the logical delivery its receiver deduplicates.
+pub async fn replayed_failed_work_is_owed_one_more_attempt(store: &dyn WorkStore) {
+    let kind = unique_kind("replay");
+    let alert_kind = unique_kind("replay_alert");
+    let mut item = work(&kind);
+    item.max_attempts = 2;
+    store.enqueue_work(&item).await.unwrap();
+    kill(store, &kind, item.id, "refused").await;
+
+    assert_eq!(
+        store.replay_failed_work(item.id, &kind).await.unwrap(),
+        sid_core::models::WorkReplay::Owed
+    );
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(record.state, WorkState::Pending);
+    assert_eq!(record.attempts, 1);
+    assert_eq!(record.max_attempts, 2);
+    assert_eq!(record.last_error.as_deref(), Some("refused"));
+    assert!(
+        store
+            .list_failed_work(&kind, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The one attempt: a retry time does not keep it alive past it.
+    let claimed = store
+        .claim_work(from_ref(&kind), "w", 10, LEASE)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, item.id);
+    assert_eq!(claimed[0].payload, item.payload);
+    assert_eq!(claimed[0].attempt, 2);
+    let alert = work(&alert_kind);
+    let mut failure = retry("still refused", Timestamp::now());
+    failure.on_dead = Some(alert.clone());
+    assert!(
+        store
+            .fail_work(item.id, claimed[0].generation, &failure)
+            .await
+            .unwrap()
+    );
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(record.state, WorkState::Failed);
+    assert_eq!(record.attempts, 2);
+    assert!(
+        store.get_work(alert.id).await.unwrap().is_some(),
+        "replayed work died again without its alert"
+    );
+
+    // Each replay gives one attempt beyond those used, whatever the first
+    // maximum was.
+    assert_eq!(
+        store.replay_failed_work(item.id, &kind).await.unwrap(),
+        sid_core::models::WorkReplay::Owed
+    );
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!((record.attempts, record.max_attempts), (2, 3));
+}
+
+/// Only failed work of the named kind within its validity is replayed:
+/// open, done and expired work, work of another kind and an unknown id are
+/// answered apart and left as they were.
+pub async fn only_failed_work_in_its_validity_is_replayed(store: &dyn WorkStore) {
+    use sid_core::models::WorkReplay;
+    let kind = unique_kind("replay_refused");
+    let other = unique_kind("replay_refused_other");
+
+    assert_eq!(
+        store
+            .replay_failed_work(WorkId::new(), &kind)
+            .await
+            .unwrap(),
+        WorkReplay::Absent
+    );
+
+    let open = work(&kind);
+    store.enqueue_work(&open).await.unwrap();
+    assert_eq!(
+        store.replay_failed_work(open.id, &kind).await.unwrap(),
+        WorkReplay::NotFailed
+    );
+    let record = store.get_work(open.id).await.unwrap().unwrap();
+    assert_eq!((record.state, record.max_attempts), (WorkState::Pending, 5));
+
+    // Dead under its own kind, asked for under another.
+    kill(store, &kind, open.id, "gone").await;
+    assert_eq!(
+        store.replay_failed_work(open.id, &other).await.unwrap(),
+        WorkReplay::Absent
+    );
+    assert_eq!(
+        store.get_work(open.id).await.unwrap().unwrap().state,
+        WorkState::Failed
+    );
+
+    // Dead, and past its validity before it is asked for again.
+    let mut brief = work(&kind);
+    brief.expires_at = Some(Timestamp::now() + Duration::from_secs(2));
+    store.enqueue_work(&brief).await.unwrap();
+    kill(store, &kind, brief.id, "gone").await;
+    tokio::time::sleep(StdDuration::from_millis(2200)).await;
+    assert_eq!(
+        store.replay_failed_work(brief.id, &kind).await.unwrap(),
+        WorkReplay::Expired
+    );
+    assert_eq!(
+        store.get_work(brief.id).await.unwrap().unwrap().state,
+        WorkState::Failed
+    );
+}
+
+/// Replays of one dead item asked at once give it one attempt, not one each:
+/// exactly one is answered as owed.
+pub async fn concurrent_replays_owe_one_attempt(store: &dyn WorkStore) {
+    use sid_core::models::WorkReplay;
+    let kind = unique_kind("replay_race");
+    let item = work(&kind);
+    store.enqueue_work(&item).await.unwrap();
+    kill(store, &kind, item.id, "gone").await;
+
+    let replay = || store.replay_failed_work(item.id, &kind);
+    let (a, b, c) = tokio::join!(replay(), replay(), replay());
+    let answers = [a.unwrap(), b.unwrap(), c.unwrap()];
+    let owed = answers.iter().filter(|a| **a == WorkReplay::Owed).count();
+    assert_eq!(owed, 1, "{answers:?}");
+    assert!(
+        answers
+            .iter()
+            .all(|a| matches!(a, WorkReplay::Owed | WorkReplay::NotFailed)),
+        "{answers:?}"
+    );
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (record.state, record.attempts, record.max_attempts),
+        (WorkState::Pending, 1, 2)
+    );
+}
+
+/// Work that is no longer owed ends cancelled with its reason, whatever
+/// attempts remain: it is neither done nor a dead letter, so the alert
+/// offered with it is not stored and it is never handed out again.
+/// Bug prevented: a delivery whose target was removed was recorded as
+/// completed, reading as a delivered logout.
+pub async fn cancelled_work_ends_without_an_alert(store: &dyn WorkStore) {
+    let kind = unique_kind("cancelled");
+    let alert_kind = unique_kind("cancelled_alert");
+    let item = work(&kind);
+    store.enqueue_work(&item).await.unwrap();
+    let alert = work(&alert_kind);
+
+    let claimed = store
+        .claim_work(from_ref(&kind), "w", 10, LEASE)
+        .await
+        .unwrap();
+    let failure = WorkFailure {
+        error: "client removed".into(),
+        ambiguous: false,
+        // A retry time does not keep cancelled work alive.
+        retry_at: Some(Timestamp::now() - Duration::from_secs(5)),
+        on_dead: Some(alert.clone()),
+        cancelled: true,
+    };
+    assert!(
+        store
+            .fail_work(item.id, claimed[0].generation, &failure)
+            .await
+            .unwrap()
+    );
+
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(record.state, WorkState::Cancelled);
+    assert_eq!(record.last_error.as_deref(), Some("client removed"));
+    assert!(record.result.is_none());
+    assert!(
+        store.get_work(alert.id).await.unwrap().is_none(),
+        "cancelled work raised a dead-letter alert"
+    );
+    assert!(
+        store
+            .claim_work(from_ref(&kind), "w", 10, LEASE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "cancelled work was handed out again"
+    );
 }
 
 /// Work past its expiry is recorded expired and never handed out; work not
@@ -540,6 +878,7 @@ pub async fn abandoned_last_attempt_fails(store: &dyn WorkStore) {
         ambiguous: true,
         retry_at: None,
         on_dead: Some(alert.clone()),
+        cancelled: false,
     };
     assert!(
         store
@@ -632,6 +971,7 @@ pub async fn export_import_round_trip(store: &dyn WorkStore) {
         ambiguous: true,
         retry_at: None,
         on_dead: None,
+        cancelled: false,
     };
     store
         .fail_work(items[1].id, generation(items[1].id), &permanent)

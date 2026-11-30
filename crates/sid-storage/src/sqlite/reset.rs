@@ -177,9 +177,7 @@ impl SqliteBackend {
             .iter()
             .map(row_to_session)
             .collect::<SidResult<Vec<Session>>>()?;
-        for ended in &sessions {
-            ctx.work.extend(end.owed_by(ended));
-        }
+        super::session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
         Self::commit_mutation(tx, &format!("profile:{profile_id}"), ctx).await?;
         Ok(Some(sessions))
     }

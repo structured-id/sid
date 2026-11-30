@@ -406,6 +406,219 @@ async fn a_sign_in_completes_across_replicas() {
     assert_eq!(read.csrf_token, session.csrf_token);
 }
 
+/// The issuer's logout of an issuer session, as its back channel posts it.
+fn logout_of(world: &World, sid: &str) -> Vec<u8> {
+    let now = jiff::Timestamp::now().as_second();
+    let token = world.registry.sign(
+        "logout+jwt",
+        &serde_json::json!({
+            "iss": ISSUER,
+            "sub": "subject-1",
+            "aud": CLIENT,
+            "iat": now,
+            "exp": now + 120,
+            "jti": random_token(),
+            "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+            "sid": sid,
+        }),
+    );
+    format!("logout_token={token}").into_bytes()
+}
+
+/// A callback that arrives after the issuer ended its issuer session opens
+/// nothing (Back-Channel Logout 1.0 §2.7): the logout reached one replica
+/// while the browser was still on its way back, and the callback completing
+/// at another replica finds it in the shared store. The sign-in is used up,
+/// no session is stored, and a logout of another issuer session does not
+/// stand in the way of this one's sign-in.
+/// Bug prevented: a delayed callback recreating the session its logout had
+/// already ended.
+#[tokio::test]
+async fn a_callback_after_its_sessions_logout_opens_nothing() {
+    const FORM: &str = "application/x-www-form-urlencoded";
+    let world = World::new();
+    let (first, second) = (world.replica(), world.replica());
+
+    // Another issuer session's logout ends nothing of this sign-in.
+    assert_eq!(
+        first
+            .receive_logout(FORM, &logout_of(&world, "issuer-session-2"))
+            .await,
+        LogoutReceipt::Recorded
+    );
+    let id = sign_in(&world, &second).await;
+    first.read(&page_call(&id, "")).await.expect("a session");
+
+    // The logout of this sign-in's issuer session arrives before its callback.
+    let start = first.start_sign_in("/home").await.unwrap();
+    assert_eq!(
+        first
+            .receive_logout(FORM, &logout_of(&world, "issuer-session-1"))
+            .await,
+        LogoutReceipt::Recorded
+    );
+    let failure = second
+        .complete_sign_in(Some(&start.browser_secret), answered(&world, &start))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(failure, SignInFailure::EndedAtIssuer),
+        "{failure:?}"
+    );
+    assert!(failure.took_the_sign_in());
+    // The session that existed before the logout ends at its next use, and
+    // nothing was stored for the late callback.
+    assert!(matches!(
+        first.read(&page_call(&id, "")).await,
+        Err(SessionFailure::NotSignedIn)
+    ));
+    assert!(world.store().get_session(&id).await.unwrap().is_none());
+}
+
+/// The shared store, in which the next check for an issuer session's logout
+/// answers as it stood and the logout is recorded right after it: the order
+/// of a logout landing between a callback's check and its session write.
+struct LogoutAfterTheCheck {
+    inner: InProcessCeremonyState,
+    armed: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl sid_plugin::SingleUseAdmissions for LogoutAfterTheCheck {
+    async fn admit_once(
+        &self,
+        namespace: &str,
+        key: &str,
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
+        self.inner.admit_once(namespace, key, ttl).await
+    }
+
+    async fn admit_for(
+        &self,
+        namespace: &str,
+        key: &str,
+        holder: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
+        self.inner.admit_for(namespace, key, holder, ttl).await
+    }
+}
+
+#[async_trait::async_trait]
+impl CeremonyStateStore for LogoutAfterTheCheck {
+    async fn put_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<()> {
+        self.inner
+            .put_ceremony_state(namespace, key, value, ttl)
+            .await
+    }
+
+    async fn take_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
+        self.inner.take_ceremony_state(namespace, key).await
+    }
+
+    async fn read_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
+        let read = self.inner.read_ceremony_state(namespace, key).await?;
+        if namespace == crate::bff_session::ENDED && self.armed.swap(false, Ordering::SeqCst) {
+            self.inner
+                .put_ceremony_state(namespace, key, b"ended", LONG)
+                .await?;
+        }
+        Ok(read)
+    }
+
+    async fn replace_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        expected: &[u8],
+        value: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .replace_ceremony_state(namespace, key, expected, value, ttl)
+            .await
+    }
+
+    async fn count_in_window(
+        &self,
+        namespace: &str,
+        key: &str,
+        window: Duration,
+    ) -> sid_core::Result<u64> {
+        self.inner.count_in_window(namespace, key, window).await
+    }
+
+    async fn read_count(&self, namespace: &str, key: &str) -> sid_core::Result<u64> {
+        self.inner.read_count(namespace, key).await
+    }
+
+    async fn clear_count(&self, namespace: &str, key: &str) -> sid_core::Result<()> {
+        self.inner.clear_count(namespace, key).await
+    }
+
+    async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {
+        self.inner.purge_expired_ceremony_state().await
+    }
+}
+
+/// The logout of a sign-in's issuer session lands after its callback checked
+/// for one and before it stored the session. The callback then completes and
+/// a session record exists, but it gives no access: its first use finds the
+/// logout, is refused, and removes it, on any replica.
+/// Bug prevented: a callback racing its session's logout leaving a session
+/// that stays signed in.
+#[tokio::test]
+async fn a_logout_between_a_callbacks_check_and_its_write_leaves_no_access() {
+    let store = Arc::new(LogoutAfterTheCheck {
+        inner: InProcessCeremonyState::new(),
+        armed: AtomicBool::new(false),
+    });
+    let world = World {
+        store: store.clone(),
+        ..World::new()
+    };
+    let (first, second) = (world.replica(), world.replica());
+
+    let start = first.start_sign_in("/home").await.unwrap();
+    store.armed.store(true, Ordering::SeqCst);
+    let late = second
+        .complete_sign_in(Some(&start.browser_secret), answered(&world, &start))
+        .await
+        .expect("the check ran before the logout landed");
+    assert!(!store.armed.load(Ordering::SeqCst), "the check never ran");
+
+    for replica in [&first, &second] {
+        assert!(matches!(
+            replica.read(&page_call(&late.session_id, "")).await,
+            Err(SessionFailure::NotSignedIn)
+        ));
+    }
+    assert!(
+        world
+            .store()
+            .get_session(&late.session_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the session its logout ended is still stored"
+    );
+}
+
 /// A callback is used once: replayed at either replica it finds no sign-in
 /// and makes no session.
 #[tokio::test]

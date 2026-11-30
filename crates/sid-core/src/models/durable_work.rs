@@ -163,6 +163,10 @@ pub struct WorkCompletion {
     pub owed: Vec<NewWork>,
 }
 
+/// The error recorded on work whose last attempt was claimed and never
+/// answered: its lease ran out, and what the attempt did is not known.
+pub const ABANDONED_LAST_ATTEMPT: &str = "lease expired on the last attempt";
+
 /// A failed attempt as recorded on its work.
 #[derive(Debug, Clone)]
 pub struct WorkFailure {
@@ -176,6 +180,10 @@ pub struct WorkFailure {
     /// Work enqueued in the same transaction when this failure ends the work
     /// (the dead-letter alert), so a recorded failure never lacks it.
     pub on_dead: Option<NewWork>,
+    /// The work is no longer owed (its target was removed): it ends
+    /// cancelled with `error` as the reason, whatever `retry_at` says, and
+    /// raises no dead-letter alert.
+    pub cancelled: bool,
 }
 
 /// Stored record of a piece of work.
@@ -196,6 +204,39 @@ pub struct WorkRecord {
     pub expires_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// Where a listing of failed work continues: the last item of the page
+/// before. Failed work is listed from the most recently failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedWorkCursor {
+    /// When that item failed (its record's `updated_at`).
+    pub failed_at: Timestamp,
+    pub id: WorkId,
+}
+
+impl FailedWorkCursor {
+    /// The cursor after `record`, the last item of a page.
+    pub fn after(record: &WorkRecord) -> Self {
+        Self {
+            failed_at: record.updated_at,
+            id: record.id,
+        }
+    }
+}
+
+/// What asking for failed work to be attempted again did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkReplay {
+    /// The work is due again, under its own id, for one more attempt.
+    Owed,
+    /// The work is not failed (a repeat of a replay finds it due already):
+    /// nothing changed.
+    NotFailed,
+    /// Its validity ended: it is never attempted again.
+    Expired,
+    /// No work of that kind has this id.
+    Absent,
 }
 
 /// A piece of work as carried from one store to another: its record and

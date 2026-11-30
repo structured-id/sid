@@ -2366,6 +2366,20 @@ pub trait StorageBackend:
         action_point: Option<sid_core::models::ActionPoint>,
     ) -> Result<Vec<sid_core::models::FlowAction>>;
 
+    // === DELIVERY ADMINISTRATION ===
+
+    /// Owe failed work `id` of `kind` one more attempt, as
+    /// [`crate::WorkStore::replay_failed_work`] does, by an administrator's
+    /// command: the change, its audit and the command's recorded result in
+    /// `ctx` commit together. Any answer but an owed attempt changed
+    /// nothing and recorded nothing.
+    async fn replay_dead_delivery(
+        &self,
+        id: sid_core::models::WorkId,
+        kind: &sid_core::models::WorkKind,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::WorkReplay>;
+
     /// Delete a flow action by ID.
     async fn delete_flow_action(
         &self,

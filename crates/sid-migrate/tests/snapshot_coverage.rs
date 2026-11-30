@@ -330,6 +330,7 @@ fn client_for(app: &Application, org: OrgId) -> OAuth2Client {
         require_verified_phone: None,
         backchannel_logout_uri: None,
         backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::try_from(2).unwrap(),
         post_logout_redirect_uris: vec![],
         dpop: Default::default(),
         claim_mappings: vec![],

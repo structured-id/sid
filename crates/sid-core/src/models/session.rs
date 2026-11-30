@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::ProfileId;
+use super::oidc_issuer::IssuerId;
 
 /// Authentication assurance level.
 ///
@@ -358,6 +359,21 @@ pub struct Session<O = ProfileId> {
     /// authentication it reuses. Ending that session ends this one; this
     /// session's own `id` is the `sid` its recipient sees.
     pub authenticated_by: Option<SessionId>,
+
+    /// For a session whose tokens went to an OIDC relying party: who they
+    /// named the user as. Recorded when the tokens are issued and never
+    /// recomputed, so the logout this session owes and every renewal of its
+    /// tokens name the same subject.
+    pub issued: Option<IssuedSubject>,
+}
+
+/// The identity an application session's tokens carried: the issuer that
+/// signed them and the `sub` they named the user by (the local ProfileId or
+/// the Profile's BindingId at the recipient, as the hop decided then).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedSubject {
+    pub issuer_id: IssuerId,
+    pub sub: Uuid,
 }
 
 impl<O> Session<O> {
@@ -386,6 +402,7 @@ impl<O> Session<O> {
             browser_secret_hash: None,
             browser_csrf: None,
             authenticated_by: None,
+            issued: None,
         }
     }
 }
@@ -422,6 +439,7 @@ impl Session {
             browser_secret_hash: None,
             browser_csrf: None,
             authenticated_by: None,
+            issued: None,
         }
     }
 }

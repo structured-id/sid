@@ -697,10 +697,7 @@ pub(super) async fn end_sessions(
     .into_iter()
     .map(|row| row.into_domain())
     .collect::<SidResult<_>>()?;
-    for ended in &sessions {
-        ctx.work
-            .extend(end.owed(ended.id, ended.profile_id, ended.client_id.as_deref()));
-    }
+    super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await?;
     Ok(sessions)
 }
 

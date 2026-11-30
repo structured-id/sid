@@ -321,10 +321,11 @@ const OAUTH2_CLIENT_CREATE: &str = "INSERT INTO oauth2_clients (client_id, proje
         client_id_issued_at, client_secret_expires_at,
         created_at, revision, application_id, default_resource, jwks,
         post_logout_redirect_uris, participant_admission, claim_requests,
-        dpop_mode, dpop_proof_max_age, dpop_bound_access_tokens)
+        dpop_mode, dpop_proof_max_age, dpop_bound_access_tokens,
+        backchannel_logout_retries)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
-        $36, $37, $38, $39, $40, $41, $42, $43, $44)
+        $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)
     ON CONFLICT DO NOTHING";
 
 /// Update of a stored client at revision `$35`, with the parameters of
@@ -347,6 +348,7 @@ const OAUTH2_CLIENT_UPDATE: &str = "UPDATE oauth2_clients SET
         post_logout_redirect_uris = $39, participant_admission = $40,
         claim_requests = $41,
         dpop_mode = $42, dpop_proof_max_age = $43, dpop_bound_access_tokens = $44,
+        backchannel_logout_retries = $45,
         revision = revision + 1
     WHERE client_id = $1 AND revision = $35
       AND registration_iat IS NOT DISTINCT FROM $29
@@ -809,14 +811,14 @@ impl PostgresBackend {
             .map_err(|e| SidError::Storage(format!("list evictable: {e}")))?;
 
             let end = SessionEnd::new(RevocationReason::SessionLimit, "system");
+            let mut ended = Vec::new();
             for (sid, _) in &rows {
                 // An evicted session ends like any other and owes the same,
                 // and so do the sessions it authenticated.
-                for ended in session::end_with_dependents(tx, *sid).await? {
-                    audit.work.extend(end.owed_by(&ended));
-                    evicted.push(ended.id);
-                }
+                ended.extend(session::end_with_dependents(tx, *sid).await?);
             }
+            session::owe_ends(tx, &end, &ended, &mut audit.work).await?;
+            evicted.extend(ended.iter().map(|ended| ended.id));
         }
 
         // Insert the new session within the same transaction.
@@ -1477,6 +1479,9 @@ impl PostgresBackend {
         };
         let revision = i64::try_from(client.revision)
             .map_err(|e| SidError::Validation(format!("client revision: {e}")))?;
+        // At most `LogoutRetries::MAX`, which an i32 holds.
+        let logout_retries = i32::try_from(client.backchannel_logout_retries.get())
+            .map_err(|e| SidError::Validation(format!("logout retries: {e}")))?;
         let written = sqlx::query(sql)
             .bind(&client.client_id)
             .bind(client.project_id)
@@ -1523,6 +1528,7 @@ impl PostgresBackend {
             // At most the issuer's window (60 s), so it fits a smallint.
             .bind(client.dpop.proof_max_age.map(|age| age.seconds() as i16))
             .bind(client.dpop.client_bound)
+            .bind(logout_retries)
             .execute(&mut **tx)
             .await
             .map_err(|e| SidError::Storage(format!("write oauth2 client: {e}")))?
@@ -2282,9 +2288,7 @@ impl GrantStore for PostgresBackend {
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
-        for ended in &ended {
-            audit.work.extend(end.owed_by(ended));
-        }
+        session::owe_ends(&mut tx, end, &ended, &mut audit.work).await?;
         let evicted =
             Self::store_session_in_tx(&mut tx, session, max_sessions, proved_by, &mut audit)
                 .await?;
@@ -2356,9 +2360,7 @@ impl GrantStore for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         // What each ended session owes commits in this transaction.
         let ended = session::end_with_dependents(&mut tx, id).await?;
-        for session in &ended {
-            audit.work.extend(end.owed_by(session));
-        }
+        session::owe_ends(&mut tx, end, &ended, &mut audit.work).await?;
         Self::audit_in_tx(&mut tx, &format!("session:{id}"), audit).await?;
         tx.commit()
             .await
@@ -9285,6 +9287,29 @@ impl StorageBackend for PostgresBackend {
         }
         .map_err(|e| SidError::Storage(format!("Query failed: {e}")))?;
         rows.into_iter().map(FlowActionRow::into_domain).collect()
+    }
+
+    async fn replay_dead_delivery(
+        &self,
+        id: sid_core::models::WorkId,
+        kind: &sid_core::models::WorkKind,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::WorkReplay> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let replay = work::replay_failed_in_tx(&mut tx, id, kind).await?;
+        if replay != sid_core::models::WorkReplay::Owed {
+            // Nothing changed: no audit and no recorded result.
+            return Ok(replay);
+        }
+        Self::audit_in_tx(&mut tx, &format!("delivery:{id}"), audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(replay)
     }
 
     async fn delete_flow_action(

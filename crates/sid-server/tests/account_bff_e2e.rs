@@ -526,34 +526,54 @@ async fn current_profile(replica: &str, browser: &Browser, csrf: bool) -> (Optio
 /// UNAUTHENTICATED, the page then sending the user to sign in.
 #[tokio::test]
 async fn the_issuers_back_channel_logout_signs_the_browser_out() {
-    use sid_authn::work_runner::{WorkHandler, WorkOutcome};
-    use sid_core::models::{
-        AuditEntry, ClaimedWork, LogoutDelivery, RevocationReason, SessionEnd, SessionId,
-    };
-
     let deployment = deploy().await;
     let first = replica(&deployment).await;
     let second = replica(&deployment).await;
     let browser = sign_in(&deployment, &first).await;
-    let storage = deployment.svc.storage.clone();
 
-    // The account client receives its logouts at the second replica.
+    logouts_go_to(&deployment, &second).await;
+    let owed = ended_at_the_issuer(&deployment, &browser).await;
+    assert_delivered(&deliver(&deployment, &owed).await);
+
+    // UNAUTHENTICATED on the replica the logout did not reach, too.
+    let (session, status) = read_session(&first, &browser.cookie).await;
+    assert_eq!(status, "16");
+    assert!(session.is_none());
+}
+
+/// The account client receives its issuer's logouts at `replica`.
+async fn logouts_go_to(deployment: &Deployment, replica: &str) {
+    let storage = deployment.svc.storage.clone();
     let mut client = sid_authn::system_integration::account_integration(storage.as_ref())
         .await
         .unwrap()
         .unwrap()
         .client;
-    client.backchannel_logout_uri = Some(format!("{second}/auth/backchannel-logout"));
+    client.backchannel_logout_uri = Some(format!("{replica}/auth/backchannel-logout"));
     client.backchannel_logout_session_required = true;
     assert!(
         storage
-            .update_oauth2_client(&client, AuditEntry::system("test", "logout uri").into())
+            .update_oauth2_client(
+                &client,
+                sid_core::models::AuditEntry::system("test", "logout uri").into()
+            )
             .await
             .unwrap()
     );
+}
 
-    // The grant's session, as the host holds it, ends at the issuer.
-    let held = sessions(&deployment)
+/// The issuer ends the session it issued behind `browser`'s application
+/// session (a sign-out at the issuer, an administrator's kill). Returns the
+/// logout that end owes the client, as a worker claims it.
+async fn ended_at_the_issuer(
+    deployment: &Deployment,
+    browser: &Browser,
+) -> sid_core::models::ClaimedWork {
+    use sid_core::models::{
+        AuditEntry, ClaimedWork, LogoutDelivery, RevocationReason, SessionEnd, SessionId,
+    };
+    let storage = deployment.svc.storage.clone();
+    let held = sessions(deployment)
         .get_session(browser.cookie.split_once('=').unwrap().1)
         .await
         .unwrap()
@@ -568,39 +588,193 @@ async fn the_issuers_back_channel_logout_signs_the_browser_out() {
         )
         .await
         .unwrap();
-
     let work = LogoutDelivery::for_ended_session(&ended)
         .expect("a session issued to the client owes it a logout")
-        .work();
-    let handler = common::crypto::with_tls(|| {
+        .work(sid_core::models::LogoutRetries::DEFAULT);
+    ClaimedWork {
+        id: work.id,
+        kind: work.kind,
+        payload: work.payload,
+        attempt: 1,
+        max_attempts: work.max_attempts,
+        generation: 1,
+        expires_at: None,
+        created_at: jiff::Timestamp::now(),
+        due_at: jiff::Timestamp::now(),
+    }
+}
+
+/// One attempt of the issuer's own delivery of `owed`: a freshly signed
+/// logout token posted to the client's registered endpoint over HTTP.
+async fn deliver(
+    deployment: &Deployment,
+    owed: &sid_core::models::ClaimedWork,
+) -> sid_authn::work_runner::WorkOutcome {
+    use sid_authn::work_runner::WorkHandler;
+    common::crypto::with_tls(|| {
         sid_authn::backchannel_logout::BackChannelLogoutHandler::new(
             deployment.svc.issuers.clone(),
-            storage.clone(),
-            deployment.svc.issuer.recipient_org,
+            deployment.svc.storage.clone(),
         )
-    });
-    let outcome = handler
-        .handle(&ClaimedWork {
-            id: work.id,
-            kind: work.kind,
-            payload: work.payload,
-            attempt: 1,
-            max_attempts: work.max_attempts,
-            generation: 1,
-            expires_at: None,
-            created_at: jiff::Timestamp::now(),
-            due_at: jiff::Timestamp::now(),
-        })
-        .await;
+    })
+    .handle(owed)
+    .await
+}
+
+/// The relying party confirmed the logout.
+fn assert_delivered(outcome: &sid_authn::work_runner::WorkOutcome) {
     assert!(
-        matches!(&outcome, WorkOutcome::Done(Some(r)) if r == "HTTP 200"),
+        matches!(outcome, sid_authn::work_runner::WorkOutcome::Done(Some(r)) if r == "HTTP 200"),
         "{outcome:?}"
     );
+}
 
-    // UNAUTHENTICATED on the replica the logout did not reach, too.
-    let (session, status) = read_session(&first, &browser.cookie).await;
-    assert_eq!(status, "16");
-    assert!(session.is_none());
+/// A network path to `replica` that delivers each request and loses its
+/// answer: the request reaches the replica whole, the replica answers, and
+/// the caller's connection is closed without a byte. Its URL.
+async fn losing_the_answer(replica: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = replica.trim_start_matches("http://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut caller, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                // The whole request: its head and the body its length names.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = caller.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the caller closed before its request ended");
+                    request.extend_from_slice(&chunk[..n]);
+                    let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = String::from_utf8_lossy(&request[..head])
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+                let mut replica = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+                replica.write_all(&request).await.unwrap();
+                // The replica answered: it has done what it does with the
+                // request. The answer goes no further.
+                let n = replica.read(&mut chunk).await.unwrap();
+                assert!(
+                    chunk[..n].starts_with(b"HTTP/1.1 200"),
+                    "{}",
+                    String::from_utf8_lossy(&chunk[..n])
+                );
+                drop(caller);
+            });
+        }
+    });
+    url
+}
+
+/// The relying party ends the session and its answer is lost on the way
+/// back. The issuer cannot tell the logout was applied, so it stays owed:
+/// the attempt is not recorded as delivered. The session is nevertheless
+/// signed out already, a later session of the same user is not, and the next
+/// attempt, a newly signed token for the same session, is confirmed without
+/// changing either.
+/// Bug prevented: a logout whose answer was lost recorded as delivered, or
+/// its redelivery signing another session out.
+#[tokio::test]
+async fn a_logout_whose_answer_was_lost_is_delivered_again_and_changes_nothing() {
+    use sid_authn::work_runner::WorkOutcome;
+
+    let deployment = deploy().await;
+    let first = replica(&deployment).await;
+    let second = replica(&deployment).await;
+    let earlier = sign_in(&deployment, &first).await;
+    let later = sign_in(&deployment, &second).await;
+    let lossy = losing_the_answer(&second).await;
+
+    logouts_go_to(&deployment, &lossy).await;
+    let owed = ended_at_the_issuer(&deployment, &earlier).await;
+    let outcome = deliver(&deployment, &owed).await;
+    // The request went out on an open connection and no answer came back:
+    // what the relying party did is not known, which is neither a relying
+    // party that was never reached nor a clean failure.
+    let WorkOutcome::Ambiguous(recorded) = &outcome else {
+        panic!("an attempt whose answer was lost is not an unknown outcome: {outcome:?}");
+    };
+    assert_eq!(
+        sid_core::models::LogoutFailure::of(recorded),
+        sid_core::models::LogoutFailure::AnswerLost,
+        "{recorded}"
+    );
+    // The relying party applied it all the same.
+    assert_eq!(read_session(&first, &earlier.cookie).await.1, "16");
+    assert_eq!(read_session(&first, &later.cookie).await.1, "0");
+
+    // The next attempt reaches the other replica and is confirmed.
+    logouts_go_to(&deployment, &first).await;
+    assert_delivered(&deliver(&deployment, &owed).await);
+    for replica in [&first, &second] {
+        assert_eq!(read_session(replica, &earlier.cookie).await.1, "16");
+        assert_eq!(read_session(replica, &later.cookie).await.1, "0");
+    }
+}
+
+/// One user signed in twice: the issuer ends the first session and the
+/// second stays signed in on every replica. The logout names its own issuer
+/// session, never the subject, so a later sign-in of the same user is not
+/// touched: not by the first delivery, not by the same logout delivered
+/// again with a newly signed token through the other replica (the answer to
+/// the first was lost), and not on a replica started after all of it, which
+/// knows the ended session from the application's store alone.
+/// Bug prevented: a session-targeted logout, or its redelivery, signing out
+/// a newer session of the same user; a replica without the logout in memory
+/// serving the ended one.
+#[tokio::test]
+async fn an_earlier_sessions_logout_leaves_a_later_one_signed_in() {
+    let deployment = deploy().await;
+    let first = replica(&deployment).await;
+    let second = replica(&deployment).await;
+    let earlier = sign_in(&deployment, &first).await;
+    let later = sign_in(&deployment, &second).await;
+
+    let signed_in = |replica: String, browser: &Browser| {
+        let cookie = browser.cookie.clone();
+        async move { read_session(&replica, &cookie).await.1 }
+    };
+
+    logouts_go_to(&deployment, &second).await;
+    let owed = ended_at_the_issuer(&deployment, &earlier).await;
+    assert_delivered(&deliver(&deployment, &owed).await);
+    for replica in [&first, &second] {
+        assert_eq!(signed_in(replica.clone(), &earlier).await, "16");
+        assert_eq!(signed_in(replica.clone(), &later).await, "0");
+    }
+
+    // The same logout again, signed anew, through the other replica.
+    logouts_go_to(&deployment, &first).await;
+    assert_delivered(&deliver(&deployment, &owed).await);
+    for replica in [&first, &second] {
+        assert_eq!(signed_in(replica.clone(), &earlier).await, "16");
+        assert_eq!(signed_in(replica.clone(), &later).await, "0");
+    }
+
+    // A replica that starts afterwards holds nothing in memory.
+    let started_later = replica(&deployment).await;
+    assert_eq!(signed_in(started_later.clone(), &earlier).await, "16");
+    assert_eq!(signed_in(started_later, &later).await, "0");
+
+    // The later session's API calls still pass.
+    let (profile, status) = current_profile(&first, &later, true).await;
+    assert_eq!(status, "0");
+    assert_eq!(profile, Some(deployment.profile.id.to_string()));
 }
 
 /// The session's access token, not yet expired by its claims, replaced by

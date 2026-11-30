@@ -403,6 +403,7 @@ fn new_integration(
         // Its sessions end with the issuer sessions they were issued under.
         backchannel_logout_uri: Some(settings.backchannel_logout()),
         backchannel_logout_session_required: true,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
         post_logout_redirect_uris: vec![],
         // As any client that states nothing: a proof is accepted, none
         // required. An administrator may change it; provisioning keeps it.

@@ -1142,11 +1142,15 @@ CREATE TABLE sessions (
     browser_secret_hash bytea,
     authenticated_by uuid,
     browser_csrf bytea,
+    issuer_id uuid,
+    issued_sub uuid,
+    CONSTRAINT sessions_issued_subject CHECK ((((issuer_id IS NULL) AND (issued_sub IS NULL)) OR ((issuer_id IS NOT NULL) AND (issued_sub IS NOT NULL) AND (client_id IS NOT NULL)))),
     CONSTRAINT sessions_base_assurance CHECK (((assurance_level)::text = ANY ((ARRAY['basic'::character varying, 'standard'::character varying])::text[]))),
     CONSTRAINT sessions_elevation_complete CHECK ((((elevation_level IS NULL) AND (elevation_until IS NULL)) OR ((elevation_level = ANY (ARRAY['elevated'::text, 'critical'::text])) AND (elevation_until IS NOT NULL)))),
     CONSTRAINT sessions_host_address CHECK ((masklen(ip_address) = CASE family(ip_address) WHEN 4 THEN 32 ELSE 128 END)),
     CONSTRAINT sessions_pkey PRIMARY KEY (id),
     CONSTRAINT sessions_authenticated_by_fkey FOREIGN KEY (authenticated_by) REFERENCES sessions(id) ON DELETE SET NULL,
+    CONSTRAINT sessions_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT sessions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
@@ -1704,6 +1708,8 @@ CREATE TABLE oauth2_clients (
     dpop_mode character varying(16) DEFAULT 'accepted'::character varying NOT NULL,
     dpop_proof_max_age smallint,
     dpop_bound_access_tokens boolean DEFAULT false NOT NULL,
+    backchannel_logout_retries integer DEFAULT 5 NOT NULL,
+    CONSTRAINT oauth2_clients_logout_retries CHECK (((backchannel_logout_retries >= 0) AND (backchannel_logout_retries <= 2147483646))),
     CONSTRAINT oauth2_clients_dpop_mode_known CHECK (((dpop_mode)::text = ANY (ARRAY['off'::text, 'accepted'::text, 'required'::text]))),
     CONSTRAINT oauth2_clients_dpop_proof_max_age_in_window CHECK (((dpop_proof_max_age IS NULL) OR ((dpop_proof_max_age >= 1) AND (dpop_proof_max_age <= 60)))),
     CONSTRAINT oauth2_clients_dpop_bound_only_while_not_off CHECK ((NOT (dpop_bound_access_tokens AND ((dpop_mode)::text = 'off'::text)))),
@@ -1962,6 +1968,8 @@ CREATE INDEX idx_devices_profile_id ON devices USING btree (profile_id);
 CREATE INDEX idx_durable_work_due ON durable_work USING btree (kind, not_before) WHERE (state = 'pending'::text);
 
 CREATE INDEX idx_durable_work_expiry ON durable_work USING btree (kind, expires_at) WHERE ((state = ANY (ARRAY['pending'::text, 'claimed'::text])) AND (expires_at IS NOT NULL));
+
+CREATE INDEX idx_durable_work_failed ON durable_work USING btree (kind, updated_at DESC, id DESC) WHERE (state = 'failed'::text);
 
 CREATE INDEX idx_durable_work_lease ON durable_work USING btree (kind, lease_until) WHERE (state = 'claimed'::text);
 

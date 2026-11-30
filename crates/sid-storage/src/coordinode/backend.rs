@@ -2636,6 +2636,15 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::list_flow_actions(self, project_id, flow_type, action_point).await
     }
 
+    async fn replay_dead_delivery(
+        &self,
+        id: sid_core::models::WorkId,
+        kind: &sid_core::models::WorkKind,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::WorkReplay> {
+        CoordinodeBackend::replay_dead_delivery(self, id, kind, ctx).await
+    }
+
     async fn delete_flow_action(
         &self,
         id: sid_core::models::FlowActionId,
