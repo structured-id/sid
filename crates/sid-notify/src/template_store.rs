@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 /// Channel identifier matching proto `NotificationChannel` enum values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i16)]
-pub(crate) enum Channel {
+pub enum Channel {
     Email = 1,
     Sms = 2,
     Push = 3,
@@ -36,7 +36,8 @@ impl Channel {
         }
     }
 
-    pub(crate) fn as_i16(self) -> i16 {
+    /// The channel's stored number.
+    pub fn as_i16(self) -> i16 {
         self as i16
     }
 
@@ -54,15 +55,100 @@ impl Channel {
 
 /// Stored content for a specific template + channel + locale combination.
 #[derive(Debug, Clone)]
-pub(crate) struct StoredContent {
-    pub(crate) subject: String,
-    pub(crate) html_body: String,
-    pub(crate) text_body: String,
-    pub(crate) sms_body: String,
-    pub(crate) push_title: String,
-    pub(crate) push_body: String,
-    pub(crate) push_action_url: String,
-    pub(crate) updated_at: Timestamp,
+pub struct StoredContent {
+    pub subject: String,
+    pub html_body: String,
+    pub text_body: String,
+    pub sms_body: String,
+    pub push_title: String,
+    pub push_body: String,
+    pub push_action_url: String,
+    pub updated_at: Timestamp,
+}
+
+/// Where the customizations of the shipped templates are stored. The
+/// notification service keeps them in its database ([`TemplateStore`]); a
+/// host embedding the delivery module answers them from its own store.
+#[async_trait::async_trait]
+pub trait TemplateCustomizations: Send + Sync {
+    /// The first of `candidates` (channel and locale, in the order given)
+    /// that `template_id` has a stored customization for, read when asked,
+    /// so every replica answers what was committed. `None` when none of
+    /// them is customized; an error when the store did not answer, which is
+    /// never read as "not customized".
+    async fn first_customization(
+        &self,
+        template_id: &str,
+        candidates: &[(Channel, &str)],
+    ) -> sid_core::Result<Option<StoredContent>>;
+}
+
+/// The content deliveries render: the customizations of one source over the
+/// shipped templates.
+#[derive(Clone)]
+pub struct DeliveryTemplates {
+    engine: Arc<RwLock<TemplateEngine>>,
+    customizations: Arc<dyn TemplateCustomizations>,
+}
+
+impl DeliveryTemplates {
+    /// The templates `engine` ships, customized by what `customizations`
+    /// stores.
+    pub fn new(
+        engine: Arc<RwLock<TemplateEngine>>,
+        customizations: Arc<dyn TemplateCustomizations>,
+    ) -> Self {
+        Self {
+            engine,
+            customizations,
+        }
+    }
+
+    /// The content a delivery of `template_id` on `channel` to a recipient
+    /// of `locale` renders, read when it delivers: the channel's
+    /// customization in that locale, else in `en`; a channel without its own
+    /// renders the email one the same way; else the shipped default. `None`
+    /// for a template nothing ships.
+    pub(crate) async fn content(
+        &self,
+        template_id: &str,
+        channel: Channel,
+        locale: &str,
+    ) -> sid_core::Result<Option<StoredContent>> {
+        let mut candidates: Vec<(Channel, &str)> = Vec::with_capacity(4);
+        for candidate in [
+            (channel, locale),
+            (channel, "en"),
+            (Channel::Email, locale),
+            (Channel::Email, "en"),
+        ] {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if let Some(content) = self
+            .customizations
+            .first_customization(template_id, &candidates)
+            .await?
+        {
+            return Ok(Some(content));
+        }
+        Ok(self
+            .engine
+            .read()
+            .await
+            .get(template_id)
+            .map(|t| StoredContent {
+                subject: t.subject.clone().unwrap_or_default(),
+                html_body: t.body_html.clone(),
+                text_body: t.body_text.clone(),
+                sms_body: String::new(),
+                push_title: String::new(),
+                push_body: String::new(),
+                push_action_url: String::new(),
+                updated_at: Timestamp::now(),
+            }))
+    }
 }
 
 /// Template metadata for listing.
@@ -365,54 +451,10 @@ impl TemplateStore {
             .map(|(content, customized)| (content, customized, meta)))
     }
 
-    /// The content a delivery of `template_id` on `channel` to a recipient
-    /// of `locale` renders, read from the database when it delivers: the
-    /// channel's customization in that locale, else in `en`; a channel
-    /// without its own renders the email one the same way; else the shipped
-    /// default. `None` for a template nothing ships.
-    pub(crate) async fn delivery_content(
-        &self,
-        template_id: &str,
-        channel: Channel,
-        locale: &str,
-    ) -> Result<Option<StoredContent>, TemplateStoreError> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| store_error("read a template for delivery", e))?;
-        let mut tried = Vec::with_capacity(4);
-        for candidate in [
-            (channel, locale),
-            (channel, "en"),
-            (Channel::Email, locale),
-            (Channel::Email, "en"),
-        ] {
-            if tried.contains(&candidate) {
-                continue;
-            }
-            tried.push(candidate);
-            if let Some(content) =
-                override_in(&mut conn, template_id, candidate.0, candidate.1).await?
-            {
-                return Ok(Some(content));
-            }
-        }
-        Ok(self
-            .engine
-            .read()
-            .await
-            .get(template_id)
-            .map(|t| StoredContent {
-                subject: t.subject.clone().unwrap_or_default(),
-                html_body: t.body_html.clone(),
-                text_body: t.body_text.clone(),
-                sms_body: String::new(),
-                push_title: String::new(),
-                push_body: String::new(),
-                push_action_url: String::new(),
-                updated_at: Timestamp::now(),
-            }))
+    /// What deliveries render from this store: its customizations over the
+    /// templates it ships.
+    pub fn delivery(self: &Arc<Self>) -> DeliveryTemplates {
+        DeliveryTemplates::new(self.engine.clone(), self.clone())
     }
 
     /// The locales template `template_id` has, `en` always among them.
@@ -597,6 +639,32 @@ impl TemplateStore {
                 render_with_vars(&content.push_title, vars),
             ),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl TemplateCustomizations for TemplateStore {
+    /// One connection reads the candidates in order.
+    async fn first_customization(
+        &self,
+        template_id: &str,
+        candidates: &[(Channel, &str)],
+    ) -> sid_core::Result<Option<StoredContent>> {
+        let mut conn =
+            self.pool.acquire().await.map_err(|e| {
+                sid_core::Error::Storage(format!("read a template for delivery: {e}"))
+            })?;
+        for (channel, locale) in candidates {
+            match override_in(&mut conn, template_id, *channel, locale).await {
+                Ok(Some(content)) => return Ok(Some(content)),
+                Ok(None) => {}
+                Err(TemplateStoreError::Store(e)) => return Err(e),
+                Err(e @ TemplateStoreError::NotFound(_)) => {
+                    return Err(sid_core::Error::Storage(e.to_string()));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
