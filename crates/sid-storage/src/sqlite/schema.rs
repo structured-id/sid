@@ -528,6 +528,15 @@ CREATE TABLE IF NOT EXISTS oauth2_clients (
     backchannel_logout_session_required INTEGER NOT NULL DEFAULT 0,
     -- Post-logout redirect URIs: a JSON array of strings.
     post_logout_redirect_uris           TEXT NOT NULL DEFAULT '[]',
+    -- DPoP at the token endpoint: the issuer's mode and proof age limit
+    -- (seconds; NULL is the issuer's window), and whether the client itself
+    -- registered that it always sends a proof.
+    dpop_mode                           TEXT NOT NULL DEFAULT 'accepted'
+        CHECK (dpop_mode IN ('off', 'accepted', 'required')),
+    dpop_proof_max_age                  INTEGER
+        CHECK (dpop_proof_max_age IS NULL OR dpop_proof_max_age BETWEEN 1 AND 60),
+    dpop_bound_access_tokens            INTEGER NOT NULL DEFAULT 0
+        CHECK (NOT (dpop_bound_access_tokens AND dpop_mode = 'off')),
     claim_mappings                      TEXT,
     -- The claims the client asks for: a JSON array of claim requests.
     claim_requests                      TEXT,

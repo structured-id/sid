@@ -28,8 +28,8 @@ use sid_authn::target::{Requester, Target, TargetRefusal};
 use sid_core::Error as SidError;
 use sid_core::models::dpop::DPopBinding;
 use sid_core::models::{
-    MachineUser, OAuth2Client, OidcIssuer, OrgId, ProfileEmail, ProfileId, ProfilePhone,
-    ResourceId, RevocationReason, SessionId,
+    DpopPolicy, MachineUser, OAuth2Client, OidcIssuer, OrgId, ProfileEmail, ProfileId,
+    ProfilePhone, ResourceId, RevocationReason, SessionId,
 };
 use sid_plugin::cache::CacheBackend;
 use sid_plugin::storage::StorageBackend;
@@ -403,20 +403,20 @@ impl OAuth {
         Ok((email, phone))
     }
 
-    /// The DPoP proof of a token request, if present, validated against
-    /// `target`, the request as it was received (RFC 9449 §4.3).
+    /// The DPoP proof of a token request, the value of its single `DPoP`
+    /// header, validated under `policy` against `target`, the request as it
+    /// was received (RFC 9449 §4.3, §5). `None` is a request without a proof
+    /// the policy admits; a proof the policy requires and the request lacks,
+    /// or one sent while DPoP is turned off, refuses the request.
     pub async fn validate_dpop_proof(
         &self,
+        policy: &DpopPolicy,
         proof: Option<&str>,
         target: &RequestTarget,
     ) -> Result<Option<DPopBinding>, OAuthError> {
-        let Some(proof) = proof.filter(|p| !p.is_empty()) else {
-            return Ok(None);
-        };
         self.dpop
-            .validate(proof, &target.method, &target.uri)
+            .validate_for_client(policy, proof, &target.method, &target.uri)
             .await
-            .map(Some)
             .map_err(|e| match e {
                 // An unreachable replay record cannot rule out a replay; the
                 // client retries the same request.

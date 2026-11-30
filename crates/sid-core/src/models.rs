@@ -210,8 +210,9 @@ pub use notification::{
     NotificationRequest,
 };
 pub use oauth2_client::{
-    ApplicationType, ClientKeySet, InitialAccessToken, InitialAccessTokenId, LoginStrategy,
-    OAuth2Client, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
+    ApplicationType, ClientKeySet, DeclaredWhileOff, DpopMode, DpopPolicy, DpopRefusal,
+    InitialAccessToken, InitialAccessTokenId, LoginStrategy, OAuth2Client, ProofMaxAge,
+    ProofMaxAgeOutOfRange, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
 };
 pub use oidc_issuer::{IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, OidcIssuer};
 pub use operation::{

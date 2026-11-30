@@ -423,16 +423,58 @@ impl OAuth2Server {
         let exchanged = code
             .exchange()
             .map_err(|e| SidError::Validation(format!("invalid_grant: {}", e)))?;
+        Self::check_presenter(
+            client,
+            exchanged.client_id(),
+            exchanged.redirect_uri(),
+            exchanged.code_challenge(),
+            code_verifier,
+            redirect_uri,
+        )?;
+        Ok(exchanged)
+    }
 
+    /// Whether the request presenting the already used `code` is one that
+    /// could have redeemed it: `client` is the code's client and the request
+    /// brings the code's redirect URI and PKCE verifier. Only such a request
+    /// is a repeated exchange of the code (RFC 6749 §4.1.2); anyone else
+    /// merely knows its value.
+    pub fn check_repeated_exchange<O>(
+        &self,
+        client: &OAuth2Client,
+        code: &AuthorizationCode<O>,
+        code_verifier: Option<&str>,
+        redirect_uri: &str,
+    ) -> SidResult<()> {
+        Self::check_presenter(
+            client,
+            &code.client_id,
+            &code.redirect_uri,
+            code.code_challenge.as_deref(),
+            code_verifier,
+            redirect_uri,
+        )
+    }
+
+    /// The checks that bind a code to the request presenting it: its client,
+    /// its redirect URI, still registered, and its PKCE verifier.
+    fn check_presenter(
+        client: &OAuth2Client,
+        code_client: &str,
+        code_redirect_uri: &str,
+        code_challenge: Option<&str>,
+        code_verifier: Option<&str>,
+        redirect_uri: &str,
+    ) -> SidResult<()> {
         // Client must match
-        if exchanged.client_id() != client.client_id {
+        if code_client != client.client_id {
             return Err(SidError::Validation(
                 "invalid_grant: client mismatch".into(),
             ));
         }
 
         // Redirect URI must match
-        if exchanged.redirect_uri() != redirect_uri {
+        if code_redirect_uri != redirect_uri {
             return Err(SidError::Validation(
                 "invalid_grant: redirect_uri mismatch".into(),
             ));
@@ -448,7 +490,7 @@ impl OAuth2Server {
 
         // PKCE is mandatory for every code (RFC 7636 §4.6): a code without a
         // challenge cannot be exchanged.
-        let challenge = exchanged.code_challenge().ok_or_else(|| {
+        let challenge = code_challenge.ok_or_else(|| {
             SidError::Validation("invalid_grant: code was issued without PKCE".into())
         })?;
         let verifier = code_verifier
@@ -460,8 +502,7 @@ impl OAuth2Server {
                 "invalid_grant: code_verifier mismatch".into(),
             ));
         }
-
-        Ok(exchanged)
+        Ok(())
     }
 
     /// Issue tokens (access_token, refresh_token, optional id_token) as the

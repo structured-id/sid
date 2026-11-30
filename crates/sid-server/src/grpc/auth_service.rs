@@ -1661,23 +1661,28 @@ impl AuthService for AuthServiceImpl {
             &self.public_origin,
             OAUTH2_TOKEN_RPC,
         );
-        let (metadata, _, mut req) = request.into_parts();
+        let (metadata, _, req) = request.into_parts();
         // RFC 9449 §4.1, §4.3: the proof travels in exactly one `DPoP` HTTP
-        // header (gRPC metadata `dpop`), never in the request body.
+        // header (gRPC metadata `dpop`); the message has no field for it.
         let mut proofs = metadata.get_all("dpop").iter();
-        req.dpop_proof = match (proofs.next(), proofs.next()) {
+        let proof = match (proofs.next(), proofs.next()) {
             (None, _) => None,
             (Some(value), None) => Some(
                 value
                     .to_str()
-                    .map_err(|_| dpop_refusal("header is not ASCII"))?
-                    .to_owned(),
+                    .map_err(|_| dpop_refusal("header is not ASCII"))?,
             ),
             (Some(_), Some(_)) => return Err(dpop_refusal("more than one DPoP header")),
         };
 
         self.oauth
-            .token(&req, authorization(&metadata), client_ip, &proof_target)
+            .token(
+                &req,
+                authorization(&metadata),
+                client_ip,
+                proof,
+                &proof_target,
+            )
             .await
             .map(Response::new)
             .map_err(oauth_refusal)

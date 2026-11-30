@@ -16,7 +16,7 @@ use sid_authn::target::Target;
 use sid_core::Error as SidError;
 use sid_core::models::dpop::DPopBinding;
 use sid_core::models::{
-    AuditEntry, DEVICE_CODE_LIFETIME_SECS, DEVICE_CODE_POLL_INTERVAL_SECS, MachineUser,
+    AuditEntry, DEVICE_CODE_LIFETIME_SECS, DEVICE_CODE_POLL_INTERVAL_SECS, DpopPolicy, MachineUser,
     MutationContext, OAuth2Client, OidcIssuer, Profile, ProfileId, ResourceId, SessionId,
 };
 use sid_plugin::GrantStore;
@@ -116,12 +116,24 @@ fn machine_scopes(mu: &MachineUser, requested: Option<&str>) -> Vec<String> {
     }
 }
 
+/// What a token request of a client acting for itself brings for sender
+/// constraint: the DPoP policy that applies to the client, the request's
+/// single `DPoP` header when it sent one, and the request as received, which
+/// that proof must name.
+struct SenderProof<'a> {
+    policy: &'a DpopPolicy,
+    proof: Option<&'a str>,
+    target: &'a RequestTarget,
+}
+
 /// One token request of a local Profile's grant, as the grant engine sees
 /// it.
 struct ProfileGrant<'a> {
     oauth: &'a OAuth,
     request: &'a OAuth2TokenRequest,
     auth: &'a ClientAuthentication,
+    /// The request's single `DPoP` header, when it sent one.
+    proof: Option<&'a str>,
     proof_target: &'a RequestTarget,
 }
 
@@ -156,9 +168,9 @@ impl GrantHost for ProfileGrant<'_> {
             .await
     }
 
-    async fn proof(&self) -> Result<Option<DPopBinding>, OAuthError> {
+    async fn proof(&self, policy: &DpopPolicy) -> Result<Option<DPopBinding>, OAuthError> {
         self.oauth
-            .validate_dpop_proof(self.request.dpop_proof.as_deref(), self.proof_target)
+            .validate_dpop_proof(policy, self.proof, self.proof_target)
             .await
     }
 
@@ -276,14 +288,16 @@ impl OAuth {
 
     /// A token request (RFC 6749 §3.2): the grant its `grant_type` names.
     /// `authorization` is the request's `Authorization` value (HTTP Basic),
-    /// `client_ip` its client address, `proof_target` the request as
-    /// received, which a DPoP proof must name; the proof itself is the
-    /// request's `dpop_proof`, from the `DPoP` header only.
+    /// `client_ip` its client address, `proof` the value of its single
+    /// `DPoP` header when it sent one (RFC 9449 §4.1; the message carries no
+    /// proof) and `proof_target` the request as received, which that proof
+    /// must name.
     pub async fn token(
         &self,
         req: &OAuth2TokenRequest,
         authorization: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
+        proof: Option<&str>,
         proof_target: &RequestTarget,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
         let client = || {
@@ -302,6 +316,7 @@ impl OAuth {
                     oauth: self,
                     request: req,
                     auth: &auth,
+                    proof,
                     proof_target,
                 };
                 let request = CodeGrant {
@@ -320,6 +335,7 @@ impl OAuth {
                     oauth: self,
                     request: req,
                     auth: &auth,
+                    proof,
                     proof_target,
                 };
                 sid_authn::grant::refresh(&host, req.refresh_token.as_deref())
@@ -328,13 +344,13 @@ impl OAuth {
                     .map_err(grant_refusal)
             }
             "client_credentials" => {
-                self.client_credentials(req, &client()?, client_ip, proof_target)
+                self.client_credentials(req, &client()?, client_ip, proof, proof_target)
                     .await
             }
             "urn:ietf:params:oauth:grant-type:token-exchange" => {
                 self.token_exchange(req, &client()?, client_ip).await
             }
-            DEVICE_CODE_GRANT => self.device_code(req, &client()?).await,
+            DEVICE_CODE_GRANT => self.device_code(req, &client()?, proof, proof_target).await,
             _ => Err(OAuthError::token(
                 TokenError::UnsupportedGrantType,
                 "unsupported grant_type",
@@ -345,18 +361,18 @@ impl OAuth {
     /// An access token for a client acting for itself (`client_credentials`):
     /// `sub` is the client's own principal and `sid` the credential it used,
     /// `aud` the `target` resource, signed by `issuer`, bound to the
-    /// request's DPoP key when it sent a proof.
+    /// request's DPoP key when it sent a proof `sender`'s policy admits. The
+    /// proof is validated here once, before anything is issued.
     async fn client_token(
         &self,
         issuer: &OidcIssuer,
         actor: ClientActor<'_>,
         target: &Target,
         scopes: Vec<String>,
-        req: &OAuth2TokenRequest,
-        proof_target: &RequestTarget,
+        sender: SenderProof<'_>,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
         let dpop_binding = self
-            .validate_dpop_proof(req.dpop_proof.as_deref(), proof_target)
+            .validate_dpop_proof(sender.policy, sender.proof, sender.target)
             .await?;
         let signer = self.issuer_signer(issuer).await?;
         let client_id = actor.client_id;
@@ -408,10 +424,11 @@ impl OAuth {
         req: &OAuth2TokenRequest,
         auth: &ClientAuthentication,
         client_ip: Option<std::net::IpAddr>,
+        proof: Option<&str>,
         proof_target: &RequestTarget,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
         let Some(client) = self.storage.get_oauth2_client(auth.client_id()).await? else {
-            if let Some(response) = self.connector_client_credentials(req, auth).await? {
+            if let Some(response) = self.connector_client_credentials(req, auth, proof).await? {
                 return Ok(response);
             }
             let (mu, kid, issuer) = self
@@ -439,8 +456,21 @@ impl OAuth {
                     .max_token_lifetime
                     .map(|seconds| Duration::from_secs(i64::from(seconds))),
             };
+            // A machine user is no registered OAuth client and has no DPoP
+            // setting of its own: a proof it sends binds its token, none is
+            // required of it.
             return self
-                .client_token(&issuer, actor, &target, scopes, req, proof_target)
+                .client_token(
+                    &issuer,
+                    actor,
+                    &target,
+                    scopes,
+                    SenderProof {
+                        policy: &DpopPolicy::default(),
+                        proof,
+                        target: proof_target,
+                    },
+                )
                 .await;
         };
         let issuer = self.client_issuer(&req.issuer_handle, &client).await?;
@@ -472,8 +502,20 @@ impl OAuth {
             credential: &client.client_id,
             max_lifetime: None,
         };
-        self.client_token(&issuer, actor, &target, scopes, req, proof_target)
-            .await
+        // The registered client's own DPoP policy, as on its code and
+        // refresh requests.
+        self.client_token(
+            &issuer,
+            actor,
+            &target,
+            scopes,
+            SenderProof {
+                policy: &client.dpop,
+                proof,
+                target: proof_target,
+            },
+        )
+        .await
     }
 
     /// `client_credentials` for a provisioning connector: `None` when the
@@ -487,6 +529,7 @@ impl OAuth {
         &self,
         req: &OAuth2TokenRequest,
         auth: &ClientAuthentication,
+        proof: Option<&str>,
     ) -> Result<Option<OAuth2TokenResponse>, OAuthError> {
         let caller = match auth {
             ClientAuthentication::Basic { secret, .. }
@@ -528,7 +571,7 @@ impl OAuth {
             .ok_or(OAuthError::ClientRefused)?;
         // The SCIM resource takes no DPoP proof, so a sender-constrained
         // token would be unusable there (RFC 9449 §7.1).
-        if req.dpop_proof.as_deref().is_some_and(|p| !p.is_empty()) {
+        if proof.is_some() {
             return Err(OAuthError::token(
                 TokenError::InvalidRequest,
                 "a provisioning connector's token is a bearer token",
@@ -609,11 +652,15 @@ impl OAuth {
 
     /// The device_code grant (RFC 8628 §3.4): a device's poll, answered with
     /// tokens once, after the user approved, or with the state of the request
-    /// as an RFC 8628 §3.5 error.
+    /// as an RFC 8628 §3.5 error. Every poll goes by the client's DPoP policy
+    /// before it is counted or redeems anything, and the tokens are bound to
+    /// the key of the poll that gets them.
     async fn device_code(
         &self,
         req: &OAuth2TokenRequest,
         auth: &ClientAuthentication,
+        proof: Option<&str>,
+        proof_target: &RequestTarget,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
         let raw_code = req
             .device_code
@@ -627,6 +674,9 @@ impl OAuth {
                 "the client may not use the device authorization grant",
             ));
         }
+        let dpop_binding = self
+            .validate_dpop_proof(&client.dpop, proof, proof_target)
+            .await?;
         let code_hash = device_auth::hash_device_code(raw_code);
         let unknown = || OAuthError::token(TokenError::InvalidGrant, "unknown device code");
         let code = self
@@ -745,7 +795,7 @@ impl OAuth {
                 &target,
                 &session.scopes,
                 None,
-                None,
+                dpop_binding.as_ref(),
                 None,
                 Some(IdTokenSource { presentation: None }),
             )
