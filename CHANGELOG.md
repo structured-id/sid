@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.65](https://github.com/structured-id/sid/compare/v0.2.64...v0.2.65) - 2026-12-01
+
+### Fixed
+
+- *(oauth)* keep the administrative account at home ([#900](https://github.com/structured-id/sid/pull/900))
+
 ## [0.2.64](https://github.com/structured-id/sid/compare/v0.2.63...v0.2.64) - 2026-12-01
 
 ### Fixed
