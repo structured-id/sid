@@ -443,6 +443,39 @@ fn test_iat_redirect_pattern_match() {
     assert!(validate_iat_constraints(&iat, &req).is_ok());
 }
 
+/// The rule a host applies to its own record of admitted destinations: `*`
+/// stays within one host label or one path segment; scheme, port and query
+/// are exact; a URI with userinfo or a fragment matches nothing.
+/// Bug prevented: a pattern carrying a redirect to another host or depth.
+#[test]
+fn test_redirect_pattern_rule() {
+    let pattern = "https://pr-*.preview.sid.example.com/callback";
+    for (uri, matches) in [
+        ("https://pr-12.preview.sid.example.com/callback", true),
+        ("https://pr-.preview.sid.example.com/callback", true),
+        // The run never crosses a label or a segment.
+        ("https://pr-1.evil.preview.sid.example.com/callback", false),
+        ("https://pr-12.preview.sid.example.com/callback/more", false),
+        // Scheme, port and query are exact.
+        ("http://pr-12.preview.sid.example.com/callback", false),
+        ("https://pr-12.preview.sid.example.com:8443/callback", false),
+        ("https://pr-12.preview.sid.example.com/callback?x=1", false),
+        // RFC 6749 §3.1.2: no fragment; no credentials either.
+        ("https://pr-12.preview.sid.example.com/callback#f", false),
+        ("https://u@pr-12.preview.sid.example.com/callback", false),
+        ("https://other.sid.example.com/callback", false),
+    ] {
+        assert_eq!(redirect_pattern_matches(pattern, uri), matches, "{uri}");
+    }
+    // A pattern without `*` admits exactly itself.
+    let exact = "https://app.sid.example.com/callback";
+    assert!(redirect_pattern_matches(exact, exact));
+    assert!(!redirect_pattern_matches(
+        exact,
+        "https://app.sid.example.com/other"
+    ));
+}
+
 /// Every refusal of requested metadata names its RFC 7591 §3.2.2 code and
 /// field: redirect URI problems are `invalid_redirect_uri`, the rest
 /// `invalid_client_metadata`; errors about credentials carry none.
