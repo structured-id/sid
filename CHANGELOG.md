@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.66](https://github.com/structured-id/sid/compare/v0.2.65...v0.2.66) - 2026-12-01
+
+### Other
+
+- *(oauth)* share the client metadata codec ([#903](https://github.com/structured-id/sid/pull/903))
+
 ## [0.2.65](https://github.com/structured-id/sid/compare/v0.2.64...v0.2.65) - 2026-12-01
 
 ### Fixed
