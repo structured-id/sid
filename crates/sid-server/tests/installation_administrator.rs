@@ -165,6 +165,107 @@ async fn the_last_administrator_assignment_is_not_revoked() {
     assert!(svc.storage.admin_exists().await.unwrap());
 }
 
+/// Role administration behind the access guard as the server runs it, and a
+/// client of it.
+async fn guarded(
+    svc: &TestServices,
+) -> sid_proto::sid::v1::authz_service_client::AuthzServiceClient<tonic::transport::Channel> {
+    use sid_infra::authn::access::{Access, AccessRules};
+    use sid_proto::sid::v1::authz_service_client::AuthzServiceClient;
+    use sid_proto::sid::v1::authz_service_server::AuthzServiceServer;
+    let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
+    let access = Arc::new(Access::new(
+        Arc::new(rules),
+        svc.jwt.clone(),
+        svc.revocation_cache.clone(),
+        svc.storage.clone(),
+        svc.revocation_cache.clone(),
+    ));
+    let service = access
+        .guard(AuthzServiceServer::new(authz(svc).await))
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    AuthzServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
+}
+
+/// An account's open access token administers by the account's current
+/// assignment, not by the role its sign-in held: appointed, the token it
+/// already holds administers at once; revoked, the same token administers
+/// nothing more. No session is ended and nobody signs in again.
+/// Bug prevented: an appointed administrator refused until the next sign-in,
+/// and a revoked one acting until its token expires.
+#[tokio::test]
+async fn an_open_token_follows_the_current_assignment() {
+    use sid_proto::sid::v1::authz::ListRolesRequest;
+
+    let profile = test_profile();
+    let svc = TestServices::new(MockStorage::new().with_profile(profile.clone()));
+    let mut client = guarded(&svc).await;
+    let root = common::administrator_token(&svc.jwt, svc.storage.as_ref()).await;
+    // Issued before any appointment: it states no administrator role.
+    let open = common::issue_token(&svc.jwt, &profile, &[]);
+    let administers = async |client: &mut _, token: &str| {
+        let client: &mut sid_proto::sid::v1::authz_service_client::AuthzServiceClient<
+            tonic::transport::Channel,
+        > = client;
+        client
+            .list_roles(bearing(
+                token,
+                ListRolesRequest {
+                    project_id: Some(ProjectId::SYSTEM.into()),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.code())
+    };
+    assert_eq!(
+        administers(&mut client, &open).await,
+        Err(Code::PermissionDenied)
+    );
+
+    let assignment = client
+        .assign_role(bearing(
+            &root,
+            assign(
+                Principal::ProfileId(profile.id.into()),
+                &Role::installation_administrator(),
+                Some(INSTALLATION_SCOPE),
+            ),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("the assignment made")
+        .id;
+    assert_eq!(administers(&mut client, &open).await, Ok(()));
+
+    client
+        .revoke_role(bearing(
+            &root,
+            RevokeRoleRequest {
+                assignment_id: assignment,
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        administers(&mut client, &open).await,
+        Err(Code::PermissionDenied)
+    );
+    assert_eq!(administers(&mut client, &root).await, Ok(()));
+}
+
 /// The separation-of-duties warnings of the service's configuration file
 /// reach CheckSodConflicts: the administrator is warned of the configured
 /// conflict, and a service started without the file warns of nothing.

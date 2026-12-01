@@ -670,7 +670,9 @@ async fn tokens(svc: &TestServices, profile: &sid_core::models::Profile) -> Toke
         )
         .await,
         impersonation,
-        administrator: common::issue_admin_token(&svc.jwt, sid_core::models::ProfileId::generate()),
+        // An account holding the administrator assignment: the guard admits
+        // administration by the current assignment, not by what a token says.
+        administrator: common::administrator_token(&svc.jwt, svc.storage.as_ref()).await,
     }
 }
 

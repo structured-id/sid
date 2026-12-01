@@ -26,7 +26,11 @@ fn revocation() -> RevocationCache {
 
 /// A signed-in session of a new Profile and its access token, with `roles`.
 fn token(jwt: &JwtService, roles: &[&str]) -> (ProfileId, Session, String) {
-    let profile = ProfileId::generate();
+    token_of(jwt, ProfileId::generate(), roles)
+}
+
+/// A signed-in session of `profile` and its access token, with `roles`.
+fn token_of(jwt: &JwtService, profile: ProfileId, roles: &[&str]) -> (ProfileId, Session, String) {
     let session = Session::new(
         profile,
         None,
@@ -55,6 +59,65 @@ async fn an_administrators_token_admits_administration() {
     assert!(caller.is_admin());
     assert_eq!(caller.require_admin(), Ok(()));
     assert_eq!(caller.require_self_or_admin(ProfileId::generate()), Ok(()));
+    assert_eq!(caller.require_interactive(), Ok(()));
+}
+
+// The installation admits its own session's token with the account's current
+// administrator assignment, whatever role the token states: a token issued
+// before the role was revoked administers nothing, and one issued before it
+// was granted administers. Bug prevented: a revoked administrator acting
+// until its token expires, and an appointed one having to sign in again.
+#[tokio::test]
+async fn the_installation_reads_the_current_administrator_assignment() {
+    use sid_core::models::{AuditEntry, Profile, Role, RoleAssignment, RoleAssignmentPrincipal};
+    use sid_plugin::storage::StorageBackend;
+
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let jwt = jwt();
+    let admitted = async |token: &str| {
+        authenticate_token(token, jwt.verifier(), &revocation())
+            .await
+            .unwrap()
+            .at_installation(&storage)
+            .await
+            .unwrap()
+            .caller
+    };
+
+    // Stated in the token, held by no assignment: revoked since it was issued.
+    let (_, _, revoked) = token(&jwt, &[ADMIN_ROLE_CLAIM]);
+    assert!(!admitted(&revoked).await.is_admin());
+
+    // Not stated in the token, assigned since it was issued.
+    let profile = Profile::new(Some("appointed"));
+    storage
+        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .await
+        .unwrap();
+    let (_, _, earlier) = token_of(&jwt, profile.id, &[]);
+    assert!(!admitted(&earlier).await.is_admin());
+    storage
+        .create_role(
+            &Role::installation_administrator(),
+            AuditEntry::system("test", "role").into(),
+        )
+        .await
+        .unwrap();
+    storage
+        .create_role_assignment(
+            &RoleAssignment::new(
+                RoleAssignmentPrincipal::Profile(profile.id),
+                Role::installation_administrator().id,
+            )
+            .on_installation(),
+            AuditEntry::system("test", "assignment").into(),
+        )
+        .await
+        .unwrap();
+    let caller = admitted(&earlier).await;
+    assert!(caller.is_admin());
     assert_eq!(caller.require_interactive(), Ok(()));
 }
 
