@@ -483,6 +483,12 @@ impl Access {
         let (kind, granted) =
             match authenticate_token(token, self.tokens.verifier(), self.current.as_ref()).await {
                 Ok(verified) => {
+                    // The same current administrator assignment the browser
+                    // session is admitted with.
+                    let verified = verified
+                        .at_installation(self.storage.as_ref())
+                        .await
+                        .map_err(IntoStatus::into_status)?;
                     let kind = match (verified.source, verified.caller.kind()) {
                         (TokenSource::AccountApi, _) => CredentialKind::AccountApi,
                         (TokenSource::Installation, TokenKind::Interactive) => {

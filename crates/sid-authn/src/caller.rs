@@ -197,6 +197,25 @@ impl Verified {
             Err(CallerError::Denied)
         }
     }
+
+    /// This token as the installation that issued it admits it. The
+    /// administrator authority of the installation's own interactive session
+    /// is the Profile's current assignment, as for its browser session
+    /// ([`authenticate_browser_session`]), not what its sign-in held: a grant
+    /// and a revocation apply from the next call, with no new sign-in. A
+    /// token of any other kind keeps what it carries.
+    pub async fn at_installation(
+        mut self,
+        storage: &dyn sid_plugin::storage::StorageBackend,
+    ) -> Result<Self, CallerError> {
+        if self.source == TokenSource::Installation && self.caller.kind == TokenKind::Interactive {
+            self.caller.admin =
+                crate::account_roles::administers_installation(storage, self.caller.profile_id)
+                    .await
+                    .map_err(|e| CallerError::unavailable("role assignments", e))?;
+        }
+        Ok(self)
+    }
 }
 
 /// Verify `token`, the installation's own access token or an account API
