@@ -767,6 +767,18 @@ impl OAuth {
                 "the approving account no longer exists",
             )
         })?;
+        // Asked again here, whatever was approved and on every repeat of the
+        // poll: no Binding and no token of the administrative account for
+        // another organization (RFC 8628 §3.5 `access_denied`).
+        if self
+            .administrative_account_abroad(issuer.recipient_org, profile.id)
+            .await?
+        {
+            return Err(OAuthError::token(
+                TokenError::AccessDenied,
+                "the request is not granted for this account",
+            ));
+        }
         // The device's session reports the authentication approved under; the
         // tokens are issued only while the requirements in force, with the
         // account's protection now, still admit it, and commit under their

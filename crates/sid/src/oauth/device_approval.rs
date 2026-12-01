@@ -89,6 +89,16 @@ impl OAuth {
                 .get_oauth2_client(&auth.client_id)
                 .await?
                 .ok_or(DeviceApprovalError::NotCurrent)?;
+            // An approval names the user to the client's organization as an
+            // authorization does: the administrative account approves no
+            // device of another organization. It may still deny one.
+            if let Some(recipient) = client.org_id
+                && self
+                    .administrative_account_abroad(recipient, profile_id)
+                    .await?
+            {
+                return Err(CallerError::Denied.into());
+            }
             let requirements = self
                 .login_requirements(Some(&auth.client_id))
                 .await?

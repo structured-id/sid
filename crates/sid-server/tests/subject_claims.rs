@@ -154,6 +154,127 @@ async fn own_application_gets_the_local_profile_id() {
     }
 }
 
+/// An authorization request of `token`'s session to the application of
+/// another organization, at the issuer serving that organization.
+fn to_partner(issuer_handle: &str, token: &str) -> Request<OAuth2AuthorizeRequest> {
+    let mut request = Request::new(OAuth2AuthorizeRequest {
+        client_id: PARTNER_CLIENT.to_string(),
+        redirect_uri: common::oauth_client::REDIRECT_URI.to_string(),
+        response_type: "code".to_string(),
+        scope: Some("openid".to_string()),
+        code_challenge: Some(common::oauth_client::CODE_CHALLENGE.to_string()),
+        code_challenge_method: Some("S256".to_string()),
+        state: Some("test-state".to_string()),
+        nonce: Some("test-nonce".to_string()),
+        issuer_handle: issuer_handle.to_string(),
+        ..Default::default()
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+const PARTNER_CLIENT: &str = "partner-client";
+
+/// The installation's one administrative account is not issued to another
+/// organization: a sign-in request of that organization's application is
+/// refused before a code or a Binding exists, while an ordinary local user
+/// of the same installation is issued its Binding to that organization. The
+/// installation is no source of a Work credential for another recipient.
+/// Bug prevented: the administrative account of an installation presented
+/// to a foreign application as a bare subject.
+#[tokio::test]
+async fn the_administrative_account_is_not_issued_to_another_organization() {
+    use common::opaque_client::{login, try_register};
+    use o_auth2_authorize_response::Result as AuthzResult;
+    use secrecy::ExposeSecret;
+
+    const PASSWORD: &[u8] = b"a long enough administrator password";
+    let partner_org =
+        sid_core::models::OrgId::parse("0192f3a4-7c1e-7b2a-8000-0000000fa57e").unwrap();
+    let mut client = test_client();
+    client.client_id = PARTNER_CLIENT.to_string();
+    client.org_id = Some(partner_org);
+    let user = test_profile();
+    let storage = MockStorage::unclaimed()
+        .with_client(client)
+        .with_profile(user.clone());
+    // The installation's issuer for the other organization, with its
+    // UserInfo resource, as registering that recipient provisions them.
+    let partner = sid_authn::issuer::ensure_local_issuer(
+        &storage,
+        common::test_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        partner_org,
+    )
+    .await
+    .unwrap();
+    let userinfo = sid_authn::issuer::ensure_userinfo_resource(&storage, &partner)
+        .await
+        .unwrap();
+    storage.open_to_every_client(&userinfo);
+    let svc = TestServices::new(storage);
+    let handle = partner.handle.to_string();
+
+    let claim = sid_authn::admin_claim::open_claim(
+        svc.storage.as_ref(),
+        common::test_key_manager().as_ref(),
+    )
+    .await
+    .unwrap()
+    .expect("an unclaimed installation opens a claim");
+    try_register(&svc, &svc, "owner", PASSWORD, Some(claim.expose_secret()))
+        .await
+        .unwrap();
+    let work = svc.storage.administrative_work().await.unwrap().unwrap();
+    let owner = login(&svc, "owner", PASSWORD).await.unwrap().access_token;
+    common::consented(&*svc.storage, work.profile, PARTNER_CLIENT).await;
+    common::consented(&*svc.storage, user.id, PARTNER_CLIENT).await;
+
+    let refused = svc
+        .auth
+        .o_auth2_authorize(to_partner(&handle, &owner))
+        .await
+        .expect_err("the administrative account is not presented abroad");
+    // RFC 6749 §4.1.2.1: sent to the verified callback as `access_denied`.
+    assert_eq!(
+        sid_infra::oauth_http::classify_authorize_refusal(&refused),
+        sid_infra::oauth_http::AuthorizeRefusal::Redirect("access_denied".into()),
+        "{refused}"
+    );
+    let scope = sid_authn::subject::binding_scope(
+        &svc.storage
+            .get_oauth2_client(PARTNER_CLIENT)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        svc.storage
+            .find_service_binding(work.profile, &scope)
+            .await
+            .unwrap()
+            .is_none(),
+        "a Binding of the administrative account to another organization"
+    );
+
+    // An ordinary local user is not concerned.
+    let bearer = common::fresh_token(&svc, &user).await;
+    let issued = svc
+        .auth
+        .o_auth2_authorize(to_partner(&handle, &bearer))
+        .await
+        .expect("a local user signs in at the other organization")
+        .into_inner()
+        .result;
+    assert!(
+        matches!(issued, Some(AuthzResult::AuthorizationCode(_))),
+        "{issued:?}"
+    );
+}
+
 /// A client stored with pairwise metadata does not change the hop: the
 /// installation's own application still gets the local ProfileId. The former
 /// resolver branched on the flag and gave such a client a BindingId, an

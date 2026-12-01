@@ -153,7 +153,8 @@ pub enum PresentationRefused {
 /// Serialization, bound to the request's `nonce` and exact `redirect_uri`),
 /// on the authority of the Profile's own session here. The engine issues
 /// to a foreign recipient without it too; then the token carries the
-/// Binding and no proof.
+/// Binding and no proof, and the installation's administrative account is
+/// not issued there at all.
 #[async_trait::async_trait]
 pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
@@ -334,6 +335,51 @@ impl OAuth {
                 Err(OAuthError::unavailable("presentation", cause).into())
             }
         }
+    }
+
+    /// Refuse `profile_id` at the foreign recipient `issuer` serves when it
+    /// is the installation's administrative account and this installation
+    /// makes no presentation of its own Profiles. An installation without
+    /// that capability is no source of a Work credential for another
+    /// organization, not even as a bare subject; one composed with it
+    /// decides each sign-in there ([`OwnPresentations`]). Its own
+    /// applications and every other local Profile are not concerned.
+    pub(crate) async fn administrative_account_stays(
+        &self,
+        issuer: &OidcIssuer,
+        profile_id: ProfileId,
+    ) -> Result<(), authorization::AuthorizationError> {
+        if self
+            .administrative_account_abroad(issuer.recipient_org, profile_id)
+            .await?
+        {
+            return Err(sid_authn::oauth2::AuthorizeError::AccessDenied.into());
+        }
+        Ok(())
+    }
+
+    /// Whether issuing `profile_id` to the organization `recipient` would
+    /// present the installation's administrative account abroad: every grant
+    /// that names a user to an application asks this before a Binding or a
+    /// token exists (the authorization request, the device approval and its
+    /// grant), so they refuse alike.
+    pub(crate) async fn administrative_account_abroad(
+        &self,
+        recipient: OrgId,
+        profile_id: ProfileId,
+    ) -> sid_core::Result<bool> {
+        if recipient == self.installation_org || self.presentations.is_some() {
+            return Ok(false);
+        }
+        let administrative = self.storage.administrative_work().await?;
+        let abroad = administrative.is_some_and(|work| work.profile == profile_id);
+        if abroad {
+            tracing::info!(
+                %recipient,
+                "the administrative account is not presented to another organization"
+            );
+        }
+        Ok(abroad)
     }
 
     /// Read the login requirements from `source` from now on.
