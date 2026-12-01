@@ -32,11 +32,10 @@ use super::auth_service::{
     AuthServiceImpl, BrowserAuthorization, EndSession, LogoutRequest, PendingAuthorization,
     REQUEST_URI_PREFIX,
 };
-use super::client_metadata;
 use super::project_service::ProjectServiceImpl;
 pub use sid::oauth::authorization::SignInChoice;
 use sid::oauth::authorization::{OPERATION_URI_PREFIX, operation_continuation};
-use sid_infra::oauth_http::{self, Form};
+use sid_infra::oauth_http::{self, Form, client_metadata};
 
 /// How long HTTP caches may keep a key set, and serve a stale one while
 /// fetching the next: a new signing generation is published well before it
