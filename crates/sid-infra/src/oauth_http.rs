@@ -6,6 +6,8 @@
 //! into the HTTP answer. The token endpoint's refusals are typed statuses
 //! whose ErrorInfo names the RFC error code [`refusal`] answers with.
 
+pub mod client_metadata;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 
