@@ -2922,6 +2922,7 @@ fn client_settings(kind: ApplicationType) -> ClientRoleSettings {
         claim_requests: vec![],
         // No DPoP settings: the default.
         dpop: None,
+        claim_mappings: vec![],
     }
 }
 
@@ -4025,6 +4026,8 @@ async fn test_admin_update_client_role() {
             }),
             // Left out: the DPoP settings stay as they are.
             dpop: None,
+            // Left out: the claim mappings stay as they are.
+            claim_mappings: None,
         },
     );
 
@@ -4105,6 +4108,297 @@ async fn test_admin_claim_requests_are_validated() {
         .unwrap()
         .unwrap();
     assert!(stored.claim_requests.is_empty());
+}
+
+/// A claim mapping as an administrator sends it.
+fn wire_mapping(source: &str, target: &str) -> sid_proto::sid::v1::common::ClaimMapping {
+    sid_proto::sid::v1::common::ClaimMapping {
+        source: source.to_string(),
+        target: target.to_string(),
+        transform: None,
+        when: None,
+    }
+}
+
+/// An update of `client_id` that sets its claim mappings and nothing else.
+fn mapping_update(
+    client_id: &str,
+    mappings: Vec<sid_proto::sid::v1::common::ClaimMapping>,
+) -> UpdateClientRoleRequest {
+    UpdateClientRoleRequest {
+        client_id: client_id.to_string(),
+        claim_mappings: Some(sid_proto::sid::v1::ClaimMappingList { mappings }),
+        ..Default::default()
+    }
+}
+
+/// An administrator manages a client's claim mappings through the client
+/// role calls: an update replaces them as a whole and they read back as
+/// sent, with a transform and a condition; an update that leaves the field
+/// out keeps them; a list that breaks field ownership is refused on
+/// `claim_mappings`, without repeating the entered source or condition, and
+/// the mappings stored before stay; a token then issued carries the mapped
+/// attribute; an empty list clears them.
+/// Bug prevented: mappings that could only be imported; a refused list that
+/// replaced or dropped the valid configuration.
+#[tokio::test]
+async fn test_admin_manages_claim_mappings() {
+    use base64::Engine as _;
+    use sid_proto::sid::v1::common::{ClaimTransform, claim_transform::Kind};
+    let profile = test_profile();
+    let storage = MockStorage::new()
+        .with_system_project()
+        .with_client(test_client())
+        .with_profile(profile.clone());
+    let svc = TestServices::new(storage);
+
+    let mut shouted = wire_mapping("profile.metadata.department", "department");
+    shouted.transform = Some(ClaimTransform {
+        kind: Some(Kind::Uppercase(())),
+    });
+    let mut prefixed = wire_mapping("literal(member)", "tier");
+    prefixed.transform = Some(ClaimTransform {
+        kind: Some(Kind::Prefix("ROLE_".into())),
+    });
+    prefixed.when = Some("scope:openid".into());
+    let sent = vec![
+        wire_mapping("literal(acme-corp)", "org_name"),
+        shouted,
+        prefixed,
+    ];
+    let set = svc
+        .project
+        .update_client_role(admin_request(
+            &svc,
+            mapping_update("test-client", sent.clone()),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(set.client.unwrap().claim_mappings, sent);
+
+    // Another setting changes; the mappings are left out and stay.
+    let renamed = svc
+        .project
+        .update_client_role(admin_request(
+            &svc,
+            UpdateClientRoleRequest {
+                client_id: "test-client".to_string(),
+                name: Some("Renamed".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(renamed.client.unwrap().claim_mappings, sent);
+
+    // Lists that break field ownership.
+    let mut kindless = wire_mapping("literal(x)", "shape");
+    kindless.transform = Some(ClaimTransform { kind: None });
+    let mut conditioned = wire_mapping("literal(x)", "shape");
+    conditioned.when = Some("role:secret-condition".into());
+    for (attempt, mappings) in [
+        (
+            "the subject",
+            vec![wire_mapping("literal(attacker)", "sub")],
+        ),
+        (
+            "two producers",
+            vec![
+                wire_mapping("literal(a)", "twice"),
+                wire_mapping("literal(a)", "twice"),
+            ],
+        ),
+        (
+            "an unknown source",
+            vec![wire_mapping("profile.secret-source", "shape")],
+        ),
+        ("an unknown condition", vec![conditioned]),
+        ("a transform of no kind", vec![kindless]),
+        (
+            "a fabricated verification",
+            vec![wire_mapping("literal(true)", "email_verified")],
+        ),
+    ] {
+        let refused = svc
+            .project
+            .update_client_role(admin_request(&svc, mapping_update("test-client", mappings)))
+            .await
+            .expect_err(attempt);
+        assert_eq!(
+            refused.code(),
+            tonic::Code::InvalidArgument,
+            "{attempt}: {refused:?}"
+        );
+        assert!(
+            !refused.message().contains("secret-"),
+            "{attempt}: {}",
+            refused.message()
+        );
+    }
+    let stored = svc
+        .storage
+        .get_oauth2_client("test-client")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.claim_mappings.len(), 3, "the valid mappings stay");
+
+    // A token issued now carries what the call configured.
+    let code = authorize_code(&svc, &profile).await;
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .expect("the code exchange")
+        .into_inner();
+    let payload = issued.access_token.split('.').nth(1).unwrap();
+    let token: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(token["org_name"], "acme-corp");
+    assert_eq!(token["tier"], "ROLE_member");
+    assert_eq!(token["sub"], profile.id.to_string());
+
+    let cleared = svc
+        .project
+        .update_client_role(admin_request(&svc, mapping_update("test-client", vec![])))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(cleared.client.unwrap().claim_mappings.is_empty());
+}
+
+/// Claim mappings are set where a client role is created: with its
+/// application and when the role is added to one. A list that breaks field
+/// ownership creates nothing.
+#[tokio::test]
+async fn test_claim_mappings_are_set_with_a_new_client_role() {
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let mappings = vec![wire_mapping("literal(acme-corp)", "org_name")];
+    let with = |mappings: Vec<sid_proto::sid::v1::common::ClaimMapping>| ClientRoleSettings {
+        claim_mappings: mappings,
+        ..client_settings(ApplicationType::Web)
+    };
+
+    let created = svc
+        .project
+        .create_application(create_app(
+            &svc,
+            "Mapped",
+            Some(with(mappings.clone())),
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap();
+    assert_eq!(created.client.unwrap().claim_mappings, mappings);
+
+    let refused = svc
+        .project
+        .create_application(create_app(
+            &svc,
+            "Forged",
+            Some(with(vec![wire_mapping("literal(attacker)", "sub")])),
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+
+    let api = svc
+        .project
+        .create_application(create_app(&svc, "API", None, Some(resource_settings())))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap();
+    let refused = svc
+        .project
+        .add_client_role(admin_request(
+            &svc,
+            AddClientRoleRequest {
+                application_id: api.id.clone(),
+                settings: Some(with(vec![wire_mapping("literal(x)", "aud")])),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let added = svc
+        .project
+        .add_client_role(admin_request(
+            &svc,
+            AddClientRoleRequest {
+                application_id: api.id,
+                settings: Some(with(mappings.clone())),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap();
+    assert_eq!(added.client.unwrap().claim_mappings, mappings);
+}
+
+/// A dynamically registered client sets no claim mappings, and replacing its
+/// own metadata (RFC 7592 §2.2) leaves the mappings its administrator set.
+/// Bug prevented: a client clearing, by an ordinary metadata update, the
+/// attributes its organization adds to its tokens.
+#[tokio::test]
+async fn test_a_clients_own_update_keeps_its_claim_mappings() {
+    let storage = MockStorage::new().with_system_project();
+    let (storage, iat_token) = setup_iat_for_dcr(storage);
+    let svc = TestServices::new(storage);
+    let registered = svc
+        .project
+        .register_client(bearer_request(
+            sid_proto::sid::v1::RegisterClientRequest {
+                client_name: "Self-managed".to_string(),
+                redirect_uris: vec!["https://app.sid.example.com/callback".to_string()],
+                grant_types: vec!["authorization_code".to_string()],
+                scope: vec!["openid".to_string()],
+                issuer_handle: svc.issuer.handle.to_string(),
+                ..Default::default()
+            },
+            &iat_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let client = registered.client.unwrap();
+    assert!(client.claim_mappings.is_empty());
+    let mappings = vec![wire_mapping("literal(acme-corp)", "org_name")];
+    svc.project
+        .update_client_role(admin_request(
+            &svc,
+            mapping_update(&client.client_id, mappings.clone()),
+        ))
+        .await
+        .unwrap();
+
+    let updated = svc
+        .project
+        .update_registered_client(bearer_request(
+            sid_proto::sid::v1::UpdateRegisteredClientRequest {
+                client_name: Some("Renamed by itself".to_string()),
+                ..full_update(&svc, &client.client_id)
+            },
+            &registered.registration_access_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(updated.name, "Renamed by itself");
+    assert_eq!(updated.claim_mappings, mappings);
 }
 
 /// A post-logout redirect URI an administrator sets is held to the redirect
@@ -4781,6 +5075,7 @@ async fn test_e2e_admin_project_and_application_flow() {
                     participant_admission: None,
                     claim_requests: vec![],
                     dpop: None,
+                    claim_mappings: vec![],
                 }),
                 resource: None,
                 org_id: None,
