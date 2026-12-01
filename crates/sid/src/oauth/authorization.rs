@@ -564,6 +564,10 @@ impl OAuth {
             nonce: request.nonce,
         };
         let validated = self.oauth2.validate_authorize_request(client, &asked)?;
+        // Before consent, a code or a Binding: the request is valid, so the
+        // refusal goes to its verified callback.
+        self.administrative_account_stays(issuer, session.profile_id)
+            .await?;
         // The code is bound to the resource its tokens will be for.
         let target = self
             .select_target(issuer, client, &request.resource)
