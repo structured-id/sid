@@ -681,12 +681,17 @@ async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
 
 // ── Through a SQL store, an outage and a restart ──
 
+/// What these scenarios ask of a store, whichever backend it is: the
+/// installation's records, its issuers and its owed work.
+trait Store: StorageBackend + sid_plugin::IssuerStore + WorkStore + 'static {}
+impl<S: StorageBackend + sid_plugin::IssuerStore + WorkStore + 'static> Store for S {}
+
 /// A logout runner over `storage`, with its installation issuer for `org`
 /// sealed under `keys` (provisioned on the first start, found on a later
 /// one), until the returned sender fires; and the verifier its relying
 /// parties use.
-async fn run_logouts(
-    storage: Arc<sid_storage::sqlite::SqliteBackend>,
+async fn run_logouts<S: Store>(
+    storage: Arc<S>,
     keys: Arc<dyn sid_keys::KeyManager>,
     org: sid_core::models::OrgId,
 ) -> (
@@ -726,7 +731,7 @@ async fn run_logouts(
 
 /// The stored record of `id` once `done` holds for it, within ten seconds.
 async fn record_when(
-    storage: &sid_storage::sqlite::SqliteBackend,
+    storage: &Arc<impl Store>,
     id: sid_core::models::WorkId,
     done: impl Fn(&sid_core::models::WorkRecord) -> bool,
 ) -> sid_core::models::WorkRecord {
@@ -748,8 +753,8 @@ async fn record_when(
 /// and whose logouts are retried `retries` times, signed by the
 /// installation's issuer and then ended by an administrator, in `storage`:
 /// the session, the logout its end owes and the installation's organization.
-async fn ended_session(
-    storage: &Arc<sid_storage::sqlite::SqliteBackend>,
+async fn ended_session<S: Store>(
+    storage: &Arc<S>,
     keys: &Arc<dyn sid_keys::KeyManager>,
     url: &str,
     retries: u32,
@@ -987,28 +992,16 @@ async fn test_a_dead_logout_is_listed_and_replayed_by_an_administrator() {
     running.await.unwrap();
 }
 
-/// An ended session's logout, owed in the same SQL commit that ended it, is
+/// An ended session's logout, owed in the same commit that ended it, is
 /// still owed after its relying party could not be reached and the worker
 /// that tried stopped; a worker started afresh on the same database delivers
-/// it to the same ended session, under the same work, once. Composes the
-/// real SQLite store, the revocation cascade, the runner and the handler;
-/// the store's own durability is the backend conformance's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
-    let dir = tempfile::tempdir().expect("data directory");
-    let path = dir
-        .path()
-        .join("sid.db")
-        .to_str()
-        .expect("UTF-8 path")
-        .to_owned();
-    let open = || async {
-        Arc::new(
-            sid_storage::sqlite::SqliteBackend::new(&path)
-                .await
-                .expect("SQLite store"),
-        )
-    };
+/// it to the same ended session, under the same work, once. `open` connects
+/// to that one database anew each time it is called. Composes a real store,
+/// the revocation cascade, the runner and the handler; the store's own
+/// durability is the backend conformance's.
+async fn owed_logout_survives_an_unavailable_rp_and_a_worker_restart<S: Store>(
+    open: impl AsyncFn() -> Arc<S>,
+) {
     // The installation's key material outlives its processes.
     let keys = common::test_key_manager();
     // The RP's address, with nothing listening on it yet.
@@ -1063,6 +1056,43 @@ async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
     );
     stop.send(()).unwrap();
     running.await.unwrap();
+}
+
+/// Over SQLite: one database file, opened again after the first worker and
+/// its store are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart() {
+    let dir = tempfile::tempdir().expect("data directory");
+    let path = dir
+        .path()
+        .join("sid.db")
+        .to_str()
+        .expect("UTF-8 path")
+        .to_owned();
+    owed_logout_survives_an_unavailable_rp_and_a_worker_restart(async || {
+        Arc::new(
+            sid_storage::sqlite::SqliteBackend::new(&path)
+                .await
+                .expect("SQLite store"),
+        )
+    })
+    .await;
+}
+
+/// Over PostgreSQL: one installation of its own, reached through a new
+/// connection pool after the first worker and its pool are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_owed_logout_survives_an_unavailable_rp_and_a_worker_restart_on_postgres() {
+    let installation = sid_storage::testing::IsolatedPostgres::new().await;
+    let url = installation.url();
+    owed_logout_survives_an_unavailable_rp_and_a_worker_restart(async || {
+        Arc::new(
+            sid_storage::postgres::PostgresBackend::new(&url, None)
+                .await
+                .expect("PostgreSQL store"),
+        )
+    })
+    .await;
 }
 
 // ── Helpers ──
