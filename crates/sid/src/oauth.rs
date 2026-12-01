@@ -349,18 +349,37 @@ impl OAuth {
         issuer: &OidcIssuer,
         profile_id: ProfileId,
     ) -> Result<(), authorization::AuthorizationError> {
-        if issuer.recipient_org == self.installation_org || self.presentations.is_some() {
-            return Ok(());
-        }
-        let administrative = self.storage.administrative_work().await?;
-        if administrative.is_some_and(|work| work.profile == profile_id) {
-            tracing::info!(
-                issuer = %issuer.canonical_url,
-                "the administrative account is not presented to another organization"
-            );
+        if self
+            .administrative_account_abroad(issuer.recipient_org, profile_id)
+            .await?
+        {
             return Err(sid_authn::oauth2::AuthorizeError::AccessDenied.into());
         }
         Ok(())
+    }
+
+    /// Whether issuing `profile_id` to the organization `recipient` would
+    /// present the installation's administrative account abroad: every grant
+    /// that names a user to an application asks this before a Binding or a
+    /// token exists (the authorization request, the device approval and its
+    /// grant), so they refuse alike.
+    pub(crate) async fn administrative_account_abroad(
+        &self,
+        recipient: OrgId,
+        profile_id: ProfileId,
+    ) -> sid_core::Result<bool> {
+        if recipient == self.installation_org || self.presentations.is_some() {
+            return Ok(false);
+        }
+        let administrative = self.storage.administrative_work().await?;
+        let abroad = administrative.is_some_and(|work| work.profile == profile_id);
+        if abroad {
+            tracing::info!(
+                %recipient,
+                "the administrative account is not presented to another organization"
+            );
+        }
+        Ok(abroad)
     }
 
     /// Read the login requirements from `source` from now on.

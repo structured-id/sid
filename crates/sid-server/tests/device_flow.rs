@@ -183,6 +183,148 @@ async fn test_device_flow_issues_tokens_once() {
     );
 }
 
+/// The installation's administrative account is not issued to a device of
+/// another organization's application: it may not approve the request, and
+/// an approval already recorded for it gives the device no token and
+/// allocates no Binding, on every poll. An ordinary local user approves the
+/// same application's device and it gets its tokens.
+/// Bug prevented: the device grant naming the administrative account to a
+/// foreign application, which the authorization endpoint refuses.
+#[tokio::test]
+async fn test_the_administrative_account_approves_no_foreign_device() {
+    use common::opaque_client::{login, try_register};
+    use secrecy::ExposeSecret;
+    use sid_core::models::{AuditEntry, DeviceAuthDecision};
+
+    const PASSWORD: &[u8] = b"a long enough administrator password";
+    let partner_org =
+        sid_core::models::OrgId::parse("0192f3a4-7c1e-7b2a-8000-0000000fa57e").unwrap();
+    let mut client = device_client();
+    client.client_id = "partner-device".to_string();
+    client.org_id = Some(partner_org);
+    let user = test_profile();
+    let storage = MockStorage::unclaimed()
+        .with_profile(user.clone())
+        .with_client(client.clone());
+    let partner = sid_authn::issuer::ensure_local_issuer(
+        &storage,
+        common::test_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        partner_org,
+    )
+    .await
+    .unwrap();
+    let userinfo = sid_authn::issuer::ensure_userinfo_resource(&storage, &partner)
+        .await
+        .unwrap();
+    storage.open_to_every_client(&userinfo);
+    let svc = TestServices::new(storage);
+    let at_partner = |mut request: Request<OAuth2TokenRequest>| {
+        request.get_mut().issuer_handle = partner.handle.to_string();
+        request
+    };
+    let start_at_partner = || async {
+        let mut request = start_request(&svc, &client.client_id);
+        request.get_mut().issuer_handle = partner.handle.to_string();
+        svc.auth
+            .start_device_authorization(request)
+            .await
+            .expect("device authorization starts")
+            .into_inner()
+    };
+
+    let claim = sid_authn::admin_claim::open_claim(
+        svc.storage.as_ref(),
+        common::test_key_manager().as_ref(),
+    )
+    .await
+    .unwrap()
+    .expect("an unclaimed installation opens a claim");
+    try_register(&svc, &svc, "owner", PASSWORD, Some(claim.expose_secret()))
+        .await
+        .unwrap();
+    let work = svc.storage.administrative_work().await.unwrap().unwrap();
+    let owner = login(&svc, "owner", PASSWORD).await.unwrap().access_token;
+
+    let started = start_at_partner().await;
+    let refused = svc
+        .auth
+        .submit_device_user_code(approve(&started.user_code, true, &owner))
+        .await
+        .expect_err("the administrative account approves no foreign device");
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+
+    // An approval recorded for it all the same grants nothing.
+    let pending = svc
+        .storage
+        .get_device_auth_by_user_code(&sid_authn::device_auth::normalize_user_code(
+            &started.user_code,
+        ))
+        .await
+        .unwrap()
+        .expect("the pending request");
+    let administrator = svc
+        .storage
+        .get_profile(work.profile)
+        .await
+        .unwrap()
+        .unwrap();
+    let authentication =
+        common::authenticated_session(&administrator, sid_core::models::AuthLevel::Basic, 0)
+            .grant_authentication();
+    assert!(
+        svc.storage
+            .decide_device_auth(
+                pending.id,
+                DeviceAuthDecision::Authorize {
+                    profile: work.profile,
+                    authentication,
+                },
+                AuditEntry::system("test", "device_authorization.submit").into(),
+            )
+            .await
+            .unwrap()
+    );
+    let scope = sid_authn::subject::binding_scope(&client).unwrap();
+    for _ in 0..2 {
+        svc.mock_storage.age_device_polls();
+        let err = svc
+            .auth
+            .o_auth2_token(at_partner(poll(
+                &svc,
+                &started.device_code,
+                &client.client_id,
+            )))
+            .await
+            .expect_err("no token of the administrative account abroad");
+        assert_refused(err, Code::PermissionDenied, "access_denied");
+        assert!(
+            svc.storage
+                .find_service_binding(work.profile, &scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // An ordinary local user is not concerned.
+    let started = start_at_partner().await;
+    let bearer = signed_in(&svc, &user).await;
+    svc.auth
+        .submit_device_user_code(approve(&started.user_code, true, &bearer))
+        .await
+        .expect("a local user approves the device");
+    svc.mock_storage.age_device_polls();
+    svc.auth
+        .o_auth2_token(at_partner(poll(
+            &svc,
+            &started.device_code,
+            &client.client_id,
+        )))
+        .await
+        .expect("tokens for the local user's device");
+}
+
 /// A denied request gives the device no tokens, and the same code cannot be
 /// approved afterwards.
 #[tokio::test]
