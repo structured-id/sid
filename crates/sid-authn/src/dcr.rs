@@ -395,7 +395,10 @@ fn matches_any_pattern(uri: &str, patterns: &[String]) -> bool {
 /// matches within one host label or one path segment and never crosses into
 /// another component, so it cannot carry the URI to another host. A URI with
 /// userinfo or a fragment matches nothing (RFC 6749 §3.1.2).
-fn redirect_pattern_matches(pattern: &str, uri: &str) -> bool {
+///
+/// Public for a host that keeps its own record of the destinations a
+/// registration credential admits: it applies this one rule.
+pub fn redirect_pattern_matches(pattern: &str, uri: &str) -> bool {
     let (Ok(pattern), Ok(uri)) = (url::Url::parse(pattern), url::Url::parse(uri)) else {
         return false;
     };
