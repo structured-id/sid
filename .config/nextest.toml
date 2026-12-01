@@ -60,6 +60,7 @@ binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_dec
 | binary_id(sid-server::operation_retry_transports) | binary_id(sid-server::otp_mail_pg)
 | binary_id(sid-server::passwordless_registration_pg) | binary_id(sid-server::scim_http)
 | binary_id(sid-server::security_service_pg) | binary_id(sid-server::shared_database_replicas)
+| (binary_id(sid-server::backchannel_logout) & test(/_on_postgres$/))
 """
 setup = "template-database"
 
