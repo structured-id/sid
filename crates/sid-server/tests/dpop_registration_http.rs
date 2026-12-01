@@ -454,6 +454,7 @@ async fn a_registered_declaration_reaches_the_token_endpoint() {
     assert_eq!(empty.status(), 400);
     let empty: Value = empty.json().await.unwrap();
     assert!(empty.get("access_token").is_none(), "{empty}");
+    assert_eq!(empty["error"], json!("invalid_dpop_proof"), "{empty}");
 
     // A valid proof binds the token to its key; the code is still unused.
     let issued = served
