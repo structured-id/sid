@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.64](https://github.com/structured-id/sid/compare/v0.2.63...v0.2.64) - 2026-12-01
+
+### Fixed
+
+- *(authn)* read current administrator role for open tokens ([#898](https://github.com/structured-id/sid/pull/898))
+- *(oauth)* answer an empty DPoP header as an invalid proof ([#896](https://github.com/structured-id/sid/pull/896))
+
+### Other
+
+- *(logout)* run the owed-logout restart scenario on PostgreSQL ([#894](https://github.com/structured-id/sid/pull/894))
+- update Cargo.lock dependencies
+
 ## [0.2.63](https://github.com/structured-id/sid/compare/v0.2.62...v0.2.63) - 2026-11-30
 
 ### Fixed
