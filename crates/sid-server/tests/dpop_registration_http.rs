@@ -447,13 +447,14 @@ async fn a_registered_declaration_reaches_the_token_endpoint() {
 
     // A header that is present and empty is not a request without one: it
     // is refused and no token is issued. Over HTTP the embedded transcoder
-    // refuses the empty value before the request reaches the endpoint; the
-    // same value arriving as gRPC metadata is refused by the endpoint as
-    // `invalid_dpop_proof` (dpop_token.rs).
+    // refuses the empty value before the request reaches the endpoint, with
+    // the answer the endpoint gives the same value arriving as gRPC metadata
+    // (dpop_token.rs): RFC 9449 §5, RFC 6749 §5.2 `invalid_dpop_proof`.
     let empty = served.redeem(client, &code, Some("")).await;
     assert_eq!(empty.status(), 400);
     let empty: Value = empty.json().await.unwrap();
     assert!(empty.get("access_token").is_none(), "{empty}");
+    assert_eq!(empty["error"], json!("invalid_dpop_proof"), "{empty}");
 
     // A valid proof binds the token to its key; the code is still unused.
     let issued = served

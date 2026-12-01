@@ -7344,9 +7344,9 @@ dependencies = [
 
 [[package]]
 name = "structured-proxy"
-version = "8.2.0"
+version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7049f995c1da4c4fc1c18652225b42c84997ed798ff06029698b2680804b16ec"
+checksum = "9c694c1c79e1e0cf8f109fd64829b2a350f85f6602ee26e1479c6e15706d1373"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7684,7 +7684,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

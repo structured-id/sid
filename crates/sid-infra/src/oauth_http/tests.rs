@@ -415,3 +415,36 @@ fn test_raw_answer() {
     assert!(response.get_ref().content_type.is_empty());
     assert_eq!(quoted("a\"b\\c\u{7f}"), "a\\\"b\\\\c");
 }
+
+/// A `DPoP` header the transcoder refuses is answered as an invalid proof at
+/// every issuer's token endpoint (RFC 9449 §5, RFC 6749 §5.2) and nowhere
+/// else: another route, method or header keeps the transcoder's own answer.
+#[test]
+fn test_token_proof_refusal() {
+    use structured_proxy::hooks::{ForwardedHeaderRefusal, RequestParts};
+
+    let headers = http::HeaderMap::new();
+    let client = structured_proxy::ClientAddress::from_peer(None);
+    let answer = |method: http::Method, path: &str, header: &'static str| {
+        TokenProofRefusal.respond(
+            &RequestParts::new(&method, path, None, &headers, &client),
+            &http::HeaderName::from_static(header),
+        )
+    };
+
+    for path in ["/oauth2/token", "/i/abc/oauth2/token"] {
+        let response = answer(http::Method::POST, path, "dpop").expect(path);
+        assert_eq!(response.status, http::StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            response.headers[http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        assert_eq!(response.headers[http::header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"], "invalid_dpop_proof", "{path}");
+        assert!(body["error_description"].is_string(), "{path}");
+    }
+    assert!(answer(http::Method::POST, "/oauth2/revoke", "dpop").is_none());
+    assert!(answer(http::Method::GET, "/oauth2/token", "dpop").is_none());
+    assert!(answer(http::Method::POST, "/oauth2/token", "authorization").is_none());
+}
