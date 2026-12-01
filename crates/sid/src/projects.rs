@@ -49,6 +49,7 @@ use tracing::{info, warn};
 
 use crate::wire::{FieldError, wire_id};
 
+mod mappings;
 mod view;
 
 use view::{
@@ -703,7 +704,10 @@ impl Projects {
                 proof_max_age: dpop_proof_max_age,
                 client_bound: false,
             },
-            claim_mappings: vec![],
+            // The attributes the organization adds to the client's access
+            // tokens, held to field ownership before anything is created.
+            claim_mappings: mappings::claim_mappings_from_wire(settings.claim_mappings)
+                .map_err(|e| invalid_field("client.claim_mappings", e))?,
             // What the client asks for, as the administrator registered it;
             // the holder decides on each in the consent review.
             claim_requests: crate::oauth::consent::claim_requests_from_wire(
@@ -2033,7 +2037,8 @@ impl Projects {
             || !req.grant_types.is_empty()
             || req.subject_type.is_some()
             || req.post_logout_redirect_uris.is_some()
-            || req.claim_requests.is_some();
+            || req.claim_requests.is_some()
+            || req.claim_mappings.is_some();
         if edits_settings && self.is_system(client.application_id).await? {
             return Err(ProjectError::SystemManaged {
                 application: client.application_id,
@@ -2100,6 +2105,11 @@ impl Projects {
         if let Some(list) = req.claim_requests {
             client.claim_requests = crate::oauth::consent::claim_requests_from_wire(list.requests)
                 .map_err(|e| invalid_field("claim_requests", e))?;
+        }
+        // Replaced as a whole when given; a refused list changes nothing.
+        if let Some(list) = req.claim_mappings {
+            client.claim_mappings = mappings::claim_mappings_from_wire(list.mappings)
+                .map_err(|e| invalid_field("claim_mappings", e))?;
         }
         // The issuer's DPoP settings, replaced as a whole when given. What
         // the client registered for itself is its own and is not edited

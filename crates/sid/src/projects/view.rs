@@ -89,6 +89,11 @@ pub(super) fn client_to_proto(c: &OAuth2Client, issuer: &str) -> proto::OAuthCli
             proof_max_age_seconds: c.dpop.proof_max_age.map(|age| age.seconds()),
         }),
         dpop_bound_access_tokens: c.dpop.bound_access_tokens(),
+        claim_mappings: c
+            .claim_mappings
+            .iter()
+            .map(super::mappings::claim_mapping_to_wire)
+            .collect(),
     }
 }
 
