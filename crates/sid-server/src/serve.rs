@@ -1069,12 +1069,19 @@ fn transcoder_over(
         };
         sid_infra::http::with_edge_trust(&mut config, &proxies, report)?;
     }
-    sid_infra::http::embedded_transcoder_with_sets(
+    let transcoder = sid_infra::http::embedded_transcoder_with_sets(
         &config,
         &HTTP_FORWARDED_HEADERS,
         // Neither is served here: no route of theirs is mounted.
         |name| name != sid_proto::FORWARD_AUTH_PROTO && name != sid_proto::PLATFORM_CA_PROTO,
         added,
+    )?;
+    // A `DPoP` header the transcoder cannot forward is answered as the token
+    // endpoint answers an invalid proof.
+    Ok(
+        transcoder.with_forwarded_header_refusal(std::sync::Arc::new(
+            sid_infra::oauth_http::TokenProofRefusal,
+        )),
     )
 }
 

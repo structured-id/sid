@@ -184,12 +184,65 @@ pub fn registration_refusal(status: &Status, token_presented: bool) -> Response<
 
 /// `{error, error_description}` with `status` (RFC 6749 §5.2).
 pub fn error_json(status: u16, error: &str, description: &str) -> Response<HttpBody> {
+    json(status, &error_body(error, description))
+}
+
+/// The RFC 6749 §5.2 error object: `error`, and `error_description` when
+/// `description` has any character the RFC allows there.
+fn error_body(error: &str, description: &str) -> serde_json::Value {
     let mut body = serde_json::json!({ "error": error });
     let description = error_description(description);
     if !description.is_empty() {
         body["error_description"] = serde_json::Value::String(description);
     }
-    json(status, &body)
+    body
+}
+
+/// The token endpoint's answer to a `DPoP` header the transcoder refuses
+/// before the endpoint is called (empty, or not visible ASCII): the answer
+/// the endpoint gives the same value arriving as gRPC metadata. RFC 9449 §5
+/// with RFC 6749 §5.2: an invalid proof is 400 `invalid_dpop_proof`, and a
+/// header that is present is a proof, however malformed. Any other route or
+/// header keeps the transcoder's own answer.
+#[cfg(feature = "http")]
+#[derive(Debug, Clone, Copy)]
+pub struct TokenProofRefusal;
+
+#[cfg(feature = "http")]
+impl structured_proxy::hooks::ForwardedHeaderRefusal for TokenProofRefusal {
+    fn respond(
+        &self,
+        request: &structured_proxy::hooks::RequestParts<'_>,
+        header: &http::HeaderName,
+    ) -> Option<structured_proxy::hooks::RouteResponse> {
+        // The token endpoint of every issuer: `/oauth2/token` at the root and
+        // under `/i/{issuer_handle}` (issuer.proto).
+        if header != "dpop"
+            || request.method != http::Method::POST
+            || !request.path.ends_with("/oauth2/token")
+        {
+            return None;
+        }
+        let body = error_body(
+            TokenError::InvalidDpopProof.code(),
+            "invalid DPoP proof: header is empty or not ASCII",
+        );
+        let mut response = structured_proxy::hooks::RouteResponse::new(
+            http::StatusCode::BAD_REQUEST,
+            body.to_string(),
+        );
+        // What every token endpoint answer carries (RFC 6749 §5.1, §5.2).
+        for (name, value) in [
+            (http::header::CONTENT_TYPE, "application/json"),
+            (http::header::CACHE_CONTROL, "no-store"),
+            (http::header::PRAGMA, "no-cache"),
+        ] {
+            response
+                .headers
+                .insert(name, http::HeaderValue::from_static(value));
+        }
+        Some(response)
+    }
 }
 
 /// `description` restricted to the characters RFC 6749 §5.2 allows in

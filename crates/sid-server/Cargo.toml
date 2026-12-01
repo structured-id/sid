@@ -87,7 +87,7 @@ zeroize = { workspace = true }
 # `sync`: the public UI settings stream follows a watch channel.
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 # HTTP form of the annotated RPCs through the embedded transcoder (`http`).
-structured-proxy = { version = "8.1.4", default-features = false, optional = true }
+structured-proxy = { version = "9", default-features = false, optional = true }
 # The installation configuration file and the transcoder's settings.
 serde-saphyr = { workspace = true }
 # The gRPC-Web layer wraps the services the transcoder calls in process, and
@@ -181,7 +181,7 @@ sid-storage = { workspace = true, features = ["storage-sqlite", "test-support"] 
 sid-fed = { workspace = true, features = ["test-support"] }
 # Protocol endpoints are checked through the transcoder that serves them, over
 # the service's own descriptors: the HTTP shape comes from the annotations.
-structured-proxy = { version = "8.1.4", default-features = false }
+structured-proxy = { version = "9", default-features = false }
 prost-reflect = { workspace = true }
 # Every served method is called to check the error contract.
 sid-serve = { workspace = true, features = ["error-contract"] }
