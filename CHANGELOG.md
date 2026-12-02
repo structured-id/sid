@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.69](https://github.com/structured-id/sid/compare/v0.2.68...v0.2.69) - 2026-12-02
+
+### Other
+
+- *(oidc)* select_account and an expired approved operation ([#915](https://github.com/structured-id/sid/pull/915))
+- *(storage)* reset ends and fences old-password sign-ins ([#912](https://github.com/structured-id/sid/pull/912))
+
 ## [0.2.68](https://github.com/structured-id/sid/compare/v0.2.67...v0.2.68) - 2026-12-01
 
 ### Added
