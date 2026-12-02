@@ -93,9 +93,10 @@ impl NotifyServer {
         }
 
         if let Some(ref vapid) = config.vapid {
-            dispatcher.register_channel(
-                Arc::new(WebPushChannel::new(vapid.clone())?) as Arc<dyn NotificationChannel>
-            );
+            dispatcher.register_channel(Arc::new(WebPushChannel::new(
+                vapid.clone(),
+                config.web_push_reach,
+            )?) as Arc<dyn NotificationChannel>);
             info!("Web Push (VAPID) channel registered");
         }
 

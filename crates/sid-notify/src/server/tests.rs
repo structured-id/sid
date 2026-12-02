@@ -71,6 +71,7 @@ fn test_config(api: sid_auth::config::ReceiverConfig) -> NotifyConfig {
         smtp_enabled: true,
         webhook_enabled: true,
         vapid: None,
+        web_push_reach: crate::channels::web_push::PushReach::Public,
         database_url: test_database_url(),
         identity_grpc_address: None,
         api,

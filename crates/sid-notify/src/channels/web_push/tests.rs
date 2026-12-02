@@ -108,7 +108,7 @@ fn encryption_matches_rfc_8291_appendix_a() {
         auth: b64("BTBZMqHH6r4Tts7J_aSIgg"),
     };
     let salt: [u8; 16] = b64("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
-    let target = Target::of(&subscription, true).unwrap();
+    let target = Target::of(&subscription, PushReach::Public, true).unwrap();
     let body = encrypt(
         &target,
         &sender,
@@ -138,6 +138,8 @@ enum Answer {
     Status(u16),
     /// `status` naming no message.
     Bare(u16),
+    /// `status` with this `Location`.
+    Located(u16, &'static str),
     /// No answer: the connection is closed once the request was read.
     Drop,
 }
@@ -187,6 +189,9 @@ async fn push_service_answering(
                 ),
                 Answer::Bare(status) => format!(
                     "HTTP/1.1 {status} Answer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                Answer::Located(status, location) => format!(
+                    "HTTP/1.1 {status} Answer\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 ),
                 Answer::Drop => continue,
             };
@@ -309,14 +314,15 @@ async fn the_push_services_answer_decides_the_outcome() {
 }
 
 /// A recipient without a subscription is not reachable here; a malformed
-/// one, or an endpoint without TLS, is refused before anything is sent.
+/// one, or an endpoint without TLS, is refused before anything is sent,
+/// whatever hosts the installation lets endpoints reach.
 /// Bug prevented: a message encrypted to a key the browser does not hold,
 /// or sent unprotected to a plain-HTTP address.
 #[tokio::test]
 async fn an_unusable_subscription_sends_nothing() {
     provider();
     let (config, _) = vapid();
-    let channel = WebPushChannel::new(config).unwrap();
+    let channel = WebPushChannel::new(config, PushReach::Network).unwrap();
     assert!(matches!(
         channel.deliver(&recipient(None), &message()).await,
         Err(DeliveryError::NotReachable)
@@ -388,27 +394,36 @@ fn mismatched_or_malformed_vapid_keys_are_refused() {
     let (config, _) = vapid();
     let (other, _) = vapid();
     assert!(matches!(
-        WebPushChannel::new(VapidConfig {
-            public_key: other.public_key,
-            ..config.clone()
-        }),
+        WebPushChannel::new(
+            VapidConfig {
+                public_key: other.public_key,
+                ..config.clone()
+            },
+            PushReach::Public
+        ),
         Err(VapidError::PublicKey)
     ));
     assert!(matches!(
-        WebPushChannel::new(VapidConfig {
-            private_key: "not-a-key".into(),
-            ..config.clone()
-        }),
+        WebPushChannel::new(
+            VapidConfig {
+                private_key: "not-a-key".into(),
+                ..config.clone()
+            },
+            PushReach::Public
+        ),
         Err(VapidError::PrivateKey)
     ));
     assert!(matches!(
-        WebPushChannel::new(VapidConfig {
-            subject: "admin@sid.example.com".into(),
-            ..config.clone()
-        }),
+        WebPushChannel::new(
+            VapidConfig {
+                subject: "admin@sid.example.com".into(),
+                ..config.clone()
+            },
+            PushReach::Public
+        ),
         Err(VapidError::Subject)
     ));
-    let channel = WebPushChannel::new(config.clone()).unwrap();
+    let channel = WebPushChannel::new(config.clone(), PushReach::Public).unwrap();
     assert_eq!(channel.public_key(), config.public_key);
     assert_eq!(channel.channel_id(), "web_push");
 }
@@ -418,7 +433,11 @@ fn mismatched_or_malformed_vapid_keys_are_refused() {
 async fn a_configured_channel_is_healthy() {
     provider();
     let (config, _) = vapid();
-    let health = WebPushChannel::new(config).unwrap().health().await.unwrap();
+    let health = WebPushChannel::new(config, PushReach::Public)
+        .unwrap()
+        .health()
+        .await
+        .unwrap();
     assert!(health.healthy);
 }
 
@@ -466,7 +485,7 @@ async fn an_internal_endpoint_is_never_reached() {
     let (config, _) = vapid();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let channel = WebPushChannel::new(config).unwrap();
+    let channel = WebPushChannel::new(config, PushReach::Public).unwrap();
     for endpoint in [
         format!("https://127.0.0.1:{port}/push/abc"),
         "https://169.254.169.254/latest/meta-data".into(),
@@ -485,6 +504,56 @@ async fn an_internal_endpoint_is_never_reached() {
     let accepted =
         tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
     assert!(accepted.is_err(), "an internal endpoint was connected to");
+}
+
+/// An installation running its own push service lets endpoints reach its
+/// network: the same internal endpoint is connected to, over TLS still.
+/// Bug prevented: the hosted service's restriction forbidding every
+/// installation its own push service.
+#[tokio::test]
+async fn a_network_reach_connects_to_the_installations_own_push_service() {
+    provider();
+    let (config, _) = vapid();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let channel = WebPushChannel::new(config, PushReach::Network).unwrap();
+    let (subscription, _, _) = browser(&format!("https://127.0.0.1:{port}/push/abc"));
+    let sending = tokio::spawn(async move {
+        channel
+            .deliver(&recipient(Some(subscription)), &message())
+            .await
+    });
+    let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await;
+    assert!(
+        accepted.is_ok(),
+        "the installation's push service was not reached"
+    );
+    drop(accepted);
+    // The local listener speaks no TLS: the attempt fails, never as a receipt.
+    assert!(sending.await.unwrap().is_err());
+}
+
+/// An empty `Location` names no created message; a relative reference does.
+/// Bug prevented: an empty string stored as the provider's message id.
+#[tokio::test]
+async fn an_empty_location_is_no_receipt() {
+    provider();
+    let (config, _) = vapid();
+    let (endpoint, _received) = push_service_answering(Answer::Located(201, "")).await;
+    let (subscription, _, _) = browser(&endpoint);
+    assert!(matches!(
+        local_channel(config.clone())
+            .deliver(&recipient(Some(subscription)), &message())
+            .await,
+        Err(DeliveryError::Ambiguous(_))
+    ));
+    let (endpoint, _received) = push_service_answering(Answer::Located(201, "/m/2")).await;
+    let (subscription, _, _) = browser(&endpoint);
+    let receipt = local_channel(config)
+        .deliver(&recipient(Some(subscription)), &message())
+        .await
+        .unwrap();
+    assert_eq!(receipt.message_id, "/m/2");
 }
 
 /// Diagnostics name neither the VAPID private key nor the subscription's

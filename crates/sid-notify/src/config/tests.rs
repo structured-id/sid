@@ -31,6 +31,7 @@ fn test_config_struct_defaults() {
         smtp_enabled: true,
         webhook_enabled: true,
         vapid: None,
+        web_push_reach: PushReach::Public,
         database_url: "postgres://sid:sid_dev@localhost:54399/sid".into(),
         identity_grpc_address: None,
         api: test_api(),
@@ -62,6 +63,7 @@ fn test_config_with_vapid() {
             public_key: "BEl62iUYgUivxIkv69yViEuiBIa".into(),
             private_key: "Dt1CLgQlkiaA-tmCkATyKZeoF1".into(),
         }),
+        web_push_reach: PushReach::Public,
         database_url: "postgres://sid:sid_dev@localhost:54399/sid".into(),
         identity_grpc_address: None,
         api: test_api(),
@@ -70,6 +72,19 @@ fn test_config_with_vapid() {
     assert!(config.vapid.is_some());
     let vapid = config.vapid.unwrap();
     assert_eq!(vapid.subject, "mailto:admin@sid.example.com");
+}
+
+/// Push endpoints reach public hosts unless the installation names its own
+/// network; anything else is refused rather than read as either.
+/// Bug prevented: a misspelt setting silently opening the installation's
+/// network to browsers' endpoints.
+#[test]
+fn test_web_push_reach() {
+    assert_eq!(web_push_reach(None).unwrap(), PushReach::Public);
+    assert_eq!(web_push_reach(Some("")).unwrap(), PushReach::Public);
+    assert_eq!(web_push_reach(Some("public")).unwrap(), PushReach::Public);
+    assert_eq!(web_push_reach(Some("network")).unwrap(), PushReach::Network);
+    assert!(web_push_reach(Some("Network")).is_err());
 }
 
 /// This service's facts are owed to every listed receiver but itself;
@@ -112,6 +127,7 @@ fn test_config_disabled_channels() {
         smtp_enabled: false,
         webhook_enabled: false,
         vapid: None,
+        web_push_reach: PushReach::Public,
         database_url: "postgres://sid:sid_dev@localhost:54399/sid".into(),
         identity_grpc_address: None,
         api: test_api(),

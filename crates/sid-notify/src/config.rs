@@ -25,13 +25,16 @@
 //! - `SID_VAPID_SUBJECT` — VAPID subject (mailto: or https:)
 //! - `SID_VAPID_PUBLIC_KEY` — VAPID public key (base64url)
 //! - `SID_VAPID_PRIVATE_KEY` — VAPID private key (base64url)
+//! - `SID_WEB_PUSH_REACH` — `public` (default): push endpoints on public
+//!   hosts only; `network`: also the installation's own network, for a
+//!   push service it runs itself
 
 use std::net::SocketAddr;
 
 use sid_core::models::{RequiredReceiver, WorkRecipient};
 
 use crate::channels::smtp::{EmailAuthMethod, SmtpConfig, SmtpTlsMode};
-use crate::channels::web_push::VapidConfig;
+use crate::channels::web_push::{PushReach, VapidConfig};
 
 /// sid-notify configuration.
 #[derive(Debug, Clone)]
@@ -65,6 +68,10 @@ pub struct NotifyConfig {
 
     /// VAPID configuration for Web Push.
     pub vapid: Option<VapidConfig>,
+
+    /// Which hosts a browser's push endpoint may name: public hosts unless
+    /// the installation runs its own push service on its network.
+    pub web_push_reach: PushReach,
 
     /// PostgreSQL connection URL: delivery jobs, their outcomes and template
     /// customizations live there. Required: without it no delivery can be
@@ -185,6 +192,7 @@ impl NotifyConfig {
             }
             _ => None,
         };
+        let web_push_reach = web_push_reach(std::env::var("SID_WEB_PUSH_REACH").ok().as_deref())?;
 
         let database_url = std::env::var("SID_NOTIFY_DATABASE_URL")
             .ok()
@@ -208,10 +216,23 @@ impl NotifyConfig {
             smtp_enabled,
             webhook_enabled,
             vapid,
+            web_push_reach,
             database_url,
             identity_grpc_address,
             api,
         })
+    }
+}
+
+/// The push endpoints' reach `value` names; unset or empty is public.
+pub fn web_push_reach(value: Option<&str>) -> Result<PushReach, ConfigError> {
+    match value.unwrap_or_default() {
+        "" | "public" => Ok(PushReach::Public),
+        "network" => Ok(PushReach::Network),
+        other => Err(ConfigError::Invalid(
+            "SID_WEB_PUSH_REACH",
+            format!("{other:?} is neither public nor network"),
+        )),
     }
 }
 

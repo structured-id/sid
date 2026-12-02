@@ -88,35 +88,52 @@ const POINT_LEN: usize = 65;
 /// The subscription's authentication secret (RFC 8291 §3.2).
 const AUTH_LEN: usize = 16;
 
+/// Which hosts a subscription's endpoint may name. The endpoint comes from a
+/// browser, so from whoever controls it; the deployment that composes the
+/// channel decides how far it may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushReach {
+    /// Public internet hosts only, as a hosted service receiving anyone's
+    /// subscriptions needs: the installation's own network stays out of
+    /// reach.
+    Public,
+    /// Any host the installation's network reaches, for an installation
+    /// that runs its own push service.
+    Network,
+}
+
 /// Web Push delivery channel using VAPID.
 pub struct WebPushChannel {
     subject: String,
     public_key: String,
     signing: EncodingKey,
     http: reqwest::Client,
-    /// Whether only public TLS endpoints are reached: the endpoint comes from
-    /// a browser, so from whoever controls it. RFC 8030 §8 has the push
-    /// service use TLS; only tests reach a local endpoint without it.
-    public_only: bool,
+    reach: PushReach,
+    /// RFC 8030 §8 has the push service use TLS; only tests reach a local
+    /// endpoint without it.
+    require_tls: bool,
 }
 
 impl WebPushChannel {
-    /// A channel sending with `config`, its keys checked: the private key
-    /// must be a P-256 scalar whose point is the configured public key.
-    /// Endpoints resolve only to public addresses, and redirects are not
+    /// A channel sending with `config` to endpoints within `reach`, its keys
+    /// checked: the private key must be a P-256 scalar whose point is the
+    /// configured public key. Endpoints must use TLS, and redirects are not
     /// followed: a push service answers for itself.
-    pub fn new(config: VapidConfig) -> Result<Self, VapidError> {
-        let http = sid_plugin::http::public_client_builder()
-            .map_err(|e| VapidError::Client(e.to_string()))?;
-        Self::with_client(config, http, true)
+    pub fn new(config: VapidConfig, reach: PushReach) -> Result<Self, VapidError> {
+        let http = match reach {
+            PushReach::Public => sid_plugin::http::public_client_builder(),
+            PushReach::Network => sid_plugin::http::client_builder(),
+        }
+        .map_err(|e| VapidError::Client(e.to_string()))?;
+        Self::with_client(config, http, reach, true)
     }
 
-    /// The channel with `http` as its client builder; `public_only` keeps
-    /// endpoints to public TLS hosts.
+    /// The channel with `http` as its client builder.
     fn with_client(
         config: VapidConfig,
         http: reqwest::ClientBuilder,
-        public_only: bool,
+        reach: PushReach,
+        require_tls: bool,
     ) -> Result<Self, VapidError> {
         if !(config.subject.starts_with("mailto:") || config.subject.starts_with("https:")) {
             return Err(VapidError::Subject);
@@ -146,7 +163,8 @@ impl WebPushChannel {
             public_key: URL_SAFE_NO_PAD.encode(point.as_bytes()),
             signing,
             http,
-            public_only,
+            reach,
+            require_tls,
         })
     }
 
@@ -155,7 +173,7 @@ impl WebPushChannel {
     fn local(config: VapidConfig) -> Result<Self, VapidError> {
         let http =
             sid_plugin::http::client_builder().map_err(|e| VapidError::Client(e.to_string()))?;
-        Self::with_client(config, http, false)
+        Self::with_client(config, http, PushReach::Network, false)
     }
 
     /// The VAPID public key a page subscribes with (`applicationServerKey`).
@@ -197,15 +215,19 @@ struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
-    fn of(subscription: &'a WebPushSubscription, public_only: bool) -> Result<Self, DeliveryError> {
+    fn of(
+        subscription: &'a WebPushSubscription,
+        reach: PushReach,
+        require_tls: bool,
+    ) -> Result<Self, DeliveryError> {
         let invalid = |what: &str| DeliveryError::InvalidRecipient(format!("web push {what}"));
         let endpoint = url::Url::parse(&subscription.endpoint).map_err(|_| invalid("endpoint"))?;
-        if public_only && endpoint.scheme() != "https" {
+        if require_tls && endpoint.scheme() != "https" {
             return Err(invalid("endpoint is not https"));
         }
         // An IP literal skips the public-only resolver: it must itself be a
         // public address, never the installation's own network.
-        if public_only && !sid_plugin::http::public_destination(&endpoint) {
+        if reach == PushReach::Public && !sid_plugin::http::public_destination(&endpoint) {
             return Err(invalid("endpoint is not a public host"));
         }
         // RFC 8291 §3.1 names the uncompressed form in the key derivation.
@@ -309,8 +331,9 @@ fn payload(message: &RenderedMessage) -> Result<Vec<u8>, DeliveryError> {
 /// outcome is unknown. A gone subscription (404, 410), a refused message or
 /// token is permanent; rate limiting and server errors are worth a retry.
 fn classify_status(status: StatusCode, location: Option<&str>) -> Result<String, DeliveryError> {
+    // An empty Location names no message; a relative reference does.
     if status == StatusCode::CREATED
-        && let Some(location) = location
+        && let Some(location) = location.filter(|l| !l.is_empty())
     {
         Ok(location.to_owned())
     } else if status.is_success() {
@@ -369,7 +392,7 @@ impl NotificationChannel for WebPushChannel {
             .web_push
             .as_ref()
             .ok_or(DeliveryError::NotReachable)?;
-        let target = Target::of(subscription, self.public_only)?;
+        let target = Target::of(subscription, self.reach, self.require_tls)?;
         let plaintext = payload(message)?;
         if plaintext.len() > MAX_PLAINTEXT {
             return Err(DeliveryError::Rejected(
