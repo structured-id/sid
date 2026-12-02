@@ -202,7 +202,7 @@ fn owner() -> Recipient {
         profile_id: "org/o-1".into(),
         email: Some("owner@sid.example.com".into()),
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     }

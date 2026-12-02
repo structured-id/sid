@@ -23,14 +23,36 @@ pub struct Recipient {
     /// Phone number in E.164 format (for SMS channel).
     pub phone: Option<String>,
 
-    /// Push subscription endpoint (for Web Push).
-    pub push_endpoint: Option<String>,
+    /// Browser push subscription (for Web Push).
+    pub web_push: Option<WebPushSubscription>,
 
     /// Device token (for FCM/APNs).
     pub device_token: Option<String>,
 
     /// Preferred locale (BCP 47 language tag).
     pub locale: String,
+}
+
+/// A browser's Web Push subscription (W3C Push API `PushSubscription`): where
+/// its push service takes messages and the keys they are encrypted to.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPushSubscription {
+    /// The push service endpoint, an https URL.
+    pub endpoint: String,
+    /// The subscription's P-256 public key, 65 octets uncompressed
+    /// (RFC 8291 §3.1, `p256dh`).
+    pub p256dh: Vec<u8>,
+    /// The subscription's authentication secret, 16 octets (RFC 8291 §3.2).
+    pub auth: Vec<u8>,
+}
+
+/// The endpoint only: the keys are the subscription's secrets.
+impl core::fmt::Debug for WebPushSubscription {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WebPushSubscription")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A rendered message ready for delivery.
@@ -226,7 +248,7 @@ mod tests {
             profile_id: "prof_123".into(),
             email: Some("alice@sid.example.com".into()),
             phone: Some("+15551234567".into()),
-            push_endpoint: None,
+            web_push: None,
             device_token: None,
             locale: "en".into(),
         };

@@ -1,106 +1,402 @@
-use super::*;
-use sid_plugin::notification::NotificationPriority;
+use std::sync::Once;
 
-fn test_config() -> VapidConfig {
-    VapidConfig {
-        subject: "mailto:admin@sid.example.com".into(),
-        public_key: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkOs7O6KZKrCf-LPn1FFe0KlvTKP5eo_1dbGa0MnR4".into(),
-        private_key: "Dt1CLgQlkiaA-tmCkATyKZeoF1-Gtw1-gdEP6pOCqj4".into(),
-    }
+use super::*;
+use jsonwebtoken::{DecodingKey, Validation};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn b64(text: &str) -> Vec<u8> {
+    URL_SAFE_NO_PAD.decode(text).unwrap()
 }
 
-fn test_recipient() -> Recipient {
+static PROVIDER: Once = Once::new();
+
+/// The process's TLS and JWT signature providers, as the binary installs
+/// them.
+fn provider() {
+    crate::test_crypto::install_tls();
+    PROVIDER.call_once(|| sid_crypto::jwt::install_jwt_provider().expect("first installation"));
+}
+
+/// A fresh VAPID key pair, as an operator generates it.
+fn vapid() -> (VapidConfig, SecretKey) {
+    let secret = ephemeral_key().unwrap();
+    let config = VapidConfig {
+        subject: "mailto:admin@sid.example.com".into(),
+        public_key: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
+        private_key: URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+    };
+    (config, secret)
+}
+
+/// A browser's subscription at `endpoint` and the private key it decrypts
+/// with.
+fn browser(endpoint: &str) -> (WebPushSubscription, SecretKey, [u8; 16]) {
+    let key = ephemeral_key().unwrap();
+    let auth = [7u8; 16];
+    let subscription = WebPushSubscription {
+        endpoint: endpoint.into(),
+        p256dh: key.public_key().to_sec1_point(false).as_bytes().to_vec(),
+        auth: auth.to_vec(),
+    };
+    (subscription, key, auth)
+}
+
+fn recipient(subscription: Option<WebPushSubscription>) -> Recipient {
     Recipient {
         profile_id: "prof_123".into(),
         email: None,
         phone: None,
-        push_endpoint: Some("https://fcm.googleapis.com/fcm/send/test-endpoint".into()),
+        web_push: subscription,
         device_token: None,
         locale: "en".into(),
     }
 }
 
-fn test_message() -> RenderedMessage {
+fn message() -> RenderedMessage {
     RenderedMessage {
-        subject: Some("New login".into()),
-        body: "A new login was detected".into(),
-        body_text: None,
-        priority: NotificationPriority::Informational,
-        event_type: "sid.session.created.v1".into(),
+        subject: Some("Security alert".into()),
+        body: "<p>Your profile was opened with its duress PIN</p>".into(),
+        body_text: Some("Your profile was opened with its duress PIN".into()),
+        priority: NotificationPriority::Critical,
+        event_type: "sid.profile.alert.v1".into(),
     }
 }
 
-/// Nothing is sent to the push service, so no receipt may be issued: a
-/// receipt would mark the notification delivered while the browser never
-/// received it.
-#[tokio::test]
-async fn test_web_push_does_not_report_unsent_delivery() {
-    let channel = WebPushChannel::new(test_config());
-    let err = channel
-        .deliver(&test_recipient(), &test_message())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, DeliveryError::NotConfigured), "{err:?}");
+/// What the browser does with a received body (RFC 8291 §3.4, RFC 8188 §2):
+/// the plaintext, or None when it does not decrypt.
+fn decrypt(body: &[u8], key: &SecretKey, auth: &[u8]) -> Option<Vec<u8>> {
+    let salt = &body[..16];
+    let record_size = u32::from_be_bytes(body[16..20].try_into().ok()?);
+    let id_len = usize::from(body[20]);
+    let sender = PublicKey::from_sec1_bytes(&body[21..21 + id_len]).ok()?;
+    let sealed = &body[21 + id_len..];
+    assert_eq!(record_size, RECORD_SIZE);
+    let shared = p256::ecdh::diffie_hellman(key.to_nonzero_scalar(), sender.as_affine());
+    let mut info = b"WebPush: info\0".to_vec();
+    info.extend_from_slice(key.public_key().to_sec1_point(false).as_bytes());
+    info.extend_from_slice(&body[21..21 + id_len]);
+    let mut ikm = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(auth), shared.raw_secret_bytes())
+        .expand(&info, &mut ikm)
+        .ok()?;
+    let prk = Hkdf::<Sha256>::new(Some(salt), &ikm);
+    let mut cek = [0u8; 16];
+    prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+        .ok()?;
+    let mut nonce = [0u8; 12];
+    prk.expand(b"Content-Encoding: nonce\0", &mut nonce).ok()?;
+    let mut record = Aes128Gcm::new((&cek).into())
+        .decrypt(&Nonce::from(nonce), sealed)
+        .ok()?;
+    assert_eq!(record.pop(), Some(0x02), "the last record's delimiter");
+    Some(record)
 }
 
-#[tokio::test]
-async fn test_web_push_no_endpoint() {
-    let channel = WebPushChannel::new(test_config());
-    let recipient = Recipient {
-        push_endpoint: None,
-        ..test_recipient()
-    };
-
-    let err = channel
-        .deliver(&recipient, &test_message())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, DeliveryError::NotReachable));
-}
-
-#[tokio::test]
-async fn test_web_push_empty_endpoint() {
-    let channel = WebPushChannel::new(test_config());
-    let recipient = Recipient {
-        push_endpoint: Some(String::new()),
-        ..test_recipient()
-    };
-
-    let err = channel
-        .deliver(&recipient, &test_message())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, DeliveryError::InvalidRecipient(_)));
-}
-
-/// A channel that cannot deliver does not report itself healthy, even with
-/// VAPID keys configured.
-#[tokio::test]
-async fn test_web_push_health_reports_unavailable_delivery() {
-    let channel = WebPushChannel::new(test_config());
-    let health = channel.health().await.unwrap();
-    assert!(!health.healthy);
-}
-
-#[tokio::test]
-async fn test_web_push_health_not_configured() {
-    let channel = WebPushChannel::new(VapidConfig {
-        subject: String::new(),
-        public_key: String::new(),
-        private_key: String::new(),
-    });
-    let health = channel.health().await.unwrap();
-    assert!(!health.healthy);
-}
-
+/// The encryption reproduces RFC 8291 Appendix A octet for octet: the same
+/// keys, secret and salt give the same header and ciphertext.
+/// Bug prevented: a message the browser cannot decrypt because a label, a
+/// key order or the delimiter differs from the standard.
 #[test]
-fn test_web_push_channel_id() {
-    let channel = WebPushChannel::new(test_config());
+fn encryption_matches_rfc_8291_appendix_a() {
+    let sender =
+        SecretKey::from_slice(&b64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")).unwrap();
+    let subscription = WebPushSubscription {
+        endpoint: "https://push.sid.example.com/s".into(),
+        p256dh: b64(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        ),
+        auth: b64("BTBZMqHH6r4Tts7J_aSIgg"),
+    };
+    let salt: [u8; 16] = b64("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
+    let target = Target::of(&subscription, true).unwrap();
+    let body = encrypt(
+        &target,
+        &sender,
+        &salt,
+        b"When I grow up, I want to be a watermelon",
+    )
+    .unwrap();
+    let mut expected = b64(
+        "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+    );
+    expected.extend(b64(
+        "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ",
+    ));
+    assert_eq!(body, expected);
+}
+
+/// What a local push endpoint received for one message.
+struct Received {
+    head: String,
+    body: Vec<u8>,
+}
+
+/// A local push endpoint answering every request with `status`; the
+/// requests it got arrive on the returned channel.
+async fn push_service(status: u16) -> (String, tokio::sync::mpsc::UnboundedReceiver<Received>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head, length) = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8(data[..end].to_vec()).unwrap();
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    data.drain(..end + 4);
+                    break (head, length);
+                }
+            };
+            while data.len() < length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                data.extend_from_slice(&chunk[..n]);
+            }
+            sent.send(Received { head, body: data }).unwrap();
+            let answer = format!(
+                "HTTP/1.1 {status} Answer\r\nLocation: https://push.sid.example.com/m/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    (format!("http://{address}/push/abc"), received)
+}
+
+/// The channel reaching a local endpoint without TLS, as only a test may.
+fn local_channel(config: VapidConfig) -> WebPushChannel {
+    WebPushChannel {
+        require_https: false,
+        ..WebPushChannel::new(config).unwrap()
+    }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// A message reaches the push service encrypted to the subscription: only
+/// its private key and secret decrypt it to the shown title and body; the
+/// VAPID token verifies against the configured key for this endpoint's
+/// origin and names the subject; the push service's location is the
+/// receipt. A receipt is the provider's, not the browser's.
+/// Bug prevented: a message sent in the clear or to the wrong audience, or a
+/// receipt issued with nothing sent.
+#[tokio::test]
+async fn a_message_reaches_the_push_service_encrypted_to_the_subscription() {
+    provider();
+    let (config, vapid_key) = vapid();
+    let (endpoint, mut received) = push_service(201).await;
+    let (subscription, key, auth) = browser(&endpoint);
+    let channel = local_channel(config.clone());
+
+    let receipt = channel
+        .deliver(&recipient(Some(subscription)), &message())
+        .await
+        .unwrap();
+    assert_eq!(receipt.message_id, "https://push.sid.example.com/m/1");
+    assert_eq!(receipt.channel, "web_push");
+
+    let got = received.recv().await.unwrap();
+    assert_eq!(header(&got.head, "content-encoding"), Some("aes128gcm"));
+    assert_eq!(header(&got.head, "ttl"), Some("86400"));
+    assert_eq!(header(&got.head, "urgency"), Some("high"));
+    let plaintext = decrypt(&got.body, &key, &auth).expect("decrypts with the subscription's key");
+    let shown: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(
+        shown,
+        serde_json::json!({
+            "title": "Security alert",
+            "body": "Your profile was opened with its duress PIN",
+        })
+    );
+    // Another browser's key does not decrypt it.
+    let (_, stranger, _) = browser(&endpoint);
+    assert!(decrypt(&got.body, &stranger, &auth).is_none());
+
+    let authorization = header(&got.head, "authorization").unwrap();
+    let rest = authorization.strip_prefix("vapid t=").unwrap();
+    let (token, k) = rest.split_once(", k=").unwrap();
+    assert_eq!(k, config.public_key);
+    let point = vapid_key.public_key().to_sec1_point(false);
+    let decoding = DecodingKey::from_ec_components(
+        &URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+        &URL_SAFE_NO_PAD.encode(point.y().unwrap()),
+    )
+    .unwrap();
+    let origin = url::Url::parse(&endpoint)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let mut validation = Validation::new(Algorithm::ES256);
+    validation.set_audience(&[origin]);
+    validation.set_required_spec_claims(&["exp", "aud", "sub"]);
+    let claims = jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &validation)
+        .expect("the VAPID token verifies for the endpoint's origin")
+        .claims;
+    assert_eq!(claims["sub"], "mailto:admin@sid.example.com");
+    let lifetime = claims["exp"].as_i64().unwrap() - Timestamp::now().as_second();
+    assert!(
+        lifetime > 0 && lifetime <= 24 * 3600,
+        "RFC 8292 §2: at most a day"
+    );
+}
+
+/// The push service's answers map onto the delivery outcomes: a gone
+/// subscription and a refused message are permanent, rate limiting is
+/// told, a server error is worth a retry.
+/// Bug prevented: retrying a subscription the push service dropped, or
+/// giving up on one that was only busy.
+#[tokio::test]
+async fn the_push_services_answer_decides_the_outcome() {
+    provider();
+    let (config, _) = vapid();
+    for (status, outcome) in [
+        (410, "rejected"),
+        (404, "rejected"),
+        (413, "rejected"),
+        (429, "rate limited"),
+        (500, "failed"),
+        (503, "failed"),
+    ] {
+        let (endpoint, _received) = push_service(status).await;
+        let (subscription, _, _) = browser(&endpoint);
+        let err = local_channel(config.clone())
+            .deliver(&recipient(Some(subscription)), &message())
+            .await
+            .unwrap_err();
+        let got = match err {
+            DeliveryError::Rejected(_) => "rejected",
+            DeliveryError::RateLimited => "rate limited",
+            DeliveryError::Failed(_) => "failed",
+            other => panic!("{status}: {other:?}"),
+        };
+        assert_eq!(got, outcome, "{status}");
+    }
+}
+
+/// A recipient without a subscription is not reachable here; a malformed
+/// one, or an endpoint without TLS, is refused before anything is sent.
+/// Bug prevented: a message encrypted to a key the browser does not hold,
+/// or sent unprotected to a plain-HTTP address.
+#[tokio::test]
+async fn an_unusable_subscription_sends_nothing() {
+    provider();
+    let (config, _) = vapid();
+    let channel = WebPushChannel::new(config).unwrap();
+    assert!(matches!(
+        channel.deliver(&recipient(None), &message()).await,
+        Err(DeliveryError::NotReachable)
+    ));
+    let (good, _, _) = browser("https://push.sid.example.com/s/1");
+    for bad in [
+        WebPushSubscription {
+            endpoint: "http://push.sid.example.com/s/1".into(),
+            ..good.clone()
+        },
+        WebPushSubscription {
+            endpoint: "not a url".into(),
+            ..good.clone()
+        },
+        WebPushSubscription {
+            p256dh: good.p256dh[..33].to_vec(),
+            ..good.clone()
+        },
+        WebPushSubscription {
+            p256dh: vec![4; 65],
+            ..good.clone()
+        },
+        WebPushSubscription {
+            auth: vec![1; 8],
+            ..good.clone()
+        },
+    ] {
+        assert!(
+            matches!(
+                channel
+                    .deliver(&recipient(Some(bad.clone())), &message())
+                    .await,
+                Err(DeliveryError::InvalidRecipient(_))
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A message longer than one record is refused, never cut.
+/// Bug prevented: an alert shown truncated, or a request the push service
+/// rejects after the channel counted it sent.
+#[tokio::test]
+async fn a_message_longer_than_one_record_is_refused() {
+    provider();
+    let (config, _) = vapid();
+    let (endpoint, mut received) = push_service(201).await;
+    let (subscription, _, _) = browser(&endpoint);
+    let long = RenderedMessage {
+        body_text: Some("x".repeat(MAX_PLAINTEXT)),
+        ..message()
+    };
+    assert!(matches!(
+        local_channel(config)
+            .deliver(&recipient(Some(subscription)), &long)
+            .await,
+        Err(DeliveryError::Rejected(_))
+    ));
+    assert!(received.try_recv().is_err(), "nothing was sent");
+}
+
+/// Keys that cannot sign for the configured public key, a malformed key or
+/// a subject that is no contact URI are refused when the channel is built.
+/// Bug prevented: browsers subscribed with one public key while tokens are
+/// signed with another, every message then refused by the push service.
+#[test]
+fn mismatched_or_malformed_vapid_keys_are_refused() {
+    provider();
+    let (config, _) = vapid();
+    let (other, _) = vapid();
+    assert!(matches!(
+        WebPushChannel::new(VapidConfig {
+            public_key: other.public_key,
+            ..config.clone()
+        }),
+        Err(VapidError::PublicKey)
+    ));
+    assert!(matches!(
+        WebPushChannel::new(VapidConfig {
+            private_key: "not-a-key".into(),
+            ..config.clone()
+        }),
+        Err(VapidError::PrivateKey)
+    ));
+    assert!(matches!(
+        WebPushChannel::new(VapidConfig {
+            subject: "admin@sid.example.com".into(),
+            ..config.clone()
+        }),
+        Err(VapidError::Subject)
+    ));
+    let channel = WebPushChannel::new(config.clone()).unwrap();
+    assert_eq!(channel.public_key(), config.public_key);
     assert_eq!(channel.channel_id(), "web_push");
 }
 
-#[test]
-fn test_web_push_public_key() {
-    let channel = WebPushChannel::new(test_config());
-    assert!(!channel.public_key().is_empty());
+/// A built channel has usable keys and reports itself healthy.
+#[tokio::test]
+async fn a_configured_channel_is_healthy() {
+    provider();
+    let (config, _) = vapid();
+    let health = WebPushChannel::new(config).unwrap().health().await.unwrap();
+    assert!(health.healthy);
 }

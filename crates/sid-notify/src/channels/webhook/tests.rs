@@ -17,7 +17,7 @@ fn test_recipient() -> Recipient {
         profile_id: "prof_123".into(),
         email: None,
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     }

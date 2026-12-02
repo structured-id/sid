@@ -144,7 +144,7 @@ impl RecipientSource for Fixed {
             profile_id: event.id.clone(),
             email: Some("bench@sid.example.com".into()),
             phone: None,
-            push_endpoint: None,
+            web_push: None,
             device_token: None,
             locale: "en".into(),
         })

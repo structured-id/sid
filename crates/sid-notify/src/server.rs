@@ -94,11 +94,9 @@ impl NotifyServer {
 
         if let Some(ref vapid) = config.vapid {
             dispatcher.register_channel(
-                Arc::new(WebPushChannel::new(vapid.clone())) as Arc<dyn NotificationChannel>
+                Arc::new(WebPushChannel::new(vapid.clone())?) as Arc<dyn NotificationChannel>
             );
-            warn!(
-                "Web Push (VAPID) channel registered, but delivery is unavailable: recipients carry no subscription keys"
-            );
+            info!("Web Push (VAPID) channel registered");
         }
 
         // Delivery jobs and template customizations live in this service's database.
@@ -850,6 +848,14 @@ impl sid_proto::sid::v1::admin::notification_template_service_server::Notificati
             return Err(not_configured(channel_id));
         }
 
+        // A push message is encrypted to a browser's subscription keys
+        // (RFC 8291 §3), which no address names.
+        if channel == Channel::Push {
+            return Err(invalid_field(
+                "channel",
+                "a Web Push test needs a browser subscription, not an address",
+            ));
+        }
         // The named recipient, or the caller's own address.
         let (profile_id, address) = if req.recipient.is_empty() {
             self.own_address(authorization.as_ref(), channel).await?
@@ -860,7 +866,7 @@ impl sid_proto::sid::v1::admin::notification_template_service_server::Notificati
             profile_id,
             email: (channel == Channel::Email).then(|| address.clone()),
             phone: (channel == Channel::Sms).then(|| address.clone()),
-            push_endpoint: (channel == Channel::Push).then_some(address),
+            web_push: None,
             device_token: None,
             locale: locale.to_string(),
         };
