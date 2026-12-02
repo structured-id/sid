@@ -126,3 +126,83 @@ async fn https_uses_the_host_aws_lc_provider() {
 async fn https_uses_the_host_rustcrypto_provider() {
     https_with(sid_crypto::tls::rustcrypto::provider()).await;
 }
+
+/// Only addresses that can be internet hosts count as public: the
+/// installation's own, private, shared, link-local, multicast and reserved
+/// space does not, in IPv4, IPv6 and IPv4-mapped IPv6 form.
+/// Bug prevented: an untrusted address reaching a service inside the
+/// installation's network.
+#[test]
+fn only_internet_hosts_are_public_addresses() {
+    for internal in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "198.18.0.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "192.0.2.1",
+        "::",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(
+            !is_public_address(internal.parse().unwrap()),
+            "{internal} is not public"
+        );
+    }
+    for public in [
+        "8.8.8.8",
+        "142.250.74.46",
+        "2606:4700::1111",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(is_public_address(public.parse().unwrap()), "{public}");
+    }
+}
+
+/// An IP literal in a URL must itself be public; a name is left to the
+/// resolver.
+/// Bug prevented: `https://169.254.169.254/` reaching a metadata service
+/// past a resolver that never sees it.
+#[test]
+fn a_literal_destination_must_be_public() {
+    let url = |s: &str| url::Url::parse(s).unwrap();
+    assert!(!public_destination(&url("https://169.254.169.254/latest")));
+    assert!(!public_destination(&url("https://[::1]:8443/push")));
+    assert!(public_destination(&url("https://8.8.8.8/push")));
+    assert!(public_destination(&url(
+        "https://fcm.googleapis.com/fcm/send/x"
+    )));
+}
+
+/// A name resolving only to an internal address is refused before any
+/// connection: the local server never sees a request.
+/// Bug prevented: a push endpoint naming an internal host by a DNS name.
+#[tokio::test]
+async fn a_name_resolving_inside_is_never_connected() {
+    sid_crypto::tls::aws_lc::provider()
+        .install_default()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = public_client_builder().unwrap().build().unwrap();
+    let error = client
+        .get(format!("http://localhost:{port}/"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_connect(), "{error:?}");
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "the internal host was connected to");
+}

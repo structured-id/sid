@@ -46,11 +46,15 @@ pub struct WebPushSubscription {
     pub auth: Vec<u8>,
 }
 
-/// The endpoint only: the keys are the subscription's secrets.
+/// The push service's origin only: the endpoint's path is the subscription's
+/// capability, and the keys are its secrets.
 impl core::fmt::Debug for WebPushSubscription {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let origin = url::Url::parse(&self.endpoint)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| "<invalid>".into());
         f.debug_struct("WebPushSubscription")
-            .field("endpoint", &self.endpoint)
+            .field("origin", &origin)
             .finish_non_exhaustive()
     }
 }

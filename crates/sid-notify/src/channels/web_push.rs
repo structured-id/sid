@@ -29,7 +29,7 @@ use sid_plugin::notification::{
 use zeroize::Zeroizing;
 
 /// VAPID configuration for Web Push.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VapidConfig {
     /// VAPID subject: a `mailto:` or `https:` contact (RFC 8292 §2.1).
     pub subject: String,
@@ -37,6 +37,16 @@ pub struct VapidConfig {
     pub public_key: String,
     /// VAPID private key: the P-256 scalar, base64url.
     pub private_key: String,
+}
+
+/// The subject and public key only: the private key signs every token.
+impl core::fmt::Debug for VapidConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VapidConfig")
+            .field("subject", &self.subject)
+            .field("public_key", &self.public_key)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why VAPID keys cannot be used.
@@ -84,16 +94,30 @@ pub struct WebPushChannel {
     public_key: String,
     signing: EncodingKey,
     http: reqwest::Client,
-    /// RFC 8030 §8 has the push service use TLS; tests reach a local
-    /// endpoint without it.
-    require_https: bool,
+    /// Whether only public TLS endpoints are reached: the endpoint comes from
+    /// a browser, so from whoever controls it. RFC 8030 §8 has the push
+    /// service use TLS; only tests reach a local endpoint without it.
+    public_only: bool,
 }
 
 impl WebPushChannel {
     /// A channel sending with `config`, its keys checked: the private key
     /// must be a P-256 scalar whose point is the configured public key.
-    /// Redirects are not followed: a push service answers for itself.
+    /// Endpoints resolve only to public addresses, and redirects are not
+    /// followed: a push service answers for itself.
     pub fn new(config: VapidConfig) -> Result<Self, VapidError> {
+        let http = sid_plugin::http::public_client_builder()
+            .map_err(|e| VapidError::Client(e.to_string()))?;
+        Self::with_client(config, http, true)
+    }
+
+    /// The channel with `http` as its client builder; `public_only` keeps
+    /// endpoints to public TLS hosts.
+    fn with_client(
+        config: VapidConfig,
+        http: reqwest::ClientBuilder,
+        public_only: bool,
+    ) -> Result<Self, VapidError> {
         if !(config.subject.starts_with("mailto:") || config.subject.starts_with("https:")) {
             return Err(VapidError::Subject);
         }
@@ -112,8 +136,7 @@ impl WebPushChannel {
         }
         let der = secret.to_pkcs8_der().map_err(|_| VapidError::PrivateKey)?;
         let signing = EncodingKey::from_ec_der(der.as_bytes());
-        let http = sid_plugin::http::client_builder()
-            .map_err(|e| VapidError::Client(e.to_string()))?
+        let http = http
             .timeout(DELIVERY_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -123,8 +146,16 @@ impl WebPushChannel {
             public_key: URL_SAFE_NO_PAD.encode(point.as_bytes()),
             signing,
             http,
-            require_https: true,
+            public_only,
         })
+    }
+
+    /// A channel reaching a local endpoint without TLS, as only a test may.
+    #[cfg(test)]
+    fn local(config: VapidConfig) -> Result<Self, VapidError> {
+        let http =
+            sid_plugin::http::client_builder().map_err(|e| VapidError::Client(e.to_string()))?;
+        Self::with_client(config, http, false)
     }
 
     /// The VAPID public key a page subscribes with (`applicationServerKey`).
@@ -166,14 +197,16 @@ struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
-    fn of(
-        subscription: &'a WebPushSubscription,
-        require_https: bool,
-    ) -> Result<Self, DeliveryError> {
+    fn of(subscription: &'a WebPushSubscription, public_only: bool) -> Result<Self, DeliveryError> {
         let invalid = |what: &str| DeliveryError::InvalidRecipient(format!("web push {what}"));
         let endpoint = url::Url::parse(&subscription.endpoint).map_err(|_| invalid("endpoint"))?;
-        if require_https && endpoint.scheme() != "https" {
+        if public_only && endpoint.scheme() != "https" {
             return Err(invalid("endpoint is not https"));
+        }
+        // An IP literal skips the public-only resolver: it must itself be a
+        // public address, never the installation's own network.
+        if public_only && !sid_plugin::http::public_destination(&endpoint) {
+            return Err(invalid("endpoint is not a public host"));
         }
         // RFC 8291 §3.1 names the uncompressed form in the key derivation.
         if subscription.p256dh.len() != POINT_LEN {
@@ -271,11 +304,19 @@ fn payload(message: &RenderedMessage) -> Result<Vec<u8>, DeliveryError> {
 }
 
 /// Maps the push service's answer onto the delivery outcome (RFC 8030 §5,
-/// RFC 8292 §4.2): a gone subscription (404, 410), a refused message or
+/// RFC 8292 §4.2): `201 Created` with the message's `Location` is the
+/// provider's receipt; another success names no accepted message, so the
+/// outcome is unknown. A gone subscription (404, 410), a refused message or
 /// token is permanent; rate limiting and server errors are worth a retry.
-fn classify_status(status: StatusCode) -> Result<(), DeliveryError> {
-    if status.is_success() {
-        Ok(())
+fn classify_status(status: StatusCode, location: Option<&str>) -> Result<String, DeliveryError> {
+    if status == StatusCode::CREATED
+        && let Some(location) = location
+    {
+        Ok(location.to_owned())
+    } else if status.is_success() {
+        Err(DeliveryError::Ambiguous(format!(
+            "push service answered {status} without a message receipt"
+        )))
     } else if status == StatusCode::TOO_MANY_REQUESTS {
         Err(DeliveryError::RateLimited)
     } else if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
@@ -286,6 +327,30 @@ fn classify_status(status: StatusCode) -> Result<(), DeliveryError> {
         Err(DeliveryError::Rejected(format!(
             "push service answered {status}"
         )))
+    }
+}
+
+/// The outcome of a request that got no answer. Its text leaves out the
+/// endpoint, a capability URL of the subscription.
+fn send_failure(error: reqwest::Error) -> DeliveryError {
+    let error = error.without_url();
+    let mut source: Option<&dyn std::error::Error> = Some(&error);
+    while let Some(cause) = source {
+        // The endpoint names no public host: sending again cannot help.
+        if cause.is::<sid_plugin::http::NoPublicAddress>() {
+            return DeliveryError::InvalidRecipient(
+                "web push endpoint is not a public host".into(),
+            );
+        }
+        source = cause.source();
+    }
+    // Only a request that never left (no connection, not built) is known
+    // not to have reached the push service; once it may have left, a lost
+    // answer leaves the outcome unknown.
+    if error.is_connect() || error.is_builder() {
+        DeliveryError::Failed(error.to_string())
+    } else {
+        DeliveryError::Ambiguous(error.to_string())
     }
 }
 
@@ -304,7 +369,7 @@ impl NotificationChannel for WebPushChannel {
             .web_push
             .as_ref()
             .ok_or(DeliveryError::NotReachable)?;
-        let target = Target::of(subscription, self.require_https)?;
+        let target = Target::of(subscription, self.public_only)?;
         let plaintext = payload(message)?;
         if plaintext.len() > MAX_PLAINTEXT {
             return Err(DeliveryError::Rejected(
@@ -333,22 +398,14 @@ impl NotificationChannel for WebPushChannel {
             .body(body)
             .send()
             .await
-            .map_err(|e| {
-                // A timeout once the request left means the push service may
-                // have accepted it; anything earlier never reached it.
-                if e.is_timeout() && !e.is_connect() {
-                    DeliveryError::Ambiguous(e.to_string())
-                } else {
-                    DeliveryError::Failed(e.to_string())
-                }
-            })?;
-        classify_status(response.status())?;
-        // RFC 8030 §5: the push service names the message it accepted.
-        let message_id = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
+            .map_err(send_failure)?;
+        let message_id = classify_status(
+            response.status(),
+            response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+        )?;
         Ok(DeliveryReceipt {
             message_id,
             channel: "web_push".into(),

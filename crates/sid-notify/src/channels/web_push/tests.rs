@@ -131,9 +131,27 @@ struct Received {
     body: Vec<u8>,
 }
 
-/// A local push endpoint answering every request with `status`; the
-/// requests it got arrive on the returned channel.
+/// How a local push endpoint answers each request.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// `status` with the message's `Location`.
+    Status(u16),
+    /// `status` naming no message.
+    Bare(u16),
+    /// No answer: the connection is closed once the request was read.
+    Drop,
+}
+
+/// A local push endpoint answering every request with `status` and the
+/// message's `Location`; the requests it got arrive on the returned channel.
 async fn push_service(status: u16) -> (String, tokio::sync::mpsc::UnboundedReceiver<Received>) {
+    push_service_answering(Answer::Status(status)).await
+}
+
+/// A local push endpoint answering every request as `answer` says.
+async fn push_service_answering(
+    answer: Answer,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<Received>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (sent, received) = tokio::sync::mpsc::unbounded_channel();
@@ -163,10 +181,16 @@ async fn push_service(status: u16) -> (String, tokio::sync::mpsc::UnboundedRecei
                 data.extend_from_slice(&chunk[..n]);
             }
             sent.send(Received { head, body: data }).unwrap();
-            let answer = format!(
-                "HTTP/1.1 {status} Answer\r\nLocation: https://push.sid.example.com/m/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            socket.write_all(answer.as_bytes()).await.unwrap();
+            let reply = match answer {
+                Answer::Status(status) => format!(
+                    "HTTP/1.1 {status} Answer\r\nLocation: https://push.sid.example.com/m/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                Answer::Bare(status) => format!(
+                    "HTTP/1.1 {status} Answer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                Answer::Drop => continue,
+            };
+            socket.write_all(reply.as_bytes()).await.unwrap();
         }
     });
     (format!("http://{address}/push/abc"), received)
@@ -174,10 +198,7 @@ async fn push_service(status: u16) -> (String, tokio::sync::mpsc::UnboundedRecei
 
 /// The channel reaching a local endpoint without TLS, as only a test may.
 fn local_channel(config: VapidConfig) -> WebPushChannel {
-    WebPushChannel {
-        require_https: false,
-        ..WebPushChannel::new(config).unwrap()
-    }
+    WebPushChannel::local(config).unwrap()
 }
 
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
@@ -399,4 +420,92 @@ async fn a_configured_channel_is_healthy() {
     let (config, _) = vapid();
     let health = WebPushChannel::new(config).unwrap().health().await.unwrap();
     assert!(health.healthy);
+}
+
+/// Only `201 Created` with the message's `Location` is a receipt (RFC 8030
+/// §5); a success naming no message, or a connection lost once the request
+/// was sent, leaves the outcome unknown. No local identifier stands in for
+/// the provider's.
+/// Bug prevented: a message counted as accepted by the push service on an
+/// answer that does not say so, or a lost answer counted as never sent.
+#[tokio::test]
+async fn only_a_created_message_is_a_receipt() {
+    provider();
+    let (config, _) = vapid();
+    for answer in [
+        Answer::Bare(201),
+        Answer::Bare(200),
+        Answer::Status(202),
+        Answer::Drop,
+    ] {
+        let (endpoint, mut received) = push_service_answering(answer).await;
+        let (subscription, _, _) = browser(&endpoint);
+        let err = local_channel(config.clone())
+            .deliver(&recipient(Some(subscription)), &message())
+            .await
+            .unwrap_err();
+        assert!(received.try_recv().is_ok(), "the request was sent");
+        match err {
+            DeliveryError::Ambiguous(text) => {
+                // The endpoint is the subscription's capability URL.
+                assert!(!text.contains("/push/abc"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// An endpoint on the installation's own network is refused before any
+/// connection, by literal address or by a name resolving there: the
+/// subscription comes from a browser, so from anyone.
+/// Bug prevented: a subscription making the notifier post to an internal
+/// service of the installation.
+#[tokio::test]
+async fn an_internal_endpoint_is_never_reached() {
+    provider();
+    let (config, _) = vapid();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let channel = WebPushChannel::new(config).unwrap();
+    for endpoint in [
+        format!("https://127.0.0.1:{port}/push/abc"),
+        "https://169.254.169.254/latest/meta-data".into(),
+        format!("https://localhost:{port}/push/abc"),
+    ] {
+        let (subscription, _, _) = browser(&endpoint);
+        let err = channel
+            .deliver(&recipient(Some(subscription)), &message())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DeliveryError::InvalidRecipient(_)),
+            "{endpoint}: {err:?}"
+        );
+    }
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "an internal endpoint was connected to");
+}
+
+/// Diagnostics name neither the VAPID private key nor the subscription's
+/// capability URL or keys.
+/// Bug prevented: the signing key or a usable subscription written to logs
+/// through a debug print.
+#[test]
+fn diagnostics_name_no_secret() {
+    let (config, _) = vapid();
+    let printed = format!("{config:?}");
+    assert!(!printed.contains(&config.private_key), "{printed}");
+    assert!(printed.contains(&config.public_key));
+    let (subscription, _, _) = browser("https://push.sid.example.com/push/secret-path");
+    let printed = format!("{subscription:?}");
+    assert!(!printed.contains("secret-path"), "{printed}");
+    assert!(
+        printed.contains("https://push.sid.example.com"),
+        "{printed}"
+    );
+    assert!(
+        !printed.contains("p256dh") && !printed.contains("auth"),
+        "{printed}"
+    );
 }

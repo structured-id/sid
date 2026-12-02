@@ -905,38 +905,11 @@ impl FireholProvider {
     }
 }
 
-/// Whether `ip` can be a host on the public internet. Threat lists such as
-/// FireHOL level1 also carry the bogon ranges (private, loopback, CGNAT, link
-/// local, unspecified, reserved): a client there is on the operator's own
-/// network, not on a threat list, and is never denied for such an entry.
-fn is_public_address(ip: IpAddr) -> bool {
-    fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
-        let [a, b, ..] = v4.octets();
-        !(v4.is_unspecified()
-            || v4.is_loopback()
-            || v4.is_private()
-            || v4.is_link_local()
-            || v4.is_broadcast()
-            || v4.is_documentation()
-            // Shared address space of carrier-grade NAT (100.64.0.0/10, RFC 6598).
-            || (a == 100 && (b & 0xC0) == 64)
-            // Benchmarking (198.18.0.0/15, RFC 2544) and reserved (240.0.0.0/4).
-            || (a == 198 && (b & 0xFE) == 18)
-            || a >= 240)
-    }
-    match ip {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public_v4(v4),
-            None => {
-                !(v6.is_unspecified()
-                    || v6.is_loopback()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local())
-            }
-        },
-    }
-}
+// Threat lists such as FireHOL level1 also carry the bogon ranges (private,
+// loopback, CGNAT, link local, unspecified, reserved): a client there is on the
+// operator's own network, not on a threat list, and is never denied for such
+// an entry.
+use sid_plugin::http::is_public_address;
 
 #[async_trait]
 impl IpIntelligenceProvider for FireholProvider {
