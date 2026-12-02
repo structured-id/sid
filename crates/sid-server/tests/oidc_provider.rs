@@ -3668,6 +3668,90 @@ async fn the_continuation_keeps_the_requested_assurance() {
     assert!(!location.contains("code="), "{location}");
 }
 
+/// An approved operation that expired before the browser returned issues no
+/// code: the reviewing session's cookie is still valid and the continuation
+/// is the operation's own, yet the issuer answers the continuation without a
+/// code once the operation's own deadline has passed.
+/// Bug prevented: an approval completing a request whose operation already
+/// lapsed, as long as the browser's session lives on.
+#[tokio::test]
+async fn an_approved_operation_that_expired_issues_no_code() {
+    let browser = browser_reviewing(LOGIN_URL).await;
+    let got = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let (admitted, _) = consent_redirect(&browser, &got);
+    let storage = &browser.user.svc.storage;
+    let kept = storage
+        .authorization_operation(admitted)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let issuer = browser.authorize.trim_end_matches("/oauth2/authorize");
+    let location = |response: &reqwest::Response| {
+        response
+            .headers()
+            .get("location")
+            .map(|l| l.to_str().unwrap().to_owned())
+            .unwrap_or_default()
+    };
+
+    // Control: the same copy, still live when the browser returns, issues a
+    // code, so the refusal below is the deadline's alone.
+    let live = sid_core::models::AuthorizationOperation {
+        id: sid_core::models::AuthorizationOperationId::generate(),
+        ..kept.clone()
+    };
+    storage
+        .create_authorization_operation(
+            &live,
+            sid_core::models::AuditEntry::system("test", "operation").into(),
+        )
+        .await
+        .unwrap();
+    decide(
+        &browser,
+        live.id,
+        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+    )
+    .await;
+    let continued =
+        sid::oauth::authorization::operation_continuation(issuer, "test-client", live.id).unwrap();
+    let issued = location(&browser.get(continued.as_str()).await);
+    assert!(issued.contains("code="), "{issued}");
+
+    // The same operation with a deadline that passes before the return.
+    let lapsing = sid_core::models::AuthorizationOperation {
+        id: sid_core::models::AuthorizationOperationId::generate(),
+        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2),
+        ..kept
+    };
+    storage
+        .create_authorization_operation(
+            &lapsing,
+            sid_core::models::AuditEntry::system("test", "operation").into(),
+        )
+        .await
+        .unwrap();
+    decide(
+        &browser,
+        lapsing.id,
+        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+    let continuation =
+        sid::oauth::authorization::operation_continuation(issuer, "test-client", lapsing.id)
+            .unwrap();
+    let answered = location(&browser.get(continuation.as_str()).await);
+    assert!(!answered.contains("code="), "{answered}");
+}
+
 /// The consent page reads its context by the continuation it was sent with,
 /// as the sign-in page does by its own: the issuer confirms the operation it
 /// holds for that client and names itself and the client, before and after
