@@ -857,6 +857,7 @@ async fn test_notify_server_init() {
         smtp_enabled: true,
         webhook_enabled: false,
         vapid: None,
+        web_push_reach: sid_notify::channels::web_push::PushReach::Public,
         database_url: database_url(),
         identity_grpc_address: None,
         api: issuer.receiver_config(

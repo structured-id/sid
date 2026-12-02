@@ -6,7 +6,7 @@ fn test_recipient() -> Recipient {
         profile_id: "prof_123".into(),
         email: Some("alice@sid.example.com".into()),
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     }
@@ -129,7 +129,7 @@ async fn test_smtp_deliver_no_email() {
         profile_id: "prof_123".into(),
         email: None,
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     };
@@ -148,7 +148,7 @@ async fn test_smtp_deliver_invalid_email() {
         profile_id: "prof_123".into(),
         email: Some("not-an-email".into()),
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     };

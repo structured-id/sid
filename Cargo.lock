@@ -6387,17 +6387,22 @@ dependencies = [
 name = "sid-notify"
 version = "0.2.69"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-nats",
  "async-trait",
+ "base64 0.23.1",
  "futures",
+ "getrandom 0.4.3",
  "handlebars",
  "hex",
+ "hkdf",
  "hmac",
  "jiff 1.0.2",
  "jiff-sqlx",
  "jsonwebtoken",
  "lettre",
+ "p256",
  "prost",
  "prost-types",
  "reqwest",
@@ -6427,7 +6432,9 @@ dependencies = [
  "tonic-reflection",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

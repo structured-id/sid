@@ -71,6 +71,7 @@ fn test_config(api: sid_auth::config::ReceiverConfig) -> NotifyConfig {
         smtp_enabled: true,
         webhook_enabled: true,
         vapid: None,
+        web_push_reach: crate::channels::web_push::PushReach::Public,
         database_url: test_database_url(),
         identity_grpc_address: None,
         api,
@@ -177,14 +178,25 @@ async fn test_server_init_no_smtp() {
 async fn test_server_init_with_vapid() {
     let installation = installation().await;
     let mut config = test_config(installation.api.clone());
-    config.vapid = Some(crate::channels::web_push::VapidConfig {
+    // RFC 8291 Appendix A's application server key pair.
+    let vapid = crate::channels::web_push::VapidConfig {
         subject: "mailto:admin@sid.example.com".into(),
-        public_key: "test-key".into(),
-        private_key: "test-private".into(),
-    });
+        public_key: "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8".into(),
+        private_key: "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw".into(),
+    };
+    config.vapid = Some(vapid.clone());
     let server = NotifyServer::new(config).await.unwrap();
     let channels = server.dispatcher.channel_ids();
     assert!(channels.contains(&"web_push".to_string()));
+
+    // Keys that cannot sign for their public key stop the start, rather than
+    // registering a channel every push service refuses.
+    let mut config = test_config(installation.api.clone());
+    config.vapid = Some(crate::channels::web_push::VapidConfig {
+        public_key: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+        ..vapid
+    });
+    assert!(NotifyServer::new(config).await.is_err());
 }
 
 #[tokio::test]

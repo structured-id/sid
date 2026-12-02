@@ -46,7 +46,7 @@ fn recipient() -> Recipient {
         profile_id: "prof_123".into(),
         email: Some("alice@sid.example.com".into()),
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     }

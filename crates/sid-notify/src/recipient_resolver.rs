@@ -385,7 +385,7 @@ fn build_recipient(
         profile_id: profile_id.to_string(),
         email,
         phone,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: locale.to_string(),
     }
@@ -419,7 +419,7 @@ fn build_recipient_from_event_data(
         profile_id: profile_id.to_string(),
         email,
         phone,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale,
     }

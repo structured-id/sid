@@ -97,7 +97,7 @@ async fn test_deliver_no_email_not_reachable() {
         profile_id: "p".into(),
         email: None,
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     };
@@ -124,7 +124,7 @@ async fn test_deliver_invalid_email() {
         profile_id: "p".into(),
         email: Some("not-an-email".into()),
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     };
@@ -151,7 +151,7 @@ async fn test_deliver_token_failure_is_failed() {
         profile_id: "p".into(),
         email: Some("alice@sid.example.com".into()),
         phone: None,
-        push_endpoint: None,
+        web_push: None,
         device_token: None,
         locale: "en".into(),
     };

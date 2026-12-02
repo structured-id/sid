@@ -64,7 +64,7 @@ impl AuthMailDelivery for StandardMail {
             profile_id: String::new(),
             email: Some(mail.destination.clone()),
             phone: None,
-            push_endpoint: None,
+            web_push: None,
             device_token: None,
             locale: "en".into(),
         };

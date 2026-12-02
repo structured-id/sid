@@ -65,6 +65,15 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 
+# Web Push: message encryption (RFC 8291) and the VAPID key (RFC 8292).
+p256 = { workspace = true, features = ["ecdh", "pkcs8"] }
+aes-gcm = { workspace = true }
+hkdf = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+
 # HTTP client (XOAUTH2 token endpoints: Azure AD, Google)
 reqwest = { workspace = true }
 
