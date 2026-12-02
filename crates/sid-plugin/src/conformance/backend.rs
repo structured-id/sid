@@ -2080,6 +2080,125 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
     );
 }
 
+/// The regular reset completion against sign-ins proved by the replaced
+/// password, with and without a session limit: a sign-in whose session
+/// committed first is ended by the completion, one whose credential check
+/// passed before the reset but whose session commits after is fenced and
+/// stores nothing, and of sign-ins racing the completion none survives it.
+/// The new password signs in afterwards.
+/// Bug prevented: a session proved by the old password outliving the reset,
+/// either committed just before it or arriving late after its check.
+pub async fn test_password_reset_ends_and_fences_old_sign_ins(backend: &dyn StorageBackend) {
+    use sid_core::models::{CredentialFence, PasswordResetSession, SignInProof};
+
+    let fenced = |id: sid_core::models::CredentialId, data: &[u8]| CredentialFence {
+        id,
+        data: data.to_vec().into(),
+    };
+    for limit in [0u32, 3] {
+        let profile = create_test_profile(&format!("reset-fence-{limit}"));
+        backend
+            .create_profile(&profile, test_audit())
+            .await
+            .unwrap();
+        let old = opaque_password(profile.id, 1);
+        backend.create_credential(&old, test_audit()).await.unwrap();
+        let stale = fenced(old.id, old.data.expose());
+
+        // Committed before the reset: the completion ends it.
+        let earlier = create_test_session(profile.id);
+        backend
+            .create_session_atomic(
+                &earlier,
+                limit,
+                Some(SignInProof::Credential(&stale)),
+                test_audit(),
+            )
+            .await
+            .unwrap();
+        // Racing the completion: each either commits and is ended or is fenced.
+        // Two, so with the limit no session leaves by eviction instead.
+        let racing: Vec<_> = (0..2).map(|_| create_test_session(profile.id)).collect();
+
+        let reset = PasswordResetSession::new(
+            profile.id,
+            "f@sid.example.com".into(),
+            "f@sid.example.com".into(),
+            format!("fence-{limit}"),
+        );
+        backend
+            .create_reset_session(&reset, test_audit())
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .verify_reset_session(reset.id, test_audit())
+                .await
+                .unwrap()
+        );
+        let new = opaque_password(profile.id, 2);
+        let end = test_session_end();
+        let creates = racing.iter().map(|s| {
+            backend.create_session_atomic(
+                s,
+                limit,
+                Some(SignInProof::Credential(&stale)),
+                test_audit(),
+            )
+        });
+        let (created, completed) = tokio::join!(
+            futures::future::join_all(creates),
+            backend.complete_password_reset(reset.id, &new, None, &end, test_audit()),
+        );
+        let ended = completed.unwrap().expect("the verified reset completes");
+        assert!(
+            ended.iter().any(|s| s.id == earlier.id),
+            "limit {limit}: the earlier session is ended"
+        );
+        for outcome in created {
+            assert!(
+                matches!(outcome, Ok(_) | Err(sid_core::Error::Fenced(_))),
+                "limit {limit}: {outcome:?}"
+            );
+        }
+        for session in std::iter::once(&earlier).chain(&racing) {
+            assert!(
+                backend.get_session(session.id).await.unwrap().is_none(),
+                "limit {limit}: a session proved by the old password survives the reset"
+            );
+        }
+
+        // Checked before the reset, committing after it: fenced, nothing stored.
+        let late = create_test_session(profile.id);
+        let refused = backend
+            .create_session_atomic(
+                &late,
+                limit,
+                Some(SignInProof::Credential(&stale)),
+                test_audit(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(sid_core::Error::Fenced(_))),
+            "limit {limit}: {refused:?}"
+        );
+        assert!(backend.get_session(late.id).await.unwrap().is_none());
+
+        // The new password signs in.
+        let current = create_test_session(profile.id);
+        backend
+            .create_session_atomic(
+                &current,
+                limit,
+                Some(SignInProof::Credential(&fenced(new.id, new.data.expose()))),
+                test_audit(),
+            )
+            .await
+            .unwrap();
+        assert!(backend.get_session(current.id).await.unwrap().is_some());
+    }
+}
+
 /// A SCIM outbound target keeps its configuration, is listed while enabled,
 /// holds its sync records and dead letters, and takes them along when
 /// deleted.
