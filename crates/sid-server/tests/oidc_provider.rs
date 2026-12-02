@@ -3692,13 +3692,6 @@ async fn an_approved_operation_that_expired_issues_no_code() {
         .unwrap();
 
     let issuer = browser.authorize.trim_end_matches("/oauth2/authorize");
-    let location = |response: &reqwest::Response| {
-        response
-            .headers()
-            .get("location")
-            .map(|l| l.to_str().unwrap().to_owned())
-            .unwrap_or_default()
-    };
 
     // Control: the same copy, still live when the browser returns, issues a
     // code, so the refusal below is the deadline's alone.
@@ -3721,8 +3714,8 @@ async fn an_approved_operation_that_expired_issues_no_code() {
     .await;
     let continued =
         sid::oauth::authorization::operation_continuation(issuer, "test-client", live.id).unwrap();
-    let issued = location(&browser.get(continued.as_str()).await);
-    assert!(issued.contains("code="), "{issued}");
+    let issued = redirect_query(&browser.get(continued.as_str()).await, REDIRECT_URI);
+    assert!(issued.contains_key("code"), "{issued:?}");
 
     // The same operation with a deadline that passes before the return.
     let lapsing = sid_core::models::AuthorizationOperation {
@@ -3748,8 +3741,11 @@ async fn an_approved_operation_that_expired_issues_no_code() {
     let continuation =
         sid::oauth::authorization::operation_continuation(issuer, "test-client", lapsing.id)
             .unwrap();
-    let answered = location(&browser.get(continuation.as_str()).await);
-    assert!(!answered.contains("code="), "{answered}");
+    // Refused as any continuation the issuer is not waiting to complete: a
+    // 400 with no redirect, so neither a code nor an error reaches the client.
+    let answered = browser.get(continuation.as_str()).await;
+    assert_eq!(answered.status(), 400);
+    assert!(answered.headers().get("location").is_none());
 }
 
 /// The consent page reads its context by the continuation it was sent with,
