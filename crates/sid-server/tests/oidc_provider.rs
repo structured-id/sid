@@ -4543,6 +4543,30 @@ async fn authorize_fresh_authentication_ends_without_a_loop() {
     assert!(redirect_query(&browser.get(&url).await, REDIRECT_URI).contains_key("code"));
 }
 
+/// `prompt=select_account` shows the signed-in browser the sign-in page to
+/// choose its account before any code, and the request continued from that
+/// page completes once with the session it has, without a new sign-in or
+/// another round. A new request asking it again is shown the page again
+/// (OIDC Core 1.0 §3.1.2.1).
+/// Bug prevented: a signed-in browser getting a code without the selection
+/// it was asked for, or looping on the selection page.
+#[tokio::test]
+async fn authorize_select_account_is_offered_once_per_request() {
+    let browser = browser(Some(LOGIN_URL)).await;
+    let url = with_query(
+        &browser.authorize,
+        &query_with(&[("prompt", "select_account")]),
+    );
+
+    let offered = redirect_query(&browser.get(&url).await, LOGIN_URL);
+    let back = browser.continuation(&offered["rd"]);
+    let done = redirect_query(&browser.get(&back).await, REDIRECT_URI);
+    assert!(done.contains_key("code"), "{done:?}");
+
+    let again = redirect_query(&browser.get(&url).await, LOGIN_URL);
+    assert_ne!(again["rd"], offered["rd"]);
+}
+
 /// An invalid `prompt` is the client's `invalid_request`, sent back to it once
 /// the client is established.
 #[tokio::test]
