@@ -3668,6 +3668,86 @@ async fn the_continuation_keeps_the_requested_assurance() {
     assert!(!location.contains("code="), "{location}");
 }
 
+/// An approved operation that expired before the browser returned issues no
+/// code: the reviewing session's cookie is still valid and the continuation
+/// is the operation's own, yet the issuer answers the continuation without a
+/// code once the operation's own deadline has passed.
+/// Bug prevented: an approval completing a request whose operation already
+/// lapsed, as long as the browser's session lives on.
+#[tokio::test]
+async fn an_approved_operation_that_expired_issues_no_code() {
+    let browser = browser_reviewing(LOGIN_URL).await;
+    let got = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let (admitted, _) = consent_redirect(&browser, &got);
+    let storage = &browser.user.svc.storage;
+    let kept = storage
+        .authorization_operation(admitted)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let issuer = browser.authorize.trim_end_matches("/oauth2/authorize");
+
+    // Control: the same copy, still live when the browser returns, issues a
+    // code, so the refusal below is the deadline's alone.
+    let live = sid_core::models::AuthorizationOperation {
+        id: sid_core::models::AuthorizationOperationId::generate(),
+        ..kept.clone()
+    };
+    storage
+        .create_authorization_operation(
+            &live,
+            sid_core::models::AuditEntry::system("test", "operation").into(),
+        )
+        .await
+        .unwrap();
+    decide(
+        &browser,
+        live.id,
+        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+    )
+    .await;
+    let continued =
+        sid::oauth::authorization::operation_continuation(issuer, "test-client", live.id).unwrap();
+    let issued = redirect_query(&browser.get(continued.as_str()).await, REDIRECT_URI);
+    assert!(issued.contains_key("code"), "{issued:?}");
+
+    // The same operation with a deadline that passes before the return.
+    let lapsing = sid_core::models::AuthorizationOperation {
+        id: sid_core::models::AuthorizationOperationId::generate(),
+        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2),
+        ..kept
+    };
+    storage
+        .create_authorization_operation(
+            &lapsing,
+            sid_core::models::AuditEntry::system("test", "operation").into(),
+        )
+        .await
+        .unwrap();
+    decide(
+        &browser,
+        lapsing.id,
+        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+    let continuation =
+        sid::oauth::authorization::operation_continuation(issuer, "test-client", lapsing.id)
+            .unwrap();
+    // Refused as any continuation the issuer is not waiting to complete: a
+    // 400 with no redirect, so neither a code nor an error reaches the client.
+    let answered = browser.get(continuation.as_str()).await;
+    assert_eq!(answered.status(), 400);
+    assert!(answered.headers().get("location").is_none());
+}
+
 /// The consent page reads its context by the continuation it was sent with,
 /// as the sign-in page does by its own: the issuer confirms the operation it
 /// holds for that client and names itself and the client, before and after
@@ -4541,6 +4621,30 @@ async fn authorize_fresh_authentication_ends_without_a_loop() {
     let browser = browser(Some(LOGIN_URL)).await;
     let url = with_query(&browser.authorize, &query_with(&[("max_age", "3600")]));
     assert!(redirect_query(&browser.get(&url).await, REDIRECT_URI).contains_key("code"));
+}
+
+/// `prompt=select_account` shows the signed-in browser the sign-in page to
+/// choose its account before any code, and the request continued from that
+/// page completes once with the session it has, without a new sign-in or
+/// another round. A new request asking it again is shown the page again
+/// (OIDC Core 1.0 §3.1.2.1).
+/// Bug prevented: a signed-in browser getting a code without the selection
+/// it was asked for, or looping on the selection page.
+#[tokio::test]
+async fn authorize_select_account_is_offered_once_per_request() {
+    let browser = browser(Some(LOGIN_URL)).await;
+    let url = with_query(
+        &browser.authorize,
+        &query_with(&[("prompt", "select_account")]),
+    );
+
+    let offered = redirect_query(&browser.get(&url).await, LOGIN_URL);
+    let back = browser.continuation(&offered["rd"]);
+    let done = redirect_query(&browser.get(&back).await, REDIRECT_URI);
+    assert!(done.contains_key("code"), "{done:?}");
+
+    let again = redirect_query(&browser.get(&url).await, LOGIN_URL);
+    assert_ne!(again["rd"], offered["rd"]);
 }
 
 /// An invalid `prompt` is the client's `invalid_request`, sent back to it once
