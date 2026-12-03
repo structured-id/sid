@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.70](https://github.com/structured-id/sid/compare/v0.2.69...v0.2.70) - 2026-12-03
+
+### Added
+
+- *(notify)* deliver web push to a browser subscription ([#917](https://github.com/structured-id/sid/pull/917))
+
+### Fixed
+
+- *(projects)* refuse a used-up registration token as unusable ([#920](https://github.com/structured-id/sid/pull/920))
+
+### Other
+
+- *(migrate)* restore a claimed installation's prepared work ([#922](https://github.com/structured-id/sid/pull/922))
+
 ## [0.2.69](https://github.com/structured-id/sid/compare/v0.2.68...v0.2.69) - 2026-12-02
 
 ### Other
