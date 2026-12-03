@@ -2831,3 +2831,106 @@ async fn dependents_listed_first_restore_after_their_references() {
         Some(parent.id)
     );
 }
+
+/// An installation claimed at the source restores with the account its
+/// claim enrolled: the prepared administrative Work keeps its identifier,
+/// login and installation administrator role, the target prepares no other
+/// account, and a claim stored again at the target enrolls nothing.
+/// Bug prevented: a restore that loses the claimed Work, or reopens the
+/// claim of an installation already claimed.
+#[tokio::test]
+async fn a_completed_claim_restores_its_prepared_work() {
+    use sid_core::models::{
+        AdministrativeWork, InstanceSecret, NewRegistration, ProfileType, RoleAssignment,
+        SignupIdentifier,
+    };
+
+    let ctx = || -> MutationContext { AuditEntry::system("test", "claim").into() };
+    let empty_work = || {
+        let mut work = Profile::new(None::<&str>);
+        work.profile_type = ProfileType::Corporate;
+        work
+    };
+    let claiming = |work: sid_core::models::ProfileId, name: &str, claim: &[u8]| {
+        let mut profile = empty_work();
+        profile.id = work;
+        profile.username = Some(name.to_owned());
+        NewRegistration::new(profile, SignupIdentifier::Username(name), None)
+            .unwrap()
+            .claiming_instance(claim.to_vec())
+    };
+    let administers = async |backend: &SqliteBackend, profile| {
+        backend
+            .list_role_assignments_for_profile(profile)
+            .await
+            .unwrap()
+            .iter()
+            .any(RoleAssignment::administers_installation)
+    };
+
+    // The source prepares its account and the claim enrolls it.
+    let source = installation(&sid_core::models::Organization::implicit_community(
+        "sid.example.com",
+    ))
+    .await;
+    let work = source
+        .prepare_administrative_work(&empty_work(), ctx())
+        .await
+        .unwrap();
+    let claim = uuid::Uuid::now_v7().as_bytes().to_vec();
+    source
+        .insert_instance_secret(InstanceSecret::AdminClaim, &claim, ctx())
+        .await
+        .unwrap();
+    source
+        .register_profile(&claiming(work, "first-admin", &claim), ctx())
+        .await
+        .expect("the claim enrolls the prepared account");
+    let claimed = Some(AdministrativeWork {
+        profile: work,
+        claimed: true,
+    });
+    assert_eq!(source.administrative_work().await.unwrap(), claimed);
+    assert!(administers(&source, work).await);
+
+    let target = uninitialized().await;
+    import(&target, &export(&source).await.unwrap())
+        .await
+        .unwrap();
+
+    // The same account, still the claimed one, with its login and role.
+    assert_eq!(target.administrative_work().await.unwrap(), claimed);
+    let restored = target
+        .get_profile(work)
+        .await
+        .unwrap()
+        .expect("the claimed account moved");
+    assert_eq!(restored.username.as_deref(), Some("first-admin"));
+    assert_eq!(restored.profile_type, ProfileType::Corporate);
+    assert!(administers(&target, work).await);
+    // A preparation at the target answers the restored account.
+    assert_eq!(
+        target
+            .prepare_administrative_work(&empty_work(), ctx())
+            .await
+            .unwrap(),
+        work
+    );
+    // A claim stored again at the target enrolls nothing.
+    let again = uuid::Uuid::now_v7().as_bytes().to_vec();
+    target
+        .insert_instance_secret(InstanceSecret::AdminClaim, &again, ctx())
+        .await
+        .unwrap();
+    let reopened = target
+        .register_profile(&claiming(work, "second-admin", &again), ctx())
+        .await;
+    assert!(
+        matches!(reopened, Err(sid_core::Error::InvalidState(_))),
+        "{reopened:?}"
+    );
+    assert_eq!(target.administrative_work().await.unwrap(), claimed);
+
+    let verified = verify(&source, &target).await.unwrap();
+    assert!(verified.passed, "{verified}");
+}
