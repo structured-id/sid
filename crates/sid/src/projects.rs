@@ -2444,6 +2444,9 @@ fn dcr_refusal(error: dcr::DcrError, check: RegistrationCheck) -> ProjectError {
     match error {
         _ if error.metadata_error().is_some() => ProjectError::Registration { error, check },
         dcr::DcrError::IatExpired | dcr::DcrError::IatRevoked => ProjectError::IatEnded,
+        // A used-up token no longer registers clients, as the registration
+        // transaction answers when a concurrent one took its last use.
+        dcr::DcrError::IatClientLimitReached { .. } => ProjectError::IatUnusable,
         other => {
             warn!(error = %other, "registration refused");
             ProjectError::Internal

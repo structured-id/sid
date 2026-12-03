@@ -92,8 +92,8 @@ fn test_application_type_mapping_roundtrip() {
 }
 
 /// A refusal the registration rules give for its metadata keeps which check
-/// refused it; an ended initial access token is its own refusal, and any
-/// other failure of the rules is internal.
+/// refused it; an ended or used-up initial access token is its own refusal,
+/// and any other failure of the rules is internal.
 #[test]
 fn test_dcr_refusals_keep_their_check() {
     let metadata = dcr::DcrError::InvalidRedirectUri("not a URI".into());
@@ -111,5 +111,13 @@ fn test_dcr_refusals_keep_their_check() {
     assert!(matches!(
         dcr_refusal(dcr::DcrError::IatRevoked, RegistrationCheck::Metadata),
         ProjectError::IatEnded
+    ));
+    // A used-up token is unusable, as the registration transaction finds it.
+    assert!(matches!(
+        dcr_refusal(
+            dcr::DcrError::IatClientLimitReached { max: 1 },
+            RegistrationCheck::TokenPolicy
+        ),
+        ProjectError::IatUnusable
     ));
 }
