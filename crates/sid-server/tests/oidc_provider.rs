@@ -1641,12 +1641,17 @@ const IAT: &str = "http-registration-initial-access-token";
 /// admits clients under `https://*.sid.example.com/*`; returns the base of
 /// the issuer's endpoints.
 async fn registration_endpoints() -> (TestServices, String) {
+    registration_endpoints_limited(10).await
+}
+
+/// [`registration_endpoints`], the token registering at most `max_clients`.
+async fn registration_endpoints_limited(max_clients: u32) -> (TestServices, String) {
     use sha2::{Digest, Sha256};
     let iat = sid_core::models::InitialAccessToken {
         id: sid_core::models::InitialAccessTokenId::generate(),
         token_hash: Sha256::digest(IAT.as_bytes()).to_vec(),
         project_id: sid_core::models::ProjectId::SYSTEM,
-        max_clients: 10,
+        max_clients,
         clients_registered: 0,
         allowed_scopes: vec!["openid".into(), "profile".into()],
         allowed_grant_types: vec!["authorization_code".into(), "refresh_token".into()],
@@ -1846,6 +1851,43 @@ async fn registration_refusals_over_http() {
 
     let clients = svc.storage.list_oauth2_clients(0, 100).await.unwrap();
     assert!(clients.iter().all(|c| !c.client_id.starts_with("dyn_")));
+}
+
+/// A token limited to one client registers one through the issuer's
+/// endpoint; the next registration with the used-up token is 401
+/// `invalid_token` (RFC 6750 §3.1), like any token that no longer registers,
+/// registers nothing and leaves the count at its limit. Bug prevented: a
+/// used-up token answered as an internal error (500).
+#[tokio::test]
+async fn a_used_up_token_registers_nothing() {
+    let (svc, endpoints) = registration_endpoints_limited(1).await;
+    let register = || {
+        let url = format!("{endpoints}/register");
+        async move { json_request(reqwest::Method::POST, &url, Some(metadata()), Some(IAT)).await }
+    };
+
+    assert_eq!(register().await.status(), 201);
+    let refused = register().await;
+    assert_eq!(
+        refused.headers().get("www-authenticate").unwrap(),
+        r#"Bearer error="invalid_token""#
+    );
+    assert_oauth_error(refused, 401, "invalid_token").await;
+
+    let clients = svc.storage.list_oauth2_clients(0, 100).await.unwrap();
+    assert_eq!(
+        clients
+            .iter()
+            .filter(|c| c.client_id.starts_with("dyn_"))
+            .count(),
+        1
+    );
+    let iats = svc
+        .storage
+        .list_initial_access_tokens_by_project(sid_core::models::ProjectId::SYSTEM)
+        .await
+        .unwrap();
+    assert_eq!(iats[0].clients_registered, 1);
 }
 
 /// Client management over HTTP (RFC 7592): read answers the metadata without
