@@ -71,9 +71,10 @@ fn other_paths_are_outside_the_api_mount() {
 
 /// Each endpoint's cookie capability is the one its session contract names:
 /// authorization reads the session, end-session reads and clears it, the
-/// ceremonies that complete a sign-in issue it and TOTP reads the pending
-/// context it completes. Protocol endpoints, ceremony steps that complete
-/// nothing, near-miss paths and unpublished methods get none.
+/// ceremonies that complete a sign-in issue it and each second factor that
+/// completes a pending sign-in reads that context and issues the session.
+/// Protocol endpoints, ceremony steps that complete nothing, near-miss paths
+/// and unpublished methods get none.
 #[test]
 fn each_endpoint_gets_its_own_cookie_capability() {
     let session = |endpoint: &str| issuer_cookies(endpoint).session;
@@ -82,10 +83,13 @@ fn each_endpoint_gets_its_own_cookie_capability() {
         session("/oauth2/end-session"),
         Some(SessionCookieUse::ReadAndClear)
     );
-    assert_eq!(
-        session(&format!("/api{PENDING_COMPLETING_METHOD}")),
-        Some(SessionCookieUse::ReadAndIssue)
-    );
+    for method in PENDING_COMPLETING_METHODS {
+        assert_eq!(
+            session(&format!("/api{method}")),
+            Some(SessionCookieUse::ReadAndIssue),
+            "{method}"
+        );
+    }
     for method in ISSUING_METHODS {
         assert_eq!(
             session(&format!("/api{method}")),
@@ -104,7 +108,6 @@ fn each_endpoint_gets_its_own_cookie_capability() {
         "/api/sid.v1.authn.AuthService/OpaqueLoginStart",
         "/api/sid.v1.authn.AuthService/OAuth2Authorize",
         "/api/sid.v1.authn.AuthService/CompleteStepUp",
-        "/api/sid.v1.authn.AuthService/VerifyRecoveryCode",
         "/api/sid.v1.IdentityService/GetCurrentProfile",
         "/apix/sid.v1.authn.AuthService/OpaqueLoginFinish",
         "/auth/federation/connections",
@@ -117,6 +120,19 @@ fn each_endpoint_gets_its_own_cookie_capability() {
             "{endpoint}"
         );
     }
+}
+
+/// A recovery code completes a pending browser sign-in as TOTP does: on the
+/// issuer path it receives the pending context's cookie and its answer may
+/// set the session.
+/// Bug prevented: an edge in front of several issuers stripping the pending
+/// context from `VerifyRecoveryCode` and dropping the session it delivers, so
+/// a holder without the authenticator cannot finish signing in in a browser.
+#[test]
+fn a_recovery_code_completes_the_pending_sign_in() {
+    let cookies = issuer_cookies("/api/sid.v1.authn.AuthService/VerifyRecoveryCode");
+    assert_eq!(cookies.session, Some(SessionCookieUse::ReadAndIssue));
+    assert!(cookies.receives_session() && cookies.sets_session());
 }
 
 /// The consent interaction acts for the browser's session on the operation
