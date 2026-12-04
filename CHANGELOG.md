@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.71](https://github.com/structured-id/sid/compare/v0.2.70...v0.2.71) - 2026-12-04
+
+### Added
+
+- *(authn)* deliver registered logouts only to public endpoints ([#931](https://github.com/structured-id/sid/pull/931))
+- *(projects)* set a client's back-channel logout retry budget ([#927](https://github.com/structured-id/sid/pull/927))
+
+### Other
+
+- *(packaging)* build the UI from ui-admin-v0.5.0 ([#933](https://github.com/structured-id/sid/pull/933))
+- update Cargo.lock dependencies
+- *(authn)* take the client registry for logout delivery ([#929](https://github.com/structured-id/sid/pull/929))
+- *(deps)* bump the cargo group with 9 updates ([#924](https://github.com/structured-id/sid/pull/924))
+
 ## [0.2.70](https://github.com/structured-id/sid/compare/v0.2.69...v0.2.70) - 2026-12-03
 
 ### Added
