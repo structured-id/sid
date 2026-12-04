@@ -70,7 +70,7 @@ enum FactorRequest {
 /// What the sign-in page's cookie presents to a browser step-up.
 enum BrowserStepUp {
     /// Its live session, the CSRF token matched.
-    Live(sid_core::models::Session),
+    Live(Box<sid_core::models::Session>),
     /// A cookie no session holds any more, with the CSRF token it was given:
     /// the context of a step-up that committed.
     Completed {
@@ -926,7 +926,7 @@ impl AuthServiceImpl {
         }
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
         match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
-            BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(session)),
+            BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
             BrowserFactor::Pending(session) => Err(second_factor_refusal(
                 sid::second_factor::SecondFactorError::SessionProvisional(session.id),
             )),

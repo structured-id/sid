@@ -1313,3 +1313,159 @@ async fn the_sign_in_page_completes_it_with_its_cookie_and_csrf() {
     assert!(session.amr.iter().any(|m| m == "otp"));
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
 }
+
+/// A live browser session of `profile`, as a completed sign-in stores it:
+/// the `Cookie` header naming it, its encoded CSRF token and its id.
+async fn live_browser_session(
+    svc: &TestServices,
+    profile: ProfileId,
+) -> (String, String, sid_core::models::SessionId) {
+    let secret = sid_authn::browser_session::BrowserSecret::generate();
+    let csrf = sid_authn::browser_session::BrowserCsrf::generate();
+    let mut session = sid_core::models::Session::new(
+        profile,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    session.browser_secret_hash = Some(secret.hash());
+    session.browser_csrf = Some(csrf);
+    svc.storage
+        .create_session(&session, AuditEntry::system("test", "session").into())
+        .await
+        .unwrap();
+    let cookie = BrowserCookie::default()
+        .set(&secret, 3600)
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (
+        cookie,
+        sid_authn::browser_session::BrowserCsrf::encode(&csrf),
+        session.id,
+    )
+}
+
+/// The session `cookie` names, if any.
+async fn session_named(svc: &TestServices, cookie: &str) -> Option<sid_core::models::Session> {
+    let secret = BrowserCookie::default().secret([cookie]).unwrap();
+    svc.storage
+        .get_session_by_browser_secret(&secret.hash())
+        .await
+        .unwrap()
+}
+
+fn totp_step_up(code: String) -> CompleteStepUpRequest {
+    CompleteStepUpRequest {
+        method: StepUpMethod::Totp as i32,
+        challenge_id: None,
+        proof: Some(complete_step_up_request::Proof::TotpCode(code)),
+    }
+}
+
+/// The sign-in page steps the browser's live session up with its cookie and
+/// CSRF token: the challenge request reads the cookie, the completion
+/// elevates the same session in place and replaces its cookie, delivered as
+/// Set-Cookie and never in the message or `authorization` metadata. The
+/// cookie that asked no longer names the session; asked again with its CSRF
+/// token after a lost response it receives the same new cookie, without the
+/// token nothing, and the old token opens nothing under the new cookie.
+/// Without the token, or from another origin, nothing is elevated. Bug
+/// prevented: an elevation the old cookie (perhaps stolen before it) also
+/// gains, or a step-up the page cannot finish without a whole new sign-in.
+#[tokio::test]
+async fn the_sign_in_page_steps_its_live_session_up() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(Some(&seed)).await;
+    let (cookie, csrf, id) = live_browser_session(&svc, profile).await;
+
+    let challenge = svc
+        .auth
+        .request_step_up(from_sign_in_page(
+            RequestStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+            },
+            &cookie,
+            Some(&csrf),
+        ))
+        .await
+        .expect("the cookie asks for its step-up")
+        .into_inner();
+    assert_eq!(challenge.method, StepUpMethod::Totp as i32);
+
+    let code = sid_authn::generate_current_totp(&seed);
+    let refused = svc
+        .auth
+        .complete_step_up(from_sign_in_page(totp_step_up(code.clone()), &cookie, None))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused).as_deref(), Some("CSRF_TOKEN_INVALID"));
+    let mut elsewhere = from_sign_in_page(totp_step_up(code.clone()), &cookie, Some(&csrf));
+    elsewhere
+        .metadata_mut()
+        .insert("origin", "https://evil.example.com".parse().unwrap());
+    assert!(svc.auth.complete_step_up(elsewhere).await.is_err());
+    assert!(
+        session_named(&svc, &cookie)
+            .await
+            .is_some_and(|s| !s.amr.iter().any(|m| m == "otp")),
+        "the refused attempts elevated nothing"
+    );
+
+    let completed = svc
+        .auth
+        .complete_step_up(from_sign_in_page(
+            totp_step_up(code.clone()),
+            &cookie,
+            Some(&csrf),
+        ))
+        .await
+        .expect("the step-up completes with the cookie");
+    assert!(completed.metadata().get("authorization").is_none());
+    let rotated = cookie_of(&completed);
+    assert_ne!(rotated, cookie);
+    let body = completed.into_inner();
+    assert_eq!(body.acr, "urn:sid:acr:standard");
+    assert!(body.amr.iter().any(|m| m == "otp"), "{:?}", body.amr);
+
+    let elevated = session_named(&svc, &rotated)
+        .await
+        .expect("the new cookie names the session");
+    assert_eq!(elevated.id, id, "elevated in place");
+    assert_eq!(elevated.assurance_level, AuthLevel::Standard);
+    assert!(elevated.amr.iter().any(|m| m == "otp"));
+    assert!(
+        session_named(&svc, &cookie).await.is_none(),
+        "the cookie that asked no longer names the session"
+    );
+    assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+
+    let again = svc
+        .auth
+        .complete_step_up(from_sign_in_page(
+            totp_step_up(code.clone()),
+            &cookie,
+            Some(&csrf),
+        ))
+        .await
+        .expect("a lost response is answered again");
+    assert_eq!(cookie_of(&again), rotated, "the same new cookie");
+    assert_eq!(again.into_inner(), body);
+    assert!(
+        svc.auth
+            .complete_step_up(from_sign_in_page(
+                totp_step_up(code.clone()),
+                &cookie,
+                Some("not-the-token"),
+            ))
+            .await
+            .is_err(),
+        "the old cookie without its token receives nothing"
+    );
+    let refused = svc
+        .auth
+        .complete_step_up(from_sign_in_page(totp_step_up(code), &rotated, Some(&csrf)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused).as_deref(), Some("CSRF_TOKEN_INVALID"));
+}

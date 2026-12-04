@@ -4342,6 +4342,81 @@ async fn the_root_issuers_sign_in_reads_its_kept_request() {
     assert_eq!(context.client_name, common::test_client().client_name);
 }
 
+/// The sign-in page of a kept request whose client requires a method the
+/// browser's live session lacks is offered that session's step-up: the
+/// enrolled methods able to meet the requirement and the session's CSRF
+/// token, in an answer no cache keeps. The same read without the session's
+/// cookie, or from another origin, says nothing about factors. Bug
+/// prevented: a signed-in user sent through a whole new sign-in for one
+/// missing factor, or factor information answered to an anonymous reader.
+#[tokio::test]
+async fn the_sign_in_page_is_offered_the_live_sessions_step_up() {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+
+    let mut client = common::test_client();
+    client.required_amr = vec!["otp".into()];
+    let browser = browser_with(Some(LOGIN_URL), client).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let totp = sid_core::models::Credential::new(
+        profile,
+        sid_core::models::CredentialType::Totp,
+        sid_core::models::CredentialData::new(
+            common::sealed_totp_seed(profile, b"JBSWY3DPEHPK3PXP").await,
+        ),
+        None,
+    );
+    svc.storage
+        .create_credential(
+            &totp,
+            sid_core::models::AuditEntry::system("test", "totp").into(),
+        )
+        .await
+        .unwrap();
+    let response = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let rd = redirect_query(&response, LOGIN_URL)["rd"].clone();
+    let read = |request: tonic::Request<sid_proto::sid::v1::GetSignInContextRequest>| async move {
+        svc.auth.get_sign_in_context(request).await.unwrap()
+    };
+    let message = || sid_proto::sid::v1::GetSignInContextRequest {
+        authorization_request: rd.clone(),
+    };
+
+    let answered = read(from_sign_in_page(&browser, message())).await;
+    assert_eq!(
+        answered
+            .metadata()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+    let offer = answered.into_inner().step_up.expect("a step-up offer");
+    assert_eq!(
+        offer.allowed_methods,
+        [sid_proto::sid::v1::StepUpMethod::Totp as i32]
+    );
+    assert_eq!(
+        offer.browser_csrf,
+        sid_authn::browser_session::BrowserCsrf::encode(
+            browser.user.session.browser_csrf.as_ref().unwrap()
+        )
+    );
+
+    let mut anonymous = from_sign_in_page(&browser, message());
+    anonymous.metadata_mut().remove("cookie");
+    assert!(read(anonymous).await.into_inner().step_up.is_none());
+    let mut elsewhere = from_sign_in_page(&browser, message());
+    elsewhere
+        .metadata_mut()
+        .insert("origin", "https://evil.example.com".parse().unwrap());
+    assert!(read(elsewhere).await.into_inner().step_up.is_none());
+}
+
 /// A request that does not match what the issuer kept is refused before the
 /// page asks for anything, as an invalid `authorization_request`: a forged or
 /// missing reference, another client, another issuer's handle or host, a call

@@ -243,8 +243,9 @@ pub enum StepUpCaller<'a> {
     /// An installation session, by its verified access token.
     Token(&'a Verified),
     /// The sign-in page's live browser session, as its cookie with its CSRF
-    /// token resolved it.
-    Browser(Session),
+    /// token resolved it; boxed so the token caller's handle is not padded to
+    /// a whole session.
+    Browser(Box<Session>),
 }
 
 /// A completed step-up: what its client is told, and the session's rotated
@@ -890,7 +891,7 @@ impl SecondFactors {
                     .await?
                     .ok_or(SecondFactorError::SessionEnded)
             }
-            StepUpCaller::Browser(session) => Ok(session),
+            StepUpCaller::Browser(session) => Ok(*session),
         }
     }
 
@@ -1046,7 +1047,9 @@ impl SecondFactors {
     ) -> Result<StepUpCompleted, SecondFactorError> {
         match caller {
             StepUpCaller::Token(verified) => self.token_step_up(sign_in, verified, request).await,
-            StepUpCaller::Browser(session) => self.browser_step_up(sign_in, session, request).await,
+            StepUpCaller::Browser(session) => {
+                self.browser_step_up(sign_in, *session, request).await
+            }
         }
     }
 
