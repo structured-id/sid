@@ -11,12 +11,13 @@ use crate::jwt::{ACCESS_TOKEN_TYP, AccessTokenClaims, IssuedCredential, TokenSig
 const ACCOUNT_API: &str = "https://sid.example.com/api/account";
 
 /// A token the installation's issuer signed for the account API with
-/// subject `sub`, carrying the credential kind `kind`: everything but the
-/// subject and the kind is what an account API token carries.
+/// subject `sub` in the session `sid`, carrying the credential kind `kind`:
+/// everything else is what an account API token carries.
 async fn token(
     issuers: &IssuerRegistry,
     issuer: &OidcIssuer,
     sub: &str,
+    sid: &str,
     kind: Option<IssuedCredential>,
 ) -> String {
     let now = jiff::Timestamp::now().as_second();
@@ -32,7 +33,7 @@ async fn token(
         acr: "urn:sid:acr:basic".into(),
         scope: "account".into(),
         roles: String::new(),
-        sid: uuid::Uuid::now_v7().to_string(),
+        sid: sid.to_owned(),
         amr: vec!["pwd".into()],
         jti: uuid::Uuid::now_v7().to_string(),
         cnf: None,
@@ -46,6 +47,8 @@ async fn token(
         .sign_claims(Some(ACCESS_TOKEN_TYP), &claims)
         .unwrap()
 }
+
+const ACCOUNT_API_KIND: Option<IssuedCredential> = Some(IssuedCredential::AccountApi);
 
 /// A local Profile stored in `storage`: the subject the issuer issues for it
 /// is its id.
@@ -85,6 +88,21 @@ async fn received_identity(storage: &dyn StorageBackend, received: uuid::Uuid) -
         .await
         .unwrap();
     profile.id
+}
+
+/// An application session of `profile`, stored: the session an account API
+/// token of it belongs to.
+async fn session_of(storage: &dyn StorageBackend, profile: ProfileId) -> String {
+    let session = sid_core::models::Session::new(
+        profile,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    storage
+        .create_session(&session, AuditEntry::system("test", "session").into())
+        .await
+        .unwrap();
+    session.id.to_string()
 }
 
 async fn verifier(
@@ -144,11 +162,13 @@ async fn an_issuer_at_the_root_origin_keeps_its_session_tokens() {
         Ok(crate::jwt::VerifiedAccess::Session(_))
     ));
 
+    let sid = session_of(storage.as_ref(), profile).await;
     let account_api = token(
         &issuers,
         &issuer,
         &profile.to_string(),
-        Some(IssuedCredential::AccountApi),
+        &sid,
+        ACCOUNT_API_KIND,
     )
     .await;
     assert!(matches!(
@@ -166,9 +186,11 @@ async fn only_an_account_api_credential_is_admitted() {
     let (issuers, issuer, storage) = crate::test_support::installation().await;
     let issuers = Arc::new(issuers);
     let verifier = verifier(&issuers, &issuer, &storage).await;
-    let sub = local_profile(storage.as_ref()).await.to_string();
+    let profile = local_profile(storage.as_ref()).await;
+    let sub = profile.to_string();
+    let sid = session_of(storage.as_ref(), profile).await;
 
-    let admitted = token(&issuers, &issuer, &sub, Some(IssuedCredential::AccountApi)).await;
+    let admitted = token(&issuers, &issuer, &sub, &sid, ACCOUNT_API_KIND).await;
     verifier
         .verify(&admitted)
         .await
@@ -180,7 +202,7 @@ async fn only_an_account_api_credential_is_admitted() {
         Some(IssuedCredential::Client),
     ] {
         let refused = verifier
-            .verify(&token(&issuers, &issuer, &sub, kind).await)
+            .verify(&token(&issuers, &issuer, &sub, &sid, kind).await)
             .await
             .expect_err("only an account API credential is admitted");
         assert!(
@@ -202,33 +224,110 @@ async fn the_caller_is_the_owner_of_the_issued_subject() {
     let (issuers, issuer, storage) = crate::test_support::installation().await;
     let issuers = Arc::new(issuers);
     let verifier = verifier(&issuers, &issuer, &storage).await;
-    let kind = Some(IssuedCredential::AccountApi);
 
     let local = local_profile(storage.as_ref()).await;
+    let local_sid = session_of(storage.as_ref(), local).await;
     let caller = verifier
-        .verify(&token(&issuers, &issuer, &local.to_string(), kind).await)
+        .verify(
+            &token(
+                &issuers,
+                &issuer,
+                &local.to_string(),
+                &local_sid,
+                ACCOUNT_API_KIND,
+            )
+            .await,
+        )
         .await
         .unwrap();
     assert_eq!(caller.profile_id, local);
 
     let received = uuid::Uuid::now_v7();
     let record = received_identity(storage.as_ref(), received).await;
+    let record_sid = session_of(storage.as_ref(), record).await;
     let caller = verifier
-        .verify(&token(&issuers, &issuer, &received.to_string(), kind).await)
+        .verify(
+            &token(
+                &issuers,
+                &issuer,
+                &received.to_string(),
+                &record_sid,
+                ACCOUNT_API_KIND,
+            )
+            .await,
+        )
         .await
         .unwrap();
     assert_eq!(caller.profile_id, record);
-    // The record's own row id is no subject the issuer issues.
+    // The record's own row id is no subject the issuer issues, even in the
+    // record's own session.
     let refused = verifier
-        .verify(&token(&issuers, &issuer, &record.to_string(), kind).await)
+        .verify(
+            &token(
+                &issuers,
+                &issuer,
+                &record.to_string(),
+                &record_sid,
+                ACCOUNT_API_KIND,
+            )
+            .await,
+        )
         .await
         .expect_err("the record's row id is issued for no account");
     assert!(matches!(refused, SidError::AuthenticationFailed(_)));
 
     let unissued = uuid::Uuid::now_v7().to_string();
     let refused = verifier
-        .verify(&token(&issuers, &issuer, &unissued, kind).await)
+        .verify(&token(&issuers, &issuer, &unissued, &local_sid, ACCOUNT_API_KIND).await)
         .await
         .expect_err("an unissued subject acts for no one");
+    assert!(matches!(refused, SidError::AuthenticationFailed(_)));
+}
+
+/// A token stays with the account whose session it was issued in: when a
+/// received identity's assignment is released and its subject is later
+/// issued for another record, the old token acts for neither.
+/// Bug prevented: a token issued before the subject moved acting for the
+/// account that received the subject afterwards.
+#[tokio::test]
+async fn a_token_does_not_follow_its_subject_to_another_account() {
+    let (issuers, issuer, storage) = crate::test_support::installation().await;
+    let issuers = Arc::new(issuers);
+    let verifier = verifier(&issuers, &issuer, &storage).await;
+    let received = uuid::Uuid::now_v7();
+    let first = received_identity(storage.as_ref(), received).await;
+    let sid = session_of(storage.as_ref(), first).await;
+    let old = token(
+        &issuers,
+        &issuer,
+        &received.to_string(),
+        &sid,
+        ACCOUNT_API_KIND,
+    )
+    .await;
+    assert_eq!(verifier.verify(&old).await.unwrap().profile_id, first);
+
+    let assignment = storage
+        .get_principals_by_profile(first)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the record's assignment");
+    storage
+        .unbind_principal(
+            assignment.id,
+            first,
+            AuditEntry::system("test", "release").into(),
+        )
+        .await
+        .unwrap();
+    let second = received_identity(storage.as_ref(), received).await;
+    assert_ne!(second, first);
+
+    let refused = verifier
+        .verify(&old)
+        .await
+        .expect_err("the old token acts for no other account");
     assert!(matches!(refused, SidError::AuthenticationFailed(_)));
 }

@@ -124,6 +124,35 @@ pub async fn test_released_assignment_releases_its_subject(backend: &dyn Storage
     assert_eq!(owner(backend, subject).await, None);
 }
 
+/// Only a federated record's assignment brings its subject: a local
+/// Profile's own federated assignment (whatever subject it names, its own id
+/// included) neither reserves nor, when released, frees anything, and the
+/// Profile stays issued under its id.
+/// Bug prevented: releasing a local account's federated association freed
+/// the subject the account itself is issued under.
+pub async fn test_local_profile_keeps_its_id_when_unlinked(backend: &dyn StorageBackend) {
+    let profile = local(backend, "issued_unlinked").await;
+    let own = *profile.id.as_uuid();
+    let association = Principal::new_federated_subject(profile.id, &issuer(), &own.to_string());
+    backend
+        .save_principal(&association, test_audit())
+        .await
+        .unwrap();
+    let stored = backend
+        .get_principal_by_value(PrincipalType::FederatedSubject, &association.value)
+        .await
+        .unwrap()
+        .expect("the association");
+
+    assert!(
+        backend
+            .unbind_principal(stored.id, profile.id, test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(owner(backend, own).await, Some(profile.id));
+}
+
 /// A subject issued for one account refuses another, in either order and
 /// from either source: a received subject equal to a local Profile's id, a
 /// local Profile whose id is a received subject, and a second issuer naming

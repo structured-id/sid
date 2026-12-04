@@ -329,7 +329,11 @@ pub(super) fn unbind(tx: &Statements<'_>, id: PrincipalId, holder: ProfileId) ->
     if get_count(&removed)? == 0 {
         return Ok(false);
     }
-    if let Some(subject) = released {
+    // Only a federated record owns the subject its assignment names; a local
+    // account keeps the id it is issued under.
+    if let Some(subject) = released
+        && super::profile::get(tx, holder)?.is_some_and(|p| !p.profile_type.is_local())
+    {
         super::profile::release_subject(tx, subject, holder)?;
     }
     if count_claims(tx, id)? == 0 {

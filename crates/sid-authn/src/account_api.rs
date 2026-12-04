@@ -88,6 +88,20 @@ impl AccountApiVerifier {
             .issued_subject_owner(subject)
             .await?
             .ok_or_else(|| refused("subject issued for no account"))?;
+        // The token belongs to the session it was issued in: a subject that
+        // has since moved to another account takes none of its tokens along.
+        let session = claims
+            .sid
+            .parse::<sid_core::models::SessionId>()
+            .map_err(|_| refused("session"))?;
+        let issued_to = self
+            .storage
+            .get_session(session)
+            .await?
+            .map(|s| s.profile_id);
+        if issued_to != Some(profile_id) {
+            return Err(refused("session of another account"));
+        }
         Ok(AccountApiToken { claims, profile_id })
     }
 }

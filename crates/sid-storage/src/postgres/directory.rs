@@ -540,12 +540,18 @@ pub(super) async fn unbind_principal(
         .as_ref()
         .and_then(|(kind, value)| released_subject(kind, value))
     {
-        sqlx::query("DELETE FROM issued_subjects WHERE subject = $1 AND profile_id = $2")
-            .bind(subject)
-            .bind(profile_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(storage("release issued subject"))?;
+        // Only a federated record owns the subject its assignment names; a
+        // local account keeps the id it is issued under.
+        sqlx::query(
+            "DELETE FROM issued_subjects WHERE subject = $1 AND profile_id = $2
+             AND EXISTS (SELECT 1 FROM profiles WHERE id = $2 AND profile_type = $3)",
+        )
+        .bind(subject)
+        .bind(profile_id)
+        .bind(sid_core::models::ProfileType::Federated.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(storage("release issued subject"))?;
     }
     Ok(true)
 }
