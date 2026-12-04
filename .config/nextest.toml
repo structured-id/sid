@@ -38,7 +38,8 @@ binary_id(sid-scim::scim_integration)
 | binary_id(sid-server::keyed_assign_role) | binary_id(sid-server::keyed_store_conflicts)
 | binary_id(sid-server::machine_credential_pg) | binary_id(sid-server::magic_link_e2e)
 | binary_id(sid-server::mfa_enrollment) | binary_id(sid-server::new_ip_detection)
-| binary_id(sid-server::pat_admin_pg) | binary_id(sid-server::role_administration)
+| binary_id(sid-server::pat_admin_pg) | binary_id(sid-server::reset_sign_in_race)
+| binary_id(sid-server::role_administration)
 | binary_id(sid-server::role_administration_api) | binary_id(sid-server::set_role_assignments)
 """
 setup = "engine-database"

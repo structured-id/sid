@@ -1556,6 +1556,10 @@ impl SignIn {
         if let Some(generation) = generation {
             ctx = ctx.issuing(generation);
         }
+        // Every credential check of the sign-in has passed: a test can hold
+        // it here, before the commit that must still find the evidence current.
+        #[cfg(feature = "test-support")]
+        crate::session_commit_barrier::reached().await;
         let stored = match pending {
             Some(Completing { id, end, spend, .. }) => {
                 if let Some(spend) = spend {

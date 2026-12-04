@@ -40,6 +40,8 @@ pub mod rate_limit;
 pub mod registration;
 pub mod second_factor;
 pub mod security;
+#[cfg(feature = "test-support")]
+pub mod session_commit_barrier;
 pub mod sign_in;
 pub mod site;
 pub mod snapshot;

@@ -66,6 +66,8 @@ opentelemetry = { workspace = true, optional = true }
 
 [features]
 telemetry = ["dep:opentelemetry", "sid-authn/telemetry"]
+# Test seams: a pause before a sign-in's session commit.
+test-support = []
 
 [dev-dependencies]
 sid-crypto = { workspace = true, features = ["primitives", "jwt", "tls-aws-lc"] }
