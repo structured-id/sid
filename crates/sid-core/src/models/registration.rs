@@ -182,6 +182,19 @@ impl NewRegistration {
         }
     }
 
+    /// The subject a federated reference's trusted issuer named for this
+    /// installation, which the reference owns as the subject the
+    /// installation's own applications get for it.
+    pub fn received_subject(&self) -> Result<uuid::Uuid> {
+        super::issued_subject_of(self.principal.principal_type, &self.principal.value).ok_or_else(
+            || {
+                crate::Error::InvalidState(
+                    "the received subject is not an opaque identifier".into(),
+                )
+            },
+        )
+    }
+
     /// Admit this self-registration through `gate` when it is committed.
     pub fn admitted_by(mut self, gate: EnrollmentGate) -> Self {
         self.enrollment = Some(gate);

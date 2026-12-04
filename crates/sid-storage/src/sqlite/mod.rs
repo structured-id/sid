@@ -1269,6 +1269,19 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn issued_subject_owner(
+        &self,
+        subject: uuid::Uuid,
+    ) -> SidResult<Option<sid_core::models::ProfileId>> {
+        sqlx::query_scalar::<_, sid_core::models::ProfileId>(
+            "SELECT profile_id FROM issued_subjects WHERE subject = ?",
+        )
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("issued subject owner: {e}")))
+    }
+
     async fn unbind_principal(
         &self,
         principal_id: sid_core::models::PrincipalId,

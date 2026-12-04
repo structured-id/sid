@@ -86,7 +86,30 @@ pub(super) async fn insert_profile(tx: &mut Tx<'_>, profile: &Profile) -> SidRes
         .execute(&mut **tx)
         .await
         .map_err(storage("directory resource"))?;
+    // A local Profile is the subject the installation's own applications get
+    // for it; a received identity's record owns the subject its assignment
+    // names instead, written with that assignment.
+    if profile.profile_type.is_local() {
+        insert_issued_subject(tx, profile.id.into_uuid(), profile.id).await?;
+    }
     Ok(())
+}
+
+/// Record `profile_id` as the one owner of the issued `subject`, in the
+/// caller's transaction; a subject another account already owns is
+/// `Conflict` and nothing is written.
+pub(super) async fn insert_issued_subject(
+    tx: &mut Tx<'_>,
+    subject: Uuid,
+    profile_id: ProfileId,
+) -> SidResult<()> {
+    sqlx::query("INSERT INTO issued_subjects (subject, profile_id) VALUES ($1, $2)")
+        .bind(subject)
+        .bind(profile_id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|e| insert_error("issued subject", e))
 }
 
 pub(super) fn resource(row: &sqlx::postgres::PgRow) -> SidResult<DirectoryResource> {
@@ -474,11 +497,12 @@ pub(super) async fn unbind_principal(
     // The principal row lock orders this against a concurrent binding of the
     // same value (its upsert takes the same row), so the entity is never
     // removed under a binding committed meanwhile.
-    sqlx::query("SELECT id FROM principals WHERE id = $1 FOR UPDATE")
-        .bind(principal_id.0)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(storage("lock principal"))?;
+    let locked: Option<(String, String)> =
+        sqlx::query_as("SELECT principal_type, value FROM principals WHERE id = $1 FOR UPDATE")
+            .bind(principal_id.0)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage("lock principal"))?;
     let removed =
         sqlx::query("DELETE FROM principal_bindings WHERE principal_id = $1 AND profile_id = $2")
             .bind(principal_id.0)
@@ -510,7 +534,32 @@ pub(super) async fn unbind_principal(
     .execute(&mut **tx)
     .await
     .map_err(storage("release principal"))?;
+    // A released federated assignment no longer names the subject its
+    // record owned: that ownership ends with it.
+    if let Some(subject) = locked
+        .as_ref()
+        .and_then(|(kind, value)| released_subject(kind, value))
+    {
+        // Only a federated record owns the subject its assignment names; a
+        // local account keeps the id it is issued under.
+        sqlx::query(
+            "DELETE FROM issued_subjects WHERE subject = $1 AND profile_id = $2
+             AND EXISTS (SELECT 1 FROM profiles WHERE id = $2 AND profile_type = $3)",
+        )
+        .bind(subject)
+        .bind(profile_id)
+        .bind(sid_core::models::ProfileType::Federated.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(storage("release issued subject"))?;
+    }
     Ok(true)
+}
+
+/// The issued subject a federated assignment of `kind` and `value` names.
+fn released_subject(kind: &str, value: &str) -> Option<Uuid> {
+    let kind = kind.parse::<PrincipalType>().ok()?;
+    sid_core::models::issued_subject_of(kind, value)
 }
 
 /// Lock the profile row before writing a primary contact, as every primary

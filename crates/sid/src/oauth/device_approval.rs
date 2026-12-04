@@ -90,12 +90,10 @@ impl OAuth {
                 .await?
                 .ok_or(DeviceApprovalError::NotCurrent)?;
             // An approval names the user to the client's organization as an
-            // authorization does: the administrative account approves no
-            // device of another organization. It may still deny one.
+            // authorization does: an account held back from other
+            // organizations approves no device of one. It may still deny one.
             if let Some(recipient) = client.org_id
-                && self
-                    .administrative_account_abroad(recipient, profile_id)
-                    .await?
+                && self.held_back_abroad(recipient, profile_id).await?
             {
                 return Err(CallerError::Denied.into());
             }

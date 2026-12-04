@@ -808,6 +808,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         local_issuer.clone(),
         sid_authn::system_integration::account_api_indicator(&issuer)
             .context("account API indicator")?,
+        storage.clone(),
     )
     .await
     .context("account API verifier")?;

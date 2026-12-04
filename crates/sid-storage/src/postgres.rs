@@ -2835,6 +2835,13 @@ impl StorageBackend for PostgresBackend {
         } else {
             directory::insert_profile(&mut tx, profile).await?;
         }
+        // A received identity's record owns the subject its trusted issuer
+        // named, in the same commit as its assignment: a local Profile or
+        // another record already owning that subject refuses it.
+        if !profile.profile_type.is_local() {
+            directory::insert_issued_subject(&mut tx, registration.received_subject()?, profile.id)
+                .await?;
+        }
 
         if let Some(email) = email {
             sqlx::query(
@@ -3400,6 +3407,16 @@ impl StorageBackend for PostgresBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    async fn issued_subject_owner(&self, subject: Uuid) -> SidResult<Option<ProfileId>> {
+        sqlx::query_scalar::<_, ProfileId>(
+            "SELECT profile_id FROM issued_subjects WHERE subject = $1",
+        )
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("issued subject owner: {e}")))
     }
 
     async fn unbind_principal(

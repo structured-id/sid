@@ -753,6 +753,11 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::unbind_principal(self, principal_id, profile_id, ctx).await
     }
 
+    async fn issued_subject_owner(&self, subject: uuid::Uuid) -> Result<Option<ProfileId>> {
+        self.read(move |tx| super::profile::subject_owner(tx, subject))
+            .await
+    }
+
     async fn count_active_principal_bindings(&self, principal_id: PrincipalId) -> Result<i64> {
         CoordinodeBackend::count_active_principal_bindings(self, principal_id).await
     }

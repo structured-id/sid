@@ -42,7 +42,60 @@ const EMAIL: &str = "c.id AS id, c.profile_id AS profile_id, c.email AS email,
     c.updated_at AS updated_at";
 
 /// Labels of the nodes a profile owns, deleted with it.
-const OWNED: &[&str] = &["SidPhone", "SidEmail"];
+const OWNED: &[&str] = &["SidPhone", "SidEmail", "SidIssuedSubject"];
+
+/// Reserve `subject` as the one this issuer issues for `profile`; a subject
+/// already held by any profile is `Conflict`. The uniqueness constraint on
+/// `SidIssuedSubject.subject` makes a concurrent reservation conflict too.
+pub(super) fn reserve_subject(
+    tx: &Statements<'_>,
+    subject: uuid::Uuid,
+    profile: ProfileId,
+) -> SidResult<()> {
+    if subject_owner(tx, subject)?.is_some() {
+        return Err(SidError::Conflict("issued subject already held".into()));
+    }
+    tx.run(
+        "CREATE (s:SidIssuedSubject {subject: $subject, profile_id: $profile})",
+        Params::default()
+            .with("subject", uuid(&subject))
+            .with("profile", profile_value(profile)),
+    )?;
+    Ok(())
+}
+
+/// Release `subject` while `profile` holds it.
+pub(super) fn release_subject(
+    tx: &Statements<'_>,
+    subject: uuid::Uuid,
+    profile: ProfileId,
+) -> SidResult<()> {
+    tx.run(
+        "MATCH (s:SidIssuedSubject) WHERE s.subject = $subject AND s.profile_id = $profile
+         DETACH DELETE s",
+        Params::default()
+            .with("subject", uuid(&subject))
+            .with("profile", profile_value(profile)),
+    )?;
+    Ok(())
+}
+
+/// The profile holding issued `subject`, read in `tx`.
+pub(super) fn subject_owner(
+    tx: &Statements<'_>,
+    subject: uuid::Uuid,
+) -> SidResult<Option<ProfileId>> {
+    let rows = tx.run(
+        "MATCH (s:SidIssuedSubject) WHERE s.subject = $subject RETURN s.profile_id AS profile_id",
+        Params::default().with("subject", uuid(&subject)),
+    )?;
+    rows.first()
+        .map(|row| {
+            ProfileId::from_uuid(get_uuid(row, "profile_id")?)
+                .map_err(|e| SidError::Storage(format!("issued subject owner: {e}")))
+        })
+        .transpose()
+}
 
 /// The stored form of profile `id`, as every node referring to it keeps it.
 pub(super) fn profile_value(id: ProfileId) -> Value {
@@ -178,6 +231,10 @@ pub(super) fn insert(tx: &Statements<'_>, profile: &Profile) -> SidResult<()> {
             created_at: $created_at, updated_at: $updated_at})",
         profile_params(profile)?,
     )?;
+    // A local account is issued under its own id.
+    if profile.profile_type.is_local() {
+        reserve_subject(tx, *profile.id.as_uuid(), profile.id)?;
+    }
     // Every account is a user of the directory: its resource is assigned
     // with it, under an identifier of its own.
     super::directory::assign_resource(tx, profile)

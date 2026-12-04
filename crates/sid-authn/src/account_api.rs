@@ -8,24 +8,34 @@
 //! (`at+jwt`, RFC 9068 §4) for the account API resource, naming the client
 //! it was issued to, stating the account API credential kind and carrying no
 //! source `pid`. Such a token was issued to a client
-//! of the installation organization under its local issuer, where the
-//! subject rule is the managed Profile (`subject::SubjectRule::for_hop`), so
-//! its `sub` is the local ProfileId: the typed caller is resolved from that
-//! verified context, never from the shape of `sub`.
+//! of the installation organization under its local issuer, so its `sub` is
+//! the subject that issuer issues for the account at its own applications: a
+//! local Profile's id, or the received subject a federated record owns. The
+//! typed caller is the owner the issued-subject index names for that exact
+//! `sub`, never what the shape of `sub` suggests.
 
 use std::sync::Arc;
 
 use sid_core::models::{OidcIssuer, ProfileId, ResourceIndicator};
 use sid_core::{Error as SidError, Result as SidResult};
+use sid_plugin::storage::StorageBackend;
 
 use crate::issuer::IssuerRegistry;
 use crate::jwt::{AccessTokenClaims, IssuedCredential};
 use crate::resource_token::ResourceTokenVerifier;
 
 /// Verifies access tokens for the account API.
-#[derive(Debug)]
 pub struct AccountApiVerifier {
     tokens: ResourceTokenVerifier,
+    storage: Arc<dyn StorageBackend>,
+}
+
+impl std::fmt::Debug for AccountApiVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountApiVerifier")
+            .field("tokens", &self.tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A verified account API token and the Profile it acts for.
@@ -37,14 +47,16 @@ pub struct AccountApiToken {
 
 impl AccountApiVerifier {
     /// A verifier of `issuer`'s tokens for the account API `indicator`, with
-    /// its current keys.
+    /// its current keys, resolving their subjects in `storage`.
     pub async fn new(
         issuers: Arc<IssuerRegistry>,
         issuer: OidcIssuer,
         indicator: ResourceIndicator,
+        storage: Arc<dyn StorageBackend>,
     ) -> SidResult<Self> {
         Ok(Self {
             tokens: ResourceTokenVerifier::new(issuers, issuer, indicator).await?,
+            storage,
         })
     }
 
@@ -68,7 +80,28 @@ impl AccountApiVerifier {
         if claims.credential_kind != Some(IssuedCredential::AccountApi) {
             return Err(refused("not an account API credential"));
         }
-        let profile_id = ProfileId::parse(&claims.sub).map_err(|_| refused("subject"))?;
+        // The account the issuer issued this exact subject for; a subject it
+        // issues for nobody (released, or never issued) acts for no one.
+        let subject = uuid::Uuid::parse_str(&claims.sub).map_err(|_| refused("subject"))?;
+        let profile_id = self
+            .storage
+            .issued_subject_owner(subject)
+            .await?
+            .ok_or_else(|| refused("subject issued for no account"))?;
+        // The token belongs to the session it was issued in: a subject that
+        // has since moved to another account takes none of its tokens along.
+        let session = claims
+            .sid
+            .parse::<sid_core::models::SessionId>()
+            .map_err(|_| refused("session"))?;
+        let issued_to = self
+            .storage
+            .get_session(session)
+            .await?
+            .map(|s| s.profile_id);
+        if issued_to != Some(profile_id) {
+            return Err(refused("session of another account"));
+        }
         Ok(AccountApiToken { claims, profile_id })
     }
 }
