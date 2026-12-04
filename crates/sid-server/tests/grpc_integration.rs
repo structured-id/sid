@@ -9133,21 +9133,16 @@ async fn test_complete_step_up_totp_elevates_session() {
         },
         &bearer,
     );
-    let resp = svc.auth.complete_step_up(req).await.unwrap().into_inner();
-
-    // Verify response has elevated token.
-    assert!(
-        !resp.new_session_token.is_empty(),
-        "should return new token"
-    );
+    let answered = svc.auth.complete_step_up(req).await.unwrap();
+    // The rotated token arrives in the response's authorization metadata,
+    // never in the message.
+    let rotated = common::opaque_client::bearer(&answered);
+    let resp = answered.into_inner();
     assert_eq!(resp.acr, "urn:sid:acr:standard");
     assert!(resp.amr.contains(&"otp".to_string()));
 
     // Verify new token is valid and has elevated ACR.
-    let new_claims = svc
-        .jwt
-        .validate_access_token(&resp.new_session_token)
-        .unwrap();
+    let new_claims = svc.jwt.validate_access_token(&rotated).unwrap();
     assert_eq!(new_claims.acr, "urn:sid:acr:standard");
 
     // Verify session was elevated in storage.
@@ -9257,13 +9252,12 @@ async fn test_complete_step_up_recovery_code_is_single_use() {
     let (svc, bearer) = recovery_step_up_fixture("AAAA-BBBB-CCCC", CredentialStatus::Active).await;
 
     // Each step-up rotates the token, so later calls use the one it returned.
-    let rotated = svc
-        .auth
-        .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
-        .await
-        .unwrap()
-        .into_inner()
-        .new_session_token;
+    let rotated = common::opaque_client::bearer(
+        &svc.auth
+            .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
+            .await
+            .unwrap(),
+    );
     let err = svc
         .auth
         .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &rotated))
@@ -9295,21 +9289,20 @@ async fn test_a_lost_step_up_response_is_delivered_again() {
         .auth
         .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
         .await
-        .unwrap()
-        .into_inner();
+        .unwrap();
     let again = svc
         .auth
         .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
         .await
-        .expect("the committed step-up, delivered again")
-        .into_inner();
-    assert_eq!(again.new_session_token, lost.new_session_token);
-    assert_eq!(again.acr, lost.acr);
+        .expect("the committed step-up, delivered again");
+    let lost_token = common::opaque_client::bearer(&lost);
+    assert_eq!(common::opaque_client::bearer(&again), lost_token);
+    assert_eq!(again.get_ref().acr, lost.get_ref().acr);
 
     // The other code still completes a later step-up of the rotated token:
     // the retry spent nothing.
     svc.auth
-        .complete_step_up(recovery_step_up("ZZZZ-ZZZZ-ZZZZ", &lost.new_session_token))
+        .complete_step_up(recovery_step_up("ZZZZ-ZZZZ-ZZZZ", &lost_token))
         .await
         .expect("the remaining code is unspent");
 }
@@ -9334,9 +9327,8 @@ async fn test_a_redelivered_step_up_stops_the_replaced_token() {
         .auth
         .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
         .await
-        .expect("the committed step-up")
-        .into_inner();
-    assert!(!again.new_session_token.is_empty());
+        .expect("the committed step-up");
+    assert!(!common::opaque_client::bearer(&again).is_empty());
 
     let replica = svc
         .restarted_with(std::sync::Arc::new(
@@ -9364,20 +9356,18 @@ async fn test_a_redelivered_step_up_stops_the_replaced_token() {
 async fn test_a_superseded_step_up_is_not_delivered_again() {
     use sid_core::models::credential::CredentialStatus;
     let (svc, bearer) = recovery_step_up_fixture("AAAA-BBBB-CCCC", CredentialStatus::Active).await;
-    let first = svc
-        .auth
-        .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
-        .await
-        .unwrap()
-        .into_inner()
-        .new_session_token;
-    let second = svc
-        .auth
-        .complete_step_up(recovery_step_up("ZZZZ-ZZZZ-ZZZZ", &first))
-        .await
-        .expect("a step-up of the rotated token")
-        .into_inner()
-        .new_session_token;
+    let first = common::opaque_client::bearer(
+        &svc.auth
+            .complete_step_up(recovery_step_up("AAAA-BBBB-CCCC", &bearer))
+            .await
+            .unwrap(),
+    );
+    let second = common::opaque_client::bearer(
+        &svc.auth
+            .complete_step_up(recovery_step_up("ZZZZ-ZZZZ-ZZZZ", &first))
+            .await
+            .expect("a step-up of the rotated token"),
+    );
 
     let late = svc
         .auth
@@ -9385,7 +9375,7 @@ async fn test_a_superseded_step_up_is_not_delivered_again() {
         .await;
     assert!(
         late.as_ref()
-            .map_or(true, |r| r.get_ref().new_session_token != first),
+            .map_or(true, |r| common::opaque_client::bearer(r) != first),
         "the replaced token was delivered again: {late:?}"
     );
     let refused = late.expect_err("a superseded step-up delivers nothing");

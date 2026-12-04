@@ -829,13 +829,12 @@ async fn a_completion_whose_token_a_step_up_replaced_is_not_delivered_again() {
     step_up
         .metadata_mut()
         .insert("authorization", format!("Bearer {first}").parse().unwrap());
-    let rotated = svc
-        .auth
-        .complete_step_up(step_up)
-        .await
-        .expect("a step-up of the completed session")
-        .into_inner()
-        .new_session_token;
+    let rotated = bearer(
+        &svc.auth
+            .complete_step_up(step_up)
+            .await
+            .expect("a step-up of the completed session"),
+    );
     assert_ne!(rotated, first);
 
     let late = svc.auth.verify_recovery_code(complete()).await;
