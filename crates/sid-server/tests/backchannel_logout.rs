@@ -210,6 +210,46 @@ async fn test_delivery_posts_logout_token_for_the_session() {
     );
 }
 
+/// A handler for endpoints registered by parties outside the service never
+/// posts to a non-public address: a loopback endpoint receives nothing and
+/// the logout ends cancelled, not done. (The installation handler delivers
+/// to such an endpoint: the other tests here use one.)
+/// Bug prevented: a hosted tenant registering an internal address made the
+/// service post logout tokens into its own network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_registered_endpoint_on_a_private_address_is_not_posted_to() {
+    let mock = MockRp::start().await;
+    let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let keys = common::test_key_manager();
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        storage.as_ref(),
+        keys.as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        common::test_org(),
+    )
+    .await
+    .unwrap();
+    let issuers = Arc::new(IssuerRegistry::new(storage.clone(), keys));
+    let registered = common::crypto::with_tls(|| {
+        BackChannelLogoutHandler::for_registered_endpoints(issuers, storage.clone())
+    });
+    let delivery = LogoutDelivery {
+        client_id: "client-456".into(),
+        issuer_id: issuer.id,
+        sub: subject(),
+        session_id: "0192b1e0-7c3a-7f4e-8a5d-3c2b1a0f9e8e".into(),
+    };
+
+    let outcome = registered.handle(&claimed(&delivery)).await;
+
+    assert!(
+        matches!(&outcome, WorkOutcome::Cancelled(r) if r == "the endpoint is not a public address"),
+        "{outcome:?}"
+    );
+    let posted = tokio::time::timeout(Duration::from_millis(300), mock.listener.accept()).await;
+    assert!(posted.is_err(), "the private endpoint was posted to");
+}
+
 /// The logout names the subject the session's tokens carried, as recorded
 /// when they were issued, in an explicitly typed, expiring logout token
 /// (Back-Channel Logout 1.0 §2.4). Nothing is recomputed from today's

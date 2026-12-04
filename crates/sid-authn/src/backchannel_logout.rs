@@ -39,12 +39,17 @@ pub struct BackChannelLogoutHandler {
     issuers: Arc<IssuerRegistry>,
     clients: Arc<dyn ClientResourceRegistry>,
     http: reqwest::Client,
+    /// Deliver only to public addresses: the endpoints were registered by
+    /// parties outside the installation.
+    public_only: bool,
 }
 
 impl BackChannelLogoutHandler {
     /// A handler issuing each logout token as the issuer of the ended
     /// session's tokens, naming the subject those tokens carried, to the
-    /// endpoint `clients` registers for the session's client.
+    /// endpoint `clients` registers for the session's client. The endpoints
+    /// are the installation's own configuration: an internal address is a
+    /// relying party it set up.
     pub fn new(
         issuers: Arc<IssuerRegistry>,
         clients: Arc<dyn ClientResourceRegistry>,
@@ -57,6 +62,29 @@ impl BackChannelLogoutHandler {
             issuers,
             clients,
             http,
+            public_only: false,
+        })
+    }
+
+    /// As [`Self::new`], for endpoints registered by parties outside the
+    /// service (the managers of hosted organizations): an endpoint naming a
+    /// non-public address is never posted to, names resolve only to public
+    /// addresses, and no redirect is followed, since a relying party confirms
+    /// a logout with its own answer (Back-Channel Logout 1.0 §2.8).
+    pub fn for_registered_endpoints(
+        issuers: Arc<IssuerRegistry>,
+        clients: Arc<dyn ClientResourceRegistry>,
+    ) -> Result<Self, sid_plugin::http::HttpClientError> {
+        let http = sid_plugin::http::public_client_builder()?
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(DELIVERY_TIMEOUT)
+            .build()?;
+        Ok(Self {
+            kind: WorkKind::new(LOGOUT_DELIVERY_KIND).expect("the logout kind is valid"),
+            issuers,
+            clients,
+            http,
+            public_only: true,
         })
     }
 }
@@ -96,6 +124,13 @@ impl WorkHandler for BackChannelLogoutHandler {
         let Some(logout_uri) = client.backchannel_logout_uri.as_deref() else {
             return WorkOutcome::Cancelled("no back-channel logout endpoint".into());
         };
+        if self.public_only
+            && !url::Url::parse(logout_uri)
+                .is_ok_and(|url| sid_plugin::http::public_destination(&url))
+        {
+            // Not sent: the address could be one of the service's own.
+            return WorkOutcome::Cancelled("the endpoint is not a public address".into());
+        }
         // Signed by the issuer the session's tokens came from, never by the
         // one today's registration would select: the client must still be
         // that issuer's.
