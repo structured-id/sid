@@ -128,9 +128,12 @@ pub const ISSUING_METHODS: &[&str] = &[
     "/sid.v1.authn.AuthService/CompletePasswordReset",
 ];
 
-/// The second factor that completes a pending sign-in: it reads that context
-/// and delivers the session.
-pub const PENDING_COMPLETING_METHOD: &str = "/sid.v1.authn.AuthService/VerifyTotp";
+/// The second factors that complete a pending sign-in: each reads that
+/// context and delivers the session.
+pub const PENDING_COMPLETING_METHODS: &[&str] = &[
+    "/sid.v1.authn.AuthService/VerifyTotp",
+    "/sid.v1.authn.AuthService/VerifyRecoveryCode",
+];
 
 /// The consent interaction: the sign-in page reviews and decides, for the
 /// browser's session, the operation the authorization endpoint raised.
@@ -145,7 +148,7 @@ pub const CONSENT_METHODS: &[&str] = &[
 /// single sign-on, the consent interaction reads it for the operation
 /// authorization raised, end-session reads and clears it, the sign-in ceremonies
 /// that complete a session set it, and a second factor completing a pending
-/// sign-in reads that context first. A federated entry's start sets the
+/// sign-in (TOTP or a recovery code) reads that context first. A federated entry's start sets the
 /// correlation cookie of the entry it starts and reads none; its return
 /// reads and clears that cookie, may set a further entry's and sets the
 /// session it admits. Discovery, keys, token, UserInfo, introspection,
@@ -179,7 +182,9 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
         "/oauth2/authorize" => Some(SessionCookieUse::Read),
         "/oauth2/end-session" => Some(SessionCookieUse::ReadAndClear),
         _ => match api_method(endpoint) {
-            Some(PENDING_COMPLETING_METHOD) => Some(SessionCookieUse::ReadAndIssue),
+            Some(method) if PENDING_COMPLETING_METHODS.contains(&method) => {
+                Some(SessionCookieUse::ReadAndIssue)
+            }
             Some(method) if ISSUING_METHODS.contains(&method) => Some(SessionCookieUse::Issue),
             Some(method) if CONSENT_METHODS.contains(&method) => Some(SessionCookieUse::Read),
             _ => None,

@@ -149,6 +149,8 @@ dev-perf-test = []
 client-conformance = []
 
 [dev-dependencies]
+# The pause before a sign-in's session commit the reset race tests hold.
+sid = { workspace = true, features = ["test-support"] }
 sid-crypto = { workspace = true, features = ["primitives"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -16,8 +16,8 @@ fn addressed_path_names_handle_and_method() {
 /// not serve.
 #[test]
 fn every_issuing_method_is_published() {
-    use sid_infra::route::{ISSUING_METHODS, PENDING_COMPLETING_METHOD};
-    for method in ISSUING_METHODS.iter().chain(&[PENDING_COMPLETING_METHOD]) {
+    use sid_infra::route::{ISSUING_METHODS, PENDING_COMPLETING_METHODS};
+    for method in ISSUING_METHODS.iter().chain(PENDING_COMPLETING_METHODS) {
         assert!(BROWSER_METHODS.contains(method), "{method}");
     }
 }

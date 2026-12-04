@@ -2925,6 +2925,8 @@ fn client_settings(kind: ApplicationType) -> ClientRoleSettings {
         claim_mappings: vec![],
         // No logout retry budget: the default.
         backchannel_logout_retries: None,
+        // No back-channel logout endpoint.
+        backchannel_logout: None,
     }
 }
 
@@ -4032,6 +4034,8 @@ async fn test_admin_update_client_role() {
             claim_mappings: None,
             // Left out: the logout retry budget stays as it is.
             backchannel_logout_retries: None,
+            // Left out: the logout endpoint stays as it is.
+            backchannel_logout: None,
         },
     );
 
@@ -4535,6 +4539,214 @@ async fn test_admin_sets_a_clients_logout_retry_budget() {
         .client
         .unwrap();
     assert_eq!(renamed.backchannel_logout_retries, 7, "left out, it stays");
+}
+
+/// A client's manager registers, reads back, changes and removes its
+/// back-channel logout endpoint on the same client: creation stores it, an
+/// update replaces it and leaving it out keeps it, an empty URI removes it,
+/// and a URI that is not an absolute https URL without a fragment is refused
+/// on its field and changes nothing. A late retry of the earlier change
+/// leaves the later removal effective. The issuer and client identifier stay.
+/// Bug prevented: an issuer that advertises back-channel logout while no
+/// administrator's client can register where its logout tokens go, so no
+/// relying party of an organization is ever told of a logout.
+#[tokio::test]
+async fn test_admin_registers_a_clients_logout_endpoint() {
+    use sid_proto::sid::v1::BackchannelLogout;
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let endpoint = |uri: &str, session_required: bool| BackchannelLogout {
+        uri: uri.to_string(),
+        session_required,
+    };
+
+    let created = svc
+        .project
+        .create_application(create_app(
+            &svc,
+            "Notes",
+            Some(ClientRoleSettings {
+                backchannel_logout: Some(endpoint("https://rp.sid.example.com/logout?x=1", true)),
+                ..client_settings(ApplicationType::Web)
+            }),
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap()
+        .client
+        .unwrap();
+    assert_eq!(
+        created.backchannel_logout_uri.as_deref(),
+        Some("https://rp.sid.example.com/logout?x=1"),
+        "the query is kept"
+    );
+    assert!(created.backchannel_logout_session_required);
+
+    let refused = svc
+        .project
+        .create_application(create_app(
+            &svc,
+            "Plain",
+            Some(ClientRoleSettings {
+                backchannel_logout: Some(endpoint("http://rp.sid.example.com/logout", false)),
+                ..client_settings(ApplicationType::Web)
+            }),
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(refused.details()).contains("client.backchannel_logout.uri"),
+        "the refusal names the field: {refused:?}"
+    );
+
+    let set = |uri: &str| UpdateClientRoleRequest {
+        client_id: created.client_id.clone(),
+        backchannel_logout: Some(endpoint(uri, false)),
+        ..Default::default()
+    };
+    let change = admin_request(&svc, set("https://rp.sid.example.com/v2/logout"));
+    let change_key = change.metadata().clone();
+    let changed = svc
+        .project
+        .update_client_role(change)
+        .await
+        .unwrap()
+        .into_inner()
+        .client
+        .unwrap();
+    assert_eq!(
+        changed.backchannel_logout_uri.as_deref(),
+        Some("https://rp.sid.example.com/v2/logout")
+    );
+    assert!(!changed.backchannel_logout_session_required);
+    assert_eq!(changed.client_id, created.client_id);
+    assert_eq!(changed.issuer, created.issuer);
+
+    for bad in [
+        "https://rp.sid.example.com/logout#top",
+        "/logout",
+        "https://rp:secret@rp.sid.example.com/logout",
+    ] {
+        let refused = svc
+            .project
+            .update_client_role(admin_request(&svc, set(bad)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::InvalidArgument,
+            "{bad}: {refused:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(refused.details()).contains("backchannel_logout.uri"),
+            "{bad}: the refusal names the field: {refused:?}"
+        );
+    }
+    let stored = svc
+        .storage
+        .get_oauth2_client(&created.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.backchannel_logout_uri.as_deref(),
+        Some("https://rp.sid.example.com/v2/logout"),
+        "a refused endpoint changes nothing"
+    );
+
+    let renamed = svc
+        .project
+        .update_client_role(admin_request(
+            &svc,
+            UpdateClientRoleRequest {
+                client_id: created.client_id.clone(),
+                name: Some("Renamed".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .client
+        .unwrap();
+    assert_eq!(
+        renamed.backchannel_logout_uri.as_deref(),
+        Some("https://rp.sid.example.com/v2/logout"),
+        "left out, it stays"
+    );
+
+    let removed = svc
+        .project
+        .update_client_role(admin_request(&svc, set("")))
+        .await
+        .unwrap()
+        .into_inner()
+        .client
+        .unwrap();
+    assert_eq!(removed.backchannel_logout_uri, None);
+
+    // The change, retried under its own key after the removal, answers what
+    // it did then and does not register the endpoint again.
+    let mut retry = Request::new(set("https://rp.sid.example.com/v2/logout"));
+    *retry.metadata_mut() = change_key;
+    svc.project.update_client_role(retry).await.unwrap();
+    let stored = svc
+        .storage
+        .get_oauth2_client(&created.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.backchannel_logout_uri, None,
+        "the removal stays effective"
+    );
+}
+
+/// The integration's managed client keeps the endpoint SID provisions: an
+/// administrator's edit of it is refused like any other setting.
+#[tokio::test]
+async fn test_managed_clients_logout_endpoint_is_not_edited() {
+    let mut client = test_client();
+    client.backchannel_logout_uri = Some("https://account.sid.example.com/logout".into());
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_system_project()
+            .with_account_client(client.clone()),
+    );
+    let refused = svc
+        .project
+        .update_client_role(admin_request(
+            &svc,
+            UpdateClientRoleRequest {
+                client_id: client.client_id.clone(),
+                backchannel_logout: Some(sid_proto::sid::v1::BackchannelLogout {
+                    uri: String::new(),
+                    session_required: false,
+                }),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "{refused:?}"
+    );
+    let stored = svc
+        .storage
+        .get_oauth2_client(&client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.backchannel_logout_uri, client.backchannel_logout_uri,
+        "the provisioned endpoint stays"
+    );
 }
 
 /// A post-logout redirect URI an administrator sets is held to the redirect
@@ -5213,6 +5425,7 @@ async fn test_e2e_admin_project_and_application_flow() {
                     dpop: None,
                     claim_mappings: vec![],
                     backchannel_logout_retries: None,
+                    backchannel_logout: None,
                 }),
                 resource: None,
                 org_id: None,
@@ -10985,16 +11198,19 @@ async fn test_complete_password_reset_requires_verified_session() {
     );
 }
 
-/// A completed password reset ends every earlier session everywhere: their
-/// access tokens stop at once and each RP they signed in to is owed a
-/// back-channel logout. The reset session is then used up.
-#[tokio::test]
-async fn test_complete_password_reset_ends_earlier_sessions() {
+/// A verified reset of a profile holding `earlier`, an RP's session, with
+/// the completion request of its new password built as the client builds it.
+async fn prepared_reset() -> (
+    TestServices,
+    Session,
+    sid_core::models::ResetSessionId,
+    CompletePasswordResetRequest,
+) {
     use sid_opaque_ke::{
         ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
     };
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    use sid_plugin::{StorageBackend, WorkStore};
+    use sid_plugin::StorageBackend;
 
     let profile = test_profile();
     let mut earlier = Session::new(
@@ -11062,13 +11278,24 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
             ClientRegistrationFinishParameters::default(),
         )
         .unwrap();
+    let request = CompletePasswordResetRequest {
+        operation_id: context.operation_id,
+        registration_record: finish.message.serialize().to_vec(),
+        proof: None,
+    };
+    (svc, earlier, reset.id, request)
+}
 
+/// A completed password reset ends every earlier session everywhere: their
+/// access tokens stop at once and each RP they signed in to is owed a
+/// back-channel logout. The reset session is then used up.
+#[tokio::test]
+async fn test_complete_password_reset_ends_earlier_sessions() {
+    use sid_plugin::WorkStore;
+
+    let (svc, earlier, reset, request) = prepared_reset().await;
     svc.auth
-        .complete_password_reset(Request::new(CompletePasswordResetRequest {
-            operation_id: context.operation_id,
-            registration_record: finish.message.serialize().to_vec(),
-            proof: None,
-        }))
+        .complete_password_reset(Request::new(request))
         .await
         .unwrap();
 
@@ -11086,16 +11313,68 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
         svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
-    let reset = svc
-        .storage
-        .get_reset_session(reset.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let reset = svc.storage.get_reset_session(reset).await.unwrap().unwrap();
     assert_eq!(
         reset.status,
         sid_core::models::ResetSessionStatus::Completed
     );
+}
+
+/// A reset whose commit the storage fails is reported as a failure and
+/// changes nothing: the earlier session lives on with its tokens, no logout
+/// is owed and the reset stays verified. A retry of that operation after
+/// the storage recovers finds no recorded result and commits nothing.
+/// Bug prevented: a reset reported done, or partly applied, when its
+/// commit failed, leaving the old password's session ended in part or
+/// usable while the holder was told the password changed.
+#[tokio::test]
+async fn test_a_failed_reset_commit_changes_nothing() {
+    use sid_plugin::WorkStore;
+
+    let (svc, earlier, reset, request) = prepared_reset().await;
+    svc.mock_storage.fail_reset_completion(true);
+    let refused = svc
+        .auth
+        .complete_password_reset(Request::new(request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Internal, "{refused:?}");
+    assert!(svc.storage.get_session(earlier.id).await.unwrap().is_some());
+    assert!(
+        !svc.revocation_cache
+            .is_revoked("", &earlier.id.to_string())
+            .await
+            .unwrap()
+    );
+    let owed = sid_core::models::LogoutDelivery::for_ended_session(&earlier)
+        .unwrap()
+        .work_id();
+    assert!(svc.mock_storage.get_work(owed).await.unwrap().is_none());
+    assert_eq!(
+        svc.storage
+            .get_reset_session(reset)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        sid_core::models::ResetSessionStatus::Verified
+    );
+
+    // The storage answers again. The operation was taken for its commit and
+    // recorded no result, so its retry resolves nothing and commits nothing:
+    // a reset continues only with a new operation.
+    svc.mock_storage.fail_reset_completion(false);
+    let retried = svc
+        .auth
+        .complete_password_reset(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        common::error_reason(&retried).as_deref(),
+        Some("OPERATION_EXPIRED")
+    );
+    assert!(svc.storage.get_session(earlier.id).await.unwrap().is_some());
+    assert!(svc.mock_storage.get_work(owed).await.unwrap().is_none());
 }
 
 // ═══════════════════════════════════════════════════════════════════

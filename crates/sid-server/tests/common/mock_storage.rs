@@ -92,6 +92,9 @@ pub struct MockStorageInner {
     reset_count_fails: bool,
     /// Storing a reset session fails as a storage fault would.
     reset_save_fails: bool,
+    /// Committing a password reset fails as a storage fault would, before
+    /// anything of it is stored.
+    reset_completion_fails: bool,
     /// Reading a profile's sign-in history (recent sessions, designated
     /// countries) fails as a storage fault would.
     login_history_fails: bool,
@@ -490,6 +493,13 @@ impl MockStorage {
         self
     }
 
+    /// From now on, committing a password reset fails and stores nothing
+    /// (`fails`), or works again.
+    #[allow(dead_code)]
+    pub fn fail_reset_completion(&self, fails: bool) {
+        self.inner.lock().unwrap().reset_completion_fails = fails;
+    }
+
     /// Storage that cannot read a profile's sign-in history.
     #[allow(dead_code)]
     pub fn with_failing_login_history(self) -> Self {
@@ -577,6 +587,30 @@ impl MockStorage {
                 created_at: client.created_at,
                 updated_at: client.created_at,
             });
+        inner
+            .oauth2_clients
+            .insert(client.client_id.clone(), client);
+        drop(inner);
+        self
+    }
+
+    /// Storage holding `client` as the client role of the account
+    /// integration's application, which SID provisions and keeps.
+    #[allow(dead_code)]
+    pub fn with_account_client(self, client: OAuth2Client) -> Self {
+        let mut inner = self.inner.lock().unwrap();
+        inner.applications.insert(
+            client.application_id,
+            Application {
+                id: client.application_id,
+                project_id: client.project_id,
+                name: "Account".into(),
+                system: Some(sid_core::models::SystemIntegration::Account),
+                revision: 0,
+                created_at: client.created_at,
+                updated_at: client.created_at,
+            },
+        );
         inner
             .oauth2_clients
             .insert(client.client_id.clone(), client);
@@ -7164,6 +7198,9 @@ impl StorageBackend for MockStorage {
             ));
         }
         let mut inner = self.inner.lock().unwrap();
+        if inner.reset_completion_fails {
+            return Err(sid_core::Error::Storage("commit password reset".into()));
+        }
         let Some(reset) = inner.reset_sessions.get(&id.0) else {
             return Ok(None);
         };

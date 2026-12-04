@@ -630,6 +630,10 @@ impl Projects {
         }
         dcr::validate_post_logout_redirect_uris(&settings.post_logout_redirect_uris, app_type)
             .map_err(|e| invalid_field("client.post_logout_redirect_uris", e.to_string()))?;
+        let logout_endpoint = LogoutEndpoint::from_wire(
+            settings.backchannel_logout,
+            "client.backchannel_logout.uri",
+        )?;
         let (dpop_mode, dpop_proof_max_age) = issuer_dpop(
             settings.dpop,
             "client.dpop.mode",
@@ -693,8 +697,8 @@ impl Projects {
             min_device_assurance: None,
             require_verified_email: None,
             require_verified_phone: None,
-            backchannel_logout_uri: None,
-            backchannel_logout_session_required: false,
+            backchannel_logout_uri: logout_endpoint.uri,
+            backchannel_logout_session_required: logout_endpoint.session_required,
             backchannel_logout_retries: logout_retries(
                 settings.backchannel_logout_retries,
                 "client.backchannel_logout_retries",
@@ -2042,7 +2046,8 @@ impl Projects {
             || req.post_logout_redirect_uris.is_some()
             || req.claim_requests.is_some()
             || req.claim_mappings.is_some()
-            || req.backchannel_logout_retries.is_some();
+            || req.backchannel_logout_retries.is_some()
+            || req.backchannel_logout.is_some();
         if edits_settings && self.is_system(client.application_id).await? {
             return Err(ProjectError::SystemManaged {
                 application: client.application_id,
@@ -2120,6 +2125,14 @@ impl Projects {
         if let Some(retries) = req.backchannel_logout_retries {
             client.backchannel_logout_retries =
                 logout_retries(Some(retries), "backchannel_logout_retries")?;
+        }
+        // The endpoint, replaced as a whole when given; an empty URI removes
+        // it. A delivery reads the endpoint when it is attempted, so one
+        // already owed is not sent after a removal.
+        if let Some(endpoint) = req.backchannel_logout {
+            let endpoint = LogoutEndpoint::from_wire(Some(endpoint), "backchannel_logout.uri")?;
+            client.backchannel_logout_uri = endpoint.uri;
+            client.backchannel_logout_session_required = endpoint.session_required;
         }
         // The issuer's DPoP settings, replaced as a whole when given. What
         // the client registered for itself is its own and is not edited
@@ -2538,6 +2551,42 @@ fn logout_retries(
         sid_core::models::LogoutRetries::try_from(retries)
             .map_err(|e| invalid_field(field, e.to_string()))
     })
+}
+
+/// A client's back-channel logout endpoint as its manager sets it.
+struct LogoutEndpoint {
+    uri: Option<String>,
+    session_required: bool,
+}
+
+impl LogoutEndpoint {
+    /// The endpoint `wire` asks for: none when absent or its URI is empty,
+    /// else a URI that passes [`dcr::validate_backchannel_logout_uri`],
+    /// refused on `field` otherwise.
+    fn from_wire(
+        wire: Option<v1::BackchannelLogout>,
+        field: &'static str,
+    ) -> Result<Self, ProjectError> {
+        let Some(wire) = wire else {
+            return Ok(Self {
+                uri: None,
+                session_required: false,
+            });
+        };
+        let uri = match wire.uri.trim() {
+            "" => None,
+            uri => {
+                dcr::validate_backchannel_logout_uri(uri)
+                    .map_err(|e| invalid_field(field, e.to_string()))?;
+                Some(uri.to_owned())
+            }
+        };
+        // Without an endpoint there is no token whose session it could name.
+        Ok(Self {
+            session_required: uri.is_some() && wire.session_required,
+            uri,
+        })
+    }
 }
 
 /// The key set a registration sends in `jwks` (RFC 7591 §2); left out, none.
