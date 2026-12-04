@@ -40,6 +40,11 @@ pub enum RecordError {
     /// entry can be made again.
     #[error("the identity's assignment routes to no record")]
     Released,
+    /// The issuer's subject is already the subject another account here is
+    /// issued under (a local Profile's id, or another issuer's record): the
+    /// record is not created and nothing is written.
+    #[error("the received subject is already issued for another account")]
+    SubjectHeld,
     #[error(transparent)]
     Storage(#[from] sid_core::Error),
 }
@@ -86,11 +91,17 @@ pub async fn record_of(
     };
     match storage.register_profile(&registration, ctx).await {
         Ok(()) => {}
-        // Another entry of the same identity created it first.
+        // Another entry of the same identity created it first, or the
+        // subject is issued for another account already.
         Err(sid_core::Error::Conflict(_)) => {
-            return existing(storage, &value)
-                .await?
-                .ok_or(RecordError::Released);
+            if let Some(found) = existing(storage, &value).await? {
+                return Ok(found);
+            }
+            return Err(if storage.issued_subject_owner(subject).await?.is_some() {
+                RecordError::SubjectHeld
+            } else {
+                RecordError::Released
+            });
         }
         Err(e) => return Err(e.into()),
     }

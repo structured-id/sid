@@ -5,7 +5,7 @@ use sid_core::models::oauth2_client::{
 };
 use sid_core::models::oidc_issuer::IssuerHandle;
 use sid_core::models::security_policy::EnforcementMode;
-use sid_core::models::{BindingId, IssuerId, OrgId, Profile, ProjectId};
+use sid_core::models::{BindingId, IssuerId, OrgId, Principal, Profile, ProfileType, ProjectId};
 use sid_storage::sqlite::SqliteBackend;
 
 fn org_a() -> OrgId {
@@ -29,14 +29,14 @@ fn local_issuer(org: OrgId) -> OidcIssuer {
     }
 }
 
-async fn storage_with_profile() -> (SqliteBackend, ProfileId) {
+async fn storage_with_profile() -> (SqliteBackend, Profile) {
     let storage = SqliteBackend::new_in_memory().await.unwrap();
     let profile = Profile::new(Some("subject-holder"));
     storage
         .create_profile(&profile, AuditEntry::system("test", "profile").into())
         .await
         .unwrap();
-    (storage, profile.id)
+    (storage, profile)
 }
 
 fn make_client(subject_type: SubjectType) -> OAuth2Client {
@@ -87,8 +87,8 @@ fn make_client(subject_type: SubjectType) -> OAuth2Client {
     }
 }
 
-async fn binding_sub(storage: &SqliteBackend, pid: ProfileId, client: &OAuth2Client) -> String {
-    resolve_subject(storage, pid, client, SubjectRule::OrganizationBinding)
+async fn binding_sub(storage: &SqliteBackend, profile: &Profile, client: &OAuth2Client) -> String {
+    resolve_subject(storage, profile, client, SubjectRule::OrganizationBinding)
         .await
         .unwrap()
 }
@@ -130,12 +130,14 @@ async fn test_local_issuer_to_a_foreign_recipient_is_its_binding() {
         SubjectRule::OrganizationBinding
     );
     // What the token carries is the Binding to that organization.
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let rule = SubjectRule::for_hop(&issuer, &client, org_a()).unwrap();
-    let sub = resolve_subject(&storage, pid, &client, rule).await.unwrap();
-    assert_ne!(sub, pid.to_string());
+    let sub = resolve_subject(&storage, &profile, &client, rule)
+        .await
+        .unwrap();
+    assert_ne!(sub, profile.id.to_string());
     let binding = storage
-        .find_service_binding(pid, &binding_scope(&client).unwrap())
+        .find_service_binding(profile.id, &binding_scope(&client).unwrap())
         .await
         .unwrap()
         .expect("the Binding to the foreign recipient");
@@ -176,15 +178,15 @@ fn test_client_outside_the_issuers_organization_has_no_rule() {
 /// even for a client stored with pairwise metadata.
 #[tokio::test]
 async fn test_managed_profile_is_the_profile_id() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client = make_client(SubjectType::Pairwise);
-    let sub = resolve_subject(&storage, pid, &client, SubjectRule::ManagedProfile)
+    let sub = resolve_subject(&storage, &profile, &client, SubjectRule::ManagedProfile)
         .await
         .unwrap();
-    assert_eq!(sub, pid.to_string());
+    assert_eq!(sub, profile.id.to_string());
     assert!(
         storage
-            .find_service_binding(pid, &binding_scope(&client).unwrap())
+            .find_service_binding(profile.id, &binding_scope(&client).unwrap())
             .await
             .unwrap()
             .is_none()
@@ -196,14 +198,14 @@ async fn test_managed_profile_is_the_profile_id() {
 /// stored with public metadata.
 #[tokio::test]
 async fn test_organization_binding_is_the_binding_id() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client = make_client(SubjectType::Public);
-    let res = binding_sub(&storage, pid, &client).await;
+    let res = binding_sub(&storage, &profile, &client).await;
 
     let binding_id = BindingId::parse(&res).expect("the subject is a BindingId");
-    assert_ne!(res, pid.to_string());
+    assert_ne!(res, profile.id.to_string());
     let stored = storage
-        .find_service_binding(pid, &binding_scope(&client).unwrap())
+        .find_service_binding(profile.id, &binding_scope(&client).unwrap())
         .await
         .unwrap()
         .expect("the first visit allocated a binding");
@@ -212,24 +214,24 @@ async fn test_organization_binding_is_the_binding_id() {
 
 #[tokio::test]
 async fn test_binding_is_stable() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client = make_client(SubjectType::Public);
-    let first = binding_sub(&storage, pid, &client).await;
-    let again = binding_sub(&storage, pid, &client).await;
+    let first = binding_sub(&storage, &profile, &client).await;
+    let again = binding_sub(&storage, &profile, &client).await;
     assert_eq!(first, again, "same profile and organization, same sub");
 }
 
 /// Clients of different organizations see unlinkable subjects.
 #[tokio::test]
 async fn test_different_orgs_different_binding() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client_a = make_client(SubjectType::Public);
     let mut client_b = make_client(SubjectType::Public);
     client_b.org_id = Some(org_b());
 
     assert_ne!(
-        binding_sub(&storage, pid, &client_a).await,
-        binding_sub(&storage, pid, &client_b).await,
+        binding_sub(&storage, &profile, &client_a).await,
+        binding_sub(&storage, &profile, &client_b).await,
         "different organizations must produce different subs"
     );
 }
@@ -240,7 +242,7 @@ async fn test_different_orgs_different_binding() {
 /// by naming its sector.
 #[tokio::test]
 async fn test_sector_does_not_choose_the_scope() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let mut client_a = make_client(SubjectType::Public);
     client_a.client_id = "client-a".to_string();
     client_a.sector_identifier_uri = Some("https://a.sid.example.com/uris.json".to_string());
@@ -249,8 +251,8 @@ async fn test_sector_does_not_choose_the_scope() {
     client_b.sector_identifier_uri = Some("https://b.sid.example.com/uris.json".to_string());
 
     assert_eq!(
-        binding_sub(&storage, pid, &client_a).await,
-        binding_sub(&storage, pid, &client_b).await,
+        binding_sub(&storage, &profile, &client_a).await,
+        binding_sub(&storage, &profile, &client_b).await,
     );
 }
 
@@ -259,19 +261,19 @@ async fn test_sector_does_not_choose_the_scope() {
 /// managed Profile rule it is the ProfileId.
 #[tokio::test]
 async fn test_known_subject_allocates_nothing() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client = make_client(SubjectType::Public);
-    let known = |rule| known_subject(&storage, pid, &client, rule);
+    let known = |rule| known_subject(&storage, &profile, &client, rule);
     assert_eq!(known(SubjectRule::OrganizationBinding).await.unwrap(), None);
 
-    let issued = binding_sub(&storage, pid, &client).await;
+    let issued = binding_sub(&storage, &profile, &client).await;
     assert_eq!(
         known(SubjectRule::OrganizationBinding).await.unwrap(),
         Some(issued)
     );
     assert_eq!(
         known(SubjectRule::ManagedProfile).await.unwrap(),
-        Some(pid.to_string())
+        Some(profile.id.to_string())
     );
 }
 
@@ -285,7 +287,7 @@ async fn test_known_subject_allocates_nothing() {
 /// binding in place of the one it was issued.
 #[tokio::test]
 async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client = make_client(SubjectType::Pairwise);
     let rule = SubjectRule::OrganizationBinding;
     let scope = binding_scope(&client).unwrap();
@@ -294,13 +296,13 @@ async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
     // the check allocates none.
     let gone = uuid::Uuid::now_v7();
     assert!(
-        !subject_stands(&storage, pid, &client, rule, gone)
+        !subject_stands(&storage, &profile, &client, rule, gone)
             .await
             .unwrap()
     );
     assert!(
         storage
-            .find_service_binding(pid, &scope)
+            .find_service_binding(profile.id, &scope)
             .await
             .unwrap()
             .is_none(),
@@ -309,20 +311,20 @@ async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
 
     // The binding the Profile holds stands; another value does not, and the
     // held binding is unchanged.
-    let held = uuid::Uuid::parse_str(&binding_sub(&storage, pid, &client).await).unwrap();
+    let held = uuid::Uuid::parse_str(&binding_sub(&storage, &profile, &client).await).unwrap();
     assert!(
-        subject_stands(&storage, pid, &client, rule, held)
+        subject_stands(&storage, &profile, &client, rule, held)
             .await
             .unwrap()
     );
     assert!(
-        !subject_stands(&storage, pid, &client, rule, gone)
+        !subject_stands(&storage, &profile, &client, rule, gone)
             .await
             .unwrap()
     );
     assert_eq!(
         storage
-            .find_service_binding(pid, &scope)
+            .find_service_binding(profile.id, &scope)
             .await
             .unwrap()
             .map(|b| *b.binding_id.as_uuid()),
@@ -332,14 +334,193 @@ async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
     // Under the managed Profile rule the ProfileId stands and nothing else.
     let managed = SubjectRule::ManagedProfile;
     assert!(
-        subject_stands(&storage, pid, &client, managed, *pid.as_uuid())
+        subject_stands(&storage, &profile, &client, managed, *profile.id.as_uuid())
             .await
             .unwrap()
     );
     assert!(
-        !subject_stands(&storage, pid, &client, managed, held)
+        !subject_stands(&storage, &profile, &client, managed, held)
             .await
             .unwrap()
+    );
+}
+
+/// The local reference record of an identity admitted through federation, and
+/// the subject its trusted issuer named for this installation.
+async fn storage_with_received_identity() -> (SqliteBackend, Profile, uuid::Uuid) {
+    let storage = SqliteBackend::new_in_memory().await.unwrap();
+    let received = uuid::Uuid::now_v7();
+    let profile = register_received(&storage, received).await.unwrap();
+    (storage, profile, received)
+}
+
+/// Register the reference record of the identity an upstream issuer names
+/// `received` here, as federated admission does: the record, its assignment
+/// and the subject it is issued under, in one transaction.
+async fn register_received(
+    storage: &SqliteBackend,
+    received: uuid::Uuid,
+) -> sid_core::Result<Profile> {
+    let mut profile = Profile::new(None::<&str>);
+    profile.profile_type = ProfileType::Federated;
+    let registration = sid_core::models::NewRegistration {
+        profile: profile.clone(),
+        principal: Principal::new_federated_subject(
+            profile.id,
+            "https://upstream.sid.example.com/i/recipient",
+            &received.to_string(),
+        ),
+        email: None,
+        phone: None,
+        credential: None,
+        source: None,
+        instance_claim: None,
+        history: None,
+        enrollment: None,
+        source_recording: sid_core::models::SourceRecording::AsGiven,
+        webauthn_user_handle: None,
+    };
+    storage
+        .register_profile(&registration, AuditEntry::system("test", "record").into())
+        .await?;
+    Ok(profile)
+}
+
+/// A received identity's record whose assignment was released no longer
+/// owns its subject: the installation's applications get nothing for it, and
+/// a grant recorded under that subject no longer stands.
+/// Bug prevented: a released assignment left the record issuing the subject
+/// as a live authority.
+#[tokio::test]
+async fn test_a_released_assignment_issues_no_subject() {
+    let (storage, profile, received) = storage_with_received_identity().await;
+    let client = make_client(SubjectType::Public);
+    let rule = SubjectRule::ManagedProfile;
+    let assignment = storage
+        .get_principals_by_profile(profile.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the record's assignment");
+    assert!(
+        storage
+            .unbind_principal(
+                assignment.id,
+                profile.id,
+                AuditEntry::system("test", "release").into()
+            )
+            .await
+            .unwrap()
+    );
+
+    assert_eq!(storage.issued_subject_owner(received).await.unwrap(), None);
+    assert!(
+        resolve_subject(&storage, &profile, &client, rule)
+            .await
+            .is_err()
+    );
+    assert!(
+        !subject_stands(&storage, &profile, &client, rule, received)
+            .await
+            .unwrap()
+    );
+}
+
+/// A received subject that is already a local Profile's id is never issued
+/// for a second account: the registration is refused with nothing written,
+/// and the local Profile keeps its subject.
+/// Bug prevented: two accounts answering to one `sub` at the installation's
+/// own applications.
+#[tokio::test]
+async fn test_a_received_subject_held_by_a_local_profile_is_refused() {
+    let (storage, local) = storage_with_profile().await;
+    let taken = *local.id.as_uuid();
+
+    assert!(matches!(
+        register_received(&storage, taken).await,
+        Err(sid_core::Error::Conflict(_))
+    ));
+    assert_eq!(
+        storage.issued_subject_owner(taken).await.unwrap(),
+        Some(local.id)
+    );
+}
+
+/// An identity admitted through federation keeps, at the installation's own
+/// applications, the opaque subject its trusted issuer named for this
+/// installation: issuing locally does not make it a locally owned Profile.
+/// Its token, its later lookups and a session recorded under it all agree on
+/// that subject, and the record's row id is never one of them.
+/// Bug prevented: the own-organization rule handed the reference record's
+/// local row id to the installation's applications in place of the received
+/// identity.
+#[tokio::test]
+async fn test_a_received_identity_keeps_its_received_subject() {
+    let (storage, profile, received) = storage_with_received_identity().await;
+    let client = make_client(SubjectType::Public);
+    let rule = SubjectRule::for_hop(&local_issuer(org_a()), &client, org_a()).unwrap();
+
+    let sub = resolve_subject(&storage, &profile, &client, rule)
+        .await
+        .unwrap();
+    assert_eq!(sub, received.to_string());
+    assert_ne!(sub, profile.id.to_string());
+    assert_eq!(
+        known_subject(&storage, &profile, &client, rule)
+            .await
+            .unwrap(),
+        Some(received.to_string())
+    );
+    assert!(
+        subject_stands(&storage, &profile, &client, rule, received)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !subject_stands(&storage, &profile, &client, rule, *profile.id.as_uuid())
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .find_service_binding(profile.id, &binding_scope(&client).unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "the received identity got a Binding of its own here"
+    );
+}
+
+/// A received identity is not given a second organizational Binding by the
+/// installation that admitted it: the hop to another organization has no
+/// subject for it, and nothing is allocated.
+#[tokio::test]
+async fn test_a_received_identity_gets_no_second_binding() {
+    let (storage, profile, _) = storage_with_received_identity().await;
+    let mut foreign = make_client(SubjectType::Public);
+    foreign.org_id = Some(org_b());
+    let rule = SubjectRule::for_hop(&local_issuer(org_b()), &foreign, org_a()).unwrap();
+    assert_eq!(rule, SubjectRule::OrganizationBinding);
+
+    assert!(
+        resolve_subject(&storage, &profile, &foreign, rule)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        known_subject(&storage, &profile, &foreign, rule)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        storage
+            .find_service_binding(profile.id, &binding_scope(&foreign).unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "a second Binding was allocated for the received identity"
     );
 }
 
@@ -347,15 +528,15 @@ async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
 /// of one organization see the same subject.
 #[tokio::test]
 async fn test_projects_of_one_org_share_the_binding() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let client_a = make_client(SubjectType::Public);
     let mut client_b = make_client(SubjectType::Public);
     client_b.client_id = "other-project-client".to_string();
     client_b.project_id = ProjectId::generate();
 
     assert_eq!(
-        binding_sub(&storage, pid, &client_a).await,
-        binding_sub(&storage, pid, &client_b).await,
+        binding_sub(&storage, &profile, &client_a).await,
+        binding_sub(&storage, &profile, &client_b).await,
     );
 }
 
@@ -383,15 +564,15 @@ fn test_client_without_org_has_no_scope() {
 
 #[tokio::test]
 async fn test_org_id_stable_across_domain_rename() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let mut before = make_client(SubjectType::Public);
     before.redirect_uris = vec!["https://old-domain.com/cb".to_string()];
     let mut after = before.clone();
     after.redirect_uris = vec!["https://new-domain.com/cb".to_string()];
 
     assert_eq!(
-        binding_sub(&storage, pid, &before).await,
-        binding_sub(&storage, pid, &after).await,
+        binding_sub(&storage, &profile, &before).await,
+        binding_sub(&storage, &profile, &after).await,
         "domain change must NOT affect sub when org_id is set"
     );
 }
@@ -399,7 +580,7 @@ async fn test_org_id_stable_across_domain_rename() {
 /// Several applications of one organization share its binding.
 #[tokio::test]
 async fn test_same_org_different_clients_same_binding() {
-    let (storage, pid) = storage_with_profile().await;
+    let (storage, profile) = storage_with_profile().await;
     let mut client_a = make_client(SubjectType::Public);
     client_a.client_id = "client-alpha".to_string();
     client_a.redirect_uris = vec!["https://alpha.sid.example.com/cb".to_string()];
@@ -408,8 +589,8 @@ async fn test_same_org_different_clients_same_binding() {
     client_b.redirect_uris = vec!["https://beta.sid.example.com/cb".to_string()];
 
     assert_eq!(
-        binding_sub(&storage, pid, &client_a).await,
-        binding_sub(&storage, pid, &client_b).await,
+        binding_sub(&storage, &profile, &client_a).await,
+        binding_sub(&storage, &profile, &client_b).await,
         "all clients in same org must produce the same binding"
     );
 }

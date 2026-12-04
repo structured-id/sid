@@ -354,6 +354,32 @@ impl PostgresBackend {
             None => {}
         }
         insert(&mut tx, &given).await?;
+        // A federated record's assignment brings the subject the record is
+        // issued under, as its registration wrote it; a subject another
+        // account holds stops the import with nothing of this principal kept.
+        if let (Some(subject), Some(holder)) = (
+            sid_core::models::issued_subject_of(given.entity.principal_type, &given.entity.value),
+            given.entity.assigned_profile_id,
+        ) {
+            let reserved = sqlx::query(
+                "INSERT INTO issued_subjects (subject, profile_id)
+                 SELECT $1, id FROM profiles WHERE id = $2 AND profile_type = $3",
+            )
+            .bind(subject)
+            .bind(holder)
+            .bind(sid_core::models::ProfileType::Federated.as_str())
+            .execute(&mut *tx)
+            .await;
+            if let Err(e) = reserved {
+                return Err(match super::insert_error("issued subject", e) {
+                    SidError::Conflict(_) => SidError::Conflict(format!(
+                        "subject {subject} of principal {} is issued for another account",
+                        given.entity.id.0
+                    )),
+                    other => other,
+                });
+            }
+        }
         Self::audit_in_tx(&mut tx, &format!("principal:{}", given.entity.id.0), ctx).await?;
         tx.commit().await.map_err(storage)?;
         Ok(true)

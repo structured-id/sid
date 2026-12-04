@@ -1857,6 +1857,7 @@ impl TestServices {
                 issuer.clone(),
                 sid_authn::system_integration::account_api_indicator("https://sid.example.com")
                     .unwrap(),
+                storage.clone(),
             ))
             .expect("account API verifier");
         let jwt = Arc::new(test_jwt_service().with_account_api(Arc::new(account_api)));

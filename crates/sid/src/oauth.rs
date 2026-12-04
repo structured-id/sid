@@ -28,8 +28,8 @@ use sid_authn::target::{Requester, Target, TargetRefusal};
 use sid_core::Error as SidError;
 use sid_core::models::dpop::DPopBinding;
 use sid_core::models::{
-    DpopPolicy, MachineUser, OAuth2Client, OidcIssuer, OrgId, ProfileEmail, ProfileId,
-    ProfilePhone, ResourceId, RevocationReason, SessionId,
+    DpopPolicy, MachineUser, OAuth2Client, OidcIssuer, OrgId, Profile, ProfileEmail, ProfileId,
+    ProfilePhone, ProfileType, ResourceId, RevocationReason, SessionId,
 };
 use sid_plugin::cache::CacheBackend;
 use sid_plugin::storage::StorageBackend;
@@ -311,7 +311,19 @@ impl OAuth {
             return Ok(None);
         };
         // The proof names the subject the token will carry.
-        let subject = self.subject_for(issuer, profile_id, client).await?;
+        let profile = self
+            .storage
+            .get_profile(profile_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "the presented account is not read");
+                AuthorizationError::Internal
+            })?
+            .ok_or_else(|| {
+                tracing::error!("the presented account is gone");
+                AuthorizationError::Internal
+            })?;
+        let subject = self.subject_for(issuer, &profile, client).await?;
         let binding = sid_core::models::BindingId::parse(&subject).map_err(|e| {
             tracing::error!(error = %e, "a foreign recipient's subject is no Binding");
             AuthorizationError::Internal
@@ -338,19 +350,15 @@ impl OAuth {
     }
 
     /// Refuse `profile_id` at the foreign recipient `issuer` serves when it
-    /// is the installation's administrative account and this installation
-    /// makes no presentation of its own Profiles. An installation without
-    /// that capability is no source of a Work credential for another
-    /// organization, not even as a bare subject; one composed with it
-    /// decides each sign-in there ([`OwnPresentations`]). Its own
-    /// applications and every other local Profile are not concerned.
-    pub(crate) async fn administrative_account_stays(
+    /// is held back from other organizations ([`Self::held_back_abroad`]).
+    /// Its own applications are not concerned.
+    pub(crate) async fn refuse_if_held_back(
         &self,
         issuer: &OidcIssuer,
         profile_id: ProfileId,
     ) -> Result<(), authorization::AuthorizationError> {
         if self
-            .administrative_account_abroad(issuer.recipient_org, profile_id)
+            .held_back_abroad(issuer.recipient_org, profile_id)
             .await?
         {
             return Err(sid_authn::oauth2::AuthorizeError::AccessDenied.into());
@@ -358,17 +366,39 @@ impl OAuth {
         Ok(())
     }
 
-    /// Whether issuing `profile_id` to the organization `recipient` would
-    /// present the installation's administrative account abroad: every grant
-    /// that names a user to an application asks this before a Binding or a
-    /// token exists (the authorization request, the device approval and its
-    /// grant), so they refuse alike.
-    pub(crate) async fn administrative_account_abroad(
+    /// Whether `profile_id` is held back from the organization `recipient`:
+    /// every grant that names a user to an application asks this before a
+    /// Binding or a token exists (the authorization request, the device
+    /// approval and its grant), so they refuse alike. Two accounts are:
+    ///
+    /// - an identity admitted through federation, whose admitting
+    ///   installation gives it no second Binding to another organization;
+    /// - the installation's administrative account when this installation
+    ///   makes no presentation of its own Profiles. An installation without
+    ///   that capability is no source of a Work credential for another
+    ///   organization, not even as a bare subject; one composed with it
+    ///   decides each sign-in there ([`OwnPresentations`]).
+    pub(crate) async fn held_back_abroad(
         &self,
         recipient: OrgId,
         profile_id: ProfileId,
     ) -> sid_core::Result<bool> {
-        if recipient == self.installation_org || self.presentations.is_some() {
+        if recipient == self.installation_org {
+            return Ok(false);
+        }
+        let received = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .is_some_and(|p| p.profile_type == ProfileType::Federated);
+        if received {
+            tracing::info!(
+                %recipient,
+                "a received identity is not presented to another organization"
+            );
+            return Ok(true);
+        }
+        if self.presentations.is_some() {
             return Ok(false);
         }
         let administrative = self.storage.administrative_work().await?;
@@ -410,19 +440,19 @@ impl OAuth {
             .map_err(|e| OAuthError::unavailable("login policy", e))
     }
 
-    /// The `sub` a token `issuer` gives `client` carries for `profile_id`,
-    /// under the rule of that hop.
+    /// The `sub` a token `issuer` gives `client` carries for `profile`, under
+    /// the rule of that hop.
     pub async fn subject_for(
         &self,
         issuer: &OidcIssuer,
-        profile_id: ProfileId,
+        profile: &Profile,
         client: &OAuth2Client,
     ) -> Result<String, OAuthError> {
         let rule = SubjectRule::for_hop(issuer, client, self.installation_org).map_err(|e| {
             tracing::error!(error = %e, client = %client.client_id, "no subject rule for this hop");
             OAuthError::Internal
         })?;
-        resolve_subject(self.storage.as_ref(), profile_id, client, rule)
+        resolve_subject(self.storage.as_ref(), profile, client, rule)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, client = %client.client_id, "subject not resolved");
@@ -431,7 +461,7 @@ impl OAuth {
     }
 
     /// The `sub` a session's tokens were issued, while it still stands: the
-    /// subject the hop's rule gives `profile_id` at `client` today, looked up
+    /// subject the hop's rule gives `profile` at `client` today, looked up
     /// without allocating, is the one recorded. A binding removed since, or
     /// a registration under which the rule gives another subject, ends the
     /// old grant (RFC 6749 §5.2 `invalid_grant`): it is never given a new
@@ -439,7 +469,7 @@ impl OAuth {
     pub async fn standing_subject(
         &self,
         issuer: &OidcIssuer,
-        profile_id: ProfileId,
+        profile: &Profile,
         client: &OAuth2Client,
         issued: &sid_core::models::IssuedSubject,
     ) -> Result<String, OAuthError> {
@@ -447,7 +477,7 @@ impl OAuth {
             tracing::error!(error = %e, client = %client.client_id, "no subject rule for this hop");
             OAuthError::Internal
         })?;
-        let stands = subject_stands(self.storage.as_ref(), profile_id, client, rule, issued.sub)
+        let stands = subject_stands(self.storage.as_ref(), profile, client, rule, issued.sub)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, client = %client.client_id, "subject not read");

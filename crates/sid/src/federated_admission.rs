@@ -80,6 +80,11 @@ pub enum Refused {
     /// removed since the entry used it: nothing is completed through it.
     #[error("the entry connection was withdrawn or changed")]
     ConnectionChanged,
+    /// The subject the issuer named is already the subject another account
+    /// of this installation is issued under: one subject never names two
+    /// identities to the installation's applications.
+    #[error("the received subject is already issued for another account")]
+    SubjectHeld,
     /// A dependency could not answer; the same return may be retried.
     #[error("not decided now: {0}")]
     Unavailable(String),
@@ -298,6 +303,7 @@ pub async fn admit(
         .await
         .map_err(|e| match e {
             RecordError::OwnProfile => Refused::Own,
+            RecordError::SubjectHeld => Refused::SubjectHeld,
             RecordError::Released | RecordError::Storage(_) => unavailable(e),
         })?;
     Ok(Admitted { record, fence })

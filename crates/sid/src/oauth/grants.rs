@@ -193,10 +193,10 @@ impl GrantHost for ProfileGrant<'_> {
         // Before anything else is read: a continued session whose subject no
         // longer stands gets nothing.
         let sub = match continuing {
-            None => self.oauth.subject_for(issuer, profile.id, client).await?,
+            None => self.oauth.subject_for(issuer, profile, client).await?,
             Some(issued) => {
                 self.oauth
-                    .standing_subject(issuer, profile.id, client, issued)
+                    .standing_subject(issuer, profile, client, issued)
                     .await?
             }
         };
@@ -768,10 +768,10 @@ impl OAuth {
             )
         })?;
         // Asked again here, whatever was approved and on every repeat of the
-        // poll: no Binding and no token of the administrative account for
-        // another organization (RFC 8628 §3.5 `access_denied`).
+        // poll: no Binding and no token of an account held back from another
+        // organization (RFC 8628 §3.5 `access_denied`).
         if self
-            .administrative_account_abroad(issuer.recipient_org, profile.id)
+            .held_back_abroad(issuer.recipient_org, profile.id)
             .await?
         {
             return Err(OAuthError::token(
@@ -802,7 +802,7 @@ impl OAuth {
             .map(String::from)
             .collect();
         let fence = self.admitted_grant(&client, &session).await?;
-        let sub = self.subject_for(&issuer, profile.id, &client).await?;
+        let sub = self.subject_for(&issuer, &profile, &client).await?;
         // The session keeps who its tokens name the user as, for the logout
         // it owes this client when it ends.
         session.issued = Some(sid_core::models::IssuedSubject {

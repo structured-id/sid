@@ -2171,6 +2171,17 @@ CREATE UNIQUE INDEX sessions_browser_secret_hash ON sessions USING btree (browse
 
 CREATE UNIQUE INDEX uq_credentials_active_opaque ON credentials USING btree (profile_id) WHERE (((credential_type)::text = 'opaque'::text) AND ((status)::text = 'active'::text));
 
+-- The account each subject the installation's own issuer gives its own
+-- applications names: a local Profile under its ProfileId, a received
+-- identity's reference record under the subject its trusted issuer named.
+-- One owner per subject, written with the Profile or the record's assignment.
+CREATE TABLE issued_subjects (
+    subject uuid PRIMARY KEY,
+    profile_id uuid NOT NULL REFERENCES profiles(id) ON DELETE CASCADE
+);
+
+CREATE INDEX issued_subjects_profile ON issued_subjects USING btree (profile_id);
+
 CREATE RULE profiles_view_no_delete AS
     ON DELETE TO profiles_view DO INSTEAD NOTHING;
 
