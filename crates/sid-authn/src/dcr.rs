@@ -70,6 +70,11 @@ pub enum DcrError {
     #[error("invalid post-logout redirect URI: {0}")]
     InvalidPostLogoutRedirectUri(String),
 
+    /// A back-channel logout endpoint that is not an absolute https URL
+    /// without a fragment.
+    #[error("invalid back-channel logout URI: {0}")]
+    InvalidBackchannelLogoutUri(String),
+
     /// Client metadata the issuer does not support: refused as
     /// `invalid_client_metadata`, never replaced by a supported value.
     #[error("{message}")]
@@ -138,6 +143,7 @@ impl DcrError {
             // RFC 7591 §3.2.2 reserves `invalid_redirect_uri` for
             // `redirect_uris`; other metadata is `invalid_client_metadata`.
             Self::InvalidPostLogoutRedirectUri(_) => Some((METADATA, "post_logout_redirect_uris")),
+            Self::InvalidBackchannelLogoutUri(_) => Some((METADATA, "backchannel_logout_uri")),
             Self::IncompatibleMetadata { field, .. } => Some((METADATA, field)),
             Self::MissingClientName => Some((METADATA, "client_name")),
             Self::InvalidGrantType(_) | Self::GrantTypeNotAllowed(_) => {
@@ -268,6 +274,29 @@ pub fn validate_post_logout_redirect_uris(
     for uri in uris {
         validate_redirect_uri(uri, app_type)
             .map_err(|_| DcrError::InvalidPostLogoutRedirectUri(uri.clone()))?;
+    }
+    Ok(())
+}
+
+/// Validate a back-channel logout endpoint: an absolute https URL with a
+/// host, without a fragment or credentials; its query is kept (OIDC
+/// Back-Channel Logout 1.0 §2.2). Plain http is refused: the issuer supports
+/// no http endpoint (§2.2 permits it only where the OP explicitly does), and
+/// a loopback address names the issuer's own host, not the RP's.
+pub fn validate_backchannel_logout_uri(uri: &str) -> Result<(), DcrError> {
+    let refused = |why: &str| DcrError::InvalidBackchannelLogoutUri(format!("{why}: {uri}"));
+    let parsed = url::Url::parse(uri).map_err(|_| refused("not an absolute URL"))?;
+    if parsed.scheme() != "https" {
+        return Err(refused("must use https"));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(refused("must name a host"));
+    }
+    if parsed.fragment().is_some() {
+        return Err(refused("must not contain a fragment"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(refused("must not contain credentials"));
     }
     Ok(())
 }

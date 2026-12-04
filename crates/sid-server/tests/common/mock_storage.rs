@@ -584,6 +584,30 @@ impl MockStorage {
         self
     }
 
+    /// Storage holding `client` as the client role of the account
+    /// integration's application, which SID provisions and keeps.
+    #[allow(dead_code)]
+    pub fn with_account_client(self, client: OAuth2Client) -> Self {
+        let mut inner = self.inner.lock().unwrap();
+        inner.applications.insert(
+            client.application_id,
+            Application {
+                id: client.application_id,
+                project_id: client.project_id,
+                name: "Account".into(),
+                system: Some(sid_core::models::SystemIntegration::Account),
+                revision: 0,
+                created_at: client.created_at,
+                updated_at: client.created_at,
+            },
+        );
+        inner
+            .oauth2_clients
+            .insert(client.client_id.clone(), client);
+        drop(inner);
+        self
+    }
+
     /// From now on, reading role assignments fails.
     #[allow(dead_code)]
     pub fn fail_role_reads(&self) {

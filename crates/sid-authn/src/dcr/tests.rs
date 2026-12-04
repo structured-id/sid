@@ -106,6 +106,38 @@ fn post_logout_redirect_uris_are_validated_like_redirect_uris() {
     assert!(validate_registration_request(&native).is_ok());
 }
 
+/// A back-channel logout endpoint is an absolute https URL with a host and
+/// its query, never plain http (loopback included), a fragment, credentials
+/// or a relative reference (Back-Channel Logout 1.0 §2.2); a refusal is
+/// `invalid_client_metadata` naming `backchannel_logout_uri`.
+#[test]
+fn backchannel_logout_uri_is_an_absolute_https_url() {
+    for good in [
+        "https://rp.sid.example.com/logout",
+        "https://rp.sid.example.com:8443/logout?tenant=a",
+    ] {
+        assert!(validate_backchannel_logout_uri(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "http://rp.sid.example.com/logout",
+        "http://127.0.0.1:8400/logout",
+        "https://rp.sid.example.com/logout#top",
+        "https://rp:secret@rp.sid.example.com/logout",
+        "/logout",
+        "",
+    ] {
+        let err = validate_backchannel_logout_uri(bad).unwrap_err();
+        assert!(
+            matches!(err, DcrError::InvalidBackchannelLogoutUri(_)),
+            "{bad}: {err:?}"
+        );
+        assert_eq!(
+            err.metadata_error(),
+            Some(("invalid_client_metadata", "backchannel_logout_uri"))
+        );
+    }
+}
+
 /// The initial access token's redirect patterns bound post-logout URIs too:
 /// otherwise a constrained token could register a logout redirect anywhere.
 #[test]
