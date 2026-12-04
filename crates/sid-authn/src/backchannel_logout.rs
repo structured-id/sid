@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use sid_core::models::{
     ClaimedWork, LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, NewWork, WorkKind,
 };
-use sid_plugin::StorageBackend;
+use sid_plugin::ClientResourceRegistry;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,16 +37,17 @@ pub const LOGOUT_RETRY: RetrySchedule = RetrySchedule::new(&[
 pub struct BackChannelLogoutHandler {
     kind: WorkKind,
     issuers: Arc<IssuerRegistry>,
-    storage: Arc<dyn StorageBackend>,
+    clients: Arc<dyn ClientResourceRegistry>,
     http: reqwest::Client,
 }
 
 impl BackChannelLogoutHandler {
     /// A handler issuing each logout token as the issuer of the ended
-    /// session's tokens, naming the subject those tokens carried.
+    /// session's tokens, naming the subject those tokens carried, to the
+    /// endpoint `clients` registers for the session's client.
     pub fn new(
         issuers: Arc<IssuerRegistry>,
-        storage: Arc<dyn StorageBackend>,
+        clients: Arc<dyn ClientResourceRegistry>,
     ) -> Result<Self, sid_plugin::http::HttpClientError> {
         let http = sid_plugin::client_builder()?
             .timeout(DELIVERY_TIMEOUT)
@@ -54,7 +55,7 @@ impl BackChannelLogoutHandler {
         Ok(Self {
             kind: WorkKind::new(LOGOUT_DELIVERY_KIND).expect("the logout kind is valid"),
             issuers,
-            storage,
+            clients,
             http,
         })
     }
@@ -87,7 +88,7 @@ impl WorkHandler for BackChannelLogoutHandler {
         // The registration decides whether the logout may still be sent: a
         // removed client or endpoint cancels it. The RP's session is not
         // thereby known to have ended, so this is never recorded as done.
-        let client = match self.storage.get_oauth2_client(&delivery.client_id).await {
+        let client = match self.clients.get_oauth2_client(&delivery.client_id).await {
             Ok(Some(client)) => client,
             Ok(None) => return WorkOutcome::Cancelled("client removed".into()),
             Err(e) => return WorkOutcome::Retry(format!("client lookup: {e}")),
