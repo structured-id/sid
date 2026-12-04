@@ -159,6 +159,25 @@ fn test_federated_subject_value_is_unambiguous() {
     );
 }
 
+/// A value gives back the issuer and subject it was made of, including an
+/// issuer that holds the separator; anything else gives nothing.
+/// Bug prevented: reading a received subject out of a federated assignment
+/// splitting at the wrong space and naming another subject.
+#[test]
+fn test_federated_subject_parts_invert_the_value() {
+    let tricky = "https://a.sid.example.com b";
+    let value = federated_subject_value(tricky, "c");
+    assert_eq!(federated_subject_parts(&value), Some((tricky, "c")));
+    let plain = federated_subject_value("https://a.sid.example.com", "b c");
+    assert_eq!(
+        federated_subject_parts(&plain),
+        Some(("https://a.sid.example.com", "b c"))
+    );
+    for malformed in ["", "x:https://a", "99:https://a b", "5:abcdeX", "5:abcde"] {
+        assert_eq!(federated_subject_parts(malformed), None, "{malformed}");
+    }
+}
+
 #[test]
 fn test_principal_type_serde_roundtrip() {
     let t = PrincipalType::Username;

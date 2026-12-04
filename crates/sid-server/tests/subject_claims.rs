@@ -38,11 +38,18 @@ fn subject(token: &str) -> String {
 /// The subjects of the access and ID tokens `client` receives for `profile`
 /// from the code exchange and from a refresh, in that order.
 async fn subjects(client: OAuth2Client, profile: &Profile) -> Vec<String> {
-    let svc = TestServices::new(
+    subjects_in(
         MockStorage::new()
             .with_client(client)
             .with_profile(profile.clone()),
-    );
+        profile,
+    )
+    .await
+}
+
+/// [`subjects`] of `profile` at the test client `storage` holds.
+async fn subjects_in(storage: MockStorage, profile: &Profile) -> Vec<String> {
+    let svc = TestServices::new(storage);
     let code = authorize_code(&svc, profile).await;
     let issued = svc
         .auth
@@ -151,6 +158,46 @@ async fn own_application_gets_the_local_profile_id() {
     let profile = test_profile();
     for sub in subjects(test_client(), &profile).await {
         assert_eq!(sub, profile.id.to_string());
+    }
+}
+
+/// The local record of an identity admitted through federation, held by
+/// `storage` with the assignment of the subject its trusted issuer named for
+/// this installation; that subject is returned.
+async fn received_identity(storage: &MockStorage, profile: &mut Profile) -> uuid::Uuid {
+    use sid_core::models::{AuditEntry, Principal, ProfileType};
+    use sid_plugin::storage::StorageBackend as _;
+    profile.profile_type = ProfileType::Federated;
+    let received = uuid::Uuid::now_v7();
+    storage
+        .save_principal(
+            &Principal::new_federated_subject(
+                profile.id,
+                "https://upstream.sid.example.com/i/recipient",
+                &received.to_string(),
+            ),
+            AuditEntry::system("test", "federated assignment").into(),
+        )
+        .await
+        .unwrap();
+    received
+}
+
+/// An identity admitted through federation keeps, at the installation's own
+/// application, the subject its trusted issuer named for this installation in
+/// every token of the code exchange and refresh; the local record's row id is
+/// in none of them.
+/// Bug prevented: the own-organization rule giving the installation's
+/// applications the reference record's row id in place of the received
+/// identity.
+#[tokio::test]
+async fn a_received_identity_keeps_the_received_subject() {
+    let mut profile = test_profile();
+    let storage = MockStorage::new().with_client(test_client());
+    let received = received_identity(&storage, &mut profile).await;
+    let storage = storage.with_profile(profile.clone());
+    for sub in subjects_in(storage, &profile).await {
+        assert_eq!(sub, received.to_string());
     }
 }
 
@@ -272,6 +319,69 @@ async fn the_administrative_account_is_not_issued_to_another_organization() {
     assert!(
         matches!(issued, Some(AuthzResult::AuthorizationCode(_))),
         "{issued:?}"
+    );
+}
+
+/// An identity admitted through federation is not issued to another
+/// organization by the installation that admitted it: a sign-in request of
+/// that organization's application is refused before a code or a Binding
+/// exists. The installation allocates no second organizational Binding for
+/// an identity it received.
+/// Bug prevented: a received identity relayed abroad under a Binding the
+/// admitting installation allocated for it.
+#[tokio::test]
+async fn a_received_identity_is_not_issued_to_another_organization() {
+    let partner_org =
+        sid_core::models::OrgId::parse("0192f3a4-7c1e-7b2a-8000-0000000fa57e").unwrap();
+    let mut client = test_client();
+    client.client_id = PARTNER_CLIENT.to_string();
+    client.org_id = Some(partner_org);
+    let mut profile = test_profile();
+    let storage = MockStorage::new().with_client(client);
+    received_identity(&storage, &mut profile).await;
+    let storage = storage.with_profile(profile.clone());
+    let partner = sid_authn::issuer::ensure_local_issuer(
+        &storage,
+        common::test_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        partner_org,
+    )
+    .await
+    .unwrap();
+    let userinfo = sid_authn::issuer::ensure_userinfo_resource(&storage, &partner)
+        .await
+        .unwrap();
+    storage.open_to_every_client(&userinfo);
+    let svc = TestServices::new(storage);
+    common::consented(&*svc.storage, profile.id, PARTNER_CLIENT).await;
+
+    let bearer = common::fresh_token(&svc, &profile).await;
+    let refused = svc
+        .auth
+        .o_auth2_authorize(to_partner(&partner.handle.to_string(), &bearer))
+        .await
+        .expect_err("a received identity is not presented abroad");
+    // RFC 6749 §4.1.2.1: sent to the verified callback as `access_denied`.
+    assert_eq!(
+        sid_infra::oauth_http::classify_authorize_refusal(&refused),
+        sid_infra::oauth_http::AuthorizeRefusal::Redirect("access_denied".into()),
+        "{refused}"
+    );
+    let scope = sid_authn::subject::binding_scope(
+        &svc.storage
+            .get_oauth2_client(PARTNER_CLIENT)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        svc.storage
+            .find_service_binding(profile.id, &scope)
+            .await
+            .unwrap()
+            .is_none(),
+        "a Binding of a received identity to another organization"
     );
 }
 

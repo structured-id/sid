@@ -16,6 +16,11 @@
 //!   installation issuing directly to another organization: the recipient,
 //!   not the issuing process, decides.
 //!
+//! An identity admitted through federation is neither: its local reference
+//! record ([`ProfileType::Federated`]) keeps, at the own organization's
+//! applications, the opaque subject its trusted issuer named for this
+//! installation, and gets no second Binding to another organization.
+//!
 //! A token carries this subject and no other identifier of the user: moving
 //! an application's accounts to another subject is a dedicated continuity
 //! flow, never an extra claim in ordinary tokens.
@@ -25,7 +30,10 @@
 //! doi:[10.5281/zenodo.19387768](https://doi.org/10.5281/zenodo.19387768)
 
 use sid_core::models::oidc_issuer::IssuerAuthority;
-use sid_core::models::{AuditEntry, BindingScope, OAuth2Client, OidcIssuer, OrgId, ProfileId};
+use sid_core::models::{
+    AuditEntry, BindingScope, OAuth2Client, OidcIssuer, OrgId, PrincipalType, Profile, ProfileId,
+    ProfileType, federated_subject_parts,
+};
 use sid_plugin::storage::StorageBackend;
 
 /// Which subject the selected Profile gets at a recipient application.
@@ -76,23 +84,29 @@ impl SubjectRule {
     }
 }
 
-/// Resolve the `sub` a token for `client` carries under `rule`, allocating
-/// the Profile's binding to the client's organization on its first visit.
+/// Resolve the `sub` a token for `client` carries for `profile` under `rule`,
+/// allocating the Profile's binding to the client's organization on its first
+/// visit. A received identity at another organization has none.
 pub async fn resolve_subject(
     storage: &dyn StorageBackend,
-    profile_id: ProfileId,
+    profile: &Profile,
     client: &OAuth2Client,
     rule: SubjectRule,
 ) -> sid_core::Result<String> {
+    if profile.profile_type == ProfileType::Federated {
+        return received_identity_subject(storage, profile.id, rule)
+            .await?
+            .ok_or_else(|| no_second_binding(profile.id, client));
+    }
     match rule {
-        SubjectRule::ManagedProfile => Ok(profile_id.to_string()),
+        SubjectRule::ManagedProfile => Ok(profile.id.to_string()),
         SubjectRule::OrganizationBinding => {
             let binding = storage
                 .service_binding(
-                    profile_id,
+                    profile.id,
                     &binding_scope(client)?,
                     AuditEntry::user(
-                        profile_id.to_string(),
+                        profile.id.to_string(),
                         "service_binding.allocate",
                         client.client_id.clone(),
                     )
@@ -104,37 +118,78 @@ pub async fn resolve_subject(
     }
 }
 
-/// The `sub` `client` already received for `profile_id` under `rule`,
-/// without allocating: `None` for an organization the Profile never visited.
+/// The `sub` `client` already received for `profile` under `rule`, without
+/// allocating: `None` for an organization the Profile never visited, and for
+/// another organization than its own when `profile` is a received identity.
 pub async fn known_subject(
     storage: &dyn StorageBackend,
-    profile_id: ProfileId,
+    profile: &Profile,
     client: &OAuth2Client,
     rule: SubjectRule,
 ) -> sid_core::Result<Option<String>> {
+    if profile.profile_type == ProfileType::Federated {
+        return received_identity_subject(storage, profile.id, rule).await;
+    }
     match rule {
-        SubjectRule::ManagedProfile => Ok(Some(profile_id.to_string())),
+        SubjectRule::ManagedProfile => Ok(Some(profile.id.to_string())),
         SubjectRule::OrganizationBinding => Ok(storage
-            .find_service_binding(profile_id, &binding_scope(client)?)
+            .find_service_binding(profile.id, &binding_scope(client)?)
             .await?
             .map(|binding| binding.binding_id.to_string())),
     }
 }
 
 /// Whether `recorded`, the `sub` a session's tokens were issued, is still the
-/// subject `rule` gives `profile_id` at `client`. Nothing is allocated: a
+/// subject `rule` gives `profile` at `client`. Nothing is allocated: a
 /// binding that is gone, or another one in its place, ends what was issued
 /// under it and is never made anew for an old grant.
 pub async fn subject_stands(
     storage: &dyn StorageBackend,
-    profile_id: ProfileId,
+    profile: &Profile,
     client: &OAuth2Client,
     rule: SubjectRule,
     recorded: uuid::Uuid,
 ) -> sid_core::Result<bool> {
-    Ok(known_subject(storage, profile_id, client, rule)
+    Ok(known_subject(storage, profile, client, rule)
         .await?
         .is_some_and(|known| known == recorded.to_string()))
+}
+
+/// The subject of the received identity whose reference record is
+/// `profile_id` under `rule`: at the own organization, the subject its trusted
+/// issuer named for this installation, read from the federated assignment
+/// routing to the record; at another organization none, since the
+/// installation that admitted it allocates it no second Binding.
+async fn received_identity_subject(
+    storage: &dyn StorageBackend,
+    profile_id: ProfileId,
+    rule: SubjectRule,
+) -> sid_core::Result<Option<String>> {
+    if rule == SubjectRule::OrganizationBinding {
+        return Ok(None);
+    }
+    storage
+        .get_principals_by_profile(profile_id)
+        .await?
+        .iter()
+        .filter(|p| {
+            p.principal_type == PrincipalType::FederatedSubject
+                && p.assigned_profile_id == Some(profile_id)
+        })
+        .find_map(|p| federated_subject_parts(&p.value).map(|(_, subject)| subject.to_owned()))
+        .map(Some)
+        .ok_or_else(|| {
+            sid_core::Error::Validation(format!(
+                "received identity {profile_id} has no federated assignment"
+            ))
+        })
+}
+
+fn no_second_binding(profile_id: ProfileId, client: &OAuth2Client) -> sid_core::Error {
+    sid_core::Error::Validation(format!(
+        "received identity {profile_id} gets no Binding to the organization of client {}",
+        client.client_id
+    ))
 }
 
 /// The scope of a client's organization bindings: its organization, so every

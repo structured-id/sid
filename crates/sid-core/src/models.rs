@@ -242,7 +242,8 @@ pub use principal::{
     EmailKeyDisposition, EmailKeyOutcome, EmailPolicyActivation,
     INSTALLATION_EMAIL_POLICY_REVISION, Principal, PrincipalBinding, PrincipalBindingId,
     PrincipalEligibility, PrincipalEntity, PrincipalId, PrincipalType, QuarantinedPrincipal,
-    StoredPrincipal, UnknownPrincipalType, check_principal_eligibility, federated_subject_value,
+    StoredPrincipal, UnknownPrincipalType, check_principal_eligibility, federated_subject_parts,
+    federated_subject_value,
 };
 pub use principal_contest::{
     ContestCheck, PRINCIPAL_CONTEST_CHECK_ATTEMPTS, PRINCIPAL_CONTEST_CHECK_KIND,
