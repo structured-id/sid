@@ -1560,9 +1560,10 @@ impl StorageBackend for SqliteBackend {
         id: sid_core::models::SessionId,
         expected: &sid_core::models::SessionAuthentication,
         new: &sid_core::models::SessionAuthentication,
+        browser: Option<&sid_core::models::BrowserRotation>,
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        self.record_session_authentication_impl(id, expected, new, ctx)
+        self.record_session_authentication_impl(id, expected, new, browser, ctx)
             .await
     }
 

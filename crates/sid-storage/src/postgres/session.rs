@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Writing a session row: one statement for every path that stores one.
 
-use sid_core::models::{Session, SessionAuthentication, SessionId};
+use sid_core::models::{BrowserRotation, Session, SessionAuthentication, SessionId};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use crate::pg_time::ToPg;
@@ -108,21 +108,29 @@ pub(super) async fn end_with_dependents(
 }
 
 /// Write `new` over the authentication of session `id` while the stored one
-/// equals `expected` and the session has not expired; true when it did.
+/// equals `expected` and the session has not expired, replacing its browser
+/// credential with `browser` while it still stores the replaced hash; true
+/// when it did.
 pub(super) async fn record_authentication(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: SessionId,
     expected: &SessionAuthentication,
     new: &SessionAuthentication,
+    browser: Option<&BrowserRotation>,
 ) -> SidResult<bool> {
+    // Without a rotation the credential columns keep their value and the
+    // replaced-hash guard is off (`$12` NULL).
     let applied = sqlx::query(
         "UPDATE sessions SET assurance_level = $6, elevation_level = $7, elevation_until = $8,
-            authenticated_at = $9, amr = $10
+            authenticated_at = $9, amr = $10,
+            browser_secret_hash = COALESCE($13, browser_secret_hash),
+            browser_csrf = COALESCE($14, browser_csrf)
          WHERE id = $1 AND expires_at > NOW()
            AND assurance_level = $2
            AND elevation_level IS NOT DISTINCT FROM $3
            AND elevation_until IS NOT DISTINCT FROM $4
-           AND authenticated_at = $5 AND amr = $11",
+           AND authenticated_at = $5 AND amr = $11
+           AND ($12::bytea IS NULL OR browser_secret_hash = $12)",
     )
     .bind(id)
     .bind(expected.assurance_level.as_str())
@@ -135,6 +143,9 @@ pub(super) async fn record_authentication(
     .bind(new.authenticated_at.pg())
     .bind(new.amr.join(" "))
     .bind(expected.amr.join(" "))
+    .bind(browser.map(|b| b.replaced.as_bytes().to_vec()))
+    .bind(browser.map(|b| b.secret_hash.as_bytes().to_vec()))
+    .bind(browser.map(|b| b.csrf.as_bytes().to_vec()))
     .execute(&mut **tx)
     .await
     .map_err(|e| SidError::Storage(format!("record session authentication: {e}")))?

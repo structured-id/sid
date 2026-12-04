@@ -197,27 +197,38 @@ impl SqliteBackend {
     }
 
     /// Write `new` over the authentication of session `id` while the stored
-    /// one equals `expected` and the session has not expired.
+    /// one equals `expected` and the session has not expired, replacing its
+    /// browser credential with `browser` while it still stores the replaced
+    /// hash.
     pub(crate) async fn record_session_authentication_impl(
         &self,
         id: SessionId,
         expected: &SessionAuthentication,
         new: &SessionAuthentication,
+        browser: Option<&sid_core::models::BrowserRotation>,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         let mut tx = self.begin_write().await?;
+        let replaced = browser.map(|b| b.replaced.as_bytes().to_vec());
+        // Without a rotation the credential columns keep their value and the
+        // replaced-hash guard is off.
         let applied = sqlx::query(
             "UPDATE sessions SET assurance_level = ?, elevation_level = ?, elevation_until = ?,
-                authenticated_at = ?, amr = ?
+                authenticated_at = ?, amr = ?,
+                browser_secret_hash = COALESCE(?, browser_secret_hash),
+                browser_csrf = COALESCE(?, browser_csrf)
              WHERE id = ? AND expires_at > ?
                AND assurance_level = ? AND elevation_level IS ? AND elevation_until IS ?
-               AND authenticated_at = ? AND amr = ?",
+               AND authenticated_at = ? AND amr = ?
+               AND (? IS NULL OR browser_secret_hash = ?)",
         )
         .bind(new.assurance_level.as_str())
         .bind(new.elevation.map(|e| e.level.as_str()))
         .bind(fmt_dt_opt(new.elevation.map(|e| e.until)))
         .bind(fmt_dt(&new.authenticated_at))
         .bind(new.amr.join(" "))
+        .bind(browser.map(|b| b.secret_hash.as_bytes().to_vec()))
+        .bind(browser.map(|b| b.csrf.as_bytes().to_vec()))
         .bind(id)
         .bind(fmt_dt(&jiff::Timestamp::now()))
         .bind(expected.assurance_level.as_str())
@@ -225,6 +236,8 @@ impl SqliteBackend {
         .bind(fmt_dt_opt(expected.elevation.map(|e| e.until)))
         .bind(fmt_dt(&expected.authenticated_at))
         .bind(expected.amr.join(" "))
+        .bind(replaced.clone())
+        .bind(replaced)
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("record session authentication: {e}")))?

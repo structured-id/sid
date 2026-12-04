@@ -436,7 +436,13 @@ impl SecondFactors {
     ) -> Result<Session, SecondFactorError> {
         let storage = sign_in.storage();
         if storage
-            .record_session_authentication(session.id, expected, &session.authentication(), ctx)
+            .record_session_authentication(
+                session.id,
+                expected,
+                &session.authentication(),
+                None,
+                ctx,
+            )
             .await?
         {
             return Ok(session);

@@ -16,10 +16,10 @@ use sid_core::models::provisioning_connector::{
     ProvisioningCredentialId,
 };
 use sid_core::models::{
-    AccessRequest, AccessRequestId, CedarPolicy, CedarPolicyId, ClosureRequest, Credential,
-    CredentialId, CredentialType, Device, DeviceAuthCodeId, DeviceAuthorizationCode, DeviceId,
-    DeviceTrustChange, DirectoryGroupWrite, DirectoryUserWrite, EmailSettings, ExportJob, Group,
-    GroupId, GroupMember, HistoryCommit, ImpersonationGrant, InitialAccessToken,
+    AccessRequest, AccessRequestId, BrowserRotation, CedarPolicy, CedarPolicyId, ClosureRequest,
+    Credential, CredentialId, CredentialType, Device, DeviceAuthCodeId, DeviceAuthorizationCode,
+    DeviceId, DeviceTrustChange, DirectoryGroupWrite, DirectoryUserWrite, EmailSettings, ExportJob,
+    Group, GroupId, GroupMember, HistoryCommit, ImpersonationGrant, InitialAccessToken,
     InitialAccessTokenId, Invite, InviteFilter, InviteId, MachineUser, MachineUserCredential,
     MachineUserId, MagicLinkSession, MutationContext, NewRegistration, OAuth2Client,
     OutboundDlqEntry, OutboundEntityType, PatId, PersonalAccessToken, PhoneSettings, PolicyScope,
@@ -684,13 +684,17 @@ pub trait StorageBackend:
     /// Record an authentication completed on session `id`: its level,
     /// step-up, authentication time and methods become `new`, only while the
     /// stored ones still equal `expected` and the session has not expired.
-    /// False when it did not apply: the session was ended (it is never
-    /// recreated), expired, or authenticated again since `expected` was read.
+    /// With `browser`, its browser credential is replaced in the same write,
+    /// only while it still stores the replaced hash. False when it did not
+    /// apply: the session was ended (it is never recreated), expired,
+    /// authenticated again since `expected` was read, or its credential was
+    /// already replaced.
     async fn record_session_authentication(
         &self,
         id: SessionId,
         expected: &SessionAuthentication,
         new: &SessionAuthentication,
+        browser: Option<&BrowserRotation>,
         ctx: MutationContext,
     ) -> Result<bool>;
 

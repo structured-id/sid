@@ -60,6 +60,7 @@ pub async fn test_record_authentication_keeps_ended_session_ended(backend: &dyn 
                 session.id,
                 &expected,
                 &stepped_up.authentication(),
+                None,
                 test_audit(),
             )
             .await
@@ -86,8 +87,8 @@ pub async fn test_record_authentication_is_compare_and_swap(backend: &dyn Storag
     let (otp, hwk) = (with("otp"), with("hwk"));
 
     let (a, b) = tokio::join!(
-        backend.record_session_authentication(session.id, &expected, &otp, test_audit()),
-        backend.record_session_authentication(session.id, &expected, &hwk, test_audit()),
+        backend.record_session_authentication(session.id, &expected, &otp, None, test_audit()),
+        backend.record_session_authentication(session.id, &expected, &hwk, None, test_audit()),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     assert!(a ^ b, "exactly one authentication must apply: {a} {b}");
@@ -98,11 +99,107 @@ pub async fn test_record_authentication_is_compare_and_swap(backend: &dyn Storag
 
     assert!(
         !backend
-            .record_session_authentication(session.id, &expected, &otp, test_audit())
+            .record_session_authentication(session.id, &expected, &otp, None, test_audit())
             .await
             .unwrap(),
         "a stale authentication applied"
     );
+}
+
+/// A browser credential replaced with an authentication (a step-up): the
+/// session then stores the new hash and CSRF token, so the replaced secret no
+/// longer finds it; of two concurrent replacements of the same secret one
+/// applies, and a replacement naming a hash the session no longer stores is
+/// refused, its authentication not recorded either.
+pub async fn test_record_authentication_rotates_the_browser_credential(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::{BrowserCsrfToken, BrowserRotation, BrowserSecretHash};
+    let profile = create_test_profile("session_rotation");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let old = BrowserSecretHash::from_bytes([1; 32]);
+    let mut session = create_test_session(profile.id);
+    session.browser_secret_hash = Some(old);
+    session.browser_csrf = Some(BrowserCsrfToken::from_bytes([2; 32]));
+    backend
+        .create_session(&session, test_audit())
+        .await
+        .unwrap();
+    let session = backend.get_session(session.id).await.unwrap().unwrap();
+    let expected = session.authentication();
+    let mut stepped_up = session.clone();
+    stepped_up.as_active().unwrap().elevate(AuthLevel::Standard);
+    let new = stepped_up.authentication();
+    let rotation = |byte: u8| BrowserRotation {
+        replaced: old,
+        secret_hash: BrowserSecretHash::from_bytes([byte; 32]),
+        csrf: BrowserCsrfToken::from_bytes([byte + 1; 32]),
+    };
+    let (first, second) = (rotation(10), rotation(20));
+
+    let (a, b) = tokio::join!(
+        backend.record_session_authentication(
+            session.id,
+            &expected,
+            &new,
+            Some(&first),
+            test_audit()
+        ),
+        backend.record_session_authentication(
+            session.id,
+            &expected,
+            &new,
+            Some(&second),
+            test_audit()
+        ),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a ^ b, "exactly one replacement must apply: {a} {b}");
+    let winner = if a { first } else { second };
+    let stored = backend.get_session(session.id).await.unwrap().unwrap();
+    assert_eq!(stored.browser_secret_hash, Some(winner.secret_hash));
+    assert_eq!(stored.browser_csrf, Some(winner.csrf));
+    assert_eq!(stored.assurance_level, AuthLevel::Standard);
+    assert!(
+        backend
+            .get_session_by_browser_secret(&old)
+            .await
+            .unwrap()
+            .is_none(),
+        "the replaced secret still names the session"
+    );
+    assert_eq!(
+        backend
+            .get_session_by_browser_secret(&winner.secret_hash)
+            .await
+            .unwrap()
+            .map(|s| s.id),
+        Some(session.id)
+    );
+
+    // The authentication now stored, but a hash the session no longer holds.
+    let current = stored.authentication();
+    let mut again = stored.clone();
+    again.as_active().unwrap().add_amr("hwk");
+    assert!(
+        !backend
+            .record_session_authentication(
+                session.id,
+                &current,
+                &again.authentication(),
+                Some(&rotation(30)),
+                test_audit()
+            )
+            .await
+            .unwrap(),
+        "a replacement of a secret no longer stored applied"
+    );
+    let after = backend.get_session(session.id).await.unwrap().unwrap();
+    assert_eq!(after.amr, stored.amr);
+    assert_eq!(after.browser_secret_hash, Some(winner.secret_hash));
 }
 
 /// An expired session records no authentication.
@@ -127,7 +224,13 @@ pub async fn test_record_authentication_refuses_expired_session(backend: &dyn St
     });
     assert!(
         !backend
-            .record_session_authentication(session.id, &stored.authentication(), &new, test_audit())
+            .record_session_authentication(
+                session.id,
+                &stored.authentication(),
+                &new,
+                None,
+                test_audit()
+            )
             .await
             .unwrap()
     );
