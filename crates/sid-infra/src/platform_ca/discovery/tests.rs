@@ -262,7 +262,10 @@ mod resolving {
                         response.add_answer(Record::from_rdata(
                             q.name().clone(),
                             60,
-                            RData::TXT(TXT::new(vec![answer.clone()])),
+                            RData::TXT(
+                                TXT::try_new(std::iter::once(answer.clone().into_bytes()))
+                                    .expect("the test record fits one TXT string"),
+                            ),
                         ));
                     }
                 }
