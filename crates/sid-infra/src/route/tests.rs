@@ -135,6 +135,24 @@ fn a_recovery_code_completes_the_pending_sign_in() {
     assert!(cookies.receives_session() && cookies.sets_session());
 }
 
+/// A sign-in page enrolls the first factor a pending sign-in is offered from
+/// that context's cookie: both steps receive the session cookie, and neither
+/// sets it, since the enrolled factor completes the sign-in afterwards.
+/// Bug prevented: an edge in front of several issuers stripping the pending
+/// context from the enrollment, so a sign-in owing a factor it has not got
+/// can never enroll one in a browser and never completes.
+#[test]
+fn a_first_factor_enrollment_reads_the_pending_sign_in() {
+    for method in [
+        "/sid.v1.authn.AuthService/StartTotpEnrollment",
+        "/sid.v1.authn.AuthService/FinishTotpEnrollment",
+    ] {
+        let cookies = issuer_cookies(&format!("/api{method}"));
+        assert_eq!(cookies.session, Some(SessionCookieUse::Read), "{method}");
+        assert!(cookies.receives_session() && !cookies.sets_session());
+    }
+}
+
 /// The consent interaction acts for the browser's session on the operation
 /// the authorization endpoint raised for it: each of its methods reads the
 /// session cookie and sets none.

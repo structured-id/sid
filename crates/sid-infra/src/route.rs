@@ -135,6 +135,14 @@ pub const PENDING_COMPLETING_METHODS: &[&str] = &[
     "/sid.v1.authn.AuthService/VerifyRecoveryCode",
 ];
 
+/// The first-factor enrollment a pending sign-in is offered: each step reads
+/// that context and delivers no session, since the enrolled factor completes
+/// the sign-in afterwards.
+pub const PENDING_ENROLLING_METHODS: &[&str] = &[
+    "/sid.v1.authn.AuthService/StartTotpEnrollment",
+    "/sid.v1.authn.AuthService/FinishTotpEnrollment",
+];
+
 /// The consent interaction: the sign-in page reviews and decides, for the
 /// browser's session, the operation the authorization endpoint raised.
 pub const CONSENT_METHODS: &[&str] = &[
@@ -147,8 +155,9 @@ pub const CONSENT_METHODS: &[&str] = &[
 /// `/i/{handle}`) receives and sets: authorization reads the session for
 /// single sign-on, the consent interaction reads it for the operation
 /// authorization raised, end-session reads and clears it, the sign-in ceremonies
-/// that complete a session set it, and a second factor completing a pending
-/// sign-in (TOTP or a recovery code) reads that context first. A federated entry's start sets the
+/// that complete a session set it, a second factor completing a pending
+/// sign-in (TOTP or a recovery code) reads that context first, and the
+/// first-factor enrollment it is offered only reads it. A federated entry's start sets the
 /// correlation cookie of the entry it starts and reads none; its return
 /// reads and clears that cookie, may set a further entry's and sets the
 /// session it admits. Discovery, keys, token, UserInfo, introspection,
@@ -186,7 +195,12 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
                 Some(SessionCookieUse::ReadAndIssue)
             }
             Some(method) if ISSUING_METHODS.contains(&method) => Some(SessionCookieUse::Issue),
-            Some(method) if CONSENT_METHODS.contains(&method) => Some(SessionCookieUse::Read),
+            Some(method)
+                if CONSENT_METHODS.contains(&method)
+                    || PENDING_ENROLLING_METHODS.contains(&method) =>
+            {
+                Some(SessionCookieUse::Read)
+            }
             _ => None,
         },
     };
