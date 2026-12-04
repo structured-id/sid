@@ -3379,6 +3379,25 @@ impl StorageBackend for MockStorage {
             .flatten())
     }
 
+    async fn issued_subject_owner(&self, subject: uuid::Uuid) -> SidResult<Option<ProfileId>> {
+        // Derived from the records themselves: a local Profile owns its own
+        // id, a federated record the subject its live assignment names.
+        let inner = self.inner.lock().unwrap();
+        if let Ok(id) = ProfileId::from_uuid(subject)
+            && inner
+                .profiles
+                .get(&id)
+                .is_some_and(|p| p.profile_type.is_local())
+        {
+            return Ok(Some(id));
+        }
+        Ok(inner.principals.values().find_map(|p| {
+            let assigned = p.assigned_profile_id.filter(|a| *a == p.profile_id)?;
+            (sid_core::models::issued_subject_of(p.principal_type, &p.value) == Some(subject))
+                .then_some(assigned)
+        }))
+    }
+
     async fn save_principal(
         &self,
         principal: &Principal,

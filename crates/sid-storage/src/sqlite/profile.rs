@@ -632,6 +632,17 @@ impl SqliteBackend {
         } else {
             super::directory::insert_profile(&mut tx, profile).await?;
         }
+        // A received identity's record owns the subject its trusted issuer
+        // named, in the same commit as its assignment: a local Profile or
+        // another record already owning that subject refuses it.
+        if !profile.profile_type.is_local() {
+            super::directory::insert_issued_subject(
+                &mut tx,
+                registration.received_subject()?,
+                profile.id,
+            )
+            .await?;
+        }
 
         if let Some(email) = email {
             sqlx::query(

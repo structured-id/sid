@@ -31,8 +31,8 @@
 
 use sid_core::models::oidc_issuer::IssuerAuthority;
 use sid_core::models::{
-    AuditEntry, BindingScope, OAuth2Client, OidcIssuer, OrgId, PrincipalType, Profile, ProfileId,
-    ProfileType, federated_subject_parts,
+    AuditEntry, BindingScope, OAuth2Client, OidcIssuer, OrgId, Profile, ProfileId, ProfileType,
+    issued_subject_of,
 };
 use sid_plugin::storage::StorageBackend;
 
@@ -94,9 +94,17 @@ pub async fn resolve_subject(
     rule: SubjectRule,
 ) -> sid_core::Result<String> {
     if profile.profile_type == ProfileType::Federated {
-        return received_identity_subject(storage, profile.id, rule)
+        if rule == SubjectRule::OrganizationBinding {
+            return Err(no_second_binding(profile.id, client));
+        }
+        return received_identity_subject(storage, profile.id)
             .await?
-            .ok_or_else(|| no_second_binding(profile.id, client));
+            .ok_or_else(|| {
+                sid_core::Error::Validation(format!(
+                    "received identity {} owns no issued subject",
+                    profile.id
+                ))
+            });
     }
     match rule {
         SubjectRule::ManagedProfile => Ok(profile.id.to_string()),
@@ -128,7 +136,10 @@ pub async fn known_subject(
     rule: SubjectRule,
 ) -> sid_core::Result<Option<String>> {
     if profile.profile_type == ProfileType::Federated {
-        return received_identity_subject(storage, profile.id, rule).await;
+        if rule == SubjectRule::OrganizationBinding {
+            return Ok(None);
+        }
+        return received_identity_subject(storage, profile.id).await;
     }
     match rule {
         SubjectRule::ManagedProfile => Ok(Some(profile.id.to_string())),
@@ -155,34 +166,29 @@ pub async fn subject_stands(
         .is_some_and(|known| known == recorded.to_string()))
 }
 
-/// The subject of the received identity whose reference record is
-/// `profile_id` under `rule`: at the own organization, the subject its trusted
-/// issuer named for this installation, read from the federated assignment
-/// routing to the record; at another organization none, since the
-/// installation that admitted it allocates it no second Binding.
+/// The subject the received identity whose reference record is `profile_id`
+/// gets at the own organization: the one its trusted issuer named for this
+/// installation, read from the federated assignment routing to the record,
+/// and only while the issued-subject index names the record its owner. A
+/// record whose assignment was released, or whose subject another account
+/// owns, has none.
 async fn received_identity_subject(
     storage: &dyn StorageBackend,
     profile_id: ProfileId,
-    rule: SubjectRule,
 ) -> sid_core::Result<Option<String>> {
-    if rule == SubjectRule::OrganizationBinding {
-        return Ok(None);
-    }
-    storage
+    let Some(subject) = storage
         .get_principals_by_profile(profile_id)
         .await?
         .iter()
-        .filter(|p| {
-            p.principal_type == PrincipalType::FederatedSubject
-                && p.assigned_profile_id == Some(profile_id)
-        })
-        .find_map(|p| federated_subject_parts(&p.value).map(|(_, subject)| subject.to_owned()))
-        .map(Some)
-        .ok_or_else(|| {
-            sid_core::Error::Validation(format!(
-                "received identity {profile_id} has no federated assignment"
-            ))
-        })
+        .filter(|p| p.assigned_profile_id == Some(profile_id))
+        .find_map(|p| issued_subject_of(p.principal_type, &p.value))
+    else {
+        return Ok(None);
+    };
+    Ok(
+        (storage.issued_subject_owner(subject).await? == Some(profile_id))
+            .then(|| subject.to_string()),
+    )
 }
 
 fn no_second_binding(profile_id: ProfileId, client: &OAuth2Client) -> sid_core::Error {

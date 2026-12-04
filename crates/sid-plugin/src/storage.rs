@@ -414,6 +414,12 @@ pub trait StorageBackend:
         principal_id: PrincipalId,
     ) -> Result<Vec<PrincipalBinding>>;
 
+    /// The one account the subject the installation's own issuer gives its
+    /// own applications names: the local Profile whose ProfileId it is, or
+    /// the received identity's record whose current assignment names it.
+    /// `None` when no account owns it.
+    async fn issued_subject_owner(&self, subject: uuid::Uuid) -> Result<Option<ProfileId>>;
+
     /// Get a principal entity by type+value (without binding context),
     /// carrying its assignment for login routing.
     async fn get_principal_by_value(

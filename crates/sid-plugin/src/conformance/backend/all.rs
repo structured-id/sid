@@ -289,6 +289,14 @@ macro_rules! __storage_conformance {
                 test_machine_credentials_listing_and_expiry
                 test_impersonation_grants
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],issued_subject:
+                test_local_profile_is_issued_under_its_id
+                test_federated_record_owns_its_received_subject
+                test_released_assignment_releases_its_subject
+                test_held_subject_refuses_a_second_owner
+                test_racing_writers_of_one_subject_converge
+                test_imported_assignment_keeps_one_owner
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],operation:
                 test_operation_completion_commits_with_effect
                 test_update_records_the_state_it_left

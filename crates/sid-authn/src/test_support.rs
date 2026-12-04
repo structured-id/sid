@@ -22,6 +22,16 @@ pub(crate) fn foreign_key_manager() -> Arc<dyn KeyManager> {
 /// and the registry that signs as it.
 pub(crate) async fn installation_issuer()
 -> (crate::issuer::IssuerRegistry, sid_core::models::OidcIssuer) {
+    let (issuers, issuer, _) = installation().await;
+    (issuers, issuer)
+}
+
+/// [`installation_issuer`] together with the installation's storage.
+pub(crate) async fn installation() -> (
+    crate::issuer::IssuerRegistry,
+    sid_core::models::OidcIssuer,
+    Arc<dyn sid_plugin::storage::StorageBackend>,
+) {
     let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
         .await
         .expect("in-memory SQLite");
@@ -34,9 +44,11 @@ pub(crate) async fn installation_issuer()
     let issuer = crate::issuer::ensure_local_issuer(&storage, keys.as_ref(), &base, org)
         .await
         .expect("installation issuer");
+    let storage: Arc<dyn sid_plugin::storage::StorageBackend> = Arc::new(storage);
     (
-        crate::issuer::IssuerRegistry::new(Arc::new(storage), keys),
+        crate::issuer::IssuerRegistry::new(storage.clone(), keys),
         issuer,
+        storage,
     )
 }
 

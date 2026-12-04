@@ -2877,6 +2877,10 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!("principal bindings are not used by the authz unit tests")
     }
+
+    async fn issued_subject_owner(&self, _: uuid::Uuid) -> Result<Option<ProfileId>> {
+        unimplemented!("issued subjects are not used by the authz unit tests")
+    }
     async fn get_principal_by_value(
         &self,
         _: PrincipalType,

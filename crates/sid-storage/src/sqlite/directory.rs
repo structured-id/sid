@@ -77,7 +77,30 @@ pub(super) async fn insert_profile(tx: &mut WriteTx, profile: &Profile) -> SidRe
         .execute(&mut **tx)
         .await
         .map_err(storage("directory resource"))?;
+    // A local Profile is the subject the installation's own applications get
+    // for it; a received identity's record owns the subject its assignment
+    // names instead, written with that assignment.
+    if profile.profile_type.is_local() {
+        insert_issued_subject(tx, profile.id.into_uuid(), profile.id).await?;
+    }
     Ok(())
+}
+
+/// Record `profile_id` as the one owner of the issued `subject`, in the
+/// caller's transaction; a subject another account already owns is
+/// `Conflict` and nothing is written.
+pub(super) async fn insert_issued_subject(
+    tx: &mut WriteTx,
+    subject: uuid::Uuid,
+    profile_id: ProfileId,
+) -> SidResult<()> {
+    sqlx::query("INSERT INTO issued_subjects (subject, profile_id) VALUES (?, ?)")
+        .bind(subject)
+        .bind(profile_id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|e| insert_error("issued subject", e))
 }
 
 pub(super) const RESOURCE: &str = "id, profile_id, revision, deleted_at, active";
@@ -427,6 +450,12 @@ pub(super) async fn unbind_principal(
     principal_id: PrincipalId,
     profile_id: ProfileId,
 ) -> SidResult<bool> {
+    let held: Option<(String, String)> =
+        sqlx::query_as("SELECT principal_type, value FROM principals WHERE id = ?")
+            .bind(principal_id.0)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage("read principal"))?;
     let removed =
         sqlx::query("DELETE FROM principal_bindings WHERE principal_id = ? AND profile_id = ?")
             .bind(principal_id.0)
@@ -459,6 +488,20 @@ pub(super) async fn unbind_principal(
     .execute(&mut **tx)
     .await
     .map_err(storage("release principal"))?;
+    // A released federated assignment no longer names the subject its
+    // record owned: that ownership ends with it.
+    let released = held.as_ref().and_then(|(kind, value)| {
+        let kind = kind.parse::<PrincipalType>().ok()?;
+        sid_core::models::issued_subject_of(kind, value)
+    });
+    if let Some(subject) = released {
+        sqlx::query("DELETE FROM issued_subjects WHERE subject = ? AND profile_id = ?")
+            .bind(subject)
+            .bind(profile_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(storage("release issued subject"))?;
+    }
     Ok(true)
 }
 

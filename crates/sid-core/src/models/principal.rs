@@ -112,6 +112,17 @@ pub fn federated_subject_parts(value: &str) -> Option<(&str, &str)> {
     Some((issuer, subject))
 }
 
+/// The subject this issuer issues for the holder of a `kind` principal of
+/// `value`: the received subject of a [`PrincipalType::FederatedSubject`],
+/// `None` for every other type or a value that names no UUID subject.
+pub fn issued_subject_of(kind: PrincipalType, value: &str) -> Option<uuid::Uuid> {
+    if kind != PrincipalType::FederatedSubject {
+        return None;
+    }
+    let (_, subject) = federated_subject_parts(value)?;
+    uuid::Uuid::parse_str(subject).ok()
+}
+
 impl PrincipalType {
     /// Whether several subjects may claim one value (email, phone). Every
     /// other type is a login handle held by one subject only.

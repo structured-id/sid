@@ -2123,4 +2123,15 @@ CREATE TABLE IF NOT EXISTS ca_issuer_revoked (
     serial          BLOB NOT NULL,
     PRIMARY KEY (issuer, serial)
 ) STRICT, WITHOUT ROWID;
+
+-- The account each subject the installation's own issuer gives its own
+-- applications names: a local Profile under its ProfileId, a received
+-- identity's reference record under the subject its trusted issuer named.
+-- One owner per subject, written with the Profile or the record's assignment.
+CREATE TABLE IF NOT EXISTS issued_subjects (
+    subject         BLOB PRIMARY KEY CHECK (length(subject) = 16),
+    profile_id      BLOB NOT NULL REFERENCES profiles(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS issued_subjects_profile ON issued_subjects (profile_id);
 "#;

@@ -60,9 +60,9 @@ async fn the_first_entry_creates_the_record_and_later_ones_reuse_it() {
     assert!(first.profile.roles.is_empty());
 }
 
-// A subject is an identity only together with its issuer, and each identity
-// has its own record. Bug prevented: two issuers' equal subjects, or two
-// subjects of one issuer, sharing an account here.
+// Each identity has its own record: two subjects of one issuer, or two
+// issuers' different subjects, never share an account here. Bug prevented:
+// two identities answering to one account.
 #[tokio::test]
 async fn each_issuer_and_subject_has_its_own_record() {
     let storage = storage().await;
@@ -75,7 +75,7 @@ async fn each_issuer_and_subject_has_its_own_record() {
     let other_issuer = record_of(
         storage.as_ref(),
         "https://other.sid.example.com/i/recipient",
-        subject(1),
+        subject(3),
         ctx(),
     )
     .await
@@ -83,6 +83,34 @@ async fn each_issuer_and_subject_has_its_own_record() {
     assert_ne!(a.profile.id, other_subject.profile.id);
     assert_ne!(a.profile.id, other_issuer.profile.id);
     assert!(other_subject.created && other_issuer.created);
+}
+
+// The received subject is the one the installation's own applications get
+// for the record, so it names one account only: a second issuer naming a
+// subject another issuer's record already holds is refused, with nothing
+// created, and the first record keeps it. Bug prevented: one `sub` at the
+// installation's applications standing for two outside identities.
+#[tokio::test]
+async fn a_subject_held_by_another_issuers_record_is_refused() {
+    let storage = storage().await;
+    let first = record_of(storage.as_ref(), ISSUER, subject(1), ctx())
+        .await
+        .unwrap();
+    let refused = record_of(
+        storage.as_ref(),
+        "https://other.sid.example.com/i/recipient",
+        subject(1),
+        ctx(),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(RecordError::SubjectHeld)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        storage.issued_subject_owner(subject(1)).await.unwrap(),
+        Some(first.profile.id)
+    );
 }
 
 // Entries of one new identity arriving together end at one record. Bug

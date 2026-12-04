@@ -349,23 +349,102 @@ async fn test_a_recorded_binding_stands_only_while_it_is_the_profiles() {
 /// the subject its trusted issuer named for this installation.
 async fn storage_with_received_identity() -> (SqliteBackend, Profile, uuid::Uuid) {
     let storage = SqliteBackend::new_in_memory().await.unwrap();
+    let received = uuid::Uuid::now_v7();
+    let profile = register_received(&storage, received).await.unwrap();
+    (storage, profile, received)
+}
+
+/// Register the reference record of the identity an upstream issuer names
+/// `received` here, as federated admission does: the record, its assignment
+/// and the subject it is issued under, in one transaction.
+async fn register_received(
+    storage: &SqliteBackend,
+    received: uuid::Uuid,
+) -> sid_core::Result<Profile> {
     let mut profile = Profile::new(None::<&str>);
     profile.profile_type = ProfileType::Federated;
+    let registration = sid_core::models::NewRegistration {
+        profile: profile.clone(),
+        principal: Principal::new_federated_subject(
+            profile.id,
+            "https://upstream.sid.example.com/i/recipient",
+            &received.to_string(),
+        ),
+        email: None,
+        phone: None,
+        credential: None,
+        source: None,
+        instance_claim: None,
+        history: None,
+        enrollment: None,
+        source_recording: sid_core::models::SourceRecording::AsGiven,
+        webauthn_user_handle: None,
+    };
     storage
-        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .register_profile(&registration, AuditEntry::system("test", "record").into())
+        .await?;
+    Ok(profile)
+}
+
+/// A received identity's record whose assignment was released no longer
+/// owns its subject: the installation's applications get nothing for it, and
+/// a grant recorded under that subject no longer stands.
+/// Bug prevented: a released assignment left the record issuing the subject
+/// as a live authority.
+#[tokio::test]
+async fn test_a_released_assignment_issues_no_subject() {
+    let (storage, profile, received) = storage_with_received_identity().await;
+    let client = make_client(SubjectType::Public);
+    let rule = SubjectRule::ManagedProfile;
+    let assignment = storage
+        .get_principals_by_profile(profile.id)
         .await
-        .unwrap();
-    let received = uuid::Uuid::now_v7();
-    let assignment = Principal::new_federated_subject(
-        profile.id,
-        "https://upstream.sid.example.com/i/recipient",
-        &received.to_string(),
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the record's assignment");
+    assert!(
+        storage
+            .unbind_principal(
+                assignment.id,
+                profile.id,
+                AuditEntry::system("test", "release").into()
+            )
+            .await
+            .unwrap()
     );
-    storage
-        .save_principal(&assignment, AuditEntry::system("test", "principal").into())
-        .await
-        .unwrap();
-    (storage, profile, received)
+
+    assert_eq!(storage.issued_subject_owner(received).await.unwrap(), None);
+    assert!(
+        resolve_subject(&storage, &profile, &client, rule)
+            .await
+            .is_err()
+    );
+    assert!(
+        !subject_stands(&storage, &profile, &client, rule, received)
+            .await
+            .unwrap()
+    );
+}
+
+/// A received subject that is already a local Profile's id is never issued
+/// for a second account: the registration is refused with nothing written,
+/// and the local Profile keeps its subject.
+/// Bug prevented: two accounts answering to one `sub` at the installation's
+/// own applications.
+#[tokio::test]
+async fn test_a_received_subject_held_by_a_local_profile_is_refused() {
+    let (storage, local) = storage_with_profile().await;
+    let taken = *local.id.as_uuid();
+
+    assert!(matches!(
+        register_received(&storage, taken).await,
+        Err(sid_core::Error::Conflict(_))
+    ));
+    assert_eq!(
+        storage.issued_subject_owner(taken).await.unwrap(),
+        Some(local.id)
+    );
 }
 
 /// An identity admitted through federation keeps, at the installation's own

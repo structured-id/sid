@@ -504,6 +504,10 @@ pub(super) fn register(
         super::rbac::grant_installation_administrator(tx, profile.id, Some(profile.id))?;
     } else {
         super::profile::insert(tx, profile)?;
+        // A federated record answers to the subject it was received under.
+        if !profile.profile_type.is_local() {
+            super::profile::reserve_subject(tx, registration.received_subject()?, profile.id)?;
+        }
     }
     if let Some(email) = email {
         super::profile::insert_email(tx, email)?;

@@ -35,6 +35,7 @@ const UNIQUE: &[(&str, &str, &str)] = &[
     ("sid_instance_secret", "SidInstanceSecret", "name"),
     ("sid_profile_id", "SidProfile", "id"),
     ("sid_profile_username", "SidProfile", "username"),
+    ("sid_issued_subject", "SidIssuedSubject", "subject"),
     ("sid_phone_id", "SidPhone", "id"),
     ("sid_phone_number", "SidPhone", "number_key"),
     ("sid_phone_primary", "SidPhone", "primary_of"),

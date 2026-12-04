@@ -868,11 +868,12 @@ impl AuthzServiceImpl {
     }
 
     /// The engine subject of a user named by `named` on `resource`: the
-    /// subject the target's issuer gives the target's organization, resolved
-    /// under that hop's rule (subject-resolution contract). Only the target's
-    /// own issuer names its subjects; anything else is refused, never cast.
-    /// A well-formed subject that names nobody is evaluated like anyone
-    /// without a grant, so the answer reveals no existence.
+    /// account the target's issuer issued that exact subject for at its own
+    /// organization (a local Profile's id, or a received identity's subject),
+    /// resolved under that hop's rule (subject-resolution contract). Only the
+    /// target's own issuer names its subjects; anything else is refused,
+    /// never cast. A well-formed subject that names nobody is evaluated like
+    /// anyone without a grant, so the answer reveals no existence.
     async fn issuer_subject(
         &self,
         resource: Option<ResourceId>,
@@ -896,9 +897,21 @@ impl AuthzServiceImpl {
         debug_assert_eq!(registered.issuer_id, tokens.issuer_id());
         let managing = self.managing.ok_or_else(not_ours)?;
         match SubjectRule::for_resource(tokens.oidc_issuer(), managing) {
-            SubjectRule::ManagedProfile => ProfileId::parse(&named.subject)
-                .map(|profile| format!("user:{profile}"))
-                .map_err(|_| not_ours()),
+            SubjectRule::ManagedProfile => {
+                let subject = uuid::Uuid::parse_str(&named.subject).map_err(|_| not_ours())?;
+                let owner = self
+                    .storage
+                    .issued_subject_owner(subject)
+                    .await
+                    .map_err(|e| dependency_unavailable("issued subjects", e))?;
+                // A subject issued for nobody stands for an account holding
+                // nothing: a fresh id no record has, never the row whose id
+                // it happens to equal.
+                Ok(format!(
+                    "user:{}",
+                    owner.unwrap_or_else(ProfileId::generate)
+                ))
+            }
             // The hop gives a binding: its subject is opaque here.
             SubjectRule::OrganizationBinding => Err(not_ours()),
         }

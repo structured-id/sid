@@ -318,12 +318,19 @@ pub(super) fn bind(tx: &Statements<'_>, p: &Principal) -> SidResult<PrincipalId>
 /// its proof without electing another claimant. False when there was no
 /// such claim.
 pub(super) fn unbind(tx: &Statements<'_>, id: PrincipalId, holder: ProfileId) -> SidResult<bool> {
+    // A released federated assignment no longer names the subject its
+    // record owned: that ownership ends with it.
+    let released = by_id(tx, id)?
+        .and_then(|p| sid_core::models::issued_subject_of(p.principal_type, &p.value));
     let removed = tx.run(
         "MATCH (b:SidPrincipalBinding) WHERE b.pair = $pair DETACH DELETE b RETURN count(*) AS n",
         Params::default().with("pair", pair_key(&id.0, holder)?),
     )?;
     if get_count(&removed)? == 0 {
         return Ok(false);
+    }
+    if let Some(subject) = released {
+        super::profile::release_subject(tx, subject, holder)?;
     }
     if count_claims(tx, id)? == 0 {
         for query in [
@@ -778,6 +785,22 @@ impl CoordinodeBackend {
                 )?;
             }
             count_claims(tx, e.id)?;
+            // A federated record's assignment brings the subject the record
+            // is issued under, as its registration wrote it; a subject another
+            // account holds stops the import with nothing of this principal kept.
+            if let (Some(subject), Some(holder)) = (
+                sid_core::models::issued_subject_of(e.principal_type, &e.value),
+                e.assigned_profile_id,
+            ) && super::profile::get(tx, holder)?.is_some_and(|p| !p.profile_type.is_local())
+            {
+                super::profile::reserve_subject(tx, subject, holder).map_err(|err| match err {
+                    SidError::Conflict(_) => SidError::Conflict(format!(
+                        "subject {subject} of principal {} is issued for another account",
+                        e.id.0
+                    )),
+                    other => other,
+                })?;
+            }
             if let Some(d) = &given.disposition {
                 tx.run(
                     "CREATE (d:SidEmailDisposition {principal_id: $id, from_revision: $from,
