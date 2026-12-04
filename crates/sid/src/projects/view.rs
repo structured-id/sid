@@ -94,6 +94,7 @@ pub(super) fn client_to_proto(c: &OAuth2Client, issuer: &str) -> proto::OAuthCli
             .iter()
             .map(super::mappings::claim_mapping_to_wire)
             .collect(),
+        backchannel_logout_retries: c.backchannel_logout_retries.get(),
     }
 }
 
