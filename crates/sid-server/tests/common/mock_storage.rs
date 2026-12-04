@@ -92,6 +92,9 @@ pub struct MockStorageInner {
     reset_count_fails: bool,
     /// Storing a reset session fails as a storage fault would.
     reset_save_fails: bool,
+    /// Committing a password reset fails as a storage fault would, before
+    /// anything of it is stored.
+    reset_completion_fails: bool,
     /// Reading a profile's sign-in history (recent sessions, designated
     /// countries) fails as a storage fault would.
     login_history_fails: bool,
@@ -488,6 +491,13 @@ impl MockStorage {
     pub fn with_failing_reset_save(self) -> Self {
         self.inner.lock().unwrap().reset_save_fails = true;
         self
+    }
+
+    /// From now on, committing a password reset fails and stores nothing
+    /// (`fails`), or works again.
+    #[allow(dead_code)]
+    pub fn fail_reset_completion(&self, fails: bool) {
+        self.inner.lock().unwrap().reset_completion_fails = fails;
     }
 
     /// Storage that cannot read a profile's sign-in history.
@@ -7188,6 +7198,9 @@ impl StorageBackend for MockStorage {
             ));
         }
         let mut inner = self.inner.lock().unwrap();
+        if inner.reset_completion_fails {
+            return Err(sid_core::Error::Storage("commit password reset".into()));
+        }
         let Some(reset) = inner.reset_sessions.get(&id.0) else {
             return Ok(None);
         };

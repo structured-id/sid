@@ -11198,16 +11198,19 @@ async fn test_complete_password_reset_requires_verified_session() {
     );
 }
 
-/// A completed password reset ends every earlier session everywhere: their
-/// access tokens stop at once and each RP they signed in to is owed a
-/// back-channel logout. The reset session is then used up.
-#[tokio::test]
-async fn test_complete_password_reset_ends_earlier_sessions() {
+/// A verified reset of a profile holding `earlier`, an RP's session, with
+/// the completion request of its new password built as the client builds it.
+async fn prepared_reset() -> (
+    TestServices,
+    Session,
+    sid_core::models::ResetSessionId,
+    CompletePasswordResetRequest,
+) {
     use sid_opaque_ke::{
         ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
     };
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    use sid_plugin::{StorageBackend, WorkStore};
+    use sid_plugin::StorageBackend;
 
     let profile = test_profile();
     let mut earlier = Session::new(
@@ -11275,13 +11278,24 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
             ClientRegistrationFinishParameters::default(),
         )
         .unwrap();
+    let request = CompletePasswordResetRequest {
+        operation_id: context.operation_id,
+        registration_record: finish.message.serialize().to_vec(),
+        proof: None,
+    };
+    (svc, earlier, reset.id, request)
+}
 
+/// A completed password reset ends every earlier session everywhere: their
+/// access tokens stop at once and each RP they signed in to is owed a
+/// back-channel logout. The reset session is then used up.
+#[tokio::test]
+async fn test_complete_password_reset_ends_earlier_sessions() {
+    use sid_plugin::WorkStore;
+
+    let (svc, earlier, reset, request) = prepared_reset().await;
     svc.auth
-        .complete_password_reset(Request::new(CompletePasswordResetRequest {
-            operation_id: context.operation_id,
-            registration_record: finish.message.serialize().to_vec(),
-            proof: None,
-        }))
+        .complete_password_reset(Request::new(request))
         .await
         .unwrap();
 
@@ -11299,16 +11313,68 @@ async fn test_complete_password_reset_ends_earlier_sessions() {
         svc.mock_storage.get_work(owed).await.unwrap().is_some(),
         "the RP was not owed a logout"
     );
-    let reset = svc
-        .storage
-        .get_reset_session(reset.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let reset = svc.storage.get_reset_session(reset).await.unwrap().unwrap();
     assert_eq!(
         reset.status,
         sid_core::models::ResetSessionStatus::Completed
     );
+}
+
+/// A reset whose commit the storage fails is reported as a failure and
+/// changes nothing: the earlier session lives on with its tokens, no logout
+/// is owed and the reset stays verified. A retry of that operation after
+/// the storage recovers finds no recorded result and commits nothing.
+/// Bug prevented: a reset reported done, or partly applied, when its
+/// commit failed, leaving the old password's session ended in part or
+/// usable while the holder was told the password changed.
+#[tokio::test]
+async fn test_a_failed_reset_commit_changes_nothing() {
+    use sid_plugin::WorkStore;
+
+    let (svc, earlier, reset, request) = prepared_reset().await;
+    svc.mock_storage.fail_reset_completion(true);
+    let refused = svc
+        .auth
+        .complete_password_reset(Request::new(request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Internal, "{refused:?}");
+    assert!(svc.storage.get_session(earlier.id).await.unwrap().is_some());
+    assert!(
+        !svc.revocation_cache
+            .is_revoked("", &earlier.id.to_string())
+            .await
+            .unwrap()
+    );
+    let owed = sid_core::models::LogoutDelivery::for_ended_session(&earlier)
+        .unwrap()
+        .work_id();
+    assert!(svc.mock_storage.get_work(owed).await.unwrap().is_none());
+    assert_eq!(
+        svc.storage
+            .get_reset_session(reset)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        sid_core::models::ResetSessionStatus::Verified
+    );
+
+    // The storage answers again. The operation was taken for its commit and
+    // recorded no result, so its retry resolves nothing and commits nothing:
+    // a reset continues only with a new operation.
+    svc.mock_storage.fail_reset_completion(false);
+    let retried = svc
+        .auth
+        .complete_password_reset(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        common::error_reason(&retried).as_deref(),
+        Some("OPERATION_EXPIRED")
+    );
+    assert!(svc.storage.get_session(earlier.id).await.unwrap().is_some());
+    assert!(svc.mock_storage.get_work(owed).await.unwrap().is_none());
 }
 
 // ═══════════════════════════════════════════════════════════════════
