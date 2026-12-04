@@ -2923,6 +2923,8 @@ fn client_settings(kind: ApplicationType) -> ClientRoleSettings {
         // No DPoP settings: the default.
         dpop: None,
         claim_mappings: vec![],
+        // No logout retry budget: the default.
+        backchannel_logout_retries: None,
     }
 }
 
@@ -4028,6 +4030,8 @@ async fn test_admin_update_client_role() {
             dpop: None,
             // Left out: the claim mappings stay as they are.
             claim_mappings: None,
+            // Left out: the logout retry budget stays as it is.
+            backchannel_logout_retries: None,
         },
     );
 
@@ -4399,6 +4403,138 @@ async fn test_a_clients_own_update_keeps_its_claim_mappings() {
         .into_inner();
     assert_eq!(updated.name, "Renamed by itself");
     assert_eq!(updated.claim_mappings, mappings);
+}
+
+/// A client's back-channel logout retry budget is the administrator's to set:
+/// absent on creation it is 5, given it is stored, adding a client role takes
+/// it, an update replaces it and leaving it out keeps it; a budget above the
+/// largest is refused on its field and changes nothing. Every call reads the
+/// stored value back.
+/// Bug prevented: a budget the contract makes configurable per client but
+/// that no call could set or show, so every client kept the default.
+#[tokio::test]
+async fn test_admin_sets_a_clients_logout_retry_budget() {
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let with = |retries: Option<u32>| ClientRoleSettings {
+        backchannel_logout_retries: retries,
+        ..client_settings(ApplicationType::Web)
+    };
+
+    let defaulted = svc
+        .project
+        .create_application(create_app(&svc, "Defaulted", Some(with(None)), None))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap()
+        .client
+        .unwrap();
+    assert_eq!(defaulted.backchannel_logout_retries, 5);
+
+    let created = svc
+        .project
+        .create_application(create_app(&svc, "Patient", Some(with(Some(2))), None))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap()
+        .client
+        .unwrap();
+    assert_eq!(created.backchannel_logout_retries, 2);
+
+    let refused = svc
+        .project
+        .create_application(create_app(
+            &svc,
+            "Endless",
+            Some(with(Some(u32::MAX))),
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(refused.details()).contains("client.backchannel_logout_retries"),
+        "the refusal names the field: {refused:?}"
+    );
+
+    let api = svc
+        .project
+        .create_application(create_app(&svc, "API", None, Some(resource_settings())))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap();
+    let added = svc
+        .project
+        .add_client_role(admin_request(
+            &svc,
+            AddClientRoleRequest {
+                application_id: api.id,
+                settings: Some(with(Some(0))),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .application
+        .unwrap()
+        .client
+        .unwrap();
+    assert_eq!(added.backchannel_logout_retries, 0);
+
+    let budget = |retries: Option<u32>| UpdateClientRoleRequest {
+        client_id: created.client_id.clone(),
+        backchannel_logout_retries: retries,
+        ..Default::default()
+    };
+    let updated = svc
+        .project
+        .update_client_role(admin_request(&svc, budget(Some(7))))
+        .await
+        .unwrap()
+        .into_inner()
+        .client
+        .unwrap();
+    assert_eq!(updated.backchannel_logout_retries, 7);
+
+    let refused = svc
+        .project
+        .update_client_role(admin_request(&svc, budget(Some(u32::MAX))))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let stored = svc
+        .storage
+        .get_oauth2_client(&created.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.backchannel_logout_retries.get(),
+        7,
+        "a refused budget changes nothing"
+    );
+
+    let renamed = svc
+        .project
+        .update_client_role(admin_request(
+            &svc,
+            UpdateClientRoleRequest {
+                client_id: created.client_id.clone(),
+                name: Some("Renamed".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .client
+        .unwrap();
+    assert_eq!(renamed.backchannel_logout_retries, 7, "left out, it stays");
 }
 
 /// A post-logout redirect URI an administrator sets is held to the redirect
@@ -5076,6 +5212,7 @@ async fn test_e2e_admin_project_and_application_flow() {
                     claim_requests: vec![],
                     dpop: None,
                     claim_mappings: vec![],
+                    backchannel_logout_retries: None,
                 }),
                 resource: None,
                 org_id: None,

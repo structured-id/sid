@@ -695,7 +695,10 @@ impl Projects {
             require_verified_phone: None,
             backchannel_logout_uri: None,
             backchannel_logout_session_required: false,
-            backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
+            backchannel_logout_retries: logout_retries(
+                settings.backchannel_logout_retries,
+                "client.backchannel_logout_retries",
+            )?,
             post_logout_redirect_uris: settings.post_logout_redirect_uris,
             // The issuer's settings as the administrator gave them; the
             // client itself declared nothing.
@@ -2038,7 +2041,8 @@ impl Projects {
             || req.subject_type.is_some()
             || req.post_logout_redirect_uris.is_some()
             || req.claim_requests.is_some()
-            || req.claim_mappings.is_some();
+            || req.claim_mappings.is_some()
+            || req.backchannel_logout_retries.is_some();
         if edits_settings && self.is_system(client.application_id).await? {
             return Err(ProjectError::SystemManaged {
                 application: client.application_id,
@@ -2110,6 +2114,12 @@ impl Projects {
         if let Some(list) = req.claim_mappings {
             client.claim_mappings = mappings::claim_mappings_from_wire(list.mappings)
                 .map_err(|e| invalid_field("claim_mappings", e))?;
+        }
+        // New deliveries take the budget from here on; one already owed keeps
+        // the budget it was owed with.
+        if let Some(retries) = req.backchannel_logout_retries {
+            client.backchannel_logout_retries =
+                logout_retries(Some(retries), "backchannel_logout_retries")?;
         }
         // The issuer's DPoP settings, replaced as a whole when given. What
         // the client registered for itself is its own and is not edited
@@ -2516,6 +2526,18 @@ fn issuer_dpop(
         })
         .transpose()?;
     Ok((mode, proof_max_age))
+}
+
+/// The back-channel logout retry budget an administrator sends for a client:
+/// absent is the default, a budget above the largest is refused on `field`.
+fn logout_retries(
+    retries: Option<u32>,
+    field: &'static str,
+) -> Result<sid_core::models::LogoutRetries, ProjectError> {
+    retries.map_or(Ok(sid_core::models::LogoutRetries::DEFAULT), |retries| {
+        sid_core::models::LogoutRetries::try_from(retries)
+            .map_err(|e| invalid_field(field, e.to_string()))
+    })
 }
 
 /// The key set a registration sends in `jwks` (RFC 7591 §2); left out, none.
