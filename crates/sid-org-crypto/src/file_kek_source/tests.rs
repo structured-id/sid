@@ -126,16 +126,15 @@ async fn malformed_mounts_are_refused() {
     ));
 }
 
-// A key file or selector the process cannot read is refused, never replaced
-// by another version or a generated key.
-#[cfg(unix)]
+// A key file or selector whose read fails is refused, never replaced by
+// another version or a generated key. A directory in the file's place fails
+// every read, whatever the process's privileges, where file permissions do
+// not stop a privileged reader.
 #[tokio::test]
 async fn unreadable_mounts_are_refused() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = mounted(Some("1"), &[(1, &[1; 32])]);
-    let locked = std::fs::Permissions::from_mode(0o000);
-    std::fs::set_permissions(dir.path().join("kek.1"), locked.clone()).unwrap();
-    std::fs::set_permissions(dir.path().join(VERSION_FILE), locked).unwrap();
+    let dir = mounted(None, &[]);
+    std::fs::create_dir(dir.path().join("kek.1")).unwrap();
+    std::fs::create_dir(dir.path().join(VERSION_FILE)).unwrap();
     let source = FileKekSource::new(dir.path());
     assert!(matches!(
         source.fetch_kek(1).await.unwrap_err(),
