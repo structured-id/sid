@@ -258,9 +258,11 @@ pub struct StepUpCompleted {
 
 /// Whether a step-up by `method` can meet `unmet`: the level it reaches is
 /// not below the one required, and every method the requirement names is
-/// one it records (RFC 8176 `amr`). Its freshness is met by any, since a
+/// one it records (RFC 8176 `amr`). A passkey records its own key method
+/// (`hwk` or `swk`), so a key method is met only when one of the enrolled
+/// passkeys' `passkey_keys` is it. Its freshness is met by any, since a
 /// step-up is a new authentication.
-fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet) -> bool {
+fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) -> bool {
     let reaches = match method {
         // A user-verifying passkey reaches Elevated.
         StepUpMethod::Webauthn => AuthLevel::Elevated,
@@ -273,7 +275,13 @@ fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet) -> bool {
     unmet.amr.iter().all(|required| match method {
         StepUpMethod::Totp => required == TOTP_AMR,
         StepUpMethod::RecoveryCode => required == RECOVERY_CODE_AMR,
-        StepUpMethod::Webauthn => matches!(required.as_str(), "hwk" | "swk" | "pop" | "mfa"),
+        // The assertion is user-verified (the step-up requires it), so a
+        // passkey always records `pop` and `mfa`.
+        StepUpMethod::Webauthn => match required.as_str() {
+            "pop" | "mfa" => true,
+            key @ ("hwk" | "swk") => passkey_keys.contains(&key),
+            _ => false,
+        },
         StepUpMethod::Unspecified => false,
     })
 }
@@ -934,9 +942,25 @@ impl SecondFactors {
                 allowed.push(StepUpMethod::RecoveryCode);
             }
         }
+        // The key method each enrolled passkey records; read only when a
+        // requirement must be met. A record that does not decode is corrupt.
+        let passkey_keys = match unmet {
+            Some(_) => enrolled
+                .iter()
+                .filter(|c| c.credential_type == CredentialType::WebAuthn)
+                .map(|c| {
+                    sid_authn::webauthn::passkey_info(c.data.expose())
+                        .map(|info| info.key_amr)
+                        .map_err(|e| internal("read an enrolled passkey", e))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
         let allowed = allowed
             .into_iter()
-            .filter(|method| unmet.is_none_or(|unmet| step_up_can_meet(*method, unmet)))
+            .filter(|method| {
+                unmet.is_none_or(|unmet| step_up_can_meet(*method, unmet, &passkey_keys))
+            })
             .map(|method| method as i32)
             .collect();
         Ok((allowed, decay))
@@ -944,8 +968,8 @@ impl SecondFactors {
 
     /// The step-up a browser's live `session` may complete for a request
     /// whose requirements it does not meet (`unmet`): the methods that can
-    /// meet them, empty when none of its factors can. `None` when the
-    /// session is too old for a step-up: a full sign-in is needed.
+    /// meet them. `None` when none of its factors can, or the session is too
+    /// old for a step-up: a full sign-in is needed.
     pub async fn step_up_offer(
         &self,
         sign_in: &SignIn,
@@ -953,7 +977,7 @@ impl SecondFactors {
         unmet: &Unmet,
     ) -> Result<Option<Vec<i32>>, SecondFactorError> {
         match self.step_up_methods(sign_in, session, Some(unmet)).await {
-            Ok((allowed, _)) => Ok(Some(allowed)),
+            Ok((allowed, _)) => Ok((!allowed.is_empty()).then_some(allowed)),
             Err(SecondFactorError::SessionTooOld) => Ok(None),
             Err(e) => Err(e),
         }

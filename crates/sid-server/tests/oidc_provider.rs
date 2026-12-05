@@ -4417,6 +4417,110 @@ async fn the_sign_in_page_is_offered_the_live_sessions_step_up() {
     assert!(read(elsewhere).await.into_inner().step_up.is_none());
 }
 
+/// A passkey record registered by `key` for `profile`, stored as its active
+/// WebAuthn credential.
+async fn enroll_passkey(
+    svc: &TestServices,
+    profile: sid_core::models::ProfileId,
+    key: &mut sid_authn::webauthn::soft_authenticator::SoftAuthenticator,
+) {
+    let server = sid_authn::webauthn::WebAuthnServer::new(
+        "sid.example.com",
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        Arc::new(sid_plugin::InProcessCeremonyState::new()),
+        common::test_key_manager(),
+    )
+    .unwrap();
+    let start = server
+        .registration_start::<sid_core::models::ProfileId>(
+            sid_core::models::WebAuthnUserHandle([1; 16]),
+            "alice",
+            &[],
+        )
+        .await
+        .unwrap();
+    let response =
+        sid_authn::webauthn::RegistrationResponse::parse(&key.register(&start.options)).unwrap();
+    let data = server.registration_finish(&response).await.unwrap().data;
+    let passkey = sid_core::models::Credential::new(
+        profile,
+        sid_core::models::CredentialType::WebAuthn,
+        sid_core::models::CredentialData::new(data),
+        None,
+    );
+    svc.storage
+        .create_credential(
+            &passkey,
+            sid_core::models::AuditEntry::system("test", "passkey").into(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The step-up offered for a client requiring `required` when the browser's
+/// account holds the passkey `key` and no other factor.
+async fn offer_with_passkey(
+    required: &str,
+    key: &mut sid_authn::webauthn::soft_authenticator::SoftAuthenticator,
+) -> Option<sid_proto::sid::v1::StepUpOffer> {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+
+    let mut client = common::test_client();
+    client.required_amr = vec![required.into()];
+    let browser = browser_with(Some(LOGIN_URL), client).await;
+    let svc = &browser.user.svc;
+    enroll_passkey(svc, browser.user.profile.id, key).await;
+    let response = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let rd = redirect_query(&response, LOGIN_URL)["rd"].clone();
+    svc.auth
+        .get_sign_in_context(from_sign_in_page(
+            &browser,
+            sid_proto::sid::v1::GetSignInContextRequest {
+                authorization_request: rd,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .step_up
+}
+
+/// A passkey step-up is offered for a key method only when an enrolled
+/// passkey records that method: a synced passkey (`swk`) cannot meet a
+/// client requiring a hardware key (`hwk`), while it meets proof of
+/// possession, and a device-bound key meets `hwk`. Bug prevented: offering a
+/// step-up whose completion records `swk`, which the continued request
+/// refuses again, offering the same step-up in a loop.
+#[tokio::test]
+async fn a_passkey_step_up_is_offered_only_for_the_key_methods_it_records() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    let webauthn = [sid_proto::sid::v1::StepUpMethod::Webauthn as i32];
+
+    let mut synced = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    assert_eq!(offer_with_passkey("hwk", &mut synced).await, None);
+
+    let mut synced = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let offer = offer_with_passkey("pop", &mut synced)
+        .await
+        .expect("an offer");
+    assert_eq!(offer.allowed_methods, webauthn);
+
+    let mut device = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    device.behavior.transports = vec!["usb"];
+    device.behavior.backup_eligible = false;
+    device.behavior.backed_up = false;
+    device.behavior.attachment = "cross-platform";
+    let offer = offer_with_passkey("hwk", &mut device)
+        .await
+        .expect("an offer");
+    assert_eq!(offer.allowed_methods, webauthn);
+}
+
 /// A request that does not match what the issuer kept is refused before the
 /// page asks for anything, as an invalid `authorization_request`: a forged or
 /// missing reference, another client, another issuer's handle or host, a call
