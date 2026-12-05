@@ -129,7 +129,8 @@ pub struct Snapshot {
 
     /// The installation DEK, sealed by the key manager under one of
     /// `key_versions`. The key manager's own key is never included. A
-    /// snapshot carrying the OPAQUE setup carries it too.
+    /// snapshot carrying the OPAQUE setup carries it too. Verification
+    /// compares it byte for byte, as key material, never as a collection.
     pub installation_dek: Option<Vec<u8>>,
 
     /// OPAQUE server setup sealed under the installation DEK, on which
