@@ -10,6 +10,26 @@ use super::{create_test_oauth2_client, test_audit};
 use sid_core::models::{OrgStatus, OrgType, Organization};
 use sid_plugin::storage::StorageBackend;
 
+/// An installation organization that has not proved a domain yet is stored
+/// and read back without one: no placeholder stands in for a proof. Bug
+/// prevented: the stores required a domain, so a hosted organization without
+/// one could only be stored under a host it never proved.
+pub async fn test_instance_organization_without_a_domain(backend: &dyn StorageBackend) {
+    let mut org = Organization::implicit_community("unused.sid.example.com");
+    org.canonical_domain = None;
+    org.status = OrgStatus::PendingDns;
+    assert!(
+        backend
+            .insert_instance_organization(&org, test_audit())
+            .await
+            .unwrap()
+    );
+    let stored = backend.instance_organization().await.unwrap().unwrap();
+    assert_eq!(stored.id, org.id);
+    assert_eq!(stored.canonical_domain, None);
+    assert_eq!(stored.status, OrgStatus::PendingDns);
+}
+
 pub async fn test_instance_organization_and_clients(backend: &dyn StorageBackend) {
     assert!(backend.instance_organization().await.unwrap().is_none());
 

@@ -219,7 +219,8 @@ impl Installation {
         .unwrap();
         let scim = ScimServiceImpl::new(
             storage.clone(),
-            sid_scim::mapping::ScimOrgContext::installation(&self.organization),
+            sid_scim::mapping::ScimOrgContext::installation(&self.organization)
+                .expect("the installation's proven domain"),
             "https://sid.example.com".into(),
             ScimDirectory {
                 org: self.org,

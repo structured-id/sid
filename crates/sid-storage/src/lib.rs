@@ -94,7 +94,7 @@ mod directory_query;
     feature = "storage-sqlite",
     feature = "storage-coordinode"
 ))]
-mod key_versions;
+pub mod key_versions;
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",

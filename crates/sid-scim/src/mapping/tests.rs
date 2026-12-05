@@ -70,12 +70,21 @@ fn test_create_user_corporate_login_principal() {
     assert!(!login.verified); // Awaiting claim
 }
 
+/// An organization that has proved no domain has no SCIM context: its
+/// `login#domain` usernames cannot be formed, and none is guessed.
+#[test]
+fn test_installation_without_a_domain_has_no_context() {
+    let mut org = sid_core::models::Organization::implicit_community("unused.sid.example.com");
+    org.canonical_domain = None;
+    assert!(ScimOrgContext::installation(&org).is_none());
+}
+
 /// An installation's SCIM logins carry its organization's own domain (the
 /// `login#domain` federated username), never a guessed or configured one.
 #[test]
 fn test_installation_context_uses_the_organization_domain() {
     let org = sid_core::models::Organization::implicit_community("corp.sid.example.com");
-    let ctx = ScimOrgContext::installation(&org);
+    let ctx = ScimOrgContext::installation(&org).expect("a proven domain");
     assert_eq!(ctx.org_domain, "corp.sid.example.com");
     assert_eq!(ctx.project_id, sid_core::models::ProjectId::SYSTEM);
 

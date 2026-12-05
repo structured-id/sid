@@ -942,10 +942,10 @@ CREATE TABLE IF NOT EXISTS organizations (
     canonical_domain  TEXT,
     is_instance       INTEGER NOT NULL DEFAULT 0 CHECK (is_instance IN (0, 1)),
     created_at        TEXT NOT NULL,
-    -- The installation's own organization holds its lifecycle; another
-    -- organization this one issues to is a reference and holds none.
-    CHECK ((is_instance = 1 AND org_type IS NOT NULL AND status IS NOT NULL
-                AND canonical_domain IS NOT NULL)
+    -- The installation's own organization holds its lifecycle, and its
+    -- domain once it proved one; another organization this one issues to is
+    -- a reference and holds none.
+    CHECK ((is_instance = 1 AND org_type IS NOT NULL AND status IS NOT NULL)
         OR (is_instance = 0 AND org_type IS NULL AND status IS NULL
                 AND canonical_domain IS NULL))
 ) STRICT;

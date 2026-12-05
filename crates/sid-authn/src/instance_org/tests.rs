@@ -18,11 +18,17 @@ async fn first_start_creates_later_starts_reuse() {
     let first = ensure(&storage, "id.sid.example.com").await.unwrap();
     assert_eq!(first.org_type, OrgType::Community);
     assert_eq!(first.status, OrgStatus::Active);
-    assert_eq!(first.canonical_domain, "id.sid.example.com");
+    assert_eq!(
+        first.canonical_domain.as_deref(),
+        Some("id.sid.example.com")
+    );
 
     let again = ensure(&storage, "other.sid.example.com").await.unwrap();
     assert_eq!(again.id, first.id);
-    assert_eq!(again.canonical_domain, "id.sid.example.com");
+    assert_eq!(
+        again.canonical_domain.as_deref(),
+        Some("id.sid.example.com")
+    );
 }
 
 /// Replicas starting together end up with one organization.

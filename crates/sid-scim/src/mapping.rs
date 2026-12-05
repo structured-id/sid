@@ -31,12 +31,13 @@ pub struct ScimOrgContext {
 impl ScimOrgContext {
     /// The context of an installation whose directory belongs to `org`: its
     /// logins carry the organization's own domain, its groups the system
-    /// project.
-    pub fn installation(org: &sid_core::models::Organization) -> Self {
-        Self {
-            org_domain: org.canonical_domain.clone(),
+    /// project. None while the organization has proved no domain: its
+    /// logins cannot be formed.
+    pub fn installation(org: &sid_core::models::Organization) -> Option<Self> {
+        Some(Self {
+            org_domain: org.canonical_domain.clone()?,
             project_id: sid_core::models::ProjectId::SYSTEM,
-        }
+        })
     }
 }
 

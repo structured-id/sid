@@ -94,7 +94,10 @@ async fn an_installation_reopens_as_it_was_created() {
     let first = Installation::open(storage.clone(), settings(&master, None))
         .await
         .unwrap();
-    assert_eq!(first.organization.canonical_domain, "id.sid.example.com");
+    assert_eq!(
+        first.organization.canonical_domain.as_deref(),
+        Some("id.sid.example.com")
+    );
     assert_eq!(first.issuer.recipient_org, first.organization.id);
     assert_eq!(first.issuer.canonical_url, "https://id.sid.example.com");
 
