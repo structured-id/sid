@@ -204,7 +204,6 @@ impl Installation {
         );
         let project = Arc::new(ProjectServiceImpl::new(
             storage.clone(),
-            flags,
             jwt.clone(),
             revocation.clone(),
             self.issuer.clone(),
@@ -242,7 +241,6 @@ impl Installation {
             Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
             storage,
             CedarService::new(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             jwt,
             revocation,
             common::RecordingAuditLog::shared(),

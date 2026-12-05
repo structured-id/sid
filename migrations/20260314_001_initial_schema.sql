@@ -564,6 +564,21 @@ CREATE TABLE platform_ca_status (
     CONSTRAINT platform_ca_status_pkey PRIMARY KEY (generation)
 );
 
+-- The installation's maintenance setting: one level (0 OFF, 1 BACKUP,
+-- 2 FULL) and one revision, present from the start so every commit reads it.
+CREATE TABLE maintenance_state (
+    id boolean DEFAULT true NOT NULL,
+    level smallint DEFAULT 0 NOT NULL,
+    revision bigint DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT maintenance_state_pkey PRIMARY KEY (id),
+    CONSTRAINT maintenance_state_id_check CHECK (id),
+    CONSTRAINT maintenance_state_level_check CHECK (level BETWEEN 0 AND 2),
+    CONSTRAINT maintenance_state_revision_check CHECK (revision >= 0)
+);
+
+INSERT INTO maintenance_state (id) VALUES (true);
+
 CREATE TABLE magic_link_sessions (
     id uuid NOT NULL,
     email text NOT NULL,

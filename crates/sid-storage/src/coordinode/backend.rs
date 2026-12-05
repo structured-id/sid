@@ -777,8 +777,8 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::get_principal_by_value(self, principal_type, value).await
     }
 
-    async fn expire_principal_verifications(&self) -> Result<i64> {
-        CoordinodeBackend::expire_principal_verifications(self).await
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> Result<i64> {
+        CoordinodeBackend::expire_principal_verifications(self, ctx).await
     }
 
     async fn reconcile_email_key(
@@ -1281,6 +1281,19 @@ impl StorageBackend for CoordinodeBackend {
         ctx: MutationContext,
     ) -> Result<bool> {
         CoordinodeBackend::set_web_settings(self, settings, expected, end_browser, ctx).await
+    }
+
+    async fn maintenance_state(&self) -> Result<sid_core::models::MaintenanceState> {
+        CoordinodeBackend::maintenance_state(self).await
+    }
+
+    async fn set_maintenance_state(
+        &self,
+        level: sid_core::models::MaintenanceLevel,
+        expected_revision: u64,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::MaintenanceTransition> {
+        CoordinodeBackend::set_maintenance_state(self, level, expected_revision, ctx).await
     }
 
     async fn login_settings(&self) -> Result<Option<sid_core::models::LoginSettings>> {

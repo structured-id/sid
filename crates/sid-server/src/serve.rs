@@ -103,6 +103,11 @@ impl structured_proxy::hooks::CorsOrigins for ConsoleOrigin {
     }
 }
 
+/// How often a server reads the stored maintenance level it admits calls by.
+/// A change meets the store's commit barrier however stale this is; the
+/// interval bounds how long reads and sign-in go on after full maintenance.
+const MAINTENANCE_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The services one server exposes: routed and reported on the gRPC health
 /// service together, each behind the access guard of the rules its schema
 /// declares.
@@ -175,6 +180,13 @@ impl CeServices {
             cookie: c.auth_svc.browser_cookie().clone(),
             origins: std::sync::Arc::new(InstallationPages(c.web_settings.clone())),
         });
+        // Every call is admitted by its method's maintenance purpose at the
+        // stored level, read at start and kept current while it is served.
+        let maintenance = sid_infra::authn::access::MaintenanceProjection::load(c.storage.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("the maintenance level: {e}"))?;
+        maintenance.spawn_refresh(c.storage.clone(), MAINTENANCE_REFRESH);
+        access = access.with_maintenance(maintenance);
 
         let mut services = Self {
             services: served,

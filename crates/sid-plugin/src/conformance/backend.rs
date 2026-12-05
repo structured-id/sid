@@ -40,6 +40,7 @@ pub mod issued_subject;
 pub mod job_lock;
 pub mod login_settings;
 pub mod machine;
+pub mod maintenance;
 pub mod namespace;
 pub mod notification;
 pub mod operation;

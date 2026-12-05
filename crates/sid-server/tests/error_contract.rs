@@ -9,7 +9,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token, test_key_manager};
@@ -119,7 +118,6 @@ async fn services(svc: TestServices) -> sid_serve::Services {
             Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
             storage.clone(),
             CedarService::new(),
-            Arc::new(AtomicBool::new(false)),
             jwt.clone(),
             revocation_cache.clone(),
             common::RecordingAuditLog::shared(),

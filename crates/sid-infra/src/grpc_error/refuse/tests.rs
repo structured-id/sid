@@ -22,6 +22,26 @@ fn storage_failure_hides_the_cause() {
     assert!(!status.message().contains("reset"));
 }
 
+/// A commit the maintenance barrier refused is SERVICE_MAINTENANCE with the
+/// polling interval, never an internal failure. Bug prevented: a backup
+/// window reported to clients as a server error.
+#[test]
+fn storage_failure_answers_maintenance() {
+    let status = storage_failure(sid_core::Error::Maintenance("revision 1".into()));
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status.get_error_details().error_info().unwrap().reason,
+        "SERVICE_MAINTENANCE"
+    );
+    assert_eq!(
+        status
+            .get_error_details()
+            .retry_info()
+            .and_then(|r| r.retry_delay),
+        Some(MAINTENANCE_RETRY_AFTER)
+    );
+}
+
 /// A commit refused for its period is the caller's to resolve, not an
 /// internal failure: retired is OPERATION_EXPIRED, never issued names the
 /// period field.

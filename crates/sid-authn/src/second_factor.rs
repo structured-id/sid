@@ -354,8 +354,13 @@ impl<O: FactorOwner> FactorCeremonies<O> {
                     credential.id,
                     credential.data.expose(),
                     &resealed,
-                    AuditEntry::system("credential.secret_resealed", credential.id.0.to_string())
-                        .into(),
+                    // Read on the sign-in's own path: the same secret under the
+                    // current key, which the sign-in needs to go on.
+                    MutationContext::from(AuditEntry::system(
+                        "credential.secret_resealed",
+                        credential.id.0.to_string(),
+                    ))
+                    .for_purpose(sid_core::models::MutationPurpose::SignIn),
                 )
                 .await?;
             if applied {
@@ -383,12 +388,12 @@ impl<O: FactorOwner> FactorCeremonies<O> {
         let used = credentials
             .mark_credential_used(
                 totp.id,
-                AuditEntry::user(
+                MutationContext::from(AuditEntry::user(
                     owner.to_string(),
                     "credential.mfa_verified",
                     totp.id.0.to_string(),
-                )
-                .into(),
+                ))
+                .for_purpose(sid_core::models::MutationPurpose::SignIn),
             )
             .await?;
         if used {

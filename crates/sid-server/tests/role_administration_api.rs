@@ -22,7 +22,6 @@ use sid_proto::sid::v1::authz::{
 use sid_proto::sid::v1::authz_service_server::AuthzService;
 use sid_server::grpc::authz_service::AuthzServiceImpl;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use tonic::{Code, Request};
 
 struct Harness {
@@ -41,7 +40,6 @@ async fn harness() -> Harness {
         Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
         storage.clone(),
         CedarService::new(),
-        Arc::new(AtomicBool::new(false)),
         jwt.clone(),
         Arc::new(RevocationCache::new(
             std::time::Duration::from_secs(900),

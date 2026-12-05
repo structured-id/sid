@@ -156,7 +156,8 @@ impl MagicLinkService {
             "magic_link.create",
             session_id.to_string(),
         ))
-        .with_work(email);
+        .with_work(email)
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         self.storage
             .create_magic_link_session(&session, audit)
             .await
@@ -218,9 +219,11 @@ impl MagicLinkService {
 
         // Atomically consume — prevents TOCTOU race between check and consume.
         // Only one instance wins; others get None (already consumed).
-        let audit: sid_core::models::MutationContext =
-            sid_core::models::AuditEntry::system("magic_link.consume", session_id.to_string())
-                .into();
+        let audit = sid_core::models::MutationContext::from(sid_core::models::AuditEntry::system(
+            "magic_link.consume",
+            session_id.to_string(),
+        ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         let consumed = self
             .storage
             .try_consume_magic_link_session(session_id, audit)

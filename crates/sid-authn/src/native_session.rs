@@ -227,12 +227,12 @@ where
                 sealed: &sealed,
                 redeliver_until: jiff::Timestamp::now() + window,
             },
-            AuditEntry::user(
+            MutationContext::from(AuditEntry::user(
                 session.profile_id.to_string(),
                 "native_session.refresh",
                 successor.generation.id.to_string(),
-            )
-            .into(),
+            ))
+            .for_purpose(sid_core::models::MutationPurpose::SignIn),
         )
         .await?;
     match outcome {
@@ -259,7 +259,8 @@ where
                     MutationContext::from(AuditEntry::system(
                         "native_session.reuse",
                         session.id.to_string(),
-                    )),
+                    ))
+                    .for_purpose(sid_core::models::MutationPurpose::SignIn),
                 )
                 .await?;
             // Their access tokens stop at once in every process. Each end

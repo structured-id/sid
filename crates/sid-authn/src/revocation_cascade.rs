@@ -268,9 +268,11 @@ impl RevocationCascadeService {
         Ok(())
     }
 
-    /// Revoke a single session with its refresh tokens, audited as `action`,
-    /// and the sessions it authenticated. Each deleted session owes its
-    /// client a back-channel logout.
+    /// Revoke a single session with its refresh tokens, audited as `action`
+    /// and committed for `purpose`, and the sessions it authenticated. Each
+    /// deleted session owes its client a back-channel logout. A holder ending
+    /// its own issued credential (its logout, its client's revocation) keeps
+    /// doing so under maintenance; ending another's session is a change.
     ///
     /// Cascade order:
     /// 1. Revoke session in in-memory cache (immediate).
@@ -283,6 +285,7 @@ impl RevocationCascadeService {
         reason: RevocationReason,
         initiated_by: &str,
         action: &str,
+        purpose: sid_core::models::MutationPurpose,
     ) -> SidResult<RevocationRequest> {
         let mut req = RevocationRequest::new(
             RevocationTarget::Session,
@@ -307,7 +310,8 @@ impl RevocationCascadeService {
             .delete_session(
                 session_id,
                 &SessionEnd::new(reason, initiated_by),
-                AuditEntry::system(action, session_id.to_string()).into(),
+                MutationContext::from(AuditEntry::system(action, session_id.to_string()))
+                    .for_purpose(purpose),
             )
             .await?;
 

@@ -11,7 +11,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, test_client, test_profile};
@@ -47,7 +47,6 @@ fn authz_recording(svc: &TestServices, audit: Arc<common::RecordingAuditLog>) ->
         Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
         svc.storage.clone(),
         CedarService::new(),
-        Arc::new(AtomicBool::new(false)),
         svc.jwt.clone(),
         svc.revocation_cache.clone(),
         audit,

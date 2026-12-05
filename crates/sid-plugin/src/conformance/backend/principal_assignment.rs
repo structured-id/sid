@@ -167,7 +167,10 @@ pub async fn test_proof_expiry_keeps_assignment(backend: &dyn StorageBackend) {
         .await
         .unwrap();
 
-    let expired = backend.expire_principal_verifications().await.unwrap();
+    let expired = backend
+        .expire_principal_verifications(test_audit())
+        .await
+        .unwrap();
     assert!(expired >= 1, "the lapsed proof was not counted");
 
     let state = entity(backend, &value).await;

@@ -1354,6 +1354,7 @@ impl Identity {
                 RevocationReason::UserRequested,
                 &caller.profile_id.to_string(),
                 "session.revoke",
+                sid_core::models::MutationPurpose::Change,
             )
             .await
             .map_err(|e| internal("revoke session", e))?;

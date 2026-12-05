@@ -310,8 +310,12 @@ impl OAuth {
             }) else {
                 return Ok(held);
             };
-            let ctx: MutationContext =
-                AuditEntry::system("consent.deliver", current.id.0.to_string()).into();
+            // Delivered with the token the sign-in issues.
+            let ctx = MutationContext::from(AuditEntry::system(
+                "consent.deliver",
+                current.id.0.to_string(),
+            ))
+            .for_purpose(sid_core::models::MutationPurpose::SignIn);
             match self
                 .storage
                 .deliver_subscribed(current, &updates, ctx)
@@ -486,12 +490,12 @@ impl OAuth {
                 (AuthorizationDecision::Approve { choices }, shown)
             }
         };
-        let ctx: MutationContext = AuditEntry::user(
+        let ctx = MutationContext::from(AuditEntry::user(
             session.profile_id.to_string(),
             "authorization_operation.decide",
             operation.client_id.clone(),
-        )
-        .into();
+        ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         let decided = match self
             .storage
             .decide_authorization_operation(id, session.id, revision, &decision, &shown, now, ctx)

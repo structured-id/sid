@@ -25,7 +25,7 @@ use sid_infra::authn::operation::metadata_context;
 use sid_infra::authn::own_token::authenticate_service;
 use sid_infra::grpc_error::refuse::{
     authority_changed, changed_concurrently, dependency_unavailable, internal, invalid_field,
-    maintenance, missing_field, not_found, not_in_this_build, storage_failure,
+    missing_field, not_found, not_in_this_build, storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus};
 use sid_plugin::StorageBackend;
@@ -34,7 +34,6 @@ use sid_proto::sid::v1::authn::{RequestConfirmation, SenderProofProfile};
 use sid_proto::sid::v1::authz::*;
 use sid_proto::sid::v1::authz_service_server::AuthzService;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tonic::{Request, Response, Status};
 use tracing::{info, instrument};
 
@@ -242,7 +241,6 @@ pub struct AuthzServiceImpl {
     storage: Arc<dyn StorageBackend>,
     /// Roles, assignments, groups and policies.
     authorization: Authorization,
-    maintenance_mode: Arc<AtomicBool>,
     jwt: Arc<JwtService>,
     revocation: Arc<RevocationCache>,
     /// Verifies the tokens a permission checker obtained for this
@@ -469,7 +467,6 @@ impl AuthzServiceImpl {
         engine: Arc<CeAuthzEngine<dyn StorageBackend>>,
         storage: Arc<dyn StorageBackend>,
         cedar: CedarService,
-        maintenance_mode: Arc<AtomicBool>,
         jwt: Arc<JwtService>,
         revocation: Arc<RevocationCache>,
         audit: Arc<dyn AuditLog>,
@@ -478,7 +475,6 @@ impl AuthzServiceImpl {
             engine,
             authorization: Authorization::new(storage.clone(), cedar),
             storage,
-            maintenance_mode,
             jwt,
             revocation,
             service_tokens: None,
@@ -1071,15 +1067,6 @@ impl AuthzServiceImpl {
             .await
             .map_err(refusal)
     }
-
-    #[allow(clippy::result_large_err)]
-    fn check_maintenance(&self) -> Result<(), Status> {
-        if self.maintenance_mode.load(Ordering::Relaxed) {
-            Err(maintenance())
-        } else {
-            Ok(())
-        }
-    }
 }
 
 /// The answer of a management operation.
@@ -1125,7 +1112,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<CreateRoleRequest>,
     ) -> Result<Response<CreateRoleResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(self.authorization.create_role(&admin, operation, req).await)
@@ -1150,7 +1136,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<UpdateRoleRequest>,
     ) -> Result<Response<UpdateRoleResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(self.authorization.update_role(&actor, operation, req).await)
@@ -1162,7 +1147,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<DeleteRoleRequest>,
     ) -> Result<Response<DeleteRoleResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(self.authorization.delete_role(&admin, operation, req).await)
@@ -1189,7 +1173,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<AssignRoleRequest>,
     ) -> Result<Response<AssignRoleResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(self.authorization.assign_role(&actor, operation, req).await)
@@ -1201,7 +1184,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<RevokeRoleRequest>,
     ) -> Result<Response<RevokeRoleResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(self.authorization.revoke_role(&actor, operation, req).await)
@@ -1213,7 +1195,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<SetRoleAssignmentsRequest>,
     ) -> Result<Response<SetRoleAssignmentsResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1244,7 +1225,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<CreateGroupRequest>,
     ) -> Result<Response<CreateGroupResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1273,7 +1253,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<UpdateGroupRequest>,
     ) -> Result<Response<UpdateGroupResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1289,7 +1268,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<DeleteGroupRequest>,
     ) -> Result<Response<DeleteGroupResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1320,7 +1298,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<AddToGroupRequest>,
     ) -> Result<Response<AddToGroupResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1336,7 +1313,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<RemoveFromGroupRequest>,
     ) -> Result<Response<RemoveFromGroupResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1367,7 +1343,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<CreatePolicyRequest>,
     ) -> Result<Response<CreatePolicyResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1396,7 +1371,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<UpdatePolicyRequest>,
     ) -> Result<Response<UpdatePolicyResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1412,7 +1386,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<DeletePolicyRequest>,
     ) -> Result<Response<DeletePolicyResponse>, Status> {
         let actor = self.asker(&request).await?;
-        self.check_maintenance()?;
         let (metadata, _, req) = request.into_parts();
         let operation = metadata_context(&metadata)?;
         answered(
@@ -1481,7 +1454,6 @@ impl AuthzService for AuthzServiceImpl {
         request: Request<SimulatePolicyRequest>,
     ) -> Result<Response<SimulatePolicyResponse>, Status> {
         let admin = self.admin(&request).await?;
-        self.check_maintenance()?;
         answered(
             self.authorization
                 .simulate_policy(&admin, request.into_inner())

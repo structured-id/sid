@@ -429,8 +429,9 @@ pub trait StorageBackend:
     ) -> Result<Option<PrincipalEntity>>;
 
     /// Clear every channel proof past its lifetime; assignments stay.
-    /// Returns the number of principals whose proof lapsed.
-    async fn expire_principal_verifications(&self) -> Result<i64>;
+    /// Returns the number of principals whose proof lapsed. A run that
+    /// lapses nothing records nothing.
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> Result<i64>;
 
     /// Bring a quarantined email key (written under an earlier email policy
     /// revision, its address unknown) back into routing on the evidence of `contact`:
@@ -1094,6 +1095,26 @@ pub trait StorageBackend:
         settings: &sid_core::models::LoginSettings,
         ctx: MutationContext,
     ) -> Result<bool>;
+
+    /// The installation's maintenance setting:
+    /// [`sid_core::models::MaintenanceState::INITIAL`] until a transition
+    /// commits.
+    async fn maintenance_state(&self) -> Result<sid_core::models::MaintenanceState>;
+
+    /// Move the installation's maintenance setting to `level` when it is
+    /// still at `expected_revision`, advancing the revision, with its audit
+    /// entry in the same transaction. A stale revision writes nothing and
+    /// answers the stored setting. The transition serializes with every
+    /// mutation commit: a change that commits after it sees the new level and
+    /// is refused, and a change committed before it is complete when it
+    /// returns. Moving to the level already stored still advances the
+    /// revision, so each holder releases only the revision it acquired.
+    async fn set_maintenance_state(
+        &self,
+        level: sid_core::models::MaintenanceLevel,
+        expected_revision: u64,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::MaintenanceTransition>;
 
     /// The installation's enrollment as a site of the federation; `None`
     /// until the certificate the platform issued for its site was held.

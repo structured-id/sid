@@ -43,6 +43,7 @@ mod keys;
 mod lifecycle;
 mod login_policy;
 mod machine;
+mod maintenance;
 mod operation;
 mod platform_ca;
 mod principal;
@@ -85,6 +86,7 @@ impl CoordinodeBackend {
         let backend = Self { db };
         backend.blocking(schema::declare).await?;
         backend.transaction(operation::init_state).await?;
+        backend.transaction(maintenance::init_state).await?;
         backend.transaction(principal::init_email_policy).await?;
         backend.transaction(project::init_system_project).await?;
         backend.transaction(credential::init_cutoff).await?;
@@ -185,7 +187,8 @@ fn finalize(tx: &Statements<'_>, chain: &str, ctx: MutationContext) -> SidResult
     for owed in &ctx.work {
         work::insert(tx, owed)?;
     }
-    Ok(())
+    // A change under a maintenance level commits nothing.
+    maintenance::check(tx, ctx.purpose)
 }
 
 /// What a transaction's body decided.

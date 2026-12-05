@@ -884,7 +884,12 @@ pub async fn manage_audit_partitions(
 /// Expire principal verifications past their TTL: `verified = false` and no
 /// owner for each. Returns how many it expired.
 pub async fn expire_principal_verifications(storage: &dyn StorageBackend) -> i64 {
-    match storage.expire_principal_verifications().await {
+    match storage
+        .expire_principal_verifications(
+            AuditEntry::system("principal.verifications_expired", "background_task").into(),
+        )
+        .await
+    {
         Ok(n) => {
             if n > 0 {
                 info!(

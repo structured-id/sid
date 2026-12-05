@@ -41,23 +41,44 @@ fn unsigned<T: TryFrom<i64>>(value: i64, field: &str) -> Result<T, PlatformCaErr
 /// its overlap and the revision that listed it.
 type GenerationRow = (i64, Vec<u8>, i64, Option<i64>, i64);
 
+/// The held set's stored row: its revision, issue time and next update.
+type SetRow = (i64, i64, i64);
+
+/// The held set of a stored set row.
+fn held_set_of((revision, issued_at, next_update): SetRow) -> Result<HeldSet, PlatformCaError> {
+    Ok(HeldSet {
+        revision: unsigned(revision, "revision")?,
+        issued_at,
+        next_update,
+    })
+}
+
+/// The held generation of a stored generation row.
+fn held_generation(
+    (generation, certificate, state, overlap_end, listed_in): GenerationRow,
+) -> Result<HeldGeneration, PlatformCaError> {
+    Ok(HeldGeneration {
+        generation: unsigned(generation, "generation")?,
+        certificate,
+        state: PlatformCaState::from_rank(state).ok_or_else(|| {
+            PlatformCaError::Storage(SidError::Storage(format!(
+                "stored platform CA state {state}"
+            )))
+        })?,
+        overlap_end,
+        listed_in: unsigned(listed_in, "revision")?,
+    })
+}
+
 /// Everything the store holds, as one committed state of `conn`'s
 /// transaction.
 async fn archive(conn: &mut sqlx::SqliteConnection) -> Result<PlatformCaArchive, PlatformCaError> {
-    let set: Option<(i64, i64, i64)> =
+    let set: Option<SetRow> =
         sqlx::query_as("SELECT revision, issued_at, next_update FROM platform_ca_set")
             .fetch_optional(&mut *conn)
             .await
             .map_err(storage("read the held set"))?;
-    let set = set
-        .map(|(revision, issued_at, next_update)| {
-            Ok::<_, PlatformCaError>(HeldSet {
-                revision: unsigned(revision, "revision")?,
-                issued_at,
-                next_update,
-            })
-        })
-        .transpose()?;
+    let set = set.map(held_set_of).transpose()?;
     let rows: Vec<GenerationRow> = sqlx::query_as(
         "SELECT generation, certificate, state, overlap_end, listed_in
          FROM platform_ca_generations ORDER BY generation",
@@ -65,20 +86,10 @@ async fn archive(conn: &mut sqlx::SqliteConnection) -> Result<PlatformCaArchive,
     .fetch_all(&mut *conn)
     .await
     .map_err(storage("read the generations"))?;
-    let mut generations = Vec::with_capacity(rows.len());
-    for (generation, certificate, state, overlap_end, listed_in) in rows {
-        generations.push(HeldGeneration {
-            generation: unsigned(generation, "generation")?,
-            certificate,
-            state: PlatformCaState::from_rank(state).ok_or_else(|| {
-                PlatformCaError::Storage(SidError::Storage(format!(
-                    "stored platform CA state {state}"
-                )))
-            })?,
-            overlap_end,
-            listed_in: unsigned(listed_in, "revision")?,
-        });
-    }
+    let generations = rows
+        .into_iter()
+        .map(held_generation)
+        .collect::<Result<Vec<_>, _>>()?;
     let rows: Vec<(i64, Vec<u8>, i64, i64)> = sqlx::query_as(
         "SELECT generation, certificate, number, next_update FROM platform_ca_status
          ORDER BY generation",
@@ -280,24 +291,31 @@ impl PlatformCaStore for SqliteBackend {
     ) -> Result<Applied, PlatformCaError> {
         let revision = stored(set.revision, "revision")?;
         let mut tx = self.begin_write().await?;
-        let held: Option<i64> = sqlx::query_scalar("SELECT revision FROM platform_ca_set")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage("read the held revision"))?;
-        if held.is_some_and(|held| held > revision) {
+        let held_set: Option<SetRow> =
+            sqlx::query_as("SELECT revision, issued_at, next_update FROM platform_ca_set")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage("read the held set"))?;
+        if held_set.is_some_and(|(held, _, _)| held > revision) {
             return Ok(Applied::Stale);
         }
         // Every generation is checked before anything is written: a set
         // naming a held generation with another certificate holds nothing.
+        let mut held_generations = Vec::with_capacity(set.generations.len());
         for generation in &set.generations {
-            let certificate: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT certificate FROM platform_ca_generations WHERE generation = ?",
+            let held: Option<GenerationRow> = sqlx::query_as(
+                "SELECT generation, certificate, state, overlap_end, listed_in
+                 FROM platform_ca_generations WHERE generation = ?",
             )
             .bind(i64::from(generation.generation))
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage("read a generation"))?;
-            if certificate.is_some_and(|held| held != generation.certificate) {
+            let held = held.map(held_generation).transpose()?;
+            if held
+                .as_ref()
+                .is_some_and(|held| held.certificate != generation.certificate)
+            {
                 return Err(PlatformCaError::Conflict(generation.generation));
             }
             // Status recorded before the generation was held names the
@@ -312,6 +330,10 @@ impl PlatformCaStore for SqliteBackend {
             if status.is_some_and(|named| named != generation.certificate) {
                 return Err(PlatformCaError::Conflict(generation.generation));
             }
+            held_generations.push(held);
+        }
+        if set.changes_nothing(held_set.map(held_set_of).transpose()?, &held_generations) {
+            return Ok(Applied::Current);
         }
         sqlx::query(
             "INSERT INTO platform_ca_set (id, revision, issued_at, next_update)

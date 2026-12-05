@@ -36,6 +36,10 @@ pub struct MutationContext {
     /// commits, stored in the same transaction: a session and its
     /// generation exist together or not at all.
     pub generation: Option<super::NativeGeneration>,
+    /// What the mutation commits for: while a maintenance level holds, the
+    /// commit refuses a change (`Error::Maintenance`) and lets the other
+    /// purposes through.
+    pub purpose: super::MutationPurpose,
 }
 
 /// A credential's data replaced as part of a mutation: a single-use secret
@@ -118,6 +122,12 @@ impl MutationContext {
         self
     }
 
+    /// Commit for `purpose` rather than as a change.
+    pub fn for_purpose(mut self, purpose: super::MutationPurpose) -> Self {
+        self.purpose = purpose;
+        self
+    }
+
     /// Record the completion of the caller's keyed command with the effect.
     pub fn with_operation(mut self, operation: OperationCompletion) -> Self {
         self.operation = Some(operation);
@@ -148,6 +158,7 @@ impl From<AuditEntry> for MutationContext {
             ceremony: None,
             spend: None,
             generation: None,
+            purpose: super::MutationPurpose::Change,
         }
     }
 }

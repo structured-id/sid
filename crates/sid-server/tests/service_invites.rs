@@ -460,7 +460,6 @@ async fn the_invite_issuer_role_is_assigned_to_a_machine_user_on_one_resource() 
         Arc::new(sid_authz::CeAuthzEngine::new(i.svc.storage.clone())),
         i.svc.storage.clone(),
         sid_authz::cedar::CedarService::new(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
         i.svc.jwt.clone(),
         i.svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),

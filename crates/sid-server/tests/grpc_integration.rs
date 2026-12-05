@@ -5862,124 +5862,6 @@ async fn test_session_evicted_at_limit_stops_its_tokens() {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Maintenance Mode (Feature Flag: maintenance_mode)
-// ═══════════════════════════════════════════════════════════════════
-
-async fn maintenance_mode_services() -> TestServices {
-    let ff = FeatureFlagService::disabled();
-    ff.set_flag("maintenance_mode", true).await;
-    TestServices::with_feature_flags(MockStorage::new(), ff)
-}
-
-#[tokio::test]
-async fn test_maintenance_mode_blocks_auth_service() {
-    let svc = maintenance_mode_services().await;
-
-    // OPAQUE login start should fail with UNAVAILABLE
-    let result = svc
-        .auth
-        .opaque_login_start(Request::new(OpaqueLoginStartRequest {
-            principal: "alice@sid.example.com".to_string(),
-            credential_request: vec![0; 32],
-        }))
-        .await;
-
-    assert!(result.is_err());
-    let status = result.unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Unavailable);
-    assert!(status.message().contains("maintenance"));
-}
-
-// Regression: an upstream sign-in, as every local one, is refused while the
-// installation is in maintenance, at its start and before its callback
-// consumes the pending sign-in.
-#[tokio::test]
-async fn test_maintenance_mode_blocks_upstream_sign_in() {
-    use sid_proto::sid::v1::upstream_service_server::UpstreamService;
-    use sid_proto::sid::v1::{HandleUpstreamCallbackRequest, InitiateUpstreamAuthRequest};
-    let svc = maintenance_mode_services().await;
-    let provider = sid_core::models::UpstreamProviderId::generate();
-    let started = svc
-        .upstream
-        .initiate_upstream_auth(Request::new(InitiateUpstreamAuthRequest {
-            provider_id: Some(provider.into()),
-            redirect_uri: "https://sid.example.com/account/login/upstream".into(),
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(started.code(), tonic::Code::Unavailable);
-    assert!(started.message().contains("maintenance"));
-    let callback = svc
-        .upstream
-        .handle_upstream_callback(Request::new(HandleUpstreamCallbackRequest {
-            provider_id: Some(provider.into()),
-            code: "the-code".into(),
-            state: "the-state".into(),
-            redirect_uri: "https://sid.example.com/account/login/upstream".into(),
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(callback.code(), tonic::Code::Unavailable);
-    assert!(callback.message().contains("maintenance"));
-}
-
-#[tokio::test]
-async fn test_maintenance_mode_blocks_identity_service() {
-    let svc = maintenance_mode_services().await;
-
-    let result = svc
-        .identity
-        .create_profile(admin_request(
-            &svc,
-            CreateProfileRequest {
-                username: Some("test".to_string()),
-                email: Some("test@sid.example.com".to_string()),
-                phone: None,
-                given_name: None,
-                family_name: None,
-                middle_name: None,
-                honorific_prefix: None,
-                honorific_suffix: None,
-                profile_type: 0,
-                invite_code: None,
-                referrer_id: None,
-                utm: None,
-            },
-        ))
-        .await;
-
-    assert!(result.is_err());
-    let status = result.unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Unavailable);
-    assert!(status.message().contains("maintenance"));
-}
-
-#[tokio::test]
-async fn test_maintenance_mode_blocks_project_service() {
-    let svc = maintenance_mode_services().await;
-    let jwt = test_jwt();
-    let profile = test_profile();
-    let token = issue_admin_token(&jwt, profile.id);
-
-    let result = svc
-        .project
-        .create_project(authed_request(
-            CreateProjectRequest {
-                name: "Test".to_string(),
-                description: "desc".to_string(),
-                owner_profile_id: Some(profile.id.into()),
-            },
-            &token,
-        ))
-        .await;
-
-    assert!(result.is_err());
-    let status = result.unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Unavailable);
-    assert!(status.message().contains("maintenance"));
-}
-
-// ═══════════════════════════════════════════════════════════════════
 // OAuth2 Discovery & Protocol Edge Cases
 // ═══════════════════════════════════════════════════════════════════
 
@@ -10875,7 +10757,10 @@ async fn test_expired_proof_keeps_route() {
         .save_principal(&p, AuditEntry::system("test", "setup").into())
         .await
         .unwrap();
-    svc.storage.expire_principal_verifications().await.unwrap();
+    svc.storage
+        .expire_principal_verifications(AuditEntry::system("test", "expiry").into())
+        .await
+        .unwrap();
 
     assert!(
         common::routes_to(&svc, "expired@sid.example.com", profile.id).await,

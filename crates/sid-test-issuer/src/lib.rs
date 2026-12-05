@@ -11,7 +11,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use sid_authn::jwt::JwtService;
 use sid_authn::revocation_cache::RevocationCache;
@@ -297,7 +296,6 @@ impl TestIssuer {
                 Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
                 storage.clone(),
                 sid_authz::cedar::CedarService::new(),
-                Arc::new(AtomicBool::new(false)),
                 jwt.clone(),
                 revocation.clone(),
                 audit_log,
