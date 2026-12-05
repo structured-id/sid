@@ -36,7 +36,10 @@ pub enum ServerSetupError {
 
 /// The stored server setup for `primary`, created and stored first when this
 /// is the instance's first start. A stored setup whose key is unavailable is
-/// an error, never replaced: every stored password depends on it.
+/// an error, never replaced: every stored password depends on it. The store
+/// holds one current format only: a setup sealed any other way (an earlier
+/// build's) is refused, not converted, and that installation is initialized
+/// again.
 pub async fn load_or_create(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,
