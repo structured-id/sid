@@ -3736,6 +3736,7 @@ impl StorageBackend for PostgresBackend {
         id: SessionId,
         expected: &SessionAuthentication,
         new: &SessionAuthentication,
+        browser: Option<&sid_core::models::BrowserRotation>,
         audit: MutationContext,
     ) -> SidResult<bool> {
         let mut tx = self
@@ -3743,7 +3744,7 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        if !session::record_authentication(&mut tx, id, expected, new).await? {
+        if !session::record_authentication(&mut tx, id, expected, new, browser).await? {
             return Ok(false);
         }
         Self::audit_in_tx(&mut tx, &format!("session:{id}"), audit).await?;

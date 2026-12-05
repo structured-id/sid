@@ -380,6 +380,7 @@ macro_rules! __storage_conformance {
                 test_record_authentication_keeps_ended_session_ended
                 test_record_authentication_is_compare_and_swap
                 test_record_authentication_refuses_expired_session
+                test_record_authentication_rotates_the_browser_credential
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],session_elevation:
                 test_session_elevation_roundtrip

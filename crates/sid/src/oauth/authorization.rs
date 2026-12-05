@@ -997,34 +997,48 @@ impl Authorizations {
     /// redirect URI registered; a call `addressed` to an issuer by its path
     /// must name the same one. Anything else is
     /// [`AuthorizationError::NotWaiting`], the same for every cause.
+    ///
+    /// With `browser`, the live session the sign-in page's cookie names at
+    /// this issuer: when that session would authorize the kept request
+    /// except for its unmet login requirements, the context offers the
+    /// step-up that can meet them, with the session's CSRF token. Without a
+    /// live session, nothing about its factors is answered.
     pub async fn sign_in_context(
         &self,
         oauth: &OAuth,
         authorization_request: &str,
         addressed: Option<&AddressedIssuer>,
+        browser: Option<BrowserProbe<'_>>,
     ) -> Result<SignInContext, AuthorizationError> {
         let named = named(oauth, authorization_request).await?;
-        let (client, issuer) = match named.request_uri.strip_prefix(OPERATION_URI_PREFIX) {
+        let (client, issuer, kept) = match named.request_uri.strip_prefix(OPERATION_URI_PREFIX) {
             Some(operation) => {
                 let id = AuthorizationOperationId::parse(operation)
                     .map_err(|_| AuthorizationError::NotWaiting)?;
-                let held = oauth
+                let (client, issuer) = oauth
                     .operation_context(&named.handle, &named.client_id, id, addressed)
                     .await?;
-                if !at_issuer(authorization_request, &held.1) {
+                if !at_issuer(authorization_request, &issuer) {
                     return Err(AuthorizationError::NotWaiting);
                 }
-                held
+                // A decided operation was authorized by a session already:
+                // there is nothing left to step up for.
+                (client, issuer, None)
             }
             None => {
-                let (_, _, client, issuer) =
+                let (_, kept, client, issuer) =
                     self.kept(oauth, authorization_request, addressed).await?;
-                (client, issuer)
+                (client, issuer, Some(kept))
             }
+        };
+        let step_up = match (browser, kept) {
+            (Some(browser), Some(kept)) => step_up_offer(oauth, &client, &kept, browser).await?,
+            _ => None,
         };
         Ok(SignInContext {
             issuer: issuer.canonical_url,
             client_name: client.client_name,
+            step_up,
         })
     }
 
@@ -1092,6 +1106,73 @@ impl Authorizations {
         }
         Ok((reference.to_owned(), kept, client, issuer))
     }
+}
+
+/// The sign-in page's live browser session at an issuer, with what judges
+/// a step-up of it.
+pub struct BrowserProbe<'a> {
+    pub sign_in: &'a SignIn,
+    pub factors: &'a crate::second_factor::SecondFactors,
+    pub session: Session,
+}
+
+/// The step-up `browser`'s session may complete for the kept request
+/// `kept` of `client`, judged as the browser endpoint judges it on return:
+/// the session must authorize, be fresh enough for `prompt=login` /
+/// `max_age` and owe no account selection; then only an unmet login
+/// requirement is a step-up (OpenID Connect Core 1.0 §3.1.2.3). `None` when
+/// a new sign-in is needed instead, or when the session already meets them.
+async fn step_up_offer(
+    oauth: &OAuth,
+    client: &OAuth2Client,
+    kept: &PendingAuthorization,
+    browser: BrowserProbe<'_>,
+) -> Result<Option<sid_proto::sid::v1::StepUpOffer>, AuthorizationError> {
+    let BrowserProbe {
+        sign_in,
+        factors,
+        session,
+    } = browser;
+    let now = Timestamp::now();
+    let prompt = Prompt::parse(kept.prompt.as_deref())?;
+    let after = prompt.authenticated_after(kept.max_age, kept.arrived_at);
+    let selection_owed = prompt.select_account() && !kept.account_offered;
+    if selection_owed
+        || !sign_in.authorizes(&session, now)
+        || after.is_some_and(|after| session.authenticated_at < after)
+    {
+        return Ok(None);
+    }
+    let Some(csrf) = session.browser_csrf.as_ref() else {
+        return Ok(None);
+    };
+    let request = kept.request();
+    let acr = request.acr_values.as_deref().and_then(requested_acr);
+    let requirements = oauth
+        .login_requirements(Some(&request.client_id))
+        .await?
+        .with_client(client, acr)
+        .for_account(oauth.storage.as_ref(), session.profile_id)
+        .await?;
+    let LoginDecision::StepUp(unmet) = requirements.decide(&session, now) else {
+        return Ok(None);
+    };
+    let offered = factors
+        .step_up_offer(sign_in, &session, &unmet)
+        .await
+        .map_err(|e| match e {
+            crate::second_factor::SecondFactorError::Store(e) => AuthorizationError::Store(e),
+            e => {
+                tracing::error!(error = %e, "step-up offer");
+                AuthorizationError::Internal
+            }
+        })?;
+    Ok(
+        offered.map(|allowed_methods| sid_proto::sid::v1::StepUpOffer {
+            allowed_methods,
+            browser_csrf: sid_authn::browser_session::BrowserCsrf::encode(csrf),
+        }),
+    )
 }
 
 /// What a continuation URL names: the issuer its route reaches, the client

@@ -271,6 +271,17 @@ impl std::fmt::Debug for BrowserCsrfToken {
     }
 }
 
+/// A browser session's credential replaced together with an authentication
+/// recorded on it (a step-up): the session must still store `replaced`, and
+/// then stores `secret_hash` with its new `csrf`, so the replaced cookie no
+/// longer names the session and gains nothing from the authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserRotation {
+    pub replaced: BrowserSecretHash,
+    pub secret_hash: BrowserSecretHash,
+    pub csrf: BrowserCsrfToken,
+}
+
 /// CE hardcoded session decay thresholds (hours).
 pub const FULL_TRUST_HOURS: i64 = 1;
 pub const HIGH_TRUST_HOURS: i64 = 4;

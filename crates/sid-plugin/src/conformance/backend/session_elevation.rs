@@ -37,7 +37,7 @@ pub async fn test_session_elevation_roundtrip(backend: &dyn StorageBackend) {
     stepped_up.authenticated_at = Timestamp::now() + Duration::from_secs(5);
     assert!(
         backend
-            .record_session_authentication(session.id, &before, &stepped_up, test_audit())
+            .record_session_authentication(session.id, &before, &stepped_up, None, test_audit())
             .await
             .unwrap()
     );
@@ -66,6 +66,7 @@ pub async fn test_session_elevation_roundtrip(backend: &dyn StorageBackend) {
                 session.id,
                 &stored.authentication(),
                 &cleared,
+                None,
                 test_audit()
             )
             .await

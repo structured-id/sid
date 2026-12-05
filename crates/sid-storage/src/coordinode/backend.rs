@@ -935,9 +935,11 @@ impl StorageBackend for CoordinodeBackend {
         id: SessionId,
         expected: &SessionAuthentication,
         new: &SessionAuthentication,
+        browser: Option<&sid_core::models::BrowserRotation>,
         ctx: MutationContext,
     ) -> Result<bool> {
-        CoordinodeBackend::record_session_authentication(self, id, expected, new, ctx).await
+        CoordinodeBackend::record_session_authentication(self, id, expected, new, browser, ctx)
+            .await
     }
 
     async fn delete_sessions_by_profile(

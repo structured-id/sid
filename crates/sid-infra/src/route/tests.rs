@@ -107,7 +107,6 @@ fn each_endpoint_gets_its_own_cookie_capability() {
         "/oauth2/authorize/x",
         "/api/sid.v1.authn.AuthService/OpaqueLoginStart",
         "/api/sid.v1.authn.AuthService/OAuth2Authorize",
-        "/api/sid.v1.authn.AuthService/CompleteStepUp",
         "/api/sid.v1.IdentityService/GetCurrentProfile",
         "/apix/sid.v1.authn.AuthService/OpaqueLoginFinish",
         "/auth/federation/connections",
@@ -151,6 +150,30 @@ fn a_first_factor_enrollment_reads_the_pending_sign_in() {
         assert_eq!(cookies.session, Some(SessionCookieUse::Read), "{method}");
         assert!(cookies.receives_session() && !cookies.sets_session());
     }
+}
+
+/// The sign-in page steps its live session up by its cookie: the context
+/// read that offers the step-up and the challenge request read the session,
+/// and the completion reads it and sets the rotated cookie.
+/// Bug prevented: an edge in front of several issuers stripping the cookie
+/// from the step-up, so a browser below a client's requirement must sign in
+/// again with its password, or dropping the rotated cookie so the elevated
+/// session cannot be used.
+#[test]
+fn a_browser_step_up_reads_and_rotates_the_session() {
+    let session = |method: &str| issuer_cookies(&format!("/api{method}")).session;
+    assert_eq!(
+        session("/sid.v1.authn.AuthService/GetSignInContext"),
+        Some(SessionCookieUse::Read)
+    );
+    assert_eq!(
+        session("/sid.v1.authn.AuthService/RequestStepUp"),
+        Some(SessionCookieUse::Read)
+    );
+    assert_eq!(
+        session("/sid.v1.authn.AuthService/CompleteStepUp"),
+        Some(SessionCookieUse::ReadAndIssue)
+    );
 }
 
 /// The consent interaction acts for the browser's session on the operation

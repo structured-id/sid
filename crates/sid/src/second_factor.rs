@@ -238,6 +238,88 @@ pub enum FactorCaller {
     StepUp(Session),
 }
 
+/// Whose session a step-up elevates.
+pub enum StepUpCaller<'a> {
+    /// An installation session, by its verified access token.
+    Token(&'a Verified),
+    /// The sign-in page's live browser session, as its cookie with its CSRF
+    /// token resolved it; boxed so the token caller's handle is not padded to
+    /// a whole session.
+    Browser(Box<Session>),
+}
+
+/// A completed step-up: what its client is told, and the session's rotated
+/// credential, delivered in the response metadata (the browser's cookie or
+/// a native client's `authorization`), never the message.
+pub struct StepUpCompleted {
+    pub response: CompleteStepUpResponse,
+    pub delivery: Delivery,
+}
+
+/// Whether a step-up by `method` can meet `unmet`: the level it reaches is
+/// not below the one required, and every method the requirement names is
+/// one it records (RFC 8176 `amr`). A passkey records its own key method
+/// (`hwk` or `swk`), so a key method is met only when one of the enrolled
+/// passkeys' `passkey_keys` is it. Its freshness is met by any, since a
+/// step-up is a new authentication.
+fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) -> bool {
+    let reaches = match method {
+        // A user-verifying passkey reaches Elevated.
+        StepUpMethod::Webauthn => AuthLevel::Elevated,
+        StepUpMethod::Totp | StepUpMethod::RecoveryCode => AuthLevel::Standard,
+        StepUpMethod::Unspecified => return false,
+    };
+    if unmet.acr.is_some_and(|required| required > reaches) {
+        return false;
+    }
+    unmet.amr.iter().all(|required| match method {
+        StepUpMethod::Totp => required == TOTP_AMR,
+        StepUpMethod::RecoveryCode => required == RECOVERY_CODE_AMR,
+        // The assertion is user-verified (the step-up requires it), so a
+        // passkey always records `pop` and `mfa`.
+        StepUpMethod::Webauthn => match required.as_str() {
+            "pop" | "mfa" => true,
+            key @ ("hwk" | "swk") => passkey_keys.contains(&key),
+            _ => false,
+        },
+        StepUpMethod::Unspecified => false,
+    })
+}
+
+/// Whether a step-up by `method` is admitted at a session's `decay`: every
+/// method while fresh, a phishing-resistant passkey only at medium decay, and
+/// none past it, when only a full sign-in renews the session.
+fn decay_admits(decay: SessionDecayLevel, method: StepUpMethod) -> bool {
+    match decay {
+        SessionDecayLevel::Full | SessionDecayLevel::High => true,
+        SessionDecayLevel::Medium => method == StepUpMethod::Webauthn,
+        SessionDecayLevel::Low => false,
+    }
+}
+
+/// The name a refusal gives the session's `decay`.
+fn decay_name(decay: SessionDecayLevel) -> &'static str {
+    match decay {
+        SessionDecayLevel::Full => "full",
+        SessionDecayLevel::High => "high",
+        SessionDecayLevel::Medium => "medium",
+        SessionDecayLevel::Low => "low",
+    }
+}
+
+/// The key of the browser step-up the cookie whose secret hashes to
+/// `replaced` asked for: that cookie no longer names its session once the
+/// step-up commits, so it names the one step-up.
+fn browser_step_up_key(
+    replaced: &sid_core::models::BrowserSecretHash,
+) -> Result<sid_core::models::OperationKey, SecondFactorError> {
+    sid_core::models::OperationKey::parse(&format!(
+        "step-up-browser:{}",
+        hex::encode(replaced.as_bytes())
+    ))
+    .map_err(|e| internal("name a browser step-up", e))
+}
+
 /// What a completed pending context receives again, through the shared
 /// sign-in completion: its committed sign-in, or the context has ended.
 async fn redelivered(
@@ -434,9 +516,41 @@ impl SecondFactors {
         session: Session,
         ctx: MutationContext,
     ) -> Result<Session, SecondFactorError> {
+        self.record_authentication_with(sign_in, expected, session, None, ctx)
+            .await
+    }
+
+    /// As [`Self::record_authentication`], replacing the session's browser
+    /// credential with `rotation` in the same write.
+    async fn record_rotated_authentication(
+        &self,
+        sign_in: &SignIn,
+        expected: &sid_core::models::SessionAuthentication,
+        session: Session,
+        rotation: &sid_core::models::BrowserRotation,
+        ctx: MutationContext,
+    ) -> Result<Session, SecondFactorError> {
+        self.record_authentication_with(sign_in, expected, session, Some(rotation), ctx)
+            .await
+    }
+
+    async fn record_authentication_with(
+        &self,
+        sign_in: &SignIn,
+        expected: &sid_core::models::SessionAuthentication,
+        session: Session,
+        rotation: Option<&sid_core::models::BrowserRotation>,
+        ctx: MutationContext,
+    ) -> Result<Session, SecondFactorError> {
         let storage = sign_in.storage();
         if storage
-            .record_session_authentication(session.id, expected, &session.authentication(), ctx)
+            .record_session_authentication(
+                session.id,
+                expected,
+                &session.authentication(),
+                rotation,
+                ctx,
+            )
             .await?
         {
             return Ok(session);
@@ -788,60 +902,115 @@ impl SecondFactors {
         Ok(sid_authn::second_factor::codes_left(credentials(sign_in), session.profile_id).await?)
     }
 
-    /// The step-up methods the installation session `verified` stands for
-    /// may use, by the session's decay; with `method` a passkey, also its
-    /// challenge, kept for a completion on the same session.
-    pub async fn step_up_request(
+    /// The session `caller` steps up: an installation session by its token,
+    /// or the sign-in page's browser session as its cookie resolved.
+    async fn step_up_session(
         &self,
         sign_in: &SignIn,
-        verified: &Verified,
-        method: i32,
-    ) -> Result<StepUpChallenge, SecondFactorError> {
-        // Step-up elevates the IdP session, never an application's session.
-        verified.require_installation()?;
-        verified.caller.require_interactive()?;
-        let requested = StepUpMethod::try_from(method).unwrap_or(StepUpMethod::Unspecified);
-        let storage = sign_in.storage();
-        let session = storage
-            .get_session(token_session(verified)?)
-            .await?
-            .ok_or(SecondFactorError::SessionEnded)?;
+        caller: StepUpCaller<'_>,
+    ) -> Result<Session, SecondFactorError> {
+        match caller {
+            StepUpCaller::Token(verified) => {
+                // Step-up elevates the IdP session, never an application's.
+                verified.require_installation()?;
+                verified.caller.require_interactive()?;
+                sign_in
+                    .storage()
+                    .get_session(token_session(verified)?)
+                    .await?
+                    .ok_or(SecondFactorError::SessionEnded)
+            }
+            StepUpCaller::Browser(session) => Ok(*session),
+        }
+    }
+
+    /// The step-up methods `session`'s enrolled factors offer at its decay,
+    /// restricted to those that can meet `unmet` when given, and that decay.
+    /// Past medium decay only a full sign-in renews the session: the
+    /// session itself still works for other calls, a state of it, not a
+    /// failed authentication.
+    async fn step_up_methods(
+        &self,
+        sign_in: &SignIn,
+        session: &Session,
+        unmet: Option<&Unmet>,
+    ) -> Result<(Vec<i32>, SessionDecayLevel), SecondFactorError> {
         let decay = session.decay_level();
-        // Past medium decay only a full sign-in renews the session. The
-        // token itself still works for other calls: a state of the session,
-        // not a failed authentication.
         if decay > SessionDecayLevel::Medium {
             return Err(SecondFactorError::SessionTooOld);
         }
         // Only credentials that may still authenticate offer a method.
-        let enrolled: Vec<Credential> = storage
+        let enrolled: Vec<Credential> = sign_in
+            .storage()
             .get_credentials_by_profile(session.profile_id, None)
             .await?
             .into_iter()
             .filter(|c| c.status.is_active())
             .collect();
         let has = |kind| enrolled.iter().any(|c| c.credential_type == kind);
-        // Medium decay: phishing-resistant only (passkeys); fresher: every
-        // enrolled method.
-        let phishing_resistant_only = decay >= SessionDecayLevel::Medium;
-        let mut allowed = Vec::new();
-        if has(CredentialType::WebAuthn) {
-            allowed.push(StepUpMethod::Webauthn as i32);
-        }
-        if !phishing_resistant_only {
-            if has(CredentialType::Totp) {
-                allowed.push(StepUpMethod::Totp as i32);
-            }
-            if has(CredentialType::Recovery) {
-                allowed.push(StepUpMethod::RecoveryCode as i32);
-            }
-        }
-        let decay_level = match decay {
-            SessionDecayLevel::Full => "full",
-            SessionDecayLevel::High => "high",
-            SessionDecayLevel::Medium => "medium",
-            SessionDecayLevel::Low => "low",
+        let allowed: Vec<StepUpMethod> = [
+            (CredentialType::WebAuthn, StepUpMethod::Webauthn),
+            (CredentialType::Totp, StepUpMethod::Totp),
+            (CredentialType::Recovery, StepUpMethod::RecoveryCode),
+        ]
+        .into_iter()
+        .filter(|(kind, method)| has(*kind) && decay_admits(decay, *method))
+        .map(|(_, method)| method)
+        .collect();
+        // The key method each enrolled passkey records; read only when a
+        // requirement must be met. A record that does not decode is corrupt.
+        let passkey_keys = match unmet {
+            Some(_) => enrolled
+                .iter()
+                .filter(|c| c.credential_type == CredentialType::WebAuthn)
+                .map(|c| {
+                    sid_authn::webauthn::passkey_info(c.data.expose())
+                        .map(|info| info.key_amr)
+                        .map_err(|e| internal("read an enrolled passkey", e))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
         };
+        let allowed = allowed
+            .into_iter()
+            .filter(|method| {
+                unmet.is_none_or(|unmet| step_up_can_meet(*method, unmet, &passkey_keys))
+            })
+            .map(|method| method as i32)
+            .collect();
+        Ok((allowed, decay))
+    }
+
+    /// The step-up a browser's live `session` may complete for a request
+    /// whose requirements it does not meet (`unmet`): the methods that can
+    /// meet them. `None` when none of its factors can, or the session is too
+    /// old for a step-up: a full sign-in is needed.
+    pub async fn step_up_offer(
+        &self,
+        sign_in: &SignIn,
+        session: &Session,
+        unmet: &Unmet,
+    ) -> Result<Option<Vec<i32>>, SecondFactorError> {
+        match self.step_up_methods(sign_in, session, Some(unmet)).await {
+            Ok((allowed, _)) => Ok((!allowed.is_empty()).then_some(allowed)),
+            Err(SecondFactorError::SessionTooOld) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The step-up methods the session `caller` names may use, by the
+    /// session's decay; with `method` a passkey, also its challenge, kept
+    /// for a completion on the same session.
+    pub async fn step_up_request(
+        &self,
+        sign_in: &SignIn,
+        caller: StepUpCaller<'_>,
+        method: i32,
+    ) -> Result<StepUpChallenge, SecondFactorError> {
+        let requested = StepUpMethod::try_from(method).unwrap_or(StepUpMethod::Unspecified);
+        let session = self.step_up_session(sign_in, caller).await?;
+        let (allowed, decay) = self.step_up_methods(sign_in, &session, None).await?;
+        let decay_level = decay_name(decay);
         let answer = |challenge_id, challenge, allowed_methods| StepUpChallenge {
             method,
             challenge_id,
@@ -870,10 +1039,9 @@ impl SecondFactors {
                 Ok(answer(None, None, allowed))
             }
             StepUpMethod::Webauthn => {
-                let passkeys: Vec<&Credential> = enrolled
-                    .iter()
-                    .filter(|c| c.credential_type == CredentialType::WebAuthn)
-                    .collect();
+                let active =
+                    crate::passkey::active(sign_in.storage().as_ref(), session.profile_id).await?;
+                let passkeys: Vec<&Credential> = active.iter().collect();
                 if passkeys.is_empty() {
                     return Err(SecondFactorError::NotEnrolled("passkey"));
                 }
@@ -885,7 +1053,7 @@ impl SecondFactors {
                 let challenge_id = sid_ids::StepUpChallengeId::generate();
                 self.step_ups
                     .insert(
-                        &step_up_key(&verified.claims.sid, &challenge_id.to_string()),
+                        &step_up_key(&session.id.to_string(), &challenge_id.to_string()),
                         &started.state_key,
                     )
                     .await
@@ -901,28 +1069,50 @@ impl SecondFactors {
         }
     }
 
-    /// Complete a step-up of the installation session `verified` stands for
-    /// with the proof `request` carries: the elevation is stored, then the
-    /// session gets a rotated token and the one this call came with stops.
+    /// Complete a step-up of the session `caller` names with the proof
+    /// `request` carries: the elevation is stored together with the
+    /// session's rotated credential, which the response delivers in its
+    /// metadata; the credential this call came with gains nothing.
     pub async fn step_up_complete(
         &self,
         sign_in: &SignIn,
-        verified: &Verified,
+        caller: StepUpCaller<'_>,
         request: CompleteStepUpRequest,
-    ) -> Result<CompleteStepUpResponse, SecondFactorError> {
-        verified.require_installation()?;
-        // The step-up rotates a bearer token: refused before any proof is
-        // judged or spent on a host without a token signer.
-        let jwt = sign_in.jwt()?;
-        let claims = &verified.claims;
-        let profile_id = verified.caller.profile_id;
-        let session_id = token_session(verified)?;
-        // A step-up of this token already committed: its rotated token is
-        // delivered again and the proof is not judged a second time.
-        if let Some(committed) = self.step_up_redeliver(sign_in, claims).await? {
-            return Ok(committed);
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        match caller {
+            StepUpCaller::Token(verified) => self.token_step_up(sign_in, verified, request).await,
+            StepUpCaller::Browser(session) => {
+                self.browser_step_up(sign_in, *session, request).await
+            }
         }
+    }
+
+    /// Judge the step-up proof `request` carries for `session`, keyed
+    /// `session_key` (its passkey challenges are that session's): the
+    /// methods it adds, the level it reaches and the recovery code it
+    /// spends with the commit that stores the elevation. The method must be
+    /// one the session's decay admits, checked before any proof is judged or
+    /// spent, as the challenge request checks it: a one-phase method needs
+    /// no challenge, so the completion is where the rule holds.
+    async fn judge_step_up(
+        &self,
+        sign_in: &SignIn,
+        session_key: &str,
+        session: &Session,
+        request: CompleteStepUpRequest,
+    ) -> Result<(Vec<&'static str>, AuthLevel, Option<FactorSpend>), SecondFactorError> {
         let method = StepUpMethod::try_from(request.method).unwrap_or(StepUpMethod::Unspecified);
+        let decay = session.decay_level();
+        if decay > SessionDecayLevel::Medium {
+            return Err(SecondFactorError::SessionTooOld);
+        }
+        if method != StepUpMethod::Unspecified && !decay_admits(decay, method) {
+            return Err(SecondFactorError::MethodUnavailable(
+                method,
+                decay_name(decay),
+            ));
+        }
+        let profile_id = session.profile_id;
         let mut spend = None;
         let (amr_methods, target_level) = match method {
             StepUpMethod::Totp => {
@@ -966,7 +1156,7 @@ impl SecondFactors {
                 let challenge_id = wire_id(request.challenge_id.as_ref(), "challenge_id")?;
                 let state_key = self
                     .step_ups
-                    .take(&step_up_key(&claims.sid, &challenge_id.to_string()))
+                    .take(&step_up_key(session_key, &challenge_id.to_string()))
                     .await
                     .map_err(SignInError::from)?
                     .ok_or_else(expired)?;
@@ -1007,6 +1197,38 @@ impl SecondFactors {
             }
             StepUpMethod::Unspecified => return Err(SecondFactorError::MissingField("method")),
         };
+        Ok((amr_methods, target_level, spend))
+    }
+
+    /// A step-up of the installation session the token `verified` stands
+    /// for: the session gets a rotated token, delivered as the response's
+    /// `authorization`, and the token this call came with stops.
+    async fn token_step_up(
+        &self,
+        sign_in: &SignIn,
+        verified: &Verified,
+        request: CompleteStepUpRequest,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        verified.require_installation()?;
+        // The step-up rotates a bearer token: refused before any proof is
+        // judged or spent on a host without a token signer.
+        let jwt = sign_in.jwt()?;
+        let claims = &verified.claims;
+        let profile_id = verified.caller.profile_id;
+        let session_id = token_session(verified)?;
+        // A step-up of this token already committed: its rotated token is
+        // delivered again and the proof is not judged a second time.
+        if let Some(committed) = self.step_up_redeliver(sign_in, claims).await? {
+            return Ok(committed);
+        }
+        let session = sign_in
+            .storage()
+            .get_session(session_id)
+            .await?
+            .ok_or(SecondFactorError::SessionEnded)?;
+        let (amr_methods, target_level, spend) = self
+            .judge_step_up(sign_in, &claims.sid, &session, request)
+            .await?;
 
         let (expected, elevated) = self
             .authenticated(sign_in, session_id, |active| {
@@ -1092,11 +1314,186 @@ impl SecondFactors {
             acr = %acr,
             "Step-up completed via generic RPC"
         );
-        Ok(CompleteStepUpResponse {
-            new_session_token: new_token,
-            acr,
-            amr,
+        Ok(StepUpCompleted {
+            response: CompleteStepUpResponse { acr, amr },
+            delivery: Delivery::bearer(new_token.into()),
         })
+    }
+
+    /// A step-up of the sign-in page's live browser `session` (its cookie
+    /// and CSRF token checked): the elevation commits together with the
+    /// session's new browser credential, which the response sets as the
+    /// cookie, so the cookie that asked no longer names the session. A lost
+    /// response is answered again to that same old cookie
+    /// ([`Self::browser_step_up_redeliver`]).
+    async fn browser_step_up(
+        &self,
+        sign_in: &SignIn,
+        session: Session,
+        request: CompleteStepUpRequest,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let (Some(replaced), Some(csrf)) = (session.browser_secret_hash, session.browser_csrf)
+        else {
+            return Err(SecondFactorError::SessionEnded);
+        };
+        let profile_id = session.profile_id;
+        let session_id = session.id;
+        let (amr_methods, target_level, spend) = self
+            .judge_step_up(sign_in, &session_id.to_string(), &session, request)
+            .await?;
+        let (expected, mut elevated) = self
+            .authenticated(sign_in, session_id, |active| {
+                active.elevate(target_level);
+                for method in &amr_methods {
+                    active.add_amr(method);
+                }
+                // The step-up is an authentication now: it is what a later
+                // sensitive operation counts as fresh.
+                active.refresh_authentication();
+            })
+            .await?;
+        // The cookie that asked must still be the session's: one replaced
+        // meanwhile elevates nothing.
+        if elevated.browser_secret_hash != Some(replaced) {
+            return Err(SecondFactorError::ChangedConcurrently);
+        }
+        let credential = sid_authn::sign_in_delivery::BrowserCredential::bind(&mut elevated);
+        let rotation = sid_core::models::BrowserRotation {
+            replaced,
+            secret_hash: elevated
+                .browser_secret_hash
+                .ok_or_else(|| internal("rotate the browser credential", "no secret bound"))?,
+            csrf: elevated
+                .browser_csrf
+                .ok_or_else(|| internal("rotate the browser credential", "no CSRF bound"))?,
+        };
+        // Kept for a lost response no longer than a ceremony lasts, nor past
+        // the session it names.
+        let deadline = (jiff::Timestamp::now() + CEREMONY_TTL).min(elevated.expires_at);
+        let sealed = credential
+            .retain(
+                sign_in.keys(),
+                &self.browser_step_up_context(&replaced),
+                &elevated,
+                deadline,
+            )
+            .await
+            .map_err(|e| internal("seal the stepped-up cookie", e))?;
+        let mut ctx = MutationContext::from(AuditEntry::user(
+            profile_id.to_string(),
+            "session.step_up",
+            session_id.to_string(),
+        ))
+        .with_operation(
+            sid_core::models::OperationCompletion::new(
+                STEP_UP_NAMESPACE,
+                browser_step_up_key(&replaced)?,
+                STEP_UP_METHOD,
+                sid_authn::browser_session::BrowserCsrf::encode(&csrf).as_bytes(),
+                sealed,
+            )
+            .retained_until(deadline),
+        );
+        if let Some(spend) = spend {
+            ctx = spend.into_context(ctx);
+        }
+        let stored = match self
+            .record_rotated_authentication(sign_in, &expected, elevated, &rotation, ctx)
+            .await
+        {
+            Ok(stored) => stored,
+            // Another attempt of this step-up committed first: its cookie.
+            Err(SecondFactorError::Store(SidError::OperationCompleted(_))) => {
+                let encoded = sid_authn::browser_session::BrowserCsrf::encode(&csrf);
+                return self
+                    .browser_step_up_redeliver(sign_in, &replaced, &encoded)
+                    .await?
+                    .ok_or(SecondFactorError::ChangedConcurrently);
+            }
+            Err(e) => return Err(spent_concurrently(e)),
+        };
+        let acr = stored
+            .assurance_at(jiff::Timestamp::now())
+            .acr_value()
+            .to_string();
+        info!(
+            profile = %profile_id,
+            methods = ?amr_methods,
+            acr = %acr,
+            "Browser session stepped up"
+        );
+        let amr = stored.amr.clone();
+        Ok(StepUpCompleted {
+            response: CompleteStepUpResponse { acr, amr },
+            delivery: credential.signed_in(sign_in.cookie(), &stored).delivery,
+        })
+    }
+
+    /// The browser step-up the cookie whose secret hashes to `replaced`
+    /// asked for, already committed, answered again after a lost response:
+    /// the same new cookie, only while the session still holds it, to the
+    /// page that presents the CSRF token `csrf` it was given. `None` when no
+    /// such step-up committed, it is no longer kept, or a later replacement
+    /// superseded it.
+    pub async fn browser_step_up_redeliver(
+        &self,
+        sign_in: &SignIn,
+        replaced: &sid_core::models::BrowserSecretHash,
+        csrf: &str,
+    ) -> Result<Option<StepUpCompleted>, SecondFactorError> {
+        let storage = sign_in.storage();
+        let Some(record) = storage
+            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(replaced)?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !record.matches(STEP_UP_METHOD, csrf.as_bytes(), None) {
+            return Err(SecondFactorError::AuthenticationFailed);
+        }
+        let delivery = sid_authn::sign_in_delivery::RetainedDelivery::open(
+            sign_in.keys(),
+            &self.browser_step_up_context(replaced),
+            &record.completion.result,
+        )
+        .await
+        .map_err(|e| internal("open the stepped-up cookie", e))?;
+        let now = jiff::Timestamp::now();
+        if delivery.deadline <= now {
+            return Ok(None);
+        }
+        let Some(session) = storage
+            .get_session(delivery.session_id)
+            .await?
+            .filter(|s| !s.is_expired())
+        else {
+            return Err(SecondFactorError::SessionEnded);
+        };
+        storage
+            .get_profile(session.profile_id)
+            .await?
+            .filter(|p| p.status.can_authenticate())
+            .ok_or(SecondFactorError::SessionEnded)?;
+        let response = CompleteStepUpResponse {
+            acr: session.assurance_at(now).acr_value().to_string(),
+            amr: session.amr.clone(),
+        };
+        Ok(delivery
+            .signed_in(sign_in.cookie(), &session)
+            .map(|signed| StepUpCompleted {
+                response,
+                delivery: signed.delivery,
+            }))
+    }
+
+    /// The sealing context of the browser step-up the cookie whose secret
+    /// hashes to `replaced` asked for.
+    fn browser_step_up_context(&self, replaced: &sid_core::models::BrowserSecretHash) -> String {
+        format!(
+            "step-up-browser:{}:{}",
+            self.issuer,
+            hex::encode(replaced.as_bytes())
+        )
     }
 
     /// Stop the token `claims` stand for, which a step-up replaced, for its
@@ -1139,7 +1536,7 @@ impl SecondFactors {
         &self,
         sign_in: &SignIn,
         claims: &sid_authn::jwt::AccessTokenClaims,
-    ) -> Result<Option<CompleteStepUpResponse>, SecondFactorError> {
+    ) -> Result<Option<StepUpCompleted>, SecondFactorError> {
         let storage = sign_in.storage();
         let Some(record) = storage
             .get_operation_result(STEP_UP_NAMESPACE, &step_up_completion_key(claims)?)
@@ -1196,10 +1593,12 @@ impl SecondFactors {
         // attempt that committed but failed to revoke it, or ended before,
         // has it revoked here.
         self.stop_token(sign_in, claims).await?;
-        Ok(Some(CompleteStepUpResponse {
-            new_session_token: secrecy::ExposeSecret::expose_secret(&token).to_owned(),
-            acr: session.assurance_at(now).acr_value().to_string(),
-            amr: session.amr.clone(),
+        Ok(Some(StepUpCompleted {
+            response: CompleteStepUpResponse {
+                acr: session.assurance_at(now).acr_value().to_string(),
+                amr: session.amr.clone(),
+            },
+            delivery: Delivery::bearer(token),
         }))
     }
 

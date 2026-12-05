@@ -1077,6 +1077,7 @@ impl sid_plugin::StorageBackend for MockStorage {
         _: SessionId,
         _: &sid_core::models::SessionAuthentication,
         _: &sid_core::models::SessionAuthentication,
+        _: Option<&sid_core::models::BrowserRotation>,
         _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()

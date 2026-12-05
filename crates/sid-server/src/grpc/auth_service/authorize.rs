@@ -231,13 +231,21 @@ impl AuthServiceImpl {
 
     /// The context of the kept request `authorization_request` continues (see
     /// [`sid::oauth::authorization::Authorizations::sign_in_context`]).
+    /// With `session`, the sign-in page's live browser session at this
+    /// authority: the context may then offer its step-up.
     pub(crate) async fn sign_in_context(
         &self,
         authorization_request: &str,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+        session: Option<sid_core::models::Session>,
     ) -> Result<SignInContext, Status> {
+        let browser = session.map(|session| sid::oauth::authorization::BrowserProbe {
+            sign_in: &self.sign_ins,
+            factors: &self.second_factors,
+            session,
+        });
         self.authorizations
-            .sign_in_context(&self.oauth, authorization_request, addressed)
+            .sign_in_context(&self.oauth, authorization_request, addressed, browser)
             .await
             .map_err(authorization_refusal)
     }

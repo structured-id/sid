@@ -143,6 +143,17 @@ pub const PENDING_ENROLLING_METHODS: &[&str] = &[
     "/sid.v1.authn.AuthService/FinishTotpEnrollment",
 ];
 
+/// The step-up of the browser's live session on the sign-in page: the
+/// context read that offers it and the challenge request read the session.
+pub const STEP_UP_READING_METHODS: &[&str] = &[
+    "/sid.v1.authn.AuthService/GetSignInContext",
+    "/sid.v1.authn.AuthService/RequestStepUp",
+];
+
+/// The step-up completion: it reads the session it elevates and sets that
+/// session's rotated cookie.
+pub const STEP_UP_COMPLETING_METHOD: &str = "/sid.v1.authn.AuthService/CompleteStepUp";
+
 /// The consent interaction: the sign-in page reviews and decides, for the
 /// browser's session, the operation the authorization endpoint raised.
 pub const CONSENT_METHODS: &[&str] = &[
@@ -156,8 +167,10 @@ pub const CONSENT_METHODS: &[&str] = &[
 /// single sign-on, the consent interaction reads it for the operation
 /// authorization raised, end-session reads and clears it, the sign-in ceremonies
 /// that complete a session set it, a second factor completing a pending
-/// sign-in (TOTP or a recovery code) reads that context first, and the
-/// first-factor enrollment it is offered only reads it. A federated entry's start sets the
+/// sign-in (TOTP or a recovery code) reads that context first, the
+/// first-factor enrollment it is offered only reads it, and a step-up of the
+/// live session reads it, its completion also setting the rotated cookie. A
+/// federated entry's start sets the
 /// correlation cookie of the entry it starts and reads none; its return
 /// reads and clears that cookie, may set a further entry's and sets the
 /// session it admits. Discovery, keys, token, UserInfo, introspection,
@@ -191,13 +204,17 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
         "/oauth2/authorize" => Some(SessionCookieUse::Read),
         "/oauth2/end-session" => Some(SessionCookieUse::ReadAndClear),
         _ => match api_method(endpoint) {
-            Some(method) if PENDING_COMPLETING_METHODS.contains(&method) => {
+            Some(method)
+                if PENDING_COMPLETING_METHODS.contains(&method)
+                    || method == STEP_UP_COMPLETING_METHOD =>
+            {
                 Some(SessionCookieUse::ReadAndIssue)
             }
             Some(method) if ISSUING_METHODS.contains(&method) => Some(SessionCookieUse::Issue),
             Some(method)
                 if CONSENT_METHODS.contains(&method)
-                    || PENDING_ENROLLING_METHODS.contains(&method) =>
+                    || PENDING_ENROLLING_METHODS.contains(&method)
+                    || STEP_UP_READING_METHODS.contains(&method) =>
             {
                 Some(SessionCookieUse::Read)
             }
