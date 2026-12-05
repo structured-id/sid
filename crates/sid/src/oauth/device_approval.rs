@@ -123,15 +123,15 @@ impl OAuth {
                 authentication: session.grant_authentication(),
             };
         }
-        let mut ctx: MutationContext = AuditEntry::user(
+        let mut ctx = MutationContext::from(AuditEntry::user(
             profile_id.to_string(),
             "device_authorization.submit",
             format!(
                 "user_code={}, approve={}, client_id={}",
                 normalized, request.approve, auth.client_id
             ),
-        )
-        .into();
+        ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         if let Some(fence) = fence {
             ctx = ctx.fenced_by(fence);
         }

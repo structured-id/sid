@@ -2,11 +2,10 @@
 //! gRPC ProjectService: the transport of [`sid::projects`], which owns
 //! projects, applications (OIDC clients and protected resources), resource
 //! access, project roles, initial access tokens and dynamic client
-//! registration. Each call is authenticated here, refused while the
-//! installation is in maintenance where it changes state, and answered with
-//! the status the operation's refusal names.
+//! registration. Each call is authenticated here and answered with the
+//! status the operation's refusal names; maintenance admits it at the serving
+//! guard.
 
-use crate::feature_flags::FeatureFlagService;
 use secrecy::ExposeSecret;
 use sid::projects::{Issued, ProjectError, Projects, RegistrationCheck};
 use sid_authn::caller::Caller;
@@ -15,8 +14,8 @@ use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::{authenticate, bearer_token};
 use sid_infra::authn::operation::context;
 use sid_infra::grpc_error::refuse::{
-    changed_concurrently, dependency_unavailable, invalid_field, maintenance, missing_field,
-    not_found, storage_failure,
+    changed_concurrently, dependency_unavailable, invalid_field, missing_field, not_found,
+    storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus, OrStatus};
 use sid_plugin::storage::StorageBackend;
@@ -27,7 +26,6 @@ use tonic::{Request, Response, Status};
 
 pub struct ProjectServiceImpl {
     projects: Projects,
-    feature_flags: FeatureFlagService,
     jwt: Arc<JwtService>,
     revocation: Arc<RevocationCache>,
 }
@@ -35,7 +33,6 @@ pub struct ProjectServiceImpl {
 impl ProjectServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        feature_flags: FeatureFlagService,
         jwt: Arc<JwtService>,
         revocation: Arc<RevocationCache>,
         issuer: sid_core::models::OidcIssuer,
@@ -47,29 +44,19 @@ impl ProjectServiceImpl {
                 Some(sites) => projects.with_site_registrar(sites),
                 None => projects,
             },
-            feature_flags,
             jwt,
             revocation,
         }
     }
 
     /// The authenticated administrator making the call. Checked here, before
-    /// the maintenance switch and the operation context, so a caller without
-    /// the right learns that first; each operation checks it again for every
-    /// other entry point.
+    /// the operation context, so a caller without the right learns that
+    /// first; each operation checks it again for every other entry point.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
         let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
         caller.require_admin().or_status()?;
         Ok(caller)
-    }
-
-    async fn check_maintenance(&self) -> Result<(), Status> {
-        if self.feature_flags.is_maintenance_mode().await {
-            Err(maintenance())
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -331,7 +318,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<CreateProjectRequest>,
     ) -> Result<Response<sid_proto::sid::v1::Project>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -372,7 +358,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<UpdateProjectRequest>,
     ) -> Result<Response<sid_proto::sid::v1::Project>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -387,7 +372,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<DeleteProjectRequest>,
     ) -> Result<Response<()>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -404,7 +388,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<CreateApplicationRequest>,
     ) -> Result<Response<CreateApplicationResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         issued(
             self.projects
@@ -445,7 +428,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<UpdateApplicationRequest>,
     ) -> Result<Response<Application>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -460,7 +442,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<UpdateClientRoleRequest>,
     ) -> Result<Response<Application>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -475,7 +456,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<DeleteApplicationRequest>,
     ) -> Result<Response<()>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -490,7 +470,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<AddClientRoleRequest>,
     ) -> Result<Response<CreateApplicationResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         issued(
             self.projects
@@ -505,7 +484,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<AddResourceRoleRequest>,
     ) -> Result<Response<Application>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -520,7 +498,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<UpdateResourceRoleRequest>,
     ) -> Result<Response<sid_proto::sid::v1::ProtectedResource>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -535,7 +512,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<SetResourceAccessRequest>,
     ) -> Result<Response<sid_proto::sid::v1::ResourceAccess>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -550,7 +526,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<RemoveResourceAccessRequest>,
     ) -> Result<Response<()>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -580,7 +555,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<AddRoleRequest>,
     ) -> Result<Response<sid_proto::sid::v1::Role>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -595,7 +569,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<RemoveRoleRequest>,
     ) -> Result<Response<()>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -611,7 +584,6 @@ impl ProjectService for ProjectServiceImpl {
         &self,
         request: Request<RegisterClientRequest>,
     ) -> Result<Response<RegisterClientResponse>, Status> {
-        self.check_maintenance().await?;
         self.projects
             .check_registration_issuer(&request.get_ref().issuer_handle)
             .map_err(refusal)?;
@@ -641,7 +613,6 @@ impl ProjectService for ProjectServiceImpl {
         &self,
         request: Request<UpdateRegisteredClientRequest>,
     ) -> Result<Response<OAuthClient>, Status> {
-        self.check_maintenance().await?;
         let rat = bearer(&request)?;
         answer(
             self.projects
@@ -655,7 +626,6 @@ impl ProjectService for ProjectServiceImpl {
         &self,
         request: Request<DeleteRegisteredClientRequest>,
     ) -> Result<Response<()>, Status> {
-        self.check_maintenance().await?;
         let rat = bearer(&request)?;
         answer(
             self.projects
@@ -672,7 +642,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<CreateInitialAccessTokenRequest>,
     ) -> Result<Response<CreateInitialAccessTokenResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects
@@ -700,7 +669,6 @@ impl ProjectService for ProjectServiceImpl {
         request: Request<RevokeInitialAccessTokenRequest>,
     ) -> Result<Response<()>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answer(
             self.projects

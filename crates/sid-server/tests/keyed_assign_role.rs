@@ -10,7 +10,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use common::test_jwt;
 use sid_authn::revocation_cache::RevocationCache;
@@ -42,7 +41,6 @@ async fn harness(storage: Arc<dyn StorageBackend>) -> Harness {
         Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
         storage.clone(),
         CedarService::new(),
-        Arc::new(AtomicBool::new(false)),
         jwt.clone(),
         Arc::new(RevocationCache::new(
             std::time::Duration::from_secs(900),

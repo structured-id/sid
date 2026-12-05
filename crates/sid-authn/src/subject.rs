@@ -113,12 +113,13 @@ pub async fn resolve_subject(
                 .service_binding(
                     profile.id,
                     &binding_scope(client)?,
-                    AuditEntry::user(
+                    // The first sign-in to an organization's service owes it.
+                    sid_core::models::MutationContext::from(AuditEntry::user(
                         profile.id.to_string(),
                         "service_binding.allocate",
                         client.client_id.clone(),
-                    )
-                    .into(),
+                    ))
+                    .for_purpose(sid_core::models::MutationPurpose::SignIn),
                 )
                 .await?;
             Ok(binding.binding_id.to_string())

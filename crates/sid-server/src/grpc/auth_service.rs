@@ -41,8 +41,8 @@ use tracing::instrument;
 use super::native_session::NativeProof;
 use sid_authn::native_session::{PROOF_METADATA, REFRESH_METADATA};
 use sid_infra::grpc_error::refuse::{
-    changed_concurrently, dependency_unavailable, internal, invalid_field, maintenance,
-    missing_field, not_configured, not_found, not_in_this_build, storage_failure,
+    changed_concurrently, dependency_unavailable, internal, invalid_field, missing_field,
+    not_configured, not_found, not_in_this_build, storage_failure,
 };
 
 mod authorize;
@@ -1179,7 +1179,6 @@ impl AuthServiceImpl {
     ) -> Result<sid_proto::sid::v1::ClaimInstanceResponse, Status> {
         use sid_proto::sid::v1::claim_instance_request::Start;
         use sid_proto::sid::v1::claim_instance_response::Continuation;
-        self.check_maintenance().await?;
         let continuation = match request.start {
             Some(Start::Password(start)) => {
                 let zkpp = self.require_zkpp()?;
@@ -1218,15 +1217,6 @@ impl AuthServiceImpl {
         Ok(sid_proto::sid::v1::ClaimInstanceResponse {
             continuation: Some(continuation),
         })
-    }
-
-    /// SERVICE_MAINTENANCE while the installation is in maintenance mode.
-    pub(crate) async fn check_maintenance(&self) -> Result<(), Status> {
-        if self.feature_flags.is_maintenance_mode().await {
-            Err(maintenance())
-        } else {
-            Ok(())
-        }
     }
 
     /// The ZKPP server, or DEPENDENCY_UNAVAILABLE while its verification keys
@@ -1286,7 +1276,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueLoginStartRequest>,
     ) -> Result<Response<OpaqueLoginStartResponse>, Status> {
-        self.check_maintenance().await?;
         let client_ip = self.client_ip(&request)?;
         let req = request.into_inner();
         let started = self
@@ -1306,7 +1295,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueLoginFinishRequest>,
     ) -> Result<Response<OpaqueLoginFinishResponse>, Status> {
-        self.check_maintenance().await?;
         // Refused before the attempt is consumed.
         let client = self.ceremony_client(request.metadata())?;
         let client_ip = self.client_ip(&request)?;
@@ -1366,7 +1354,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RefreshNativeSessionRequest>,
     ) -> Result<Response<RefreshNativeSessionResponse>, Status> {
-        self.check_maintenance().await?;
         // A browser renews by its cookie: it is refused here.
         let client = self.ceremony_client(request.metadata())?;
         let proof = NativeProof::of(
@@ -1411,7 +1398,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueZkppRegistrationStartRequest>,
     ) -> Result<Response<OpaqueZkppRegistrationStartResponse>, Status> {
-        self.check_maintenance().await?;
         let zkpp = self.require_zkpp()?;
 
         let req = request.into_inner();
@@ -1442,7 +1428,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueZkppRegistrationFinishRequest>,
     ) -> Result<Response<OpaqueZkppRegistrationFinishResponse>, Status> {
-        self.check_maintenance().await?;
         let zkpp = self.require_zkpp()?;
 
         let enabled = self.feature_flags.is_registration_enabled().await;
@@ -1469,8 +1454,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasswordChangeChallengeRequest>,
     ) -> Result<Response<PasswordChangeChallengeResponse>, Status> {
-        self.check_maintenance().await?;
-
         // Auth first, feature check second
         let verified = self.caller_claims(&request).await?;
         let zkpp = self.require_zkpp()?;
@@ -1489,8 +1472,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasswordChangeExecuteRequest>,
     ) -> Result<Response<PasswordChangeExecuteResponse>, Status> {
-        self.check_maintenance().await?;
-
         // Auth first, feature check second
         let verified = self.caller_claims(&request).await?;
         let client_ip = self.client_ip(&request)?;
@@ -1511,8 +1492,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasswordChangeFinishRequest>,
     ) -> Result<Response<()>, Status> {
-        self.check_maintenance().await?;
-
         // Auth first, feature check second
         let verified = self.caller_claims(&request).await?;
         let zkpp = self.require_zkpp()?;
@@ -1530,7 +1509,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<()>,
     ) -> Result<Response<prost_types::Duration>, Status> {
-        self.check_maintenance().await?;
         let verified = self.caller_claims(&request).await?;
         self.passwords()
             .change_requirement(&verified.caller)
@@ -1570,8 +1548,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationStartRequest>,
     ) -> Result<Response<WebAuthnRegistrationStartResponse>, Status> {
-        self.check_maintenance().await?;
-
         // Profile from the verified token, never a client-sent profile_id
         let caller = self.caller_claims(&request).await?.caller;
         self.passkeys
@@ -1587,8 +1563,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationFinishRequest>,
     ) -> Result<Response<WebAuthnRegistrationFinishResponse>, Status> {
-        self.check_maintenance().await?;
-
         // Profile from the verified token, never a client-sent profile_id
         let caller = self.caller_claims(&request).await?.caller;
         self.passkeys
@@ -1604,7 +1578,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnAuthenticationStartRequest>,
     ) -> Result<Response<WebAuthnAuthenticationStartResponse>, Status> {
-        self.check_maintenance().await?;
         self.passkeys
             .authentication_start(&self.sign_ins, request.into_inner())
             .await
@@ -1618,7 +1591,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnAuthenticationFinishRequest>,
     ) -> Result<Response<WebAuthnAuthenticationFinishResponse>, Status> {
-        self.check_maintenance().await?;
         // Refused before the ceremony is consumed.
         let client = self.ceremony_client(request.metadata())?;
         let client_ip = self.client_ip(&request)?;
@@ -1709,7 +1681,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OAuth2AuthorizeRequest>,
     ) -> Result<Response<OAuth2AuthorizeResponse>, Status> {
-        self.check_maintenance().await?;
         let (client, issuer) = self
             .authorize_client(request.get_ref(), request.extensions().get())
             .await?;
@@ -1736,7 +1707,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OAuth2TokenRequest>,
     ) -> Result<Response<OAuth2TokenResponse>, Status> {
-        self.check_maintenance().await?;
         let client_ip = self.client_ip(&request)?;
         // The request a DPoP proof must name: as received, over REST or gRPC.
         let proof_target = sid_infra::authn::resource::request_target(
@@ -1808,7 +1778,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestMagicLinkRequest>,
     ) -> Result<Response<RequestMagicLinkResponse>, Status> {
-        self.check_maintenance().await?;
         let magic_link = self.require_magic_links()?;
         self.email_sign_in()
             .request_link(magic_link, &request.into_inner().principal)
@@ -1823,7 +1792,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyMagicLinkRequest>,
     ) -> Result<Response<VerifyMagicLinkResponse>, Status> {
-        self.check_maintenance().await?;
         let magic_link = self.require_magic_links()?;
         // Refused before the link is consumed.
         let client = self.ceremony_client(request.metadata())?;
@@ -1917,6 +1885,7 @@ impl AuthService for AuthServiceImpl {
                 sid_core::models::RevocationReason::UserRequested,
                 &browser.caller.profile_id.to_string(),
                 "session.end_browser",
+                sid_core::models::MutationPurpose::IssuedCredential,
             )
             .await
             .map_err(|e| sid_infra::grpc_error::refuse::internal("end the browser session", e))?;
@@ -1944,7 +1913,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ResolvePrincipalRequest>,
     ) -> Result<Response<ResolvePrincipalResponse>, Status> {
-        self.check_maintenance().await?;
         let req = request.into_inner();
         if req.principal.trim().is_empty() {
             return Err(missing_field("principal"));
@@ -1963,7 +1931,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<DeviceAuthorizationRequest>,
     ) -> Result<Response<DeviceAuthorizationResponse>, Status> {
-        self.check_maintenance().await?;
         let (metadata, _, req) = request.into_parts();
         self.oauth
             .start_device_authorization(&req, authorization(&metadata))
@@ -1978,8 +1945,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<SubmitDeviceUserCodeRequest>,
     ) -> Result<Response<SubmitDeviceUserCodeResponse>, Status> {
-        self.check_maintenance().await?;
-
         let verified = self.caller_claims(&request).await?;
         self.oauth
             .submit_device_user_code(&self.sign_ins, &verified, request.into_inner())
@@ -1996,7 +1961,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<LegacyMigrateStartRequest>,
     ) -> Result<Response<LegacyMigrateStartResponse>, Status> {
-        self.check_maintenance().await?;
         let client_ip = self.client_ip(&request)?;
         self.imported_passwords
             .start(&self.sign_ins, client_ip, request.into_inner())
@@ -2011,7 +1975,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<LegacyMigrateFinishRequest>,
     ) -> Result<Response<LegacyMigrateFinishResponse>, Status> {
-        self.check_maintenance().await?;
         // Refused before the migration is consumed.
         let client = self.ceremony_client(request.metadata())?;
         let client_ip = self.client_ip(&request)?;
@@ -2051,8 +2014,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         _request: Request<GetZkppPolicyRequest>,
     ) -> Result<Response<GetZkppPolicyResponse>, Status> {
-        self.check_maintenance().await?;
-
         let zkpp = self.require_zkpp()?;
         let config = zkpp.config();
         let policy = sid_pake_core::types::CE_DEFAULT_POLICY;
@@ -2073,7 +2034,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<StartTotpEnrollmentRequest>,
     ) -> Result<Response<TotpEnrollmentChallenge>, Status> {
-        self.check_maintenance().await?;
         let enroller = self.enroller(&request).await?;
         self.second_factors
             .totp_enrollment_start(&self.sign_ins, &enroller)
@@ -2086,7 +2046,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<FinishTotpEnrollmentRequest>,
     ) -> Result<Response<FinishTotpEnrollmentResponse>, Status> {
-        self.check_maintenance().await?;
         let enroller = self.enroller(&request).await?;
         self.second_factors
             .totp_enrollment_finish(&self.sign_ins, &enroller, &request.into_inner().code)
@@ -2099,7 +2058,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyTotpRequest>,
     ) -> Result<Response<MfaVerifyResponse>, Status> {
-        self.check_maintenance().await?;
         // Step-up elevates the IdP session and answers with its new token: an
         // application's token never turns into one. A sign-in's pending
         // context is completed into its session instead.
@@ -2156,7 +2114,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<GenerateRecoveryCodesRequest>,
     ) -> Result<Response<GenerateRecoveryCodesResponse>, Status> {
-        self.check_maintenance().await?;
         let caller = self.caller_claims(&request).await?.caller;
         let (context, refused) = deferred_context(&request);
         deferred_second_factor(
@@ -2171,7 +2128,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyRecoveryCodeRequest>,
     ) -> Result<Response<MfaVerifyResponse>, Status> {
-        self.check_maintenance().await?;
         // As VerifyTotp: a sign-in's pending context is completed into its
         // session; an installation session has the code recorded.
         let (caller, native_key) = match self
@@ -2220,7 +2176,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestOtpRequest>,
     ) -> Result<Response<RequestOtpResponse>, Status> {
-        self.check_maintenance().await?;
         self.email_sign_in()
             .request_code(&self.otp, &request.into_inner().principal)
             .await
@@ -2233,7 +2188,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyOtpRequest>,
     ) -> Result<Response<VerifyOtpResponse>, Status> {
-        self.check_maintenance().await?;
         // Refused before the code is spent.
         let client = self.ceremony_client(request.metadata())?;
         let client_ip = self.client_ip(&request)?;
@@ -2269,7 +2223,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ResendOtpRequest>,
     ) -> Result<Response<ResendOtpResponse>, Status> {
-        self.check_maintenance().await?;
         self.email_sign_in()
             .resend_code(&self.otp, request.into_inner().otp_session_id.as_ref())
             .await
@@ -2281,7 +2234,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<StartEmailRegistrationRequest>,
     ) -> Result<Response<StartEmailRegistrationResponse>, Status> {
-        self.check_maintenance().await?;
         let req = request.into_inner();
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.email_registrations
@@ -2302,7 +2254,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ResendEmailRegistrationRequest>,
     ) -> Result<Response<ResendEmailRegistrationResponse>, Status> {
-        self.check_maintenance().await?;
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.email_registrations
             .resend(
@@ -2320,7 +2271,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyEmailRegistrationRequest>,
     ) -> Result<Response<VerifyEmailRegistrationResponse>, Status> {
-        self.check_maintenance().await?;
         // Refused before the code is spent.
         let client = self.ceremony_client(request.metadata())?;
         let enabled = self.feature_flags.is_registration_enabled().await;
@@ -2366,7 +2316,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasskeyRegistrationStartRequest>,
     ) -> Result<Response<PasskeyRegistrationStartResponse>, Status> {
-        self.check_maintenance().await?;
         let enabled = self.feature_flags.is_registration_enabled().await;
         let presented = self.presented_registration(&request)?;
         self.email_registrations
@@ -2380,7 +2329,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasskeyRegistrationFinishRequest>,
     ) -> Result<Response<PasskeyRegistrationFinishResponse>, Status> {
-        self.check_maintenance().await?;
         let enabled = self.feature_flags.is_registration_enabled().await;
         let presented = self.presented_registration(&request)?;
         let req = request.get_ref();
@@ -2520,7 +2468,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestStepUpRequest>,
     ) -> Result<Response<StepUpChallenge>, Status> {
-        self.check_maintenance().await?;
         if request.metadata().get("authorization").is_none() {
             // The sign-in page steps its own live session up by its cookie.
             let session = match self.browser_step_up_session(&request).await? {
@@ -2555,7 +2502,6 @@ impl AuthService for AuthServiceImpl {
         request: Request<CompleteStepUpRequest>,
     ) -> Result<Response<CompleteStepUpResponse>, Status> {
         use sid_infra::authn::ceremony::Deliver;
-        self.check_maintenance().await?;
         let respond = |completed: sid::second_factor::StepUpCompleted| {
             let mut response = Response::new(completed.response);
             completed.delivery.deliver(response.metadata_mut())?;
@@ -2624,7 +2570,6 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<DeleteMfaCredentialRequest>,
     ) -> Result<Response<DeleteMfaCredentialResponse>, Status> {
-        self.check_maintenance().await?;
         let verified = self.caller_claims(&request).await?;
         let (context, refused) = deferred_context(&request);
         deferred_second_factor(

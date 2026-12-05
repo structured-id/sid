@@ -1546,7 +1546,8 @@ impl SignIn {
             "session.create",
             session.id.to_string(),
         ))
-        .with_work(created.relay());
+        .with_work(created.relay())
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         if let Some(fence) = policy {
             ctx = ctx.fenced_by(fence);
         }

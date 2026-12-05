@@ -177,9 +177,10 @@ fn required<'a, E>(
         .ok_or(GrantFailure::MissingParameter(field))
 }
 
-/// The context of a grant's commit, held to the admission's `fence`.
+/// The context of a grant's commit, held to the admission's `fence`: a step
+/// of the token endpoint's sign-in, which goes on under maintenance.
 fn fenced(audit: AuditEntry, fence: Option<ActorFence>) -> MutationContext {
-    let ctx = MutationContext::from(audit);
+    let ctx = MutationContext::from(audit).for_purpose(sid_core::models::MutationPurpose::SignIn);
     match fence {
         Some(fence) => ctx.fenced_by(fence),
         None => ctx,
@@ -407,7 +408,10 @@ pub async fn refresh<H: GrantHost>(
             host.store()
                 .revoke_refresh_tokens_by_family(
                     family_id,
-                    AuditEntry::system("token.reuse", family_id.to_string()).into(),
+                    fenced(
+                        AuditEntry::system("token.reuse", family_id.to_string()),
+                        None,
+                    ),
                 )
                 .await
                 .map_err(GrantFailure::Storage)?;

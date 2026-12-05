@@ -210,8 +210,6 @@ impl UpstreamService for UpstreamServiceImpl {
         &self,
         request: Request<InitiateUpstreamAuthRequest>,
     ) -> Result<Response<InitiateUpstreamAuthResponse>, Status> {
-        // No sign-in starts during maintenance, as no local one does.
-        self.auth.check_maintenance().await?;
         let req = request.into_inner();
         let provider_id = convert::wire_id(req.provider_id.as_ref(), "provider_id")?;
 
@@ -262,9 +260,6 @@ impl UpstreamService for UpstreamServiceImpl {
         &self,
         request: Request<HandleUpstreamCallbackRequest>,
     ) -> Result<Response<HandleUpstreamCallbackResponse>, Status> {
-        // Refused before the pending sign-in is consumed: it completes once
-        // maintenance ends.
-        self.auth.check_maintenance().await?;
         // Who completes the sign-in decides how its credential is delivered;
         // a browser off the sign-in page completes nothing.
         let ceremony = self.auth.upstream_ceremony(&request)?;
@@ -348,12 +343,12 @@ impl UpstreamService for UpstreamServiceImpl {
                 .record_upstream_login(
                     upstream_identity.id,
                     &login,
-                    AuditEntry::user(
+                    sid_core::models::MutationContext::from(AuditEntry::user(
                         upstream_identity.profile_id.to_string(),
                         "upstream_identity.login",
                         upstream_identity.id.0.to_string(),
-                    )
-                    .into(),
+                    ))
+                    .for_purpose(sid_core::models::MutationPurpose::SignIn),
                 )
                 .await
                 .map_err(storage_failure)?;

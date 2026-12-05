@@ -1156,7 +1156,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     let project_svc = Arc::new(ProjectServiceImpl::new(
         storage.clone(),
-        feature_flags.clone(),
         jwt.clone(),
         revocation_cache.clone(),
         local_issuer.clone(),
@@ -1166,23 +1165,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             base: issuer_base.clone(),
         }),
     ));
-
-    // Maintenance mode bridge: FeatureFlagService → AtomicBool for sid-authz
-    let maintenance_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let mm = maintenance_mode.clone();
-        let ff = feature_flags.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-            loop {
-                interval.tick().await;
-                mm.store(
-                    ff.is_maintenance_mode().await,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
-        });
-    }
 
     let cedar = CedarService::new();
     // The deployment names the services it trusts to confirm checks of
@@ -1212,7 +1194,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             authz_engine.clone(),
             storage.clone(),
             cedar,
-            maintenance_mode,
             jwt.clone(),
             revocation_cache.clone(),
             audit_log.clone(),

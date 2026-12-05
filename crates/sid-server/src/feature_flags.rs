@@ -2,8 +2,10 @@
 //! Feature flag service — polls GitLab Unleash API for runtime toggles.
 //!
 //! Direct HTTP polling (no SDK). Simple boolean flags for operational control:
-//! - `maintenance_mode` (default: OFF) — 503 everything except SaaS Admin
 //! - `registration_enabled` (default: ON) — toggle user registration
+//!
+//! Maintenance is not a flag: it is the installation's stored level, which the
+//! serving guard and the store's commit barrier enforce.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,9 +33,6 @@ pub struct FeatureFlagConfig {
 
 /// Well-known feature flag names.
 pub mod flags {
-    /// When ON: all interfaces return 503 except SaaS Admin.
-    pub const MAINTENANCE_MODE: &str = "maintenance_mode";
-
     /// When OFF: user self-registration forms hidden, endpoints return 403.
     /// Invitation-based registration still works.
     pub const REGISTRATION_ENABLED: &str = "registration_enabled";
@@ -77,11 +76,6 @@ impl FeatureFlagService {
             .get(flag)
             .copied()
             .unwrap_or(default)
-    }
-
-    /// Check if maintenance mode is active (convenience method).
-    pub async fn is_maintenance_mode(&self) -> bool {
-        self.is_enabled(flags::MAINTENANCE_MODE, false).await
     }
 
     /// Check if user self-registration is enabled (convenience method).

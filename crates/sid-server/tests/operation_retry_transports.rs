@@ -34,7 +34,6 @@ use sid_proto::sid::v1::operation_service_server::OperationServiceServer;
 use sid_proto::sid::v1::project_service_client::ProjectServiceClient;
 use sid_proto::sid::v1::project_service_server::ProjectServiceServer;
 use sid_proto::sid::v1::{CreateProjectRequest, ListProjectsRequest, Project};
-use sid_server::feature_flags::FeatureFlagService;
 use sid_server::grpc::project_service::ProjectServiceImpl;
 use tonic::Code;
 use tonic::transport::Channel;
@@ -124,7 +123,6 @@ impl Installation {
         let revocations = revocation.listen().await;
         let project = ProjectServiceImpl::new(
             self.storage.clone(),
-            FeatureFlagService::disabled(),
             common::test_jwt(),
             revocation.clone(),
             self.issuer.clone(),

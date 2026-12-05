@@ -54,17 +54,6 @@ impl AppState {
         Ok(claims)
     }
 
-    /// Check maintenance mode. Returns error if active.
-    pub async fn check_maintenance(&self) -> SidResult<()> {
-        if self.feature_flags.is_maintenance_mode().await {
-            Err(SidError::Unavailable(
-                "Service is under maintenance".to_string(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
     /// Check registration enabled. Returns error if disabled.
     pub async fn check_registration_enabled(&self) -> SidResult<()> {
         if !self.feature_flags.is_registration_enabled().await {

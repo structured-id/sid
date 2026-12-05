@@ -4,8 +4,6 @@ use super::*;
 async fn test_disabled_service_returns_defaults() {
     let svc = FeatureFlagService::disabled();
 
-    // Default for maintenance_mode is false
-    assert!(!svc.is_maintenance_mode().await);
     // Default for registration_enabled is true
     assert!(svc.is_registration_enabled().await);
 }
@@ -23,17 +21,14 @@ async fn test_flags_can_be_set_directly() {
     let svc = FeatureFlagService::disabled();
     {
         let mut flags = svc.flags.write().await;
-        flags.insert("maintenance_mode".into(), true);
         flags.insert("registration_enabled".into(), false);
     }
 
-    assert!(svc.is_maintenance_mode().await);
     assert!(!svc.is_registration_enabled().await);
 }
 
 #[tokio::test]
 async fn test_flag_names_are_correct() {
-    assert_eq!(flags::MAINTENANCE_MODE, "maintenance_mode");
     assert_eq!(flags::REGISTRATION_ENABLED, "registration_enabled");
 }
 
@@ -66,13 +61,13 @@ fn test_unleash_response_deserialization() {
     let json = r#"{
             "version": 1,
             "features": [
-                { "name": "maintenance_mode", "enabled": true, "strategies": [] },
+                { "name": "social_login_enabled", "enabled": true, "strategies": [] },
                 { "name": "registration_enabled", "enabled": false, "strategies": [] }
             ]
         }"#;
     let response: UnleashResponse = serde_json::from_str(json).unwrap();
     assert_eq!(response.features.len(), 2);
-    assert_eq!(response.features[0].name, "maintenance_mode");
+    assert_eq!(response.features[0].name, "social_login_enabled");
     assert!(response.features[0].enabled);
     assert_eq!(response.features[1].name, "registration_enabled");
     assert!(!response.features[1].enabled);
