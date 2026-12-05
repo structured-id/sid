@@ -298,7 +298,8 @@ fn zkpp_settings_refuse_malformed_security_configuration() {
         assert!(zkpp_settings(Ok(value.into()), Err(NotPresent), Err(NotPresent)).is_err());
         assert!(zkpp_settings(Ok("true".into()), Ok(value.into()), Err(NotPresent)).is_err());
     }
-    for value in ["", "garbage", "0", "4294967296", "2"] {
+    // 0 and 5 name no built-in policy; 1 to 4 do.
+    for value in ["", "garbage", "0", "4294967296", "5"] {
         assert!(zkpp_settings(Ok("true".into()), Err(NotPresent), Ok(value.into())).is_err());
     }
     assert!(zkpp_settings(Ok("false".into()), Ok("false".into()), Err(NotPresent)).is_err());
