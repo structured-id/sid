@@ -2529,6 +2529,17 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn login_settings(&self) -> Result<Option<sid_core::models::LoginSettings>> {
         unimplemented!()
     }
+    async fn maintenance_state(&self) -> Result<sid_core::models::MaintenanceState> {
+        Ok(sid_core::models::MaintenanceState::INITIAL)
+    }
+    async fn set_maintenance_state(
+        &self,
+        _: sid_core::models::MaintenanceLevel,
+        _: u64,
+        _: MutationContext,
+    ) -> Result<sid_core::models::MaintenanceTransition> {
+        unimplemented!()
+    }
     async fn web_settings(&self) -> Result<Option<sid_core::models::WebSettings>> {
         unimplemented!()
     }

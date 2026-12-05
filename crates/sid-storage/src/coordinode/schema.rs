@@ -152,6 +152,7 @@ const UNIQUE: &[(&str, &str, &str)] = &[
         "verifier",
     ),
     ("sid_login_policy_epoch", "SidLoginPolicyEpoch", "id"),
+    ("sid_maintenance", "SidMaintenance", "id"),
     ("sid_login_settings", "SidLoginSettings", "scope"),
     ("sid_site_enrollment", "SidSiteEnrollment", "scope"),
     ("sid_platform_ca_set", "SidPlatformCaSet", "id"),

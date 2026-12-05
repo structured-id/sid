@@ -2020,6 +2020,17 @@ CREATE TABLE IF NOT EXISTS provisioning_credentials (
 CREATE INDEX IF NOT EXISTS idx_provisioning_credentials_connector
     ON provisioning_credentials (connector_id, created_at DESC);
 
+-- The installation's maintenance setting: one level (0 OFF, 1 BACKUP,
+-- 2 FULL) and one revision, present from the start so every commit reads it.
+CREATE TABLE IF NOT EXISTS maintenance_state (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    level           INTEGER NOT NULL DEFAULT 0 CHECK (level BETWEEN 0 AND 2),
+    revision        INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    updated_at      TEXT
+) STRICT;
+
+INSERT OR IGNORE INTO maintenance_state (id) VALUES (1);
+
 CREATE TABLE IF NOT EXISTS login_policy_epoch (
     id              INTEGER PRIMARY KEY CHECK (id = 1),
     epoch           INTEGER NOT NULL

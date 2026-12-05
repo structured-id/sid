@@ -49,6 +49,8 @@ pub struct MockStorageInner {
     access_requests: HashMap<sid_core::models::AccessRequestId, sid_core::models::AccessRequest>,
     email_provider: Option<sid_core::models::EmailProviderConfig>,
     login_settings: Option<sid_core::models::LoginSettings>,
+    /// The maintenance setting; `None` reads as the initial OFF.
+    maintenance: Option<MaintenanceState>,
     web_settings: Option<sid_core::models::WebSettings>,
     site_enrollment: Option<sid_core::models::SiteEnrollment>,
     machine_users: HashMap<MachineUserId, sid_core::models::MachineUser>,
@@ -6622,6 +6624,35 @@ impl StorageBackend for MockStorage {
     }
     async fn login_settings(&self) -> SidResult<Option<sid_core::models::LoginSettings>> {
         Ok(self.inner.lock().unwrap().login_settings.clone())
+    }
+    async fn maintenance_state(&self) -> SidResult<MaintenanceState> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .maintenance
+            .unwrap_or(MaintenanceState::INITIAL))
+    }
+    /// The setting only: the commit barrier is exercised against the real
+    /// backends by the storage conformance suite.
+    async fn set_maintenance_state(
+        &self,
+        level: MaintenanceLevel,
+        expected_revision: u64,
+        ctx: MutationContext,
+    ) -> SidResult<MaintenanceTransition> {
+        let mut inner = self.inner.lock().unwrap();
+        let current = inner.maintenance.unwrap_or(MaintenanceState::INITIAL);
+        if current.revision != expected_revision {
+            return Ok(MaintenanceTransition::Stale(current));
+        }
+        let set = MaintenanceState {
+            level,
+            revision: current.revision + 1,
+        };
+        inner.owe(&ctx)?;
+        inner.maintenance = Some(set);
+        Ok(MaintenanceTransition::Set(set))
     }
     async fn web_settings(&self) -> SidResult<Option<sid_core::models::WebSettings>> {
         Ok(self.inner.lock().unwrap().web_settings.clone())

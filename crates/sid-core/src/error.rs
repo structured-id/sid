@@ -94,6 +94,11 @@ pub enum Error {
     #[error("Token claim contract: {0}")]
     ClaimContract(#[from] crate::models::claim_mapping::ClaimContractError),
 
+    /// A maintenance level holds and the mutation is a change: nothing was
+    /// committed; the caller retries once maintenance ends.
+    #[error("Maintenance: {0}")]
+    Maintenance(String),
+
     /// Upstream dependency unavailable (database, cache, external service).
     #[error("Unavailable: {0}")]
     Unavailable(String),
@@ -112,7 +117,7 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable(_) | Self::RateLimited(_) | Self::Fenced(_)
+            Self::Unavailable(_) | Self::Maintenance(_) | Self::RateLimited(_) | Self::Fenced(_)
         )
     }
 
@@ -142,7 +147,11 @@ impl Error {
     pub fn is_server_error(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable(_) | Self::Storage(_) | Self::Internal(_) | Self::ClaimContract(_)
+            Self::Unavailable(_)
+                | Self::Maintenance(_)
+                | Self::Storage(_)
+                | Self::Internal(_)
+                | Self::ClaimContract(_)
         )
     }
 }

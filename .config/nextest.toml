@@ -62,6 +62,7 @@ binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_dec
 | binary_id(sid-server::passwordless_registration_pg) | binary_id(sid-server::scim_http)
 | binary_id(sid-server::security_service_pg) | binary_id(sid-server::shared_database_replicas)
 | (binary_id(sid-server::backchannel_logout) & test(/_on_postgres$/))
+| (binary_id(sid-storage::maintenance_barrier) & test(/^postgres::/))
 """
 setup = "template-database"
 
@@ -69,6 +70,7 @@ setup = "template-database"
 filter = """
 binary_id(sid-storage::coordinode_integration) | binary_id(sid-storage::coordinode_host_registration)
 | binary_id(sid-authz::coordinode_decisions)
+| (binary_id(sid-storage::maintenance_barrier) & test(/^coordinode::/))
 """
 setup = "coordinode-template"
 

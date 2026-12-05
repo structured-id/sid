@@ -250,6 +250,12 @@ macro_rules! __storage_conformance {
                 test_login_settings_advance_the_login_policy_epoch
                 test_login_settings_and_enrollment_policy_are_independent
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],maintenance:
+                test_maintenance_moves_only_from_its_revision
+                test_maintenance_refuses_changes_and_keeps_sign_in
+                test_concurrent_changes_never_commit_past_the_barrier
+                test_maintenance_holder_releases_only_its_revision
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],web_settings:
                 test_web_settings_stored_and_replaced
                 test_web_settings_concurrent_writers

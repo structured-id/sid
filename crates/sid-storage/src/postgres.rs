@@ -506,7 +506,9 @@ impl PostgresBackend {
         if let Some(until) = session_until {
             Self::session_fence_holds(until)?;
         }
-        Ok(())
+        // Last, so a transition waits only for commits that take no further
+        // lock: a change under a maintenance level commits nothing.
+        Self::check_maintenance_in_tx(tx, ctx.purpose).await
     }
 
     /// Finish a mutation that changed nothing: a keyed command still commits
@@ -4804,6 +4806,20 @@ impl StorageBackend for PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.set_web_settings_impl(settings, expected, end_browser, ctx)
+            .await
+    }
+
+    async fn maintenance_state(&self) -> SidResult<sid_core::models::MaintenanceState> {
+        self.maintenance_state_impl().await
+    }
+
+    async fn set_maintenance_state(
+        &self,
+        level: sid_core::models::MaintenanceLevel,
+        expected_revision: u64,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::MaintenanceTransition> {
+        self.set_maintenance_state_impl(level, expected_revision, ctx)
             .await
     }
 
@@ -10551,6 +10567,7 @@ mod instance_secret;
 mod job_lock;
 mod login_policy;
 mod machine_credential;
+mod maintenance;
 mod native_session;
 mod operation;
 mod platform_ca;
