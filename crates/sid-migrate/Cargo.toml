@@ -53,6 +53,9 @@ jiff = { workspace = true }
 
 
 [dev-dependencies]
+# A transferred passkey signs in with its own authenticator.
+sid-authn = { workspace = true, features = ["soft-authenticator"] }
+url = { workspace = true }
 sid-crypto = { workspace = true, features = ["primitives"] }
 sid-opaque-ke = { workspace = true }
 sid-pake-core = { workspace = true }
