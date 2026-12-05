@@ -86,8 +86,9 @@ pub async fn run_history_key_migrations(pool: &PgPool) -> SidResult<()> {
 /// Creates the `_migrations` tracking table if it doesn't exist,
 /// then executes each migration that hasn't been applied yet.
 ///
-/// If `schema` is provided, creates the schema and sets `search_path`
-/// so all tables land in that schema (shared-database isolation).
+/// If `schema` is provided, creates the schema and migrates on a connection
+/// whose `search_path` is that schema alone, so all tables land in it
+/// (shared-database isolation).
 pub async fn run_migrations(pool: &PgPool, schema: Option<&str>) -> SidResult<()> {
     migrate(pool, schema).await
 }
@@ -123,51 +124,34 @@ async fn migrate(pool: &PgPool, schema: Option<&str>) -> SidResult<()> {
                 SidError::Storage(format!("Failed to create schema '{}': {}", schema_name, e))
             })?;
         }
-
-        // Same validated identifier, same reason.
-        sqlx::query(AssertSqlSafe(format!(
-            "SET search_path TO \"{}\", public",
-            schema_name
-        )))
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            SidError::Storage(format!(
-                "Failed to set search_path to '{}': {}",
-                schema_name, e
-            ))
-        })?;
-
         info!("Using schema '{}' for SID tables", schema_name);
     }
 
     // An advisory lock belongs to the session that took it, so the lock, every
-    // migration and the unlock run on one connection taken out of the pool.
+    // migration and the unlock run on one connection taken out of the pool;
+    // the schema's path is set on that same connection.
     let mut conn = pool
         .acquire()
         .await
         .map_err(|e| SidError::Storage(format!("Failed to acquire a connection: {}", e)))?;
-    sqlx::query("SELECT pg_advisory_lock(42)")
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| SidError::Storage(format!("Failed to acquire migration lock: {}", e)))?;
-    let applied = apply_pending(&mut conn).await;
-    let unlocked = sqlx::query("SELECT pg_advisory_unlock(42)")
-        .execute(&mut *conn)
-        .await;
-    let applied_count = applied?;
-    unlocked.map_err(|e| SidError::Storage(format!("Failed to release migration lock: {}", e)))?;
-
-    if applied_count > 0 {
-        info!("Applied {} migration(s)", applied_count);
-    } else {
-        info!("Database is up to date (all migrations applied)");
+    let host_path = match schema {
+        Some(schema_name) => Some(schema_path(&mut conn, schema_name).await?),
+        None => None,
+    };
+    let migrated = migrate_on(&mut conn).await;
+    if let Some(path) = host_path {
+        // The connection goes back to the host's pool with the path it had,
+        // whatever the migrations did; one that cannot be given it back is
+        // closed instead of returned.
+        let restored = sqlx::query("SELECT set_config('search_path', $1, false)")
+            .bind(path)
+            .execute(&mut *conn)
+            .await;
+        if restored.is_err() {
+            drop(conn.detach());
+        }
     }
-    let quarantined: i64 = sqlx::query_scalar(crate::QUARANTINED_EMAIL_KEYS_SQL)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| SidError::Storage(format!("count quarantined email keys: {e}")))?;
-    crate::warn_quarantined_email_keys(quarantined);
+    migrated?;
 
     // Schema isolation: create read-only reader role for application JOINs.
     if let Some(schema_name) = schema {
@@ -222,6 +206,51 @@ async fn migrate(pool: &PgPool, schema: Option<&str>) -> SidResult<()> {
         );
     }
 
+    Ok(())
+}
+
+/// Resolve names on `conn` in `schema_name` only, returning the path it had.
+/// PostgreSQL still searches `pg_catalog`; `public` is not searched, so a
+/// table missing from the schema is never taken from it.
+async fn schema_path(conn: &mut sqlx::PgConnection, schema_name: &str) -> SidResult<String> {
+    let previous: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| SidError::Storage(format!("Failed to read search_path: {e}")))?;
+    // The validated identifier, quoted: it cannot end the statement.
+    sqlx::query(AssertSqlSafe(format!(
+        "SET search_path TO \"{schema_name}\""
+    )))
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| SidError::Storage(format!("Failed to set search_path to '{schema_name}': {e}")))?;
+    Ok(previous)
+}
+
+/// Under the migration lock, apply the pending migrations on `conn` and
+/// report quarantined email keys.
+async fn migrate_on(conn: &mut sqlx::PgConnection) -> SidResult<()> {
+    sqlx::query("SELECT pg_advisory_lock(42)")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| SidError::Storage(format!("Failed to acquire migration lock: {}", e)))?;
+    let applied = apply_pending(conn).await;
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock(42)")
+        .execute(&mut *conn)
+        .await;
+    let applied_count = applied?;
+    unlocked.map_err(|e| SidError::Storage(format!("Failed to release migration lock: {}", e)))?;
+
+    if applied_count > 0 {
+        info!("Applied {} migration(s)", applied_count);
+    } else {
+        info!("Database is up to date (all migrations applied)");
+    }
+    let quarantined: i64 = sqlx::query_scalar(crate::QUARANTINED_EMAIL_KEYS_SQL)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| SidError::Storage(format!("count quarantined email keys: {e}")))?;
+    crate::warn_quarantined_email_keys(quarantined);
     Ok(())
 }
 

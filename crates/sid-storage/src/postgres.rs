@@ -279,7 +279,8 @@ fn row_to_initial_access_token(row: &sqlx::postgres::PgRow) -> SidResult<Initial
 /// `audit_log` field is kept for AuditLog trait queries (verify_chain, list_chain_ids).
 ///
 /// Supports schema isolation for shared-database deployments:
-/// when `schema` is set, all queries use that PostgreSQL schema via `search_path`.
+/// when `schema` is set, all queries resolve names in that PostgreSQL schema
+/// only, via `search_path`.
 #[derive(Clone)]
 pub struct PostgresBackend {
     /// sqlx connection pool (all queries + audit + migrations)
@@ -418,9 +419,12 @@ impl PostgresBackend {
                         sqlx::Executor::execute(
                             conn,
                             // Validated above, and quoted so the name
-                            // cannot extend the statement.
+                            // cannot extend the statement. The schema alone:
+                            // a name missing from it is not taken from
+                            // `public`, which another installation or the
+                            // host owns (`pg_catalog` is still searched).
                             sqlx::query(sqlx::AssertSqlSafe(format!(
-                                "SET search_path TO \"{}\", public",
+                                "SET search_path TO \"{}\"",
                                 schema_name
                             ))),
                         )
