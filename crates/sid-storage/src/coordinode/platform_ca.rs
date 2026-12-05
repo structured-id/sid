@@ -65,41 +65,55 @@ fn unsigned<T: TryFrom<i64>>(value: i64, field: &str) -> SidResult<T> {
         .map_err(|_| SidError::Storage(format!("stored {field} {value} out of range")))
 }
 
+/// The held set node's fields, as [`held_set_of`] reads them.
+const SET_FIELDS: &str = "s.revision AS revision, s.issued_at AS issued_at,
+                          s.next_update AS next_update";
+
+/// A generation node's fields, as [`held_generation_of`] reads them.
+const GENERATION_FIELDS: &str = "g.generation AS generation, g.certificate AS certificate,
+                                 g.state AS state, g.overlap_end AS overlap_end,
+                                 g.listed_in AS listed_in";
+
+/// The held set of a row of [`SET_FIELDS`].
+fn held_set_of(row: &Row) -> SidResult<HeldSet> {
+    Ok(HeldSet {
+        revision: unsigned(get_int(row, "revision")?, "revision")?,
+        issued_at: get_int(row, "issued_at")?,
+        next_update: get_int(row, "next_update")?,
+    })
+}
+
+/// The held generation of a row of [`GENERATION_FIELDS`].
+fn held_generation_of(row: &Row) -> SidResult<HeldGeneration> {
+    let state = get_int(row, "state")?;
+    Ok(HeldGeneration {
+        generation: unsigned(get_int(row, "generation")?, "generation")?,
+        certificate: get_bytes(row, "certificate")?,
+        state: PlatformCaState::from_rank(state)
+            .ok_or_else(|| SidError::Storage(format!("stored platform CA state {state}")))?,
+        overlap_end: get_opt_int(row, "overlap_end")?,
+        listed_in: unsigned(get_int(row, "listed_in")?, "revision")?,
+    })
+}
+
 /// Everything the store holds, as the transaction sees it.
 fn archive(tx: &Statements<'_>) -> SidResult<PlatformCaArchive> {
     let set = tx
         .run(
-            "MATCH (s:SidPlatformCaSet) WHERE s.id = 1
-             RETURN s.revision AS revision, s.issued_at AS issued_at,
-                    s.next_update AS next_update",
+            &format!("MATCH (s:SidPlatformCaSet) WHERE s.id = 1 RETURN {SET_FIELDS}"),
             Params::default(),
         )?
         .first()
-        .map(|row| {
-            Ok::<_, SidError>(HeldSet {
-                revision: unsigned(get_int(row, "revision")?, "revision")?,
-                issued_at: get_int(row, "issued_at")?,
-                next_update: get_int(row, "next_update")?,
-            })
-        })
+        .map(held_set_of)
         .transpose()?;
-    let mut generations = Vec::new();
-    for row in tx.run(
-        "MATCH (g:SidPlatformCaGeneration)
-         RETURN g.generation AS generation, g.certificate AS certificate, g.state AS state,
-                g.overlap_end AS overlap_end, g.listed_in AS listed_in",
-        Params::default(),
-    )? {
-        let state = get_int(&row, "state")?;
-        generations.push(HeldGeneration {
-            generation: unsigned(get_int(&row, "generation")?, "generation")?,
-            certificate: get_bytes(&row, "certificate")?,
-            state: PlatformCaState::from_rank(state)
-                .ok_or_else(|| SidError::Storage(format!("stored platform CA state {state}")))?,
-            overlap_end: get_opt_int(&row, "overlap_end")?,
-            listed_in: unsigned(get_int(&row, "listed_in")?, "revision")?,
-        });
-    }
+    let mut generations = tx
+        .run(
+            &format!("MATCH (g:SidPlatformCaGeneration) RETURN {GENERATION_FIELDS}"),
+            Params::default(),
+        )?
+        .iter()
+        .map(held_generation_of)
+        .collect::<SidResult<Vec<_>>>()?;
     generations.sort_unstable_by_key(|g| g.generation);
     let mut status = Vec::new();
     for row in tx.run(
@@ -277,51 +291,52 @@ fn apply(
 ) -> SidResult<Decision<Outcome>> {
     let revision = stored(set.revision, "revision")?;
     let held = tx.run(
-        "MATCH (s:SidPlatformCaSet) WHERE s.id = 1 RETURN id(s) AS node, s.revision AS revision",
+        &format!("MATCH (s:SidPlatformCaSet) WHERE s.id = 1 RETURN id(s) AS node, {SET_FIELDS}"),
         Params::default(),
     )?;
-    if let Some(row) = held.first() {
-        if get_int(row, "revision")? > revision {
-            return Ok(Decision::Abandon(Outcome::Applied(Applied::Stale)));
-        }
-        // Held for the commit and rewritten below: an apply committed
-        // meanwhile makes this one run again on what it left.
-        if !hold_first(tx, &held)? {
-            return Err(SidError::Storage("the platform CA set vanished".into()));
-        }
+    let held_set = held.first().map(held_set_of).transpose()?;
+    if held_set.is_some_and(|held| held.revision > set.revision) {
+        return Ok(Decision::Abandon(Outcome::Applied(Applied::Stale)));
     }
     // Every generation is read before anything is written: a set naming a
     // held generation with another certificate holds nothing.
     let mut known = Vec::with_capacity(set.generations.len());
     for listed in &set.generations {
         let rows = tx.run(
-            "MATCH (g:SidPlatformCaGeneration) WHERE g.generation = $generation
-             RETURN g.certificate AS certificate, g.state AS state,
-                    g.overlap_end AS overlap_end",
+            &format!(
+                "MATCH (g:SidPlatformCaGeneration) WHERE g.generation = $generation
+                 RETURN {GENERATION_FIELDS}"
+            ),
             generation(listed.generation),
         )?;
-        let state = match rows.first() {
-            Some(row) => {
-                if get_bytes(row, "certificate")? != listed.certificate {
-                    return Ok(Decision::Abandon(Outcome::Conflict(listed.generation)));
-                }
-                Some((get_int(row, "state")?, get_opt_int(row, "overlap_end")?))
-            }
-            None => None,
-        };
+        let held = rows.first().map(held_generation_of).transpose()?;
+        if held
+            .as_ref()
+            .is_some_and(|held| held.certificate != listed.certificate)
+        {
+            return Ok(Decision::Abandon(Outcome::Conflict(listed.generation)));
+        }
         // Status recorded before the generation was held names the
         // certificate it was authenticated under.
         if names_another(tx, listed.generation, &listed.certificate)? {
             return Ok(Decision::Abandon(Outcome::Conflict(listed.generation)));
         }
-        known.push(state);
+        known.push(held);
+    }
+    if set.changes_nothing(held_set, &known) {
+        return Ok(Decision::Abandon(Outcome::Applied(Applied::Current)));
+    }
+    // Held for the commit and rewritten below: an apply committed meanwhile
+    // makes this one run again on what it left.
+    if held_set.is_some() && !hold_first(tx, &held)? {
+        return Err(SidError::Storage("the platform CA set vanished".into()));
     }
     for (listed, known) in set.generations.iter().zip(known) {
         // The state moves only to a narrower one, and a wider state keeps
         // the narrower one already held, with its overlap end.
         let rank = listed.state.rank();
-        let (state, overlap_end) = match known {
-            Some((held, overlap_end)) if held > rank => (held, overlap_end),
+        let (state, overlap_end) = match &known {
+            Some(held) if held.state.rank() > rank => (held.state.rank(), held.overlap_end),
             _ => (rank, listed.overlap_end),
         };
         let values = generation(listed.generation)

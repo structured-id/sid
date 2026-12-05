@@ -255,6 +255,8 @@ macro_rules! __storage_conformance {
                 test_maintenance_refuses_changes_and_keeps_sign_in
                 test_concurrent_changes_never_commit_past_the_barrier
                 test_maintenance_holder_releases_only_its_revision
+                test_maintenance_keeps_the_held_platform_ca_set
+                test_maintenance_holds_proof_expiry
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],web_settings:
                 test_web_settings_stored_and_replaced

@@ -10757,7 +10757,10 @@ async fn test_expired_proof_keeps_route() {
         .save_principal(&p, AuditEntry::system("test", "setup").into())
         .await
         .unwrap();
-    svc.storage.expire_principal_verifications().await.unwrap();
+    svc.storage
+        .expire_principal_verifications(AuditEntry::system("test", "expiry").into())
+        .await
+        .unwrap();
 
     assert!(
         common::routes_to(&svc, "expired@sid.example.com", profile.id).await,

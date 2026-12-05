@@ -429,8 +429,9 @@ pub trait StorageBackend:
     ) -> Result<Option<PrincipalEntity>>;
 
     /// Clear every channel proof past its lifetime; assignments stay.
-    /// Returns the number of principals whose proof lapsed.
-    async fn expire_principal_verifications(&self) -> Result<i64>;
+    /// Returns the number of principals whose proof lapsed. A run that
+    /// lapses nothing records nothing.
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> Result<i64>;
 
     /// Bring a quarantined email key (written under an earlier email policy
     /// revision, its address unknown) back into routing on the evidence of `contact`:

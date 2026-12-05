@@ -201,6 +201,46 @@ pub struct PlatformCaSet {
     pub next_update: i64,
 }
 
+impl PlatformCaSet {
+    /// Whether holding this set leaves a store exactly as it is, given the
+    /// held set and, for each generation this set lists in order, the held
+    /// one (`None` where none is held). A store then writes nothing, its
+    /// audit entry included: an installation restarting with the set its
+    /// build carries is not making a change.
+    pub fn changes_nothing(
+        &self,
+        held: Option<HeldSet>,
+        generations: &[Option<HeldGeneration>],
+    ) -> bool {
+        held == Some(HeldSet {
+            revision: self.revision,
+            issued_at: self.issued_at,
+            next_update: self.next_update,
+        }) && self.generations.len() == generations.len()
+            && self
+                .generations
+                .iter()
+                .zip(generations)
+                .all(|(listed, held)| {
+                    held.as_ref()
+                        .is_some_and(|held| listed.leaves(held, self.revision))
+                })
+    }
+}
+
+impl PlatformCa {
+    /// Whether listing this generation in `revision` leaves `held` as it is:
+    /// same certificate, already listed in that revision, and a held state no
+    /// wider (a narrower one keeps its own overlap end, an equal one takes
+    /// this one's).
+    fn leaves(&self, held: &HeldGeneration, revision: u64) -> bool {
+        held.certificate == self.certificate
+            && held.listed_in == revision
+            && (held.state > self.state
+                || (held.state == self.state && held.overlap_end == self.overlap_end))
+    }
+}
+
 /// The anchors of the held revision at one moment, and until when they are
 /// that revision's current evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,7 +318,9 @@ pub trait PlatformCaStore: Send + Sync {
     /// certificate than the one held is [`PlatformCaError::Conflict`] and
     /// nothing of the set is held; so is a new generation whose recorded
     /// status was authenticated under another certificate. A set older than
-    /// the one held writes nothing, its audit entry included.
+    /// the one held writes nothing, its audit entry included, and so does a
+    /// set that changes nothing held ([`PlatformCaSet::changes_nothing`]),
+    /// answered as held.
     async fn apply_platform_cas(
         &self,
         set: &PlatformCaSet,
@@ -335,3 +377,6 @@ pub trait PlatformCaStore: Send + Sync {
         ctx: MutationContext,
     ) -> Result<bool, PlatformCaError>;
 }
+
+#[cfg(test)]
+mod tests;

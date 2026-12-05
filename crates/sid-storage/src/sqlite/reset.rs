@@ -215,17 +215,22 @@ impl SqliteBackend {
     }
 
     /// Drop expired proofs; the assignment and its revision stay.
-    pub(crate) async fn expire_principal_verifications_impl(&self) -> SidResult<i64> {
+    pub(crate) async fn expire_principal_verifications_impl(
+        &self,
+        ctx: MutationContext,
+    ) -> SidResult<i64> {
         let now = fmt_dt(&jiff::Timestamp::now());
+        let mut tx = self.begin_write().await?;
         let expired = sqlx::query(
             "UPDATE principals SET verified = 0, updated_at = ?1 \
              WHERE verified = 1 AND verification_expires IS NOT NULL AND verification_expires < ?1",
         )
         .bind(now)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("Expire failed: {e}")))?
         .rows_affected();
+        let expired = Self::commit_bulk(tx, expired, "principals:expiry", ctx).await?;
         i64::try_from(expired).map_err(|e| SidError::Storage(e.to_string()))
     }
 }

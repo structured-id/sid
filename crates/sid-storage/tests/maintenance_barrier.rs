@@ -126,6 +126,79 @@ mod postgres {
         drop(tx);
         assert!(!exists(&writer, "after").await);
     }
+
+    /// A sign-in that stops authorizing while its commit waits for a
+    /// transition to release the barrier fences the commit: the wait is the
+    /// finalization's last, so the session's time is checked after it. Bug
+    /// prevented: a session-authorized change committing after its session
+    /// expired, because its time was checked before the barrier wait.
+    #[tokio::test]
+    async fn a_sign_in_expiring_while_the_barrier_is_held_fences_the_commit() {
+        use sid_core::models::{ActorFence, Profile, Session};
+
+        let installation = IsolatedPostgres::new().await;
+        let backend = installation.backend();
+        let writer = backend.pool().clone();
+        host_table(&writer).await;
+        let profile = Profile::new(Some(&format!("fenced-{}", uuid::Uuid::now_v7().simple())));
+        backend
+            .create_profile(&profile, audit("profile"))
+            .await
+            .unwrap();
+        let session = Session::new(
+            profile.id,
+            None,
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        );
+        backend
+            .create_session(&session, audit("session"))
+            .await
+            .unwrap();
+        let fence = ActorFence::Session {
+            session: session.id,
+            profile: profile.id,
+            fresh_until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_millis(500)),
+        };
+
+        // A transition in progress holds the barrier exclusively.
+        let mut transition = writer.begin().await.unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('sid.maintenance.' || current_schema(), 0))",
+        )
+        .execute(&mut *transition)
+        .await
+        .unwrap();
+        let change = {
+            let writer = writer.clone();
+            tokio::spawn(async move {
+                let mut tx = writer.begin().await.unwrap();
+                sqlx::query("INSERT INTO host_items (id) VALUES ('stale')")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                PostgresBackend::audit_in_tx(
+                    &mut tx,
+                    "host:stale",
+                    audit("stale").fenced_by(fence),
+                )
+                .await?;
+                tx.commit().await.unwrap();
+                Ok::<_, sid_core::Error>(())
+            })
+        };
+        // The change waits at the barrier until its freshness has passed;
+        // the transition then ends without changing the level.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!change.is_finished(), "the change must wait at the barrier");
+        transition.rollback().await.unwrap();
+
+        let refused = change.await.unwrap();
+        assert!(
+            matches!(refused, Err(sid_core::Error::Fenced(_))),
+            "{refused:?}"
+        );
+        assert!(!exists(&writer, "stale").await);
+    }
 }
 
 #[cfg(feature = "storage-sqlite")]

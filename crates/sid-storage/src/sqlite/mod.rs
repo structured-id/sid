@@ -3800,8 +3800,8 @@ impl StorageBackend for SqliteBackend {
     async fn delete_expired_reset_sessions(&self, ctx: MutationContext) -> SidResult<u64> {
         self.delete_expired_reset_sessions_impl(ctx).await
     }
-    async fn expire_principal_verifications(&self) -> SidResult<i64> {
-        self.expire_principal_verifications_impl().await
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> SidResult<i64> {
+        self.expire_principal_verifications_impl(ctx).await
     }
 
     async fn reconcile_email_key(

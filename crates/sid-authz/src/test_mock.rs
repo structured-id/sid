@@ -2909,7 +2909,7 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Option<PrincipalEntity>> {
         unimplemented!("principals are not used by the authz unit tests")
     }
-    async fn expire_principal_verifications(&self) -> Result<i64> {
+    async fn expire_principal_verifications(&self, _ctx: MutationContext) -> Result<i64> {
         unimplemented!("principals are not used by the authz unit tests")
     }
     async fn reconcile_email_key(

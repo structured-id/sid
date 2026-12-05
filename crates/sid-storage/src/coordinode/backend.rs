@@ -777,8 +777,8 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::get_principal_by_value(self, principal_type, value).await
     }
 
-    async fn expire_principal_verifications(&self) -> Result<i64> {
-        CoordinodeBackend::expire_principal_verifications(self).await
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> Result<i64> {
+        CoordinodeBackend::expire_principal_verifications(self, ctx).await
     }
 
     async fn reconcile_email_key(

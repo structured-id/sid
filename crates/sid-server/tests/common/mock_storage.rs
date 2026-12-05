@@ -3530,7 +3530,7 @@ impl StorageBackend for MockStorage {
         Ok(true)
     }
 
-    async fn expire_principal_verifications(&self) -> SidResult<i64> {
+    async fn expire_principal_verifications(&self, _ctx: MutationContext) -> SidResult<i64> {
         let mut inner = self.inner.lock().unwrap();
         let now = jiff::Timestamp::now();
         let mut lapsed = std::collections::HashSet::new();

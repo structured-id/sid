@@ -229,3 +229,126 @@ pub async fn test_maintenance_holder_releases_only_its_revision(backend: &dyn St
         state(MaintenanceLevel::Full, 2)
     );
 }
+
+/// Background expiry of channel proofs is a change: under BACKUP it commits
+/// nothing and is refused as maintenance, back at OFF it lapses the proof.
+/// Bug prevented: a background job rewriting principals after the barrier
+/// went up, so a backup taken under BACKUP misses or tears the change.
+pub async fn test_maintenance_holds_proof_expiry(backend: &dyn StorageBackend) {
+    use sid_core::models::{Principal, PrincipalType};
+
+    let holder = create_test_profile(&username("lapsing"));
+    backend.create_profile(&holder, test_audit()).await.unwrap();
+    let value = format!("lapsing{}@sid.example.com", uuid::Uuid::now_v7().simple());
+    let mut principal = Principal::new_email(holder.id, &value);
+    principal.verified = true;
+    principal.verified_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(48));
+    principal.verification_expires =
+        Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1));
+    backend
+        .save_principal(&principal, test_audit())
+        .await
+        .unwrap();
+    async fn verified(backend: &dyn StorageBackend, value: &str) -> bool {
+        backend
+            .get_principal_by_value(PrincipalType::Email, value)
+            .await
+            .unwrap()
+            .expect("the principal is stored")
+            .verified
+    }
+
+    backend
+        .set_maintenance_state(MaintenanceLevel::Backup, 0, test_audit())
+        .await
+        .unwrap();
+    let refused = backend.expire_principal_verifications(test_audit()).await;
+    assert!(
+        matches!(refused, Err(sid_core::Error::Maintenance(_))),
+        "{refused:?}"
+    );
+    assert!(
+        verified(backend, &value).await,
+        "the proof lapsed under BACKUP"
+    );
+
+    backend
+        .set_maintenance_state(MaintenanceLevel::Off, 1, test_audit())
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .expire_principal_verifications(test_audit())
+            .await
+            .unwrap()
+            >= 1
+    );
+    assert!(!verified(backend, &value).await);
+}
+
+/// The platform CA set already held, applied again under BACKUP and FULL, is
+/// held and writes nothing, its audit entry included; a set that would change
+/// what is held is still a change. Bug prevented: an installation restarted
+/// during a backup failing to start because holding the set its build
+/// carries, unchanged, was refused as a change.
+pub async fn test_maintenance_keeps_the_held_platform_ca_set(backend: &dyn StorageBackend) {
+    use sid_plugin::platform_ca::PlatformCaState::{Active, VerificationOnly};
+    use sid_plugin::platform_ca::{Applied, PlatformCa, PlatformCaError, PlatformCaSet};
+
+    let ca = |generation: u32, state, overlap_end| PlatformCa {
+        generation,
+        certificate: vec![generation as u8; 32],
+        state,
+        overlap_end,
+    };
+    let set = |revision, generations| PlatformCaSet {
+        revision,
+        generations,
+        issued_at: 1_800_000_000,
+        next_update: 1_800_003_600,
+    };
+    let held = set(
+        1,
+        vec![
+            ca(2, Active, None),
+            ca(1, VerificationOnly, Some(1_800_000_600)),
+        ],
+    );
+    assert_eq!(
+        backend
+            .apply_platform_cas(&held, test_audit())
+            .await
+            .unwrap(),
+        Applied::Current
+    );
+    let before = backend.export_platform_cas().await.unwrap();
+    let mut revision = 0;
+    for level in [MaintenanceLevel::Backup, MaintenanceLevel::Full] {
+        let MaintenanceTransition::Set(raised) = backend
+            .set_maintenance_state(level, revision, test_audit())
+            .await
+            .unwrap()
+        else {
+            panic!("the transition must commit");
+        };
+        revision = raised.revision;
+        assert_eq!(
+            backend
+                .apply_platform_cas(&held, test_audit())
+                .await
+                .unwrap(),
+            Applied::Current,
+            "{level:?}"
+        );
+        assert_eq!(backend.export_platform_cas().await.unwrap(), before);
+        let newer = set(2, vec![ca(2, Active, None)]);
+        assert!(
+            matches!(
+                backend.apply_platform_cas(&newer, test_audit()).await,
+                Err(PlatformCaError::Storage(sid_core::Error::Maintenance(_)))
+            ),
+            "{level:?}"
+        );
+        assert_eq!(backend.export_platform_cas().await.unwrap(), before);
+    }
+}
