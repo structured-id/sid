@@ -1314,11 +1314,13 @@ async fn the_sign_in_page_completes_it_with_its_cookie_and_csrf() {
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
 }
 
-/// A live browser session of `profile`, as a completed sign-in stores it:
-/// the `Cookie` header naming it, its encoded CSRF token and its id.
+/// A live browser session of `profile` authenticated `age` ago, as a
+/// completed sign-in stores it: the `Cookie` header naming it, its encoded
+/// CSRF token and its id.
 async fn live_browser_session(
     svc: &TestServices,
     profile: ProfileId,
+    age: jiff::SignedDuration,
 ) -> (String, String, sid_core::models::SessionId) {
     let secret = sid_authn::browser_session::BrowserSecret::generate();
     let csrf = sid_authn::browser_session::BrowserCsrf::generate();
@@ -1329,6 +1331,7 @@ async fn live_browser_session(
     );
     session.browser_secret_hash = Some(secret.hash());
     session.browser_csrf = Some(csrf);
+    session.authenticated_at = jiff::Timestamp::now() - age;
     svc.storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await
@@ -1377,7 +1380,7 @@ fn totp_step_up(code: String) -> CompleteStepUpRequest {
 async fn the_sign_in_page_steps_its_live_session_up() {
     let seed = sid_authn::generate_secret();
     let (svc, _policy, profile) = services(Some(&seed)).await;
-    let (cookie, csrf, id) = live_browser_session(&svc, profile).await;
+    let (cookie, csrf, id) = live_browser_session(&svc, profile, jiff::SignedDuration::ZERO).await;
 
     let challenge = svc
         .auth
@@ -1468,4 +1471,33 @@ async fn the_sign_in_page_steps_its_live_session_up() {
         .await
         .unwrap_err();
     assert_eq!(reason(&refused).as_deref(), Some("CSRF_TOKEN_INVALID"));
+}
+
+/// The sign-in page's step-up is judged by its session's decay: a session
+/// signed in five hours ago may step up only with a passkey, so its valid
+/// TOTP code is refused and the session keeps its cookie, unelevated. Bug
+/// prevented: the cookie completion, needing no challenge for TOTP, skipped
+/// the decay rule the challenge request enforces.
+#[tokio::test]
+async fn the_sign_in_page_steps_up_no_further_than_its_sessions_decay_allows() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(Some(&seed)).await;
+    let (cookie, csrf, id) =
+        live_browser_session(&svc, profile, jiff::SignedDuration::from_hours(5)).await;
+
+    let refused = svc
+        .auth
+        .complete_step_up(from_sign_in_page(
+            totp_step_up(sid_authn::generate_current_totp(&seed)),
+            &cookie,
+            Some(&csrf),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    let session = session_named(&svc, &cookie)
+        .await
+        .expect("the cookie still names the session");
+    assert_eq!(session.id, id);
+    assert!(!session.amr.iter().any(|m| m == "otp"), "{:?}", session.amr);
 }

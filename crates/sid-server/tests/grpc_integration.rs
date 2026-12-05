@@ -9399,6 +9399,84 @@ async fn test_a_superseded_step_up_is_not_delivered_again() {
     );
 }
 
+/// A completion is judged by the session's decay as the challenge request
+/// is: at Medium decay (4-12h) only a phishing-resistant method steps up, so
+/// a valid TOTP code is refused and nothing is elevated; past it (12h+) no
+/// step-up is possible, only a full sign-in. Bug prevented: a 1-phase method
+/// needs no challenge, so calling CompleteStepUp directly bypassed the decay
+/// rule RequestStepUp enforces.
+#[tokio::test]
+async fn test_complete_step_up_is_judged_by_the_sessions_decay() {
+    use sid_core::models::session::Session;
+    use sid_core::models::{Credential, CredentialData, CredentialType};
+
+    for (hours, description) in [
+        (5, "phishing-resistant methods only"),
+        (13, "sign in again"),
+    ] {
+        let profile = test_profile();
+        let storage = MockStorage::new().with_profile(profile.clone());
+        let svc = TestServices::new(storage);
+        let mut session = Session::new(
+            profile.id,
+            None,
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        );
+        session.authenticated_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(hours);
+        let (bearer, session) =
+            common::issue_token_with_session(&svc.jwt, &profile, &["openid".to_string()], session);
+        svc.storage
+            .create_session(
+                &session,
+                AuditEntry::user(
+                    profile.id.to_string(),
+                    "session.test",
+                    session.id.to_string(),
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        let secret = b"JBSWY3DPEHPK3PXP";
+        let totp_cred = Credential::new(
+            profile.id,
+            CredentialType::Totp,
+            CredentialData::new(common::sealed_totp_seed(profile.id, secret).await),
+            None,
+        );
+        svc.storage
+            .create_credential(
+                &totp_cred,
+                AuditEntry::user(profile.id.to_string(), "credential.create", "test").into(),
+            )
+            .await
+            .unwrap();
+
+        let req = authed_request(
+            CompleteStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+                challenge_id: None,
+                proof: Some(complete_step_up_request::Proof::TotpCode(
+                    sid_authn::generate_current_totp(secret),
+                )),
+            },
+            &bearer,
+        );
+        let err = svc.auth.complete_step_up(req).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "{hours}h: {err:?}"
+        );
+        let details = tonic_types::StatusExt::get_error_details(&err);
+        let violation = &details.precondition_failure().unwrap().violations[0];
+        assert_eq!(violation.r#type, "SESSION_DECAY");
+        assert_eq!(violation.description, description);
+        let stored = svc.storage.get_session(session.id).await.unwrap().unwrap();
+        assert!(!stored.amr.iter().any(|m| m == "otp"), "{hours}h: elevated");
+    }
+}
+
 #[tokio::test]
 async fn test_complete_step_up_totp_wrong_code() {
     use sid_core::models::session::Session;

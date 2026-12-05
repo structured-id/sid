@@ -286,6 +286,27 @@ fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) 
     })
 }
 
+/// Whether a step-up by `method` is admitted at a session's `decay`: every
+/// method while fresh, a phishing-resistant passkey only at medium decay, and
+/// none past it, when only a full sign-in renews the session.
+fn decay_admits(decay: SessionDecayLevel, method: StepUpMethod) -> bool {
+    match decay {
+        SessionDecayLevel::Full | SessionDecayLevel::High => true,
+        SessionDecayLevel::Medium => method == StepUpMethod::Webauthn,
+        SessionDecayLevel::Low => false,
+    }
+}
+
+/// The name a refusal gives the session's `decay`.
+fn decay_name(decay: SessionDecayLevel) -> &'static str {
+    match decay {
+        SessionDecayLevel::Full => "full",
+        SessionDecayLevel::High => "high",
+        SessionDecayLevel::Medium => "medium",
+        SessionDecayLevel::Low => "low",
+    }
+}
+
 /// The key of the browser step-up the cookie whose secret hashes to
 /// `replaced` asked for: that cookie no longer names its session once the
 /// step-up commits, so it names the one step-up.
@@ -927,21 +948,15 @@ impl SecondFactors {
             .filter(|c| c.status.is_active())
             .collect();
         let has = |kind| enrolled.iter().any(|c| c.credential_type == kind);
-        // Medium decay: phishing-resistant only (passkeys); fresher: every
-        // enrolled method.
-        let phishing_resistant_only = decay >= SessionDecayLevel::Medium;
-        let mut allowed = Vec::new();
-        if has(CredentialType::WebAuthn) {
-            allowed.push(StepUpMethod::Webauthn);
-        }
-        if !phishing_resistant_only {
-            if has(CredentialType::Totp) {
-                allowed.push(StepUpMethod::Totp);
-            }
-            if has(CredentialType::Recovery) {
-                allowed.push(StepUpMethod::RecoveryCode);
-            }
-        }
+        let allowed: Vec<StepUpMethod> = [
+            (CredentialType::WebAuthn, StepUpMethod::Webauthn),
+            (CredentialType::Totp, StepUpMethod::Totp),
+            (CredentialType::Recovery, StepUpMethod::RecoveryCode),
+        ]
+        .into_iter()
+        .filter(|(kind, method)| has(*kind) && decay_admits(decay, *method))
+        .map(|(_, method)| method)
+        .collect();
         // The key method each enrolled passkey records; read only when a
         // requirement must be met. A record that does not decode is corrupt.
         let passkey_keys = match unmet {
@@ -995,12 +1010,7 @@ impl SecondFactors {
         let requested = StepUpMethod::try_from(method).unwrap_or(StepUpMethod::Unspecified);
         let session = self.step_up_session(sign_in, caller).await?;
         let (allowed, decay) = self.step_up_methods(sign_in, &session, None).await?;
-        let decay_level = match decay {
-            SessionDecayLevel::Full => "full",
-            SessionDecayLevel::High => "high",
-            SessionDecayLevel::Medium => "medium",
-            SessionDecayLevel::Low => "low",
-        };
+        let decay_level = decay_name(decay);
         let answer = |challenge_id, challenge, allowed_methods| StepUpChallenge {
             method,
             challenge_id,
@@ -1077,18 +1087,32 @@ impl SecondFactors {
         }
     }
 
-    /// Judge the step-up proof `request` carries for `profile_id`'s session
-    /// keyed `session_key` (its passkey challenges are that session's): the
+    /// Judge the step-up proof `request` carries for `session`, keyed
+    /// `session_key` (its passkey challenges are that session's): the
     /// methods it adds, the level it reaches and the recovery code it
-    /// spends with the commit that stores the elevation.
+    /// spends with the commit that stores the elevation. The method must be
+    /// one the session's decay admits, checked before any proof is judged or
+    /// spent, as the challenge request checks it: a one-phase method needs
+    /// no challenge, so the completion is where the rule holds.
     async fn judge_step_up(
         &self,
         sign_in: &SignIn,
         session_key: &str,
-        profile_id: ProfileId,
+        session: &Session,
         request: CompleteStepUpRequest,
     ) -> Result<(Vec<&'static str>, AuthLevel, Option<FactorSpend>), SecondFactorError> {
         let method = StepUpMethod::try_from(request.method).unwrap_or(StepUpMethod::Unspecified);
+        let decay = session.decay_level();
+        if decay > SessionDecayLevel::Medium {
+            return Err(SecondFactorError::SessionTooOld);
+        }
+        if method != StepUpMethod::Unspecified && !decay_admits(decay, method) {
+            return Err(SecondFactorError::MethodUnavailable(
+                method,
+                decay_name(decay),
+            ));
+        }
+        let profile_id = session.profile_id;
         let mut spend = None;
         let (amr_methods, target_level) = match method {
             StepUpMethod::Totp => {
@@ -1197,8 +1221,13 @@ impl SecondFactors {
         if let Some(committed) = self.step_up_redeliver(sign_in, claims).await? {
             return Ok(committed);
         }
+        let session = sign_in
+            .storage()
+            .get_session(session_id)
+            .await?
+            .ok_or(SecondFactorError::SessionEnded)?;
         let (amr_methods, target_level, spend) = self
-            .judge_step_up(sign_in, &claims.sid, profile_id, request)
+            .judge_step_up(sign_in, &claims.sid, &session, request)
             .await?;
 
         let (expected, elevated) = self
@@ -1310,7 +1339,7 @@ impl SecondFactors {
         let profile_id = session.profile_id;
         let session_id = session.id;
         let (amr_methods, target_level, spend) = self
-            .judge_step_up(sign_in, &session_id.to_string(), profile_id, request)
+            .judge_step_up(sign_in, &session_id.to_string(), &session, request)
             .await?;
         let (expected, mut elevated) = self
             .authenticated(sign_in, session_id, |active| {
