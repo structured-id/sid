@@ -59,4 +59,39 @@ impl InstanceSecretStore for CoordinodeBackend {
         })
         .await
     }
+
+    async fn replace_instance_secret(
+        &self,
+        secret: InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let (expected, sealed) = (expected.to_vec(), sealed.to_vec());
+        self.transaction(move |tx| {
+            let name = Value::String(secret.as_str().to_owned());
+            let rows = tx.run(
+                "MATCH (s:SidInstanceSecret) WHERE s.name = $name RETURN s.sealed AS sealed",
+                Params::default().with("name", name.clone()),
+            )?;
+            let stored = rows
+                .first()
+                .map(|row| get_bytes(row, "sealed"))
+                .transpose()?;
+            if stored.as_deref() != Some(expected.as_slice()) {
+                return Ok(Decision::Abandon(false));
+            }
+            // Concurrent replacements write the one node: all but one commit
+            // conflict and run again, finding the value that committed.
+            tx.run(
+                "MATCH (s:SidInstanceSecret) WHERE s.name = $name SET s.sealed = $sealed",
+                Params::default()
+                    .with("name", name)
+                    .with("sealed", Value::Binary(sealed.clone())),
+            )?;
+            finalize(tx, &format!("instance_secret:{secret}"), audit.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
 }

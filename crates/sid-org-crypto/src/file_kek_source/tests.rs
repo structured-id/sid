@@ -126,6 +126,26 @@ async fn malformed_mounts_are_refused() {
     ));
 }
 
+// A key file or selector whose read fails is refused, never replaced by
+// another version or a generated key. A directory in the file's place fails
+// every read, whatever the process's privileges, where file permissions do
+// not stop a privileged reader.
+#[tokio::test]
+async fn unreadable_mounts_are_refused() {
+    let dir = mounted(None, &[]);
+    std::fs::create_dir(dir.path().join("kek.1")).unwrap();
+    std::fs::create_dir(dir.path().join(VERSION_FILE)).unwrap();
+    let source = FileKekSource::new(dir.path());
+    assert!(matches!(
+        source.fetch_kek(1).await.unwrap_err(),
+        OrgCryptoError::KekUnavailable(_)
+    ));
+    assert!(matches!(
+        source.current_version().await.unwrap_err(),
+        OrgCryptoError::KekUnavailable(_)
+    ));
+}
+
 // A rotation adds the next version's file and then moves the selector: the
 // old version stays readable, the new one is current without a restart.
 #[tokio::test]

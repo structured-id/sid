@@ -75,19 +75,19 @@ impl KekCache {
             return Ok((cached.version, SecretBox::new(Box::new(cached.bytes))));
         }
 
+        // The version read selects the file read: a rotation between the two
+        // returns the old version with its own bytes, never another's.
         let version = self.source.current_version().await?;
         let secret = self.source.fetch_kek(version).await?;
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(secret.expose_secret());
         let expires_at = now + self.ttl;
         *guard = Some(CachedKek {
             version,
-            bytes,
+            bytes: *secret.expose_secret(),
             expires_at,
         });
         drop(guard);
         self.erase_at(expires_at);
-        Ok((version, SecretBox::new(Box::new(bytes))))
+        Ok((version, secret))
     }
 
     /// Fetch a specific KEK version (bypasses cache for non-current).

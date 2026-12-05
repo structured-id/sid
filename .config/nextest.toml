@@ -55,7 +55,7 @@ setup = "storage-database"
 [[profile.default.scripts]]
 filter = """
 binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_decisions)
-| binary_id(sid-server::account_integration_pg) | binary_id(sid-server::admitted_sign_in)
+| binary_id(sid-authn::installation_dek) | binary_id(sid-server::account_integration_pg) | binary_id(sid-server::admitted_sign_in)
 | binary_id(sid-server::upstream_sign_in) | binary_id(sid-server::enrollment_pg)
 | binary_id(sid-server::flow_action_pg) | binary_id(sid-server::magic_link_e2e)
 | binary_id(sid-server::operation_retry_transports) | binary_id(sid-server::otp_mail_pg)
