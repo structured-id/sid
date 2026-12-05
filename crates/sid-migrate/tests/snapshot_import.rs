@@ -256,6 +256,99 @@ async fn prove_restored_password(
     ))
 }
 
+/// A passkey the source installation registered signs in on a clean target
+/// after a transfer: same RP ID and origin, a new ceremony with a fresh
+/// challenge on the target, the same authenticator without registering
+/// again, and the sign-in resolves to the same local ProfileId through the
+/// transferred user-handle association. The authenticator's private key is
+/// never in the snapshot: only the public credential record and the handle
+/// travel. This is the storage boundary of a self-hosted move, not an HTTP
+/// sign-in or a SaaS-to-self-hosted (Portable) export.
+#[tokio::test]
+async fn a_passkey_signs_in_on_the_target_without_registering_again() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_authn::webauthn::{
+        DiscoverableAssertionResponse, RegistrationResponse, WebAuthnServer,
+    };
+    use sid_core::models::{Credential, CredentialType, WebAuthnUserHandle};
+    use sid_crypto::RustCryptoPrimitives;
+    use sid_keys::{KeyVersionParams, SoftwareKeyManager};
+    use std::sync::Arc;
+
+    const RP: &str = "sid.example.com";
+    const ORIGIN: &str = "https://sid.example.com";
+    let org = sid_core::models::Organization::implicit_community(RP);
+    let source = installation(&org).await;
+    let ctx = || AuditEntry::system("test", "passkey-transfer").into();
+    let profile = Profile::new(Some("passkey-transfer"));
+    source.create_profile(&profile, ctx()).await.unwrap();
+    let params = KeyVersionParams::new(1, vec![7; 32], "passkey-transfer-key");
+    source.insert_key_version(&params, ctx()).await.unwrap();
+    // The ceremony's own state is sealed under the installation's field keys;
+    // each side opens only its own ceremonies.
+    let server = |versions| {
+        let keys = SoftwareKeyManager::new(
+            secrecy::SecretBox::new(Box::new([9; 32])),
+            versions,
+            Arc::new(RustCryptoPrimitives::new()),
+        )
+        .unwrap();
+        WebAuthnServer::new(
+            RP,
+            &url::Url::parse(ORIGIN).unwrap(),
+            Arc::new(sid_plugin::InProcessCeremonyState::new()),
+            Arc::new(keys),
+        )
+        .unwrap()
+    };
+
+    let at_source = server(vec![params.clone()]);
+    let handle = source
+        .ensure_webauthn_user_handle(profile.id, RP, WebAuthnUserHandle(rand::random()), ctx())
+        .await
+        .unwrap();
+    let mut authenticator = SoftAuthenticator::new(ORIGIN, RP);
+    let start = at_source
+        .registration_start::<Credential>(handle, "passkey-transfer", &[])
+        .await
+        .unwrap();
+    let passkey = at_source
+        .registration_finish(
+            &RegistrationResponse::parse(&authenticator.register(&start.options)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let credential = Credential::new(profile.id, CredentialType::WebAuthn, passkey.data, None);
+    source.create_credential(&credential, ctx()).await.unwrap();
+
+    let snapshot = export(&source).await.unwrap();
+    let target = uninitialized().await;
+    import(&target, &snapshot).await.unwrap();
+
+    // A new process on the target: its own ceremony store, a new challenge.
+    let at_target = server(target.list_key_versions().await.unwrap());
+    let start = at_target.discoverable_authentication_start().await.unwrap();
+    let response =
+        DiscoverableAssertionResponse::parse(&authenticator.assert(&start.options)).unwrap();
+    let returned = response.user_handle();
+    let owner = target
+        .get_profile_by_webauthn_user_handle(RP, returned)
+        .await
+        .unwrap()
+        .expect("the transferred handle names its account");
+    assert_eq!(owner, profile.id, "the same local ProfileId");
+    let passkeys = target
+        .get_credentials_by_profile(owner, Some(CredentialType::WebAuthn))
+        .await
+        .unwrap();
+    let verified = at_target
+        .discoverable_authentication_finish(&response, returned, &passkeys)
+        .await
+        .expect("the source's authenticator signs in on the target");
+    assert_eq!(verified.credential, credential.id);
+    assert!(verified.user_verified);
+}
+
 /// RFC 9807 password files depend on the server setup, not only on the user's
 /// credential identifier. A transfer followed by restart must open the same
 /// password and enforce its proved history; generating a replacement setup
