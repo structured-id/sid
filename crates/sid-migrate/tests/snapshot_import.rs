@@ -607,6 +607,26 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
         vec!["OPAQUE server setup differs"]
     );
     assert!(!comparison.passed);
+    // The same holds for the installation key, compared as ordered bytes:
+    // two different ciphertext bytes swapped make a key that opens nothing,
+    // with every count and its public metadata unchanged.
+    let mut permuted = snapshot.clone();
+    let dek = permuted.installation_dek.as_mut().unwrap();
+    let last = dek.len() - 1;
+    // Within the tag and ciphertext at the end, never the format's prefix.
+    let swap = (last - 16..last)
+        .rev()
+        .find(|&i| dek[i] != dek[last])
+        .unwrap();
+    dek.swap(swap, last);
+    let swapped = uninitialized().await;
+    import(&swapped, &permuted).await.unwrap();
+    let comparison = verify(&source, &swapped).await.unwrap();
+    assert_eq!(
+        comparison.integrity_issues,
+        vec!["installation key differs"]
+    );
+    assert!(!comparison.passed);
     let restored = manager([9; 32], target.list_key_versions().await.unwrap());
     let setup = server_setup::load_or_create(&target, &restored, &PallasOpaque::new())
         .await

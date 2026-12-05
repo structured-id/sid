@@ -72,6 +72,12 @@ pub async fn verify(
             issues.push(format!("audit chain {chain} does not verify on target"));
         }
     }
+    // Key material is compared as ordered bytes: the generic comparison below
+    // takes a byte array for a multiset, which a permuted ciphertext passes.
+    let dek = sid_core::models::InstanceSecret::InstallationDek;
+    if source.get_instance_secret(dek).await? != target.get_instance_secret(dek).await? {
+        issues.push("installation key differs".into());
+    }
     let setup = sid_core::models::InstanceSecret::OpaqueServerSetup;
     if source.get_instance_secret(setup).await? != target.get_instance_secret(setup).await? {
         issues.push("OPAQUE server setup differs".into());
@@ -256,6 +262,7 @@ const COMPARED_APART: &[&str] = &[
     "oidc_issuers",
     "key_versions",
     "history_key_versions",
+    "installation_dek",
     "opaque_server_setup",
     "federation_site_key",
     "history_write_cutoff",

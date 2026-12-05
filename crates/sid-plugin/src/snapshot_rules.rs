@@ -10,8 +10,12 @@ pub trait SnapshotRules: Send + Sync {
     /// which the history evaluator keeps that owner's keys.
     fn history_owner_domain(&self, installation: OrgId, owner: ProfileId) -> [u8; 32];
 
-    /// The key version the sealed OPAQUE server setup `sealed` is sealed
-    /// under, read from its public metadata without opening it; or why it is
-    /// not a sealed setup.
-    fn opaque_setup_key_version(&self, sealed: &[u8]) -> Result<u32, String>;
+    /// The key version the sealed installation DEK `sealed` is sealed under,
+    /// read from its public metadata without opening it; or why it is not a
+    /// sealed installation DEK.
+    fn installation_dek_key_version(&self, sealed: &[u8]) -> Result<u32, String>;
+
+    /// Whether `sealed` has the form of an OPAQUE server setup sealed under
+    /// the installation DEK, without opening it; or why it has not.
+    fn check_opaque_setup(&self, sealed: &[u8]) -> Result<(), String>;
 }

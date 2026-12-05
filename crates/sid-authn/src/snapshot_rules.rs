@@ -15,13 +15,22 @@ impl SnapshotRules for AuthnSnapshotRules {
         crate::password_history::owner_domain(installation.as_bytes(), owner)
     }
 
-    fn opaque_setup_key_version(&self, sealed: &[u8]) -> Result<u32, String> {
-        let context = crate::instance_secret::context(InstanceSecret::OpaqueServerSetup);
+    fn installation_dek_key_version(&self, sealed: &[u8]) -> Result<u32, String> {
+        let context = crate::instance_secret::context(InstanceSecret::InstallationDek);
         let field = crate::sealed_secret::inspect(&context, sealed).map_err(|e| e.to_string())?;
-        if field.ciphertext.len() <= 16 {
-            return Err("the sealed setup has no encrypted payload".into());
+        // A 32-byte key and its 16-byte tag.
+        if field.ciphertext.len() != 32 + 16 {
+            return Err("the sealed installation key is not one 32-byte key".into());
         }
         Ok(field.key_version)
+    }
+
+    fn check_opaque_setup(&self, sealed: &[u8]) -> Result<(), String> {
+        // Its prefix, a nonce, the bound context and a tag at least.
+        if !crate::installation_dek::is_dek_sealed(sealed) || sealed.len() <= 8 + 12 + 16 {
+            return Err("not an OPAQUE setup sealed under the installation key".into());
+        }
+        Ok(())
     }
 }
 
