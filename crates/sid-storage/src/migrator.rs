@@ -209,6 +209,25 @@ async fn migrate(pool: &PgPool, schema: Option<&str>) -> SidResult<()> {
     Ok(())
 }
 
+/// Apply the engine's migrations into the existing schema `schema` on `conn`,
+/// inside the transaction the caller holds: names resolve in `schema` alone
+/// until that transaction ends (`SET LOCAL`), the migrations are recorded in
+/// the schema's own `_migrations`, and all of it commits or rolls back with
+/// the caller's transaction. No advisory lock is taken: the caller creates
+/// the schema and serializes that creation.
+pub async fn migrate_schema_in(conn: &mut sqlx::PgConnection, schema: &str) -> SidResult<()> {
+    validate_schema_name(schema)?;
+    // The validated identifier, quoted: it cannot end the statement.
+    sqlx::query(AssertSqlSafe(format!(
+        "SET LOCAL search_path TO \"{schema}\""
+    )))
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| SidError::Storage(format!("Failed to set search_path to '{schema}': {e}")))?;
+    apply_pending(conn).await?;
+    Ok(())
+}
+
 /// Resolve names on `conn` in `schema_name` only, returning the path it had.
 /// PostgreSQL still searches `pg_catalog`; `public` is not searched, so a
 /// table missing from the schema is never taken from it.

@@ -1754,6 +1754,88 @@ async fn test_migrations_land_in_their_schema_on_any_connection() {
     );
 }
 
+/// The engine's schema applied inside a host's transaction lands in the new
+/// schema with its migration record when the transaction commits, leaves
+/// nothing when it rolls back, and leaves the connection's path as it was.
+#[tokio::test]
+async fn test_the_engine_schema_applies_inside_a_host_transaction() {
+    use sqlx::Connection;
+
+    let shared = setup().await;
+    let mut conn = shared.pool().acquire().await.unwrap();
+    let path_before: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let table_in = |schema: &str| {
+        format!(
+            "SELECT to_regclass('\"{schema}\".profiles')::text, to_regclass('\"{schema}\"._migrations')::text"
+        )
+    };
+
+    let rolled_back = format!("in_tx_rb_{}", uuid::Uuid::now_v7().simple());
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{rolled_back}\""
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sid_storage::migrator::migrate_schema_in(&mut tx, &rolled_back)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let (profiles, record): (Option<String>, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(table_in(&rolled_back)))
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert!(
+        profiles.is_none() && record.is_none(),
+        "a rolled-back schema left tables"
+    );
+
+    let committed = format!("in_tx_ok_{}", uuid::Uuid::now_v7().simple());
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{committed}\""
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sid_storage::migrator::migrate_schema_in(&mut tx, &committed)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (profiles, record): (Option<String>, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(table_in(&committed)))
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    let path_after: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{committed}\" CASCADE"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        profiles.is_some(),
+        "no engine table in the committed schema"
+    );
+    assert!(
+        record.is_some(),
+        "no migration record in the committed schema"
+    );
+    assert_eq!(
+        path_after, path_before,
+        "the schema path outlived the transaction"
+    );
+}
+
 /// An installation in a migrated schema of its own on the shared database,
 /// for a scenario about installations sharing one database (shared-database
 /// mode): what one does in its schema must not reach another's. A scenario
