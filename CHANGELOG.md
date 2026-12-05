@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.74](https://github.com/structured-id/sid/compare/v0.2.73...v0.2.74) - 2026-12-05
+
+### Other
+
+- *(migrate)* sign in with a passkey after a transfer ([#953](https://github.com/structured-id/sid/pull/953))
+
 ## [0.2.73](https://github.com/structured-id/sid/compare/v0.2.72...v0.2.73) - 2026-12-05
 
 ### Added
