@@ -127,9 +127,14 @@ pub struct Snapshot {
     /// unwrapped epoch secret is included.
     pub key_versions: Vec<sid_keys::KeyVersionParams>,
 
-    /// Sealed OPAQUE server setup on which imported password files depend.
-    /// The independent master key is never included. None means the source
-    /// has not initialized OPAQUE; such a snapshot cannot contain OPAQUE files.
+    /// The installation DEK, sealed by the key manager under one of
+    /// `key_versions`. The key manager's own key is never included. A
+    /// snapshot carrying the OPAQUE setup carries it too.
+    pub installation_dek: Option<Vec<u8>>,
+
+    /// OPAQUE server setup sealed under the installation DEK, on which
+    /// imported password files depend. None means the source has not
+    /// initialized OPAQUE; such a snapshot cannot contain OPAQUE files.
     pub opaque_server_setup: Option<Vec<u8>>,
 
     /// The sealed key of the installation's federation site, which its held
@@ -497,6 +502,7 @@ impl Snapshot {
             organization_references: Vec::new(),
             projects: Vec::new(),
             key_versions: Vec::new(),
+            installation_dek: None,
             opaque_server_setup: None,
             federation_site_key: None,
             profiles: Vec::new(),
@@ -593,6 +599,7 @@ impl Snapshot {
             self.oidc_issuers.iter().map(|i| i.keys.len() as u64).sum(),
             self.organization_references.len() as u64,
             self.key_versions.len() as u64,
+            u64::from(self.installation_dek.is_some()),
             u64::from(self.opaque_server_setup.is_some()),
             u64::from(self.federation_site_key.is_some()),
             self.projects.len() as u64,

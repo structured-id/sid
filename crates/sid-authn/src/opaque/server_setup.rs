@@ -2,20 +2,24 @@
 //! The OPAQUE server setup every replica shares.
 //!
 //! The setup (OPRF seed and server keypair, RFC 9807 §6.3.2.2) is created by
-//! the first replica to start, sealed under the key manager and stored once.
+//! the first replica to start, sealed under the installation DEK (itself
+//! under the host's key manager, [`crate::installation_dek`]) and stored once.
 //! Every replica and every restart loads that same setup, so stored password
-//! records keep verifying wherever a login lands.
+//! records keep verifying wherever a login lands; rotating the key manager
+//! re-encrypts only the DEK.
 
 use std::collections::HashMap;
 
-use sid_core::models::InstanceSecret;
+use sid_core::models::{AuditEntry, InstanceSecret};
 use sid_keys::KeyManager;
 use sid_plugin::InstanceSecretStore;
 use sid_plugin::crypto::{CurveId, OpaqueError, OpaqueOperations, OpaqueSetupHandle};
-use zeroize::Zeroizing;
 
 use super::{OpaqueRouter, P256Opaque, P384Opaque, P521Opaque, PallasOpaque, RistrettoOpaque};
-use crate::instance_secret::{self, InstanceSecretError};
+use crate::installation_dek::{self, InstallationDekError};
+use crate::instance_secret;
+
+const SECRET: InstanceSecret = InstanceSecret::OpaqueServerSetup;
 
 /// Why the server setup could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -23,24 +27,42 @@ pub enum ServerSetupError {
     #[error("OPAQUE setup: {0}")]
     Opaque(#[from] OpaqueError),
     #[error("OPAQUE setup: {0}")]
-    Stored(#[from] InstanceSecretError<OpaqueError>),
+    Key(#[from] InstallationDekError),
+    #[error("OPAQUE setup storage: {0}")]
+    Storage(#[from] sid_core::Error),
+    #[error("OPAQUE setup missing right after it was stored")]
+    Missing,
 }
 
 /// The stored server setup for `primary`, created and stored first when this
-/// is the instance's first start.
+/// is the instance's first start. A stored setup whose key is unavailable is
+/// an error, never replaced: every stored password depends on it.
 pub async fn load_or_create(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,
     primary: &dyn OpaqueOperations,
 ) -> Result<OpaqueSetupHandle, ServerSetupError> {
-    let stored =
-        instance_secret::load_or_create(storage, keys, InstanceSecret::OpaqueServerSetup, || {
-            primary
-                .create_setup(None)
-                .map(|fresh| Zeroizing::new(fresh.0))
-        })
-        .await?;
-    Ok(primary.setup_from_bytes(&stored)?)
+    let dek = installation_dek::open(storage, keys).await?;
+    let context = instance_secret::context(SECRET);
+    if storage.get_instance_secret(SECRET).await?.is_none() {
+        let fresh = zeroize::Zeroizing::new(primary.create_setup(None)?.0);
+        let sealed = installation_dek::seal(&dek, &context, &fresh)?;
+        // Replicas starting together race here: the first insert is kept and
+        // every one of them opens that one below.
+        storage
+            .insert_instance_secret(
+                SECRET,
+                &sealed,
+                AuditEntry::system("crypto.instance_secret_created", SECRET.as_str()).into(),
+            )
+            .await?;
+    }
+    let stored = storage
+        .get_instance_secret(SECRET)
+        .await?
+        .ok_or(ServerSetupError::Missing)?;
+    let setup = installation_dek::unseal(&dek, &context, &stored)?;
+    Ok(primary.setup_from_bytes(&setup)?)
 }
 
 /// The router a deployment signs in with over `storage`: new passwords on

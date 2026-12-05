@@ -18,6 +18,26 @@ pub(crate) fn foreign_key_manager() -> Arc<dyn KeyManager> {
     key_manager_over([4u8; 32])
 }
 
+/// A key manager over `master` holding `versions`, the highest current: one
+/// installation before and after a rotation of its key manager.
+pub(crate) fn key_manager_with(master: [u8; 32], versions: &[u32]) -> Arc<dyn KeyManager> {
+    let params = versions
+        .iter()
+        .map(|&v| {
+            let salt = vec![u8::try_from(v).expect("test versions fit a byte"); 16];
+            KeyVersionParams::new(v, salt, format!("key-v{v}"))
+        })
+        .collect();
+    Arc::new(
+        SoftwareKeyManager::new(
+            SecretBox::new(Box::new(master)),
+            params,
+            Arc::new(RustCryptoPrimitives::new()),
+        )
+        .expect("test key manager"),
+    )
+}
+
 /// An installation over in-memory SQLite with its organization's issuer,
 /// and the registry that signs as it.
 pub(crate) async fn installation_issuer()

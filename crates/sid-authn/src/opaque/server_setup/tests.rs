@@ -38,9 +38,10 @@ async fn concurrent_starts_agree_on_one_setup() {
     assert_eq!(a.unwrap().0, b.unwrap().0);
 }
 
-/// The database holds the setup only sealed: a dump alone does not yield it.
+/// The database holds the setup only under the installation key, which the
+/// key manager seals: a dump alone yields neither.
 #[tokio::test]
-async fn setup_is_stored_sealed() {
+async fn setup_is_stored_under_the_installation_key() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
     let setup = load_or_create(&storage, keys.as_ref(), &pallas)
         .await
@@ -50,18 +51,25 @@ async fn setup_is_stored_sealed() {
         .await
         .unwrap()
         .unwrap();
-    assert!(sealed_secret::is_sealed(&stored));
+    assert!(crate::installation_dek::is_dek_sealed(&stored));
     assert!(!stored.windows(setup.0.len()).any(|w| w == setup.0));
+    let dek = storage
+        .get_instance_secret(InstanceSecret::InstallationDek)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sealed_secret::is_sealed(&dek));
 }
 
-/// A sealed value bound to another record is refused rather than used as the
-/// setup, and nothing replaces it.
+/// A value sealed under the installation key for another record is refused
+/// rather than used as the setup, and nothing replaces it.
 #[tokio::test]
 async fn value_sealed_for_another_record_is_refused() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
-    let foreign = sealed_secret::seal(keys.as_ref(), "totp:someone", &[7u8; 64])
+    let dek = crate::installation_dek::open(&storage, keys.as_ref())
         .await
         .unwrap();
+    let foreign = crate::installation_dek::seal(&dek, "totp:someone", &[7u8; 64]).unwrap();
     storage
         .insert_instance_secret(
             InstanceSecret::OpaqueServerSetup,
@@ -77,10 +85,113 @@ async fn value_sealed_for_another_record_is_refused() {
 
     assert!(matches!(
         err,
-        ServerSetupError::Stored(InstanceSecretError::Sealed(
+        ServerSetupError::Key(crate::installation_dek::InstallationDekError::Sealed(
             SealedSecretError::ContextMismatch
         ))
     ));
+    assert_eq!(
+        storage
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
+        Some(foreign)
+    );
+}
+
+/// A password registered before the key manager is rotated signs in after
+/// it, with the old version still held and once only the new one is: the
+/// rotation re-encrypts the installation key, never the setup.
+#[tokio::test]
+async fn a_password_signs_in_across_a_key_rotation() {
+    use crate::test_support::key_manager_with;
+    let storage = storage().await;
+    let before = router(&storage, key_manager_with([3; 32], &[1]).as_ref())
+        .await
+        .unwrap();
+    let stored = register(&before, b"credential-1", b"correct horse");
+    let setup_before = storage
+        .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+        .await
+        .unwrap();
+
+    let rotated = router(&storage, key_manager_with([3; 32], &[1, 2]).as_ref())
+        .await
+        .unwrap();
+    sign_in(&rotated, &stored, b"credential-1", b"correct horse");
+    let only_new = router(&storage, key_manager_with([3; 32], &[2]).as_ref())
+        .await
+        .unwrap();
+    sign_in(&only_new, &stored, b"credential-1", b"correct horse");
+
+    assert_eq!(
+        storage
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
+        setup_before
+    );
+}
+
+/// `password` registered for `identifier` through `router`.
+fn register(
+    router: &OpaqueRouter,
+    identifier: &[u8],
+    password: &[u8],
+) -> sid_plugin::crypto::StoredCredential {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    use sid_opaque_ke::{
+        ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
+    };
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+    let mut rng = UnwrapErr(SysRng);
+    let client = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, _) = router
+        .registration_start(&client.message.serialize(), identifier)
+        .unwrap();
+    let upload = client
+        .state
+        .finish(
+            &mut rng,
+            password,
+            RegistrationResponse::deserialize(&response).unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    router
+        .registration_finish(&upload.message.serialize())
+        .unwrap()
+}
+
+/// A sign-in with `password` against `stored` through `router`, which must
+/// succeed.
+fn sign_in(
+    router: &OpaqueRouter,
+    stored: &sid_plugin::crypto::StoredCredential,
+    identifier: &[u8],
+    password: &[u8],
+) {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+    let mut rng = UnwrapErr(SysRng);
+    let client = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, state) = router
+        .login_start(stored, &client.message.serialize(), identifier, &[])
+        .unwrap();
+    let finish = client
+        .state
+        .finish(
+            &mut rng,
+            password,
+            CredentialResponse::deserialize(&response).unwrap(),
+            ClientLoginFinishParameters::default(),
+        )
+        .unwrap();
+    router
+        .login_finish(&state, &finish.message.serialize(), &[])
+        .unwrap();
 }
 
 /// The deployment's router registers new passwords on Pallas and verifies
@@ -173,8 +284,5 @@ async fn different_master_secret_fails_to_start() {
         .await
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        ServerSetupError::Stored(InstanceSecretError::Sealed(_))
-    ));
+    assert!(matches!(err, ServerSetupError::Key(_)));
 }

@@ -1,160 +1,202 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The installation data key across a change of the external key-encryption
-//! key, on both SQL stores: rotation keeps the same data key, so what it
-//! protected still opens; a backup taken before the rotation restores with
-//! the independently preserved old key version; a version the key source no
-//! longer has is an error, never a new data key; concurrent replicas commit
-//! one rewrap and never mislabel ciphertext with another version.
+//! The installation data key under the host's key manager, on both SQL
+//! stores: a rotation of the key manager keeps the same data key, so the
+//! OPAQUE setup it protects still opens and a password registered before the
+//! rotation signs in after it; a backup restored with the retained key
+//! version opens the same setup; a version the key manager no longer has is
+//! an error, never a new data key; concurrent replicas commit one rewrap.
 
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
-use secrecy::ExposeSecret;
-use sid_authn::installation_dek::{self, InstallationDekError, Rewrap};
-use sid_core::models::InstanceSecret;
-use sid_org_crypto::OrgCryptoError;
-use sid_org_crypto::envelope;
-use sid_org_crypto::file_kek_source::{FileKekSource, VERSION_FILE};
-use sid_org_crypto::kek_cache::KekCache;
+use secrecy::{ExposeSecret, SecretBox};
+use sid_authn::installation_dek::{self, Rewrap};
+use sid_authn::opaque::server_setup;
+use sid_core::models::{AuditEntry, InstanceSecret};
+use sid_keys::{KeyManager, KeyVersionParams, SoftwareKeyManager};
 use sid_plugin::InstanceSecretStore;
+use sid_plugin::crypto::StoredCredential;
 use sid_storage::sqlite::SqliteBackend;
 use sid_storage::testing::IsolatedPostgres;
 
-/// The mounted KEK directory of an installation: every retained version's
-/// file and the selector naming the current one.
-struct Mount(tempfile::TempDir);
+/// The installation's master secret, held by the host outside the database.
+const MASTER: [u8; 32] = [0x11; 32];
 
-impl Mount {
-    fn new() -> Self {
-        let mount = Self(tempfile::tempdir().unwrap());
-        mount.add(1, 0x11);
-        mount.select(1);
-        mount
-    }
-
-    fn add(&self, version: u32, byte: u8) {
-        std::fs::write(self.0.path().join(format!("kek.{version}")), [byte; 32]).unwrap();
-    }
-
-    fn select(&self, version: u32) {
-        std::fs::write(self.0.path().join(VERSION_FILE), version.to_string()).unwrap();
-    }
-
-    fn remove(&self, version: u32) {
-        std::fs::remove_file(self.0.path().join(format!("kek.{version}"))).unwrap();
-    }
-
-    fn path(&self) -> &Path {
-        self.0.path()
-    }
-
-    /// A replica's view of the mount: a cache of its own, as each process
-    /// holds one, so no test sees another replica's cached KEK.
-    fn replica(&self) -> KekCache {
-        KekCache::new(
-            Arc::new(FileKekSource::new(self.path())),
-            Duration::from_secs(900),
+/// The host's key manager holding `versions` of its key, the highest current:
+/// one replica's view before or after a rotation.
+fn keys(versions: &[u32]) -> Arc<dyn KeyManager> {
+    let params = versions
+        .iter()
+        .map(|&v| KeyVersionParams::new(v, vec![u8::try_from(v).unwrap(); 16], format!("key-v{v}")))
+        .collect();
+    Arc::new(
+        SoftwareKeyManager::new(
+            SecretBox::new(Box::new(MASTER)),
+            params,
+            Arc::new(sid_crypto::RustCryptoPrimitives::new()),
         )
-    }
+        .unwrap(),
+    )
 }
 
-/// The KEK version the stored DEK names.
+/// The key version the stored data key names.
 async fn stored_version(store: &dyn InstanceSecretStore) -> u32 {
     let stored = store
         .get_instance_secret(InstanceSecret::InstallationDek)
         .await
         .unwrap()
         .expect("the installation key is stored");
-    u32::from_be_bytes(stored[..4].try_into().unwrap())
+    let body = stored.strip_prefix(b"\0sidkm1\0".as_slice()).unwrap();
+    sid_keys::EncryptedField::from_bytes(body)
+        .unwrap()
+        .key_version
 }
 
-/// A KEK rotation keeps the data key: what it wrapped before opens after the
-/// rewrap, the store names the new version, and the old version is no longer
-/// needed by the live row.
-async fn rotation_keeps_the_data_key(store: &dyn InstanceSecretStore) {
-    let mount = Mount::new();
-    let dek = installation_dek::open(store, &mount.replica())
+/// `password` registered for `identifier` through the installation's router.
+async fn register(
+    store: &dyn InstanceSecretStore,
+    keys: &dyn KeyManager,
+    identifier: &[u8],
+    password: &[u8],
+) -> StoredCredential {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    use sid_opaque_ke::{
+        ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
+    };
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+    let router = server_setup::router(store, keys).await.unwrap();
+    let mut rng = UnwrapErr(SysRng);
+    let client = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, _) = router
+        .registration_start(&client.message.serialize(), identifier)
+        .unwrap();
+    let upload = client
+        .state
+        .finish(
+            &mut rng,
+            password,
+            RegistrationResponse::deserialize(&response).unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    router
+        .registration_finish(&upload.message.serialize())
+        .unwrap()
+}
+
+/// A sign-in with `password` against `stored` through the installation's
+/// router; whether it succeeded.
+async fn signs_in(
+    store: &dyn InstanceSecretStore,
+    keys: &dyn KeyManager,
+    stored: &StoredCredential,
+    identifier: &[u8],
+    password: &[u8],
+) -> bool {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+    let Ok(router) = server_setup::router(store, keys).await else {
+        return false;
+    };
+    let mut rng = UnwrapErr(SysRng);
+    let client = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, state) = router
+        .login_start(stored, &client.message.serialize(), identifier, &[])
+        .unwrap();
+    let Ok(finish) = client.state.finish(
+        &mut rng,
+        password,
+        CredentialResponse::deserialize(&response).unwrap(),
+        ClientLoginFinishParameters::default(),
+    ) else {
+        return false;
+    };
+    router
+        .login_finish(&state, &finish.message.serialize(), &[])
+        .is_ok()
+}
+
+/// A rotation of the key manager keeps the data key and the setup: a password
+/// registered before signs in after the rewrap, also once only the new
+/// version is held, and the setup row is never rewritten.
+async fn a_rotation_keeps_passwords_signing_in(store: &dyn InstanceSecretStore) {
+    let stored = register(store, keys(&[1]).as_ref(), b"alice", b"correct horse").await;
+    let setup = store
+        .get_instance_secret(InstanceSecret::OpaqueServerSetup)
         .await
         .unwrap();
-    let protected = envelope::wrap(dek.expose_secret(), b"protected state").unwrap();
     assert_eq!(stored_version(store).await, 1);
 
-    // Deployment stages version 2 on every replica, then promotes it.
-    mount.add(2, 0x22);
-    mount.select(2);
-    let replica = mount.replica();
     assert_eq!(
-        installation_dek::rewrap(store, &replica).await.unwrap(),
+        installation_dek::rewrap(store, keys(&[1, 2]).as_ref())
+            .await
+            .unwrap(),
         Rewrap::Rewrapped { from: 1, to: 2 }
     );
     assert_eq!(stored_version(store).await, 2);
-    assert_eq!(
-        installation_dek::rewrap(store, &replica).await.unwrap(),
-        Rewrap::Current(2)
-    );
-
-    // The rewrapped row no longer needs version 1.
-    mount.remove(1);
-    let after = installation_dek::open(store, &mount.replica())
+    assert!(
+        signs_in(
+            store,
+            keys(&[2]).as_ref(),
+            &stored,
+            b"alice",
+            b"correct horse"
+        )
         .await
-        .unwrap();
-    assert_eq!(after.expose_secret(), dek.expose_secret());
+    );
+    assert!(
+        !signs_in(
+            store,
+            keys(&[2]).as_ref(),
+            &stored,
+            b"alice",
+            b"wrong horse"
+        )
+        .await
+    );
     assert_eq!(
-        envelope::unwrap(after.expose_secret(), &protected)
-            .unwrap()
-            .expose_secret()
-            .as_slice(),
-        b"protected state"
+        store
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
+        setup,
+        "the setup is never re-encrypted"
     );
 }
 
-/// Opening a DEK wrapped under an older version rewraps it forward on the
-/// way; a replica whose selector still names the older version (stale cache,
-/// rolled-back selector) opens the newer wrap and leaves it as it is.
-async fn opening_rewraps_forward_only(store: &dyn InstanceSecretStore) {
-    let mount = Mount::new();
-    let dek = installation_dek::open(store, &mount.replica())
+/// A replica whose key manager is behind the rotation opens the newer key and
+/// leaves it as it is: never rewrapped backward.
+async fn a_rewrap_moves_only_forward(store: &dyn InstanceSecretStore) {
+    let dek = installation_dek::open(store, keys(&[1, 2]).as_ref())
         .await
         .unwrap();
-    let old_replica = mount.replica();
-    // The old replica caches version 1 as current before the promotion.
-    installation_dek::open(store, &old_replica).await.unwrap();
-
-    mount.add(2, 0x22);
-    mount.select(2);
-    let opened = installation_dek::open(store, &mount.replica())
+    assert_eq!(stored_version(store).await, 2);
+    // Version 1 is retained on that replica, version 2 is unknown to it: it
+    // cannot open the key, and writes nothing.
+    assert!(
+        installation_dek::open(store, keys(&[1]).as_ref())
+            .await
+            .is_err()
+    );
+    assert_eq!(stored_version(store).await, 2);
+    let again = installation_dek::open(store, keys(&[1, 2]).as_ref())
         .await
         .unwrap();
-    assert_eq!(opened.expose_secret(), dek.expose_secret());
-    assert_eq!(
-        stored_version(store).await,
-        2,
-        "opened and rewrapped forward"
-    );
-
-    let stale = installation_dek::open(store, &old_replica).await.unwrap();
-    assert_eq!(stale.expose_secret(), dek.expose_secret());
-    assert_eq!(
-        installation_dek::rewrap(store, &old_replica).await.unwrap(),
-        Rewrap::Current(1)
-    );
-    assert_eq!(stored_version(store).await, 2, "never rewrapped backward");
+    assert_eq!(again.expose_secret(), dek.expose_secret());
 }
 
 /// Replicas rewrapping at once from the value they read: one commits, the
-/// other changes nothing, and the stored value is a complete pair.
+/// other changes nothing, and the stored value is complete.
 async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
-    let mount = Mount::new();
-    let dek = installation_dek::open(store, &mount.replica())
+    let dek = installation_dek::open(store, keys(&[1]).as_ref())
         .await
         .unwrap();
-    mount.add(2, 0x22);
-    mount.select(2);
-    let (a, b) = (mount.replica(), mount.replica());
+    let (a, b) = (keys(&[1, 2]), keys(&[1, 2]));
     let (a, b) = tokio::join!(
-        installation_dek::rewrap(store, &a),
-        installation_dek::rewrap(store, &b),
+        installation_dek::rewrap(store, a.as_ref()),
+        installation_dek::rewrap(store, b.as_ref()),
     );
     let outcomes = [a.unwrap(), b.unwrap()];
     let rewrapped = outcomes
@@ -169,114 +211,110 @@ async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
         )),
         "{outcomes:?}"
     );
-    assert_eq!(stored_version(store).await, 2);
-    mount.remove(1);
-    let after = installation_dek::open(store, &mount.replica())
+    let after = installation_dek::open(store, keys(&[2]).as_ref())
         .await
         .unwrap();
     assert_eq!(after.expose_secret(), dek.expose_secret());
 }
 
-/// Replicas starting together on a new installation create one data key.
+/// Replicas starting together on a new installation create one data key and
+/// one setup: a password registered through one signs in through the other.
 async fn concurrent_first_starts_agree(store: &dyn InstanceSecretStore) {
-    let mount = Mount::new();
-    let (a, b) = (mount.replica(), mount.replica());
-    let (a, b) = tokio::join!(
-        installation_dek::open(store, &a),
-        installation_dek::open(store, &b)
+    let (a, b) = (keys(&[1]), keys(&[1]));
+    let (ra, rb) = tokio::join!(
+        server_setup::router(store, a.as_ref()),
+        server_setup::router(store, b.as_ref())
     );
-    assert_eq!(a.unwrap().expose_secret(), b.unwrap().expose_secret());
+    ra.unwrap();
+    rb.unwrap();
+    let stored = register(store, a.as_ref(), b"bob", b"battery staple").await;
+    assert!(signs_in(store, b.as_ref(), &stored, b"bob", b"battery staple").await);
 }
 
-/// A DEK wrapped under a version the key source no longer has is an error
-/// naming the key source, and nothing is replaced: restoring that version
-/// opens the same key again.
+/// A data key under a version the key manager no longer has is an error, and
+/// nothing is replaced: restoring that version opens the same setup again.
 async fn a_missing_version_is_an_error_never_a_new_key(store: &dyn InstanceSecretStore) {
-    let mount = Mount::new();
-    let dek = installation_dek::open(store, &mount.replica())
-        .await
-        .unwrap();
-    let before = store
-        .get_instance_secret(InstanceSecret::InstallationDek)
-        .await
-        .unwrap();
-
-    mount.add(2, 0x22);
-    mount.select(2);
-    mount.remove(1);
-    let err = installation_dek::open(store, &mount.replica())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            InstallationDekError::Kek(OrgCryptoError::KekUnavailable(_))
-        ),
-        "{err:?}"
-    );
-    assert_eq!(
+    let stored = register(store, keys(&[1]).as_ref(), b"carol", b"tr0ub4dor").await;
+    let before = (
         store
             .get_instance_secret(InstanceSecret::InstallationDek)
             .await
             .unwrap(),
-        before,
-        "the stored key is untouched"
+        store
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
     );
-
-    // The independently preserved version restored into the source.
-    mount.add(1, 0x11);
-    let restored = installation_dek::open(store, &mount.replica())
+    assert!(
+        server_setup::router(store, keys(&[2]).as_ref())
+            .await
+            .is_err()
+    );
+    let after = (
+        store
+            .get_instance_secret(InstanceSecret::InstallationDek)
+            .await
+            .unwrap(),
+        store
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(after, before, "neither key nor setup is replaced");
+    // The independently preserved version is back with the host.
+    assert!(
+        signs_in(
+            store,
+            keys(&[1, 2]).as_ref(),
+            &stored,
+            b"carol",
+            b"tr0ub4dor"
+        )
         .await
-        .unwrap();
-    assert_eq!(restored.expose_secret(), dek.expose_secret());
+    );
 }
 
-/// A backup taken before a rotation, restored into an empty installation,
-/// opens with the retained old version and keeps opening what the key
-/// protected; the restored row is then rewrapped forward like any other.
+/// A backup taken before a rotation, restored into an empty installation with
+/// the retained old version, opens the same setup: the password registered
+/// before signs in, and the restored key is rewrapped forward on the way.
 async fn a_pre_rotation_backup_restores(
     source: &dyn InstanceSecretStore,
     restored: &dyn InstanceSecretStore,
 ) {
-    let mount = Mount::new();
-    let dek = installation_dek::open(source, &mount.replica())
-        .await
-        .unwrap();
-    let protected = envelope::wrap(dek.expose_secret(), b"protected state").unwrap();
-    let backup = source
-        .get_instance_secret(InstanceSecret::InstallationDek)
-        .await
-        .unwrap()
-        .unwrap();
-
-    mount.add(2, 0x22);
-    mount.select(2);
-    installation_dek::rewrap(source, &mount.replica())
+    let stored = register(source, keys(&[1]).as_ref(), b"dave", b"hunter22").await;
+    let mut backup = Vec::new();
+    for kind in [
+        InstanceSecret::InstallationDek,
+        InstanceSecret::OpaqueServerSetup,
+    ] {
+        backup.push((
+            kind,
+            source.get_instance_secret(kind).await.unwrap().unwrap(),
+        ));
+    }
+    installation_dek::rewrap(source, keys(&[1, 2]).as_ref())
         .await
         .unwrap();
 
     // The database is lost; the backup is restored as stored.
-    assert!(
-        restored
-            .insert_instance_secret(
-                InstanceSecret::InstallationDek,
-                &backup,
-                sid_core::models::AuditEntry::system("test", "restore").into(),
-            )
-            .await
-            .unwrap()
-    );
+    for (kind, value) in &backup {
+        assert!(
+            restored
+                .insert_instance_secret(*kind, value, AuditEntry::system("test", "restore").into())
+                .await
+                .unwrap()
+        );
+    }
     assert_eq!(stored_version(restored).await, 1);
-    let opened = installation_dek::open(restored, &mount.replica())
+    assert!(
+        signs_in(
+            restored,
+            keys(&[1, 2]).as_ref(),
+            &stored,
+            b"dave",
+            b"hunter22"
+        )
         .await
-        .unwrap();
-    assert_eq!(opened.expose_secret(), dek.expose_secret());
-    assert_eq!(
-        envelope::unwrap(opened.expose_secret(), &protected)
-            .unwrap()
-            .expose_secret()
-            .as_slice(),
-        b"protected state"
     );
     assert_eq!(
         stored_version(restored).await,
@@ -285,23 +323,29 @@ async fn a_pre_rotation_backup_restores(
     );
 }
 
-/// A stored value of the wrong form is refused, not replaced.
+/// A stored key of the wrong form is refused, not replaced.
 async fn a_malformed_row_is_refused(store: &dyn InstanceSecretStore) {
-    let mount = Mount::new();
     store
         .insert_instance_secret(
             InstanceSecret::InstallationDek,
             b"short",
-            sid_core::models::AuditEntry::system("test", "malformed").into(),
+            AuditEntry::system("test", "malformed").into(),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        installation_dek::open(store, &mount.replica())
+    assert!(
+        installation_dek::open(store, keys(&[1]).as_ref())
             .await
-            .unwrap_err(),
-        InstallationDekError::Malformed(5)
-    ));
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_instance_secret(InstanceSecret::InstallationDek)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"short".as_slice())
+    );
 }
 
 /// One SQLite installation in a file of its own.
@@ -353,8 +397,8 @@ macro_rules! on_both_stores {
 }
 
 on_both_stores!(
-    rotation_keeps_the_data_key,
-    opening_rewraps_forward_only,
+    a_rotation_keeps_passwords_signing_in,
+    a_rewrap_moves_only_forward,
     concurrent_rewraps_commit_once,
     concurrent_first_starts_agree,
     a_missing_version_is_an_error_never_a_new_key,

@@ -151,6 +151,15 @@ fn validate_identity(snapshot: &Snapshot) -> Result<()> {
 
 /// Validate public setup metadata without reading the independently held key.
 fn validate_opaque_setup(snapshot: &Snapshot, rules: &dyn SnapshotRules) -> Result<()> {
+    if let Some(dek) = &snapshot.installation_dek {
+        let version = rules
+            .installation_dek_key_version(dek)
+            .map_err(|e| invalid(format!("sealed installation key: {e}")))?;
+        ensure(
+            snapshot.key_versions.iter().any(|v| v.version == version),
+            "snapshot omits the installation key's key derivation version",
+        )?;
+    }
     let Some(setup) = &snapshot.opaque_server_setup else {
         return ensure(
             !snapshot
@@ -164,12 +173,12 @@ fn validate_opaque_setup(snapshot: &Snapshot, rules: &dyn SnapshotRules) -> Resu
         setup.len() <= MAX_OPAQUE_SETUP,
         "sealed OPAQUE setup is oversized",
     )?;
-    let version = rules
-        .opaque_setup_key_version(setup)
+    rules
+        .check_opaque_setup(setup)
         .map_err(|e| invalid(format!("sealed OPAQUE setup: {e}")))?;
     ensure(
-        snapshot.key_versions.iter().any(|v| v.version == version),
-        "snapshot omits the OPAQUE setup's key derivation version",
+        snapshot.installation_dek.is_some(),
+        "snapshot carries the OPAQUE setup without its installation key",
     )
 }
 
@@ -372,7 +381,12 @@ pub async fn import(
         }
     }
     let setup_kind = sid_core::models::InstanceSecret::OpaqueServerSetup;
+    let dek_kind = sid_core::models::InstanceSecret::InstallationDek;
     let target = |what: &str| SnapshotError::Target(what.to_owned());
+    let current_dek = backend.get_instance_secret(dek_kind).await?;
+    if current_dek.is_some() && current_dek != snapshot.installation_dek {
+        return Err(target("target installation key conflicts with snapshot"));
+    }
     let current_setup = backend.get_instance_secret(setup_kind).await?;
     if current_setup.is_some() && current_setup != snapshot.opaque_server_setup {
         return Err(target("target OPAQUE setup conflicts with snapshot"));
@@ -626,8 +640,21 @@ pub async fn import(
         }
     }
 
-    // The setup precedes credentials and is insert-only. Recheck the stored
-    // value after insertion: a concurrent initializer must never replace it.
+    // The installation key precedes the setup it seals, the setup precedes
+    // credentials; both are insert-only. Recheck each stored value after
+    // insertion: a concurrent initializer must never replace it.
+    if let Some(dek) = &snapshot.installation_dek {
+        backend
+            .insert_instance_secret(
+                dek_kind,
+                dek,
+                audit("import_installation_key", "installation_dek"),
+            )
+            .await?;
+        if backend.get_instance_secret(dek_kind).await?.as_ref() != Some(dek) {
+            return Err(target("target installation key changed during import"));
+        }
+    }
     if let Some(setup) = &snapshot.opaque_server_setup {
         backend
             .insert_instance_secret(

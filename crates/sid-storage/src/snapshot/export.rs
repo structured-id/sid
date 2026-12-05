@@ -48,6 +48,11 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
     snapshot.history_key_write_cutoff = keys.write_cutoff().await?;
     // Fences keep refusing what they refused; the trail is its record.
     snapshot.history_key_records = keys.export_key_records().await?;
+    // Sealed by the key manager, whose key is never included; the setup is
+    // sealed under it.
+    snapshot.installation_dek = backend
+        .get_instance_secret(sid_core::models::InstanceSecret::InstallationDek)
+        .await?;
     snapshot.opaque_server_setup = backend
         .get_instance_secret(sid_core::models::InstanceSecret::OpaqueServerSetup)
         .await?;
