@@ -536,6 +536,7 @@ where
             "credential.passkey_used",
             credential.id.0.to_string(),
         ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn)
     };
     let (recorded, data) = match &verified.updated_data {
         Some(updated) => (

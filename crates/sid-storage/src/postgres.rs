@@ -501,8 +501,12 @@ impl PostgresBackend {
             .await
             .map_err(|e| SidError::Storage(format!("Audit log failed: {}", e)))?;
         work::insert_owed_work_in_tx(tx, &ctx.work).await?;
-        // Every lock this finalization takes is held now: a sign-in that
-        // ended while one of them was awaited authorizes nothing.
+        // The last lock, so a transition waits only for commits that take no
+        // further lock: a change under a maintenance level commits nothing.
+        Self::check_maintenance_in_tx(tx, ctx.purpose).await?;
+        // Every lock this finalization takes is held now, the barrier's
+        // included: a sign-in that ended while one of them was awaited
+        // authorizes nothing. A clock read, so no lock follows the barrier.
         if let Some(until) = session_until {
             Self::session_fence_holds(until)?;
         }
@@ -3492,18 +3496,26 @@ impl StorageBackend for PostgresBackend {
         row.map(|r| r.into_domain()).transpose()
     }
 
-    async fn expire_principal_verifications(&self) -> SidResult<i64> {
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> SidResult<i64> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("Expire failed: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
         // The proof lapses; the assignment and its revision stay.
-        let result = sqlx::query(
+        let expired = sqlx::query(
             "UPDATE principals SET verified = false, updated_at = NOW()
              WHERE verified = true
                AND verification_expires IS NOT NULL
                AND verification_expires < NOW()",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| SidError::Storage(format!("Expire failed: {}", e)))?;
-        Ok(result.rows_affected() as i64)
+        .map_err(storage)?
+        .rows_affected();
+        if expired == 0 {
+            return Ok(0);
+        }
+        Self::audit_in_tx(&mut tx, "principals:expiry", ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        i64::try_from(expired).map_err(|e| SidError::Storage(e.to_string()))
     }
 
     async fn reconcile_email_key(
@@ -4804,6 +4816,20 @@ impl StorageBackend for PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.set_web_settings_impl(settings, expected, end_browser, ctx)
+            .await
+    }
+
+    async fn maintenance_state(&self) -> SidResult<sid_core::models::MaintenanceState> {
+        self.maintenance_state_impl().await
+    }
+
+    async fn set_maintenance_state(
+        &self,
+        level: sid_core::models::MaintenanceLevel,
+        expected_revision: u64,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::MaintenanceTransition> {
+        self.set_maintenance_state_impl(level, expected_revision, ctx)
             .await
     }
 
@@ -10551,6 +10577,7 @@ mod instance_secret;
 mod job_lock;
 mod login_policy;
 mod machine_credential;
+mod maintenance;
 mod native_session;
 mod operation;
 mod platform_ca;

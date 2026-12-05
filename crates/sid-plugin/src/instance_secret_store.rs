@@ -21,4 +21,16 @@ pub trait InstanceSecretStore: Send + Sync {
         sealed: &[u8],
         ctx: MutationContext,
     ) -> Result<bool>;
+
+    /// Replace a stored instance secret with `sealed` only while it still
+    /// holds `expected`. Returns `false`, writing nothing, when the stored
+    /// value differs or none is stored: of concurrent writers that read the
+    /// same value one commits, and the others re-read before retrying.
+    async fn replace_instance_secret(
+        &self,
+        secret: InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        ctx: MutationContext,
+    ) -> Result<bool>;
 }

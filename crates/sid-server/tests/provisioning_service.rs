@@ -11,7 +11,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, test_profile};
@@ -68,7 +67,6 @@ async fn fixture() -> Fixture {
         engine.clone(),
         svc.storage.clone(),
         CedarService::new(),
-        Arc::new(AtomicBool::new(false)),
         svc.jwt.clone(),
         svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),

@@ -310,7 +310,12 @@ pub async fn finish<H: PasswordSignInHost>(
         .credentials()
         .mark_credential_used(
             credential_id,
-            AuditEntry::user(identity, "credential.used", credential_id.0.to_string()).into(),
+            sid_core::models::MutationContext::from(AuditEntry::user(
+                identity,
+                "credential.used",
+                credential_id.0.to_string(),
+            ))
+            .for_purpose(sid_core::models::MutationPurpose::SignIn),
         )
         .await
         .map_err(storage)?;

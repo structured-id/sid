@@ -79,6 +79,71 @@ fn test_descriptors_without_the_option_are_refused() {
     assert!(why.contains(ACCESS), "{why}");
 }
 
+/// Each method's maintenance purpose is read from SID's schema as declared.
+#[test]
+fn test_maintenance_purposes_are_read_from_the_schema() {
+    let rules = ce_rules();
+    for (path, purpose) in [
+        (
+            "/sid.v1.authn.AuthService/OpaqueLoginStart",
+            MaintenancePurpose::SignIn,
+        ),
+        (
+            "/sid.v1.account.AccountService/ListConsents",
+            MaintenancePurpose::Read,
+        ),
+        (
+            "/sid.v1.account.AccountService/UpdateClaimConsent",
+            MaintenancePurpose::Change,
+        ),
+        (
+            "/sid.v1.authn.OidcProviderService/Introspect",
+            MaintenancePurpose::IssuedCredential,
+        ),
+    ] {
+        assert_eq!(rules.purpose(path), Some(purpose), "{path}");
+    }
+}
+
+/// A call is admitted by its method's purpose at the current level: BACKUP
+/// refuses a change as maintenance and keeps reads and sign-in, FULL keeps
+/// only the use of issued credentials. Bug prevented: a change admitted
+/// during a backup, or a sign-in kept open by full maintenance.
+#[test]
+fn test_calls_are_admitted_by_purpose_and_level() {
+    use sid_core::models::{MaintenanceLevel, MaintenanceState};
+    let rules = ce_rules();
+    let change = "/sid.v1.account.AccountService/UpdateClaimConsent";
+    let read = "/sid.v1.account.AccountService/ListConsents";
+    let sign_in = "/sid.v1.authn.AuthService/OpaqueLoginStart";
+    let introspect = "/sid.v1.authn.OidcProviderService/Introspect";
+    let at = |level, revision| MaintenanceProjection::new(MaintenanceState { level, revision });
+
+    let off = at(MaintenanceLevel::Off, 0);
+    for path in [change, read, sign_in, introspect] {
+        assert!(admit_by_purpose(&rules, &off, path).is_ok(), "{path}");
+    }
+
+    let backup = at(MaintenanceLevel::Backup, 1);
+    let refused = admit_by_purpose(&rules, &backup, change).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        tonic_types::StatusExt::get_error_details(&refused)
+            .error_info()
+            .map(|info| info.reason.as_str()),
+        Some("SERVICE_MAINTENANCE")
+    );
+    for path in [read, sign_in, introspect] {
+        assert!(admit_by_purpose(&rules, &backup, path).is_ok(), "{path}");
+    }
+
+    let full = at(MaintenanceLevel::Full, 2);
+    for path in [change, read, sign_in] {
+        assert!(admit_by_purpose(&rules, &full, path).is_err(), "{path}");
+    }
+    assert!(admit_by_purpose(&rules, &full, introspect).is_ok());
+}
+
 /// Only a non-empty `Bearer` credential is taken, its scheme in any case
 /// (RFC 7235 §2.1); a DPoP-bound presentation is not one (RFC 9449 §7.1).
 #[test]

@@ -620,12 +620,12 @@ impl OAuth {
                 &validated.redirect_uri,
             )
             .await?;
-        let mut ctx: MutationContext = AuditEntry::user(
+        let mut ctx = MutationContext::from(AuditEntry::user(
             profile_id.to_string(),
             "auth_code.create",
             auth_code.client_id.clone(),
-        )
-        .into();
+        ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         if let Some(fence) = fence {
             ctx = ctx.fenced_by(fence);
         }
@@ -717,12 +717,12 @@ impl OAuth {
         &self,
         operation: &AuthorizationOperation,
     ) -> Result<AuthorizationOperationId, AuthorizationError> {
-        let ctx: MutationContext = AuditEntry::user(
+        let ctx = MutationContext::from(AuditEntry::user(
             operation.profile_id.to_string(),
             "authorization_operation.create",
             operation.client_id.clone(),
-        )
-        .into();
+        ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         self.storage
             .create_authorization_operation(operation, ctx)
             .await?;
@@ -809,12 +809,12 @@ impl OAuth {
         };
         match operation.status {
             AuthorizationStatus::Denied => {
-                let ctx: MutationContext = AuditEntry::user(
+                let ctx = MutationContext::from(AuditEntry::user(
                     session.profile_id.to_string(),
                     "authorization_operation.deny",
                     operation.client_id.clone(),
-                )
-                .into();
+                ))
+                .for_purpose(sid_core::models::MutationPurpose::SignIn);
                 match self
                     .storage
                     .complete_authorization_operation(id, None, now, ctx)

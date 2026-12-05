@@ -65,6 +65,55 @@ impl KekSource for Switchable {
     }
 }
 
+/// A mounted directory whose rotation lands right after the current version
+/// is read: `kek.2` arrives and the selector names it before the key fetch.
+struct RotatesAfterLookup {
+    dir: std::path::PathBuf,
+    mounted: crate::file_kek_source::FileKekSource,
+}
+
+#[async_trait]
+impl KekSource for RotatesAfterLookup {
+    async fn fetch_kek(&self, version: u32) -> Result<SecretBox<[u8; 32]>, OrgCryptoError> {
+        self.mounted.fetch_kek(version).await
+    }
+
+    async fn current_version(&self) -> Result<u32, OrgCryptoError> {
+        let version = self.mounted.current_version().await?;
+        std::fs::write(self.dir.join("kek.2"), [2u8; 32]).unwrap();
+        std::fs::write(self.dir.join(crate::file_kek_source::VERSION_FILE), "2").unwrap();
+        Ok(version)
+    }
+
+    fn kind(&self) -> &'static str {
+        "rotating"
+    }
+}
+
+// A rotation between the version lookup and the key fetch yields the version
+// looked up with that version's own bytes: a wrap is never labelled with a
+// version its key does not belong to. The next uncached read sees the new one.
+#[tokio::test]
+async fn a_rotation_between_lookup_and_fetch_keeps_version_and_bytes_together() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(crate::file_kek_source::VERSION_FILE), "1").unwrap();
+    std::fs::write(dir.path().join("kek.1"), [1u8; 32]).unwrap();
+    let source = Arc::new(RotatesAfterLookup {
+        dir: dir.path().to_path_buf(),
+        mounted: crate::file_kek_source::FileKekSource::new(dir.path()),
+    });
+    let cache = KekCache::new(source, Duration::from_secs(60));
+    let (version, kek) = cache.current().await.unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(kek.expose_secret(), &[1u8; 32]);
+    cache.wipe().await;
+    let (version, kek) = cache.current().await.unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(kek.expose_secret(), &[2u8; 32]);
+    // The old version stays readable for what it wrapped.
+    assert_eq!(cache.fetch(1).await.unwrap().expose_secret(), &[1u8; 32]);
+}
+
 const TTL: Duration = Duration::from_millis(20);
 
 // An expired KEK is erased at its TTL even when nothing asks for it again:

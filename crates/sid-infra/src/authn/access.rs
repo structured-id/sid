@@ -37,6 +37,9 @@ use tonic::server::NamedService;
 use crate::grpc_error::{ApiError, ErrorReason, IntoStatus};
 
 pub mod installation;
+pub mod maintenance;
+
+pub use maintenance::{MaintenanceProjection, MaintenancePurpose};
 
 /// The method option holding a method's access rule.
 const ACCESS: &str = "sid.v1.common.access";
@@ -170,6 +173,8 @@ pub struct AccessRules {
     /// Methods declaring `idempotency_level = NO_SIDE_EFFECTS`: a call
     /// changes nothing.
     reads: std::collections::HashSet<String>,
+    /// The maintenance purpose each method declaring one declares.
+    purposes: HashMap<String, MaintenancePurpose>,
 }
 
 /// `google.protobuf.MethodOptions.IdempotencyLevel.NO_SIDE_EFFECTS`.
@@ -193,11 +198,22 @@ impl AccessRules {
         let access = pool
             .get_extension_by_name(ACCESS)
             .ok_or_else(|| format!("the descriptors define no {ACCESS}"))?;
+        let maintenance = pool.get_extension_by_name(maintenance::MAINTENANCE);
         for service in pool.services() {
             for method in service.methods() {
                 let path = format!("/{}/{}", service.full_name(), method.name());
                 let options = method.options();
                 let rule = rule_of(&options, &access).map_err(|why| format!("{path}: {why}"))?;
+                if let Some(extension) = maintenance.as_ref()
+                    && options.has_extension(extension)
+                {
+                    let purpose = options
+                        .get_extension(extension)
+                        .as_enum_number()
+                        .and_then(MaintenancePurpose::from_wire)
+                        .ok_or_else(|| format!("{path}: an unknown maintenance purpose"))?;
+                    self.purposes.insert(path.clone(), purpose);
+                }
                 if options
                     .get_field_by_name("idempotency_level")
                     .and_then(|level| level.as_enum_number())
@@ -228,6 +244,11 @@ impl AccessRules {
     /// Whether the method at `path` declares that a call changes nothing.
     pub fn changes_nothing(&self, path: &str) -> bool {
         self.reads.contains(path)
+    }
+
+    /// The maintenance purpose the method at `path` declares.
+    pub fn purpose(&self, path: &str) -> Option<MaintenancePurpose> {
+        self.purposes.get(path).copied()
     }
 
     /// Whether the schema declares the service `name`.
@@ -342,6 +363,9 @@ pub struct Access {
     service_tokens: HashMap<String, Arc<ResourceTokenVerifier>>,
     /// The installation's browser session, when its pages call this API.
     browser: Option<BrowserSessions>,
+    /// The installation's maintenance level, when calls are admitted by
+    /// their methods' maintenance purposes.
+    maintenance: Option<Arc<MaintenanceProjection>>,
 }
 
 impl Access {
@@ -362,6 +386,24 @@ impl Access {
             revocation,
             service_tokens: HashMap::new(),
             browser: None,
+            maintenance: None,
+        }
+    }
+
+    /// Admit every call by its method's maintenance purpose at the level
+    /// `projection` holds: every method of a guarded service must then
+    /// declare one.
+    pub fn with_maintenance(mut self, projection: Arc<MaintenanceProjection>) -> Self {
+        self.maintenance = Some(projection);
+        self
+    }
+
+    /// Refuse a call of `path` its method's purpose does not admit at the
+    /// current level; a method the schema does not have is answered later.
+    fn admit_maintenance(&self, path: &str) -> Result<(), Status> {
+        match &self.maintenance {
+            Some(projection) => admit_by_purpose(&self.rules, projection, path),
+            None => Ok(()),
         }
     }
 
@@ -451,6 +493,14 @@ impl Access {
                 "the schema declares no access rule for {}",
                 S::NAME
             ));
+        }
+        if self.maintenance.is_some()
+            && let Some((path, _)) = self
+                .rules
+                .methods_of(S::NAME)
+                .find(|(path, _)| self.rules.purpose(path).is_none())
+        {
+            return Err(format!("{path} declares no maintenance purpose"));
         }
         Ok(Guarded {
             inner,
@@ -553,6 +603,21 @@ impl Access {
     }
 }
 
+/// Refuse a call of `path` whose method's maintenance purpose is not admitted
+/// at the level `projection` holds (`UNAVAILABLE`, `SERVICE_MAINTENANCE`).
+fn admit_by_purpose(
+    rules: &AccessRules,
+    projection: &MaintenanceProjection,
+    path: &str,
+) -> Result<(), Status> {
+    match rules.purpose(path) {
+        Some(purpose) if !purpose.admitted_at(projection.level()) => {
+            Err(crate::grpc_error::refuse::maintenance())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The bearer token of an `authorization` header value; a `DPoP` scheme is
 /// refused (these services verify no DPoP proof, RFC 9449 §7.1), and the
 /// scheme is case-insensitive (RFC 7235 §2.1).
@@ -608,6 +673,10 @@ where
         let access = self.access.clone();
         Box::pin(async move {
             let (mut parts, body) = request.into_parts();
+            // Maintenance first: a refused call is not worth authenticating.
+            if let Err(status) = access.admit_maintenance(parts.uri.path()) {
+                return Ok(status.into_http());
+            }
             if let Err(status) = access
                 .admit(parts.uri.path(), &parts.headers, &mut parts.extensions)
                 .await

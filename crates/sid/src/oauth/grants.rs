@@ -716,7 +716,11 @@ impl OAuth {
             .storage
             .record_device_poll(
                 code.id,
-                AuditEntry::system("device_auth.poll", code.id.0.to_string()).into(),
+                MutationContext::from(AuditEntry::system(
+                    "device_auth.poll",
+                    code.id.0.to_string(),
+                ))
+                .for_purpose(sid_core::models::MutationPurpose::SignIn),
             )
             .await?;
         if pace == sid_core::models::DevicePoll::SlowDown {
@@ -830,12 +834,12 @@ impl OAuth {
             .map_err(|e| internal("issue tokens", e))?;
         // The code, the session and the refresh token are committed
         // together: of concurrent polls exactly one gets tokens.
-        let mut ctx: MutationContext = AuditEntry::user(
+        let mut ctx = MutationContext::from(AuditEntry::user(
             profile.id.to_string(),
             "device_code.exchange",
             session.id.to_string(),
-        )
-        .into();
+        ))
+        .for_purpose(sid_core::models::MutationPurpose::SignIn);
         if let Some(fence) = fence {
             ctx = ctx.fenced_by(fence);
         }
@@ -1027,7 +1031,12 @@ impl OAuth {
             "session_id": session.id.to_string(),
             "scopes": scopes,
         }));
-        self.storage.create_session(&session, audit.into()).await?;
+        self.storage
+            .create_session(
+                &session,
+                MutationContext::from(audit).for_purpose(sid_core::models::MutationPurpose::SignIn),
+            )
+            .await?;
         // sub = target, act.sub = machine user.
         let access_token = self
             .jwt
@@ -1274,7 +1283,11 @@ impl OAuth {
             );
             match self
                 .storage
-                .create_device_auth_code(&auth_code, audit.into())
+                .create_device_auth_code(
+                    &auth_code,
+                    MutationContext::from(audit)
+                        .for_purpose(sid_core::models::MutationPurpose::SignIn),
+                )
                 .await
             {
                 Ok(()) => {

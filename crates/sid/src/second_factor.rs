@@ -549,7 +549,8 @@ impl SecondFactors {
                 expected,
                 &session.authentication(),
                 rotation,
-                ctx,
+                // A step-up is a step of signing in.
+                ctx.for_purpose(sid_core::models::MutationPurpose::SignIn),
             )
             .await?
         {

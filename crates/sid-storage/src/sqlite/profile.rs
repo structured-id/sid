@@ -1300,6 +1300,30 @@ impl SqliteBackend {
         Ok(inserted)
     }
 
+    pub(crate) async fn replace_instance_secret_impl(
+        &self,
+        secret: sid_core::models::InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let replaced =
+            sqlx::query("UPDATE instance_secrets SET sealed = ? WHERE name = ? AND sealed = ?")
+                .bind(sealed)
+                .bind(secret.as_str())
+                .bind(expected)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| SidError::Storage(e.to_string()))?
+                .rows_affected()
+                == 1;
+        if replaced {
+            Self::commit_mutation(tx, &format!("instance_secret:{secret}"), audit).await?;
+        }
+        Ok(replaced)
+    }
+
     pub(crate) async fn instance_organization_impl(
         &self,
     ) -> SidResult<Option<sid_core::models::Organization>> {

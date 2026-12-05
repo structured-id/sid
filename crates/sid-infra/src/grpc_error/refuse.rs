@@ -27,6 +27,7 @@ pub fn internal(operation: &'static str, cause: impl std::fmt::Display) -> Statu
 pub fn storage_failure(cause: sid_core::Error) -> Status {
     match cause {
         sid_core::Error::OperationPeriodRefused(refusal) => operation_period_refused(refusal),
+        sid_core::Error::Maintenance(_) => maintenance(),
         sid_core::Error::OperationKeyReused(_) => ApiError::new(
             ErrorReason::OperationKeyConflict,
             "the operation key already names another command",

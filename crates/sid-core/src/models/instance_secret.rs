@@ -21,6 +21,11 @@ pub enum InstanceSecret {
     /// installation serves them in process. Every replica signs that
     /// client's assertions with it; the client registers its public half.
     AccountClientKey,
+    /// The installation's random data-encryption key, wrapped under the
+    /// external key-encryption key together with that key's exact version.
+    /// Not sealed by the key manager: the key-encryption key protects it, and
+    /// rotating that key rewraps the same data key in place.
+    InstallationDek,
 }
 
 impl InstanceSecret {
@@ -32,6 +37,7 @@ impl InstanceSecret {
             Self::AdminClaim => "admin_claim",
             Self::FederationSiteKey => "federation_site_key",
             Self::AccountClientKey => "account_client_key",
+            Self::InstallationDek => "installation_dek",
         }
     }
 }

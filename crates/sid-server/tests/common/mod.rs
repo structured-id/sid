@@ -1920,7 +1920,6 @@ impl TestServices {
 
         let project = Arc::new(ProjectServiceImpl::new(
             storage.clone(),
-            feature_flags.clone(),
             jwt.clone(),
             revocation_cache.clone(),
             issuer.clone(),
@@ -1960,7 +1959,6 @@ impl TestServices {
             Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
             storage.clone(),
             sid_authz::cedar::CedarService::new(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             jwt.clone(),
             revocation_cache.clone(),
             RecordingAuditLog::shared(),

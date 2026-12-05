@@ -15,7 +15,7 @@ use sid_core::models::{OperationContext, PrincipalType};
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
 use sid_infra::grpc_error::refuse::{
-    changed_concurrently, invalid_field, maintenance, missing_field, not_configured, not_found,
+    changed_concurrently, invalid_field, missing_field, not_configured, not_found,
     not_in_this_build, storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus, OrStatus};
@@ -210,15 +210,6 @@ impl IdentityServiceImpl {
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
         authenticate(request, self.jwt.verifier(), &self.revocation_cache).await
     }
-
-    #[allow(clippy::result_large_err)]
-    async fn check_maintenance(&self) -> Result<(), Status> {
-        if self.feature_flags.is_maintenance_mode().await {
-            Err(maintenance())
-        } else {
-            Ok(())
-        }
-    }
 }
 
 #[tonic::async_trait]
@@ -232,7 +223,6 @@ impl IdentityService for IdentityServiceImpl {
         // self-registration goes through the registration ceremonies.
         let caller = self.caller(&request).await?;
         caller.require_admin().or_status()?;
-        self.check_maintenance().await?;
         if !self.feature_flags.is_registration_enabled().await {
             return Err(not_configured("registration"));
         }
@@ -263,7 +253,6 @@ impl IdentityService for IdentityServiceImpl {
         request: Request<UpdateProfileRequest>,
     ) -> Result<Response<UpdateProfileResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         // The context is checked after the caller is authorized for the
         // target: a refused caller learns nothing more than without one.
         let (operation, refused) = deferred_context(&request);
@@ -284,7 +273,6 @@ impl IdentityService for IdentityServiceImpl {
         // account through the closure flow.
         let caller = self.caller(&request).await?;
         caller.require_admin().or_status()?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answered(
             self.identity
@@ -336,7 +324,6 @@ impl IdentityService for IdentityServiceImpl {
     ) -> Result<Response<UpdateCredentialResponse>, Status> {
         let caller = self.caller(&request).await?;
         caller.require_interactive().or_status()?;
-        self.check_maintenance().await?;
         let (operation, refused) = deferred_context(&request);
         deferred(
             self.identity
@@ -353,7 +340,6 @@ impl IdentityService for IdentityServiceImpl {
     ) -> Result<Response<RevokeCredentialResponse>, Status> {
         let caller = self.caller(&request).await?;
         caller.require_interactive().or_status()?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answered(
             self.identity
@@ -369,7 +355,6 @@ impl IdentityService for IdentityServiceImpl {
     ) -> Result<Response<AddPrincipalResponse>, Status> {
         let caller = self.caller(&request).await?;
         caller.require_interactive().or_status()?;
-        self.check_maintenance().await?;
         let (operation, refused) = deferred_context(&request);
         deferred(
             self.identity
@@ -399,7 +384,6 @@ impl IdentityService for IdentityServiceImpl {
     ) -> Result<Response<RemovePrincipalResponse>, Status> {
         let caller = self.caller(&request).await?;
         caller.require_interactive().or_status()?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answered(
             self.identity
@@ -428,7 +412,6 @@ impl IdentityService for IdentityServiceImpl {
     ) -> Result<Response<RevokeSessionResponse>, Status> {
         let caller = self.caller(&request).await?;
         caller.require_interactive().or_status()?;
-        self.check_maintenance().await?;
         answered(
             self.identity
                 .revoke_session(&caller, request.into_inner())
@@ -469,7 +452,6 @@ impl IdentityService for IdentityServiceImpl {
         request: Request<RevokeProfileRequest>,
     ) -> Result<Response<RevokeProfileResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         answered(
             self.identity
                 .revoke_profile(&caller, request.into_inner())
@@ -485,7 +467,6 @@ impl IdentityService for IdentityServiceImpl {
         request: Request<RequestClosureRequest>,
     ) -> Result<Response<RequestClosureResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let (operation, refused) = deferred_context(&request);
         deferred(
             self.identity
@@ -501,7 +482,6 @@ impl IdentityService for IdentityServiceImpl {
         request: Request<CancelClosureRequest>,
     ) -> Result<Response<CancelClosureResponse>, Status> {
         let caller = self.caller(&request).await?;
-        self.check_maintenance().await?;
         let operation = context(&request)?;
         answered(
             self.identity

@@ -105,7 +105,6 @@ impl AuthServiceImpl {
         metadata: &MetadataMap,
         pending: PendingAuthorization,
     ) -> Result<BrowserAuthorization, Status> {
-        self.check_maintenance().await?;
         let session = self.browser_session(metadata).await?;
         self.authorizations
             .browser(&self.oauth, &self.sign_ins, session, pending)
@@ -122,7 +121,6 @@ impl AuthServiceImpl {
         issuer: &OidcIssuer,
         id: sid_core::models::AuthorizationOperationId,
     ) -> Result<sid::oauth::authorization::Continuation, Status> {
-        self.check_maintenance().await?;
         let session = self.browser_session(metadata).await?;
         self.oauth
             .continue_operation(&self.sign_ins, issuer, session, id)
@@ -141,7 +139,6 @@ impl AuthServiceImpl {
         metadata: &MetadataMap,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
     ) -> Result<(Option<sid_core::models::Session>, OidcIssuer), Status> {
-        self.check_maintenance().await?;
         if !matches!(
             self.ceremony_client(metadata)?,
             sid_authn::sign_in_delivery::CeremonyClient::Browser

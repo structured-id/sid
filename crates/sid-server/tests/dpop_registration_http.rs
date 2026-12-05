@@ -149,7 +149,6 @@ async fn served() -> Served {
     );
     let project = Arc::new(ProjectServiceImpl::new(
         storage.clone(),
-        flags,
         jwt.clone(),
         revocation,
         issuer.clone(),

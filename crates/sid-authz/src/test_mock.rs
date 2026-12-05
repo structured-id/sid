@@ -482,6 +482,15 @@ impl sid_plugin::InstanceSecretStore for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn replace_instance_secret(
+        &self,
+        _: sid_core::models::InstanceSecret,
+        _: &[u8],
+        _: &[u8],
+        _audit: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
 }
 
 #[async_trait::async_trait]
@@ -2520,6 +2529,17 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn login_settings(&self) -> Result<Option<sid_core::models::LoginSettings>> {
         unimplemented!()
     }
+    async fn maintenance_state(&self) -> Result<sid_core::models::MaintenanceState> {
+        Ok(sid_core::models::MaintenanceState::INITIAL)
+    }
+    async fn set_maintenance_state(
+        &self,
+        _: sid_core::models::MaintenanceLevel,
+        _: u64,
+        _: MutationContext,
+    ) -> Result<sid_core::models::MaintenanceTransition> {
+        unimplemented!()
+    }
     async fn web_settings(&self) -> Result<Option<sid_core::models::WebSettings>> {
         unimplemented!()
     }
@@ -2889,7 +2909,7 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Option<PrincipalEntity>> {
         unimplemented!("principals are not used by the authz unit tests")
     }
-    async fn expire_principal_verifications(&self) -> Result<i64> {
+    async fn expire_principal_verifications(&self, _ctx: MutationContext) -> Result<i64> {
         unimplemented!("principals are not used by the authz unit tests")
     }
     async fn reconcile_email_key(

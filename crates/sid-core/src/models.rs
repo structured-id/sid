@@ -53,6 +53,7 @@ pub mod ip_reputation;
 pub mod login_settings;
 pub mod machine_user;
 pub mod magic_link;
+pub mod maintenance;
 pub mod mapped_claims;
 pub mod mfa;
 pub mod mutation;
@@ -197,6 +198,7 @@ pub use magic_link::{
     MAGIC_LINK_EMAIL_KIND, MAGIC_LINK_EXPIRY_SECS, MAGIC_LINK_RATE_LIMIT_MAX, MagicLinkSession,
     magic_link_sealing_context,
 };
+pub use maintenance::{MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationPurpose};
 pub use mapped_claims::MappedClaims;
 pub use mfa::{
     ChallengeStatus, EnrollmentStatus, FactorCategory, FactorProperties, MfaChallenge,

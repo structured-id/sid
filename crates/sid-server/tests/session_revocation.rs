@@ -8,7 +8,8 @@ use common::mock_storage::MockStorage;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_core::models::{
-    AuditEntry, ProfileId, RefreshToken, RevocationReason, RevocationTarget, Session,
+    AuditEntry, MutationPurpose, ProfileId, RefreshToken, RevocationReason, RevocationTarget,
+    Session,
 };
 use sid_plugin::{GrantStore, StorageBackend};
 use std::sync::Arc;
@@ -74,7 +75,13 @@ async fn test_failed_session_end_changes_nothing() {
     store(&storage, &s, &token).await;
 
     let result = cascade(storage.clone())
-        .revoke_session(s.id, RevocationReason::Admin, "admin", "session.revoke")
+        .revoke_session(
+            s.id,
+            RevocationReason::Admin,
+            "admin",
+            "session.revoke",
+            MutationPurpose::Change,
+        )
         .await;
 
     assert!(result.is_err(), "the failed end is reported");
@@ -112,6 +119,7 @@ async fn test_session_end_takes_refresh_tokens_with_it() {
             RevocationReason::Admin,
             "admin",
             "session.revoke",
+            MutationPurpose::Change,
         )
         .await
         .unwrap();
@@ -148,6 +156,7 @@ async fn test_session_end_reports_only_what_ended() {
             RevocationReason::Admin,
             "admin",
             "session.revoke",
+            MutationPurpose::Change,
         )
         .await
         .unwrap();

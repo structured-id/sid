@@ -38,6 +38,7 @@ mod lifecycle;
 mod login_history;
 mod login_policy;
 mod machine;
+mod maintenance;
 mod native_session;
 mod oidc_issuer;
 mod operation;
@@ -321,6 +322,8 @@ impl SqliteBackend {
         for owed in &ctx.work {
             work::insert_work_in_tx(&mut tx, owed).await?;
         }
+        // A change under a maintenance level commits nothing.
+        maintenance::check_in_tx(&mut tx, ctx.purpose).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(format!("commit: {e}")))
@@ -749,6 +752,17 @@ impl sid_plugin::InstanceSecretStore for SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<bool> {
         self.insert_instance_secret_impl(secret, sealed, audit)
+            .await
+    }
+
+    async fn replace_instance_secret(
+        &self,
+        secret: sid_core::models::InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        self.replace_instance_secret_impl(secret, expected, sealed, audit)
             .await
     }
 }
@@ -1941,6 +1955,20 @@ impl StorageBackend for SqliteBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.set_web_settings_impl(settings, expected, end_browser, ctx)
+            .await
+    }
+
+    async fn maintenance_state(&self) -> SidResult<sid_core::models::MaintenanceState> {
+        self.maintenance_state_impl().await
+    }
+
+    async fn set_maintenance_state(
+        &self,
+        level: sid_core::models::MaintenanceLevel,
+        expected_revision: u64,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::MaintenanceTransition> {
+        self.set_maintenance_state_impl(level, expected_revision, ctx)
             .await
     }
 
@@ -3772,8 +3800,8 @@ impl StorageBackend for SqliteBackend {
     async fn delete_expired_reset_sessions(&self, ctx: MutationContext) -> SidResult<u64> {
         self.delete_expired_reset_sessions_impl(ctx).await
     }
-    async fn expire_principal_verifications(&self) -> SidResult<i64> {
-        self.expire_principal_verifications_impl().await
+    async fn expire_principal_verifications(&self, ctx: MutationContext) -> SidResult<i64> {
+        self.expire_principal_verifications_impl(ctx).await
     }
 
     async fn reconcile_email_key(

@@ -504,8 +504,11 @@ impl CoordinodeBackend {
             .await
     }
 
-    pub(super) async fn expire_principal_verifications(&self) -> SidResult<i64> {
-        self.transaction(|tx| {
+    pub(super) async fn expire_principal_verifications(
+        &self,
+        ctx: MutationContext,
+    ) -> SidResult<i64> {
+        self.transaction(move |tx| {
             let now = jiff::Timestamp::now();
             let rows = tx.run(
                 "MATCH (p:SidPrincipal) WHERE p.verified = true
@@ -516,11 +519,11 @@ impl CoordinodeBackend {
             )?;
             let expired = i64::try_from(get_count(&rows)?)
                 .map_err(|_| SidError::Storage("expired count".into()))?;
-            Ok(if expired == 0 {
-                Decision::Abandon(0)
-            } else {
-                Decision::Commit(expired)
-            })
+            if expired == 0 {
+                return Ok(Decision::Abandon(0));
+            }
+            finalize(tx, "principals:expiry", ctx.clone())?;
+            Ok(Decision::Commit(expired))
         })
         .await
     }

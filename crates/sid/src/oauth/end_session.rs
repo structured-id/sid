@@ -149,6 +149,7 @@ impl EndSessions {
                         RevocationReason::UserRequested,
                         &application.profile_id.to_string(),
                         "session.end_session",
+                        sid_core::models::MutationPurpose::IssuedCredential,
                     )
                     .await?;
                 let confirmation = match &browser {
@@ -277,6 +278,7 @@ async fn end_browser_session(oauth: &OAuth, browser: &Session) -> Result<(), End
             RevocationReason::UserRequested,
             &browser.profile_id.to_string(),
             "session.end_session",
+            sid_core::models::MutationPurpose::IssuedCredential,
         )
         .await?;
     Ok(())

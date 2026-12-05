@@ -794,6 +794,7 @@ impl OAuth {
                 RevocationReason::AnomalyDetected,
                 "system",
                 action,
+                sid_core::models::MutationPurpose::IssuedCredential,
             )
             .await
             .map(drop)
@@ -817,6 +818,7 @@ impl OAuth {
                 RevocationReason::UserRequested,
                 client_id,
                 "token.revoke",
+                sid_core::models::MutationPurpose::IssuedCredential,
             )
             .await
             .map(drop)

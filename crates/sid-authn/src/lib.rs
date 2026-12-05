@@ -46,6 +46,7 @@ pub mod federated_entry;
 pub mod field_keys;
 pub mod geoip;
 pub mod grant;
+pub mod installation_dek;
 pub mod instance_org;
 pub mod instance_secret;
 pub mod ip_intelligence;

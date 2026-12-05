@@ -16,7 +16,6 @@ use sid_proto::sid::v1::authz_service_server::AuthzService;
 use sid_proto::sid::v1::*;
 use sid_server::grpc::authz_service::AuthzServiceImpl;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use tonic::{Code, Request, Status};
 
 /// The service, and a project of its own so one test's policies never reach
@@ -38,7 +37,6 @@ async fn harness() -> Harness {
         Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
         storage.clone(),
         CedarService::new(),
-        Arc::new(AtomicBool::new(false)),
         jwt,
         Arc::new(RevocationCache::new(
             std::time::Duration::from_secs(900),

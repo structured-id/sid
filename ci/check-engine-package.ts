@@ -21,6 +21,8 @@ const ENGINE = [
   "sid-plugin",
   "sid-opaque-ke",
   "sid-voprf",
+  // The installation data key under the external key-encryption key.
+  "sid-org-crypto",
   "sid-authn",
   "sid-authz",
   "sid-storage",

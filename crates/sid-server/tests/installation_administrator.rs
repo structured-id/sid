@@ -41,7 +41,6 @@ async fn authz(svc: &TestServices) -> sid_server::grpc::authz_service::AuthzServ
         Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
         svc.storage.clone(),
         sid_authz::cedar::CedarService::new(),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
         svc.jwt.clone(),
         svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),
