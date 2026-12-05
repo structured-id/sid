@@ -5944,7 +5944,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sid-admin"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "hex",
  "jiff 1.1.0",
@@ -5964,7 +5964,7 @@ dependencies = [
 
 [[package]]
 name = "sid-attestation"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5996,7 +5996,7 @@ dependencies = [
 
 [[package]]
 name = "sid-auth"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6039,7 +6039,7 @@ dependencies = [
 
 [[package]]
 name = "sid-auth-proxy"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6078,7 +6078,7 @@ dependencies = [
 
 [[package]]
 name = "sid-authn"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "sid-authz"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "async-trait",
  "cedar-policy",
@@ -6164,7 +6164,7 @@ dependencies = [
 
 [[package]]
 name = "sid-core"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "aes-gcm",
  "group",
@@ -6228,7 +6228,7 @@ dependencies = [
 
 [[package]]
 name = "sid-fed"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6257,7 +6257,7 @@ dependencies = [
 
 [[package]]
 name = "sid-i18n"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "pretty_assertions",
  "serde_json",
@@ -6288,7 +6288,7 @@ dependencies = [
 
 [[package]]
 name = "sid-infra"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -6338,7 +6338,7 @@ dependencies = [
 
 [[package]]
 name = "sid-keys"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "async-trait",
  "secrecy",
@@ -6352,7 +6352,7 @@ dependencies = [
 
 [[package]]
 name = "sid-migrate"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6385,7 +6385,7 @@ dependencies = [
 
 [[package]]
 name = "sid-notify"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6485,7 +6485,7 @@ dependencies = [
 
 [[package]]
 name = "sid-org-crypto"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6524,7 +6524,7 @@ dependencies = [
 
 [[package]]
 name = "sid-plugin"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "async-trait",
  "futures",
@@ -6552,7 +6552,7 @@ dependencies = [
 
 [[package]]
 name = "sid-proto"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "glob",
  "jiff 1.1.0",
@@ -6570,7 +6570,7 @@ dependencies = [
 
 [[package]]
 name = "sid-proto-build"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "heck",
  "prost-reflect",
@@ -6579,7 +6579,7 @@ dependencies = [
 
 [[package]]
 name = "sid-scim"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "async-trait",
  "axum",
@@ -6610,7 +6610,7 @@ dependencies = [
 
 [[package]]
 name = "sid-serve"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "bytes",
  "prost-reflect",
@@ -6624,7 +6624,7 @@ dependencies = [
 
 [[package]]
 name = "sid-server"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6702,7 +6702,7 @@ dependencies = [
 
 [[package]]
 name = "sid-storage"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "async-trait",
  "coordinode-core",
@@ -6735,7 +6735,7 @@ dependencies = [
 
 [[package]]
 name = "sid-test-issuer"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "arc-swap",
  "ff",
@@ -6769,7 +6769,7 @@ dependencies = [
 
 [[package]]
 name = "sid-ui-host"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7293,7 +7293,7 @@ dependencies = [
 
 [[package]]
 name = "structured-id"
-version = "0.2.73"
+version = "0.2.74"
 dependencies = [
  "arc-swap",
  "argon2",
