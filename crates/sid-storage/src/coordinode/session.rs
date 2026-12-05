@@ -790,9 +790,10 @@ impl CoordinodeBackend {
         id: SessionId,
         expected: &SessionAuthentication,
         new: &SessionAuthentication,
+        browser: Option<&sid_core::models::BrowserRotation>,
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        let (expected, new) = (expected.clone(), new.clone());
+        let (expected, new, browser) = (expected.clone(), new.clone(), browser.copied());
         self.transaction(move |tx| {
             let Some(stored) = get(tx, id)? else {
                 return Ok(Decision::Abandon(false));
@@ -803,8 +804,24 @@ impl CoordinodeBackend {
                 authenticated_at: stored.authenticated_at,
                 amr: stored.amr.clone(),
             };
-            if stored.expires_at <= Timestamp::now() || current != expected {
+            if stored.expires_at <= Timestamp::now()
+                || current != expected
+                || browser.is_some_and(|b| stored.browser_secret_hash != Some(b.replaced))
+            {
                 return Ok(Decision::Abandon(false));
+            }
+            if let Some(rotation) = browser {
+                tx.run(
+                    "MATCH (s:SidSession) WHERE s.id = $id
+                     SET s.browser_secret_hash = $hash, s.browser_csrf = $csrf",
+                    Params::default()
+                        .with("id", session_value(id))
+                        .with(
+                            "hash",
+                            Value::Binary(rotation.secret_hash.as_bytes().to_vec()),
+                        )
+                        .with("csrf", Value::Binary(rotation.csrf.as_bytes().to_vec())),
+                )?;
             }
             tx.run(
                 "MATCH (s:SidSession) WHERE s.id = $id

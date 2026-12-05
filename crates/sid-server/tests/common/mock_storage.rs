@@ -3875,13 +3875,15 @@ impl StorageBackend for MockStorage {
         id: SessionId,
         expected: &sid_core::models::SessionAuthentication,
         new: &sid_core::models::SessionAuthentication,
+        browser: Option<&sid_core::models::BrowserRotation>,
         audit: MutationContext,
     ) -> SidResult<bool> {
         let mut inner = self.inner.lock().unwrap();
-        let applies = inner
-            .sessions
-            .get(&id)
-            .is_some_and(|s| !s.is_expired() && s.authentication() == *expected);
+        let applies = inner.sessions.get(&id).is_some_and(|s| {
+            !s.is_expired()
+                && s.authentication() == *expected
+                && browser.is_none_or(|b| s.browser_secret_hash == Some(b.replaced))
+        });
         if !applies {
             return Ok(false);
         }
@@ -3891,6 +3893,10 @@ impl StorageBackend for MockStorage {
         session.elevation = new.elevation;
         session.authenticated_at = new.authenticated_at;
         session.amr = new.amr.clone();
+        if let Some(rotation) = browser {
+            session.browser_secret_hash = Some(rotation.secret_hash);
+            session.browser_csrf = Some(rotation.csrf);
+        }
         inner.session_audits.push(audit.audit);
         Ok(true)
     }

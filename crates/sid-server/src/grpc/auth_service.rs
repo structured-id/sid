@@ -66,6 +66,18 @@ enum FactorRequest {
     Caller(FactorCaller),
     SignedIn(sid_core::models::Session),
 }
+
+/// What the sign-in page's cookie presents to a browser step-up.
+enum BrowserStepUp {
+    /// Its live session, the CSRF token matched.
+    Live(Box<sid_core::models::Session>),
+    /// A cookie no session holds any more, with the CSRF token it was given:
+    /// the context of a step-up that committed.
+    Completed {
+        secret: sid_core::models::BrowserSecretHash,
+        csrf: String,
+    },
+}
 use sign_in_security::sign_in_refusal;
 
 /// Extract User-Agent from gRPC metadata.
@@ -898,6 +910,62 @@ impl AuthServiceImpl {
         }))
     }
 
+    /// The sign-in page's browser session a cookie-authenticated step-up in
+    /// `request` names: only the exact sign-in page steps up by its cookie,
+    /// with that session's CSRF token. A pending sign-in completes with its
+    /// second factor instead; a cookie no session holds any more is the
+    /// context of a committed step-up, which may only receive that step-up
+    /// again.
+    async fn browser_step_up_session<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<BrowserStepUp, Status> {
+        let metadata = request.metadata();
+        if self.ceremony_client(metadata)? != CeremonyClient::Browser {
+            return Err(session_ended());
+        }
+        use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
+        match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
+            BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
+            BrowserFactor::Pending(session) => Err(second_factor_refusal(
+                sid::second_factor::SecondFactorError::SessionProvisional(session.id),
+            )),
+            BrowserFactor::Completed(
+                sid_authn::second_factor::pending::CompletedContext::Browser { secret, csrf },
+            ) => Ok(BrowserStepUp::Completed { secret, csrf }),
+            BrowserFactor::Completed(_) => Err(session_ended()),
+        }
+    }
+
+    /// The live session the exact sign-in page's cookie in `request` names
+    /// at this authority, for an origin-checked context read; `None` for
+    /// any other caller, no cookie, or a session ended, expired or still
+    /// owing its second factor. The read itself supplies the CSRF token, so
+    /// none is required here.
+    async fn browser_live_session<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<Option<sid_core::models::Session>, Status> {
+        let metadata = request.metadata();
+        if !matches!(self.ceremony_client(metadata), Ok(CeremonyClient::Browser)) {
+            return Ok(None);
+        }
+        let Some(secret) = self.sign_ins.cookie().secret(
+            metadata
+                .get_all("cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok()),
+        ) else {
+            return Ok(None);
+        };
+        Ok(self
+            .storage
+            .get_session_by_browser_secret(&secret.hash())
+            .await
+            .map_err(sid_infra::grpc_error::refuse::storage_failure)?
+            .filter(|session| !session.is_expired() && !session.awaits_second_factor()))
+    }
+
     /// Who verifies a second factor in `request`: a sign-in's pending
     /// context, named by its token or, from the browser sign-in page, by its
     /// cookie with the CSRF token it was given; or an installation session
@@ -1614,10 +1682,25 @@ impl AuthService for AuthServiceImpl {
             .extensions()
             .get::<sid_authn::issuer::AddressedIssuer>()
             .cloned();
+        let session = self.browser_live_session(&request).await?;
+        let offered = session.is_some();
         let context = self
-            .sign_in_context(&request.get_ref().authorization_request, addressed.as_ref())
+            .sign_in_context(
+                &request.get_ref().authorization_request,
+                addressed.as_ref(),
+                session,
+            )
             .await?;
-        Ok(Response::new(context))
+        let mut response = Response::new(context);
+        if offered {
+            // An answer that may carry the session's CSRF token: no cache
+            // keeps it.
+            response.metadata_mut().insert(
+                "cache-control",
+                tonic::metadata::MetadataValue::from_static("no-store"),
+            );
+        }
+        Ok(response)
     }
 
     #[tracing::instrument(skip_all, fields(rpc = "o_auth2_authorize"))]
@@ -2438,9 +2521,30 @@ impl AuthService for AuthServiceImpl {
         request: Request<RequestStepUpRequest>,
     ) -> Result<Response<StepUpChallenge>, Status> {
         self.check_maintenance().await?;
+        if request.metadata().get("authorization").is_none() {
+            // The sign-in page steps its own live session up by its cookie.
+            let session = match self.browser_step_up_session(&request).await? {
+                BrowserStepUp::Live(session) => session,
+                BrowserStepUp::Completed { .. } => return Err(session_ended()),
+            };
+            return self
+                .second_factors
+                .step_up_request(
+                    &self.sign_ins,
+                    sid::second_factor::StepUpCaller::Browser(session),
+                    request.into_inner().method,
+                )
+                .await
+                .map(Response::new)
+                .map_err(second_factor_refusal);
+        }
         let verified = self.caller_claims(&request).await?;
         self.second_factors
-            .step_up_request(&self.sign_ins, &verified, request.into_inner().method)
+            .step_up_request(
+                &self.sign_ins,
+                sid::second_factor::StepUpCaller::Token(&verified),
+                request.into_inner().method,
+            )
             .await
             .map(Response::new)
             .map_err(second_factor_refusal)
@@ -2450,7 +2554,35 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<CompleteStepUpRequest>,
     ) -> Result<Response<CompleteStepUpResponse>, Status> {
+        use sid_infra::authn::ceremony::Deliver;
         self.check_maintenance().await?;
+        let respond = |completed: sid::second_factor::StepUpCompleted| {
+            let mut response = Response::new(completed.response);
+            completed.delivery.deliver(response.metadata_mut())?;
+            Ok(response)
+        };
+        if request.metadata().get("authorization").is_none() {
+            let completed = match self.browser_step_up_session(&request).await? {
+                BrowserStepUp::Live(session) => self
+                    .second_factors
+                    .step_up_complete(
+                        &self.sign_ins,
+                        sid::second_factor::StepUpCaller::Browser(session),
+                        request.into_inner(),
+                    )
+                    .await
+                    .map_err(second_factor_refusal)?,
+                // The cookie of a step-up that committed before its response
+                // was lost: the same new cookie again, nothing judged twice.
+                BrowserStepUp::Completed { secret, csrf } => self
+                    .second_factors
+                    .browser_step_up_redeliver(&self.sign_ins, &secret, &csrf)
+                    .await
+                    .map_err(second_factor_refusal)?
+                    .ok_or_else(session_ended)?,
+            };
+            return respond(completed);
+        }
         let verified = match self.caller_claims(&request).await {
             Ok(verified) => verified,
             // The step-up of this token committed and stopped it before its
@@ -2468,14 +2600,22 @@ impl AuthService for AuthServiceImpl {
                         .map_err(second_factor_refusal)?,
                     None => None,
                 };
-                return committed.map(Response::new).ok_or(refused);
+                return match committed {
+                    Some(committed) => respond(committed),
+                    None => Err(refused),
+                };
             }
         };
-        self.second_factors
-            .step_up_complete(&self.sign_ins, &verified, request.into_inner())
+        let completed = self
+            .second_factors
+            .step_up_complete(
+                &self.sign_ins,
+                sid::second_factor::StepUpCaller::Token(&verified),
+                request.into_inner(),
+            )
             .await
-            .map(Response::new)
-            .map_err(second_factor_refusal)
+            .map_err(second_factor_refusal)?;
+        respond(completed)
     }
 
     // ── MFA credential management ──

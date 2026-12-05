@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.72](https://github.com/structured-id/sid/compare/v0.2.71...v0.2.72) - 2026-12-05
+
+### Added
+
+- *(authn)* step a signed-in browser session up on the sign-in page ([#948](https://github.com/structured-id/sid/pull/948))
+- *(projects)* register a client's logout endpoint ([#938](https://github.com/structured-id/sid/pull/938))
+
+### Fixed
+
+- *(route)* a recovery code completes a browser sign-in ([#944](https://github.com/structured-id/sid/pull/944))
+- *(authn)* keep the received subject of an admitted external identity ([#935](https://github.com/structured-id/sid/pull/935))
+- *(route)* a sign-in page enrolls its first factor ([#946](https://github.com/structured-id/sid/pull/946))
+
+### Other
+
+- *(sign-in)* a reset against a sign-in held before its commit ([#942](https://github.com/structured-id/sid/pull/942))
+- *(password)* a failed reset commit changes nothing ([#940](https://github.com/structured-id/sid/pull/940))
+
 ## [0.2.71](https://github.com/structured-id/sid/compare/v0.2.70...v0.2.71) - 2026-12-04
 
 ### Added
