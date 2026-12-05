@@ -82,6 +82,7 @@ fn a_weaker_compiled_policy_is_refused() {
         min_lower: 0,
         min_digit: 0,
         min_symbol: 0,
+        length_unit: sid_pake_core::types::LengthUnit::Bytes,
     };
     assert!(ZkppOpaqueServer::new(&router(), vec![verifier_for(weak)], unproven()).is_err());
 }

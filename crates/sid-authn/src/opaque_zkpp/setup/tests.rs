@@ -79,7 +79,14 @@ fn the_policy_version_must_name_a_known_policy() {
             "{malformed:?}"
         );
     }
-    for unknown in ["0", "2"] {
+    // The library's built-in versions are 1 to 4; 0 and 5 name none.
+    for known in ["2", "3", "4"] {
+        assert!(
+            ZkppSettings::parse(None, None, Some(known)).is_ok(),
+            "{known:?}"
+        );
+    }
+    for unknown in ["0", "5"] {
         assert_eq!(
             ZkppSettings::parse(None, None, Some(unknown)).unwrap_err(),
             ZkppSettingsError::UnknownPolicyVersion,

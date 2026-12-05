@@ -2599,9 +2599,9 @@ dependencies = [
 
 [[package]]
 name = "halo2_proofs"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d886268046f1ceedd464c95382a64c7e86520b029b18e02ee92bf94f5120817d"
+checksum = "c4c92149f3c17fd0947ca02500915aed3918f81bb2c66dab83ff6ea5ffc09ac9"
 dependencies = [
  "blake2b_simd",
  "ff",
@@ -4362,6 +4362,7 @@ dependencies = [
  "ff",
  "group",
  "lazy_static",
+ "maybe-rayon",
  "rand 0.10.4",
  "static_assertions",
  "subtle",
