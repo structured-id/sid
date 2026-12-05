@@ -1678,6 +1678,82 @@ async fn test_audit_partition_ignores_public_on_the_search_path() {
     drop_schema_installation(&own, &own_schema, outcome).await;
 }
 
+/// An installation in a schema of its own resolves its names there only: a
+/// table that exists only in `public` is not one of its tables. With
+/// `public` on the search path an unqualified name missing from the schema
+/// reached the host's or another installation's table of that name.
+#[tokio::test]
+async fn test_a_schema_installation_does_not_resolve_public_tables() {
+    let shared = setup().await;
+    let (own, own_schema) = schema_installation("no_public").await;
+    let table = format!("only_public_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE public.\"{table}\" (id INT)"
+    )))
+    .execute(shared.pool())
+    .await
+    .unwrap();
+    let outcome = tokio::spawn({
+        let (own, table) = (own.clone(), table.clone());
+        async move {
+            let read = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM \"{table}\""
+            )))
+            .fetch_one(own.pool())
+            .await;
+            let code = read
+                .expect_err("a public table resolved in the installation's schema")
+                .as_database_error()
+                .and_then(|e| e.code().map(|c| c.into_owned()));
+            // 42P01: undefined_table.
+            assert_eq!(code.as_deref(), Some("42P01"));
+        }
+    })
+    .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE public.\"{table}\""
+    )))
+    .execute(shared.pool())
+    .await
+    .unwrap();
+    drop_schema_installation(&own, &own_schema, outcome).await;
+}
+
+/// Migrations into a schema land in it even when the connection the path
+/// was set on is not the one they run on. The migrator set the path on one
+/// pooled connection and migrated on another it acquired.
+#[tokio::test]
+async fn test_migrations_land_in_their_schema_on_any_connection() {
+    let shared = setup().await;
+    let schema = format!("own_conn_{}", uuid::Uuid::now_v7().simple());
+    // Every released connection is closed, so no setting outlives the
+    // statement that made it.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_release(|_conn, _meta| Box::pin(async { Ok(false) }))
+        .connect(&database_url())
+        .await
+        .unwrap();
+    let migrated = sid_storage::migrator::run_migrations(&pool, Some(&schema)).await;
+    let in_schema: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT to_regclass('\"{schema}\".profiles')::text"
+    )))
+    .fetch_one(shared.pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(shared.pool())
+    .await
+    .unwrap();
+    migrated.unwrap();
+    assert!(
+        in_schema.is_some(),
+        "the migrations did not land in the schema"
+    );
+}
+
 /// An installation in a migrated schema of its own on the shared database,
 /// for a scenario about installations sharing one database (shared-database
 /// mode): what one does in its schema must not reach another's. A scenario
