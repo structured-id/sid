@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.73](https://github.com/structured-id/sid/compare/v0.2.72...v0.2.73) - 2026-12-05
+
+### Added
+
+- *(authn)* keep the installation DEK across KEK rotation ([#950](https://github.com/structured-id/sid/pull/950))
+
 ## [0.2.72](https://github.com/structured-id/sid/compare/v0.2.71...v0.2.72) - 2026-12-05
 
 ### Added
