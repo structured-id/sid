@@ -247,6 +247,7 @@ sid-fed = { path = "crates/sid-fed", version = "0.2" }
 sid-storage = { path = "crates/sid-storage", version = "0.2", default-features = false }
 sid-pake-core = { path = "zkpp/crates/sid-pake-core", version = "0.1" }
 sid-crypto = { path = "crates/sid-crypto", version = "0.1", default-features = false }
+sid-org-crypto = { path = "crates/sid-org-crypto", version = "0.2" }
 sid-notify = { path = "crates/sid-notify" }
 sid-auth = { path = "crates/sid-auth" }
 sid-infra = { path = "crates/sid-infra" }

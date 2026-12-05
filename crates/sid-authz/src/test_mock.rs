@@ -482,6 +482,15 @@ impl sid_plugin::InstanceSecretStore for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn replace_instance_secret(
+        &self,
+        _: sid_core::models::InstanceSecret,
+        _: &[u8],
+        _: &[u8],
+        _audit: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
 }
 
 #[async_trait::async_trait]

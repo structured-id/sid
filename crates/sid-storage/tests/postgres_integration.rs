@@ -849,6 +849,8 @@ mod instance_secret_store {
         secret_is_absent_until_stored,
         first_value_is_kept,
         concurrent_inserts_agree,
+        replacement_needs_the_stored_value,
+        concurrent_replacements_agree,
     );
 }
 

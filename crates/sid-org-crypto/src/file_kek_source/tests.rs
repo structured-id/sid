@@ -126,6 +126,27 @@ async fn malformed_mounts_are_refused() {
     ));
 }
 
+// A key file or selector the process cannot read is refused, never replaced
+// by another version or a generated key.
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_mounts_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = mounted(Some("1"), &[(1, &[1; 32])]);
+    let locked = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(dir.path().join("kek.1"), locked.clone()).unwrap();
+    std::fs::set_permissions(dir.path().join(VERSION_FILE), locked).unwrap();
+    let source = FileKekSource::new(dir.path());
+    assert!(matches!(
+        source.fetch_kek(1).await.unwrap_err(),
+        OrgCryptoError::KekUnavailable(_)
+    ));
+    assert!(matches!(
+        source.current_version().await.unwrap_err(),
+        OrgCryptoError::KekUnavailable(_)
+    ));
+}
+
 // A rotation adds the next version's file and then moves the selector: the
 // old version stays readable, the new one is current without a restart.
 #[tokio::test]

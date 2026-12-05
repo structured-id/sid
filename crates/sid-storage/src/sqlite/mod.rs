@@ -751,6 +751,17 @@ impl sid_plugin::InstanceSecretStore for SqliteBackend {
         self.insert_instance_secret_impl(secret, sealed, audit)
             .await
     }
+
+    async fn replace_instance_secret(
+        &self,
+        secret: sid_core::models::InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        self.replace_instance_secret_impl(secret, expected, sealed, audit)
+            .await
+    }
 }
 
 #[async_trait]

@@ -2347,6 +2347,23 @@ impl sid_plugin::InstanceSecretStore for MockStorage {
         inner.instance_secrets.insert(secret, sealed.to_vec());
         Ok(true)
     }
+
+    async fn replace_instance_secret(
+        &self,
+        secret: sid_core::models::InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        _audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.instance_secrets.get_mut(&secret) {
+            Some(stored) if stored.as_slice() == expected => {
+                *stored = sealed.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 #[async_trait]

@@ -14,7 +14,10 @@
 //!
 //! Every fetch reads the mount again, so a rotated KEK is seen without a
 //! restart. Pair with [`KekCache`](crate::kek_cache::KekCache) to hold it
-//! only within the cache's TTL; the mounted copy is outside that TTL.
+//! only within the cache's TTL; the mounted copy is outside that TTL and
+//! stays readable for the mount's lifetime. Reading a file produces no
+//! orchestrator API request, so the orchestrator's audit records no read: the
+//! application's own audit of key use is the record.
 
 use std::path::PathBuf;
 
