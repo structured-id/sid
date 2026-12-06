@@ -140,7 +140,7 @@ fn status(response: &Response<HttpBody>) -> String {
 }
 
 /// The response header `name` the transcoder turns into HTTP.
-fn header(response: &Response<HttpBody>, name: &str) -> String {
+fn header<T>(response: &Response<T>, name: &str) -> String {
     response
         .metadata()
         .get(name)
@@ -507,6 +507,55 @@ async fn a_late_answer_after_a_new_sign_in_changes_nothing() {
         .await
         .expect("the new session stands");
     assert_eq!(read_status(&w, &first).await, tonic::Code::Unauthenticated);
+}
+
+/// Sign-out while the issuer cannot be reached: the application session ends
+/// at once and its cookie is cleared, the other replica gives the old cookie
+/// neither the session nor a protected call, and the grant's revocation is
+/// reported as unconfirmed rather than as revoked. Bug prevented: an unreachable
+/// issuer keeping a user signed in, or a sign-out claiming a revocation that
+/// never reached the issuer.
+#[tokio::test]
+async fn sign_out_without_the_issuer_ends_the_session_on_every_replica() {
+    use sid_proto::sid::v1::authn::{EndApplicationSessionRequest, GrantOutcome};
+    let mut w = world().await;
+    let (session, read_before) = signed_in(&w).await;
+    let page = || from_page((), &session, Some(&read_before.csrf_token));
+    w.replicas[1]
+        .bearer(page().metadata())
+        .await
+        .expect("a protected call before sign-out");
+
+    w.issuer.stop().await;
+    let ended = w.replicas[0]
+        .end_application_session(from_page(
+            EndApplicationSessionRequest {},
+            &session,
+            Some(&read_before.csrf_token),
+        ))
+        .await
+        .expect("sign-out completes without the issuer");
+    assert!(
+        header(&ended, "set-cookie").starts_with(&format!("{COOKIE}=;")),
+        "the cookie is cleared"
+    );
+    assert_eq!(
+        GrantOutcome::try_from(ended.into_inner().grant).unwrap(),
+        // An unavailable channel does not tell whether the revocation was
+        // delivered, so it is reported unknown, never revoked.
+        GrantOutcome::Unknown,
+        "the revocation is not confirmed"
+    );
+
+    let gone = read(&w.replicas[1], &session)
+        .await
+        .expect_err("the other replica holds no session for the old cookie");
+    assert_eq!(gone.code(), tonic::Code::Unauthenticated, "{gone:?}");
+    let refused = w.replicas[1]
+        .bearer(page().metadata())
+        .await
+        .expect_err("no protected call with the old cookie");
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
 }
 
 async fn read_status(w: &World, session: &str) -> tonic::Code {
