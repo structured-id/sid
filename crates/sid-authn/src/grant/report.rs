@@ -31,6 +31,33 @@ pub struct SiteReport<'a> {
     pub observed_at: Option<Timestamp>,
 }
 
+impl<'a> SiteReport<'a> {
+    /// The report `req` carries, from `client_id`, the client it
+    /// authenticated as: an unknown state or an invalid observation time is
+    /// left absent for [`record`] to name.
+    #[cfg(feature = "keyed")]
+    pub fn from_request(
+        req: &'a sid_proto::sid::v1::authn::ReportApplicationSessionRequest,
+        client_id: &'a str,
+    ) -> Self {
+        use sid_proto::sid::v1::authn::ApplicationSessionState;
+        Self {
+            client_id,
+            sid: &req.sid,
+            application_session: &req.application_session,
+            state: match ApplicationSessionState::try_from(req.state) {
+                Ok(ApplicationSessionState::SignedIn) => Some(ReportedState::SignedIn),
+                Ok(ApplicationSessionState::SignedOut) => Some(ReportedState::SignedOut),
+                _ => None,
+            },
+            observed_at: req
+                .observed_at
+                .as_ref()
+                .and_then(|t| Timestamp::new(t.seconds, t.nanos).ok()),
+        }
+    }
+}
+
 /// Why a report was not decided.
 #[derive(Debug, thiserror::Error)]
 pub enum ReportFailure {

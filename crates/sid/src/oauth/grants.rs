@@ -1245,8 +1245,6 @@ impl OAuth {
         authorization: Option<&str>,
     ) -> Result<sid_core::models::ReportOutcome, OAuthError> {
         use sid_authn::grant::report::{ReportFailure, SiteReport, record};
-        use sid_core::models::ReportedState;
-        use sid_proto::sid::v1::authn::ApplicationSessionState;
         let auth = client_authentication(
             authorization,
             req.client_id.as_deref(),
@@ -1258,21 +1256,7 @@ impl OAuth {
             return Err(OAuthError::ClientRefused);
         }
         let (client, _) = self.authenticated_client(&req.issuer_handle, &auth).await?;
-        let state = match ApplicationSessionState::try_from(req.state) {
-            Ok(ApplicationSessionState::SignedIn) => Some(ReportedState::SignedIn),
-            Ok(ApplicationSessionState::SignedOut) => Some(ReportedState::SignedOut),
-            _ => None,
-        };
-        let report = SiteReport {
-            client_id: &client.client_id,
-            sid: &req.sid,
-            application_session: &req.application_session,
-            state,
-            observed_at: req
-                .observed_at
-                .as_ref()
-                .and_then(|t| Timestamp::new(t.seconds, t.nanos).ok()),
-        };
+        let report = SiteReport::from_request(req, &client.client_id);
         record(self.storage.as_ref(), report)
             .await
             .map_err(|failure| match failure {

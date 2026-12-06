@@ -121,6 +121,43 @@ async fn a_sid_that_is_no_session_id_is_not_found() {
     );
 }
 
+/// The wire request maps onto the report: its states onto the reported
+/// ones, an unspecified state and an out-of-range time left absent so the
+/// checks name them.
+#[cfg(feature = "keyed")]
+#[test]
+fn a_request_maps_onto_the_report() {
+    use sid_proto::sid::v1::authn::{ApplicationSessionState, ReportApplicationSessionRequest};
+    let mut req = ReportApplicationSessionRequest {
+        sid: "s".into(),
+        application_session: "local".into(),
+        state: ApplicationSessionState::SignedOut as i32,
+        ..Default::default()
+    };
+    let at = req.observed_at.get_or_insert_with(Default::default);
+    at.seconds = 1_700_000_000;
+    at.nanos = 5;
+    let report = SiteReport::from_request(&req, SITE);
+    assert_eq!(report.client_id, SITE);
+    assert_eq!(report.sid, "s");
+    assert_eq!(report.application_session, "local");
+    assert_eq!(report.state, Some(ReportedState::SignedOut));
+    assert_eq!(
+        report.observed_at,
+        Some(Timestamp::new(1_700_000_000, 5).unwrap())
+    );
+    req.state = ApplicationSessionState::SignedIn as i32;
+    assert_eq!(
+        SiteReport::from_request(&req, SITE).state,
+        Some(ReportedState::SignedIn)
+    );
+    req.state = ApplicationSessionState::Unspecified as i32;
+    req.observed_at.get_or_insert_with(Default::default).seconds = i64::MAX;
+    let report = SiteReport::from_request(&req, SITE);
+    assert_eq!(report.state, None);
+    assert_eq!(report.observed_at, None);
+}
+
 /// Another client cannot report the session: the store finds no session of
 /// that client.
 #[tokio::test]
