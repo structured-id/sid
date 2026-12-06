@@ -23,6 +23,8 @@ use crate::issuer::IssuerSigner;
 use crate::oauth2::{IdTokenSource, OAuth2Server, RefreshRefusal, TokenError, TokenResponse};
 use crate::target::Target;
 
+pub mod report;
+
 /// How long the session a redeemed code starts lasts.
 const GRANT_SESSION_TTL_HOURS: i64 = 24;
 

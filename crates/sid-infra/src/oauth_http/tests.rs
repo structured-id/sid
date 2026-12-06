@@ -329,6 +329,45 @@ fn test_grant_refusal() {
     );
 }
 
+/// A decided report answers success when recorded or unchanged, and the
+/// contract's reasons otherwise: SESSION_NOT_FOUND for no session of the
+/// client, INVALID_STATE for a sign-in under an ended one.
+#[test]
+fn test_report_outcome() {
+    use sid_core::models::ReportOutcome;
+    assert!(report_outcome(ReportOutcome::Recorded).is_ok());
+    assert!(report_outcome(ReportOutcome::Unchanged).is_ok());
+    let reason = |outcome| {
+        let status = report_outcome(outcome).unwrap_err();
+        (status.code(), extract_error_info(&status).unwrap().0)
+    };
+    assert_eq!(
+        reason(ReportOutcome::NotFound),
+        (Code::NotFound, "SESSION_NOT_FOUND".to_owned())
+    );
+    assert_eq!(
+        reason(ReportOutcome::SessionEnded),
+        (Code::FailedPrecondition, "INVALID_STATE".to_owned())
+    );
+}
+
+/// An undecided report names its malformed field as `invalid_request`, and
+/// a store failure is a server error, not the site's fault.
+#[test]
+fn test_report_refusal() {
+    use sid_authn::grant::report::ReportFailure;
+    let missing = report_refusal(ReportFailure::Missing("observed_at"));
+    assert_eq!(
+        json_body(&refusal(&missing, false, "r"))["error"],
+        "invalid_request"
+    );
+    assert!(missing.message().contains("observed_at"));
+    let down = report_refusal(ReportFailure::Storage(sid_core::Error::Storage(
+        "down".into(),
+    )));
+    assert_eq!(status_code(&refusal(&down, false, "r")), "500");
+}
+
 /// The sign-in redirect keeps the page's own query and carries the request
 /// to return to.
 #[test]

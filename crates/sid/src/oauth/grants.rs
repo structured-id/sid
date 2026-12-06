@@ -1244,8 +1244,7 @@ impl OAuth {
         req: &ReportApplicationSessionRequest,
         authorization: Option<&str>,
     ) -> Result<sid_core::models::ReportOutcome, OAuthError> {
-        use sid_core::models::{ApplicationSessionReport, ReportOutcome, ReportedState};
-        use sid_proto::sid::v1::authn::ApplicationSessionState;
+        use sid_authn::grant::report::{ReportFailure, SiteReport, record};
         let auth = client_authentication(
             authorization,
             req.client_id.as_deref(),
@@ -1257,43 +1256,13 @@ impl OAuth {
             return Err(OAuthError::ClientRefused);
         }
         let (client, _) = self.authenticated_client(&req.issuer_handle, &auth).await?;
-        // A local reference names one site session; a cookie-sized bound
-        // keeps a report from carrying anything larger.
-        const MAX_REFERENCE: usize = 256;
-        if req.application_session.is_empty() || req.application_session.len() > MAX_REFERENCE {
-            return Err(OAuthError::MissingParameter("application_session"));
-        }
-        let state = match ApplicationSessionState::try_from(req.state) {
-            Ok(ApplicationSessionState::SignedIn) => ReportedState::SignedIn,
-            Ok(ApplicationSessionState::SignedOut) => ReportedState::SignedOut,
-            _ => return Err(OAuthError::MissingParameter("state")),
-        };
-        let observed_at = req
-            .observed_at
-            .as_ref()
-            .and_then(|t| Timestamp::new(t.seconds, t.nanos).ok())
-            .ok_or(OAuthError::MissingParameter("observed_at"))?;
-        // Not a session id: no session this client was given.
-        let Ok(session_id) = req.sid.parse::<SessionId>() else {
-            return Ok(ReportOutcome::NotFound);
-        };
-        let report = ApplicationSessionReport {
-            session_id,
-            client_id: client.client_id.clone(),
-            application_session: req.application_session.clone(),
-            state,
-            observed_at,
-            received_at: Timestamp::now(),
-        };
-        let ctx = MutationContext::from(AuditEntry::system(
-            "application_session.report",
-            format!("client_id={}", client.client_id),
-        ))
-        .for_purpose(sid_core::models::MutationPurpose::IssuedCredential);
-        Ok(self
-            .storage
-            .report_application_session(&report, ctx)
-            .await?)
+        let report = SiteReport::from_request(req, &client.client_id);
+        record(self.storage.as_ref(), report)
+            .await
+            .map_err(|failure| match failure {
+                ReportFailure::Missing(field) => OAuthError::MissingParameter(field),
+                ReportFailure::Storage(e) => e.into(),
+            })
     }
 
     /// Start a device authorization (RFC 8628 §3.1, §3.2): the client
