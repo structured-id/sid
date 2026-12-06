@@ -1929,6 +1929,53 @@ impl PasswordResetSessionRow {
     }
 }
 
+// ── Reported application sessions ─────────────────────────────────────────
+
+/// `reported_application_sessions.state`: 1 signed in, 2 signed out.
+pub fn reported_state_code(state: models::ReportedState) -> i16 {
+    match state {
+        models::ReportedState::SignedIn => 1,
+        models::ReportedState::SignedOut => 2,
+    }
+}
+
+pub fn reported_state(code: i16) -> SidResult<models::ReportedState> {
+    match code {
+        1 => Ok(models::ReportedState::SignedIn),
+        2 => Ok(models::ReportedState::SignedOut),
+        other => Err(SidError::Storage(format!(
+            "reported application session state {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct ReportedApplicationSessionRow {
+    pub session_id: SessionId,
+    pub client_id: String,
+    pub application_session: String,
+    pub profile_id: ProfileId,
+    pub state: i16,
+    pub observed_at: PgTime,
+    pub received_at: PgTime,
+    pub session_expires_at: PgTime,
+}
+
+impl ReportedApplicationSessionRow {
+    pub fn into_domain(self) -> SidResult<models::ReportedApplicationSession<ProfileId>> {
+        Ok(models::ReportedApplicationSession {
+            session_id: self.session_id,
+            owner: self.profile_id,
+            client_id: self.client_id,
+            application_session: self.application_session,
+            state: reported_state(self.state)?,
+            observed_at: self.observed_at.jiff(),
+            received_at: self.received_at.jiff(),
+            session_expires_at: self.session_expires_at.jiff(),
+        })
+    }
+}
+
 // ── Email provider config ──────────────────────────────────────────────────
 
 #[derive(sqlx::FromRow)]

@@ -125,6 +125,21 @@ impl GrantStore for MemoryGrants {
         Ok(())
     }
 
+    async fn report_application_session(
+        &self,
+        _report: &sid_core::models::ApplicationSessionReport,
+        _ctx: MutationContext,
+    ) -> sid_core::Result<sid_core::models::ReportOutcome> {
+        unimplemented!("the grant engine's tests report no application sessions")
+    }
+
+    async fn list_application_sessions(
+        &self,
+        _owner: &Account,
+    ) -> sid_core::Result<Vec<sid_core::models::ReportedApplicationSession<Account>>> {
+        unimplemented!("the grant engine's tests report no application sessions")
+    }
+
     async fn delete_session(
         &self,
         id: SessionId,

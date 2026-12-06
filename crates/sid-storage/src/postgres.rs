@@ -2342,6 +2342,135 @@ impl GrantStore for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
+    async fn report_application_session(
+        &self,
+        report: &sid_core::models::ApplicationSessionReport,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::ReportOutcome> {
+        use sid_core::models::{IssuedSessionState, ReportOutcome, ReportWrite, StoredReport};
+        let storage = |what: &str| {
+            let what = what.to_owned();
+            move |e: sqlx::Error| SidError::Storage(format!("{what}: {e}"))
+        };
+        let mut tx = self.pool.begin().await.map_err(storage("begin tx"))?;
+        // The session row's lock orders this report with the session's end
+        // (a deletion waits for it, a report after it sees the session gone)
+        // and with other reports under the session, so two first reports of
+        // one local session cannot both insert.
+        let issued: Option<(Option<String>, ProfileId, crate::pg_time::PgTime)> = sqlx::query_as(
+            "SELECT client_id, profile_id, expires_at FROM sessions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(report.session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage("read the reported session"))?;
+        let stored: Option<(i16, crate::pg_time::PgTime)> = sqlx::query_as(
+            "SELECT state, observed_at FROM reported_application_sessions
+             WHERE session_id = $1 AND client_id = $2 AND application_session = $3
+             FOR UPDATE",
+        )
+        .bind(report.session_id)
+        .bind(&report.client_id)
+        .bind(&report.application_session)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage("read the stored report"))?;
+        let stored = stored
+            .map(|(state, observed_at)| {
+                crate::pg_row::reported_state(state).map(|state| StoredReport {
+                    state,
+                    observed_at: observed_at.jiff(),
+                })
+            })
+            .transpose()?;
+        let state = match &issued {
+            Some((client_id, _, expires_at)) if expires_at.jiff() > report.received_at => {
+                IssuedSessionState::Live {
+                    client_id: client_id.as_deref(),
+                }
+            }
+            Some((client_id, _, _)) => IssuedSessionState::Expired {
+                client_id: client_id.as_deref(),
+            },
+            None => IssuedSessionState::Gone,
+        };
+        let code = crate::pg_row::reported_state_code(report.state);
+        match report.decide(state, stored) {
+            ReportWrite::Nothing(outcome) => return Ok(outcome),
+            ReportWrite::Insert => {
+                let Some((_, owner, expires_at)) = issued else {
+                    return Err(SidError::Internal(
+                        "a report stored without its session".into(),
+                    ));
+                };
+                // Reports of this owner past their retention go first.
+                sqlx::query(
+                    "DELETE FROM reported_application_sessions
+                     WHERE profile_id = $1 AND session_expires_at < $2",
+                )
+                .bind(owner)
+                .bind((report.received_at - sid_core::models::REPORT_KEPT_AFTER_EXPIRY).pg())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage("purge reports past retention"))?;
+                sqlx::query(
+                    "INSERT INTO reported_application_sessions
+                     (session_id, client_id, application_session, profile_id, state,
+                      observed_at, received_at, session_expires_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(report.session_id)
+                .bind(&report.client_id)
+                .bind(&report.application_session)
+                .bind(owner)
+                .bind(code)
+                .bind(report.observed_at.pg())
+                .bind(report.received_at.pg())
+                .bind(expires_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage("store the report"))?;
+            }
+            ReportWrite::Update => {
+                sqlx::query(
+                    "UPDATE reported_application_sessions
+                     SET state = $4, observed_at = $5, received_at = $6
+                     WHERE session_id = $1 AND client_id = $2 AND application_session = $3",
+                )
+                .bind(report.session_id)
+                .bind(&report.client_id)
+                .bind(&report.application_session)
+                .bind(code)
+                .bind(report.observed_at.pg())
+                .bind(report.received_at.pg())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage("update the report"))?;
+            }
+        }
+        Self::audit_in_tx(&mut tx, &format!("session:{}", report.session_id), audit).await?;
+        tx.commit().await.map_err(storage("commit tx"))?;
+        Ok(ReportOutcome::Recorded)
+    }
+
+    async fn list_application_sessions(
+        &self,
+        owner: &ProfileId,
+    ) -> SidResult<Vec<sid_core::models::ReportedApplicationSession<ProfileId>>> {
+        let kept_from = (Timestamp::now() - sid_core::models::REPORT_KEPT_AFTER_EXPIRY).pg();
+        let rows = sqlx::query_as::<_, crate::pg_row::ReportedApplicationSessionRow>(
+            "SELECT * FROM reported_application_sessions
+             WHERE profile_id = $1 AND session_expires_at >= $2
+             ORDER BY received_at DESC",
+        )
+        .bind(*owner)
+        .bind(kept_from)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list reported sessions: {e}")))?;
+        rows.into_iter().map(|r| r.into_domain()).collect()
+    }
+
     async fn touch_session(&self, id: SessionId, at: Timestamp) -> SidResult<()> {
         // GREATEST ignores a NULL argument, so a first touch sets the value.
         sqlx::query(

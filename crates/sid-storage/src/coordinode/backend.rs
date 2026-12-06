@@ -174,6 +174,21 @@ impl GrantStore for CoordinodeBackend {
         CoordinodeBackend::list_sessions(self, *owner).await
     }
 
+    async fn report_application_session(
+        &self,
+        report: &sid_core::models::ApplicationSessionReport,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::ReportOutcome> {
+        CoordinodeBackend::report_application_session(self, report, ctx).await
+    }
+
+    async fn list_application_sessions(
+        &self,
+        owner: &ProfileId,
+    ) -> Result<Vec<sid_core::models::ReportedApplicationSession<ProfileId>>> {
+        CoordinodeBackend::list_application_sessions(self, *owner).await
+    }
+
     async fn touch_session(&self, id: SessionId, at: Timestamp) -> Result<()> {
         CoordinodeBackend::touch_session(self, id, at).await
     }

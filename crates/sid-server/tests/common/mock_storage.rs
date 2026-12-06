@@ -1501,6 +1501,25 @@ impl GrantStore for MockStorage {
         Ok(sessions)
     }
 
+    /// Reports are exercised against the real stores (the storage
+    /// conformance suite); this mock keeps none.
+    async fn report_application_session(
+        &self,
+        _report: &sid_core::models::ApplicationSessionReport,
+        _ctx: MutationContext,
+    ) -> SidResult<sid_core::models::ReportOutcome> {
+        Err(sid_core::Error::Unavailable(
+            "the mock storage keeps no application session reports".into(),
+        ))
+    }
+
+    async fn list_application_sessions(
+        &self,
+        _owner: &ProfileId,
+    ) -> SidResult<Vec<sid_core::models::ReportedApplicationSession<ProfileId>>> {
+        Ok(Vec::new())
+    }
+
     async fn touch_session(&self, id: SessionId, at: jiff::Timestamp) -> SidResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(session) = inner.sessions.get_mut(&id) {

@@ -78,6 +78,7 @@ pub mod provisioning_connector;
 pub mod refresh_token;
 pub mod registration;
 pub mod registration_source;
+pub mod reported_session;
 pub mod revocation;
 pub mod scim_outbound;
 pub mod security_policy;
@@ -124,7 +125,7 @@ pub use authz::{
 };
 pub use backchannel_logout::{
     LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, LogoutRetries, LogoutRetriesByClient,
-    TooManyLogoutRetries,
+    TooManyLogoutRetries, logout_work_id,
 };
 pub use blob::{BlobError, BlobMeta, BlobStorageStatus, EncryptedBlob};
 pub use bootstrap_policy::{AdministrativeWork, BootstrapPolicy, CentralAdoption};
@@ -270,6 +271,10 @@ pub use registration::{
     Admission, EnrollmentGate, NewRegistration, NewUserHandle, SignupIdentifier, SourceRecording,
 };
 pub use registration_source::{RegistrationSource, RegistrationSourceType, UtmParams};
+pub use reported_session::{
+    ApplicationSessionReport, ApplicationTermination, IssuedSessionState, REPORT_KEPT_AFTER_EXPIRY,
+    ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, StoredReport,
+};
 pub use revocation::{
     CascadeEntry, CascadeTier, RevocationId, RevocationMode, RevocationReason, RevocationRequest,
     RevocationTarget,

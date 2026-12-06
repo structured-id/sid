@@ -1956,3 +1956,246 @@ fn sorted<O>(mut grants: SessionGrants<O>) -> SessionGrants<O> {
     grants.native_generations.sort_by_key(|g| g.generation.id);
     grants
 }
+
+// ── Reported application sessions ──
+
+const SITE: &str = "conformance-site";
+
+/// A stored session `owner` signed in to client `client`, as an issued grant.
+async fn issued<H: GrantHarness>(h: &H, owner: H::Owner, client: &str) -> Session<H::Owner> {
+    let mut s = session(owner);
+    s.client_id = Some(client.to_owned());
+    h.store()
+        .create_session_atomic(&s, 0, None, ctx())
+        .await
+        .expect("an issued session");
+    s
+}
+
+fn report(
+    session: SessionId,
+    client: &str,
+    local: &str,
+    state: sid_core::models::ReportedState,
+    observed: Timestamp,
+) -> sid_core::models::ApplicationSessionReport {
+    sid_core::models::ApplicationSessionReport {
+        session_id: session,
+        client_id: client.to_owned(),
+        application_session: local.to_owned(),
+        state,
+        observed_at: ms(observed),
+        received_at: ms(Timestamp::now()),
+    }
+}
+
+/// What `owner`'s listing holds for local session `local`.
+async fn reported<H: GrantHarness>(
+    h: &H,
+    owner: &H::Owner,
+    local: &str,
+) -> Option<sid_core::models::ReportedApplicationSession<H::Owner>> {
+    h.store()
+        .list_application_sessions(owner)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.application_session == local)
+}
+
+/// A site's report of a local session under a session it was given is
+/// stored with its owner and listed; a local session it never reported is
+/// not; another owner sees none of it. Reports of two local sessions under
+/// one issued session stay apart: signing one out leaves the other.
+pub async fn a_reported_session_is_listed_and_an_unreported_one_is_not<H: GrantHarness>(h: &H) {
+    use sid_core::models::{ReportOutcome, ReportedState::*};
+    let owner = h.owner().await;
+    let other = h.owner().await;
+    let s = issued(h, owner.clone(), SITE).await;
+    let t0 = Timestamp::now() - Duration::from_mins(5);
+    for local in ["first", "second"] {
+        assert_eq!(
+            h.store()
+                .report_application_session(&report(s.id, SITE, local, SignedIn, t0), ctx())
+                .await
+                .unwrap(),
+            ReportOutcome::Recorded
+        );
+    }
+    let first = reported(h, &owner, "first").await.expect("listed");
+    assert_eq!(first.session_id, s.id);
+    assert_eq!(first.owner, owner);
+    assert_eq!(first.client_id, SITE);
+    assert_eq!(first.state, SignedIn);
+    assert_eq!(first.observed_at, ms(t0));
+    assert!(reported(h, &owner, "never-reported").await.is_none());
+    assert!(
+        h.store()
+            .list_application_sessions(&other)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    h.store()
+        .report_application_session(&report(s.id, SITE, "first", SignedOut, t0), ctx())
+        .await
+        .unwrap();
+    assert_eq!(reported(h, &owner, "first").await.unwrap().state, SignedOut);
+    assert_eq!(reported(h, &owner, "second").await.unwrap().state, SignedIn);
+}
+
+/// Only the session's own client reports it: another client's report of
+/// it, live or after its end, is `NotFound` and changes nothing, and so is
+/// a report of a session never issued.
+pub async fn only_the_sessions_client_reports_it<H: GrantHarness>(h: &H) {
+    use sid_core::models::{ReportOutcome, ReportedState::*};
+    let owner = h.owner().await;
+    let s = issued(h, owner.clone(), SITE).await;
+    let now = Timestamp::now();
+    for state in [SignedIn, SignedOut] {
+        assert_eq!(
+            h.store()
+                .report_application_session(&report(s.id, "other-site", "x", state, now), ctx())
+                .await
+                .unwrap(),
+            ReportOutcome::NotFound
+        );
+    }
+    assert_eq!(
+        h.store()
+            .report_application_session(
+                &report(SessionId::generate(), SITE, "x", SignedIn, now),
+                ctx()
+            )
+            .await
+            .unwrap(),
+        ReportOutcome::NotFound
+    );
+    h.store()
+        .report_application_session(&report(s.id, SITE, "own", SignedIn, now), ctx())
+        .await
+        .unwrap();
+    h.store().delete_session(s.id, &end(), ctx()).await.unwrap();
+    assert_eq!(
+        h.store()
+            .report_application_session(&report(s.id, "other-site", "own", SignedOut, now), ctx())
+            .await
+            .unwrap(),
+        ReportOutcome::NotFound
+    );
+    assert!(
+        h.store()
+            .list_application_sessions(&owner)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.client_id == SITE),
+        "no other client's report is stored"
+    );
+}
+
+/// A sign-out is final for its local session: a later, equal-time or
+/// replayed sign-in leaves it signed out; a repeated sign-in is a new
+/// observation only when observed later; an ended session takes no
+/// sign-in but keeps its reports readable and takes a final sign-out.
+pub async fn a_signed_out_session_stays_signed_out<H: GrantHarness>(h: &H) {
+    use sid_core::models::{ReportOutcome, ReportedState::*};
+    let owner = h.owner().await;
+    let s = issued(h, owner.clone(), SITE).await;
+    let t0 = Timestamp::now() - Duration::from_mins(10);
+    let send = |local: &'static str, state, at| {
+        let r = report(s.id, SITE, local, state, at);
+        async move { h.store().report_application_session(&r, ctx()).await }
+    };
+    send("a", SignedIn, t0).await.unwrap();
+    assert_eq!(
+        send("a", SignedIn, t0).await.unwrap(),
+        ReportOutcome::Unchanged,
+        "a replayed observation is not fresh"
+    );
+    assert_eq!(
+        send("a", SignedIn, t0 + Duration::from_mins(1))
+            .await
+            .unwrap(),
+        ReportOutcome::Recorded
+    );
+    // A sign-out observed earlier than the stored sign-in still ends it.
+    assert_eq!(
+        send("a", SignedOut, t0).await.unwrap(),
+        ReportOutcome::Recorded
+    );
+    for at in [t0, t0 + Duration::from_mins(5)] {
+        assert_eq!(
+            send("a", SignedIn, at).await.unwrap(),
+            ReportOutcome::Unchanged
+        );
+    }
+    assert_eq!(reported(h, &owner, "a").await.unwrap().state, SignedOut);
+
+    send("b", SignedIn, t0).await.unwrap();
+    h.store().delete_session(s.id, &end(), ctx()).await.unwrap();
+    assert_eq!(
+        send("b", SignedIn, t0 + Duration::from_mins(2))
+            .await
+            .unwrap(),
+        ReportOutcome::SessionEnded,
+        "a sign-in never revives an ended session"
+    );
+    assert_eq!(reported(h, &owner, "b").await.unwrap().state, SignedIn);
+    assert_eq!(
+        send("b", SignedOut, t0).await.unwrap(),
+        ReportOutcome::Recorded
+    );
+    assert_eq!(reported(h, &owner, "b").await.unwrap().state, SignedOut);
+    assert_eq!(
+        send("c", SignedOut, t0).await.unwrap(),
+        ReportOutcome::NotFound,
+        "an ended session is this client's only through what it stored"
+    );
+}
+
+/// Concurrent reports of one new local session store it once, and a
+/// sign-out racing a sign-in of it ends signed out whatever the order.
+pub async fn concurrent_reports_of_one_session_store_it_once<H: GrantHarness>(h: &H) {
+    use sid_core::models::ReportedState::*;
+    let owner = h.owner().await;
+    let s = issued(h, owner.clone(), SITE).await;
+    let t0 = Timestamp::now() - Duration::from_mins(1);
+    const ROUNDS: usize = 8;
+    const WRITERS: usize = 8;
+    for round in 0..ROUNDS {
+        let local = format!("racing-{round}");
+        // Every writer reports the same new local session at once; one of
+        // them signs it out.
+        let reports: Vec<_> = (0..WRITERS)
+            .map(|i| {
+                let state = if i == WRITERS / 2 {
+                    SignedOut
+                } else {
+                    SignedIn
+                };
+                report(s.id, SITE, &local, state, t0)
+            })
+            .collect();
+        let results = futures::future::join_all(
+            reports
+                .iter()
+                .map(|r| h.store().report_application_session(r, ctx())),
+        )
+        .await;
+        for result in results {
+            result.expect("each report commits or changes nothing");
+        }
+        let listed: Vec<_> = h
+            .store()
+            .list_application_sessions(&owner)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.application_session == local)
+            .collect();
+        assert_eq!(listed.len(), 1, "one stored local session: {listed:?}");
+        assert_eq!(listed[0].state, SignedOut);
+    }
+}
