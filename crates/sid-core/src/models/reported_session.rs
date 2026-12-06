@@ -121,7 +121,18 @@ impl ApplicationSessionReport {
             }
             (Some(_), ReportedState::SignedOut) => ReportWrite::Update,
             (Some(s), ReportedState::SignedIn) => {
-                if self.observed_at > s.observed_at {
+                // At the millisecond every store keeps: a stored time comes
+                // back truncated, so a replay of a finer observation would
+                // otherwise read as later than itself.
+                let observed = self
+                    .observed_at
+                    .round(
+                        jiff::TimestampRound::new()
+                            .smallest(jiff::Unit::Millisecond)
+                            .mode(jiff::RoundMode::Trunc),
+                    )
+                    .unwrap_or(self.observed_at);
+                if observed > s.observed_at {
                     ReportWrite::Update
                 } else {
                     ReportWrite::Nothing(ReportOutcome::Unchanged)

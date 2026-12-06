@@ -436,6 +436,7 @@ macro_rules! __storage_shared_scenarios {
             test_profile_create_and_get test_profile_get_by_username test_profile_get_by_email
             test_profile_get_nonexistent test_profile_get_by_email_not_found
             test_profile_get_by_username_not_found test_profile_update test_profile_delete
+            test_profile_delete_takes_its_reported_sessions
             test_profile_list test_profile_list_pages_cover_each_profile_once
             test_profile_username_uniqueness test_session_save_and_get test_role_roundtrip
             test_many_roles_read_at_once test_cedar_policy_write_contract test_project_write_contract

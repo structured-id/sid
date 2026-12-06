@@ -374,6 +374,69 @@ pub async fn test_profile_delete(backend: &dyn StorageBackend) {
     assert!(result.is_none());
 }
 
+/// Deleting a profile deletes what sites reported of its sessions: nothing
+/// of its local application sessions outlives the account. Bug prevented:
+/// a backend without a cascading key kept the reports, with the profile's id
+/// and the sites' local references, indefinitely.
+pub async fn test_profile_delete_takes_its_reported_sessions(backend: &dyn StorageBackend) {
+    use sid_core::models::{ApplicationSessionReport, ReportOutcome, ReportedState};
+    let profile = create_test_profile("delete-reports");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let mut session = Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    session.client_id = Some("deleted-owner-site".into());
+    backend
+        .create_session_atomic(&session, 0, None, test_audit())
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now();
+    assert_eq!(
+        backend
+            .report_application_session(
+                &ApplicationSessionReport {
+                    session_id: session.id,
+                    client_id: "deleted-owner-site".into(),
+                    application_session: "local".into(),
+                    state: ReportedState::SignedIn,
+                    observed_at: now,
+                    received_at: now,
+                },
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        ReportOutcome::Recorded
+    );
+    assert_eq!(
+        backend
+            .list_application_sessions(&profile.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    backend
+        .delete_profile(profile.id, test_audit())
+        .await
+        .unwrap();
+
+    assert!(
+        backend
+            .list_application_sessions(&profile.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the deleted profile's reports remain"
+    );
+}
+
 pub async fn test_profile_list(backend: &dyn StorageBackend) {
     for i in 0..3 {
         let p = create_test_profile(&format!("list_{}", i));

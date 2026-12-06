@@ -126,6 +126,36 @@ fn a_repeated_sign_in_counts_only_when_observed_later() {
     }
 }
 
+// A replayed sign-in whose observation carries more precision than the
+// store keeps (stored back truncated: microseconds in SQL, milliseconds in
+// documents) is no newer than what was stored. Bug prevented: every replay
+// of a nanosecond observation read as a fresh one and refreshed the
+// report's receipt time.
+#[test]
+fn a_replay_finer_than_the_stored_precision_is_not_newer() {
+    let mut replay = report(SignedIn, 0);
+    replay.observed_at = at(0) + SignedDuration::from_nanos(123_456_789);
+    for kept in [jiff::Unit::Microsecond, jiff::Unit::Millisecond] {
+        let stored_at = replay
+            .observed_at
+            .round(
+                jiff::TimestampRound::new()
+                    .smallest(kept)
+                    .mode(jiff::RoundMode::Trunc),
+            )
+            .unwrap();
+        let stored = Some(StoredReport {
+            state: SignedIn,
+            observed_at: stored_at,
+        });
+        assert_eq!(
+            replay.decide(LIVE, stored),
+            ReportWrite::Nothing(ReportOutcome::Unchanged),
+            "{kept:?}"
+        );
+    }
+}
+
 // A sign-in never revives an ended issued session, stored before or not.
 #[test]
 fn a_sign_in_for_an_ended_session_is_refused() {
