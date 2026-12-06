@@ -242,6 +242,69 @@ async fn a_lost_history_master_raises_no_cutoff() {
     assert!(!master.path().exists());
 }
 
+/// A server installation wraps its DEK under the Cluster KEK, apart from the
+/// field keys: after a rotation of that KEK (the new version delivered, then
+/// named current) the reopened installation re-encrypts the same DEK, so its
+/// OPAQUE setup is unchanged; the field key versions are untouched. Without
+/// the version the DEK is stored under, the open fails, and no new DEK or
+/// setup replaces the stored one.
+#[tokio::test]
+async fn the_cluster_kek_rotates_without_touching_the_opaque_setup() {
+    let (storage, master) = (sqlite().await, MasterKey::new());
+    let kek_dir = master.0.join("kek");
+    std::fs::create_dir_all(&kek_dir).unwrap();
+    std::fs::write(kek_dir.join("kek.1"), [7u8; 32]).unwrap();
+    std::fs::write(kek_dir.join("kek_version"), "1").unwrap();
+    async fn open(
+        storage: &Arc<sid_storage::sqlite::SqliteBackend>,
+        master: &MasterKey,
+        dir: PathBuf,
+    ) -> Result<Installation, InstallationError> {
+        let keys = sid_authn::field_keys::KekKeyManager::open(
+            Arc::new(sid_org_crypto::file_kek_source::FileKekSource::new(dir)),
+            Arc::new(sid_crypto::RustCryptoPrimitives::new()),
+        )
+        .await
+        .unwrap();
+        Installation::open_with_dek_keys(storage.clone(), settings(master, None), Arc::new(keys))
+            .await
+    }
+    let first = open(&storage, &master, kek_dir.clone()).await.unwrap();
+    let setup = first.opaque_router.setup().0.clone();
+    let stored = storage
+        .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+        .await
+        .unwrap();
+    let field_versions = storage.list_key_versions().await.unwrap();
+
+    std::fs::write(kek_dir.join("kek.2"), [8u8; 32]).unwrap();
+    std::fs::write(kek_dir.join("kek_version"), "2").unwrap();
+    let rotated = open(&storage, &master, kek_dir.clone()).await.unwrap();
+    assert_eq!(rotated.opaque_router.setup().0, setup);
+    assert_eq!(
+        storage
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
+        stored
+    );
+    assert_eq!(storage.list_key_versions().await.unwrap(), field_versions);
+
+    std::fs::remove_file(kek_dir.join("kek.2")).unwrap();
+    std::fs::write(kek_dir.join("kek_version"), "1").unwrap();
+    assert!(matches!(
+        open(&storage, &master, kek_dir.clone()).await,
+        Err(InstallationError::Opaque(_))
+    ));
+    assert_eq!(
+        storage
+            .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+            .await
+            .unwrap(),
+        stored
+    );
+}
+
 /// An issuer without a host names no organization and is refused.
 #[tokio::test]
 async fn an_issuer_without_a_host_is_refused() {

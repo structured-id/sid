@@ -413,6 +413,203 @@ fn a_taken_staging_name_is_left_alone_and_reported() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+/// A mounted key directory with `selector` as its `kek_version` and the
+/// keys `(version, byte)`, each 32 copies of its byte.
+fn mounted(selector: Option<&str>, keys: &[(u32, u8)]) -> std::path::PathBuf {
+    let dir = temp_path("kek");
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(selector) = selector {
+        std::fs::write(dir.join("kek_version"), selector).unwrap();
+    }
+    for (version, byte) in keys {
+        std::fs::write(dir.join(format!("kek.{version}")), [*byte; 32]).unwrap();
+    }
+    dir
+}
+
+/// A source that counts the keys fetched from it.
+struct Counting {
+    inner: sid_org_crypto::file_kek_source::FileKekSource,
+    fetched: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl sid_org_crypto::KekSource for Counting {
+    async fn fetch_kek(
+        &self,
+        version: u32,
+    ) -> Result<secrecy::SecretBox<[u8; 32]>, sid_org_crypto::OrgCryptoError> {
+        self.fetched
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.fetch_kek(version).await
+    }
+    async fn current_version(&self) -> Result<u32, sid_org_crypto::OrgCryptoError> {
+        self.inner.current_version().await
+    }
+    fn kind(&self) -> &'static str {
+        "counting"
+    }
+}
+
+async fn kek_manager(dir: &std::path::Path) -> KekKeyManager {
+    KekKeyManager::open(
+        Arc::new(sid_org_crypto::file_kek_source::FileKekSource::new(dir)),
+        rust_crypto(),
+    )
+    .await
+    .unwrap()
+}
+
+/// A cold start reads the current version and fetches no key; the first
+/// use fetches it, and later uses within the cache window fetch nothing more.
+/// Bug prevented: keys warmed up at start, widening their time in memory.
+#[tokio::test]
+async fn a_cold_start_fetches_the_key_on_first_use() {
+    let dir = mounted(Some("1"), &[(1, 7)]);
+    let source = Arc::new(Counting {
+        inner: sid_org_crypto::file_kek_source::FileKekSource::new(&dir),
+        fetched: Default::default(),
+    });
+    let keys = KekKeyManager::open(source.clone(), rust_crypto())
+        .await
+        .unwrap();
+    assert_eq!(keys.current_key_version(), 1);
+    assert_eq!(source.fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let sealed = keys.encrypt(b"secret", "ctx").await.unwrap();
+    assert_eq!(sealed.key_version, 1);
+    assert_eq!(keys.decrypt(&sealed, "ctx").await.unwrap(), b"secret");
+    assert_eq!(source.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+/// A directory without its selector is refused at start, never taken as
+/// version 1, though `kek.1` is there; a selector naming 0 is refused too.
+#[tokio::test]
+async fn a_missing_selector_is_not_version_one() {
+    let dir = mounted(None, &[(1, 7)]);
+    let source = Arc::new(sid_org_crypto::file_kek_source::FileKekSource::new(&dir));
+    assert!(matches!(
+        KekKeyManager::open(source, rust_crypto()).await,
+        Err(KeySourceError::Source(_))
+    ));
+    std::fs::write(dir.join("kek_version"), "0").unwrap();
+    let source = Arc::new(sid_org_crypto::file_kek_source::FileKekSource::new(&dir));
+    assert!(matches!(
+        KekKeyManager::open(source, rust_crypto()).await,
+        Err(KeySourceError::VersionZero)
+    ));
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+/// A field under a version the source does not have fails to open, naming
+/// that version; no other version's key is tried in its place.
+#[tokio::test]
+async fn an_unknown_version_fails_and_no_other_key_is_tried() {
+    let dir = mounted(Some("2"), &[(2, 8)]);
+    let keys = kek_manager(&dir).await;
+    let mut sealed = keys.encrypt(b"secret", "ctx").await.unwrap();
+    sealed.key_version = 5;
+    let err = keys.decrypt(&sealed, "ctx").await.unwrap_err();
+    assert!(err.to_string().contains("key version 5"), "{err}");
+    // The current key opens nothing sealed under another version's label.
+    sealed.key_version = 2;
+    assert_eq!(keys.decrypt(&sealed, "ctx").await.unwrap(), b"secret");
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+/// After rotation (the new key delivered, then named current) a restarted
+/// replica writes under the new version and still opens what the old one
+/// wrote; the installation DEK is re-encrypted forward once, the same DEK.
+/// Without the old version's file the old data is an error, not a new key.
+#[tokio::test]
+async fn rotation_keeps_old_fields_and_rewraps_the_installation_key() {
+    use crate::installation_dek;
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .expect("in-memory SQLite");
+    let dir = mounted(Some("1"), &[(1, 7)]);
+    let before = kek_manager(&dir).await;
+    let old = before.encrypt(b"old field", "ctx").await.unwrap();
+    let dek = installation_dek::open(&storage, &before).await.unwrap();
+
+    std::fs::write(dir.join("kek.2"), [8u8; 32]).unwrap();
+    std::fs::write(dir.join("kek_version"), "2").unwrap();
+    let after = kek_manager(&dir).await;
+    assert_eq!(after.current_key_version(), 2);
+    let new = after.encrypt(b"new field", "ctx").await.unwrap();
+    assert_eq!(new.key_version, 2);
+    assert_eq!(after.decrypt(&old, "ctx").await.unwrap(), b"old field");
+    assert_eq!(
+        installation_dek::rewrap(&storage, &after).await.unwrap(),
+        installation_dek::Rewrap::Rewrapped { from: 1, to: 2 }
+    );
+    use secrecy::ExposeSecret;
+    assert_eq!(
+        installation_dek::open(&storage, &after)
+            .await
+            .unwrap()
+            .expose_secret(),
+        dek.expose_secret()
+    );
+    // A replica still holding version 1 in its cache writes under it, and
+    // the rotated replica reads that; its rewrap never moves the DEK back.
+    let late = before.encrypt(b"late write", "ctx").await.unwrap();
+    assert_eq!(late.key_version, 1);
+    assert_eq!(after.decrypt(&late, "ctx").await.unwrap(), b"late write");
+    assert!(matches!(
+        installation_dek::rewrap(&storage, &before).await.unwrap(),
+        installation_dek::Rewrap::Current(_)
+    ));
+    assert_eq!(
+        installation_dek::open(&storage, &after)
+            .await
+            .unwrap()
+            .expose_secret(),
+        dek.expose_secret()
+    );
+
+    std::fs::remove_file(dir.join("kek.1")).unwrap();
+    let without_old = kek_manager(&dir).await;
+    assert!(without_old.decrypt(&old, "ctx").await.is_err());
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+/// The selection names one software source and assumes none: unset or
+/// unknown is refused, `file` needs its directory.
+#[test]
+fn the_key_source_is_selected_explicitly() {
+    // SAFETY: nextest runs each test in its own process and this test starts
+    // no threads, so nothing reads the environment concurrently.
+    unsafe {
+        std::env::remove_var("SID_KEK_SOURCE");
+        std::env::remove_var("SID_KEK_DIR");
+    }
+    assert!(matches!(
+        kek_source_from_env().map(|_| ()),
+        Err(KeySourceError::Selection(None))
+    ));
+    // SAFETY: as above.
+    unsafe { std::env::set_var("SID_KEK_SOURCE", "kms") };
+    assert!(matches!(
+        kek_source_from_env().map(|_| ()),
+        Err(KeySourceError::Selection(Some(_)))
+    ));
+    // SAFETY: as above.
+    unsafe { std::env::set_var("SID_KEK_SOURCE", "file") };
+    assert!(matches!(
+        kek_source_from_env().map(|_| ()),
+        Err(KeySourceError::Directory)
+    ));
+    // SAFETY: as above.
+    unsafe { std::env::set_var("SID_KEK_DIR", "/run/sid/kek") };
+    assert_eq!(kek_source_from_env().unwrap().kind(), "file");
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var("SID_KEK_SOURCE");
+        std::env::remove_var("SID_KEK_DIR");
+    }
+}
+
 /// A master file of the wrong length is refused rather than padded, cut or
 /// replaced.
 #[tokio::test]

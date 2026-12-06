@@ -87,6 +87,8 @@ jiff-sqlx = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # The file-backed SQLite store of the keyed command bench.
 tempfile = "3"
+# The mounted Cluster KEK directory of the DEK custody test.
+sid-org-crypto = { workspace = true }
 
 [[bench]]
 name = "keyed_commands"

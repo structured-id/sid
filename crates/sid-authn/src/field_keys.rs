@@ -289,5 +289,159 @@ pub async fn field_key_manager(
     Ok(Arc::new(manager))
 }
 
+/// How long a fetched key-encryption key stays in memory before it is erased
+/// and fetched again on the next use.
+pub const KEK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Why the deployment's key source could not be selected or read.
+#[derive(Debug, thiserror::Error)]
+pub enum KeySourceError {
+    /// `SID_KEK_SOURCE` is unset or names no software source: no source is
+    /// assumed.
+    #[error("SID_KEK_SOURCE must be `env` or `file`, got {0:?}")]
+    Selection(Option<String>),
+    #[error("SID_KEK_DIR must name the mounted key directory when SID_KEK_SOURCE=file")]
+    Directory,
+    #[error("key source: {0}")]
+    Source(#[from] sid_org_crypto::OrgCryptoError),
+    /// Key versions are numbered from 1; a source naming 0 is misconfigured.
+    #[error("key source names version 0: versions are numbered from 1")]
+    VersionZero,
+}
+
+/// The software key source the deployment selects with `SID_KEK_SOURCE`:
+/// `env` reads `SID_CLUSTER_KEK` with its required `SID_CLUSTER_KEK_VERSION`;
+/// `file` reads the directory `SID_KEK_DIR` (its `kek_version` selector and
+/// immutable `kek.<n>` files). Nothing is assumed when it is unset, and no
+/// source falls back to another.
+pub fn kek_source_from_env() -> Result<Arc<dyn sid_org_crypto::KekSource>, KeySourceError> {
+    let selected = std::env::var("SID_KEK_SOURCE").ok();
+    match selected.as_deref().map(str::trim) {
+        Some("env") => Ok(Arc::new(
+            sid_org_crypto::kek_source::EnvVarKekSource::from_env()?,
+        )),
+        Some("file") => {
+            let dir = std::env::var_os("SID_KEK_DIR")
+                .filter(|dir| !dir.is_empty())
+                .ok_or(KeySourceError::Directory)?;
+            Ok(Arc::new(
+                sid_org_crypto::file_kek_source::FileKekSource::new(dir),
+            ))
+        }
+        _ => Err(KeySourceError::Selection(selected)),
+    }
+}
+
+/// The deployment's Cluster KEK as the key manager a server installation
+/// wraps its random installation DEK under ([`crate::installation_dek`]):
+/// every version is an independent key the source supplies, never derived by
+/// this process. A value is sealed under the source's current version and
+/// opened under the exact version it records. Keys are fetched when first
+/// used and held for [`KEK_CACHE_TTL`], with no warm-up at start; a version
+/// the source no longer has is an error, never another key. Field encryption
+/// keeps its own key manager ([`field_key_manager`]), and an embedding host
+/// keeps its own custody of the DEK.
+pub struct KekKeyManager {
+    cache: sid_org_crypto::kek_cache::KekCache,
+    /// The current version as last read from the source: what
+    /// [`KeyManager::current_key_version`] answers between encryptions.
+    current: std::sync::atomic::AtomicU32,
+    crypto: Arc<dyn CryptoPrimitives>,
+}
+
+impl KekKeyManager {
+    /// Field encryption over `source`. Its current version is read now, so a
+    /// missing or malformed selector fails at start; no key is fetched until
+    /// one is used.
+    pub async fn open(
+        source: Arc<dyn sid_org_crypto::KekSource>,
+        crypto: Arc<dyn CryptoPrimitives>,
+    ) -> Result<Self, KeySourceError> {
+        let current = source.current_version().await?;
+        if current == 0 {
+            return Err(KeySourceError::VersionZero);
+        }
+        Ok(Self {
+            cache: sid_org_crypto::kek_cache::KekCache::new(source, KEK_CACHE_TTL),
+            current: std::sync::atomic::AtomicU32::new(current),
+            crypto,
+        })
+    }
+}
+
+/// The source's refusal as a key manager error naming the version asked.
+fn source_error(
+    version: Option<u32>,
+    e: sid_org_crypto::OrgCryptoError,
+) -> sid_keys::KeyManagerError {
+    match version {
+        Some(version) => sid_keys::KeyManagerError::Other(format!("key version {version}: {e}")),
+        None => sid_keys::KeyManagerError::Other(format!("current key version: {e}")),
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyManager for KekKeyManager {
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<sid_keys::EncryptedField> {
+        use secrecy::ExposeSecret;
+        let (version, key) = self
+            .cache
+            .current()
+            .await
+            .map_err(|e| source_error(None, e))?;
+        if version == 0 {
+            return Err(sid_keys::KeyManagerError::InvalidVersions(
+                "the key source names version 0: versions are numbered from 1".into(),
+            ));
+        }
+        self.current
+            .store(version, std::sync::atomic::Ordering::Relaxed);
+        let nonce = self.crypto.random_nonce()?;
+        let ciphertext = self
+            .crypto
+            .aes_256_gcm_encrypt(key.expose_secret(), &nonce, plaintext, context.as_bytes())
+            .map_err(|e| sid_keys::KeyManagerError::Encryption(e.to_string()))?;
+        Ok(sid_keys::EncryptedField {
+            ciphertext,
+            nonce,
+            key_version: version,
+            context: context.to_string(),
+        })
+    }
+
+    async fn decrypt(
+        &self,
+        field: &sid_keys::EncryptedField,
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<Vec<u8>> {
+        use secrecy::ExposeSecret;
+        // The context names a record, not a secret: a plain comparison.
+        if field.context != context {
+            return Err(sid_keys::KeyManagerError::ContextMismatch);
+        }
+        let key = self
+            .cache
+            .fetch(field.key_version)
+            .await
+            .map_err(|e| source_error(Some(field.key_version), e))?;
+        self.crypto
+            .aes_256_gcm_decrypt(
+                key.expose_secret(),
+                &field.nonce,
+                &field.ciphertext,
+                context.as_bytes(),
+            )
+            .map_err(|e| sid_keys::KeyManagerError::Decryption(e.to_string()))
+    }
+
+    fn current_key_version(&self) -> u32 {
+        self.current.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 mod tests;
