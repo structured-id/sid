@@ -1403,6 +1403,7 @@ async fn history(source: &SqliteBackend) {
     sid_authn::opaque::server_setup::load_or_create(
         source,
         &field_keys,
+        sid_authn::installation_dek::InstallationDekWrapping::FieldKeys,
         &sid_authn::opaque::PallasOpaque::new(),
     )
     .await

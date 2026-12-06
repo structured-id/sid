@@ -292,6 +292,7 @@ pub async fn stored_opaque_router(storage: &dyn StorageBackend) -> Arc<OpaqueRou
     let setup = sid_authn::opaque::server_setup::load_or_create(
         storage,
         test_key_manager().as_ref(),
+        sid_authn::installation_dek::InstallationDekWrapping::FieldKeys,
         primary.as_ref(),
     )
     .await

@@ -15,12 +15,40 @@ use secrecy::{ExposeSecret, SecretBox};
 use sid_core::models::{AuditEntry, InstanceSecret};
 use sid_keys::KeyManager;
 use sid_org_crypto::envelope;
+pub use sid_plugin::InstallationDekWrapping;
 use sid_plugin::InstanceSecretStore;
 
 use crate::instance_secret;
 use crate::sealed_secret::{self, SealedSecretError};
 
 const SECRET: InstanceSecret = InstanceSecret::InstallationDek;
+
+/// The sealing context of the DEK under `wrapping`. It is the AEAD's
+/// associated data, so a DEK sealed under one custody never opens as the
+/// other's, and the stored record names which custody sealed it.
+pub fn sealing_context(wrapping: InstallationDekWrapping) -> String {
+    let field_keys = instance_secret::context(SECRET);
+    match wrapping {
+        InstallationDekWrapping::FieldKeys => field_keys,
+        InstallationDekWrapping::ClusterKek => format!("{field_keys}:cluster_kek"),
+    }
+}
+
+/// What the stored DEK `stored` is sealed under and the key version recorded
+/// with it, from its public metadata, without opening it.
+pub fn wrapping(stored: &[u8]) -> Result<(InstallationDekWrapping, u32), SealedSecretError> {
+    for wrapping in [
+        InstallationDekWrapping::FieldKeys,
+        InstallationDekWrapping::ClusterKek,
+    ] {
+        match sealed_secret::inspect(&sealing_context(wrapping), stored) {
+            Ok(field) => return Ok((wrapping, field.key_version)),
+            Err(SealedSecretError::ContextMismatch) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(SealedSecretError::ContextMismatch)
+}
 
 /// Why the installation DEK could not be opened or rewrapped.
 #[derive(Debug, thiserror::Error)]
@@ -51,13 +79,14 @@ pub enum Rewrap {
     Lost,
 }
 
-/// The DEK of `stored`, opened under the key version it names, with that
-/// version.
+/// The DEK of `stored`, opened under `wrapping` at the key version it names,
+/// with that version. A DEK sealed under the other custody is refused.
 async fn open_stored(
     keys: &dyn KeyManager,
+    wrapping: InstallationDekWrapping,
     stored: &[u8],
 ) -> Result<(u32, SecretBox<[u8; 32]>, Option<Vec<u8>>), InstallationDekError> {
-    let context = instance_secret::context(SECRET);
+    let context = sealing_context(wrapping);
     let version = sealed_secret::inspect(&context, stored)?.key_version;
     let opened = sealed_secret::open(keys, &context, stored).await?;
     let bytes: [u8; 32] = opened
@@ -104,12 +133,13 @@ async fn replace(
 pub async fn rewrap(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,
+    wrapping: InstallationDekWrapping,
 ) -> Result<Rewrap, InstallationDekError> {
     let stored = storage
         .get_instance_secret(SECRET)
         .await?
         .ok_or(InstallationDekError::Missing)?;
-    let (from, _, resealed) = open_stored(keys, &stored).await?;
+    let (from, _, resealed) = open_stored(keys, wrapping, &stored).await?;
     let to = keys.current_key_version();
     match resealed {
         Some(resealed) if from < to => replace(storage, &stored, &resealed, (from, to)).await,
@@ -126,11 +156,11 @@ pub async fn rewrap(
 pub async fn open(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,
+    wrapping: InstallationDekWrapping,
 ) -> Result<SecretBox<[u8; 32]>, InstallationDekError> {
     if storage.get_instance_secret(SECRET).await?.is_none() {
         let dek = zeroize::Zeroizing::new(envelope::random_key());
-        let sealed =
-            sealed_secret::seal(keys, &instance_secret::context(SECRET), dek.as_slice()).await?;
+        let sealed = sealed_secret::seal(keys, &sealing_context(wrapping), dek.as_slice()).await?;
         // Replicas starting together race here: the first insert is kept and
         // every one of them opens that one below.
         storage
@@ -145,7 +175,7 @@ pub async fn open(
         .get_instance_secret(SECRET)
         .await?
         .ok_or(InstallationDekError::Missing)?;
-    let (from, dek, resealed) = open_stored(keys, &stored).await?;
+    let (from, dek, resealed) = open_stored(keys, wrapping, &stored).await?;
     let to = keys.current_key_version();
     if let Some(resealed) = resealed
         && from < to

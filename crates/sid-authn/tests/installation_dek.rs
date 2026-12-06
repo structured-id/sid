@@ -21,6 +21,10 @@ use sid_storage::testing::IsolatedPostgres;
 /// The installation's master secret, held by the host outside the database.
 const MASTER: [u8; 32] = [0x11; 32];
 
+/// The data key is kept under the host's field keys.
+const FIELD: installation_dek::InstallationDekWrapping =
+    installation_dek::InstallationDekWrapping::FieldKeys;
+
 /// The host's key manager holding `versions` of its key, the highest current:
 /// one replica's view before or after a rotation.
 fn keys(versions: &[u32]) -> Arc<dyn KeyManager> {
@@ -64,7 +68,7 @@ async fn register(
         ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
     };
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    let router = server_setup::router(store, keys).await.unwrap();
+    let router = server_setup::router(store, keys, FIELD).await.unwrap();
     let mut rng = UnwrapErr(SysRng);
     let client = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
     let (response, _) = router
@@ -97,7 +101,7 @@ async fn signs_in(
     use rand::rngs::SysRng;
     use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    let Ok(router) = server_setup::router(store, keys).await else {
+    let Ok(router) = server_setup::router(store, keys, FIELD).await else {
         return false;
     };
     let mut rng = UnwrapErr(SysRng);
@@ -130,7 +134,7 @@ async fn a_rotation_keeps_passwords_signing_in(store: &dyn InstanceSecretStore) 
     assert_eq!(stored_version(store).await, 1);
 
     assert_eq!(
-        installation_dek::rewrap(store, keys(&[1, 2]).as_ref())
+        installation_dek::rewrap(store, keys(&[1, 2]).as_ref(), FIELD)
             .await
             .unwrap(),
         Rewrap::Rewrapped { from: 1, to: 2 }
@@ -169,19 +173,19 @@ async fn a_rotation_keeps_passwords_signing_in(store: &dyn InstanceSecretStore) 
 /// A replica whose key manager is behind the rotation opens the newer key and
 /// leaves it as it is: never rewrapped backward.
 async fn a_rewrap_moves_only_forward(store: &dyn InstanceSecretStore) {
-    let dek = installation_dek::open(store, keys(&[1, 2]).as_ref())
+    let dek = installation_dek::open(store, keys(&[1, 2]).as_ref(), FIELD)
         .await
         .unwrap();
     assert_eq!(stored_version(store).await, 2);
     // Version 1 is retained on that replica, version 2 is unknown to it: it
     // cannot open the key, and writes nothing.
     assert!(
-        installation_dek::open(store, keys(&[1]).as_ref())
+        installation_dek::open(store, keys(&[1]).as_ref(), FIELD)
             .await
             .is_err()
     );
     assert_eq!(stored_version(store).await, 2);
-    let again = installation_dek::open(store, keys(&[1, 2]).as_ref())
+    let again = installation_dek::open(store, keys(&[1, 2]).as_ref(), FIELD)
         .await
         .unwrap();
     assert_eq!(again.expose_secret(), dek.expose_secret());
@@ -190,13 +194,13 @@ async fn a_rewrap_moves_only_forward(store: &dyn InstanceSecretStore) {
 /// Replicas rewrapping at once from the value they read: one commits, the
 /// other changes nothing, and the stored value is complete.
 async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
-    let dek = installation_dek::open(store, keys(&[1]).as_ref())
+    let dek = installation_dek::open(store, keys(&[1]).as_ref(), FIELD)
         .await
         .unwrap();
     let (a, b) = (keys(&[1, 2]), keys(&[1, 2]));
     let (a, b) = tokio::join!(
-        installation_dek::rewrap(store, a.as_ref()),
-        installation_dek::rewrap(store, b.as_ref()),
+        installation_dek::rewrap(store, a.as_ref(), FIELD),
+        installation_dek::rewrap(store, b.as_ref(), FIELD),
     );
     let outcomes = [a.unwrap(), b.unwrap()];
     let rewrapped = outcomes
@@ -211,7 +215,7 @@ async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
         )),
         "{outcomes:?}"
     );
-    let after = installation_dek::open(store, keys(&[2]).as_ref())
+    let after = installation_dek::open(store, keys(&[2]).as_ref(), FIELD)
         .await
         .unwrap();
     assert_eq!(after.expose_secret(), dek.expose_secret());
@@ -222,8 +226,8 @@ async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
 async fn concurrent_first_starts_agree(store: &dyn InstanceSecretStore) {
     let (a, b) = (keys(&[1]), keys(&[1]));
     let (ra, rb) = tokio::join!(
-        server_setup::router(store, a.as_ref()),
-        server_setup::router(store, b.as_ref())
+        server_setup::router(store, a.as_ref(), FIELD),
+        server_setup::router(store, b.as_ref(), FIELD)
     );
     ra.unwrap();
     rb.unwrap();
@@ -246,7 +250,7 @@ async fn a_missing_version_is_an_error_never_a_new_key(store: &dyn InstanceSecre
             .unwrap(),
     );
     assert!(
-        server_setup::router(store, keys(&[2]).as_ref())
+        server_setup::router(store, keys(&[2]).as_ref(), FIELD)
             .await
             .is_err()
     );
@@ -292,7 +296,7 @@ async fn a_pre_rotation_backup_restores(
             source.get_instance_secret(kind).await.unwrap().unwrap(),
         ));
     }
-    installation_dek::rewrap(source, keys(&[1, 2]).as_ref())
+    installation_dek::rewrap(source, keys(&[1, 2]).as_ref(), FIELD)
         .await
         .unwrap();
 
@@ -334,7 +338,7 @@ async fn a_malformed_row_is_refused(store: &dyn InstanceSecretStore) {
         .await
         .unwrap();
     assert!(
-        installation_dek::open(store, keys(&[1]).as_ref())
+        installation_dek::open(store, keys(&[1]).as_ref(), FIELD)
             .await
             .is_err()
     );

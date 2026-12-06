@@ -175,12 +175,13 @@ impl Installation {
                     step: "CAPTCHA key",
                     source,
                 })?;
-        let dek_keys = match dek_custody {
-            DekCustody::FieldKeys => key_manager.clone(),
-            DekCustody::Separate(keys) => keys,
+        use sid_authn::installation_dek::InstallationDekWrapping;
+        let (dek_keys, wrapping) = match dek_custody {
+            DekCustody::FieldKeys => (key_manager.clone(), InstallationDekWrapping::FieldKeys),
+            DekCustody::Separate(keys) => (keys, InstallationDekWrapping::ClusterKek),
         };
         let opaque_router = Arc::new(
-            sid_authn::opaque::server_setup::router(storage.as_ref(), dek_keys.as_ref())
+            sid_authn::opaque::server_setup::router(storage.as_ref(), dek_keys.as_ref(), wrapping)
                 .await
                 .map_err(InstallationError::Opaque)?,
         );

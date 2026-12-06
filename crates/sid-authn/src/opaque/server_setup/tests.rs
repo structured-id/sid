@@ -13,15 +13,18 @@ async fn storage() -> SqliteBackend {
         .expect("in-memory SQLite")
 }
 
+/// These tests keep the installation DEK under the field keys.
+const FIELD: InstallationDekWrapping = InstallationDekWrapping::FieldKeys;
+
 /// A restart loads the setup stored by the first start, byte for byte, so
 /// password records registered before it still verify.
 #[tokio::test]
 async fn restart_loads_the_stored_setup() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
-    let first = load_or_create(&storage, keys.as_ref(), &pallas)
+    let first = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap();
-    let again = load_or_create(&storage, keys.as_ref(), &pallas)
+    let again = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap();
     assert_eq!(first.0, again.0);
@@ -32,8 +35,8 @@ async fn restart_loads_the_stored_setup() {
 async fn concurrent_starts_agree_on_one_setup() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
     let (a, b) = tokio::join!(
-        load_or_create(&storage, keys.as_ref(), &pallas),
-        load_or_create(&storage, keys.as_ref(), &pallas),
+        load_or_create(&storage, keys.as_ref(), FIELD, &pallas),
+        load_or_create(&storage, keys.as_ref(), FIELD, &pallas),
     );
     assert_eq!(a.unwrap().0, b.unwrap().0);
 }
@@ -43,7 +46,7 @@ async fn concurrent_starts_agree_on_one_setup() {
 #[tokio::test]
 async fn setup_is_stored_under_the_installation_key() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
-    let setup = load_or_create(&storage, keys.as_ref(), &pallas)
+    let setup = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap();
     let stored = storage
@@ -66,7 +69,7 @@ async fn setup_is_stored_under_the_installation_key() {
 #[tokio::test]
 async fn value_sealed_for_another_record_is_refused() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
-    let dek = crate::installation_dek::open(&storage, keys.as_ref())
+    let dek = crate::installation_dek::open(&storage, keys.as_ref(), FIELD)
         .await
         .unwrap();
     let foreign = crate::installation_dek::seal(&dek, "totp:someone", &[7u8; 64]).unwrap();
@@ -79,7 +82,7 @@ async fn value_sealed_for_another_record_is_refused() {
         .await
         .unwrap();
 
-    let err = load_or_create(&storage, keys.as_ref(), &pallas)
+    let err = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap_err();
 
@@ -105,7 +108,7 @@ async fn value_sealed_for_another_record_is_refused() {
 async fn a_password_signs_in_across_a_key_rotation() {
     use crate::test_support::key_manager_with;
     let storage = storage().await;
-    let before = router(&storage, key_manager_with([3; 32], &[1]).as_ref())
+    let before = router(&storage, key_manager_with([3; 32], &[1]).as_ref(), FIELD)
         .await
         .unwrap();
     let stored = register(&before, b"credential-1", b"correct horse");
@@ -114,11 +117,11 @@ async fn a_password_signs_in_across_a_key_rotation() {
         .await
         .unwrap();
 
-    let rotated = router(&storage, key_manager_with([3; 32], &[1, 2]).as_ref())
+    let rotated = router(&storage, key_manager_with([3; 32], &[1, 2]).as_ref(), FIELD)
         .await
         .unwrap();
     sign_in(&rotated, &stored, b"credential-1", b"correct horse");
-    let only_new = router(&storage, key_manager_with([3; 32], &[2]).as_ref())
+    let only_new = router(&storage, key_manager_with([3; 32], &[2]).as_ref(), FIELD)
         .await
         .unwrap();
     sign_in(&only_new, &stored, b"credential-1", b"correct horse");
@@ -209,8 +212,8 @@ async fn replicas_share_the_router_setup() {
     use sid_plugin::crypto::CurveId;
 
     let (storage, keys) = (storage().await, key_manager());
-    let first = router(&storage, keys.as_ref()).await.unwrap();
-    let second = router(&storage, keys.as_ref()).await.unwrap();
+    let first = router(&storage, keys.as_ref(), FIELD).await.unwrap();
+    let second = router(&storage, keys.as_ref(), FIELD).await.unwrap();
     assert_eq!(first.primary_curve(), CurveId::Pallas);
     let mut curves = second.supported_curves();
     curves.sort_by_key(|c| *c as u8);
@@ -268,7 +271,7 @@ async fn replicas_share_the_router_setup() {
 #[tokio::test]
 async fn different_master_secret_fails_to_start() {
     let (storage, pallas) = (storage().await, PallasOpaque::new());
-    load_or_create(&storage, key_manager().as_ref(), &pallas)
+    load_or_create(&storage, key_manager().as_ref(), FIELD, &pallas)
         .await
         .unwrap();
     let other: std::sync::Arc<dyn KeyManager> = std::sync::Arc::new(
@@ -280,7 +283,7 @@ async fn different_master_secret_fails_to_start() {
         .unwrap(),
     );
 
-    let err = load_or_create(&storage, other.as_ref(), &pallas)
+    let err = load_or_create(&storage, other.as_ref(), FIELD, &pallas)
         .await
         .unwrap_err();
 

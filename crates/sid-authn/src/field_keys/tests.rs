@@ -524,13 +524,17 @@ async fn an_unknown_version_fails_and_no_other_key_is_tried() {
 #[tokio::test]
 async fn rotation_keeps_old_fields_and_rewraps_the_installation_key() {
     use crate::installation_dek;
+    const KEK: installation_dek::InstallationDekWrapping =
+        installation_dek::InstallationDekWrapping::ClusterKek;
     let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
         .await
         .expect("in-memory SQLite");
     let dir = mounted(Some("1"), &[(1, 7)]);
     let before = kek_manager(&dir).await;
     let old = before.encrypt(b"old field", "ctx").await.unwrap();
-    let dek = installation_dek::open(&storage, &before).await.unwrap();
+    let dek = installation_dek::open(&storage, &before, KEK)
+        .await
+        .unwrap();
 
     std::fs::write(dir.join("kek.2"), [8u8; 32]).unwrap();
     std::fs::write(dir.join("kek_version"), "2").unwrap();
@@ -540,12 +544,14 @@ async fn rotation_keeps_old_fields_and_rewraps_the_installation_key() {
     assert_eq!(new.key_version, 2);
     assert_eq!(after.decrypt(&old, "ctx").await.unwrap(), b"old field");
     assert_eq!(
-        installation_dek::rewrap(&storage, &after).await.unwrap(),
+        installation_dek::rewrap(&storage, &after, KEK)
+            .await
+            .unwrap(),
         installation_dek::Rewrap::Rewrapped { from: 1, to: 2 }
     );
     use secrecy::ExposeSecret;
     assert_eq!(
-        installation_dek::open(&storage, &after)
+        installation_dek::open(&storage, &after, KEK)
             .await
             .unwrap()
             .expose_secret(),
@@ -557,11 +563,13 @@ async fn rotation_keeps_old_fields_and_rewraps_the_installation_key() {
     assert_eq!(late.key_version, 1);
     assert_eq!(after.decrypt(&late, "ctx").await.unwrap(), b"late write");
     assert!(matches!(
-        installation_dek::rewrap(&storage, &before).await.unwrap(),
+        installation_dek::rewrap(&storage, &before, KEK)
+            .await
+            .unwrap(),
         installation_dek::Rewrap::Current(_)
     ));
     assert_eq!(
-        installation_dek::open(&storage, &after)
+        installation_dek::open(&storage, &after, KEK)
             .await
             .unwrap()
             .expose_secret(),

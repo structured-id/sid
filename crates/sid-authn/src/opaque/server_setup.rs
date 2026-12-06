@@ -16,7 +16,7 @@ use sid_plugin::InstanceSecretStore;
 use sid_plugin::crypto::{CurveId, OpaqueError, OpaqueOperations, OpaqueSetupHandle};
 
 use super::{OpaqueRouter, P256Opaque, P384Opaque, P521Opaque, PallasOpaque, RistrettoOpaque};
-use crate::installation_dek::{self, InstallationDekError};
+use crate::installation_dek::{self, InstallationDekError, InstallationDekWrapping};
 use crate::instance_secret;
 
 const SECRET: InstanceSecret = InstanceSecret::OpaqueServerSetup;
@@ -43,9 +43,10 @@ pub enum ServerSetupError {
 pub async fn load_or_create(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,
+    wrapping: InstallationDekWrapping,
     primary: &dyn OpaqueOperations,
 ) -> Result<OpaqueSetupHandle, ServerSetupError> {
-    let dek = installation_dek::open(storage, keys).await?;
+    let dek = installation_dek::open(storage, keys, wrapping).await?;
     let context = instance_secret::context(SECRET);
     if storage.get_instance_secret(SECRET).await?.is_none() {
         let fresh = zeroize::Zeroizing::new(primary.create_setup(None)?.0);
@@ -74,9 +75,10 @@ pub async fn load_or_create(
 pub async fn router(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,
+    wrapping: InstallationDekWrapping,
 ) -> Result<OpaqueRouter, ServerSetupError> {
     let primary = Box::new(PallasOpaque::new());
-    let setup = load_or_create(storage, keys, primary.as_ref()).await?;
+    let setup = load_or_create(storage, keys, wrapping, primary.as_ref()).await?;
     let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
     verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
     verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));

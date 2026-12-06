@@ -13,6 +13,11 @@ use sid_plugin::{
 use sid_storage::snapshot::{self, ImportResult, Snapshot, SnapshotError, VerifyResult};
 use sid_storage::sqlite::SqliteBackend;
 
+/// The installations here keep their DEK under the field keys, whose version
+/// parameters travel with the snapshot.
+const FIELD: sid_authn::installation_dek::InstallationDekWrapping =
+    sid_authn::installation_dek::InstallationDekWrapping::FieldKeys;
+
 /// The current time cut down to whole `unit`s, as a store of that precision
 /// keeps it.
 fn now_in(unit: jiff::Unit) -> jiff::Timestamp {
@@ -387,7 +392,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
         .unwrap()
     };
     let keys = manager([9; 32], vec![params]);
-    let setup = server_setup::load_or_create(&source, &keys, &PallasOpaque::new())
+    let setup = server_setup::load_or_create(&source, &keys, FIELD, &PallasOpaque::new())
         .await
         .unwrap();
     let router = |setup| {
@@ -581,11 +586,19 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     );
     assert!(import(&blank, &substituted).await.is_err());
     assert_eq!(blank.count_profiles().await.unwrap(), 0);
-    server_setup::load_or_create(&blank, &keys, &PallasOpaque::new())
+    server_setup::load_or_create(&blank, &keys, FIELD, &PallasOpaque::new())
         .await
         .unwrap();
     assert!(import(&blank, &snapshot).await.is_err());
     assert_eq!(blank.count_profiles().await.unwrap(), 0);
+    // Its DEK is under the field keys: without that version's parameters the
+    // restore could not open it, so such a snapshot is refused.
+    let mut without_params = snapshot.clone();
+    without_params.key_versions.clear();
+    assert!(matches!(
+        snapshot::validate(&without_params, &AuthnSnapshotRules),
+        Err(SnapshotError::Invalid(ref m)) if m.contains("key derivation version")
+    ));
     let target = uninitialized().await;
     import(&target, &snapshot).await.unwrap();
     // A second import of the same snapshot resumes it and adds nothing.
@@ -628,7 +641,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     );
     assert!(!comparison.passed);
     let restored = manager([9; 32], target.list_key_versions().await.unwrap());
-    let setup = server_setup::load_or_create(&target, &restored, &PallasOpaque::new())
+    let setup = server_setup::load_or_create(&target, &restored, FIELD, &PallasOpaque::new())
         .await
         .unwrap();
     assert!(
@@ -759,9 +772,10 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     let restarted = uninitialized().await;
     import(&restarted, &snapshot).await.unwrap();
     let restart_keys = manager([9; 32], restarted.list_key_versions().await.unwrap());
-    let setup = server_setup::load_or_create(&restarted, &restart_keys, &PallasOpaque::new())
-        .await
-        .unwrap();
+    let setup =
+        server_setup::load_or_create(&restarted, &restart_keys, FIELD, &PallasOpaque::new())
+            .await
+            .unwrap();
     let restart_router = router(setup);
     let changed = restarted
         .get_credential(credential.id)
@@ -820,7 +834,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     }
     let wrong = manager([10; 32], target.list_key_versions().await.unwrap());
     assert!(
-        server_setup::load_or_create(&target, &wrong, &PallasOpaque::new())
+        server_setup::load_or_create(&target, &wrong, FIELD, &PallasOpaque::new())
             .await
             .is_err()
     );
@@ -1322,6 +1336,7 @@ async fn password_history_survives_migration() {
     sid_authn::opaque::server_setup::load_or_create(
         &source,
         &keys,
+        FIELD,
         &sid_authn::opaque::PallasOpaque::new(),
     )
     .await
