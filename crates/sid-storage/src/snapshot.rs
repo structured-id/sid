@@ -225,6 +225,10 @@ pub struct Snapshot {
     /// used and rotated ones included, so a reused grant is still recognized.
     pub session_grants: Vec<SessionGrants>,
 
+    /// Sites' reports of their local application sessions under the
+    /// exported profiles' sessions, those of ended sessions included.
+    pub reported_sessions: Vec<sid_core::models::ReportedApplicationSession<ProfileId>>,
+
     /// Initial access tokens (DCR).
     pub initial_access_tokens: Vec<InitialAccessToken>,
 
@@ -527,6 +531,7 @@ impl Snapshot {
             oauth2_clients: Vec::new(),
             resource_access: Vec::new(),
             session_grants: Vec::new(),
+            reported_sessions: Vec::new(),
             initial_access_tokens: Vec::new(),
             roles: Vec::new(),
             groups: Vec::new(),
@@ -635,6 +640,7 @@ impl Snapshot {
                         + g.native_generations.len()) as u64
                 })
                 .sum(),
+            self.reported_sessions.len() as u64,
             self.initial_access_tokens.len() as u64,
             self.roles.len() as u64,
             self.groups.len() as u64,

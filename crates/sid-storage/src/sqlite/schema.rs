@@ -366,6 +366,25 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(client_id) WHERE client_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sessions_authenticated_by ON sessions(authenticated_by) WHERE authenticated_by IS NOT NULL;
 
+-- A site's reports of its local application sessions under a session the
+-- issuer gave it. No reference to sessions: a report outlives its session's
+-- end so the termination stays readable, until session_expires_at plus the
+-- logout delivery window. state: 1 signed in, 2 signed out (final).
+CREATE TABLE IF NOT EXISTS reported_application_sessions (
+    session_id          BLOB NOT NULL CHECK (length(session_id) = 16),
+    client_id           TEXT NOT NULL,
+    application_session TEXT NOT NULL,
+    profile_id          BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    state               INTEGER NOT NULL CHECK (state IN (1, 2)),
+    observed_at         TEXT NOT NULL,
+    received_at         TEXT NOT NULL,
+    session_expires_at  TEXT NOT NULL,
+    PRIMARY KEY (session_id, client_id, application_session)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_reported_application_sessions_profile
+    ON reported_application_sessions(profile_id, received_at DESC);
+
 --------------------------------------------------------------------------------
 -- principals
 --------------------------------------------------------------------------------

@@ -357,6 +357,32 @@ async fn signed_in(source: &SqliteBackend, installation: &Installation) -> Profi
         .create_session_atomic(&authorizing, 0, None, ctx())
         .await
         .unwrap();
+    // A session issued to the installation's client, and a local session the
+    // site reported under it.
+    let mut issued = Session::new(profile.id, None, expires);
+    issued.client_id = Some(installation.client.client_id.clone());
+    source
+        .create_session_atomic(&issued, 0, None, ctx())
+        .await
+        .unwrap();
+    let observed = Timestamp::now();
+    assert_eq!(
+        source
+            .report_application_session(
+                &ApplicationSessionReport {
+                    session_id: issued.id,
+                    client_id: installation.client.client_id.clone(),
+                    application_session: "coverage-local".into(),
+                    state: ReportedState::SignedIn,
+                    observed_at: observed,
+                    received_at: observed,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap(),
+        ReportOutcome::Recorded
+    );
     let code = AuthorizationCode {
         code_hash: Uuid::now_v7().as_bytes().to_vec(),
         profile_id: profile.id,

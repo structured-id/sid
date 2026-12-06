@@ -1770,6 +1770,32 @@ impl AuthService for AuthServiceImpl {
             .map_err(oauth_refusal)
     }
 
+    #[tracing::instrument(skip_all, fields(rpc = "report_application_session"))]
+    #[instrument(skip_all, fields(method = "report_application_session"))]
+    async fn report_application_session(
+        &self,
+        request: Request<ReportApplicationSessionRequest>,
+    ) -> Result<Response<()>, Status> {
+        use sid_core::models::ReportOutcome;
+        let (metadata, _, req) = request.into_parts();
+        match self
+            .oauth
+            .report_application_session(&req, authorization(&metadata))
+            .await
+            .map_err(oauth_refusal)?
+        {
+            ReportOutcome::Recorded | ReportOutcome::Unchanged => Ok(Response::new(())),
+            ReportOutcome::NotFound => Err(ApiError::new(
+                ErrorReason::SessionNotFound,
+                "no such session of this client",
+            )
+            .into()),
+            ReportOutcome::SessionEnded => {
+                Err(ApiError::new(ErrorReason::InvalidState, "the session has ended").into())
+            }
+        }
+    }
+
     // ── Magic Link (passwordless) ──
 
     #[tracing::instrument(skip_all, fields(rpc = "request_magic_link"))]

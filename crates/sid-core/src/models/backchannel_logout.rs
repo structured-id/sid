@@ -77,6 +77,16 @@ pub type LogoutRetriesByClient = std::collections::HashMap<String, LogoutRetries
 /// Namespace of logout delivery ids.
 const LOGOUT_NAMESPACE: Uuid = Uuid::from_u128(0x7c1e_52a9_03d4_4f6b_8a2e_91c0_5d37_e684);
 
+/// The id of the work delivering the logout session `session_id` owes
+/// client `client_id`: the same whenever and wherever it is computed, so a
+/// reader finds the delivery an end committed.
+pub fn logout_work_id(session_id: &str, client_id: &str) -> WorkId {
+    WorkId(Uuid::new_v5(
+        &LOGOUT_NAMESPACE,
+        format!("{session_id}:{client_id}").as_bytes(),
+    ))
+}
+
 /// A back-channel logout owed to one relying party for one ended session,
 /// committed with the revocation that ends the session. It names the user
 /// as the session's tokens did: the issuer and `sub` recorded when they were
@@ -106,10 +116,7 @@ impl LogoutDelivery {
     /// The id of the work that delivers it: it follows from the session and
     /// client, so ending the same session again owes nothing new.
     pub fn work_id(&self) -> WorkId {
-        WorkId(Uuid::new_v5(
-            &LOGOUT_NAMESPACE,
-            format!("{}:{}", self.session_id, self.client_id).as_bytes(),
-        ))
+        logout_work_id(&self.session_id, &self.client_id)
     }
 
     /// The durable work that delivers it, tried `retries` times after its

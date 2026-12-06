@@ -17,11 +17,13 @@ use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::session::{Elevation, SECOND_FACTOR_SCOPE};
 use sid_core::models::{
-    AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken, BrowserSecretHash,
-    GrantAuthentication, IssuedSubject, MutationContext, NativeExchange, NativeGeneration,
-    NativeGenerationState, NativePresented, NativeRotation, NativeRotationOutcome, ProfileId,
-    RefreshToken, RevocationReason, Session, SessionAuthentication, SessionEnd, SessionGrants,
-    SessionId, SignInProof, StoredNativeGeneration,
+    ApplicationSessionReport, AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken,
+    BrowserSecretHash, GrantAuthentication, IssuedSessionState, IssuedSubject, MutationContext,
+    NativeExchange, NativeGeneration, NativeGenerationState, NativePresented, NativeRotation,
+    NativeRotationOutcome, ProfileId, REPORT_KEPT_AFTER_EXPIRY, RefreshToken, ReportOutcome,
+    ReportWrite, ReportedApplicationSession, ReportedState, RevocationReason, Session,
+    SessionAuthentication, SessionEnd, SessionGrants, SessionId, SignInProof,
+    StoredNativeGeneration, StoredReport,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use uuid::Uuid;
@@ -64,8 +66,42 @@ const GENERATION: &str = "g.id AS id, g.session_id AS session_id, g.key_jkt AS k
     g.expires_at AS expires_at, g.created_at AS created_at, g.exchange AS exchange,
     g.successor_id AS successor_id, g.redeliver_until AS redeliver_until, g.sealed AS sealed";
 
+const REPORTED: &str = "r.session_id AS session_id, r.client_id AS client_id,
+    r.application_session AS application_session, r.profile_id AS profile_id,
+    r.state AS state, r.observed_at AS observed_at, r.received_at AS received_at,
+    r.session_expires_at AS session_expires_at";
+
 fn session_value(id: SessionId) -> Value {
     uuid(id.as_uuid())
+}
+
+/// A report's stored state: 1 signed in, 2 signed out.
+fn reported_state_code(state: ReportedState) -> i64 {
+    match state {
+        ReportedState::SignedIn => 1,
+        ReportedState::SignedOut => 2,
+    }
+}
+
+fn reported(row: &Row) -> SidResult<ReportedApplicationSession<ProfileId>> {
+    Ok(ReportedApplicationSession {
+        session_id: get_id(row, "session_id")?,
+        owner: get_id(row, "profile_id")?,
+        client_id: get_text(row, "client_id")?,
+        application_session: get_text(row, "application_session")?,
+        state: match get_int(row, "state")? {
+            1 => ReportedState::SignedIn,
+            2 => ReportedState::SignedOut,
+            other => {
+                return Err(SidError::Storage(format!(
+                    "reported application session state {other}"
+                )));
+            }
+        },
+        observed_at: get_time(row, "observed_at")?,
+        received_at: get_time(row, "received_at")?,
+        session_expires_at: get_time(row, "session_expires_at")?,
+    })
 }
 
 /// A stored assurance level; an unknown one is an error, never `Basic`.
@@ -898,6 +934,180 @@ impl CoordinodeBackend {
     pub(super) async fn list_sessions(&self, owner: ProfileId) -> SidResult<Vec<Session>> {
         self.transaction(move |tx| profile_sessions(tx, owner).map(Decision::Abandon))
             .await
+    }
+
+    /// See `GrantStore::report_application_session`. The session's node is
+    /// claimed, so its end and concurrent first reports conflict with this
+    /// transaction; a stored report is written in place, so concurrent
+    /// updates of it conflict too.
+    pub(super) async fn report_application_session(
+        &self,
+        report: &ApplicationSessionReport,
+        ctx: MutationContext,
+    ) -> SidResult<ReportOutcome> {
+        let report = report.clone();
+        self.transaction(move |tx| {
+            let issued = get(tx, report.session_id)?;
+            if issued.is_some() && !claim_session(tx, report.session_id)? {
+                return Err(SidError::Conflict("the reported session changed".into()));
+            }
+            let key = || {
+                Params::default()
+                    .with("session", session_value(report.session_id))
+                    .with("client", Value::String(report.client_id.clone()))
+                    .with("local", Value::String(report.application_session.clone()))
+            };
+            let rows = tx.run(
+                &format!(
+                    "MATCH (r:SidReportedSession) WHERE r.session_id = $session
+                     AND r.client_id = $client AND r.application_session = $local
+                     RETURN {REPORTED}"
+                ),
+                key(),
+            )?;
+            let stored = rows
+                .first()
+                .map(reported)
+                .transpose()?
+                .map(|r| StoredReport {
+                    state: r.state,
+                    observed_at: r.observed_at,
+                });
+            let state = match &issued {
+                Some(s) if s.expires_at > report.received_at => IssuedSessionState::Live {
+                    client_id: s.client_id.as_deref(),
+                },
+                Some(s) => IssuedSessionState::Expired {
+                    client_id: s.client_id.as_deref(),
+                },
+                None => IssuedSessionState::Gone,
+            };
+            let observation = |params: Params| {
+                params
+                    .with("state", Value::Int(reported_state_code(report.state)))
+                    .with("observed", time(report.observed_at))
+                    .with("received", time(report.received_at))
+            };
+            match report.decide(state, stored) {
+                ReportWrite::Nothing(outcome) => return Ok(Decision::Abandon(outcome)),
+                ReportWrite::Insert => {
+                    let Some(issued) = &issued else {
+                        return Err(SidError::Internal(
+                            "a report stored without its session".into(),
+                        ));
+                    };
+                    // Reports of this owner past their retention go first.
+                    tx.run(
+                        "MATCH (r:SidReportedSession) WHERE r.profile_id = $owner
+                         AND r.session_expires_at < $kept DETACH DELETE r",
+                        Params::default()
+                            .with("owner", profile_value(issued.profile_id))
+                            .with("kept", time(report.received_at - REPORT_KEPT_AFTER_EXPIRY)),
+                    )?;
+                    tx.run(
+                        "CREATE (r:SidReportedSession {session_id: $session, client_id: $client,
+                         application_session: $local, profile_id: $owner, state: $state,
+                         observed_at: $observed, received_at: $received,
+                         session_expires_at: $expires})",
+                        observation(key())
+                            .with("owner", profile_value(issued.profile_id))
+                            .with("expires", time(issued.expires_at)),
+                    )?;
+                }
+                ReportWrite::Update => {
+                    tx.run(
+                        "MATCH (r:SidReportedSession) WHERE r.session_id = $session
+                         AND r.client_id = $client AND r.application_session = $local
+                         SET r.state = $state, r.observed_at = $observed,
+                         r.received_at = $received",
+                        observation(key()),
+                    )?;
+                }
+            }
+            finalize(tx, &format!("session:{}", report.session_id), ctx.clone())?;
+            Ok(Decision::Commit(ReportOutcome::Recorded))
+        })
+        .await
+    }
+
+    /// See `GrantStore::import_application_session`. Concurrent imports of
+    /// one report create one node: the second sees the first's on its rerun.
+    pub(super) async fn import_application_session(
+        &self,
+        report: &ReportedApplicationSession<ProfileId>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let report = report.clone();
+        self.transaction(move |tx| {
+            let key = || {
+                Params::default()
+                    .with("session", session_value(report.session_id))
+                    .with("client", Value::String(report.client_id.clone()))
+                    .with("local", Value::String(report.application_session.clone()))
+            };
+            let rows = tx.run(
+                &format!(
+                    "MATCH (r:SidReportedSession) WHERE r.session_id = $session
+                     AND r.client_id = $client AND r.application_session = $local
+                     RETURN {REPORTED}"
+                ),
+                key(),
+            )?;
+            if let Some(row) = rows.first() {
+                if reported(row)? != report {
+                    return Err(SidError::Conflict(
+                        "a different report is stored for this local session".into(),
+                    ));
+                }
+                return Ok(Decision::Abandon(false));
+            }
+            // The owner's node is claimed: concurrent imports of one report
+            // conflict here, and the rerun finds the node the first created.
+            let owner = tx.run(
+                "MATCH (p:SidProfile) WHERE p.id = $id RETURN id(p) AS node",
+                Params::default().with("id", profile_value(report.owner)),
+            )?;
+            if !claim_first(tx, &owner)? {
+                return Err(SidError::NotFound(format!("profile {}", report.owner)));
+            }
+            tx.run(
+                "CREATE (r:SidReportedSession {session_id: $session, client_id: $client,
+                 application_session: $local, profile_id: $owner, state: $state,
+                 observed_at: $observed, received_at: $received,
+                 session_expires_at: $expires})",
+                key()
+                    .with("owner", profile_value(report.owner))
+                    .with("state", Value::Int(reported_state_code(report.state)))
+                    .with("observed", time(report.observed_at))
+                    .with("received", time(report.received_at))
+                    .with("expires", time(report.session_expires_at)),
+            )?;
+            finalize(tx, &format!("session:{}", report.session_id), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn list_application_sessions(
+        &self,
+        owner: ProfileId,
+    ) -> SidResult<Vec<ReportedApplicationSession<ProfileId>>> {
+        let kept = Timestamp::now() - REPORT_KEPT_AFTER_EXPIRY;
+        self.transaction(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (r:SidReportedSession) WHERE r.profile_id = $owner
+                     AND r.session_expires_at >= $kept RETURN {REPORTED}"
+                ),
+                Params::default()
+                    .with("owner", profile_value(owner))
+                    .with("kept", time(kept)),
+            )?;
+            let mut reports = rows.iter().map(reported).collect::<SidResult<Vec<_>>>()?;
+            reports.sort_by_key(|r| std::cmp::Reverse(r.received_at));
+            Ok(Decision::Abandon(reports))
+        })
+        .await
     }
 
     pub(super) async fn touch_session(&self, id: SessionId, at: Timestamp) -> SidResult<()> {

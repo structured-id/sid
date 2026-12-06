@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use sid_core::Result;
 use sid_core::models::{
-    AuthCodeRedemption, AuthorizationCode, BrowserSecretHash, MutationContext, NativePresented,
-    NativeRotation, NativeRotationOutcome, RefreshToken, Session, SessionEnd, SessionGrants,
-    SessionId, SignInProof,
+    ApplicationSessionReport, AuthCodeRedemption, AuthorizationCode, BrowserSecretHash,
+    MutationContext, NativePresented, NativeRotation, NativeRotationOutcome, RefreshToken,
+    ReportOutcome, ReportedApplicationSession, Session, SessionEnd, SessionGrants, SessionId,
+    SignInProof,
 };
 use uuid::Uuid;
 
@@ -82,6 +83,49 @@ pub trait GrantStore: Send + Sync {
     /// Every session `owner` holds, expired ones included (what is current
     /// is the caller's to check), newest first.
     async fn list_sessions(&self, owner: &Self::Owner) -> Result<Vec<Session<Self::Owner>>>;
+
+    /// Record a site's report of one of its local application sessions under
+    /// session `report.session_id`, in one transaction serialized against
+    /// that session's end and other reports of the same local session:
+    ///
+    /// - the session live and given to `report.client_id`: the local session
+    ///   is stored under it with its owner; a stored sign-out is final (a
+    ///   later report of any kind is `Unchanged`), a sign-out replaces a
+    ///   sign-in, and a repeated sign-in is recorded only when observed later
+    ///   than the stored one (otherwise `Unchanged`);
+    /// - the session ended, with this exact local session stored for the
+    ///   client: a sign-out finalizes it, a sign-in is `SessionEnded`;
+    /// - otherwise (another client's session, or nothing stored for the
+    ///   client): `NotFound`, and nothing changes.
+    ///
+    /// Stored reports outlive the session's end until `session_expires_at`
+    /// plus the logout delivery window, so its termination stays readable.
+    async fn report_application_session(
+        &self,
+        report: &ApplicationSessionReport,
+        ctx: MutationContext,
+    ) -> Result<ReportOutcome>;
+
+    /// Every stored report of `owner`'s sessions, ended sessions' included,
+    /// newest received first.
+    async fn list_application_sessions(
+        &self,
+        owner: &Self::Owner,
+    ) -> Result<Vec<ReportedApplicationSession<Self::Owner>>>;
+
+    /// Restore `report` exactly as exported, whether or not its session is
+    /// still stored. Returns `false`, writing nothing, when it is already
+    /// stored as given; a different report under the same session, client
+    /// and local reference is `Conflict` and nothing is written.
+    async fn import_application_session(
+        &self,
+        _report: &ReportedApplicationSession<Self::Owner>,
+        _ctx: MutationContext,
+    ) -> Result<bool> {
+        Err(sid_core::Error::Unavailable(
+            "this store does not import reported sessions".into(),
+        ))
+    }
 
     /// Record activity on session `id` at `at`; last activity only moves
     /// forward. An unknown session is left alone.

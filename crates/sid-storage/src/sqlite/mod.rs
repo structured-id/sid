@@ -629,6 +629,30 @@ impl GrantStore for SqliteBackend {
         self.list_sessions_impl(*owner).await
     }
 
+    async fn report_application_session(
+        &self,
+        report: &sid_core::models::ApplicationSessionReport,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::ReportOutcome> {
+        self.report_application_session_impl(report, ctx).await
+    }
+
+    async fn list_application_sessions(
+        &self,
+        owner: &sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::ReportedApplicationSession<sid_core::models::ProfileId>>>
+    {
+        self.list_application_sessions_impl(*owner).await
+    }
+
+    async fn import_application_session(
+        &self,
+        report: &sid_core::models::ReportedApplicationSession<sid_core::models::ProfileId>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_application_session_impl(report, ctx).await
+    }
+
     async fn touch_session(&self, id: sid_core::models::SessionId, at: Timestamp) -> SidResult<()> {
         self.touch_session_impl(id, at).await
     }

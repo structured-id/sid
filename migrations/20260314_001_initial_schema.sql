@@ -1169,6 +1169,27 @@ CREATE TABLE sessions (
     CONSTRAINT sessions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
+-- A site's reports of its local application sessions under a session the
+-- issuer gave it. No foreign key to sessions: a report outlives its
+-- session's end so the termination stays readable, until
+-- session_expires_at plus the logout delivery window. state: 1 signed in,
+-- 2 signed out (final).
+CREATE TABLE reported_application_sessions (
+    session_id uuid NOT NULL,
+    client_id character varying(255) NOT NULL,
+    application_session text NOT NULL,
+    profile_id uuid NOT NULL,
+    state smallint NOT NULL,
+    observed_at timestamp with time zone NOT NULL,
+    received_at timestamp with time zone NOT NULL,
+    session_expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT reported_application_sessions_state CHECK ((state = ANY (ARRAY[1, 2]))),
+    CONSTRAINT reported_application_sessions_pkey PRIMARY KEY (session_id, client_id, application_session),
+    CONSTRAINT reported_application_sessions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
+CREATE INDEX reported_application_sessions_profile ON reported_application_sessions USING btree (profile_id, received_at DESC);
+
 CREATE TABLE upstream_identities (
     id uuid NOT NULL,
     profile_id uuid NOT NULL,

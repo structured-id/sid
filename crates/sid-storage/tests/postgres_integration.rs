@@ -1424,6 +1424,10 @@ mod grant_store {
         concurrent_native_rotation,
         native_generations_end_with_their_session,
         session_grants_move_as_stored,
+        a_reported_session_is_listed_and_an_unreported_one_is_not,
+        only_the_sessions_client_reports_it,
+        a_signed_out_session_stays_signed_out,
+        concurrent_reports_of_one_session_store_it_once,
     );
 }
 

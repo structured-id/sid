@@ -1308,7 +1308,29 @@ impl Identity {
     ) -> Result<ListSessionsResponse, IdentityError> {
         let pid = target_profile(caller, req.profile_id.as_ref())?;
         let sessions = self.storage.list_sessions(&pid).await?;
+        let now = jiff::Timestamp::now();
+        let mut application_sessions = Vec::new();
+        for report in self.storage.list_application_sessions(&pid).await? {
+            let live = sessions
+                .iter()
+                .any(|s| s.id == report.session_id && s.expires_at > now);
+            // Only an ended session owes a logout; a live one needs no read.
+            let delivery = if live {
+                None
+            } else {
+                let id = sid_core::models::logout_work_id(
+                    &report.session_id.to_string(),
+                    &report.client_id,
+                );
+                self.storage.get_work(id).await?.map(|work| work.state)
+            };
+            application_sessions.push(reported_application_session(
+                report,
+                sid_core::models::ApplicationTermination::of(live, delivery),
+            ));
+        }
         Ok(ListSessionsResponse {
+            application_sessions,
             sessions: sessions
                 .into_iter()
                 .map(|s| Session {
@@ -1891,6 +1913,32 @@ impl Identity {
             .await
             .map_err(CommandError::refusal)?;
         Ok(device_to_proto(&device))
+    }
+}
+
+/// A stored report as the holder's session listing shows it.
+fn reported_application_session(
+    report: sid_core::models::ReportedApplicationSession<ProfileId>,
+    termination: sid_core::models::ApplicationTermination,
+) -> sid_proto::sid::v1::authn::ReportedApplicationSession {
+    use sid_core::models::{ApplicationTermination as T, ReportedState};
+    use sid_proto::sid::v1::authn::{ApplicationSessionState, ApplicationTermination};
+    sid_proto::sid::v1::authn::ReportedApplicationSession {
+        session_id: Some(report.session_id.into()),
+        client_id: report.client_id,
+        application_session: report.application_session,
+        state: match report.state {
+            ReportedState::SignedIn => ApplicationSessionState::SignedIn,
+            ReportedState::SignedOut => ApplicationSessionState::SignedOut,
+        } as i32,
+        observed_at: Some(to_timestamp(report.observed_at)),
+        received_at: Some(to_timestamp(report.received_at)),
+        termination: match termination {
+            T::None => ApplicationTermination::None,
+            T::Pending => ApplicationTermination::Pending,
+            T::Confirmed => ApplicationTermination::Confirmed,
+            T::Unconfirmed => ApplicationTermination::Unconfirmed,
+        } as i32,
     }
 }
 

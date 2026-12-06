@@ -5,9 +5,10 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        AuthLevel, BrowserCsrfToken, BrowserSecretHash, IssuedSubject, MutationContext, ProfileId,
-        RevocationReason, Session, SessionAuthentication, SessionEnd, SessionId,
-        session::Elevation,
+        ApplicationSessionReport, AuthLevel, BrowserCsrfToken, BrowserSecretHash,
+        IssuedSessionState, IssuedSubject, MutationContext, ProfileId, REPORT_KEPT_AFTER_EXPIRY,
+        ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, RevocationReason,
+        Session, SessionAuthentication, SessionEnd, SessionId, StoredReport, session::Elevation,
     },
 };
 
@@ -458,5 +459,224 @@ impl SqliteBackend {
                 .await
                 .map_err(|e| SidError::Storage(e.to_string()))?;
         rows.iter().map(row_to_session).collect()
+    }
+
+    /// See `GrantStore::report_application_session`. `BEGIN IMMEDIATE`
+    /// holds the write lock, so the session's end and other reports of the
+    /// same local session serialize with this one.
+    pub(crate) async fn report_application_session_impl(
+        &self,
+        report: &ApplicationSessionReport,
+        ctx: MutationContext,
+    ) -> SidResult<ReportOutcome> {
+        let mut tx = self.begin_write().await?;
+        let issued =
+            sqlx::query("SELECT client_id, profile_id, expires_at FROM sessions WHERE id = ?")
+                .bind(report.session_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("read the reported session: {e}")))?;
+        let issued: Option<(Option<String>, ProfileId, jiff::Timestamp)> = issued
+            .map(|row| -> SidResult<_> {
+                Ok((
+                    col(&row, "client_id")?,
+                    col(&row, "profile_id")?,
+                    dt_col(&row, "expires_at")?,
+                ))
+            })
+            .transpose()?;
+        let stored = sqlx::query(
+            "SELECT state, observed_at FROM reported_application_sessions
+             WHERE session_id = ? AND client_id = ? AND application_session = ?",
+        )
+        .bind(report.session_id)
+        .bind(&report.client_id)
+        .bind(&report.application_session)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("read the stored report: {e}")))?;
+        let stored = stored
+            .map(|row| -> SidResult<_> {
+                Ok(StoredReport {
+                    state: reported_state(col(&row, "state")?)?,
+                    observed_at: dt_col(&row, "observed_at")?,
+                })
+            })
+            .transpose()?;
+        let state = match &issued {
+            Some((client_id, _, expires_at)) if *expires_at > report.received_at => {
+                IssuedSessionState::Live {
+                    client_id: client_id.as_deref(),
+                }
+            }
+            Some((client_id, _, _)) => IssuedSessionState::Expired {
+                client_id: client_id.as_deref(),
+            },
+            None => IssuedSessionState::Gone,
+        };
+        match report.decide(state, stored) {
+            ReportWrite::Nothing(outcome) => return Ok(outcome),
+            ReportWrite::Insert => {
+                let Some((_, owner, expires_at)) = issued else {
+                    return Err(SidError::Internal(
+                        "a report stored without its session".into(),
+                    ));
+                };
+                // Reports of this owner past their retention go first.
+                sqlx::query(
+                    "DELETE FROM reported_application_sessions
+                     WHERE profile_id = ? AND session_expires_at < ?",
+                )
+                .bind(owner)
+                .bind(fmt_dt(&(report.received_at - REPORT_KEPT_AFTER_EXPIRY)))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("purge reports past retention: {e}")))?;
+                sqlx::query(
+                    "INSERT INTO reported_application_sessions
+                     (session_id, client_id, application_session, profile_id, state,
+                      observed_at, received_at, session_expires_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(report.session_id)
+                .bind(&report.client_id)
+                .bind(&report.application_session)
+                .bind(owner)
+                .bind(reported_state_code(report.state))
+                .bind(fmt_dt(&report.observed_at))
+                .bind(fmt_dt(&report.received_at))
+                .bind(fmt_dt(&expires_at))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("store the report: {e}")))?;
+            }
+            ReportWrite::Update => {
+                sqlx::query(
+                    "UPDATE reported_application_sessions
+                     SET state = ?, observed_at = ?, received_at = ?
+                     WHERE session_id = ? AND client_id = ? AND application_session = ?",
+                )
+                .bind(reported_state_code(report.state))
+                .bind(fmt_dt(&report.observed_at))
+                .bind(fmt_dt(&report.received_at))
+                .bind(report.session_id)
+                .bind(&report.client_id)
+                .bind(&report.application_session)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("update the report: {e}")))?;
+            }
+        }
+        Self::commit_mutation(tx, &format!("session:{}", report.session_id), ctx).await?;
+        Ok(ReportOutcome::Recorded)
+    }
+
+    pub(crate) async fn list_application_sessions_impl(
+        &self,
+        owner: ProfileId,
+    ) -> SidResult<Vec<ReportedApplicationSession<ProfileId>>> {
+        let rows = sqlx::query(
+            "SELECT * FROM reported_application_sessions
+             WHERE profile_id = ? AND session_expires_at >= ?
+             ORDER BY received_at DESC",
+        )
+        .bind(owner)
+        .bind(fmt_dt(&(jiff::Timestamp::now() - REPORT_KEPT_AFTER_EXPIRY)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list reported sessions: {e}")))?;
+        rows.iter()
+            .map(|row| {
+                Ok(ReportedApplicationSession {
+                    session_id: col(row, "session_id")?,
+                    owner: col(row, "profile_id")?,
+                    client_id: col(row, "client_id")?,
+                    application_session: col(row, "application_session")?,
+                    state: reported_state(col(row, "state")?)?,
+                    observed_at: dt_col(row, "observed_at")?,
+                    received_at: dt_col(row, "received_at")?,
+                    session_expires_at: dt_col(row, "session_expires_at")?,
+                })
+            })
+            .collect()
+    }
+}
+
+impl SqliteBackend {
+    /// See `GrantStore::import_application_session`.
+    pub(crate) async fn import_application_session_impl(
+        &self,
+        report: &ReportedApplicationSession<ProfileId>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO reported_application_sessions
+             (session_id, client_id, application_session, profile_id, state,
+              observed_at, received_at, session_expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (session_id, client_id, application_session) DO NOTHING",
+        )
+        .bind(report.session_id)
+        .bind(&report.client_id)
+        .bind(&report.application_session)
+        .bind(report.owner)
+        .bind(reported_state_code(report.state))
+        .bind(fmt_dt(&report.observed_at))
+        .bind(fmt_dt(&report.received_at))
+        .bind(fmt_dt(&report.session_expires_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("import a reported session: {e}")))?
+        .rows_affected()
+            == 1;
+        if !inserted {
+            let row = sqlx::query(
+                "SELECT * FROM reported_application_sessions
+                 WHERE session_id = ? AND client_id = ? AND application_session = ?",
+            )
+            .bind(report.session_id)
+            .bind(&report.client_id)
+            .bind(&report.application_session)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("read the stored report: {e}")))?;
+            let stored = ReportedApplicationSession {
+                session_id: col(&row, "session_id")?,
+                owner: col(&row, "profile_id")?,
+                client_id: col(&row, "client_id")?,
+                application_session: col(&row, "application_session")?,
+                state: reported_state(col(&row, "state")?)?,
+                observed_at: dt_col(&row, "observed_at")?,
+                received_at: dt_col(&row, "received_at")?,
+                session_expires_at: dt_col(&row, "session_expires_at")?,
+            };
+            if &stored != report {
+                return Err(SidError::Conflict(
+                    "a different report is stored for this local session".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        Self::commit_mutation(tx, &format!("session:{}", report.session_id), ctx).await?;
+        Ok(true)
+    }
+}
+
+/// `reported_application_sessions.state`: 1 signed in, 2 signed out.
+fn reported_state_code(state: ReportedState) -> i64 {
+    match state {
+        ReportedState::SignedIn => 1,
+        ReportedState::SignedOut => 2,
+    }
+}
+
+fn reported_state(code: i64) -> SidResult<ReportedState> {
+    match code {
+        1 => Ok(ReportedState::SignedIn),
+        2 => Ok(ReportedState::SignedOut),
+        other => Err(SidError::Storage(format!(
+            "reported application session state {other}"
+        ))),
     }
 }

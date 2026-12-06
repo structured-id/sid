@@ -272,6 +272,19 @@ impl sid_plugin::GrantStore for MockStorage {
     async fn list_sessions(&self, _: &ProfileId) -> Result<Vec<Session>> {
         unimplemented!()
     }
+    async fn report_application_session(
+        &self,
+        _: &sid_core::models::ApplicationSessionReport,
+        _: MutationContext,
+    ) -> Result<sid_core::models::ReportOutcome> {
+        unimplemented!()
+    }
+    async fn list_application_sessions(
+        &self,
+        _: &ProfileId,
+    ) -> Result<Vec<sid_core::models::ReportedApplicationSession<ProfileId>>> {
+        unimplemented!()
+    }
     async fn touch_session(&self, _: SessionId, _: jiff::Timestamp) -> Result<()> {
         unimplemented!()
     }

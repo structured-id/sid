@@ -42,7 +42,13 @@ const EMAIL: &str = "c.id AS id, c.profile_id AS profile_id, c.email AS email,
     c.updated_at AS updated_at";
 
 /// Labels of the nodes a profile owns, deleted with it.
-const OWNED: &[&str] = &["SidPhone", "SidEmail", "SidIssuedSubject"];
+const OWNED: &[&str] = &[
+    "SidPhone",
+    "SidEmail",
+    "SidIssuedSubject",
+    // Sites' reports of the profile's sessions, kept past a session's end.
+    "SidReportedSession",
+];
 
 /// Reserve `subject` as the one this issuer issues for `profile`; a subject
 /// already held by any profile is `Conflict`. The uniqueness constraint on
