@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.75](https://github.com/structured-id/sid/compare/v0.2.74...v0.2.75) - 2026-12-06
+
+### Added
+
+- *(core)* an installation organization may have no proven domain ([#966](https://github.com/structured-id/sid/pull/966))
+- *(authn)* seal the OPAQUE setup under the installation key ([#960](https://github.com/structured-id/sid/pull/960))
+- *(storage)* apply the engine schema inside a host transaction ([#964](https://github.com/structured-id/sid/pull/964))
+
+### Fixed
+
+- *(storage)* resolve schema-isolated names in their schema only ([#962](https://github.com/structured-id/sid/pull/962))
+
+### Other
+
+- *(deps)* move to zkpp main with the code-point policies ([#923](https://github.com/structured-id/sid/pull/923))
+- update Cargo.lock dependencies
+
 ## [0.2.74](https://github.com/structured-id/sid/compare/v0.2.73...v0.2.74) - 2026-12-05
 
 ### Added
