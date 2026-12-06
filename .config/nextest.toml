@@ -64,6 +64,7 @@ binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_dec
 | (binary_id(sid-server::backchannel_logout) & test(/_on_postgres$/))
 | (binary_id(sid-storage::maintenance_barrier) & test(/^postgres::/))
 | (binary_id(sid-server::maintenance_sign_in) & test(/_on_postgres$/))
+| (binary_id(structured-id) & test(/_on_postgres$/))
 """
 setup = "template-database"
 

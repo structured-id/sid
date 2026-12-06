@@ -649,8 +649,13 @@ impl EntryConnections {
                 Some(set) => established(set),
                 None => Err(internal("set the provisioned authority", "no record")),
             },
-            // The issuer is a connection an administrator registered.
-            Err(SidError::Conflict(_)) => Err(EntryConnectionError::IssuerTaken),
+            // The issuer's connection exists: a racing provisioning committed
+            // it with its record (which store constraint refuses the loser
+            // first is the backend's), or an administrator registered it.
+            Err(SidError::Conflict(_)) => match self.provisioned(issuer).await? {
+                Some(set) => established(set),
+                None => Err(EntryConnectionError::IssuerTaken),
+            },
             Err(e) => Err(e.into()),
         }
     }
