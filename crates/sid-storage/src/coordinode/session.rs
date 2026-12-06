@@ -1030,6 +1030,64 @@ impl CoordinodeBackend {
         .await
     }
 
+    /// See `GrantStore::import_application_session`. Concurrent imports of
+    /// one report create one node: the second sees the first's on its rerun.
+    pub(super) async fn import_application_session(
+        &self,
+        report: &ReportedApplicationSession<ProfileId>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let report = report.clone();
+        self.transaction(move |tx| {
+            let key = || {
+                Params::default()
+                    .with("session", session_value(report.session_id))
+                    .with("client", Value::String(report.client_id.clone()))
+                    .with("local", Value::String(report.application_session.clone()))
+            };
+            let rows = tx.run(
+                &format!(
+                    "MATCH (r:SidReportedSession) WHERE r.session_id = $session
+                     AND r.client_id = $client AND r.application_session = $local
+                     RETURN {REPORTED}"
+                ),
+                key(),
+            )?;
+            if let Some(row) = rows.first() {
+                if reported(row)? != report {
+                    return Err(SidError::Conflict(
+                        "a different report is stored for this local session".into(),
+                    ));
+                }
+                return Ok(Decision::Abandon(false));
+            }
+            // The owner's node is claimed: concurrent imports of one report
+            // conflict here, and the rerun finds the node the first created.
+            let owner = tx.run(
+                "MATCH (p:SidProfile) WHERE p.id = $id RETURN id(p) AS node",
+                Params::default().with("id", profile_value(report.owner)),
+            )?;
+            if !claim_first(tx, &owner)? {
+                return Err(SidError::NotFound(format!("profile {}", report.owner)));
+            }
+            tx.run(
+                "CREATE (r:SidReportedSession {session_id: $session, client_id: $client,
+                 application_session: $local, profile_id: $owner, state: $state,
+                 observed_at: $observed, received_at: $received,
+                 session_expires_at: $expires})",
+                key()
+                    .with("owner", profile_value(report.owner))
+                    .with("state", Value::Int(reported_state_code(report.state)))
+                    .with("observed", time(report.observed_at))
+                    .with("received", time(report.received_at))
+                    .with("expires", time(report.session_expires_at)),
+            )?;
+            finalize(tx, &format!("session:{}", report.session_id), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
     pub(super) async fn list_application_sessions(
         &self,
         owner: ProfileId,

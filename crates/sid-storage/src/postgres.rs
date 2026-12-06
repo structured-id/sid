@@ -2471,6 +2471,58 @@ impl GrantStore for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
+    async fn import_application_session(
+        &self,
+        report: &sid_core::models::ReportedApplicationSession<ProfileId>,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let storage =
+            |what: &'static str| move |e: sqlx::Error| SidError::Storage(format!("{what}: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage("begin tx"))?;
+        let inserted = sqlx::query(
+            "INSERT INTO reported_application_sessions
+             (session_id, client_id, application_session, profile_id, state,
+              observed_at, received_at, session_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (session_id, client_id, application_session) DO NOTHING",
+        )
+        .bind(report.session_id)
+        .bind(&report.client_id)
+        .bind(&report.application_session)
+        .bind(report.owner)
+        .bind(crate::pg_row::reported_state_code(report.state))
+        .bind(report.observed_at.pg())
+        .bind(report.received_at.pg())
+        .bind(report.session_expires_at.pg())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage("import a reported session"))?
+        .rows_affected()
+            == 1;
+        if !inserted {
+            let stored = sqlx::query_as::<_, crate::pg_row::ReportedApplicationSessionRow>(
+                "SELECT * FROM reported_application_sessions
+                 WHERE session_id = $1 AND client_id = $2 AND application_session = $3",
+            )
+            .bind(report.session_id)
+            .bind(&report.client_id)
+            .bind(&report.application_session)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage("read the stored report"))?
+            .into_domain()?;
+            if &stored != report {
+                return Err(SidError::Conflict(
+                    "a different report is stored for this local session".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        Self::audit_in_tx(&mut tx, &format!("session:{}", report.session_id), audit).await?;
+        tx.commit().await.map_err(storage("commit tx"))?;
+        Ok(true)
+    }
+
     async fn touch_session(&self, id: SessionId, at: Timestamp) -> SidResult<()> {
         // GREATEST ignores a NULL argument, so a first touch sets the value.
         sqlx::query(

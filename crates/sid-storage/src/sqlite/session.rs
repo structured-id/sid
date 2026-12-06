@@ -602,6 +602,67 @@ impl SqliteBackend {
     }
 }
 
+impl SqliteBackend {
+    /// See `GrantStore::import_application_session`.
+    pub(crate) async fn import_application_session_impl(
+        &self,
+        report: &ReportedApplicationSession<ProfileId>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO reported_application_sessions
+             (session_id, client_id, application_session, profile_id, state,
+              observed_at, received_at, session_expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (session_id, client_id, application_session) DO NOTHING",
+        )
+        .bind(report.session_id)
+        .bind(&report.client_id)
+        .bind(&report.application_session)
+        .bind(report.owner)
+        .bind(reported_state_code(report.state))
+        .bind(fmt_dt(&report.observed_at))
+        .bind(fmt_dt(&report.received_at))
+        .bind(fmt_dt(&report.session_expires_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("import a reported session: {e}")))?
+        .rows_affected()
+            == 1;
+        if !inserted {
+            let row = sqlx::query(
+                "SELECT * FROM reported_application_sessions
+                 WHERE session_id = ? AND client_id = ? AND application_session = ?",
+            )
+            .bind(report.session_id)
+            .bind(&report.client_id)
+            .bind(&report.application_session)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("read the stored report: {e}")))?;
+            let stored = ReportedApplicationSession {
+                session_id: col(&row, "session_id")?,
+                owner: col(&row, "profile_id")?,
+                client_id: col(&row, "client_id")?,
+                application_session: col(&row, "application_session")?,
+                state: reported_state(col(&row, "state")?)?,
+                observed_at: dt_col(&row, "observed_at")?,
+                received_at: dt_col(&row, "received_at")?,
+                session_expires_at: dt_col(&row, "session_expires_at")?,
+            };
+            if &stored != report {
+                return Err(SidError::Conflict(
+                    "a different report is stored for this local session".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        Self::commit_mutation(tx, &format!("session:{}", report.session_id), ctx).await?;
+        Ok(true)
+    }
+}
+
 /// `reported_application_sessions.state`: 1 signed in, 2 signed out.
 fn reported_state_code(state: ReportedState) -> i64 {
     match state {

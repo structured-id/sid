@@ -113,6 +113,20 @@ pub trait GrantStore: Send + Sync {
         owner: &Self::Owner,
     ) -> Result<Vec<ReportedApplicationSession<Self::Owner>>>;
 
+    /// Restore `report` exactly as exported, whether or not its session is
+    /// still stored. Returns `false`, writing nothing, when it is already
+    /// stored as given; a different report under the same session, client
+    /// and local reference is `Conflict` and nothing is written.
+    async fn import_application_session(
+        &self,
+        _report: &ReportedApplicationSession<Self::Owner>,
+        _ctx: MutationContext,
+    ) -> Result<bool> {
+        Err(sid_core::Error::Unavailable(
+            "this store does not import reported sessions".into(),
+        ))
+    }
+
     /// Record activity on session `id` at `at`; last activity only moves
     /// forward. An unknown session is left alone.
     async fn touch_session(&self, id: SessionId, at: Timestamp) -> Result<()>;

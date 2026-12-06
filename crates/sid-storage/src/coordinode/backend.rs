@@ -189,6 +189,14 @@ impl GrantStore for CoordinodeBackend {
         CoordinodeBackend::list_application_sessions(self, *owner).await
     }
 
+    async fn import_application_session(
+        &self,
+        report: &sid_core::models::ReportedApplicationSession<ProfileId>,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::import_application_session(self, report, ctx).await
+    }
+
     async fn touch_session(&self, id: SessionId, at: Timestamp) -> Result<()> {
         CoordinodeBackend::touch_session(self, id, at).await
     }

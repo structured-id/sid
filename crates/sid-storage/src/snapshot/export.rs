@@ -142,6 +142,9 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
             snapshot.sessions.push(session);
         }
         snapshot
+            .reported_sessions
+            .extend(backend.list_application_sessions(&pid).await?);
+        snapshot
             .service_bindings
             .extend(backend.list_service_bindings(pid).await?);
         snapshot

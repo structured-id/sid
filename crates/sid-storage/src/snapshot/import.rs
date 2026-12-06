@@ -1093,6 +1093,19 @@ pub async fn import(
         }
     }
 
+    // Reports after their owners; they name sessions that may have ended.
+    for report in &snapshot.reported_sessions {
+        if backend
+            .import_application_session(
+                report,
+                audit("import_reported_session", &report.session_id.to_string()),
+            )
+            .await?
+        {
+            result.reported_sessions += 1;
+        }
+    }
+
     for iat in &snapshot.initial_access_tokens {
         result.initial_access_tokens += created(
             backend
@@ -1729,6 +1742,8 @@ pub struct ImportResult {
     pub resource_access: u64,
     /// Sessions whose grants were restored.
     pub session_grants: u64,
+    /// Sites' reports of local application sessions.
+    pub reported_sessions: u64,
     pub initial_access_tokens: u64,
     pub roles: u64,
     pub groups: u64,
@@ -1790,6 +1805,7 @@ impl ImportResult {
             self.oauth2_clients,
             self.resource_access,
             self.session_grants,
+            self.reported_sessions,
             self.initial_access_tokens,
             self.roles,
             self.groups,
@@ -1847,6 +1863,7 @@ impl std::fmt::Display for ImportResult {
         writeln!(f, "  OAuth2 Clients:       {}", self.oauth2_clients)?;
         writeln!(f, "  Resource Access:      {}", self.resource_access)?;
         writeln!(f, "  Session Grants:       {}", self.session_grants)?;
+        writeln!(f, "  Reported Sessions:    {}", self.reported_sessions)?;
         writeln!(f, "  IATs:                 {}", self.initial_access_tokens)?;
         writeln!(f, "  Roles:                {}", self.roles)?;
         writeln!(f, "  Groups:               {}", self.groups)?;
