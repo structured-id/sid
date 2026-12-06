@@ -154,8 +154,8 @@ where
                 device_id: None,
                 ip_address: s.ip_address.map(|ip| ip.to_string()).unwrap_or_default(),
                 user_agent: s.user_agent,
-                created_at: Some(timestamp(s.created_at)),
-                expires_at: Some(timestamp(s.expires_at)),
+                created_at: Some(sid_proto::time::to_proto(s.created_at)),
+                expires_at: Some(sid_proto::time::to_proto(s.expires_at)),
                 last_activity_at: None,
                 scopes: vec![],
             })
@@ -179,23 +179,15 @@ fn reported_session<O>(
             ReportedState::SignedIn => ApplicationSessionState::SignedIn,
             ReportedState::SignedOut => ApplicationSessionState::SignedOut,
         } as i32,
-        observed_at: Some(timestamp(report.observed_at)),
-        received_at: Some(timestamp(report.received_at)),
+        // Normalized wire form: non-negative nanoseconds, also before 1970.
+        observed_at: Some(sid_proto::time::to_proto(report.observed_at)),
+        received_at: Some(sid_proto::time::to_proto(report.received_at)),
         termination: match termination {
             T::None => ApplicationTermination::None,
             T::Pending => ApplicationTermination::Pending,
             T::Confirmed => ApplicationTermination::Confirmed,
             T::Unconfirmed => ApplicationTermination::Unconfirmed,
         } as i32,
-    }
-}
-
-/// `at` in its wire form.
-#[cfg(feature = "keyed")]
-fn timestamp(at: Timestamp) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: at.as_second(),
-        nanos: at.subsec_nanosecond(),
     }
 }
 

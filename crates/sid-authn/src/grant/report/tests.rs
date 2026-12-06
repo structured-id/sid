@@ -200,6 +200,28 @@ async fn the_listing_shows_sessions_and_reports_with_their_termination() {
     );
 }
 
+/// A fractional observation before 1970 is listed in the normalized wire
+/// form (non-negative nanoseconds), as protobuf requires; a signed copy of
+/// the instant's parts would emit `seconds = 0, nanos = -500000000` for
+/// half a second before the epoch.
+#[cfg(feature = "keyed")]
+#[tokio::test]
+async fn a_pre_epoch_observation_is_listed_normalized() {
+    let (store, session) = issued().await;
+    let sid = session.id.to_string();
+    let before_epoch = Timestamp::new(-1, 500_000_000).unwrap();
+    let report = SiteReport {
+        observed_at: Some(before_epoch),
+        ..site_report(&sid, "local")
+    };
+    record(&store, report).await.unwrap();
+    let listed = listing(&store, &store, &session.profile_id, Timestamp::now())
+        .await
+        .unwrap();
+    let observed = listed.application_sessions[0].observed_at.unwrap();
+    assert_eq!((observed.seconds, observed.nanos), (-1, 500_000_000));
+}
+
 /// Another client cannot report the session: the store finds no session of
 /// that client.
 #[tokio::test]
