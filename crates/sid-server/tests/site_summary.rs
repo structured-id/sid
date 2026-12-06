@@ -147,7 +147,10 @@ async fn the_summary_reads_the_installation() {
         Some(s.organization.id.into()),
         "the installation's own organization"
     );
-    assert_eq!(summary.primary_domain, s.organization.canonical_domain);
+    assert_eq!(
+        Some(summary.primary_domain),
+        s.organization.canonical_domain
+    );
     assert_eq!(summary.version, "9.8.7");
     assert_eq!(summary.edition, "CE");
     assert_eq!(summary.admin_contact, "ops@sid.example.com");

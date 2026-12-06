@@ -35,5 +35,5 @@ fn implicit_community_is_active() {
     let org = Organization::implicit_community("id.sid.example.com");
     assert_eq!(org.org_type, OrgType::Community);
     assert_eq!(org.status, OrgStatus::Active);
-    assert_eq!(org.canonical_domain, "id.sid.example.com");
+    assert_eq!(org.canonical_domain.as_deref(), Some("id.sid.example.com"));
 }

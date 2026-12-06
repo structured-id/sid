@@ -95,7 +95,9 @@ pub struct Organization {
     pub org_type: OrgType,
     pub status: OrgStatus,
     /// The domain shown in binding certificates; never part of identity.
-    pub canonical_domain: String,
+    /// Absent until the organization proves one: no host it is served from
+    /// stands in for that proof.
+    pub canonical_domain: Option<String>,
     pub created_at: Timestamp,
 }
 
@@ -107,7 +109,7 @@ impl Organization {
             id: OrgId::generate(),
             org_type: OrgType::Community,
             status: OrgStatus::Active,
-            canonical_domain: canonical_domain.into(),
+            canonical_domain: Some(canonical_domain.into()),
             created_at: Timestamp::now(),
         }
     }

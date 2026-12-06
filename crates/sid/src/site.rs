@@ -94,7 +94,8 @@ impl Site {
         Ok(wire::SiteInfo {
             site_name: name.unwrap_or_default(),
             version: self.build.version.clone(),
-            primary_domain: organization.canonical_domain,
+            // Empty while the organization has proved no domain.
+            primary_domain: organization.canonical_domain.unwrap_or_default(),
             admin_contact: self.build.admin_contact.clone().unwrap_or_default(),
             stats: Some(wire::SiteStats {
                 total_users: counts.profiles,

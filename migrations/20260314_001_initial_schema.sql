@@ -649,7 +649,7 @@ CREATE TABLE organizations (
     canonical_domain text,
     is_instance boolean DEFAULT false NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT organizations_lifecycle_check CHECK (((is_instance AND (org_type IS NOT NULL) AND (status IS NOT NULL) AND (canonical_domain IS NOT NULL)) OR ((NOT is_instance) AND (org_type IS NULL) AND (status IS NULL) AND (canonical_domain IS NULL)))),
+    CONSTRAINT organizations_lifecycle_check CHECK (((is_instance AND (org_type IS NOT NULL) AND (status IS NOT NULL)) OR ((NOT is_instance) AND (org_type IS NULL) AND (status IS NULL) AND (canonical_domain IS NULL)))),
     CONSTRAINT organizations_org_type_check CHECK ((org_type = ANY (ARRAY['family'::text, 'community'::text, 'commercial'::text, 'government'::text]))),
     CONSTRAINT organizations_status_check CHECK ((status = ANY (ARRAY['pending_dns'::text, 'pending_claim'::text, 'active_trial'::text, 'active'::text, 'suspended'::text, 'deprovisioning'::text, 'deleted'::text]))),
     CONSTRAINT organizations_pkey PRIMARY KEY (id)

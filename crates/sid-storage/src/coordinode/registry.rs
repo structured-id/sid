@@ -130,7 +130,7 @@ fn organization(row: &Row) -> SidResult<Organization> {
         id: OrgId::from_uuid(get_uuid(row, "id")?).map_err(stored("org id"))?,
         org_type: get_parsed(row, "org_type")?,
         status: get_parsed(row, "status")?,
-        canonical_domain: get_text(row, "canonical_domain")?,
+        canonical_domain: get_opt_text(row, "canonical_domain")?,
         created_at: get_time(row, "created_at")?,
     })
 }
@@ -1027,7 +1027,7 @@ impl CoordinodeBackend {
                     .with("id", uuid(org.id.as_uuid()))
                     .with("org_type", text(org.org_type.as_str()))
                     .with("status", text(org.status.as_str()))
-                    .with("domain", text(&org.canonical_domain))
+                    .with("domain", opt_text(org.canonical_domain.as_deref()))
                     .with("created_at", time(org.created_at)),
             )?;
             finalize(tx, &format!("organization:{}", org.id), ctx.clone())?;

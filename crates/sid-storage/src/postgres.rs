@@ -4538,14 +4538,19 @@ impl StorageBackend for PostgresBackend {
         Ok(())
     }
     async fn instance_organization(&self) -> SidResult<Option<sid_core::models::Organization>> {
-        let row: Option<(sid_core::models::OrgId, String, String, String, PgTime)> =
-            sqlx::query_as(
-                "SELECT id, org_type, status, canonical_domain, created_at
+        let row: Option<(
+            sid_core::models::OrgId,
+            String,
+            String,
+            Option<String>,
+            PgTime,
+        )> = sqlx::query_as(
+            "SELECT id, org_type, status, canonical_domain, created_at
                  FROM organizations WHERE is_instance",
-            )
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| SidError::Storage(format!("instance organization: {e}")))?;
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("instance organization: {e}")))?;
         row.map(|(id, org_type, status, canonical_domain, created_at)| {
             let stored = |e: String| SidError::Storage(format!("organization {id}: {e}"));
             Ok(sid_core::models::Organization {
