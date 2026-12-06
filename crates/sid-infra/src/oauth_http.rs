@@ -592,6 +592,35 @@ pub fn grant_refusal(failure: GrantFailure<Status>) -> Status {
     }
 }
 
+/// The answer to a site's decided report of a local application session:
+/// success when the issuer recorded it or it changed nothing,
+/// SESSION_NOT_FOUND for no such session of the client, INVALID_STATE for a
+/// sign-in under an ended one.
+pub fn report_outcome(outcome: sid_core::models::ReportOutcome) -> Result<(), Status> {
+    use sid_core::models::ReportOutcome;
+    match outcome {
+        ReportOutcome::Recorded | ReportOutcome::Unchanged => Ok(()),
+        ReportOutcome::NotFound => Err(ApiError::new(
+            ErrorReason::SessionNotFound,
+            "no such session of this client",
+        )
+        .into()),
+        ReportOutcome::SessionEnded => {
+            Err(ApiError::new(ErrorReason::InvalidState, "the session has ended").into())
+        }
+    }
+}
+
+/// The answer to a report that was not decided: the named field of a
+/// malformed one, or the store's failure.
+pub fn report_refusal(failure: sid_authn::grant::report::ReportFailure) -> Status {
+    use sid_authn::grant::report::ReportFailure;
+    match failure {
+        ReportFailure::Missing(field) => missing_parameter(field),
+        ReportFailure::Storage(e) => storage_failure(e),
+    }
+}
+
 /// Carry the retry delay of `status` (RetryInfo) into `to` as `Retry-After`
 /// seconds.
 fn copy_retry_after(status: &Status, to: &mut MetadataMap) {

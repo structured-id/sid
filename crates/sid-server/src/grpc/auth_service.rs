@@ -1776,24 +1776,13 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ReportApplicationSessionRequest>,
     ) -> Result<Response<()>, Status> {
-        use sid_core::models::ReportOutcome;
         let (metadata, _, req) = request.into_parts();
-        match self
+        let outcome = self
             .oauth
             .report_application_session(&req, authorization(&metadata))
             .await
-            .map_err(oauth_refusal)?
-        {
-            ReportOutcome::Recorded | ReportOutcome::Unchanged => Ok(Response::new(())),
-            ReportOutcome::NotFound => Err(ApiError::new(
-                ErrorReason::SessionNotFound,
-                "no such session of this client",
-            )
-            .into()),
-            ReportOutcome::SessionEnded => {
-                Err(ApiError::new(ErrorReason::InvalidState, "the session has ended").into())
-            }
-        }
+            .map_err(oauth_refusal)?;
+        sid_infra::oauth_http::report_outcome(outcome).map(Response::new)
     }
 
     // ── Magic Link (passwordless) ──
