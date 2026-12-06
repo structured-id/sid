@@ -2,7 +2,9 @@
 //! A site's report of one of its local application sessions under a session
 //! the issuer gave its client: the checks every issuer applies to the
 //! report's fields before the store's rule decides it, for whichever account
-//! type the store holds. The host authenticates the client first.
+//! type the store holds. The host authenticates the client first. With the
+//! `keyed` feature, also the holder's listing of an owner's issued sessions
+//! and the reports under them.
 
 use jiff::Timestamp;
 use sid_core::models::{
@@ -103,6 +105,98 @@ where
             ctx,
         )
         .await?)
+}
+
+/// `owner`'s sessions in `grants` and the reports sites made under them, as
+/// the holder's session listing shows them at `now`. A report under an
+/// ended session carries the site's termination: the client logout that
+/// ending owed, read from `work`; a live session owes none.
+#[cfg(feature = "keyed")]
+pub async fn listing<S, W>(
+    grants: &S,
+    work: &W,
+    owner: &S::Owner,
+    now: Timestamp,
+) -> sid_core::Result<sid_proto::sid::v1::identity::ListSessionsResponse>
+where
+    S: GrantStore + ?Sized,
+    W: sid_plugin::WorkStore + ?Sized,
+{
+    use sid_core::models::{ApplicationTermination, logout_work_id};
+    let sessions = grants.list_sessions(owner).await?;
+    let mut application_sessions = Vec::new();
+    for report in grants.list_application_sessions(owner).await? {
+        let live = sessions
+            .iter()
+            .any(|s| s.id == report.session_id && s.expires_at > now);
+        let delivery = if live {
+            None
+        } else {
+            let id = logout_work_id(&report.session_id.to_string(), &report.client_id);
+            work.get_work(id).await?.map(|work| work.state)
+        };
+        application_sessions.push(reported_session(
+            report,
+            ApplicationTermination::of(live, delivery),
+        ));
+    }
+    Ok(sid_proto::sid::v1::identity::ListSessionsResponse {
+        application_sessions,
+        sessions: sessions
+            .into_iter()
+            .map(|s| sid_proto::sid::v1::identity::Session {
+                id: Some(s.id.into()),
+                client_id: s.client_id.unwrap_or_default(),
+                // The stored value is the User-Agent fingerprint the new-device
+                // rule compares sign-ins by, never a registered Device; a
+                // session carries no managed device association, so it names
+                // none.
+                device_id: None,
+                ip_address: s.ip_address.map(|ip| ip.to_string()).unwrap_or_default(),
+                user_agent: s.user_agent,
+                created_at: Some(timestamp(s.created_at)),
+                expires_at: Some(timestamp(s.expires_at)),
+                last_activity_at: None,
+                scopes: vec![],
+            })
+            .collect(),
+    })
+}
+
+/// A stored report as the holder's session listing shows it.
+#[cfg(feature = "keyed")]
+fn reported_session<O>(
+    report: sid_core::models::ReportedApplicationSession<O>,
+    termination: sid_core::models::ApplicationTermination,
+) -> sid_proto::sid::v1::authn::ReportedApplicationSession {
+    use sid_core::models::ApplicationTermination as T;
+    use sid_proto::sid::v1::authn::{ApplicationSessionState, ApplicationTermination};
+    sid_proto::sid::v1::authn::ReportedApplicationSession {
+        session_id: Some(report.session_id.into()),
+        client_id: report.client_id,
+        application_session: report.application_session,
+        state: match report.state {
+            ReportedState::SignedIn => ApplicationSessionState::SignedIn,
+            ReportedState::SignedOut => ApplicationSessionState::SignedOut,
+        } as i32,
+        observed_at: Some(timestamp(report.observed_at)),
+        received_at: Some(timestamp(report.received_at)),
+        termination: match termination {
+            T::None => ApplicationTermination::None,
+            T::Pending => ApplicationTermination::Pending,
+            T::Confirmed => ApplicationTermination::Confirmed,
+            T::Unconfirmed => ApplicationTermination::Unconfirmed,
+        } as i32,
+    }
+}
+
+/// `at` in its wire form.
+#[cfg(feature = "keyed")]
+fn timestamp(at: Timestamp) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: at.as_second(),
+        nanos: at.subsec_nanosecond(),
+    }
 }
 
 #[cfg(test)]

@@ -158,6 +158,48 @@ fn a_request_maps_onto_the_report() {
     assert_eq!(report.observed_at, None);
 }
 
+/// The listing shows the owner's sessions and the reports under them: under
+/// a live session a report owes no termination; once the session has
+/// expired the termination is what its logout work says, here none queued.
+#[cfg(feature = "keyed")]
+#[tokio::test]
+async fn the_listing_shows_sessions_and_reports_with_their_termination() {
+    use sid_core::models::ApplicationTermination as T;
+    use sid_proto::sid::v1::authn::ApplicationTermination;
+    let (store, session) = issued().await;
+    let sid = session.id.to_string();
+    record(&store, site_report(&sid, "local")).await.unwrap();
+    let wire = |t: T| {
+        (match t {
+            T::None => ApplicationTermination::None,
+            T::Pending => ApplicationTermination::Pending,
+            T::Confirmed => ApplicationTermination::Confirmed,
+            T::Unconfirmed => ApplicationTermination::Unconfirmed,
+        }) as i32
+    };
+
+    let now = Timestamp::now();
+    let listed = listing(&store, &store, &session.profile_id, now)
+        .await
+        .unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].client_id, SITE);
+    assert_eq!(listed.application_sessions.len(), 1);
+    let report = &listed.application_sessions[0];
+    assert_eq!(report.application_session, "local");
+    assert_eq!(report.client_id, SITE);
+    assert_eq!(report.termination, wire(T::None));
+
+    let later = session.expires_at + jiff::SignedDuration::from_secs(1);
+    let listed = listing(&store, &store, &session.profile_id, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.application_sessions[0].termination,
+        wire(T::of(false, None))
+    );
+}
+
 /// Another client cannot report the session: the store finds no session of
 /// that client.
 #[tokio::test]

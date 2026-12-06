@@ -116,7 +116,7 @@ opentelemetry = { workspace = true, optional = true, features = ["metrics"] }
 telemetry = ["dep:opentelemetry"]
 # Keyed commands and sign-in ceremonies, transport-free: their identity
 # comes from the proto.
-keyed = ["dep:sid-proto", "dep:prost"]
+keyed = ["dep:sid-proto", "dep:prost", "dep:prost-types"]
 # The password-installing operation (registration, change, reset) with its
 # history checker, and the history evaluator in process or as its own
 # service.
