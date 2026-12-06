@@ -46,7 +46,15 @@ async fn installed_for(build: Option<&str>) -> Installed {
 }
 
 async fn installed_on(root: bool, platform: PlatformScope) -> Installed {
-    let storage: Arc<dyn StorageBackend> = storage().await;
+    installed_in(storage().await, root, platform).await
+}
+
+/// [`installed_on`] in `storage`, an installation's empty store.
+async fn installed_in(
+    storage: Arc<dyn StorageBackend>,
+    root: bool,
+    platform: PlatformScope,
+) -> Installed {
     let org = Organization::implicit_community("sid.example.com");
     let ctx = || MutationContext::from(AuditEntry::system("test", "installation"));
     storage
@@ -743,6 +751,59 @@ async fn the_provisioned_authority_is_set_once_and_not_an_administrators() {
         i.connections.provisioned(&i.issuer).await.unwrap(),
         Some(set)
     );
+}
+
+/// Provisionings of one issuer racing for one installation issuer (the
+/// replicas of a deployment starting together) all answer with the one
+/// connection the first committed, as it is stored; a racing provisioning of
+/// another issuer is refused as established. Bug prevented: a replica whose
+/// provisioning lost the race refused with "the issuer has an entry
+/// connection already" although it named the same issuer.
+async fn racing_provisionings_agree(storage: Arc<dyn StorageBackend>) {
+    const RACERS: usize = 8;
+    let i = Arc::new(installed_in(storage, false, PlatformScope::default()).await);
+    let mut racing = tokio::task::JoinSet::new();
+    for n in 0..RACERS {
+        let i = i.clone();
+        racing.spawn(async move {
+            let mut authority = i.authority(PROVISIONED_ISSUER);
+            // Each racer states its own secret: the stored one stays the
+            // first committed.
+            authority.client_secret = SecretString::from(format!("secret {n}"));
+            i.connections
+                .provision("installation", &i.issuer, authority)
+                .await
+        });
+    }
+    let mut answers = Vec::with_capacity(RACERS);
+    while let Some(answer) = racing.join_next().await {
+        answers.push(answer.unwrap().expect("the same issuer is the authority"));
+    }
+    let set = i
+        .connections
+        .provisioned(&i.issuer)
+        .await
+        .unwrap()
+        .expect("one provisioning set the authority");
+    assert!(answers.iter().all(|answer| *answer == set), "{answers:?}");
+    assert_eq!(i.storage.list_entry_connections().await.unwrap(), vec![set]);
+    assert!(matches!(
+        i.connections
+            .provision("installation", &i.issuer, i.authority(OUTSIDE))
+            .await,
+        Err(EntryConnectionError::Established)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_provisionings_agree_on_sqlite() {
+    racing_provisionings_agree(storage().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_provisionings_agree_on_postgres() {
+    let db = sid_storage::testing::IsolatedPostgres::new().await;
+    racing_provisionings_agree(Arc::new(db.backend().clone())).await;
 }
 
 /// Provisioning never takes over a connection an administrator registered.
