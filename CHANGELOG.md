@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.77](https://github.com/structured-id/sid/compare/v0.2.76...v0.2.77) - 2026-12-07
+
+### Added
+
+- *(keys)* admit a managing service to signing keys ([#982](https://github.com/structured-id/sid/pull/982))
+- *(issuer)* rotate an issuer's signing key ahead of use ([#980](https://github.com/structured-id/sid/pull/980))
+- *(keys)* wrap the installation DEK under a rotatable KEK ([#978](https://github.com/structured-id/sid/pull/978))
+- *(authn)* site reports of local application sessions ([#974](https://github.com/structured-id/sid/pull/974))
+
+### Other
+
+- *(subject)* check the subject on every step of a foreign sign-in ([#984](https://github.com/structured-id/sid/pull/984))
+- *(authn)* share the application-session report and listing ([#976](https://github.com/structured-id/sid/pull/976))
+- update Cargo.lock dependencies
+- *(ui-host)* sign out across replicas with the issuer stopped ([#971](https://github.com/structured-id/sid/pull/971))
+
 ## [0.2.76](https://github.com/structured-id/sid/compare/v0.2.75...v0.2.76) - 2026-12-06
 
 ### Fixed
