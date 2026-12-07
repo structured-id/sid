@@ -83,6 +83,7 @@ async fn installed_in(
         public_key: [9; 32],
         sealed_private_key: vec![1, 2, 3, 4],
         created_at: now,
+        published_at: Some(now),
         activated_at: Some(now),
     };
     assert!(

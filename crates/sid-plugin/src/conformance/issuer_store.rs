@@ -56,12 +56,14 @@ fn issuer(org: OrgId) -> (OidcIssuer, IssuerSigningKey) {
         public_key: [9; 32],
         sealed_private_key: vec![1, 2, 3, 4],
         created_at: now,
+        published_at: Some(now),
         activated_at: Some(now),
     };
     (issuer, key)
 }
 
-/// A Standby key of `issuer` as generation `generation`, created now.
+/// A Standby key of `issuer` as generation `generation`, created now, its
+/// publication not recorded.
 fn standby_key(issuer: &OidcIssuer, generation: u32, tag: u8) -> IssuerSigningKey {
     IssuerSigningKey {
         issuer_id: issuer.id,
@@ -70,17 +72,21 @@ fn standby_key(issuer: &OidcIssuer, generation: u32, tag: u8) -> IssuerSigningKe
         public_key: [tag; 32],
         sealed_private_key: vec![tag],
         created_at: trunc(Timestamp::now(), Unit::Millisecond),
+        published_at: None,
         activated_at: None,
     }
 }
 
+fn ms(at: Timestamp) -> Timestamp {
+    trunc(at, Unit::Millisecond)
+}
+
 /// Creators racing for an issuer's next generation store one Standby key;
-/// the other is a conflict, and so is a second waiting key above it. The
-/// key is published (listed) without signing: the first generation stays
-/// Active. A key that is already activated, or of an unknown issuer, is
-/// refused without effect.
-/// Bug prevented: two keys under one generation, or two Standby keys of
-/// which the lower could never be activated.
+/// the other is a conflict. A further Standby key may wait beside it. The
+/// keys are listed without signing: the first generation stays Active. A
+/// key that is activated or carries a publication, or of an unknown issuer,
+/// is refused without effect.
+/// Bug prevented: two keys under one generation.
 pub async fn a_standby_key_is_created_once<H: IssuerHarness>(h: &H) {
     let store = h.store();
     let (stored, first) = issuer(h.organization().await);
@@ -103,18 +109,19 @@ pub async fn a_standby_key_is_created_once<H: IssuerHarness>(h: &H) {
         "{lost:?}"
     );
 
-    let waiting = store
-        .add_oidc_issuer_signing_key(&standby_key(&stored, 3, 4), ctx())
-        .await;
-    assert!(
-        matches!(waiting, Err(sid_core::Error::Conflict(_))),
-        "{waiting:?}"
-    );
     let mut activated = standby_key(&stored, 3, 5);
     activated.activated_at = Some(activated.created_at);
     assert!(
         store
             .add_oidc_issuer_signing_key(&activated, ctx())
+            .await
+            .is_err()
+    );
+    let mut published = standby_key(&stored, 3, 7);
+    published.published_at = Some(published.created_at);
+    assert!(
+        store
+            .add_oidc_issuer_signing_key(&published, ctx())
             .await
             .is_err()
     );
@@ -128,19 +135,74 @@ pub async fn a_standby_key_is_created_once<H: IssuerHarness>(h: &H) {
             .await
             .is_err()
     );
+    let beside = standby_key(&stored, 3, 4);
+    store
+        .add_oidc_issuer_signing_key(&beside, ctx())
+        .await
+        .unwrap();
 
     let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
-    assert_eq!(keys, [first, winner]);
+    assert_eq!(keys, [first, winner, beside]);
     assert_eq!(IssuerSigningKey::active(&keys).unwrap().generation, 1);
 }
 
-/// A Standby key is activated only once published by the window's start;
-/// then it is Active and the former Active key Retiring, both still listed.
+/// A key's publication is recorded once: a later or concurrent record
+/// answers the first time and moves nothing, so the window a key waits
+/// cannot be extended by observing it again. An unknown key records nothing.
+/// Bug prevented: a repeated early activation pushing the key's window
+/// forward without end.
+pub async fn a_key_publication_is_recorded_once<H: IssuerHarness>(h: &H) {
+    let store = h.store();
+    let (stored, first) = issuer(h.organization().await);
+    assert!(
+        store
+            .insert_oidc_issuer(&stored, &first, ctx())
+            .await
+            .unwrap()
+    );
+    let next = standby_key(&stored, 2, 2);
+    store
+        .add_oidc_issuer_signing_key(&next, ctx())
+        .await
+        .unwrap();
+    let (a, b) = (
+        ms(Timestamp::now()),
+        ms(Timestamp::now()) + jiff::SignedDuration::from_secs(1),
+    );
+    let (ra, rb) = tokio::join!(
+        store.record_oidc_issuer_signing_key_published(stored.id, &next.key_id, a, ctx()),
+        store.record_oidc_issuer_signing_key_published(stored.id, &next.key_id, b, ctx()),
+    );
+    let (ra, rb) = (ra.unwrap().unwrap(), rb.unwrap().unwrap());
+    assert_eq!(ra, rb, "the two records disagree");
+    assert!(ra == a || ra == b);
+    let later = b + jiff::SignedDuration::from_secs(60);
+    assert_eq!(
+        store
+            .record_oidc_issuer_signing_key_published(stored.id, &next.key_id, later, ctx())
+            .await
+            .unwrap(),
+        Some(ra)
+    );
+    let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
+    assert_eq!(keys[1].published_at, Some(ra));
+    assert_eq!(
+        store
+            .record_oidc_issuer_signing_key_published(stored.id, "no-such-kid", a, ctx())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// A Standby key is activated only once its recorded publication is no
+/// later than the window's start, never before it is recorded at all; then
+/// it is Active and the former Active key Retiring, both still listed.
 /// Activating it again, or the Retiring key, or an unknown key ID, is
 /// refused without effect, and so is the losing one of two concurrent
-/// activations: one Active generation results.
+/// activations: one Active key results.
 /// Bug prevented: a key signing before relying parties could cache it, or
-/// two generations both believed Active by different replicas.
+/// two keys both believed Active by different replicas.
 pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
     use sid_core::models::{KeyActivationRefusal, KeyState};
     let store = h.store();
@@ -156,8 +218,27 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
         .add_oidc_issuer_signing_key(&next, ctx())
         .await
         .unwrap();
+    let far = ms(Timestamp::now()) + jiff::SignedDuration::from_hours(10);
+    assert_eq!(
+        store
+            .activate_oidc_issuer_signing_key(stored.id, &next.key_id, far, far, ctx())
+            .await
+            .unwrap(),
+        Err(KeyActivationRefusal::Unpublished),
+        "a key whose publication is not recorded was activated"
+    );
+    let published = store
+        .record_oidc_issuer_signing_key_published(
+            stored.id,
+            &next.key_id,
+            ms(Timestamp::now()),
+            ctx(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
 
-    let early = next.created_at - jiff::SignedDuration::from_millis(1);
+    let early = published - jiff::SignedDuration::from_millis(1);
     let refused = store
         .activate_oidc_issuer_signing_key(stored.id, &next.key_id, early, Timestamp::now(), ctx())
         .await
@@ -165,7 +246,7 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
     assert_eq!(
         refused,
         Err(KeyActivationRefusal::TooEarly {
-            published_at: next.created_at
+            published_at: published
         })
     );
     assert_eq!(
@@ -176,17 +257,16 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
         "a refused activation changed the signing key"
     );
 
-    let at = trunc(Timestamp::now(), Unit::Millisecond);
-    let published_by = next.created_at;
+    let now = ms(Timestamp::now());
     let (ra, rb) = tokio::join!(
-        store.activate_oidc_issuer_signing_key(stored.id, &next.key_id, published_by, at, ctx()),
-        store.activate_oidc_issuer_signing_key(stored.id, &next.key_id, published_by, at, ctx()),
+        store.activate_oidc_issuer_signing_key(stored.id, &next.key_id, published, now, ctx()),
+        store.activate_oidc_issuer_signing_key(stored.id, &next.key_id, published, now, ctx()),
     );
     let (ra, rb) = (ra.unwrap(), rb.unwrap());
     assert!(ra.is_ok() ^ rb.is_ok(), "activations: {ra:?} {rb:?}");
     let activated = ra.clone().or(rb.clone()).unwrap();
     assert_eq!(activated.generation, 2);
-    assert_eq!(activated.activated_at, Some(at));
+    assert!(activated.activated_at.unwrap() >= now);
     assert_eq!(
         ra.err().or(rb.err()),
         Some(KeyActivationRefusal::NotStandby)
@@ -195,8 +275,10 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
     let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0].state(&keys), KeyState::Retiring);
-    assert_eq!(keys[1], activated);
+    assert_eq!(keys[1].generation, 2);
+    assert_eq!(keys[1].activated_at.map(ms), activated.activated_at.map(ms));
     assert_eq!(keys[1].state(&keys), KeyState::Active);
+    let at = now;
 
     for kid in [&first.key_id, &next.key_id] {
         assert_eq!(
@@ -225,6 +307,70 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
         store.oidc_issuer_signing_keys(stored.id).await.unwrap(),
         keys
     );
+}
+
+/// Two prepared keys wait together; activating the newer one leaves the
+/// older one Standby, and activating that one afterwards makes it the one
+/// signing key, even with a clock reading earlier than the first activation:
+/// the order is the activations', not the clock's or the generations'.
+/// Bug prevented: a prepared key that could never be chosen once a newer one
+/// was activated, or a later activation losing to an earlier one.
+pub async fn two_prepared_keys_are_chosen_by_kid<H: IssuerHarness>(h: &H) {
+    use sid_core::models::KeyState;
+    let store = h.store();
+    let (stored, first) = issuer(h.organization().await);
+    assert!(
+        store
+            .insert_oidc_issuer(&stored, &first, ctx())
+            .await
+            .unwrap()
+    );
+    let (second, third) = (standby_key(&stored, 2, 2), standby_key(&stored, 3, 3));
+    for key in [&second, &third] {
+        store.add_oidc_issuer_signing_key(key, ctx()).await.unwrap();
+        store
+            .record_oidc_issuer_signing_key_published(
+                stored.id,
+                &key.key_id,
+                ms(Timestamp::now()),
+                ctx(),
+            )
+            .await
+            .unwrap();
+    }
+    let ready = ms(Timestamp::now()) + jiff::SignedDuration::from_secs(1);
+    let later = ready + jiff::SignedDuration::from_hours(1);
+    store
+        .activate_oidc_issuer_signing_key(stored.id, &third.key_id, ready, later, ctx())
+        .await
+        .unwrap()
+        .unwrap();
+    let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
+    assert_eq!(
+        IssuerSigningKey::active(&keys).unwrap().key_id,
+        third.key_id
+    );
+    assert_eq!(keys[1].state(&keys), KeyState::Standby);
+    assert_eq!(keys[0].state(&keys), KeyState::Retiring);
+
+    // An hour "earlier" by this caller's clock, still after in effect.
+    store
+        .activate_oidc_issuer_signing_key(stored.id, &second.key_id, ready, ready, ctx())
+        .await
+        .unwrap()
+        .unwrap();
+    let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
+    assert_eq!(
+        IssuerSigningKey::active(&keys).unwrap().key_id,
+        second.key_id
+    );
+    assert_eq!(
+        keys.iter()
+            .filter(|k| k.state(&keys) == KeyState::Active)
+            .count(),
+        1
+    );
+    assert_eq!(keys[2].state(&keys), KeyState::Retiring);
 }
 
 /// Provisioners racing for one context store exactly one issuer, found by its

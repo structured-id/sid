@@ -41,6 +41,7 @@ async fn installation(provisioned: bool) -> (Arc<dyn StorageBackend>, OidcIssuer
         public_key: [1; 32],
         sealed_private_key: vec![1],
         created_at: now,
+        published_at: Some(now),
         activated_at: Some(now),
     };
     storage

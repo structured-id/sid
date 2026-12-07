@@ -1323,7 +1323,7 @@ impl sid_plugin::IssuerStore for MockStorage {
     async fn add_oidc_issuer_signing_key(
         &self,
         key: &sid_core::models::IssuerSigningKey,
-        _: MutationContext,
+        ctx: MutationContext,
     ) -> SidResult<()> {
         let mut inner = self.inner.lock().unwrap();
         let mine: Vec<_> = inner
@@ -1332,14 +1332,28 @@ impl sid_plugin::IssuerStore for MockStorage {
             .filter(|k| k.issuer_id == key.issuer_id)
             .collect();
         let next = mine.iter().map(|k| k.generation).max().map(|g| g + 1);
-        if key.activated_at.is_some()
-            || next != Some(key.generation)
-            || mine.iter().any(|k| k.activated_at.is_none())
+        if key.activated_at.is_some() || key.published_at.is_some() || next != Some(key.generation)
         {
             return Err(sid_core::Error::Conflict("not the next Standby key".into()));
         }
+        inner.complete(&ctx)?;
         inner.oidc_issuer_keys.push(key.clone());
         Ok(())
+    }
+
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer: sid_core::models::IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        _: MutationContext,
+    ) -> SidResult<Option<jiff::Timestamp>> {
+        let mut inner = self.inner.lock().unwrap();
+        Ok(inner
+            .oidc_issuer_keys
+            .iter_mut()
+            .find(|k| k.issuer_id == issuer && k.key_id == key_id)
+            .map(|k| *k.published_at.get_or_insert(at)))
     }
 
     async fn activate_oidc_issuer_signing_key(
@@ -1347,8 +1361,8 @@ impl sid_plugin::IssuerStore for MockStorage {
         issuer: sid_core::models::IssuerId,
         key_id: &str,
         published_by: jiff::Timestamp,
-        at: jiff::Timestamp,
-        _: MutationContext,
+        now: jiff::Timestamp,
+        ctx: MutationContext,
     ) -> SidResult<
         std::result::Result<
             sid_core::models::IssuerSigningKey,
@@ -1368,6 +1382,8 @@ impl sid_plugin::IssuerStore for MockStorage {
         if let Some(refusal) = target.activation_refusal(&keys, published_by) {
             return Ok(Err(refusal));
         }
+        let at = sid_core::models::IssuerSigningKey::activation_time(&keys, now);
+        inner.complete(&ctx)?;
         let stored = inner
             .oidc_issuer_keys
             .iter_mut()

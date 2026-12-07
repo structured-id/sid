@@ -2188,9 +2188,9 @@ impl IssuerStore for PostgresBackend {
         key: &sid_core::models::IssuerSigningKey,
         audit: MutationContext,
     ) -> SidResult<()> {
-        if key.activated_at.is_some() {
+        if key.activated_at.is_some() || key.published_at.is_some() {
             return Err(SidError::Validation(
-                "a created signing key starts as Standby".into(),
+                "a created signing key starts as an unpublished Standby key".into(),
             ));
         }
         let storage = |e: sqlx::Error| SidError::Storage(format!("add issuer signing key: {e}"));
@@ -2218,11 +2218,40 @@ impl IssuerStore for PostgresBackend {
                 key.generation, key.issuer_id
             )));
         }
-        // The one-Standby index refuses a second waiting key as a conflict.
         insert_signing_key(&mut tx, key).await?;
         Self::audit_in_tx(&mut tx, &format!("oidc_issuer:{}", key.issuer_id), audit).await?;
         tx.commit().await.map_err(storage)?;
         Ok(())
+    }
+
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer: sid_core::models::IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<Option<jiff::Timestamp>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("record key publication: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The first record stays: a later observation never moves it.
+        let recorded: Option<(PgTime,)> = sqlx::query_as(
+            "UPDATE oidc_issuer_signing_keys
+                 SET published_at = COALESCE(published_at, $3)
+                 WHERE issuer_id = $1 AND key_id = $2
+                 RETURNING published_at",
+        )
+        .bind(issuer)
+        .bind(key_id)
+        .bind(at.pg())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let Some((recorded,)) = recorded else {
+            return Ok(None);
+        };
+        Self::audit_in_tx(&mut tx, &format!("oidc_issuer:{issuer}"), audit).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(recorded.jiff()))
     }
 
     async fn activate_oidc_issuer_signing_key(
@@ -2230,7 +2259,7 @@ impl IssuerStore for PostgresBackend {
         issuer: sid_core::models::IssuerId,
         key_id: &str,
         published_by: jiff::Timestamp,
-        at: jiff::Timestamp,
+        now: jiff::Timestamp,
         audit: MutationContext,
     ) -> SidResult<
         std::result::Result<
@@ -2258,6 +2287,7 @@ impl IssuerStore for PostgresBackend {
         if let Some(refusal) = target.activation_refusal(&keys, published_by) {
             return Ok(Err(refusal));
         }
+        let at = IssuerSigningKey::activation_time(&keys, now);
         sqlx::query(
             "UPDATE oidc_issuer_signing_keys SET activated_at = $3
                  WHERE issuer_id = $1 AND generation = $2",
@@ -2290,9 +2320,11 @@ async fn signing_keys_in<'e, E: sqlx::PgExecutor<'e>>(
         Vec<u8>,
         PgTime,
         Option<PgTime>,
+        Option<PgTime>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT issuer_id, generation, key_id, public_key, sealed_private_key, created_at, activated_at
+        "SELECT issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
+                published_at, activated_at
              FROM oidc_issuer_signing_keys WHERE issuer_id = $1 ORDER BY generation",
     )
     .bind(issuer)
@@ -2308,6 +2340,7 @@ async fn signing_keys_in<'e, E: sqlx::PgExecutor<'e>>(
                 public_key,
                 sealed_private_key,
                 created_at,
+                published_at,
                 activated_at,
             )| {
                 let stored = |what: &str| {
@@ -2323,6 +2356,7 @@ async fn signing_keys_in<'e, E: sqlx::PgExecutor<'e>>(
                         .map_err(|_| stored("public key is not 32 bytes"))?,
                     sealed_private_key,
                     created_at: created_at.jiff(),
+                    published_at: published_at.map(|at| at.jiff()),
                     activated_at: activated_at.map(|at| at.jiff()),
                 })
             },
@@ -2337,8 +2371,9 @@ async fn insert_signing_key(
 ) -> SidResult<()> {
     sqlx::query(
         "INSERT INTO oidc_issuer_signing_keys
-             (issuer_id, generation, key_id, public_key, sealed_private_key, created_at, activated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
+              published_at, activated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(key.issuer_id)
     .bind(key_generation(key.generation)?)
@@ -2346,6 +2381,7 @@ async fn insert_signing_key(
     .bind(key.public_key.as_slice())
     .bind(&key.sealed_private_key)
     .bind(key.created_at.pg())
+    .bind(key.published_at.map(|at| at.pg()))
     .bind(key.activated_at.map(|at| at.pg()))
     .execute(&mut **tx)
     .await

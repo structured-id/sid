@@ -175,7 +175,7 @@ fn create_issuer_key(tx: &Statements<'_>, k: &IssuerSigningKey) -> SidResult<()>
         "CREATE (k:SidIssuerKey {issuer_id: $issuer_id, generation_key: $generation_key,
             generation: $generation, key_id: $key_id, public_key: $public_key,
             sealed_private_key: $sealed, created_at: $created_at,
-            activated_at: $activated_at})",
+            published_at: $published_at, activated_at: $activated_at})",
         Params::default()
             .with("issuer_id", uuid(k.issuer_id.as_uuid()))
             .with(
@@ -187,6 +187,7 @@ fn create_issuer_key(tx: &Statements<'_>, k: &IssuerSigningKey) -> SidResult<()>
             .with("public_key", Value::Binary(k.public_key.to_vec()))
             .with("sealed", Value::Binary(k.sealed_private_key.clone()))
             .with("created_at", time(k.created_at))
+            .with("published_at", opt_time(k.published_at))
             .with("activated_at", opt_time(k.activated_at)),
     )?;
     Ok(())
@@ -212,7 +213,8 @@ fn issuer_keys(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Vec<Issuer
         "MATCH (k:SidIssuerKey) WHERE k.issuer_id = $id
          RETURN k.issuer_id AS issuer_id, k.generation AS generation, k.key_id AS key_id,
                 k.public_key AS public_key, k.sealed_private_key AS sealed,
-                k.created_at AS created_at, k.activated_at AS activated_at
+                k.created_at AS created_at, k.published_at AS published_at,
+                k.activated_at AS activated_at
          ORDER BY k.generation",
         Params::default().with("id", uuid(issuer_id.as_uuid())),
     )?;
@@ -230,6 +232,7 @@ fn issuer_keys(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Vec<Issuer
                     .map_err(|_| SidError::Storage("public key is not 32 bytes".into()))?,
                 sealed_private_key: get_bytes(row, "sealed")?,
                 created_at: get_time(row, "created_at")?,
+                published_at: get_opt_time(row, "published_at")?,
                 activated_at: get_opt_time(row, "activated_at")?,
             })
         })
@@ -1011,9 +1014,9 @@ impl CoordinodeBackend {
         added: &IssuerSigningKey,
         ctx: MutationContext,
     ) -> SidResult<()> {
-        if added.activated_at.is_some() {
+        if added.activated_at.is_some() || added.published_at.is_some() {
             return Err(SidError::Validation(
-                "a created signing key starts as Standby".into(),
+                "a created signing key starts as an unpublished Standby key".into(),
             ));
         }
         let added = added.clone();
@@ -1027,15 +1030,45 @@ impl CoordinodeBackend {
                     added.generation, added.issuer_id
                 )));
             }
-            if keys.iter().any(|k| k.activated_at.is_none()) {
-                return Err(SidError::Conflict(format!(
-                    "issuer {} has a Standby key",
-                    added.issuer_id
-                )));
-            }
             create_issuer_key(tx, &added)?;
             finalize(tx, &format!("oidc_issuer:{}", added.issuer_id), ctx.clone())?;
             Ok(Decision::Commit(()))
+        })
+        .await
+    }
+
+    pub(super) async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer_id: IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<Option<jiff::Timestamp>> {
+        let key_id = key_id.to_owned();
+        self.transaction(move |tx| {
+            if hold_issuer(tx, issuer_id)?.is_none() {
+                return Ok(Decision::Abandon(None));
+            }
+            let keys = issuer_keys(tx, issuer_id)?;
+            let Some(target) = keys.iter().find(|k| k.key_id == key_id) else {
+                return Ok(Decision::Abandon(None));
+            };
+            // The first record stays: a later observation never moves it.
+            if let Some(recorded) = target.published_at {
+                return Ok(Decision::Abandon(Some(recorded)));
+            }
+            tx.run(
+                "MATCH (k:SidIssuerKey) WHERE k.generation_key = $generation_key
+                 SET k.published_at = $at",
+                Params::default()
+                    .with(
+                        "generation_key",
+                        key(&[issuer_id.as_bytes(), &target.generation.to_be_bytes()])?,
+                    )
+                    .with("at", time(at)),
+            )?;
+            finalize(tx, &format!("oidc_issuer:{issuer_id}"), ctx.clone())?;
+            Ok(Decision::Commit(Some(at)))
         })
         .await
     }
@@ -1045,7 +1078,7 @@ impl CoordinodeBackend {
         issuer_id: IssuerId,
         key_id: &str,
         published_by: jiff::Timestamp,
-        at: jiff::Timestamp,
+        now: jiff::Timestamp,
         ctx: MutationContext,
     ) -> SidResult<Result<IssuerSigningKey, sid_core::models::KeyActivationRefusal>> {
         use sid_core::models::KeyActivationRefusal;
@@ -1061,6 +1094,7 @@ impl CoordinodeBackend {
             if let Some(refusal) = target.activation_refusal(&keys, published_by) {
                 return Ok(Decision::Abandon(Err(refusal)));
             }
+            let at = IssuerSigningKey::activation_time(&keys, now);
             tx.run(
                 "MATCH (k:SidIssuerKey) WHERE k.generation_key = $generation_key
                  SET k.activated_at = $at",

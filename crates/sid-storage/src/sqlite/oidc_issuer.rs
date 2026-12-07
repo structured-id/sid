@@ -98,9 +98,9 @@ impl SqliteBackend {
         key: &IssuerSigningKey,
         audit: MutationContext,
     ) -> SidResult<()> {
-        if key.activated_at.is_some() {
+        if key.activated_at.is_some() || key.published_at.is_some() {
             return Err(SidError::Validation(
-                "a created signing key starts as Standby".into(),
+                "a created signing key starts as an unpublished Standby key".into(),
             ));
         }
         // The write transaction holds the database write lock, which
@@ -124,9 +124,39 @@ impl SqliteBackend {
                 key.generation, key.issuer_id
             )));
         }
-        // The one-Standby index refuses a second waiting key as a conflict.
         insert_signing_key(&mut tx, key).await?;
         Self::commit_mutation(tx, &format!("oidc_issuer:{}", key.issuer_id), audit).await
+    }
+
+    pub(crate) async fn record_oidc_issuer_signing_key_published_impl(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<Option<jiff::Timestamp>> {
+        let mut tx = self.begin_write().await?;
+        // The first record stays: a later observation never moves it.
+        let recorded: Option<String> = sqlx::query_scalar(
+            "UPDATE oidc_issuer_signing_keys
+             SET published_at = COALESCE(published_at, ?)
+             WHERE issuer_id = ? AND key_id = ?
+             RETURNING published_at",
+        )
+        .bind(fmt_dt(&at))
+        .bind(issuer)
+        .bind(key_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("record key publication: {e}")))?;
+        let Some(recorded) = recorded else {
+            return Ok(None);
+        };
+        let recorded = recorded
+            .parse()
+            .map_err(|e| SidError::Storage(format!("key publication {recorded}: {e}")))?;
+        Self::commit_mutation(tx, &format!("oidc_issuer:{issuer}"), audit).await?;
+        Ok(Some(recorded))
     }
 
     pub(crate) async fn activate_oidc_issuer_signing_key_impl(
@@ -134,7 +164,7 @@ impl SqliteBackend {
         issuer: IssuerId,
         key_id: &str,
         published_by: jiff::Timestamp,
-        at: jiff::Timestamp,
+        now: jiff::Timestamp,
         audit: MutationContext,
     ) -> SidResult<Result<IssuerSigningKey, KeyActivationRefusal>> {
         let mut tx = self.begin_write().await?;
@@ -145,6 +175,7 @@ impl SqliteBackend {
         if let Some(refusal) = target.activation_refusal(&keys, published_by) {
             return Ok(Err(refusal));
         }
+        let at = IssuerSigningKey::activation_time(&keys, now);
         sqlx::query(
             "UPDATE oidc_issuer_signing_keys SET activated_at = ?
              WHERE issuer_id = ? AND generation = ?",
@@ -244,8 +275,9 @@ async fn insert_signing_key(
 ) -> SidResult<()> {
     sqlx::query(
         "INSERT INTO oidc_issuer_signing_keys
-             (issuer_id, generation, key_id, public_key, sealed_private_key, created_at, activated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
+              published_at, activated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(key.issuer_id)
     .bind(i64::from(key.generation))
@@ -253,6 +285,7 @@ async fn insert_signing_key(
     .bind(key.public_key.as_slice())
     .bind(&key.sealed_private_key)
     .bind(fmt_dt(&key.created_at))
+    .bind(fmt_dt_opt(key.published_at))
     .bind(fmt_dt_opt(key.activated_at))
     .execute(&mut *conn)
     .await
@@ -267,7 +300,7 @@ async fn signing_keys(
 ) -> SidResult<Vec<IssuerSigningKey>> {
     let rows = sqlx::query(
         "SELECT issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
-                activated_at
+                published_at, activated_at
          FROM oidc_issuer_signing_keys WHERE issuer_id = ? ORDER BY generation",
     )
     .bind(issuer)
@@ -292,6 +325,7 @@ async fn signing_keys(
                     .map_err(|_| stored("public key is not 32 bytes"))?,
                 sealed_private_key: col(row, "sealed_private_key")?,
                 created_at: dt_col(row, "created_at")?,
+                published_at: dt_col_opt(row, "published_at")?,
                 activated_at: dt_col_opt(row, "activated_at")?,
             })
         })

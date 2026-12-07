@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The token-signing keys of one issuer: listing them, creating a Standby key
-//! and activating it (auth/oidc-issuer-model.md, signing-key activation).
+//! and activating it once published for the issuer's JWKS cache lifetime.
 //! Every operation is instance administration over an issuer of this
 //! installation, addressed by its handle. A creation or activation commits
 //! its key change, audit and completion together and answers a retry with
@@ -45,9 +45,6 @@ pub enum SigningKeyError {
     /// The issuer has no key with this ID.
     #[error("key not found")]
     KeyNotFound,
-    /// The issuer already has a Standby key; activate it first.
-    #[error("the issuer already has a Standby key")]
-    StandbyExists,
     /// The key is the Active one or a former one, not Standby.
     #[error("the key is not Standby")]
     NotStandby,
@@ -97,6 +94,27 @@ fn signing_key(key: &IssuerSigningKey, keys: &[IssuerSigningKey]) -> pb::Signing
     }
 }
 
+/// Creations retried after a concurrent one took the generation.
+const CREATE_ATTEMPTS: u32 = 8;
+
+/// The SubjectPublicKeyInfo DER of an Ed25519 key before its 32 bytes: the
+/// `id-Ed25519` algorithm without parameters and the bit string header
+/// (RFC 8410 §4).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The PEM `PUBLIC KEY` of an Ed25519 public key (RFC 7468 §13); its 60
+/// base64 characters fit one line.
+fn public_key_pem(public_key: &[u8; 32]) -> String {
+    use base64::Engine as _;
+    let mut der = [0u8; 44];
+    der[..12].copy_from_slice(&ED25519_SPKI_PREFIX);
+    der[12..].copy_from_slice(public_key);
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
+}
+
 /// The token-signing keys of an installation's issuers.
 pub struct SigningKeys {
     storage: Arc<dyn StorageBackend>,
@@ -140,6 +158,32 @@ impl SigningKeys {
         })
     }
 
+    /// The public half of one key of the addressed issuer; a key ID it does
+    /// not hold, another issuer's included, is not found.
+    pub async fn public_key(
+        &self,
+        caller: &Caller,
+        req: pb::GetPublicKeyRequest,
+    ) -> Result<pb::PublicKeyResponse, SigningKeyError> {
+        caller.require_admin()?;
+        if req.kid.is_empty() {
+            return Err(SigningKeyError::MissingField("kid"));
+        }
+        let issuer = self.issuer(&req.issuer_handle).await?;
+        let keys = self.issuers.keys(&issuer).await?;
+        let key = keys
+            .iter()
+            .find(|key| key.key_id == req.kid)
+            .ok_or(SigningKeyError::KeyNotFound)?;
+        Ok(pb::PublicKeyResponse {
+            kid: key.key_id.clone(),
+            algorithm: "EdDSA".into(),
+            public_key_pem: public_key_pem(&key.public_key),
+            // A generated key has no certificate.
+            certificate_pem: String::new(),
+        })
+    }
+
     /// Create a Standby key for the addressed issuer: published from now on,
     /// signing nothing until activated.
     pub async fn create(
@@ -154,34 +198,36 @@ impl SigningKeys {
             KeyedCommand::by_profile::<key_service::CreateKey>(caller.profile_id, operation, &req);
         command
             .execute(&*self.storage, || async {
-                let keys = self.issuers.keys(&issuer).await?;
-                if keys.iter().any(|k| k.state(&keys) == KeyState::Standby) {
-                    return Err(SigningKeyError::StandbyExists.into());
-                }
-                // The response is the key as it will stand once committed.
-                let mut response = None;
-                let key = self
-                    .issuers
-                    .create_key_with(&issuer, |created| {
-                        let mut after = keys.clone();
-                        after.push(created.clone());
-                        let answer = signing_key(created, &after);
-                        let ctx = MutationContext::from(AuditEntry::admin(
-                            caller.profile_id.to_string(),
-                            "signing_key.create",
-                            format!("{}:{}", issuer.id, created.key_id),
-                        ))
-                        .with_operation(command.completion(answer.encode_to_vec()));
-                        response = Some(answer);
-                        ctx
-                    })
-                    .await;
-                match key {
-                    Ok(_) => Ok(response.expect("the context was built")),
-                    // A concurrent creation took the generation or added the
-                    // Standby key first.
-                    Err(SidError::Conflict(_)) => Err(SigningKeyError::StandbyExists.into()),
-                    Err(e) => Err(Effect::Store(e)),
+                let mut attempt = 0;
+                loop {
+                    attempt += 1;
+                    let keys = self.issuers.keys(&issuer).await?;
+                    // The response is the key as it will stand once committed.
+                    let mut response = None;
+                    let key = self
+                        .issuers
+                        .create_key_with(&issuer, |created| {
+                            let mut after = keys.clone();
+                            after.push(created.clone());
+                            let answer = signing_key(created, &after);
+                            let ctx = MutationContext::from(AuditEntry::admin(
+                                caller.profile_id.to_string(),
+                                "signing_key.create",
+                                format!("{}:{}", issuer.id, created.key_id),
+                            ))
+                            .with_operation(command.completion(answer.encode_to_vec()));
+                            response = Some(answer);
+                            ctx
+                        })
+                        .await;
+                    match key {
+                        Ok(_) => return Ok(response.expect("the context was built")),
+                        // A concurrent creation committed this generation
+                        // first: each conflict is another key's progress, so
+                        // the next one is taken, a bounded number of times.
+                        Err(SidError::Conflict(_)) if attempt < CREATE_ATTEMPTS => continue,
+                        Err(e) => return Err(Effect::Store(e)),
+                    }
                 }
             })
             .await
@@ -211,17 +257,18 @@ impl SigningKeys {
         command
             .execute(&*self.storage, || async {
                 let keys = self.issuers.keys(&issuer).await?;
-                let target = keys
-                    .iter()
+                // The answer as the key stands once this activation commits,
+                // stamped as the store stamps it: its later state is not part
+                // of it.
+                let at = IssuerSigningKey::activation_time(&keys, now);
+                let mut after = keys;
+                let target = after
+                    .iter_mut()
                     .find(|key| key.key_id == req.kid)
                     .ok_or(SigningKeyError::KeyNotFound)?;
-                // The answer as the key stands once this activation commits:
-                // its predecessor's later state is not part of it.
-                let mut after = keys.clone();
-                if let Some(key) = after.iter_mut().find(|key| key.key_id == req.kid) {
-                    key.activated_at = Some(now);
-                }
-                let answer = signing_key(target, &after);
+                target.activated_at = Some(at);
+                let target = target.clone();
+                let answer = signing_key(&target, &after);
                 let ctx = MutationContext::from(AuditEntry::admin(
                     caller.profile_id.to_string(),
                     "signing_key.activate",
@@ -240,6 +287,11 @@ impl SigningKeys {
                     Ok(Err(KeyActivationRefusal::NotStandby)) => {
                         Err(SigningKeyError::NotStandby.into())
                     }
+                    // The registry records the publication of an unrecorded
+                    // key and answers `TooEarly`; this is not reached.
+                    Ok(Err(KeyActivationRefusal::Unpublished)) => Err(Effect::Store(
+                        SidError::Internal("activation of an unrecorded key".into()),
+                    )),
                     Ok(Err(KeyActivationRefusal::TooEarly { published_at })) => {
                         Err(SigningKeyError::TooEarly {
                             // A stored time plus about an hour stays far

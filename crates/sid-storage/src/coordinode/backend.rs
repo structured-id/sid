@@ -131,6 +131,17 @@ impl IssuerStore for CoordinodeBackend {
         CoordinodeBackend::add_oidc_issuer_signing_key(self, key, ctx).await
     }
 
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<Option<jiff::Timestamp>> {
+        CoordinodeBackend::record_oidc_issuer_signing_key_published(self, issuer, key_id, at, ctx)
+            .await
+    }
+
     async fn activate_oidc_issuer_signing_key(
         &self,
         issuer: IssuerId,

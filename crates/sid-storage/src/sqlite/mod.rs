@@ -585,6 +585,17 @@ impl IssuerStore for SqliteBackend {
         self.add_oidc_issuer_signing_key_impl(key, audit).await
     }
 
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer: sid_core::models::IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<Option<jiff::Timestamp>> {
+        self.record_oidc_issuer_signing_key_published_impl(issuer, key_id, at, audit)
+            .await
+    }
+
     async fn activate_oidc_issuer_signing_key(
         &self,
         issuer: sid_core::models::IssuerId,

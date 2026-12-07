@@ -1352,6 +1352,7 @@ CREATE TABLE oidc_issuer_signing_keys (
     public_key bytea NOT NULL,
     sealed_private_key bytea NOT NULL,
     created_at timestamp with time zone NOT NULL,
+    published_at timestamp with time zone,
     activated_at timestamp with time zone,
     CONSTRAINT oidc_issuer_signing_keys_generation_check CHECK ((generation >= 1)),
     CONSTRAINT oidc_issuer_signing_keys_first_active_check CHECK (((generation > 1) OR (activated_at IS NOT NULL))),
@@ -1359,11 +1360,6 @@ CREATE TABLE oidc_issuer_signing_keys (
     CONSTRAINT oidc_issuer_signing_keys_pkey PRIMARY KEY (issuer_id, generation),
     CONSTRAINT oidc_issuer_signing_keys_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id)
 );
-
--- At most one Standby key per issuer: a key waits for activation only above
--- every activated one.
-CREATE UNIQUE INDEX oidc_issuer_signing_keys_one_standby
-    ON oidc_issuer_signing_keys (issuer_id) WHERE activated_at IS NULL;
 
 CREATE TABLE password_history_epochs (
     id uuid NOT NULL,

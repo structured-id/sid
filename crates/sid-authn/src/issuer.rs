@@ -432,8 +432,8 @@ async fn with_actions(
 
 /// How long a client may keep an issuer's JWKS: one policy for the header
 /// the JWKS endpoint sends and for the publication interval a Standby key
-/// waits before it may sign (auth/oidc-issuer-model.md, signing-key
-/// activation), so no client holding a served copy meets an unknown `kid`.
+/// waits before it may sign, so no client holding a served copy meets an
+/// unknown `kid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JwksCachePolicy {
     /// RFC 9111 §5.2.2.1 `max-age`.
@@ -496,6 +496,9 @@ async fn new_signing_key(
         public_key,
         sealed_private_key,
         created_at,
+        // A first key signs from its issuer's creation, so no window applies
+        // to it; a Standby key's publication is recorded once it is stored.
+        published_at: active.then_some(created_at),
         activated_at: active.then_some(created_at),
     })
 }
@@ -964,10 +967,9 @@ impl IssuerRegistry {
     }
 
     /// Create a Standby key for `issuer` as its next generation, committing
-    /// with it the context `ctx_for` builds from that key: published from
-    /// now on, signing nothing until activated. `Conflict` when the issuer
-    /// already has a Standby key or a concurrent creation took the
-    /// generation.
+    /// with it the context `ctx_for` builds from that key, then record its
+    /// publication: it signs nothing until activated. `Conflict` when a
+    /// concurrent creation took the generation.
     pub async fn create_key_with(
         &self,
         issuer: &OidcIssuer,
@@ -982,12 +984,44 @@ impl IssuerRegistry {
         self.storage
             .add_oidc_issuer_signing_key(&key, ctx_for(&key))
             .await?;
+        // Read after the commit: any JWKS served from now on holds the key.
+        // When this record is lost, activation records it instead.
+        if let Err(e) = self
+            .record_published(issuer, &key.key_id, jiff::Timestamp::now())
+            .await
+        {
+            tracing::warn!(issuer = %issuer.id, error = %e, "recording a key's publication failed");
+        }
         Ok(key)
+    }
+
+    /// Record that `issuer`'s key `key_id` is in its JWKS at `at`, keeping an
+    /// earlier record: the publication time in force.
+    async fn record_published(
+        &self,
+        issuer: &OidcIssuer,
+        key_id: &str,
+        at: jiff::Timestamp,
+    ) -> SidResult<Option<jiff::Timestamp>> {
+        self.storage
+            .record_oidc_issuer_signing_key_published(
+                issuer.id,
+                key_id,
+                at,
+                AuditEntry::system(
+                    "oidc_issuer.key_published",
+                    format!("{}:{key_id}", issuer.id),
+                )
+                .into(),
+            )
+            .await
     }
 
     /// Activate `issuer`'s Standby key `key_id` at `now`, committing `ctx`
     /// with it, once it has been published for `policy`'s publication
-    /// window; otherwise the refusal, and the Active key keeps signing.
+    /// window; otherwise the refusal, and the Active key keeps signing. A key
+    /// whose publication is not recorded yet (its creator's record was lost)
+    /// is recorded as published now, once, and refused as too early.
     pub async fn activate_key(
         &self,
         issuer: &OidcIssuer,
@@ -996,12 +1030,27 @@ impl IssuerRegistry {
         policy: JwksCachePolicy,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<Result<IssuerSigningKey, sid_core::models::KeyActivationRefusal>> {
+        use sid_core::models::KeyActivationRefusal;
         let published_by = now
             .checked_sub(policy.publication_window())
             .map_err(|e| SidError::Internal(format!("publication window: {e}")))?;
-        self.storage
+        match self
+            .storage
             .activate_oidc_issuer_signing_key(issuer.id, key_id, published_by, now, ctx)
-            .await
+            .await?
+        {
+            Err(KeyActivationRefusal::Unpublished) => {
+                // The key is stored, so it is in the JWKS by now; a record
+                // made meanwhile by another call stays as it is.
+                Ok(Err(
+                    match self.record_published(issuer, key_id, now).await? {
+                        Some(published_at) => KeyActivationRefusal::TooEarly { published_at },
+                        None => KeyActivationRefusal::Unknown,
+                    },
+                ))
+            }
+            outcome => Ok(outcome),
+        }
     }
 
     /// Every stored public key of `issuer` as (`kid`, Ed25519 key), oldest

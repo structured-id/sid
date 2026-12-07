@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{administrator, keys, member, operation, storage, stored_profile};
+use sid_plugin::IssuerStore;
 use sid_storage::sqlite::SqliteBackend;
 
 /// The keys of a fresh installation with its base issuer, an administrator
@@ -37,10 +38,10 @@ fn status(key: &pb::SigningKey) -> pb::KeyStatus {
 }
 
 /// A created key is Standby: listed and published, while the first key
-/// keeps signing. A retried creation answers the same key and creates
-/// nothing; a second creation while one waits is refused.
-/// Bug prevented: a new key signing as soon as it is stored, or a retried
-/// command leaving two waiting keys.
+/// keeps signing. A retried creation, as after a lost reply, answers the same
+/// key and creates nothing; another creation prepares a second Standby key.
+/// Bug prevented: a new key signing as soon as it is stored, a retried
+/// command leaving an extra key, or a second prepared key refused.
 #[tokio::test]
 async fn a_created_key_waits_and_a_retry_creates_nothing() {
     let (keys, admin, storage, issuers, issuer) = installation().await;
@@ -80,11 +81,10 @@ async fn a_created_key_waits_and_a_retry_creates_nothing() {
                 issuer_handle: BASE.into(),
             },
         )
-        .await;
-    assert!(
-        matches!(second, Err(SigningKeyError::StandbyExists)),
-        "{second:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(status(&second), pb::KeyStatus::Standby);
+    assert_ne!(second.kid, created.kid);
 
     let listed = keys
         .list(
@@ -96,11 +96,16 @@ async fn a_created_key_waits_and_a_retry_creates_nothing() {
         .await
         .unwrap()
         .keys;
-    assert_eq!(listed.len(), 2);
+    assert_eq!(listed.len(), 3);
     assert_eq!(status(&listed[0]), pb::KeyStatus::Active);
     assert_eq!(listed[1], created);
+    assert_eq!(listed[2], second);
     let signer = issuers.signer(&issuer).await.unwrap();
-    assert_eq!(signer.jwks().keys.len(), 2, "the Standby key is published");
+    assert_eq!(
+        signer.jwks().keys.len(),
+        3,
+        "both Standby keys are published"
+    );
     let token = signer.sign(None, &serde_json::json!({"sub": "x"})).unwrap();
     let header = jsonwebtoken::decode_header(&token).unwrap();
     assert_eq!(header.kid.as_deref(), Some(first.as_str()));
@@ -126,7 +131,9 @@ async fn activation_waits_for_the_published_window() {
         )
         .await
         .unwrap();
-    let published = issuers.keys(&issuer).await.unwrap()[1].created_at;
+    let published = issuers.keys(&issuer).await.unwrap()[1]
+        .published_at
+        .expect("the creation recorded the publication");
     let window = JwksCachePolicy::DEFAULT.publication_window();
     assert_eq!(window, jiff::SignedDuration::from_secs(4200));
     let activate = |kid: &str| pb::ActivateKeyRequest {
@@ -211,7 +218,10 @@ async fn activation_waits_for_the_published_window() {
         )
         .await
         .unwrap();
-    let later = issuers.keys(&issuer).await.unwrap()[2].created_at + window;
+    let later = issuers.keys(&issuer).await.unwrap()[2]
+        .published_at
+        .expect("the creation recorded the publication")
+        + window;
     keys.activate(
         &admin,
         operation(storage.as_ref(), "7f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a05").await,
@@ -287,4 +297,224 @@ async fn rotation_is_refused_outside_its_authority_and_states() {
         assert!(format!("{refused:?}").starts_with(expected), "{refused:?}");
     }
     assert_eq!(issuers.keys(&issuer).await.unwrap().len(), 1);
+}
+
+/// Of two prepared keys, the one named by kid is activated and alone signs;
+/// the other stays Standby and can be activated later, after which it signs.
+/// Bug prevented: activating a prepared key by its position instead of its
+/// kid, or two keys considered Active at once.
+#[tokio::test]
+async fn two_prepared_keys_are_activated_by_kid() {
+    let (keys, admin, storage, issuers, issuer) = installation().await;
+    let mut created = Vec::new();
+    for key in [
+        "9f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01",
+        "9f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02",
+    ] {
+        created.push(
+            keys.create(
+                &admin,
+                operation(storage.as_ref(), key).await,
+                pb::CreateKeyRequest {
+                    issuer_handle: BASE.into(),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let window = JwksCachePolicy::DEFAULT.publication_window();
+    let ready = issuers.keys(&issuer).await.unwrap()[2]
+        .published_at
+        .unwrap()
+        + window;
+    let activate = |kid: &str| pb::ActivateKeyRequest {
+        issuer_handle: BASE.into(),
+        kid: kid.into(),
+    };
+    let signing_kid = || async {
+        let token = issuers
+            .signer(&issuer)
+            .await
+            .unwrap()
+            .sign(None, &serde_json::json!({}))
+            .unwrap();
+        jsonwebtoken::decode_header(&token).unwrap().kid.unwrap()
+    };
+
+    // The later-created key first: the choice is the kid, not the order.
+    keys.activate(
+        &admin,
+        operation(storage.as_ref(), "9f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a03").await,
+        activate(&created[1].kid),
+        ready,
+    )
+    .await
+    .unwrap();
+    assert_eq!(signing_kid().await, created[1].kid);
+    let statuses = |listed: Vec<pb::SigningKey>| listed.iter().map(status).collect::<Vec<_>>();
+    let list = || {
+        keys.list(
+            &admin,
+            pb::ListKeysRequest {
+                issuer_handle: BASE.into(),
+            },
+        )
+    };
+    assert_eq!(
+        statuses(list().await.unwrap().keys),
+        [
+            pb::KeyStatus::Passive,
+            pb::KeyStatus::Standby,
+            pb::KeyStatus::Active
+        ]
+    );
+
+    keys.activate(
+        &admin,
+        operation(storage.as_ref(), "9f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a04").await,
+        activate(&created[0].kid),
+        ready,
+    )
+    .await
+    .unwrap();
+    assert_eq!(signing_kid().await, created[0].kid);
+    assert_eq!(
+        statuses(list().await.unwrap().keys),
+        [
+            pb::KeyStatus::Passive,
+            pb::KeyStatus::Active,
+            pb::KeyStatus::Passive
+        ]
+    );
+}
+
+/// A key whose publication was not recorded after its creation (the record
+/// lost) is published from its first activation attempt: that attempt is
+/// refused until the full window from then, and a later attempt does not
+/// move the time it named.
+/// Bug prevented: counting the window from the creation, before any JWKS
+/// held the key, or a repeated early attempt pushing the activation away.
+#[tokio::test]
+async fn an_unrecorded_publication_starts_at_the_first_attempt() {
+    let (keys, admin, storage, _, issuer) = installation().await;
+    let created = issuer.created_at;
+    let unrecorded = IssuerSigningKey {
+        issuer_id: issuer.id,
+        generation: 2,
+        key_id: "unrecorded".into(),
+        public_key: [7; 32],
+        sealed_private_key: vec![7],
+        created_at: created,
+        published_at: None,
+        activated_at: None,
+    };
+    storage
+        .add_oidc_issuer_signing_key(
+            &unrecorded,
+            AuditEntry::system("test", "signing_key").into(),
+        )
+        .await
+        .unwrap();
+    let window = JwksCachePolicy::DEFAULT.publication_window();
+    let first = created + window + jiff::SignedDuration::from_secs(10);
+    let attempt = |now| {
+        let storage = storage.clone();
+        let keys = &keys;
+        let admin = &admin;
+        async move {
+            keys.activate(
+                admin,
+                operation(storage.as_ref(), &uuid::Uuid::now_v7().to_string()).await,
+                pb::ActivateKeyRequest {
+                    issuer_handle: BASE.into(),
+                    kid: "unrecorded".into(),
+                },
+                now,
+            )
+            .await
+        }
+    };
+    for now in [first, first + jiff::SignedDuration::from_secs(60)] {
+        match attempt(now).await {
+            Err(SigningKeyError::TooEarly { not_before }) => {
+                assert_eq!(not_before, first + window, "at {now}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The public key of an issuer's key is its Ed25519 SubjectPublicKeyInfo in
+/// PEM, the same key the JWKS publishes; a kid of another issuer, addressed
+/// through this one, is not found, and a member is refused.
+/// Bug prevented: reading a neighbouring issuer's key through any handle.
+#[tokio::test]
+async fn a_public_key_is_read_only_through_its_issuer() {
+    use base64::Engine as _;
+    let (keys, admin, storage, issuers, issuer) = installation().await;
+    let stored = issuers.keys(&issuer).await.unwrap()[0].clone();
+    let read = |handle: &str, kid: &str| pb::GetPublicKeyRequest {
+        issuer_handle: handle.into(),
+        kid: kid.into(),
+    };
+    let answer = keys
+        .public_key(&admin, read(BASE, &stored.key_id))
+        .await
+        .unwrap();
+    assert_eq!(answer.kid, stored.key_id);
+    assert_eq!(answer.algorithm, "EdDSA");
+    let body: String = answer
+        .public_key_pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap();
+    assert_eq!(der[..12], ED25519_SPKI_PREFIX);
+    assert_eq!(der[12..], stored.public_key);
+    assert!(
+        answer
+            .public_key_pem
+            .starts_with("-----BEGIN PUBLIC KEY-----\n")
+    );
+
+    // An issuer of another organization this installation issues to.
+    let reference = sid_core::models::OrganizationReference {
+        id: sid_core::models::OrgId::generate(),
+        created_at: issuer.created_at,
+    };
+    storage
+        .insert_organization_reference(&reference, AuditEntry::system("test", "org").into())
+        .await
+        .unwrap();
+    let org = reference.id;
+    let other = sid_authn::issuer::ensure_local_issuer(
+        storage.as_ref(),
+        crate::test_support::keys().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        org,
+    )
+    .await
+    .unwrap();
+    assert_ne!(other.id, issuer.id);
+    let neighbour = issuers.keys(&other).await.unwrap()[0].key_id.clone();
+    let through_base = keys.public_key(&admin, read(BASE, &neighbour)).await;
+    assert!(
+        matches!(through_base, Err(SigningKeyError::KeyNotFound)),
+        "{through_base:?}"
+    );
+    let own = keys
+        .public_key(&admin, read(&other.handle.to_string(), &neighbour))
+        .await
+        .unwrap();
+    assert_eq!(own.kid, neighbour);
+
+    let member = member(stored_profile(storage.as_ref(), "key_reader").await);
+    let by_member = keys.public_key(&member, read(BASE, &stored.key_id)).await;
+    assert!(
+        matches!(by_member, Err(SigningKeyError::Caller(_))),
+        "{by_member:?}"
+    );
 }

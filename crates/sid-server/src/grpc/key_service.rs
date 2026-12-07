@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! gRPC KeyService: the token-signing keys of the installation's issuers,
 //! answered through [`sid::signing_keys`]. Admin role required. The key
-//! provider RPCs and GetPublicKey are not served by this build.
+//! provider RPCs are not served by this build.
 
 use std::sync::Arc;
 
@@ -34,11 +34,6 @@ fn refusal(e: SigningKeyError) -> Status {
         SigningKeyError::KeyNotFound => {
             not_found(ErrorReason::SigningKeyNotFound, "SigningKey", "")
         }
-        SigningKeyError::StandbyExists => ApiError::new(
-            ErrorReason::InvalidState,
-            "the issuer already has a Standby key; activate it first",
-        )
-        .into(),
         SigningKeyError::NotStandby => {
             ApiError::new(ErrorReason::InvalidState, "the key is not Standby").into()
         }
@@ -128,11 +123,17 @@ impl KeyService for KeyServiceImpl {
             .map_err(refusal)
     }
 
+    #[instrument(skip(self, req))]
     async fn get_public_key(
         &self,
-        _: Request<pb::GetPublicKeyRequest>,
+        req: Request<pb::GetPublicKeyRequest>,
     ) -> Result<Response<pb::PublicKeyResponse>, Status> {
-        Err(not_served("GetPublicKey"))
+        let caller = self.caller(&req).await?;
+        self.keys
+            .public_key(&caller, req.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
     }
 
     async fn list_key_providers(

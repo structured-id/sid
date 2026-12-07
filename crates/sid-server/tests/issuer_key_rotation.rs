@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Planned rotation of an issuer's token-signing key across two replicas of
-//! one installation (auth/oidc-issuer-model.md, signing-key activation): the
+//! one installation: the
 //! published key set each replica serves and the tokens each replica issues
 //! are checked apart, before and after the activation, with the replicas'
 //! signers already warm.
@@ -121,11 +121,13 @@ fn as_caller<T>(message: T, token: &str, key: &str) -> Request<T> {
 }
 
 /// A Standby key created on one replica is published by both at once, while
-/// both keep signing with the first key. Activation is refused until the key
-/// has been published for the served cache lifetime, then both replicas sign
-/// with the new key; a token issued before still verifies on either, and
-/// another issuer of the installation keeps its own key. Only an
-/// administrator creates or activates.
+/// both keep signing with the first key; a creation retried after a lost reply
+/// answers the same key, and a second prepared key may wait beside it.
+/// Activation is refused until the key has been published for the served
+/// cache lifetime, then both replicas sign with the key named by kid; a token
+/// issued before still verifies on either, and another issuer of the
+/// installation keeps its own key, whose public half is not read through this
+/// issuer. Only an administrator creates or activates.
 /// Bug prevented: replicas signing with a key relying parties do not hold
 /// yet, a warm replica continuing with the old key after activation, or a
 /// rotation reaching a sibling issuer.
@@ -177,7 +179,7 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
 
     let standby = keys_of(&a)
         .create_key(as_caller(
-            create,
+            create.clone(),
             &admin,
             "9a0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02",
         ))
@@ -185,13 +187,67 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
         .unwrap()
         .into_inner();
     assert_eq!(standby.status, pb::KeyStatus::Standby as i32);
-    let mut both = vec![first.clone(), standby.kid.clone()];
-    both.sort();
+    // The reply lost, the command is retried on the other replica: the same
+    // key, nothing created.
+    let retried = keys_of(&b)
+        .create_key(as_caller(
+            create.clone(),
+            &admin,
+            "9a0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried, standby);
+    // A second prepared key, created on the other replica.
+    let spare = keys_of(&b)
+        .create_key(as_caller(
+            create,
+            &admin,
+            "9a0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a06",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(spare.status, pb::KeyStatus::Standby as i32);
+    let mut all = vec![first.clone(), standby.kid.clone(), spare.kid.clone()];
+    all.sort();
     // Published by both at once; signing on both is unchanged.
     for svc in [&a, &b] {
-        assert_eq!(served_kids(svc).await.0, both);
+        assert_eq!(served_kids(svc).await.0, all);
         assert_eq!(kid_of(&issued(svc).await), first);
     }
+    // Either replica reads a prepared key's public half through its issuer.
+    let public = keys_of(&b)
+        .get_public_key(as_caller(
+            pb::GetPublicKeyRequest {
+                issuer_handle: handle.clone(),
+                kid: spare.kid.clone(),
+            },
+            &admin,
+            "9a0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a07",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(public.kid, spare.kid);
+    assert!(
+        public
+            .public_key_pem
+            .starts_with("-----BEGIN PUBLIC KEY-----")
+    );
+    let neighbour = keys_of(&b)
+        .get_public_key(as_caller(
+            pb::GetPublicKeyRequest {
+                issuer_handle: handle.clone(),
+                kid: sibling_kid.clone(),
+            },
+            &admin,
+            "9a0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a08",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(neighbour.code(), Code::NotFound);
 
     // Too early on the other replica: refused with when it may be, and the
     // first key keeps signing.
@@ -216,7 +272,9 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
 
     // At the window's end, through the same command on replica b with the
     // clock moved there.
-    let published = a.issuers.keys(&a.issuer).await.unwrap()[1].created_at;
+    let published = a.issuers.keys(&a.issuer).await.unwrap()[1]
+        .published_at
+        .expect("the creation recorded the publication");
     let at = published + sid_authn::issuer::JwksCachePolicy::DEFAULT.publication_window();
     let caller = sid_infra::authn::caller::authenticate(
         &as_caller((), &admin, "9a0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a04"),
@@ -241,11 +299,11 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
     .unwrap();
     assert_eq!(activated.status, pb::KeyStatus::Active as i32);
 
-    // Both warm replicas now sign with the new key and still publish both;
-    // the earlier tokens verify on either.
+    // Both warm replicas now sign with the key named by kid and still publish
+    // every key; the earlier tokens verify on either.
     for svc in [&a, &b] {
         assert_eq!(kid_of(&issued(svc).await), standby.kid);
-        assert_eq!(served_kids(svc).await.0, both);
+        assert_eq!(served_kids(svc).await.0, all);
         let verifier = svc.issuers.verifier(&svc.issuer).await.unwrap();
         for token in [&before_a, &before_b] {
             verifier.validate_access_token(token).unwrap();
@@ -266,6 +324,7 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
         .keys;
     assert_eq!(listed[0].status, pb::KeyStatus::Passive as i32);
     assert_eq!(listed[1].status, pb::KeyStatus::Active as i32);
+    assert_eq!(listed[2].status, pb::KeyStatus::Standby as i32);
 
     // The sibling issuer keeps its own single key.
     let sibling_signer = b.issuers.signer(&sibling).await.unwrap();
