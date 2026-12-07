@@ -294,7 +294,12 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
         b.issuers.clone(),
         sid_authn::issuer::JwksCachePolicy::DEFAULT,
     )
-    .activate(&caller, operation, activate, at)
+    .activate(
+        sid::signing_keys::KeyAdministrator::administrator(&caller).unwrap(),
+        operation,
+        activate,
+        at,
+    )
     .await
     .unwrap();
     assert_eq!(activated.status, pb::KeyStatus::Active as i32);

@@ -164,6 +164,15 @@ pub fn is_invite_action(action: &str) -> bool {
     INVITE_ACTIONS.contains(&action)
 }
 
+/// Reading an issuer's token-signing keys, an action on its signing-key API
+/// resource.
+pub const SIGNING_KEY_READ: &str = "signing_key.read";
+/// Creating and activating an issuer's token-signing keys.
+pub const SIGNING_KEY_CHANGE: &str = "signing_key.change";
+
+/// Every action of an issuer's signing-key API.
+pub const SIGNING_KEY_ACTIONS: [&str; 2] = [SIGNING_KEY_READ, SIGNING_KEY_CHANGE];
+
 /// Key of the built-in installation administrator role.
 pub const INSTALLATION_ADMINISTRATOR_ROLE: &str = "installation-administrator";
 

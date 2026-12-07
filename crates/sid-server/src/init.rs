@@ -175,6 +175,7 @@ pub struct CeComponents {
     pub flow_action_svc: Arc<crate::grpc::flow_service::FlowActionServiceImpl>,
     pub delivery_svc: Arc<crate::grpc::delivery_service::DeliveryManagementServiceImpl>,
     pub enrollment_svc: Arc<crate::grpc::enrollment_service::EnrollmentServiceImpl>,
+    pub key_svc: Arc<crate::grpc::key_service::KeyServiceImpl>,
     /// The installation's public UI settings, in memory: what the pages
     /// follow before anyone signs in.
     pub public_settings: Arc<sid::public_settings::PublicSettings>,
@@ -684,6 +685,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         issuer: local_issuer,
         authorization_api,
         enrollment_api,
+        signing_key_api,
         issuers,
         opaque_router,
         revocation_cache,
@@ -1268,6 +1270,31 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         .with_invite_services(invite_services)
         .projected_to(public_settings.clone()),
     );
+    // A managing service administers the base issuer's signing keys with its
+    // own token for that issuer's signing-key API.
+    let key_services = crate::grpc::key_service::KeyServices {
+        engine: authz_engine.clone(),
+        tokens: Arc::new(
+            sid_authn::resource_token::ResourceTokenVerifier::new(
+                issuers.clone(),
+                local_issuer.clone(),
+                signing_key_api.indicator.clone(),
+            )
+            .await
+            .context("signing key API token verifier")?,
+        ),
+        resource: signing_key_api.id,
+        issuer: local_issuer.id,
+    };
+    let key_svc = Arc::new(
+        crate::grpc::key_service::KeyServiceImpl::new(
+            storage.clone(),
+            issuers.clone(),
+            jwt.clone(),
+            revocation_cache.clone(),
+        )
+        .with_key_services(key_services),
+    );
     let security_svc = Arc::new(crate::grpc::security_service::SecurityServiceImpl::new(
         storage.clone(),
         jwt.clone(),
@@ -1360,6 +1387,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         flow_action_svc,
         delivery_svc,
         enrollment_svc,
+        key_svc,
         public_settings,
         security_svc,
         account_svc,

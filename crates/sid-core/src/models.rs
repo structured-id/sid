@@ -120,8 +120,9 @@ pub use authz::{
     RoleAssignment, RoleAssignmentId, RoleAssignmentPrincipal, RoleEditFence, RoleId,
     SCIM_ACTION_PREFIX, SCIM_ACTIONS, SCIM_GROUP_CREATE, SCIM_GROUP_DELETE, SCIM_GROUP_MEMBERSHIP,
     SCIM_GROUP_READ, SCIM_GROUP_UPDATE, SCIM_PROVISIONER_ROLE, SCIM_USER_CREATE,
-    SCIM_USER_DEACTIVATE, SCIM_USER_DELETE, SCIM_USER_READ, SCIM_USER_UPDATE, ScopeType,
-    SodConflictRule, TOKEN_INSPECTOR_ROLE, TOKEN_INTROSPECT, Uncovered, is_invite_action,
+    SCIM_USER_DEACTIVATE, SCIM_USER_DELETE, SCIM_USER_READ, SCIM_USER_UPDATE, SIGNING_KEY_ACTIONS,
+    SIGNING_KEY_CHANGE, SIGNING_KEY_READ, ScopeType, SodConflictRule, TOKEN_INSPECTOR_ROLE,
+    TOKEN_INTROSPECT, Uncovered, is_invite_action,
 };
 pub use backchannel_logout::{
     LOGOUT_DELIVERY_KIND, LogoutDelivery, LogoutFailure, LogoutRetries, LogoutRetriesByClient,
