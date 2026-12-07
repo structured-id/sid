@@ -357,12 +357,21 @@ impl KekKeyManager {
         source: Arc<dyn sid_org_crypto::KekSource>,
         crypto: Arc<dyn CryptoPrimitives>,
     ) -> Result<Self, KeySourceError> {
+        Self::open_with_ttl(source, crypto, KEK_CACHE_TTL).await
+    }
+
+    /// [`open`](Self::open), a fetched key held for `ttl`.
+    pub(crate) async fn open_with_ttl(
+        source: Arc<dyn sid_org_crypto::KekSource>,
+        crypto: Arc<dyn CryptoPrimitives>,
+        ttl: std::time::Duration,
+    ) -> Result<Self, KeySourceError> {
         let current = source.current_version().await?;
         if current == 0 {
             return Err(KeySourceError::VersionZero);
         }
         Ok(Self {
-            cache: sid_org_crypto::kek_cache::KekCache::new(source, KEK_CACHE_TTL),
+            cache: sid_org_crypto::kek_cache::KekCache::new(source, ttl),
             current: std::sync::atomic::AtomicU32::new(current),
             crypto,
         })
@@ -380,14 +389,12 @@ fn source_error(
     }
 }
 
-#[async_trait::async_trait]
-impl KeyManager for KekKeyManager {
-    async fn encrypt(
+impl KekKeyManager {
+    /// The source's current version and key, remembered as the version
+    /// [`KeyManager::current_key_version`] answers until the next read.
+    async fn read_current(
         &self,
-        plaintext: &[u8],
-        context: &str,
-    ) -> sid_keys::KeyManagerResult<sid_keys::EncryptedField> {
-        use secrecy::ExposeSecret;
+    ) -> sid_keys::KeyManagerResult<(u32, secrecy::SecretBox<[u8; 32]>)> {
         let (version, key) = self
             .cache
             .current()
@@ -400,6 +407,19 @@ impl KeyManager for KekKeyManager {
         }
         self.current
             .store(version, std::sync::atomic::Ordering::Relaxed);
+        Ok((version, key))
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyManager for KekKeyManager {
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<sid_keys::EncryptedField> {
+        use secrecy::ExposeSecret;
+        let (version, key) = self.read_current().await?;
         let nonce = self.crypto.random_nonce()?;
         let ciphertext = self
             .crypto
@@ -423,6 +443,10 @@ impl KeyManager for KekKeyManager {
         if field.context != context {
             return Err(sid_keys::KeyManagerError::ContextMismatch);
         }
+        // Whether the opened value needs resealing is decided against the
+        // current version right after this: read it from the source here, so
+        // a retained manager sees a rotation once the cached key expires.
+        self.read_current().await?;
         let key = self
             .cache
             .fetch(field.key_version)

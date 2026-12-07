@@ -582,6 +582,44 @@ async fn rotation_keeps_old_fields_and_rewraps_the_installation_key() {
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+/// Regression: a retained manager whose source moved to version 2 kept
+/// answering version 1 as current, because only an encryption read the
+/// source again, and a rewrap (which opens first and reseals only when the
+/// opened version is behind) never encrypted. An explicit rewrap after the
+/// cached key expired left the DEK under version 1. Opening now reads the
+/// source's current version, so the rewrap moves the DEK forward.
+#[tokio::test]
+async fn a_retained_manager_rewraps_after_the_source_rotates() {
+    use crate::installation_dek::{self, InstallationDekWrapping, Rewrap};
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .expect("in-memory SQLite");
+    let dir = mounted(Some("1"), &[(1, 7)]);
+    let ttl = std::time::Duration::from_millis(50);
+    let keys = KekKeyManager::open_with_ttl(
+        Arc::new(sid_org_crypto::file_kek_source::FileKekSource::new(&dir)),
+        rust_crypto(),
+        ttl,
+    )
+    .await
+    .unwrap();
+    installation_dek::open(&storage, &keys, InstallationDekWrapping::ClusterKek)
+        .await
+        .unwrap();
+
+    std::fs::write(dir.join("kek.2"), [8u8; 32]).unwrap();
+    std::fs::write(dir.join("kek_version"), "2").unwrap();
+    tokio::time::sleep(ttl * 3).await;
+    assert_eq!(
+        installation_dek::rewrap(&storage, &keys, InstallationDekWrapping::ClusterKek)
+            .await
+            .unwrap(),
+        Rewrap::Rewrapped { from: 1, to: 2 }
+    );
+    assert_eq!(keys.current_key_version(), 2);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
 /// The selection names one software source and assumes none: unset or
 /// unknown is refused, `file` needs its directory.
 #[test]
