@@ -398,7 +398,9 @@ async fn two_prepared_keys_are_activated_by_kid() {
 #[tokio::test]
 async fn an_unrecorded_publication_starts_at_the_first_attempt() {
     let (keys, admin, storage, _, issuer) = installation().await;
-    let created = issuer.created_at;
+    // Stores keep times to the microsecond.
+    let created =
+        jiff::Timestamp::from_microsecond(issuer.created_at.as_microsecond()).expect("in range");
     let unrecorded = IssuerSigningKey {
         issuer_id: issuer.id,
         generation: 2,

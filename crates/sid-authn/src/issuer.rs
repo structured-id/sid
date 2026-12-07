@@ -470,6 +470,18 @@ impl JwksCachePolicy {
 /// A fresh Ed25519 key for `issuer`, generation `generation`, its private
 /// half sealed under `keys`; it signs from creation when `active`, else it
 /// waits as Standby.
+/// `at` as the stores keep it, to the microsecond: a key's times answered
+/// before its commit then equal the ones read back after it, on a clock of
+/// any resolution.
+fn stored_instant(at: jiff::Timestamp) -> jiff::Timestamp {
+    at.round(
+        jiff::TimestampRound::new()
+            .smallest(jiff::Unit::Microsecond)
+            .mode(jiff::RoundMode::Trunc),
+    )
+    .expect("truncating an instant stays representable")
+}
+
 async fn new_signing_key(
     keys: &dyn KeyManager,
     issuer: &OidcIssuer,
@@ -488,7 +500,7 @@ async fn new_signing_key(
     )
     .await
     .map_err(|e| SidError::Internal(format!("sealing issuer signing key: {e}")))?;
-    let created_at = jiff::Timestamp::now();
+    let created_at = stored_instant(jiff::Timestamp::now());
     Ok(IssuerSigningKey {
         issuer_id: issuer.id,
         generation,
@@ -987,7 +999,7 @@ impl IssuerRegistry {
         // Read after the commit: any JWKS served from now on holds the key.
         // When this record is lost, activation records it instead.
         if let Err(e) = self
-            .record_published(issuer, &key.key_id, jiff::Timestamp::now())
+            .record_published(issuer, &key.key_id, stored_instant(jiff::Timestamp::now()))
             .await
         {
             tracing::warn!(issuer = %issuer.id, error = %e, "recording a key's publication failed");
@@ -1031,6 +1043,7 @@ impl IssuerRegistry {
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<Result<IssuerSigningKey, sid_core::models::KeyActivationRefusal>> {
         use sid_core::models::KeyActivationRefusal;
+        let now = stored_instant(now);
         let published_by = now
             .checked_sub(policy.publication_window())
             .map_err(|e| SidError::Internal(format!("publication window: {e}")))?;
