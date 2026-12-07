@@ -322,6 +322,151 @@ async fn the_administrative_account_is_not_issued_to_another_organization() {
     );
 }
 
+/// An ordinary local user signing in at an application of another
+/// organization, through the installation's issuer for that organization,
+/// is known there by its stored Binding to that organization and by nothing
+/// else: the access and ID tokens of the code exchange and of a refresh, the
+/// UserInfo answer and the logout the ended session owes all name the same
+/// BindingId, under that issuer; none names the ProfileId.
+/// Bug prevented: a path of the hop (refresh, UserInfo, logout) resolving
+/// the subject again and naming the local ProfileId, or another issuer, to
+/// a foreign organization.
+#[tokio::test]
+async fn another_organization_knows_the_user_by_its_binding_on_every_path() {
+    use sid_proto::sid::v1::oidc_provider_service_server::OidcProviderService;
+    use sid_server::grpc::oidc_provider_service::OidcProviderServiceImpl;
+
+    let partner_org =
+        sid_core::models::OrgId::parse("0192f3a4-7c1e-7b2a-8000-0000000fa57e").unwrap();
+    let mut client = test_client();
+    client.client_id = PARTNER_CLIENT.to_string();
+    client.org_id = Some(partner_org);
+    let user = test_profile();
+    let storage = MockStorage::new()
+        .with_client(client)
+        .with_profile(user.clone());
+    let partner = sid_authn::issuer::ensure_local_issuer(
+        &storage,
+        common::test_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        partner_org,
+    )
+    .await
+    .unwrap();
+    let userinfo = sid_authn::issuer::ensure_userinfo_resource(&storage, &partner)
+        .await
+        .unwrap();
+    storage.open_to_every_client(&userinfo);
+    let svc = TestServices::new(storage);
+    let handle = partner.handle.to_string();
+    common::consented(&*svc.storage, user.id, PARTNER_CLIENT).await;
+
+    let bearer = common::fresh_token(&svc, &user).await;
+    let code = match svc
+        .auth
+        .o_auth2_authorize(to_partner(&handle, &bearer))
+        .await
+        .expect("a local user signs in at the other organization")
+        .into_inner()
+        .result
+    {
+        Some(o_auth2_authorize_response::Result::AuthorizationCode(code)) => code,
+        other => panic!("expected an authorization code, got {other:?}"),
+    };
+    let issued = svc
+        .auth
+        .o_auth2_token(Request::new(OAuth2TokenRequest {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code),
+            redirect_uri: Some(common::oauth_client::REDIRECT_URI.to_string()),
+            client_id: Some(PARTNER_CLIENT.to_string()),
+            code_verifier: Some(common::oauth_client::CODE_VERIFIER.to_string()),
+            issuer_handle: handle.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("the code is exchanged at the other organization's issuer")
+        .into_inner();
+
+    let scope = sid_authn::subject::binding_scope(
+        &svc.storage
+            .get_oauth2_client(PARTNER_CLIENT)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let binding = svc
+        .storage
+        .find_service_binding(user.id, &scope)
+        .await
+        .unwrap()
+        .expect("the sign-in allocated the user's Binding to the organization");
+    let expected = binding.binding_id.to_string();
+    assert_ne!(expected, user.id.to_string());
+
+    let id_token = issued
+        .id_token
+        .clone()
+        .expect("id_token for the openid scope");
+    assert_eq!(claims(&id_token)["iss"], partner.canonical_url.as_str());
+    assert_eq!(subject(&issued.access_token), expected);
+    assert_eq!(subject(&id_token), expected);
+
+    let refreshed = svc
+        .auth
+        .o_auth2_token(Request::new(OAuth2TokenRequest {
+            grant_type: "refresh_token".to_string(),
+            refresh_token: issued.refresh_token.clone(),
+            client_id: Some(PARTNER_CLIENT.to_string()),
+            issuer_handle: handle.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("the refresh at the other organization's issuer")
+        .into_inner();
+    assert_eq!(subject(&refreshed.access_token), expected);
+    if let Some(id_token) = &refreshed.id_token {
+        assert_eq!(subject(id_token), expected);
+    }
+
+    let provider = OidcProviderServiceImpl::new(
+        svc.auth.clone(),
+        svc.project.clone(),
+        std::sync::Arc::new(None::<url::Url>),
+    );
+    let mut asked = Request::new(IssuerHandleRequest {
+        issuer_handle: handle.clone(),
+    });
+    asked.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", refreshed.access_token)
+            .parse()
+            .unwrap(),
+    );
+    let answer = provider
+        .get_user_info(asked)
+        .await
+        .expect("UserInfo at the other organization's issuer")
+        .into_inner();
+    assert_eq!(answer.sub, expected);
+
+    // The logout the application session owes when it ends names the user
+    // as its tokens did, under the same issuer.
+    let session = svc
+        .storage
+        .list_sessions(&user.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.client_id.as_deref() == Some(PARTNER_CLIENT))
+        .expect("the application session of the other organization's client");
+    let owed = sid_core::models::LogoutDelivery::for_ended_session(&session)
+        .expect("a relying party's session owes a logout");
+    assert_eq!(owed.sub.to_string(), expected);
+    assert_eq!(owed.issuer_id, partner.id);
+}
+
 /// An identity admitted through federation is not issued to another
 /// organization by the installation that admitted it: a sign-in request of
 /// that organization's application is refused before a code or a Binding
