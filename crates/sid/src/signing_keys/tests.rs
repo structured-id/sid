@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{administrator, keys, member, operation, storage, stored_profile};
+use sid_core::models::ActorType;
 use sid_plugin::IssuerStore;
 use sid_storage::sqlite::SqliteBackend;
 
@@ -7,7 +8,7 @@ use sid_storage::sqlite::SqliteBackend;
 /// of it, the store and the issuer's registry.
 async fn installation() -> (
     SigningKeys,
-    Caller,
+    KeyAdministrator,
     Arc<SqliteBackend>,
     Arc<IssuerRegistry>,
     OidcIssuer,
@@ -25,9 +26,34 @@ async fn installation() -> (
     .await
     .unwrap();
     let issuers = Arc::new(IssuerRegistry::new(storage.clone(), keys()).with_base_issuer(&issuer));
-    let admin = administrator(stored_profile(storage.as_ref(), "key_admin").await);
+    let admin = KeyAdministrator::administrator(&administrator(
+        stored_profile(storage.as_ref(), "key_admin").await,
+    ))
+    .unwrap();
     let keys = SigningKeys::new(storage.clone(), issuers.clone(), JwksCachePolicy::DEFAULT);
     (keys, admin, storage, issuers, issuer)
+}
+
+/// An issuer of another organization this installation issues to.
+async fn sibling_issuer(storage: &SqliteBackend, issuer: &OidcIssuer) -> OidcIssuer {
+    let reference = sid_core::models::OrganizationReference {
+        id: sid_core::models::OrgId::generate(),
+        created_at: issuer.created_at,
+    };
+    storage
+        .insert_organization_reference(&reference, AuditEntry::system("test", "org").into())
+        .await
+        .unwrap();
+    let other = sid_authn::issuer::ensure_local_issuer(
+        storage,
+        crate::test_support::keys().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        reference.id,
+    )
+    .await
+    .unwrap();
+    assert_ne!(other.id, issuer.id);
+    other
 }
 
 /// The root-addressed base issuer, as its requests address it.
@@ -51,7 +77,7 @@ async fn a_created_key_waits_and_a_retry_creates_nothing() {
     let key = "6f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01";
     let created = keys
         .create(
-            &admin,
+            admin,
             operation(storage.as_ref(), key).await,
             pb::CreateKeyRequest {
                 issuer_handle: BASE.into(),
@@ -64,7 +90,7 @@ async fn a_created_key_waits_and_a_retry_creates_nothing() {
 
     let again = keys
         .create(
-            &admin,
+            admin,
             operation(storage.as_ref(), key).await,
             pb::CreateKeyRequest {
                 issuer_handle: BASE.into(),
@@ -75,7 +101,7 @@ async fn a_created_key_waits_and_a_retry_creates_nothing() {
     assert_eq!(again, created);
     let second = keys
         .create(
-            &admin,
+            admin,
             operation(storage.as_ref(), "6f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02").await,
             pb::CreateKeyRequest {
                 issuer_handle: BASE.into(),
@@ -88,7 +114,7 @@ async fn a_created_key_waits_and_a_retry_creates_nothing() {
 
     let listed = keys
         .list(
-            &admin,
+            admin,
             pb::ListKeysRequest {
                 issuer_handle: BASE.into(),
             },
@@ -123,7 +149,7 @@ async fn activation_waits_for_the_published_window() {
     let (keys, admin, storage, issuers, issuer) = installation().await;
     let created = keys
         .create(
-            &admin,
+            admin,
             operation(storage.as_ref(), "7f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01").await,
             pb::CreateKeyRequest {
                 issuer_handle: BASE.into(),
@@ -144,7 +170,7 @@ async fn activation_waits_for_the_published_window() {
     let early = published + window - jiff::SignedDuration::from_secs(1);
     let refused = keys
         .activate(
-            &admin,
+            admin,
             operation(storage.as_ref(), "7f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02").await,
             activate(&created.kid),
             early,
@@ -174,7 +200,7 @@ async fn activation_waits_for_the_published_window() {
     let at = published + window;
     let activated = keys
         .activate(
-            &admin,
+            admin,
             operation(storage.as_ref(), key).await,
             activate(&created.kid),
             at,
@@ -185,7 +211,7 @@ async fn activation_waits_for_the_published_window() {
     assert_eq!(status(&activated), pb::KeyStatus::Active);
     let listed = keys
         .list(
-            &admin,
+            admin,
             pb::ListKeysRequest {
                 issuer_handle: BASE.into(),
             },
@@ -210,7 +236,7 @@ async fn activation_waits_for_the_published_window() {
     // answers what it did.
     let next = keys
         .create(
-            &admin,
+            admin,
             operation(storage.as_ref(), "7f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a04").await,
             pb::CreateKeyRequest {
                 issuer_handle: BASE.into(),
@@ -223,7 +249,7 @@ async fn activation_waits_for_the_published_window() {
         .expect("the creation recorded the publication")
         + window;
     keys.activate(
-        &admin,
+        admin,
         operation(storage.as_ref(), "7f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a05").await,
         activate(&next.kid),
         later,
@@ -232,7 +258,7 @@ async fn activation_waits_for_the_published_window() {
     .unwrap();
     let retried = keys
         .activate(
-            &admin,
+            admin,
             operation(storage.as_ref(), key).await,
             activate(&created.kid),
             later,
@@ -242,30 +268,21 @@ async fn activation_waits_for_the_published_window() {
     assert_eq!(retried, activated);
 }
 
-/// Only an installation administrator rotates keys, of an issuer this
-/// installation has, and only a Standby key: a member, an unknown handle or
-/// key, and the Active key are refused without effect.
+/// Only an installation administrator rotates keys in a session, of an
+/// issuer this installation has, and only a Standby key: a member, an unknown
+/// handle or key, and the Active key are refused without effect.
 #[tokio::test]
 async fn rotation_is_refused_outside_its_authority_and_states() {
     let (keys, admin, storage, issuers, issuer) = installation().await;
     let member = member(stored_profile(storage.as_ref(), "key_member").await);
-    let create = pb::CreateKeyRequest {
-        issuer_handle: BASE.into(),
-    };
-    let by_member = keys
-        .create(
-            &member,
-            operation(storage.as_ref(), "8f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01").await,
-            create.clone(),
-        )
-        .await;
+    let by_member = KeyAdministrator::administrator(&member);
     assert!(
         matches!(by_member, Err(SigningKeyError::Caller(_))),
         "{by_member:?}"
     );
     let unknown = keys
         .create(
-            &admin,
+            admin,
             operation(storage.as_ref(), "8f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02").await,
             pb::CreateKeyRequest {
                 issuer_handle: sid_core::models::IssuerHandle::generate().to_string(),
@@ -284,7 +301,7 @@ async fn rotation_is_refused_outside_its_authority_and_states() {
     ] {
         let refused = keys
             .activate(
-                &admin,
+                admin,
                 operation(storage.as_ref(), &uuid::Uuid::now_v7().to_string()).await,
                 pb::ActivateKeyRequest {
                     issuer_handle: BASE.into(),
@@ -313,7 +330,7 @@ async fn two_prepared_keys_are_activated_by_kid() {
     ] {
         created.push(
             keys.create(
-                &admin,
+                admin,
                 operation(storage.as_ref(), key).await,
                 pb::CreateKeyRequest {
                     issuer_handle: BASE.into(),
@@ -344,7 +361,7 @@ async fn two_prepared_keys_are_activated_by_kid() {
 
     // The later-created key first: the choice is the kid, not the order.
     keys.activate(
-        &admin,
+        admin,
         operation(storage.as_ref(), "9f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a03").await,
         activate(&created[1].kid),
         ready,
@@ -355,7 +372,7 @@ async fn two_prepared_keys_are_activated_by_kid() {
     let statuses = |listed: Vec<pb::SigningKey>| listed.iter().map(status).collect::<Vec<_>>();
     let list = || {
         keys.list(
-            &admin,
+            admin,
             pb::ListKeysRequest {
                 issuer_handle: BASE.into(),
             },
@@ -371,7 +388,7 @@ async fn two_prepared_keys_are_activated_by_kid() {
     );
 
     keys.activate(
-        &admin,
+        admin,
         operation(storage.as_ref(), "9f0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a04").await,
         activate(&created[0].kid),
         ready,
@@ -423,7 +440,6 @@ async fn an_unrecorded_publication_starts_at_the_first_attempt() {
     let attempt = |now| {
         let storage = storage.clone();
         let keys = &keys;
-        let admin = &admin;
         async move {
             keys.activate(
                 admin,
@@ -449,7 +465,7 @@ async fn an_unrecorded_publication_starts_at_the_first_attempt() {
 
 /// The public key of an issuer's key is its Ed25519 SubjectPublicKeyInfo in
 /// PEM, the same key the JWKS publishes; a kid of another issuer, addressed
-/// through this one, is not found, and a member is refused.
+/// through this one, is not found, and a member is not an administrator.
 /// Bug prevented: reading a neighbouring issuer's key through any handle.
 #[tokio::test]
 async fn a_public_key_is_read_only_through_its_issuer() {
@@ -461,7 +477,7 @@ async fn a_public_key_is_read_only_through_its_issuer() {
         kid: kid.into(),
     };
     let answer = keys
-        .public_key(&admin, read(BASE, &stored.key_id))
+        .public_key(admin, read(BASE, &stored.key_id))
         .await
         .unwrap();
     assert_eq!(answer.kid, stored.key_id);
@@ -482,41 +498,170 @@ async fn a_public_key_is_read_only_through_its_issuer() {
             .starts_with("-----BEGIN PUBLIC KEY-----\n")
     );
 
-    // An issuer of another organization this installation issues to.
-    let reference = sid_core::models::OrganizationReference {
-        id: sid_core::models::OrgId::generate(),
-        created_at: issuer.created_at,
-    };
-    storage
-        .insert_organization_reference(&reference, AuditEntry::system("test", "org").into())
-        .await
-        .unwrap();
-    let org = reference.id;
-    let other = sid_authn::issuer::ensure_local_issuer(
-        storage.as_ref(),
-        crate::test_support::keys().as_ref(),
-        &url::Url::parse("https://sid.example.com").unwrap(),
-        org,
-    )
-    .await
-    .unwrap();
-    assert_ne!(other.id, issuer.id);
+    let other = sibling_issuer(storage.as_ref(), &issuer).await;
     let neighbour = issuers.keys(&other).await.unwrap()[0].key_id.clone();
-    let through_base = keys.public_key(&admin, read(BASE, &neighbour)).await;
+    let through_base = keys.public_key(admin, read(BASE, &neighbour)).await;
     assert!(
         matches!(through_base, Err(SigningKeyError::KeyNotFound)),
         "{through_base:?}"
     );
     let own = keys
-        .public_key(&admin, read(&other.handle.to_string(), &neighbour))
+        .public_key(admin, read(&other.handle.to_string(), &neighbour))
         .await
         .unwrap();
     assert_eq!(own.kid, neighbour);
 
     let member = member(stored_profile(storage.as_ref(), "key_reader").await);
-    let by_member = keys.public_key(&member, read(BASE, &stored.key_id)).await;
+    let by_member = KeyAdministrator::administrator(&member);
     assert!(
         matches!(by_member, Err(SigningKeyError::Caller(_))),
         "{by_member:?}"
     );
+}
+
+/// A managing service's machine user administers the keys of the issuer its
+/// signing-key API belongs to: it creates, reads and activates there, its
+/// retried creation answers the first one, and another issuer of the
+/// installation is not found for it, unchanged. Its commands are its own: the
+/// administrator's same operation key is another command.
+/// Bug prevented: a service admitted for one issuer rotating a sibling's
+/// keys, or its retries answered from a Profile's records.
+#[tokio::test]
+async fn a_service_reaches_only_its_issuer() {
+    let (keys, admin, storage, issuers, issuer) = installation().await;
+    let other = sibling_issuer(storage.as_ref(), &issuer).await;
+    let service = KeyAdministrator::Machine {
+        machine: MachineUserId::generate(),
+        issuer: issuer.id,
+    };
+    let key = "af0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01";
+    let created = keys
+        .create(
+            service,
+            operation(storage.as_ref(), key).await,
+            pb::CreateKeyRequest {
+                issuer_handle: BASE.into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&created), pb::KeyStatus::Standby);
+    let retried = keys
+        .create(
+            service,
+            operation(storage.as_ref(), key).await,
+            pb::CreateKeyRequest {
+                issuer_handle: BASE.into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried, created);
+    // The administrator naming the same key runs a command of its own.
+    let by_admin = keys
+        .create(
+            admin,
+            operation(storage.as_ref(), key).await,
+            pb::CreateKeyRequest {
+                issuer_handle: BASE.into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(by_admin.kid, created.kid);
+
+    let public = keys
+        .public_key(
+            service,
+            pb::GetPublicKeyRequest {
+                issuer_handle: BASE.into(),
+                kid: created.kid.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(public.kid, created.kid);
+    let at = issuers.keys(&issuer).await.unwrap()[1]
+        .published_at
+        .unwrap()
+        + JwksCachePolicy::DEFAULT.publication_window();
+    let activated = keys
+        .activate(
+            service,
+            operation(storage.as_ref(), "af0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02").await,
+            pb::ActivateKeyRequest {
+                issuer_handle: BASE.into(),
+                kid: created.kid.clone(),
+            },
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&activated), pb::KeyStatus::Active);
+
+    // The sibling issuer is not found for it, whatever it asks, and keeps
+    // its single key.
+    let sibling = other.handle.to_string();
+    let listed = keys
+        .list(
+            service,
+            pb::ListKeysRequest {
+                issuer_handle: sibling.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(listed, Err(SigningKeyError::IssuerNotFound)),
+        "{listed:?}"
+    );
+    let creation = keys
+        .create(
+            service,
+            operation(storage.as_ref(), "af0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a03").await,
+            pb::CreateKeyRequest {
+                issuer_handle: sibling.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(creation, Err(SigningKeyError::IssuerNotFound)),
+        "{creation:?}"
+    );
+    let sibling_key = issuers.keys(&other).await.unwrap()[0].key_id.clone();
+    let activation = keys
+        .activate(
+            service,
+            operation(storage.as_ref(), "af0c2c5e-0f0b-4a55-9d54-6d2d3a0c1a04").await,
+            pb::ActivateKeyRequest {
+                issuer_handle: sibling,
+                kid: sibling_key,
+            },
+            at,
+        )
+        .await;
+    assert!(
+        matches!(activation, Err(SigningKeyError::IssuerNotFound)),
+        "{activation:?}"
+    );
+    assert_eq!(issuers.keys(&other).await.unwrap().len(), 1);
+}
+
+/// A change records its actual actor: the administrator's Profile, or the
+/// managing service's machine user, never a substitute Profile.
+/// Bug prevented: a service's rotation audited as nobody, or as a Profile
+/// that did not act.
+#[test]
+fn a_change_is_audited_with_its_actor() {
+    let profile = ProfileId::generate();
+    let by_admin = KeyAdministrator::Profile(profile).audit("signing_key.create", "r".into());
+    assert_eq!(by_admin.actor_id, profile.to_string());
+    assert_eq!(by_admin.actor_type, ActorType::Admin);
+    let machine = MachineUserId::generate();
+    let by_service = KeyAdministrator::Machine {
+        machine,
+        issuer: sid_core::models::IssuerId::generate(),
+    }
+    .audit("signing_key.activate", "r".into());
+    assert_eq!(by_service.actor_id, machine.to_string());
+    assert_eq!(by_service.actor_type, ActorType::Machine);
 }

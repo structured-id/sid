@@ -313,6 +313,32 @@ pub async fn ensure_enrollment_api_resource(
     .await
 }
 
+/// The signing-key API of the issuer at `issuer_url`: the resource indicator
+/// a managing service's own token targets to administer that issuer's
+/// token-signing keys.
+pub fn signing_key_api_endpoint(issuer_url: &str) -> String {
+    format!("{issuer_url}/signing-keys")
+}
+
+/// The registered signing-key API resource of `issuer`, created on first use
+/// in the system project. A managing service authenticates with a token for
+/// it and holds the signing-key actions on it; it reaches only this issuer's
+/// keys, and its existence grants nobody anything.
+pub async fn ensure_signing_key_api_resource(
+    storage: &dyn StorageBackend,
+    issuer: &OidcIssuer,
+) -> SidResult<sid_core::models::ProtectedResource> {
+    ensure_issuer_resource(
+        storage,
+        issuer,
+        "Signing key API",
+        &signing_key_api_endpoint(&issuer.canonical_url),
+        &sid_core::models::SIGNING_KEY_ACTIONS,
+        "signing_key_api_resource.created",
+    )
+    .await
+}
+
 /// The resource of `issuer` at `endpoint`, registered with `scopes` under a
 /// system application named `name` when it does not exist yet, the
 /// registration audited as `audit_action`; the stored one otherwise,

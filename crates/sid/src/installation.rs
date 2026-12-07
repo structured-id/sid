@@ -75,6 +75,9 @@ pub struct Installation {
     pub authorization_api: ProtectedResource,
     /// The enrollment API resource an invite-issuing service's token targets.
     pub enrollment_api: ProtectedResource,
+    /// The issuer's signing-key API resource a managing service's token
+    /// targets to administer its token-signing keys.
+    pub signing_key_api: ProtectedResource,
     /// The installation's issuers and their signers.
     pub issuers: Arc<IssuerRegistry>,
     /// OPAQUE on the installation's server setups.
@@ -237,6 +240,10 @@ impl Installation {
             sid_authn::issuer::ensure_enrollment_api_resource(storage.as_ref(), &issuer)
                 .await
                 .map_err(store("installation enrollment API resource"))?;
+        let signing_key_api =
+            sid_authn::issuer::ensure_signing_key_api_resource(storage.as_ref(), &issuer)
+                .await
+                .map_err(store("installation signing key API resource"))?;
         sid_authz::builtin::ensure_token_inspector_role(storage.as_ref())
             .await
             .map_err(store("token inspector role"))?;
@@ -264,6 +271,7 @@ impl Installation {
             issuer,
             authorization_api,
             enrollment_api,
+            signing_key_api,
             issuers,
             opaque_router,
             revocation_cache,

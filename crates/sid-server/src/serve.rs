@@ -171,6 +171,14 @@ impl CeServices {
                 tokens,
             );
         }
+        if let Some(tokens) = c.key_svc.service_tokens() {
+            access = access.with_service_tokens(
+                <sid_proto::sid::v1::admin::key_service_server::KeyServiceServer<
+                    crate::grpc::key_service::KeyServiceImpl,
+                > as NamedService>::NAME,
+                tokens,
+            );
+        }
         for (service, tokens) in host.service_tokens {
             access = access.with_service_tokens(service, tokens);
         }
@@ -270,13 +278,8 @@ impl CeServices {
             ))
             .await
             .add(
-                sid_proto::sid::v1::admin::key_service_server::KeyServiceServer::new(
-                    crate::grpc::key_service::KeyServiceImpl::new(
-                        c.storage.clone(),
-                        c.issuers.clone(),
-                        c.jwt.clone(),
-                        c.revocation_cache.clone(),
-                    ),
+                sid_proto::sid::v1::admin::key_service_server::KeyServiceServer::from_arc(
+                    c.key_svc.clone(),
                 ),
             )
             .await

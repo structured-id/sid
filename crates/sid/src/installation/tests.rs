@@ -108,6 +108,12 @@ async fn an_installation_reopens_as_it_was_created() {
     assert_eq!(again.issuer.id, first.issuer.id);
     assert_eq!(again.authorization_api.id, first.authorization_api.id);
     assert_eq!(again.enrollment_api.id, first.enrollment_api.id);
+    // The issuer's signing-key API, registered once at its indicator.
+    assert_eq!(again.signing_key_api.id, first.signing_key_api.id);
+    assert_eq!(
+        first.signing_key_api.indicator.as_str(),
+        "https://id.sid.example.com/signing-keys"
+    );
     assert_eq!(again.captcha_pow_key, first.captcha_pow_key);
 }
 

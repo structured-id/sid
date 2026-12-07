@@ -2,9 +2,11 @@
 //! The token-signing keys of one issuer: listing them, creating a Standby key
 //! and activating it once published for the issuer's JWKS cache lifetime.
 //! Every operation is instance administration over an issuer of this
-//! installation, addressed by its handle. A creation or activation commits
-//! its key change, audit and completion together and answers a retry with
-//! what the first call recorded, also after a later rotation.
+//! installation, addressed by its handle: by the installation's
+//! administrator, or by a managing service the host admitted on that
+//! issuer's signing-key API. A creation or activation commits its key change,
+//! audit and completion together and answers a retry with what the first
+//! call recorded, also after a later rotation.
 
 use std::sync::Arc;
 
@@ -14,8 +16,8 @@ use sid_authn::issuer::{IssuerRegistry, JwksCachePolicy};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, IssuerSigningKey, KeyActivationRefusal, KeyState, MutationContext, OidcIssuer,
-    OperationContext,
+    AuditEntry, IssuerId, IssuerSigningKey, KeyActivationRefusal, KeyState, MachineUserId,
+    MutationContext, OidcIssuer, OperationContext, ProfileId,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::key_service;
@@ -69,6 +71,61 @@ impl From<SigningKeyError> for Effect<SigningKeyError> {
 impl From<CommandError<SigningKeyError>> for SigningKeyError {
     fn from(e: CommandError<SigningKeyError>) -> Self {
         e.refusal()
+    }
+}
+
+/// Who administers an issuer's signing keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAdministrator {
+    /// The installation's administrator, in their own session.
+    Profile(ProfileId),
+    /// A machine user the host admitted by the action on `issuer`'s
+    /// signing-key API: it reaches that issuer's keys and no other's. The
+    /// operator it acts for is recorded by its own service.
+    Machine {
+        machine: MachineUserId,
+        issuer: IssuerId,
+    },
+}
+
+impl KeyAdministrator {
+    /// `caller` as an administrator: only the installation's administrator.
+    pub fn administrator(caller: &Caller) -> Result<Self, SigningKeyError> {
+        caller.require_admin()?;
+        Ok(Self::Profile(caller.profile_id))
+    }
+
+    /// Whether this administrator may reach `issuer`'s keys.
+    fn reaches(self, issuer: &OidcIssuer) -> bool {
+        match self {
+            Self::Profile(_) => true,
+            Self::Machine { issuer: own, .. } => own == issuer.id,
+        }
+    }
+
+    /// The audit entry of `action` on `resource` by this administrator.
+    fn audit(self, action: &str, resource: String) -> AuditEntry {
+        match self {
+            Self::Profile(id) => AuditEntry::admin(id.to_string(), action, resource),
+            Self::Machine { machine, .. } => {
+                AuditEntry::machine(machine.to_string(), action, resource)
+            }
+        }
+    }
+
+    /// This administrator's command `M` of `req` under `context`: in its
+    /// Profile's namespace, or a machine user's in its own.
+    fn command<M: sid_proto::KeyedMethod>(
+        self,
+        context: OperationContext,
+        req: &M::Request,
+    ) -> KeyedCommand {
+        match self {
+            Self::Profile(id) => KeyedCommand::by_profile::<M>(id, context, req),
+            Self::Machine { machine, .. } => {
+                KeyedCommand::of::<M>(format!("machine:{machine}"), context, req)
+            }
+        }
     }
 }
 
@@ -136,22 +193,28 @@ impl SigningKeys {
         }
     }
 
-    /// The issuer `handle` names in this installation.
-    async fn issuer(&self, handle: &str) -> Result<OidcIssuer, SigningKeyError> {
+    /// The issuer `handle` names in this installation, as `by` may reach it:
+    /// another issuer than a machine's own is not found for it, as an unknown
+    /// one.
+    async fn issuer(
+        &self,
+        by: KeyAdministrator,
+        handle: &str,
+    ) -> Result<OidcIssuer, SigningKeyError> {
         self.issuers
             .by_handle(handle)
             .await?
+            .filter(|issuer| by.reaches(issuer))
             .ok_or(SigningKeyError::IssuerNotFound)
     }
 
     /// Every key of the addressed issuer, oldest first, with its status.
     pub async fn list(
         &self,
-        caller: &Caller,
+        by: KeyAdministrator,
         req: pb::ListKeysRequest,
     ) -> Result<pb::ListKeysResponse, SigningKeyError> {
-        caller.require_admin()?;
-        let issuer = self.issuer(&req.issuer_handle).await?;
+        let issuer = self.issuer(by, &req.issuer_handle).await?;
         let keys = self.issuers.keys(&issuer).await?;
         Ok(pb::ListKeysResponse {
             keys: keys.iter().map(|key| signing_key(key, &keys)).collect(),
@@ -162,14 +225,13 @@ impl SigningKeys {
     /// not hold, another issuer's included, is not found.
     pub async fn public_key(
         &self,
-        caller: &Caller,
+        by: KeyAdministrator,
         req: pb::GetPublicKeyRequest,
     ) -> Result<pb::PublicKeyResponse, SigningKeyError> {
-        caller.require_admin()?;
         if req.kid.is_empty() {
             return Err(SigningKeyError::MissingField("kid"));
         }
-        let issuer = self.issuer(&req.issuer_handle).await?;
+        let issuer = self.issuer(by, &req.issuer_handle).await?;
         let keys = self.issuers.keys(&issuer).await?;
         let key = keys
             .iter()
@@ -188,14 +250,12 @@ impl SigningKeys {
     /// signing nothing until activated.
     pub async fn create(
         &self,
-        caller: &Caller,
+        by: KeyAdministrator,
         operation: OperationContext,
         req: pb::CreateKeyRequest,
     ) -> Result<pb::SigningKey, SigningKeyError> {
-        caller.require_admin()?;
-        let issuer = self.issuer(&req.issuer_handle).await?;
-        let command =
-            KeyedCommand::by_profile::<key_service::CreateKey>(caller.profile_id, operation, &req);
+        let issuer = self.issuer(by, &req.issuer_handle).await?;
+        let command = by.command::<key_service::CreateKey>(operation, &req);
         command
             .execute(&*self.storage, || async {
                 let mut attempt = 0;
@@ -210,8 +270,7 @@ impl SigningKeys {
                             let mut after = keys.clone();
                             after.push(created.clone());
                             let answer = signing_key(created, &after);
-                            let ctx = MutationContext::from(AuditEntry::admin(
-                                caller.profile_id.to_string(),
+                            let ctx = MutationContext::from(by.audit(
                                 "signing_key.create",
                                 format!("{}:{}", issuer.id, created.key_id),
                             ))
@@ -239,21 +298,16 @@ impl SigningKeys {
     /// verifying. Refused otherwise, and the Active key keeps signing.
     pub async fn activate(
         &self,
-        caller: &Caller,
+        by: KeyAdministrator,
         operation: OperationContext,
         req: pb::ActivateKeyRequest,
         now: jiff::Timestamp,
     ) -> Result<pb::SigningKey, SigningKeyError> {
-        caller.require_admin()?;
         if req.kid.is_empty() {
             return Err(SigningKeyError::MissingField("kid"));
         }
-        let issuer = self.issuer(&req.issuer_handle).await?;
-        let command = KeyedCommand::by_profile::<key_service::ActivateKey>(
-            caller.profile_id,
-            operation,
-            &req,
-        );
+        let issuer = self.issuer(by, &req.issuer_handle).await?;
+        let command = by.command::<key_service::ActivateKey>(operation, &req);
         command
             .execute(&*self.storage, || async {
                 let keys = self.issuers.keys(&issuer).await?;
@@ -269,11 +323,9 @@ impl SigningKeys {
                 target.activated_at = Some(at);
                 let target = target.clone();
                 let answer = signing_key(&target, &after);
-                let ctx = MutationContext::from(AuditEntry::admin(
-                    caller.profile_id.to_string(),
-                    "signing_key.activate",
-                    format!("{}:{}", issuer.id, req.kid),
-                ))
+                let ctx = MutationContext::from(
+                    by.audit("signing_key.activate", format!("{}:{}", issuer.id, req.kid)),
+                )
                 .with_operation(command.completion(answer.encode_to_vec()));
                 match self
                     .issuers
