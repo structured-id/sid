@@ -5,15 +5,29 @@
 
 use sid_core::models::{OrgId, ProfileId};
 
+/// What the installation DEK is sealed under, as its sealed record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallationDekWrapping {
+    /// The installation's field keys, whose version parameters the store
+    /// and its snapshot carry.
+    FieldKeys,
+    /// A separate key-encryption key whose versions are held outside the
+    /// store and its snapshot.
+    ClusterKek,
+}
+
 pub trait SnapshotRules: Send + Sync {
     /// The password-history owner domain of `owner` in `installation`, under
     /// which the history evaluator keeps that owner's keys.
     fn history_owner_domain(&self, installation: OrgId, owner: ProfileId) -> [u8; 32];
 
-    /// The key version the sealed installation DEK `sealed` is sealed under,
-    /// read from its public metadata without opening it; or why it is not a
-    /// sealed installation DEK.
-    fn installation_dek_key_version(&self, sealed: &[u8]) -> Result<u32, String>;
+    /// What the sealed installation DEK `sealed` is sealed under and the key
+    /// version recorded with it, read from its public metadata without
+    /// opening it; or why it is not a sealed installation DEK.
+    fn installation_dek_wrapping(
+        &self,
+        sealed: &[u8],
+    ) -> Result<(InstallationDekWrapping, u32), String>;
 
     /// Whether `sealed` has the form of an OPAQUE server setup sealed under
     /// the installation DEK, without opening it; or why it has not.

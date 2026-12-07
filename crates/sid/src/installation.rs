@@ -42,6 +42,16 @@ pub struct InstallationSettings {
     pub sod_warnings: Vec<sid_core::models::SodConflictRule>,
 }
 
+/// What wraps the installation DEK (and through it the OPAQUE server setup).
+/// Rotating it re-encrypts the same DEK forward, so the setup and every
+/// stored password stay as they are.
+enum DekCustody {
+    /// The installation's field key manager: the host's own custody.
+    FieldKeys,
+    /// A key manager the deployment supplies apart from the field keys.
+    Separate(Arc<dyn KeyManager>),
+}
+
 /// Who manages an installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Management {
@@ -114,11 +124,31 @@ fn store(step: &'static str) -> impl FnOnce(sid_core::Error) -> InstallationErro
 }
 
 impl Installation {
-    /// Open the installation on `storage`. Every step is idempotent, so
-    /// replicas opening it together reach the same state.
+    /// Open the installation on `storage`, its DEK in the host's custody
+    /// under the field keys. Every step is idempotent, so replicas opening it
+    /// together reach the same state.
     pub async fn open(
         storage: Arc<dyn StorageBackend>,
         settings: InstallationSettings,
+    ) -> Result<Self, InstallationError> {
+        Self::open_in(storage, settings, DekCustody::FieldKeys).await
+    }
+
+    /// [`open`](Self::open), the installation DEK wrapped under `dek_keys`
+    /// apart from the field keys: a server's rotatable Cluster KEK
+    /// ([`KekKeyManager`](sid_authn::field_keys::KekKeyManager)).
+    pub async fn open_with_dek_keys(
+        storage: Arc<dyn StorageBackend>,
+        settings: InstallationSettings,
+        dek_keys: Arc<dyn KeyManager>,
+    ) -> Result<Self, InstallationError> {
+        Self::open_in(storage, settings, DekCustody::Separate(dek_keys)).await
+    }
+
+    async fn open_in(
+        storage: Arc<dyn StorageBackend>,
+        settings: InstallationSettings,
+        dek_custody: DekCustody,
     ) -> Result<Self, InstallationError> {
         let domain = settings
             .issuer
@@ -145,8 +175,13 @@ impl Installation {
                     step: "CAPTCHA key",
                     source,
                 })?;
+        use sid_authn::installation_dek::InstallationDekWrapping;
+        let (dek_keys, wrapping) = match dek_custody {
+            DekCustody::FieldKeys => (key_manager.clone(), InstallationDekWrapping::FieldKeys),
+            DekCustody::Separate(keys) => (keys, InstallationDekWrapping::ClusterKek),
+        };
         let opaque_router = Arc::new(
-            sid_authn::opaque::server_setup::router(storage.as_ref(), key_manager.as_ref())
+            sid_authn::opaque::server_setup::router(storage.as_ref(), dek_keys.as_ref(), wrapping)
                 .await
                 .map_err(InstallationError::Opaque)?,
         );

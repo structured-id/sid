@@ -152,11 +152,15 @@ fn validate_identity(snapshot: &Snapshot) -> Result<()> {
 /// Validate public setup metadata without reading the independently held key.
 fn validate_opaque_setup(snapshot: &Snapshot, rules: &dyn SnapshotRules) -> Result<()> {
     if let Some(dek) = &snapshot.installation_dek {
-        let version = rules
-            .installation_dek_key_version(dek)
+        let (wrapping, version) = rules
+            .installation_dek_wrapping(dek)
             .map_err(|e| invalid(format!("sealed installation key: {e}")))?;
+        // Under the field keys the restore needs that version's parameters
+        // from the snapshot; a separate KEK's versions are held outside it,
+        // and a restored sign-in proves they are available.
         ensure(
-            snapshot.key_versions.iter().any(|v| v.version == version),
+            wrapping == sid_plugin::InstallationDekWrapping::ClusterKek
+                || snapshot.key_versions.iter().any(|v| v.version == version),
             "snapshot omits the installation key's key derivation version",
         )?;
     }

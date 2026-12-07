@@ -641,23 +641,35 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // The master key lives outside the database; the key versions inside.
     let master_key_path =
         env_setting("SID_MASTER_KEY_FILE")?.unwrap_or_else(|| format!("{}/master.key", data_dir));
-    let installation = sid::Installation::open(
-        storage.clone(),
-        sid::InstallationSettings {
-            issuer: issuer_base.clone(),
-            master_key: master_key_path.clone().into(),
-            crypto: Arc::new(sid_crypto::AwsLcPrimitives::new()),
-            cache: cache_backend.clone(),
-            access_token_ttl,
-            management: management_setting(env_setting("SID_INSTALLATION_MANAGEMENT")?.as_deref())?,
-            sod_warnings: crate::config::installation_config(
-                env_setting("SID_CONFIG_FILE")?.as_deref(),
-            )?
-            .governance
-            .sod_warnings,
-        },
-    )
-    .await
+    let settings = sid::InstallationSettings {
+        issuer: issuer_base.clone(),
+        master_key: master_key_path.clone().into(),
+        crypto: Arc::new(sid_crypto::AwsLcPrimitives::new()),
+        cache: cache_backend.clone(),
+        access_token_ttl,
+        management: management_setting(env_setting("SID_INSTALLATION_MANAGEMENT")?.as_deref())?,
+        sod_warnings: crate::config::installation_config(
+            env_setting("SID_CONFIG_FILE")?.as_deref(),
+        )?
+        .governance
+        .sod_warnings,
+    };
+    // With SID_KEK_SOURCE=env|file the installation DEK is wrapped under the
+    // deployment's rotatable Cluster KEK, apart from the field keys; a
+    // selected source that cannot be read stops the start. Without it the DEK
+    // stays under the field keys, as an embedding host keeps it.
+    let installation = if env_setting("SID_KEK_SOURCE")?.is_some() {
+        let cluster_kek = sid_authn::field_keys::KekKeyManager::open(
+            sid_authn::field_keys::kek_source_from_env().context("Cluster KEK source")?,
+            Arc::new(sid_crypto::AwsLcPrimitives::new()),
+        )
+        .await
+        .context("Cluster KEK source")?;
+        sid::Installation::open_with_dek_keys(storage.clone(), settings, Arc::new(cluster_kek))
+            .await
+    } else {
+        sid::Installation::open(storage.clone(), settings).await
+    }
     .context("installation")?;
     if let Some(token) = installation.admin_claim().await? {
         tracing::warn!(

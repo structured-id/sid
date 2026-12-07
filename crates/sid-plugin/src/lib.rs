@@ -79,7 +79,7 @@ pub use otp::{Locale, OtpChannel, OtpContext, OtpDeliveryResult, OtpTransport, O
 pub use principal_store::PrincipalStore;
 pub use sid_keys::KeyVersionParams;
 pub use sign_in_history::{LoginLocation, SignInHistoryStore};
-pub use snapshot_rules::SnapshotRules;
+pub use snapshot_rules::{InstallationDekWrapping, SnapshotRules};
 pub use storage::StorageBackend;
 pub use upstream::{UpstreamAuthState, UpstreamIdpProvider};
 pub use work_store::WorkStore;

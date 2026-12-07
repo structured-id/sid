@@ -117,6 +117,10 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
         ("SID_ISSUER", "https://sid.example.com".to_owned()),
         ("SID_BIND", http.to_string()),
         ("SID_NATS_URL", "in-process".to_owned()),
+        // The Cluster KEK the installation DEK is wrapped under.
+        ("SID_KEK_SOURCE", "env".to_owned()),
+        ("SID_CLUSTER_KEK", "07".repeat(32)),
+        ("SID_CLUSTER_KEK_VERSION", "1".to_owned()),
     ];
     for (name, value) in settings {
         // SAFETY: the test's only thread so far; the runtime starts below.

@@ -7323,6 +7323,7 @@ dependencies = [
  "sid-ids-proto",
  "sid-keys",
  "sid-opaque-ke",
+ "sid-org-crypto",
  "sid-pake-core",
  "sid-plugin",
  "sid-proto",
