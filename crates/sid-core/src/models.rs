@@ -220,7 +220,10 @@ pub use oauth2_client::{
     InitialAccessToken, InitialAccessTokenId, LoginStrategy, OAuth2Client, ProofMaxAge,
     ProofMaxAgeOutOfRange, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
 };
-pub use oidc_issuer::{IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, OidcIssuer};
+pub use oidc_issuer::{
+    IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, KeyActivationRefusal, KeyState,
+    OidcIssuer,
+};
 pub use operation::{
     IssuedOperationPeriod, OperationCompletion, OperationContext, OperationKey, OperationPeriod,
     OperationPeriodPolicy, OperationPeriodRecord, OperationPeriodRefusal, OperationPeriodState,

@@ -70,6 +70,7 @@ pub enum ErrorReason {
     ProvisioningConnectorNotFound,
     EntryConnectionNotFound,
     DeliveryNotFound,
+    SigningKeyNotFound,
 
     // UNAUTHENTICATED
     AuthenticationFailed,
@@ -129,6 +130,7 @@ pub enum ErrorReason {
     SiteAdmissionRevisionConflict,
     SiteAdmissionSuperseded,
     DeliveryNotReplayable,
+    SigningKeyNotYetPublished,
 
     // RESOURCE_EXHAUSTED
     RateLimitExceeded,
@@ -155,7 +157,9 @@ pub enum ErrorReason {
 
 impl ErrorReason {
     /// Every reason, for exhaustive checks against the proto enum.
-    pub const ALL: [ErrorReason; 92] = [
+    pub const ALL: [ErrorReason; 94] = [
+        Self::SigningKeyNotFound,
+        Self::SigningKeyNotYetPublished,
         Self::DeliveryNotFound,
         Self::DeliveryNotReplayable,
         Self::SiteAdmissionNotAuthentic,
@@ -342,6 +346,8 @@ impl ErrorReason {
             Self::SiteAdmissionSuperseded => "SITE_ADMISSION_SUPERSEDED",
             Self::DeliveryNotFound => "DELIVERY_NOT_FOUND",
             Self::DeliveryNotReplayable => "DELIVERY_NOT_REPLAYABLE",
+            Self::SigningKeyNotFound => "SIGNING_KEY_NOT_FOUND",
+            Self::SigningKeyNotYetPublished => "SIGNING_KEY_NOT_YET_PUBLISHED",
             Self::ServiceMaintenance => "SERVICE_MAINTENANCE",
             Self::DependencyUnavailable => "DEPENDENCY_UNAVAILABLE",
             Self::InternalError => "INTERNAL_ERROR",
@@ -383,7 +389,8 @@ impl ErrorReason {
             | Self::OrganizationNotFound
             | Self::ProvisioningConnectorNotFound
             | Self::EntryConnectionNotFound
-            | Self::DeliveryNotFound => Code::NotFound,
+            | Self::DeliveryNotFound
+            | Self::SigningKeyNotFound => Code::NotFound,
 
             Self::AuthenticationFailed | Self::TokenExpired | Self::TokenInvalid => {
                 Code::Unauthenticated
@@ -437,7 +444,8 @@ impl ErrorReason {
             | Self::RoleAssignmentSetChanged
             | Self::SiteAdmissionRevisionConflict
             | Self::SiteAdmissionSuperseded
-            | Self::DeliveryNotReplayable => Code::FailedPrecondition,
+            | Self::DeliveryNotReplayable
+            | Self::SigningKeyNotYetPublished => Code::FailedPrecondition,
 
             Self::PasswordHistoryUnavailable
             | Self::ServiceMaintenance

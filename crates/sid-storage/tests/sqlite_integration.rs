@@ -627,6 +627,10 @@ mod issuer_store {
         issuer_restored_as_stored,
         issuer_restore_never_replaces,
         a_handle_and_url_stay_their_issuers,
+        a_standby_key_is_created_once,
+        a_key_publication_is_recorded_once,
+        a_standby_key_is_activated_once,
+        two_prepared_keys_are_chosen_by_kid,
     );
 }
 

@@ -36,6 +36,8 @@ pub async fn instance_issuer(backend: &dyn StorageBackend) -> IssuerId {
         public_key: [7; 32],
         sealed_private_key: vec![1, 2, 3],
         created_at: now,
+        published_at: Some(now),
+        activated_at: Some(now),
     };
     backend
         .insert_oidc_issuer(&issuer, &key, test_audit())

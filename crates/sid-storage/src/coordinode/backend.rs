@@ -122,6 +122,44 @@ impl IssuerStore for CoordinodeBackend {
     ) -> Result<bool> {
         CoordinodeBackend::import_oidc_issuer(self, issuer, keys, ctx).await
     }
+
+    async fn add_oidc_issuer_signing_key(
+        &self,
+        key: &IssuerSigningKey,
+        ctx: MutationContext,
+    ) -> Result<()> {
+        CoordinodeBackend::add_oidc_issuer_signing_key(self, key, ctx).await
+    }
+
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<Option<jiff::Timestamp>> {
+        CoordinodeBackend::record_oidc_issuer_signing_key_published(self, issuer, key_id, at, ctx)
+            .await
+    }
+
+    async fn activate_oidc_issuer_signing_key(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        published_by: jiff::Timestamp,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<std::result::Result<IssuerSigningKey, sid_core::models::KeyActivationRefusal>> {
+        CoordinodeBackend::activate_oidc_issuer_signing_key(
+            self,
+            issuer,
+            key_id,
+            published_by,
+            at,
+            ctx,
+        )
+        .await
+    }
 }
 
 #[async_trait]

@@ -37,11 +37,6 @@ pub use sid::oauth::authorization::SignInChoice;
 use sid::oauth::authorization::{OPERATION_URI_PREFIX, operation_continuation};
 use sid_infra::oauth_http::{self, Form, client_metadata};
 
-/// How long HTTP caches may keep a key set, and serve a stale one while
-/// fetching the next: a new signing generation is published well before it
-/// signs anything.
-const JWKS_CACHE_CONTROL: &str = "public, max-age=3600, stale-while-revalidate=600";
-
 /// A handle naming no issuer: not a handle's form, so no lookup resolves it.
 const NO_ISSUER: &str = "-";
 
@@ -624,9 +619,13 @@ impl OidcProviderService for OidcProviderServiceImpl {
                 .await
                 .map_err(provider_refusal)?,
         );
+        // The same policy decides when a Standby key may sign.
+        let cache = sid_authn::issuer::JwksCachePolicy::DEFAULT.header();
         response.metadata_mut().insert(
             "cache-control",
-            tonic::metadata::MetadataValue::from_static(JWKS_CACHE_CONTROL),
+            cache
+                .parse()
+                .map_err(|_| Status::internal("JWKS cache header"))?,
         );
         Ok(response)
     }

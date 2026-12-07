@@ -20,6 +20,7 @@ pub mod federation_site_service;
 pub mod flow_service;
 pub mod governance_service;
 pub mod identity_service;
+pub mod key_service;
 #[allow(dead_code)]
 pub mod machine_user_service;
 mod native_session;

@@ -140,6 +140,21 @@ async fn a_stored_issuer_keeps_its_form() {
     assert_eq!(reopened.canonical_url, root.canonical_url);
 }
 
+/// A key's times are taken as the stores keep them, to the microsecond and
+/// never rounded up, so an answer built before the commit equals the key read
+/// back after it on a clock with nanoseconds.
+/// Bug prevented: a CreateKey answer differing from its listing on Linux.
+#[test]
+fn key_times_are_kept_to_the_microsecond() {
+    let at = jiff::Timestamp::from_nanosecond(1_796_631_000_123_456_789).unwrap();
+    assert_eq!(
+        stored_instant(at),
+        jiff::Timestamp::from_microsecond(1_796_631_000_123_456).unwrap()
+    );
+    let exact = jiff::Timestamp::from_microsecond(1_796_631_000_123_456).unwrap();
+    assert_eq!(stored_instant(exact), exact);
+}
+
 /// The root form follows the issuer URL rules: no trailing slash, and plain
 /// `http` only on a loopback host.
 #[test]

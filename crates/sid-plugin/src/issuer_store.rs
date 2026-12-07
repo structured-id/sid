@@ -6,7 +6,8 @@
 use async_trait::async_trait;
 use sid_core::Result;
 use sid_core::models::{
-    IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, MutationContext, OidcIssuer, OrgId,
+    IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, KeyActivationRefusal,
+    MutationContext, OidcIssuer, OrgId,
 };
 
 #[async_trait]
@@ -34,6 +35,45 @@ pub trait IssuerStore: Send + Sync {
 
     /// Every signing key of `issuer`, ascending by generation.
     async fn oidc_issuer_signing_keys(&self, issuer: IssuerId) -> Result<Vec<IssuerSigningKey>>;
+
+    /// Store `key`, a Standby key (not activated, publication not recorded)
+    /// of an existing issuer, as the generation right after its highest one,
+    /// with `ctx` in the same transaction. `Conflict`, writing nothing, when
+    /// that generation exists already (a concurrent creation took it); a key
+    /// that is activated, carries a publication or is of an unknown issuer is
+    /// a validation or not-found error.
+    async fn add_oidc_issuer_signing_key(
+        &self,
+        key: &IssuerSigningKey,
+        ctx: MutationContext,
+    ) -> Result<()>;
+
+    /// Record that `issuer`'s key `key_id` was in the issuer's JWKS at `at`,
+    /// with `ctx`, when no publication is recorded for it yet: called only
+    /// after the transaction storing it committed. The recorded time, this
+    /// one or an earlier one; `None` when the issuer has no such key.
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<Option<jiff::Timestamp>>;
+
+    /// Activate `issuer`'s Standby key `key_id` at `now`, with `ctx` in the
+    /// same transaction, when its recorded publication is no later than
+    /// `published_by`: it signs from then on and the former Active key is
+    /// Retiring; other Standby keys stay Standby. Serialized per issuer, and
+    /// stamped by [`IssuerSigningKey::activation_time`], so concurrent
+    /// activations agree on one Active key. A refusal writes nothing.
+    async fn activate_oidc_issuer_signing_key(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        published_by: jiff::Timestamp,
+        now: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<std::result::Result<IssuerSigningKey, KeyActivationRefusal>>;
 
     /// Every issuer of the store, ascending by creation.
     async fn list_oidc_issuers(&self) -> Result<Vec<OidcIssuer>>;

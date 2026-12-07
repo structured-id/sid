@@ -43,6 +43,7 @@ pub mod security;
 #[cfg(feature = "test-support")]
 pub mod session_commit_barrier;
 pub mod sign_in;
+pub mod signing_keys;
 pub mod site;
 pub mod snapshot;
 pub mod upstream;

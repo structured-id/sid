@@ -234,6 +234,37 @@ impl sid_plugin::IssuerStore for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn add_oidc_issuer_signing_key(
+        &self,
+        _: &sid_core::models::IssuerSigningKey,
+        _audit: MutationContext,
+    ) -> Result<()> {
+        unimplemented!()
+    }
+    async fn record_oidc_issuer_signing_key_published(
+        &self,
+        _: sid_core::models::IssuerId,
+        _: &str,
+        _: jiff::Timestamp,
+        _audit: MutationContext,
+    ) -> Result<Option<jiff::Timestamp>> {
+        unimplemented!()
+    }
+    async fn activate_oidc_issuer_signing_key(
+        &self,
+        _: sid_core::models::IssuerId,
+        _: &str,
+        _: jiff::Timestamp,
+        _: jiff::Timestamp,
+        _audit: MutationContext,
+    ) -> Result<
+        std::result::Result<
+            sid_core::models::IssuerSigningKey,
+            sid_core::models::KeyActivationRefusal,
+        >,
+    > {
+        unimplemented!()
+    }
 }
 
 #[async_trait::async_trait]

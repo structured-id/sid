@@ -995,6 +995,11 @@ CREATE TABLE IF NOT EXISTS oidc_issuer_signing_keys (
     public_key          BLOB NOT NULL CHECK (length(public_key) = 32),
     sealed_private_key  BLOB NOT NULL,
     created_at          TEXT NOT NULL,
+    -- A time the key was already in the JWKS: recorded after its insert
+    -- committed; NULL until recorded.
+    published_at        TEXT,
+    -- When the key began to sign; NULL while it waits as Standby.
+    activated_at        TEXT CHECK (generation > 1 OR activated_at IS NOT NULL),
     PRIMARY KEY (issuer_id, generation)
 ) STRICT;
 

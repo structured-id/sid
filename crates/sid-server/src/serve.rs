@@ -269,6 +269,17 @@ impl CeServices {
                 ),
             ))
             .await
+            .add(
+                sid_proto::sid::v1::admin::key_service_server::KeyServiceServer::new(
+                    crate::grpc::key_service::KeyServiceImpl::new(
+                        c.storage.clone(),
+                        c.issuers.clone(),
+                        c.jwt.clone(),
+                        c.revocation_cache.clone(),
+                    ),
+                ),
+            )
+            .await
             .add(EventStreamServiceServer::new(
                 crate::grpc::event_stream_service::EventStreamServiceImpl::new(
                     c.event_bus.clone(),
