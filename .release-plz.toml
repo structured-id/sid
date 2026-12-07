@@ -17,7 +17,10 @@ git_only = true
 git_tag_name = "v{{ version }}"
 git_tag_enable = false
 git_release_enable = false
-pr_name = "chore: release"
+# Named by the version when every released package shares one; release-plz
+# leaves `version` unset when a crate with its own version (sid-crypto, the
+# protocol crates) releases in the same PR, and an unguarded use fails.
+pr_name = "chore(release): {% if version %}v{{ version }}{% else %}release{% endif %}"
 pr_branch_prefix = "release-plz-"
 # Publish only when the release PR is merged, not on every push.
 release_always = false
