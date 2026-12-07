@@ -37,8 +37,150 @@ pub enum TestDatabase {
     Template,
 }
 
-/// The template database's name.
-const TEMPLATE_DATABASE: &str = "sid_test_template";
+/// A family of isolated test installations: the template database they are
+/// copied from, the prefix naming every copy, and the variable set to `1` in
+/// a test's environment once the run prepared the template. A downstream
+/// workspace whose installations hold more than the engine's schema prepares
+/// a suite of its own, so neither run touches the other's databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Suite {
+    template: &'static str,
+    prefix: &'static str,
+    marker: &'static str,
+}
+
+/// The engine's own suite.
+pub const ENGINE_SUITE: Suite = Suite::new(
+    "sid_test_template",
+    "sid_test_",
+    "SID_TEMPLATE_TEST_DATABASE_PREPARED",
+);
+
+impl Suite {
+    /// A suite copying `template` into databases named `prefix<id>`, prepared
+    /// once a run sets `marker`. The prefix ends with `_` and is no prefix of
+    /// another suite's, so each suite's cleanup sees only its own copies.
+    pub const fn new(template: &'static str, prefix: &'static str, marker: &'static str) -> Self {
+        Self {
+            template,
+            prefix,
+            marker,
+        }
+    }
+
+    /// The template database's URL on the engine's test server.
+    pub fn template_url(self) -> String {
+        with_database(&TestDatabase::Engine.url(), self.template)
+    }
+
+    /// What the run's setup script does once: drop the copies an earlier
+    /// run of this suite left behind (a test killed before its removal) and
+    /// its old template, create the template and apply the engine's
+    /// migrations. Returns the template's URL with no session left on it; a
+    /// downstream setup may add its own tables there, then must close every
+    /// session before a copy is made.
+    pub async fn prepare_template(self) -> sid_core::Result<String> {
+        let admin = admin_pool().await?;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE datname LIKE $1")
+                .bind(format!("{}%", like_escaped(self.prefix)))
+                .fetch_all(&admin)
+                .await
+                .map_err(|e| sid_core::Error::Storage(e.to_string()))?;
+        for name in left
+            .iter()
+            .chain(std::iter::once(&self.template.to_owned()))
+        {
+            execute(
+                &admin,
+                format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
+            )
+            .await?;
+        }
+        execute(&admin, format!("CREATE DATABASE \"{}\"", self.template)).await?;
+        admin.close().await;
+        let url = self.template_url();
+        let backend = PostgresBackend::new(&url, None).await?;
+        crate::migrator::run_migrations(backend.pool(), None).await?;
+        backend.pool().close().await;
+        Ok(url)
+    }
+
+    /// A new installation of its own: a database copied from the template the
+    /// run prepared.
+    ///
+    /// # Panics
+    ///
+    /// When the run did not prepare the template or the server refuses the
+    /// copy.
+    pub async fn isolated(self) -> IsolatedPostgres {
+        IsolatedPostgres {
+            backend: self.copy().await,
+            suite: self,
+        }
+    }
+
+    /// A backend on a new copy of the template, removed by the caller
+    /// ([`Suite::remove`]).
+    async fn copy(self) -> PostgresBackend {
+        assert_eq!(
+            std::env::var(self.marker).as_deref(),
+            Ok("1"),
+            "the template database {} is not prepared: run the tests through \
+             `cargo nextest run`, whose setup script prepares it once",
+            self.template
+        );
+        let name = format!("{}{}", self.prefix, uuid::Uuid::now_v7().simple());
+        let admin = admin_pool().await.expect("the test PostgreSQL server");
+        // A file copy of a database this small is cheaper than logging its pages.
+        execute(
+            &admin,
+            format!(
+                "CREATE DATABASE \"{name}\" TEMPLATE \"{}\" STRATEGY FILE_COPY",
+                self.template
+            ),
+        )
+        .await
+        .expect("a copy of the template database");
+        admin.close().await;
+        PostgresBackend::new(&with_database(&TestDatabase::Engine.url(), &name), None)
+            .await
+            .expect("the copied database")
+    }
+
+    /// Remove the copy `backend` is on, ending its sessions.
+    async fn remove(self, backend: &PostgresBackend) {
+        let name = self.copy_name(backend);
+        backend.pool().close().await;
+        remove_database(&name).await;
+    }
+
+    /// The copy `backend` is connected to, once checked to be one of this
+    /// suite's: its name from the pool's options rather than a query, since
+    /// the scenario may have closed the pool.
+    fn copy_name(self, backend: &PostgresBackend) -> String {
+        let name = backend
+            .pool()
+            .connect_options()
+            .get_database()
+            .expect("the copied database's name")
+            .to_owned();
+        assert!(
+            name.starts_with(self.prefix) && name != self.template,
+            "{name} is not an isolated installation of the suite {}",
+            self.template
+        );
+        name
+    }
+}
+
+/// `value` for a LIKE pattern: `_` and `%` match only themselves.
+fn like_escaped(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('_', "\\_")
+        .replace('%', "\\%")
+}
 
 impl TestDatabase {
     /// The database named on the setup script's command line.
@@ -60,7 +202,7 @@ impl TestDatabase {
             Self::Storage => std::env::var("SID_STORAGE_TEST_DATABASE_URL")
                 .or_else(|_| std::env::var("DATABASE_URL"))
                 .unwrap_or_else(|_| COMPOSE_STORAGE_DATABASE_URL.to_string()),
-            Self::Template => with_database(&Self::Engine.url(), TEMPLATE_DATABASE),
+            Self::Template => ENGINE_SUITE.template_url(),
         }
     }
 
@@ -70,28 +212,15 @@ impl TestDatabase {
         match self {
             Self::Engine => "SID_TEST_DATABASE_PREPARED",
             Self::Storage => "SID_STORAGE_TEST_DATABASE_PREPARED",
-            Self::Template => "SID_TEMPLATE_TEST_DATABASE_PREPARED",
+            Self::Template => ENGINE_SUITE.marker,
         }
     }
 
     /// Migrate it; what the run's setup script does once. The template is
-    /// made anew from the current migrations, then left with no session.
-    /// Copies an earlier run left behind (a test killed before its removal)
-    /// go first; one test stack serves one run at a time.
+    /// the engine suite's, made anew ([`Suite::prepare_template`]).
     pub async fn prepare(self) -> sid_core::Result<()> {
         if self == Self::Template {
-            let admin = admin_pool().await?;
-            let left: Vec<String> = sqlx::query_scalar(
-                "SELECT datname::text FROM pg_database WHERE datname LIKE 'sid\\_test\\_%'",
-            )
-            .fetch_all(&admin)
-            .await
-            .map_err(|e| sid_core::Error::Storage(e.to_string()))?;
-            for name in left {
-                execute(&admin, format!("DROP DATABASE \"{name}\" WITH (FORCE)")).await?;
-            }
-            execute(&admin, format!("CREATE DATABASE \"{TEMPLATE_DATABASE}\"")).await?;
-            admin.close().await;
+            return ENGINE_SUITE.prepare_template().await.map(|_| ());
         }
         let backend = PostgresBackend::new(&self.url(), None).await?;
         crate::migrator::run_migrations(backend.pool(), None).await?;
@@ -145,25 +274,7 @@ pub async fn prepared_storage_postgres() -> PostgresBackend {
 ///
 /// When the run did not prepare the template or the server refuses the copy.
 pub async fn isolated_postgres() -> PostgresBackend {
-    assert_eq!(
-        std::env::var(TestDatabase::Template.marker()).as_deref(),
-        Ok("1"),
-        "the template database is not prepared: run the tests through \
-         `cargo nextest run`, whose setup script migrates it once"
-    );
-    let name = format!("sid_test_{}", uuid::Uuid::now_v7().simple());
-    let admin = admin_pool().await.expect("the test PostgreSQL server");
-    // A file copy of a database this small is cheaper than logging its pages.
-    execute(
-        &admin,
-        format!("CREATE DATABASE \"{name}\" TEMPLATE \"{TEMPLATE_DATABASE}\" STRATEGY FILE_COPY"),
-    )
-    .await
-    .expect("a copy of the template database");
-    admin.close().await;
-    PostgresBackend::new(&with_database(&TestDatabase::Engine.url(), &name), None)
-        .await
-        .expect("the copied database")
+    ENGINE_SUITE.copy().await
 }
 
 /// Remove an [`isolated_postgres`] installation, ending its sessions.
@@ -172,25 +283,7 @@ pub async fn isolated_postgres() -> PostgresBackend {
 ///
 /// When the server refuses the removal.
 pub async fn drop_isolated_postgres(backend: &PostgresBackend) {
-    let name = database_name(backend);
-    backend.pool().close().await;
-    remove_database(&name).await;
-}
-
-/// The isolated installation's database name, from the pool's options rather
-/// than a query: the scenario may have closed the pool.
-fn database_name(backend: &PostgresBackend) -> String {
-    let name = backend
-        .pool()
-        .connect_options()
-        .get_database()
-        .expect("the copied database's name")
-        .to_owned();
-    assert!(
-        name.starts_with("sid_test_") && name != TEMPLATE_DATABASE,
-        "{name} is not an isolated installation"
-    );
-    name
+    ENGINE_SUITE.remove(backend).await;
 }
 
 /// Remove the database `name`, ending every session still on it.
@@ -202,19 +295,18 @@ async fn remove_database(name: &str) {
     admin.close().await;
 }
 
-/// An [`isolated_postgres`] installation removed when this is dropped, the
+/// An isolated installation of a [`Suite`] removed when this is dropped, the
 /// test's end or its panic alike, for a test that holds it for its whole
 /// body rather than handing a scenario to [`in_isolated_postgres`].
 pub struct IsolatedPostgres {
     backend: PostgresBackend,
+    suite: Suite,
 }
 
 impl IsolatedPostgres {
-    /// A new installation of its own.
+    /// A new installation of the engine's suite.
     pub async fn new() -> Self {
-        Self {
-            backend: isolated_postgres().await,
-        }
+        ENGINE_SUITE.isolated().await
     }
 
     /// The backend on it; clones share its pool.
@@ -225,7 +317,10 @@ impl IsolatedPostgres {
     /// Its URL, for a pool of its own (another replica on the same
     /// installation).
     pub fn url(&self) -> String {
-        with_database(&TestDatabase::Engine.url(), &database_name(&self.backend))
+        with_database(
+            &TestDatabase::Engine.url(),
+            &self.suite.copy_name(&self.backend),
+        )
     }
 }
 
@@ -235,7 +330,7 @@ impl Drop for IsolatedPostgres {
         // thread of its own, so it works inside or outside the test's runtime.
         // The test's pool is left to the server's forced removal: closing it
         // needs the test's runtime, which waits here for the removal.
-        let name = database_name(&self.backend);
+        let name = self.suite.copy_name(&self.backend);
         let removed = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
