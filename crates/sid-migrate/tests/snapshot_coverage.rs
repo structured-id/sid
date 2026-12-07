@@ -251,9 +251,23 @@ async fn installation(source: &SqliteBackend) -> Installation {
         public_key: [3; 32],
         sealed_private_key: vec![1],
         created_at: now,
+        activated_at: Some(now),
     };
     source
         .insert_oidc_issuer(&issuer, &key, ctx())
+        .await
+        .unwrap();
+    // A Standby generation travels with its issuer as not yet activated, so
+    // the restored issuer keeps signing with the first.
+    let standby = IssuerSigningKey {
+        generation: 2,
+        key_id: "kid-2".into(),
+        public_key: [4; 32],
+        activated_at: None,
+        ..key.clone()
+    };
+    source
+        .add_oidc_issuer_signing_key(&standby, ctx())
         .await
         .unwrap();
     let app = Application {

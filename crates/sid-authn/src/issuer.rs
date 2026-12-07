@@ -186,7 +186,7 @@ async fn ensure_issuer(
         recipient_org: org,
         created_at: jiff::Timestamp::now(),
     };
-    let first_key = new_signing_key(keys, &issuer, 1).await?;
+    let first_key = new_signing_key(keys, &issuer, 1, true).await?;
     // Replicas starting together race here: the first insert is kept and
     // every one of them reads that one back below.
     storage
@@ -430,12 +430,51 @@ async fn with_actions(
     )))
 }
 
+/// How long a client may keep an issuer's JWKS: one policy for the header
+/// the JWKS endpoint sends and for the publication interval a Standby key
+/// waits before it may sign (auth/oidc-issuer-model.md, signing-key
+/// activation), so no client holding a served copy meets an unknown `kid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JwksCachePolicy {
+    /// RFC 9111 §5.2.2.1 `max-age`.
+    pub max_age: std::time::Duration,
+    /// RFC 5861 §3 `stale-while-revalidate`: a cache may still serve the old
+    /// copy this much longer while it fetches a new one.
+    pub stale_while_revalidate: std::time::Duration,
+}
+
+impl JwksCachePolicy {
+    /// The policy of this release's JWKS endpoints.
+    pub const DEFAULT: Self = Self {
+        max_age: std::time::Duration::from_secs(3600),
+        stale_while_revalidate: std::time::Duration::from_secs(600),
+    };
+
+    /// The `Cache-Control` value of a JWKS response.
+    pub fn header(&self) -> String {
+        format!(
+            "public, max-age={}, stale-while-revalidate={}",
+            self.max_age.as_secs(),
+            self.stale_while_revalidate.as_secs()
+        )
+    }
+
+    /// How long a key must have been published before it may sign: the
+    /// longest a copy served before it was published can still be used.
+    pub fn publication_window(&self) -> jiff::SignedDuration {
+        jiff::SignedDuration::try_from(self.max_age + self.stale_while_revalidate)
+            .expect("the JWKS cache lifetime fits a signed duration")
+    }
+}
+
 /// A fresh Ed25519 key for `issuer`, generation `generation`, its private
-/// half sealed under `keys`.
+/// half sealed under `keys`; it signs from creation when `active`, else it
+/// waits as Standby.
 async fn new_signing_key(
     keys: &dyn KeyManager,
     issuer: &OidcIssuer,
     generation: u32,
+    active: bool,
 ) -> SidResult<IssuerSigningKey> {
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::SysRng
@@ -449,13 +488,15 @@ async fn new_signing_key(
     )
     .await
     .map_err(|e| SidError::Internal(format!("sealing issuer signing key: {e}")))?;
+    let created_at = jiff::Timestamp::now();
     Ok(IssuerSigningKey {
         issuer_id: issuer.id,
         generation,
         key_id: key_id(&public_key),
         public_key,
         sealed_private_key,
-        created_at: jiff::Timestamp::now(),
+        created_at,
+        activated_at: active.then_some(created_at),
     })
 }
 
@@ -485,9 +526,10 @@ impl std::fmt::Debug for IssuerSigner {
 }
 
 impl IssuerSigner {
-    /// The signer of `issuer`, opening its highest-generation key.
+    /// The signer of `issuer`, opening its Active key: the highest activated
+    /// generation, never a Standby key above it.
     ///
-    /// Fails when the issuer has no key or its key cannot be opened (a
+    /// Fails when the issuer has no active key or it cannot be opened (a
     /// restore without the master key): no replacement key is created, so
     /// no token is ever signed by a key the issuer's published set lacks.
     pub async fn load(
@@ -499,14 +541,15 @@ impl IssuerSigner {
         Self::open(keys, issuer, &stored).await
     }
 
-    /// The signer of `issuer` over its `stored` keys, oldest generation first.
+    /// The signer of `issuer` over its `stored` keys, oldest generation first:
+    /// it signs with the Active one and publishes every stored one.
     async fn open(
         keys: &dyn KeyManager,
         issuer: OidcIssuer,
         stored: &[IssuerSigningKey],
     ) -> SidResult<Self> {
-        let current = stored.last().ok_or_else(|| {
-            SidError::Internal(format!("issuer {} has no signing key", issuer.id))
+        let current = IssuerSigningKey::active(stored).ok_or_else(|| {
+            SidError::Internal(format!("issuer {} has no active signing key", issuer.id))
         })?;
         let opened = sealed_secret::open(
             keys,
@@ -895,12 +938,17 @@ impl IssuerRegistry {
             .await
     }
 
-    /// The signer of `issuer` with its current key.
+    /// The signer of `issuer` with its Active key, read from the store on
+    /// every call: once an activation commits, every replica signs with the
+    /// new key, and none before.
     pub async fn signer(&self, issuer: &OidcIssuer) -> SidResult<Arc<IssuerSigner>> {
         let stored = self.storage.oidc_issuer_signing_keys(issuer.id).await?;
-        let current = stored.last().map(|key| key.generation);
+        let current = IssuerSigningKey::active(&stored).map(|key| key.generation);
+        // The cached signer holds the key set it was opened with: reused only
+        // while both the Active generation and the published set are as then.
         if let Some(signer) = self.signers.get(&issuer.id)
             && Some(signer.generation) == current
+            && signer.jwks.keys.len() == stored.len()
         {
             return Ok(signer.clone());
         }
@@ -908,6 +956,52 @@ impl IssuerRegistry {
             Arc::new(IssuerSigner::open(self.keys.as_ref(), issuer.clone(), &stored).await?);
         self.signers.insert(issuer.id, signer.clone());
         Ok(signer)
+    }
+
+    /// Every stored key of `issuer`, oldest generation first.
+    pub async fn keys(&self, issuer: &OidcIssuer) -> SidResult<Vec<IssuerSigningKey>> {
+        self.storage.oidc_issuer_signing_keys(issuer.id).await
+    }
+
+    /// Create a Standby key for `issuer` as its next generation, committing
+    /// with it the context `ctx_for` builds from that key: published from
+    /// now on, signing nothing until activated. `Conflict` when the issuer
+    /// already has a Standby key or a concurrent creation took the
+    /// generation.
+    pub async fn create_key_with(
+        &self,
+        issuer: &OidcIssuer,
+        ctx_for: impl FnOnce(&IssuerSigningKey) -> sid_core::models::MutationContext,
+    ) -> SidResult<IssuerSigningKey> {
+        let stored = self.keys(issuer).await?;
+        let next = stored
+            .last()
+            .and_then(|key| key.generation.checked_add(1))
+            .ok_or_else(|| SidError::Internal(format!("issuer {} has no key", issuer.id)))?;
+        let key = new_signing_key(self.keys.as_ref(), issuer, next, false).await?;
+        self.storage
+            .add_oidc_issuer_signing_key(&key, ctx_for(&key))
+            .await?;
+        Ok(key)
+    }
+
+    /// Activate `issuer`'s Standby key `key_id` at `now`, committing `ctx`
+    /// with it, once it has been published for `policy`'s publication
+    /// window; otherwise the refusal, and the Active key keeps signing.
+    pub async fn activate_key(
+        &self,
+        issuer: &OidcIssuer,
+        key_id: &str,
+        now: jiff::Timestamp,
+        policy: JwksCachePolicy,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<Result<IssuerSigningKey, sid_core::models::KeyActivationRefusal>> {
+        let published_by = now
+            .checked_sub(policy.publication_window())
+            .map_err(|e| SidError::Internal(format!("publication window: {e}")))?;
+        self.storage
+            .activate_oidc_issuer_signing_key(issuer.id, key_id, published_by, now, ctx)
+            .await
     }
 
     /// Every stored public key of `issuer` as (`kid`, Ed25519 key), oldest

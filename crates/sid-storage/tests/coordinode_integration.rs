@@ -491,6 +491,8 @@ capability!(issuer_store:
     issuer_restored_as_stored,
     issuer_restore_never_replaces,
     a_handle_and_url_stay_their_issuers,
+    a_standby_key_is_created_once,
+    a_standby_key_is_activated_once,
 );
 
 /// Run work store conformance `scenario` against this backend.

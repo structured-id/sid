@@ -174,7 +174,8 @@ fn create_issuer_key(tx: &Statements<'_>, k: &IssuerSigningKey) -> SidResult<()>
     tx.run(
         "CREATE (k:SidIssuerKey {issuer_id: $issuer_id, generation_key: $generation_key,
             generation: $generation, key_id: $key_id, public_key: $public_key,
-            sealed_private_key: $sealed, created_at: $created_at})",
+            sealed_private_key: $sealed, created_at: $created_at,
+            activated_at: $activated_at})",
         Params::default()
             .with("issuer_id", uuid(k.issuer_id.as_uuid()))
             .with(
@@ -185,18 +186,33 @@ fn create_issuer_key(tx: &Statements<'_>, k: &IssuerSigningKey) -> SidResult<()>
             .with("key_id", text(&k.key_id))
             .with("public_key", Value::Binary(k.public_key.to_vec()))
             .with("sealed", Value::Binary(k.sealed_private_key.clone()))
-            .with("created_at", time(k.created_at)),
+            .with("created_at", time(k.created_at))
+            .with("activated_at", opt_time(k.activated_at)),
     )?;
     Ok(())
 }
 
 /// Every signing key of `issuer_id`, ascending by generation.
+/// Hold `issuer_id`'s issuer node for the transaction, serializing changes of
+/// its keys; `None` when no such issuer is stored.
+fn hold_issuer(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Option<()>> {
+    let rows = tx.run(
+        "MATCH (i:SidIssuer) WHERE i.id = $id RETURN i.id AS id, id(i) AS node",
+        Params::default().with("id", uuid(issuer_id.as_uuid())),
+    )?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    hold_first(tx, &rows)?;
+    Ok(Some(()))
+}
+
 fn issuer_keys(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Vec<IssuerSigningKey>> {
     let rows = tx.run(
         "MATCH (k:SidIssuerKey) WHERE k.issuer_id = $id
          RETURN k.issuer_id AS issuer_id, k.generation AS generation, k.key_id AS key_id,
                 k.public_key AS public_key, k.sealed_private_key AS sealed,
-                k.created_at AS created_at
+                k.created_at AS created_at, k.activated_at AS activated_at
          ORDER BY k.generation",
         Params::default().with("id", uuid(issuer_id.as_uuid())),
     )?;
@@ -214,6 +230,7 @@ fn issuer_keys(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Vec<Issuer
                     .map_err(|_| SidError::Storage("public key is not 32 bytes".into()))?,
                 sealed_private_key: get_bytes(row, "sealed")?,
                 created_at: get_time(row, "created_at")?,
+                activated_at: get_opt_time(row, "activated_at")?,
             })
         })
         .collect()
@@ -985,6 +1002,80 @@ impl CoordinodeBackend {
             }
             finalize(tx, &format!("oidc_issuer:{}", restored.id), ctx.clone())?;
             Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn add_oidc_issuer_signing_key(
+        &self,
+        added: &IssuerSigningKey,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        if added.activated_at.is_some() {
+            return Err(SidError::Validation(
+                "a created signing key starts as Standby".into(),
+            ));
+        }
+        let added = added.clone();
+        self.transaction(move |tx| {
+            hold_issuer(tx, added.issuer_id)?
+                .ok_or_else(|| SidError::NotFound(format!("issuer {}", added.issuer_id)))?;
+            let keys = issuer_keys(tx, added.issuer_id)?;
+            if keys.last().and_then(|k| k.generation.checked_add(1)) != Some(added.generation) {
+                return Err(SidError::Conflict(format!(
+                    "generation {} of issuer {} is not the next one",
+                    added.generation, added.issuer_id
+                )));
+            }
+            if keys.iter().any(|k| k.activated_at.is_none()) {
+                return Err(SidError::Conflict(format!(
+                    "issuer {} has a Standby key",
+                    added.issuer_id
+                )));
+            }
+            create_issuer_key(tx, &added)?;
+            finalize(tx, &format!("oidc_issuer:{}", added.issuer_id), ctx.clone())?;
+            Ok(Decision::Commit(()))
+        })
+        .await
+    }
+
+    pub(super) async fn activate_oidc_issuer_signing_key(
+        &self,
+        issuer_id: IssuerId,
+        key_id: &str,
+        published_by: jiff::Timestamp,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<Result<IssuerSigningKey, sid_core::models::KeyActivationRefusal>> {
+        use sid_core::models::KeyActivationRefusal;
+        let key_id = key_id.to_owned();
+        self.transaction(move |tx| {
+            if hold_issuer(tx, issuer_id)?.is_none() {
+                return Ok(Decision::Abandon(Err(KeyActivationRefusal::Unknown)));
+            }
+            let keys = issuer_keys(tx, issuer_id)?;
+            let Some(target) = keys.iter().find(|k| k.key_id == key_id) else {
+                return Ok(Decision::Abandon(Err(KeyActivationRefusal::Unknown)));
+            };
+            if let Some(refusal) = target.activation_refusal(&keys, published_by) {
+                return Ok(Decision::Abandon(Err(refusal)));
+            }
+            tx.run(
+                "MATCH (k:SidIssuerKey) WHERE k.generation_key = $generation_key
+                 SET k.activated_at = $at",
+                Params::default()
+                    .with(
+                        "generation_key",
+                        key(&[issuer_id.as_bytes(), &target.generation.to_be_bytes()])?,
+                    )
+                    .with("at", time(at)),
+            )?;
+            finalize(tx, &format!("oidc_issuer:{issuer_id}"), ctx.clone())?;
+            Ok(Decision::Commit(Ok(IssuerSigningKey {
+                activated_at: Some(at),
+                ..target.clone()
+            })))
         })
         .await
     }

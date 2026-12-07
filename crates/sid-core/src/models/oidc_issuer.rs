@@ -134,11 +134,18 @@ impl OidcIssuer {
                 self.id, key.generation
             )));
         }
+        if key.activated_at.is_none() {
+            return Err(crate::Error::Validation(format!(
+                "first signing key of issuer {} is not active",
+                self.id
+            )));
+        }
         Ok(())
     }
 
     /// Whether `keys` may be this issuer's complete key history: all its
-    /// own, generations 1, 2, … in order without a gap.
+    /// own, generations 1, 2, … in order without a gap, every one activated
+    /// except at most the last, a Standby key.
     pub fn check_keys(&self, keys: &[IssuerSigningKey]) -> crate::Result<()> {
         let Some(first) = keys.first() else {
             return Err(crate::Error::Validation(format!(
@@ -155,6 +162,13 @@ impl OidcIssuer {
                 )));
             }
         }
+        let standby = keys.iter().filter(|key| key.activated_at.is_none()).count();
+        if standby > 1 || (standby == 1 && keys.last().is_some_and(|k| k.activated_at.is_some())) {
+            return Err(crate::Error::Validation(format!(
+                "signing keys of issuer {} wait for activation below an active one",
+                self.id
+            )));
+        }
         Ok(())
     }
 }
@@ -163,17 +177,35 @@ impl OidcIssuer {
 ///
 /// The private key is stored only sealed under the key manager, bound to
 /// [`IssuerSigningKey::sealing_context`]; a snapshot carries it sealed, as
-/// stored.
+/// stored. Every stored generation is published in the issuer's JWKS from
+/// `created_at`; which one signs follows from `activated_at`
+/// (auth/oidc-issuer-model.md, signing-key activation): see [`KeyState`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuerSigningKey {
     pub issuer_id: IssuerId,
-    /// 1 for the first key; the highest generation signs.
+    /// 1 for the first key, then one more for each key created.
     pub generation: u32,
     /// The JWS `kid`: SHA-256 thumbprint of the public key, base64url.
     pub key_id: String,
     pub public_key: [u8; 32],
     pub sealed_private_key: Vec<u8>,
+    /// When the key was stored, and so published.
     pub created_at: Timestamp,
+    /// When the key began to sign; `None` while it waits as Standby.
+    pub activated_at: Option<Timestamp>,
+}
+
+/// Where one generation stands in its issuer's key lifecycle, derived from
+/// the generations together: the highest activated generation signs, the
+/// activated ones below it still verify, the unactivated ones above it wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyState {
+    /// Published, not signing yet.
+    Standby,
+    /// Signs every new token of the issuer.
+    Active,
+    /// Signed earlier tokens; published and accepted, signs nothing new.
+    Retiring,
 }
 
 impl IssuerSigningKey {
@@ -181,6 +213,53 @@ impl IssuerSigningKey {
     pub fn sealing_context(issuer_id: IssuerId, generation: u32) -> String {
         format!("oidc-issuer-key:{issuer_id}:{generation}")
     }
+
+    /// The generation of `keys` (one issuer's) that signs: the highest one
+    /// activated. Generations only grow and activation is refused at or
+    /// below the current one, so this does not depend on any clock.
+    pub fn active(keys: &[Self]) -> Option<&Self> {
+        keys.iter()
+            .filter(|key| key.activated_at.is_some())
+            .max_by_key(|key| key.generation)
+    }
+
+    /// Why this generation, one of the issuer's `keys`, may not be activated
+    /// when only keys stored no later than `published_by` have been
+    /// published long enough; `None` when it may.
+    pub fn activation_refusal(
+        &self,
+        keys: &[Self],
+        published_by: Timestamp,
+    ) -> Option<KeyActivationRefusal> {
+        if self.state(keys) != KeyState::Standby {
+            return Some(KeyActivationRefusal::NotStandby);
+        }
+        (self.created_at > published_by).then_some(KeyActivationRefusal::TooEarly {
+            published_at: self.created_at,
+        })
+    }
+
+    /// This generation's state among `keys`, the issuer's generations.
+    pub fn state(&self, keys: &[Self]) -> KeyState {
+        match Self::active(keys).map(|active| active.generation) {
+            Some(active) if active == self.generation => KeyState::Active,
+            Some(active) if self.generation < active => KeyState::Retiring,
+            _ => KeyState::Standby,
+        }
+    }
+}
+
+/// Why an issuer refused to activate a key generation; the current Active
+/// generation keeps signing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyActivationRefusal {
+    /// The issuer has no generation with that key ID.
+    Unknown,
+    /// The generation is the Active one, or below it.
+    NotStandby,
+    /// The generation, published at `published_at`, has been published for
+    /// less than the publication window.
+    TooEarly { published_at: Timestamp },
 }
 
 impl fmt::Debug for IssuerSigningKey {

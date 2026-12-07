@@ -68,11 +68,94 @@ fn key_for(issuer_id: IssuerId, generation: u32) -> IssuerSigningKey {
     IssuerSigningKey {
         issuer_id,
         generation,
-        key_id: "kid".into(),
+        key_id: format!("kid-{generation}"),
         public_key: [7; 32],
         sealed_private_key: vec![1],
         created_at: jiff::Timestamp::now(),
+        activated_at: Some(jiff::Timestamp::now()),
     }
+}
+
+/// `key_for` as a Standby key, created at `created_at`.
+fn standby(issuer_id: IssuerId, generation: u32, created_at: jiff::Timestamp) -> IssuerSigningKey {
+    IssuerSigningKey {
+        created_at,
+        activated_at: None,
+        ..key_for(issuer_id, generation)
+    }
+}
+
+/// The highest activated generation signs whatever the activation times
+/// are: a later activation of a lower generation cannot happen, and clocks of
+/// different replicas do not decide. Activated generations below it are
+/// Retiring, an unactivated one above it is Standby.
+/// Bug prevented: the newest generation signing as soon as it is stored,
+/// before relying parties' cached key sets contain it.
+#[test]
+fn the_highest_activated_generation_signs() {
+    let id = IssuerId::generate();
+    let mut first = key_for(id, 1);
+    let mut second = key_for(id, 2);
+    // Activated "earlier" by a skewed clock: still the Active one.
+    second.activated_at = Some(jiff::Timestamp::UNIX_EPOCH);
+    first.activated_at = Some(jiff::Timestamp::now());
+    let third = standby(id, 3, jiff::Timestamp::now());
+    let keys = [first.clone(), second.clone(), third.clone()];
+    assert_eq!(IssuerSigningKey::active(&keys).unwrap().generation, 2);
+    assert_eq!(first.state(&keys), KeyState::Retiring);
+    assert_eq!(second.state(&keys), KeyState::Active);
+    assert_eq!(third.state(&keys), KeyState::Standby);
+}
+
+/// Only a Standby generation published by the window's start may be
+/// activated: the Active and Retiring ones are refused, and a Standby key
+/// stored after `published_by` is too early, naming when it was published.
+#[test]
+fn activation_needs_a_standby_key_published_long_enough() {
+    let id = IssuerId::generate();
+    let published = jiff::Timestamp::from_second(1_000).unwrap();
+    let keys = [key_for(id, 1), key_for(id, 2), standby(id, 3, published)];
+    assert_eq!(
+        keys[0].activation_refusal(&keys, published),
+        Some(KeyActivationRefusal::NotStandby)
+    );
+    assert_eq!(
+        keys[1].activation_refusal(&keys, published),
+        Some(KeyActivationRefusal::NotStandby)
+    );
+    let before = jiff::Timestamp::from_second(999).unwrap();
+    assert_eq!(
+        keys[2].activation_refusal(&keys, before),
+        Some(KeyActivationRefusal::TooEarly {
+            published_at: published
+        })
+    );
+    // Exactly at the window's start it may.
+    assert_eq!(keys[2].activation_refusal(&keys, published), None);
+}
+
+/// A key history is activated generations with at most one Standby key
+/// after them; a waiting key below an activated one, two waiting keys, or an
+/// inactive first key is refused.
+#[test]
+fn a_key_history_waits_only_at_its_top() {
+    let issuer = some_issuer();
+    let now = jiff::Timestamp::now();
+    let ok = [key_for(issuer.id, 1), standby(issuer.id, 2, now)];
+    assert!(issuer.check_keys(&ok).is_ok());
+    let below = [
+        key_for(issuer.id, 1),
+        standby(issuer.id, 2, now),
+        key_for(issuer.id, 3),
+    ];
+    assert!(issuer.check_keys(&below).is_err());
+    let two = [
+        key_for(issuer.id, 1),
+        standby(issuer.id, 2, now),
+        standby(issuer.id, 3, now),
+    ];
+    assert!(issuer.check_keys(&two).is_err());
+    assert!(issuer.check_keys(&[standby(issuer.id, 1, now)]).is_err());
 }
 
 fn some_issuer() -> OidcIssuer {
@@ -104,6 +187,11 @@ fn first_key_must_be_the_issuers_generation_one() {
         issuer.check_first_key(&key_for(issuer.id, 0)),
         Err(crate::Error::Validation(_))
     ));
+    // The first key signs from the start.
+    assert!(matches!(
+        issuer.check_first_key(&standby(issuer.id, 1, jiff::Timestamp::now())),
+        Err(crate::Error::Validation(_))
+    ));
 }
 
 /// A client belongs to the issuer of its own organization only: a client of
@@ -128,6 +216,7 @@ fn signing_key_debug_hides_the_sealed_key() {
         sealed_private_key: vec![0xAB; 48],
         // A fixed time: the current one can itself contain "171".
         created_at: jiff::Timestamp::UNIX_EPOCH,
+        activated_at: Some(jiff::Timestamp::UNIX_EPOCH),
     };
     let shown = format!("{key:?}");
     // The bytes as a derived Debug prints them; a bare "171" also occurs in

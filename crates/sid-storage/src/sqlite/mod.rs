@@ -576,6 +576,31 @@ impl IssuerStore for SqliteBackend {
     ) -> SidResult<bool> {
         self.import_oidc_issuer_impl(issuer, keys, audit).await
     }
+
+    async fn add_oidc_issuer_signing_key(
+        &self,
+        key: &sid_core::models::IssuerSigningKey,
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        self.add_oidc_issuer_signing_key_impl(key, audit).await
+    }
+
+    async fn activate_oidc_issuer_signing_key(
+        &self,
+        issuer: sid_core::models::IssuerId,
+        key_id: &str,
+        published_by: jiff::Timestamp,
+        at: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<
+        std::result::Result<
+            sid_core::models::IssuerSigningKey,
+            sid_core::models::KeyActivationRefusal,
+        >,
+    > {
+        self.activate_oidc_issuer_signing_key_impl(issuer, key_id, published_by, at, audit)
+            .await
+    }
 }
 
 // ─── GrantStore impl — see session.rs and auth.rs ───

@@ -1698,6 +1698,7 @@ async fn an_issuer_for_a_referenced_organization_moves_with_it() {
         public_key: [4; 32],
         sealed_private_key: vec![2],
         created_at: now,
+        activated_at: Some(now),
     };
     source
         .insert_oidc_issuer(&foreign, &key, AuditEntry::system("test", "issuer").into())
@@ -2100,6 +2101,7 @@ async fn provision_issuer(
         public_key: [3; 32],
         sealed_private_key: vec![1],
         created_at: issuer.created_at,
+        activated_at: Some(issuer.created_at),
     };
     backend
         .insert_oidc_issuer(issuer, &key, AuditEntry::system("test", "issuer").into())
@@ -2914,6 +2916,7 @@ async fn dependents_listed_first_restore_after_their_references() {
         public_key: [3; 32],
         sealed_private_key: vec![1],
         created_at: issuer.created_at,
+        activated_at: Some(issuer.created_at),
     };
     source
         .insert_oidc_issuer(&issuer, &key, ctx())

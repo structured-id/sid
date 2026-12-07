@@ -3,11 +3,12 @@
 //! token-signing keys.
 
 use sid_core::models::{
-    IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, MutationContext, OidcIssuer, OrgId,
+    IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, KeyActivationRefusal,
+    MutationContext, OidcIssuer, OrgId,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
-use super::{SqliteBackend, col, dt_col, fmt_dt, insert_error, parsed_col};
+use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_error, parsed_col};
 
 const ISSUER_COLUMNS: &str = "id, handle, canonical_url, authority, recipient_org, created_at";
 
@@ -87,22 +88,79 @@ impl SqliteBackend {
         if !inserted {
             return Ok(false);
         }
-        sqlx::query(
-            "INSERT INTO oidc_issuer_signing_keys
-                 (issuer_id, generation, key_id, public_key, sealed_private_key, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(first_key.issuer_id)
-        .bind(i64::from(first_key.generation))
-        .bind(&first_key.key_id)
-        .bind(first_key.public_key.as_slice())
-        .bind(&first_key.sealed_private_key)
-        .bind(fmt_dt(&first_key.created_at))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| insert_error("oidc issuer signing key", e))?;
+        insert_signing_key(&mut tx, first_key).await?;
         Self::commit_mutation(tx, &format!("oidc_issuer:{}", issuer.id), audit).await?;
         Ok(true)
+    }
+
+    pub(crate) async fn add_oidc_issuer_signing_key_impl(
+        &self,
+        key: &IssuerSigningKey,
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        if key.activated_at.is_some() {
+            return Err(SidError::Validation(
+                "a created signing key starts as Standby".into(),
+            ));
+        }
+        // The write transaction holds the database write lock, which
+        // serializes key changes.
+        let mut tx = self.begin_write().await?;
+        let known = sqlx::query("SELECT 1 FROM oidc_issuers WHERE id = ?")
+            .bind(key.issuer_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("add issuer signing key: {e}")))?;
+        if known.is_none() {
+            return Err(SidError::NotFound(format!("issuer {}", key.issuer_id)));
+        }
+        let highest = signing_keys(&mut tx, key.issuer_id)
+            .await?
+            .last()
+            .map(|k| k.generation);
+        if highest.and_then(|g| g.checked_add(1)) != Some(key.generation) {
+            return Err(SidError::Conflict(format!(
+                "generation {} of issuer {} is not the next one",
+                key.generation, key.issuer_id
+            )));
+        }
+        // The one-Standby index refuses a second waiting key as a conflict.
+        insert_signing_key(&mut tx, key).await?;
+        Self::commit_mutation(tx, &format!("oidc_issuer:{}", key.issuer_id), audit).await
+    }
+
+    pub(crate) async fn activate_oidc_issuer_signing_key_impl(
+        &self,
+        issuer: IssuerId,
+        key_id: &str,
+        published_by: jiff::Timestamp,
+        at: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<Result<IssuerSigningKey, KeyActivationRefusal>> {
+        let mut tx = self.begin_write().await?;
+        let keys = signing_keys(&mut tx, issuer).await?;
+        let Some(target) = keys.iter().find(|key| key.key_id == key_id) else {
+            return Ok(Err(KeyActivationRefusal::Unknown));
+        };
+        if let Some(refusal) = target.activation_refusal(&keys, published_by) {
+            return Ok(Err(refusal));
+        }
+        sqlx::query(
+            "UPDATE oidc_issuer_signing_keys SET activated_at = ?
+             WHERE issuer_id = ? AND generation = ?",
+        )
+        .bind(fmt_dt(&at))
+        .bind(issuer)
+        .bind(i64::from(target.generation))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("activate issuer signing key: {e}")))?;
+        let activated = IssuerSigningKey {
+            activated_at: Some(at),
+            ..target.clone()
+        };
+        Self::commit_mutation(tx, &format!("oidc_issuer:{issuer}"), audit).await?;
+        Ok(Ok(activated))
     }
 
     pub(crate) async fn oidc_issuer_signing_keys_impl(
@@ -172,24 +230,34 @@ impl SqliteBackend {
         .await
         .map_err(|e| insert_error("oidc issuer", e))?;
         for key in keys {
-            sqlx::query(
-                "INSERT INTO oidc_issuer_signing_keys
-                     (issuer_id, generation, key_id, public_key, sealed_private_key, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(key.issuer_id)
-            .bind(i64::from(key.generation))
-            .bind(&key.key_id)
-            .bind(key.public_key.as_slice())
-            .bind(&key.sealed_private_key)
-            .bind(fmt_dt(&key.created_at))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| insert_error("oidc issuer signing key", e))?;
+            insert_signing_key(&mut tx, key).await?;
         }
         Self::commit_mutation(tx, &format!("oidc_issuer:{}", issuer.id), audit).await?;
         Ok(true)
     }
+}
+
+/// Insert one signing key row on `conn`.
+async fn insert_signing_key(
+    conn: &mut sqlx::SqliteConnection,
+    key: &IssuerSigningKey,
+) -> SidResult<()> {
+    sqlx::query(
+        "INSERT INTO oidc_issuer_signing_keys
+             (issuer_id, generation, key_id, public_key, sealed_private_key, created_at, activated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(key.issuer_id)
+    .bind(i64::from(key.generation))
+    .bind(&key.key_id)
+    .bind(key.public_key.as_slice())
+    .bind(&key.sealed_private_key)
+    .bind(fmt_dt(&key.created_at))
+    .bind(fmt_dt_opt(key.activated_at))
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| insert_error("oidc issuer signing key", e))?;
+    Ok(())
 }
 
 /// Every signing key of `issuer` on `conn`, ascending by generation.
@@ -198,7 +266,8 @@ async fn signing_keys(
     issuer: IssuerId,
 ) -> SidResult<Vec<IssuerSigningKey>> {
     let rows = sqlx::query(
-        "SELECT issuer_id, generation, key_id, public_key, sealed_private_key, created_at
+        "SELECT issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
+                activated_at
          FROM oidc_issuer_signing_keys WHERE issuer_id = ? ORDER BY generation",
     )
     .bind(issuer)
@@ -223,6 +292,7 @@ async fn signing_keys(
                     .map_err(|_| stored("public key is not 32 bytes"))?,
                 sealed_private_key: col(row, "sealed_private_key")?,
                 created_at: dt_col(row, "created_at")?,
+                activated_at: dt_col_opt(row, "activated_at")?,
             })
         })
         .collect()

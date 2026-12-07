@@ -995,8 +995,14 @@ CREATE TABLE IF NOT EXISTS oidc_issuer_signing_keys (
     public_key          BLOB NOT NULL CHECK (length(public_key) = 32),
     sealed_private_key  BLOB NOT NULL,
     created_at          TEXT NOT NULL,
+    -- When the key began to sign; NULL while it waits as Standby.
+    activated_at        TEXT CHECK (generation > 1 OR activated_at IS NOT NULL),
     PRIMARY KEY (issuer_id, generation)
 ) STRICT;
+
+-- At most one Standby key per issuer.
+CREATE UNIQUE INDEX IF NOT EXISTS oidc_issuer_signing_keys_one_standby
+    ON oidc_issuer_signing_keys (issuer_id) WHERE activated_at IS NULL;
 
 -- A Profile's pairwise identity at one organization (scope): the pairwise
 -- `sub` of every client of that scope, allocated on the first visit.

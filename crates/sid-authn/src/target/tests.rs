@@ -50,6 +50,7 @@ async fn fixture() -> Fixture {
         public_key: [1; 32],
         sealed_private_key: vec![1],
         created_at: now,
+        activated_at: Some(now),
     };
     storage
         .insert_oidc_issuer(&issuer, &key, ctx())
