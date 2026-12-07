@@ -3951,6 +3951,103 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
     );
 }
 
+/// A client requiring an attestation this installation cannot deliver: the
+/// local Profile holds no verified passport, so the review shows the required
+/// `passport_verified` without a value, and an approval sharing it once is
+/// refused before anything is recorded; the operation still awaits a decision
+/// and its continuation issues no code (consent-flow.md, holder consent and
+/// claim types). Bug prevented: an unsupported disclosure recorded as an
+/// approval, or a code issued for a sign-in missing a required claim.
+#[tokio::test]
+async fn an_attestation_the_installation_cannot_deliver_is_never_approved() {
+    use sid_core::models::{ClaimRequest, ClaimType};
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
+    use sid_proto::sid::v1::authn::{ConsentDecision, GetConsentRequest, SubmitConsentRequest};
+    let page = Arc::new(Some(url::Url::parse(LOGIN_URL).unwrap()));
+    let client = sid_core::models::OAuth2Client {
+        claim_requests: vec![ClaimRequest::required(
+            "passport_verified",
+            ClaimType::Attestation,
+        )],
+        ..common::test_client()
+    };
+    let browser = browser_from(signed_in().await, page, client).await;
+    let got = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let (operation, continuation) = consent_redirect(&browser, &got);
+    let service = consent_service(&browser);
+    let review = service
+        .get_consent(from_sign_in_page(
+            &browser,
+            GetConsentRequest {
+                operation_id: Some(wire(operation)),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let passport = review
+        .claims
+        .iter()
+        .find(|c| c.name == "passport_verified")
+        .expect("the required attestation in the review");
+    assert!(passport.value.is_none(), "{passport:?}");
+
+    let refused = service
+        .submit_consent(from_sign_in_page(
+            &browser,
+            SubmitConsentRequest {
+                operation_id: Some(wire(operation)),
+                revision: review.revision,
+                csrf_token: review.csrf_token.clone(),
+                decision: ConsentDecision::Approve as i32,
+                choices: choices_sharing(&review, &["passport_verified"]),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+
+    let held = browser
+        .user
+        .svc
+        .storage
+        .authorization_operation(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.status,
+        sid_core::models::AuthorizationStatus::AwaitingConsent
+    );
+    assert!(held.decision.is_none());
+    assert!(
+        browser
+            .user
+            .svc
+            .storage
+            .get_consent_by_client(browser.user.profile.id, "test-client")
+            .await
+            .unwrap()
+            .is_none(),
+        "no approval recorded"
+    );
+    let resumed = browser.get(&continuation).await;
+    let location = resumed
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    assert!(
+        !(location.starts_with(REDIRECT_URI) && location.contains("code=")),
+        "a code for a sign-in missing its required attestation: {location}"
+    );
+}
+
 /// Sign `browser`'s user in again in the same browser, as the sign-in page's
 /// ceremony does: a new session whose secret the new cookie holds.
 async fn sign_in_again(browser: &mut Browser) -> sid_core::models::Session {
