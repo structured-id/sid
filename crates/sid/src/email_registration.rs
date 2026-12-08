@@ -160,7 +160,7 @@ pub struct Opened {
 }
 
 /// The store key of a context: its secret's hash, never the secret.
-fn context_key(secret: &BrowserSecret) -> String {
+pub(crate) fn context_key(secret: &BrowserSecret) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let hash = secret.hash();
     let mut key = String::with_capacity(64);
