@@ -68,8 +68,20 @@ mod tests;
 /// change that keeps losing is contended past any useful bound.
 const CONFLICT_RETRIES: u32 = 64;
 
-/// The pause before a run again, multiplied by the round (up to 40).
+/// The pause before a run again, multiplied by the round (up to 40), plus as
+/// much again at random.
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// The pause before run `attempt` of a conflicted change: grows with the
+/// round, and a random part of the same size keeps two changes that conflict
+/// with each other from waking together and conflicting again every round.
+fn retry_pause(attempt: u32) -> std::time::Duration {
+    let base = RETRY_PAUSE * attempt.min(40);
+    let base_nanos = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
+    // Any 64 random bits; a v4 identifier carries 122.
+    let random = uuid::Uuid::new_v4().as_u64_pair().0;
+    base + std::time::Duration::from_nanos(random % base_nanos.max(1))
+}
 
 /// How long a commit of a node every change holds waits for the changes
 /// already admitted to land. Each of them is one short commit; the bound only
@@ -424,7 +436,7 @@ where
         if attempt > 0 {
             // A refusal for a claim another transaction holds clears only
             // when that one ends: give it the time, longer each round.
-            std::thread::sleep(RETRY_PAUSE * attempt.min(40));
+            std::thread::sleep(retry_pause(attempt));
         }
         let snapshot_floor = db.read_ts().as_raw();
         let id = db.begin_transaction().map_err(storage)?;
