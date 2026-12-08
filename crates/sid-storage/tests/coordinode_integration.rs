@@ -991,6 +991,12 @@ mod job_lock {
         let (a, b, _store) = two_instances().await;
         job_lock::test_concurrent_job_lock_taken_once(&a, &b).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_held_job_locks_leave_the_store_usable() {
+        let (a, _b, _store) = two_instances().await;
+        job_lock::test_held_job_locks_leave_the_store_usable(&a).await;
+    }
 }
 
 mod audit_retention {

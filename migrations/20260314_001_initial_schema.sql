@@ -432,6 +432,13 @@ CREATE TABLE ip_reputation (
     CONSTRAINT ip_reputation_pkey PRIMARY KEY (ip)
 );
 
+CREATE TABLE job_locks (
+    job bigint NOT NULL,
+    holder uuid NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT job_locks_pkey PRIMARY KEY (job)
+);
+
 CREATE TABLE key_versions (
     version integer NOT NULL,
     salt bytea NOT NULL,

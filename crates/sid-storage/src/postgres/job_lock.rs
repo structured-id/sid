@@ -1,73 +1,96 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Background job locks on PostgreSQL session advisory locks.
-//!
-//! A session lock belongs to the connection that took it, so the lock keeps
-//! that connection out of the pool for as long as it is held and unlocks on
-//! it. A lock dropped without release closes its connection, which ends the
-//! session and with it the lock; returning it to the pool would leave the
-//! job locked for every instance for the life of that connection.
+//! Background job locks on PostgreSQL: one leased `job_locks` row per held
+//! job, for every instance sharing the database. A held lock keeps no
+//! connection: a session lock would keep one out of the pool for the whole
+//! run, and as many running jobs as the pool has connections would stall
+//! every other call, the jobs' own work included.
 
 use async_trait::async_trait;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::storage::{JobLock, JobLockHolder};
 use sqlx::PgPool;
-use sqlx::pool::PoolConnection;
+use uuid::Uuid;
+
+/// How long a held lock survives a holder that vanished without releasing
+/// it, in seconds. A job runs within this time; one that takes longer may be
+/// started a second time by another instance.
+const JOB_LOCK_LEASE_SECS: f64 = 3600.0;
 
 pub(super) async fn try_job_lock(pool: &PgPool, job: i64) -> SidResult<Option<JobLock>> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|e| SidError::Storage(format!("job lock connection: {e}")))?;
-    let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(job)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| SidError::Storage(format!("job lock: {e}")))?;
-    Ok(taken.then(|| {
+    let holder = Uuid::new_v4();
+    // The database's clock decides expiry, so instances with skewed clocks
+    // agree on it. A free or expired row is taken in one statement; a row
+    // another holder still leases is left as it is and nothing returns.
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO job_locks (job, holder, expires_at)
+         VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3))
+         ON CONFLICT (job) DO UPDATE
+             SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
+             WHERE job_locks.expires_at <= clock_timestamp()
+         RETURNING holder",
+    )
+    .bind(job)
+    .bind(holder)
+    .bind(JOB_LOCK_LEASE_SECS)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| SidError::Storage(format!("job lock: {e}")))?;
+    Ok(taken.map(|holder| {
         JobLock::new(PgJobLock {
-            conn: Some(conn),
+            pool: pool.clone(),
             job,
+            holder: Some(holder),
         })
     }))
 }
 
+/// Free `job`'s lock while `holder` holds it; `false` when it does not.
+async fn release(pool: &PgPool, job: i64, holder: Uuid) -> SidResult<bool> {
+    let freed = sqlx::query("DELETE FROM job_locks WHERE job = $1 AND holder = $2")
+        .bind(job)
+        .bind(holder)
+        .execute(pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("job unlock: {e}")))?;
+    Ok(freed.rows_affected() == 1)
+}
+
 struct PgJobLock {
-    conn: Option<PoolConnection<sqlx::Postgres>>,
+    pool: PgPool,
     job: i64,
+    /// `None` once released.
+    holder: Option<Uuid>,
 }
 
 #[async_trait]
 impl JobLockHolder for PgJobLock {
     async fn release(mut self: Box<Self>) -> SidResult<()> {
-        let Some(mut conn) = self.conn.take() else {
+        let Some(holder) = self.holder.take() else {
             return Ok(());
         };
-        let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
-            .bind(self.job)
-            .fetch_one(&mut *conn)
-            .await;
-        match unlocked {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                drop(conn.detach());
-                Err(SidError::Storage(format!(
-                    "job lock {} was not held by its connection",
-                    self.job
-                )))
-            }
-            Err(e) => {
-                // The session still holds the lock: closing it frees it.
-                drop(conn.detach());
-                Err(SidError::Storage(format!("job unlock: {e}")))
-            }
+        if !release(&self.pool, self.job, holder).await? {
+            return Err(SidError::Storage(format!(
+                "job lock {} expired before release and may have run twice",
+                self.job
+            )));
         }
+        Ok(())
     }
 }
 
 impl Drop for PgJobLock {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            drop(conn.detach());
+        let Some(holder) = self.holder.take() else {
+            return;
+        };
+        // Free it now when a runtime is at hand; otherwise the lease ends it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (pool, job) = (self.pool.clone(), self.job);
+            runtime.spawn(async move {
+                if let Err(e) = release(&pool, job, holder).await {
+                    tracing::warn!(job, error = %e, "dropped job lock not freed; its lease will end it");
+                }
+            });
         }
     }
 }
