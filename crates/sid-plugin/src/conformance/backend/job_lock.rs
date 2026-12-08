@@ -72,6 +72,32 @@ pub async fn test_concurrent_job_lock_taken_once<B: StorageBackend>(a: &B, b: &B
     }
 }
 
+/// Locks held while their jobs run leave the store serving: an instance runs
+/// several locked jobs at once, each also reading and writing the store.
+/// Bug prevented: each held lock kept a connection of the store's pool, so
+/// as many held locks as the pool has connections stalled every other call
+/// of the instance, including its jobs' own work, until the pool timed out.
+pub async fn test_held_job_locks_leave_the_store_usable<B: StorageBackend>(a: &B) {
+    // More locks than any backend's default pool has connections.
+    const HELD: usize = 32;
+    let within = std::time::Duration::from_secs(10);
+    let mut held = Vec::with_capacity(HELD);
+    for n in 0..HELD {
+        let lock = tokio::time::timeout(within, a.try_job_lock(unique_job()))
+            .await
+            .unwrap_or_else(|_| panic!("job lock {n} waited for the store"))
+            .unwrap();
+        held.push(lock.expect("a free job lock was refused"));
+    }
+    tokio::time::timeout(within, a.instance_organization())
+        .await
+        .expect("held job locks stalled the store")
+        .unwrap();
+    for lock in held {
+        lock.release().await.unwrap();
+    }
+}
+
 /// Different jobs do not exclude each other.
 pub async fn test_job_locks_are_per_job<B: StorageBackend>(a: &B, b: &B) {
     let first = a.try_job_lock(unique_job()).await.unwrap();

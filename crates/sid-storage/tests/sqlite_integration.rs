@@ -856,6 +856,12 @@ async fn test_concurrent_job_lock_taken_once() {
     common::job_lock::test_concurrent_job_lock_taken_once(&a, &b).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_held_job_locks_leave_the_store_usable() {
+    let (_dir, a, _b) = two_instances().await;
+    common::job_lock::test_held_job_locks_leave_the_store_usable(&a).await;
+}
+
 /// Every mutation records its audit entry in the database's own audit chain,
 /// in its transaction: there is no configuration in which it goes unaudited.
 #[tokio::test]
