@@ -1816,6 +1816,17 @@ async fn test_the_engine_schema_applies_inside_a_host_transaction() {
             .fetch_one(&mut *conn)
             .await
             .unwrap();
+    // The history evaluator's store an installation runs in its own
+    // database: prepared with the schema, since the role an installation is
+    // opened with may create nothing.
+    let (epochs, history_record): (Option<String>, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT to_regclass('\"{committed}\".history_key_epochs')::text, \
+             to_regclass('\"{committed}\"._history_key_migrations')::text"
+        )))
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
     let path_after: String = sqlx::query_scalar("SELECT current_setting('search_path')")
         .fetch_one(&mut *conn)
         .await
@@ -1833,6 +1844,10 @@ async fn test_the_engine_schema_applies_inside_a_host_transaction() {
     assert!(
         record.is_some(),
         "no migration record in the committed schema"
+    );
+    assert!(
+        epochs.is_some() && history_record.is_some(),
+        "the history evaluator's store is missing from the committed schema"
     );
     assert_eq!(
         path_after, path_before,

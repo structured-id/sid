@@ -22,15 +22,79 @@ fn database_url() -> String {
         .unwrap_or_else(|_| "postgres://sid:sid_dev@localhost:54399/sid".into())
 }
 
-/// An installation at `issuer`, over a store of its own schema the host
-/// opened and migrated, with its data under `data`.
-async fn installation(issuer: &str, data: &std::path::Path) -> CeComponents {
+/// The role an installation's store is opened with: it may read and change
+/// the rows of its schema, and create nothing there.
+struct DataRole {
+    name: String,
+    url: String,
+}
+
+/// A schema of its own, migrated by the host as the database's owner (the
+/// engine's tables and the history evaluator's), and a role granted only its
+/// rows, as a host serving several installations opens each one's store.
+async fn prepared_schema() -> (String, DataRole) {
     let schema = format!("composed_{}", uuid::Uuid::new_v4().simple());
-    let backend =
-        sid_storage::PostgresBackend::connect(&database_url(), Some(schema.clone()), None)
+    let owner = sid_storage::PostgresBackend::connect(&database_url(), Some(schema.clone()), None)
+        .await
+        .unwrap();
+    sid_storage::migrator::run_migrations(owner.pool(), Some(&schema))
+        .await
+        .unwrap();
+    sid_storage::PgHistoryKeyStore::new(owner.pool().clone())
+        .migrate()
+        .await
+        .unwrap();
+    let name = format!("composed_role_{}", uuid::Uuid::new_v4().simple());
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    for statement in [
+        format!("CREATE ROLE \"{name}\" LOGIN NOINHERIT PASSWORD '{password}'"),
+        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{name}\""),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA \"{schema}\" TO \"{name}\""
+        ),
+        format!(
+            "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO \"{name}\""
+        ),
+        format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA \"{schema}\" TO \"{name}\""),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(owner.pool())
             .await
             .unwrap();
-    sid_storage::migrator::run_migrations(backend.pool(), Some(&schema))
+    }
+    let mut url = url::Url::parse(&database_url()).unwrap();
+    url.set_username(&name).unwrap();
+    url.set_password(Some(&password)).unwrap();
+    (
+        schema,
+        DataRole {
+            name,
+            url: url.into(),
+        },
+    )
+}
+
+/// Remove `role` and what it was granted.
+async fn drop_role(role: &DataRole) {
+    let owner = sid_storage::PostgresBackend::connect(&database_url(), None, Some(1))
+        .await
+        .unwrap();
+    for statement in [
+        format!("DROP OWNED BY \"{}\"", role.name),
+        format!("DROP ROLE \"{}\"", role.name),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(owner.pool())
+            .await
+            .unwrap();
+    }
+}
+
+/// An installation at `issuer`, over a store of its own schema the host
+/// prepared and opened through `role`, with its data under `data`.
+async fn installation(issuer: &str, data: &std::path::Path) -> (CeComponents, DataRole) {
+    let (schema, role) = prepared_schema().await;
+    let backend = sid_storage::PostgresBackend::connect(&role.url, Some(schema), None)
         .await
         .unwrap();
     let settings = HashMap::from([
@@ -38,7 +102,7 @@ async fn installation(issuer: &str, data: &std::path::Path) -> CeComponents {
         ("SID_DATA_DIR".to_owned(), data.to_str().unwrap().to_owned()),
         ("SID_NATS_URL".to_owned(), "in-process".to_owned()),
     ]);
-    sid_server::init::init_ce_with(CeHost {
+    let components = sid_server::init::init_ce_with(CeHost {
         own_tokens: OwnTokens::BrowserOnly,
         settings: Settings::of(settings),
         store: Some(HostStore::Postgres(backend)),
@@ -46,7 +110,8 @@ async fn installation(issuer: &str, data: &std::path::Path) -> CeComponents {
         ..Default::default()
     })
     .await
-    .unwrap()
+    .unwrap();
+    (components, role)
 }
 
 /// A stored active account of `c` with a stored session.
@@ -134,8 +199,11 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
         .unwrap();
     runtime.block_on(async {
         let (data_a, data_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let a = installation("https://a.sid.example.com", data_a.path()).await;
-        let b = installation("https://b.sid.example.com", data_b.path()).await;
+        // Bug prevented: composing over the host's store created the history
+        // evaluator's tables itself, which a role granted only its rows may
+        // not do, so no hosted installation could start.
+        let (a, role_a) = installation("https://a.sid.example.com", data_a.path()).await;
+        let (b, role_b) = installation("https://b.sid.example.com", data_b.path()).await;
 
         // Each runs at the issuer its settings name, with no bearer signer
         // and no key pair written for one.
@@ -258,5 +326,7 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
                 .await
                 .expect("a stopped installation keeps nothing of its store");
         }
+        drop_role(&role_a).await;
+        drop_role(&role_b).await;
     });
 }
