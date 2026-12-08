@@ -54,7 +54,24 @@ pub struct IssuerCookies {
     pub session: Option<SessionCookieUse>,
     pub entry: Option<EntryCookieUse>,
     pub registration: Option<RegistrationCookieUse>,
+    /// Whether the endpoint reads the enrollment context cookie of an
+    /// assigned account's first factor. The host that assigned the account
+    /// opens that context on its own route; no endpoint here sets it.
+    pub enrollment: bool,
 }
+
+/// The cookie a browser holds its issuer's first-factor enrollment context
+/// in, named after that issuer's session cookie `session`.
+pub fn enrollment_cookie(session: &str) -> String {
+    format!("{session}_enrollment")
+}
+
+/// The registration steps that present the enrollment context cookie: the
+/// assigned account's first password continues through them.
+pub const ENROLLMENT_CONTEXT_METHODS: &[&str] = &[
+    "/sid.v1.authn.AuthService/OpaqueZkppRegistrationStart",
+    "/sid.v1.authn.AuthService/OpaqueZkppRegistrationFinish",
+];
 
 /// The cookie a browser holds its issuer's passwordless registration
 /// context in, named after that issuer's session cookie `session`.
@@ -221,10 +238,12 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
             _ => None,
         },
     };
+    let enrollment = api_method(endpoint).is_some_and(|m| ENROLLMENT_CONTEXT_METHODS.contains(&m));
     IssuerCookies {
         session,
         entry: None,
         registration,
+        enrollment,
     }
 }
 

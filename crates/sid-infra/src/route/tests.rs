@@ -289,6 +289,31 @@ fn a_registration_gets_its_context_cookie() {
     );
 }
 
+/// The password registration steps read the enrollment context cookie an
+/// assigned account's first factor continues with, and nothing else does:
+/// no endpoint here sets it, its host opens it on its own route.
+#[test]
+fn only_the_password_registration_reads_the_enrollment_context() {
+    for method in ENROLLMENT_CONTEXT_METHODS {
+        let cookies = issuer_cookies(&format!("/api{method}"));
+        assert!(cookies.enrollment, "{method}");
+        assert_eq!(cookies.session, None, "{method}");
+        assert_eq!(cookies.registration, None, "{method}");
+    }
+    for endpoint in [
+        "/api/sid.v1.authn.AuthService/PasskeyRegistrationStart",
+        "/api/sid.v1.authn.AuthService/VerifyEmailRegistration",
+        "/api/sid.v1.authn.AuthService/OpaqueLoginFinish",
+        "/oauth2/authorize",
+    ] {
+        assert!(!issuer_cookies(endpoint).enrollment, "{endpoint}");
+    }
+    assert_eq!(
+        enrollment_cookie("__Host-sid_session-ab12"),
+        "__Host-sid_session-ab12_enrollment"
+    );
+}
+
 /// The capability's directions: what reads the session receives it, what
 /// issues or clears it may set it, and only a returning entry receives its
 /// correlation cookie while both entry endpoints may set one.

@@ -1208,6 +1208,26 @@ fn build_auth_service(
     }
 }
 
+/// The authentication service over `storage` with the CE defaults, whose
+/// host continues the first password of the accounts it assigns through
+/// `enrollments`.
+#[allow(dead_code)]
+pub fn auth_service_enrolling(
+    storage: Arc<dyn StorageBackend>,
+    enrollments: sid::first_factor::FirstFactorEnrollments,
+) -> Arc<AuthServiceImpl> {
+    let options = default_auth_options(storage.clone(), None, None, test_revocation());
+    Arc::new(
+        build_auth_service(
+            storage,
+            Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+            options,
+            true,
+        )
+        .with_first_factor_enrollments(enrollments),
+    )
+}
+
 /// The authentication service over `storage` and `cache` with the test
 /// sign-in page, under `security_policy` (the CE default when None).
 #[allow(dead_code)]
