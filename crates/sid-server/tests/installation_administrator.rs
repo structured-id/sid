@@ -41,7 +41,7 @@ async fn authz(svc: &TestServices) -> sid_server::grpc::authz_service::AuthzServ
         Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
         svc.storage.clone(),
         sid_authz::cedar::CedarService::new(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),
     )
@@ -175,7 +175,7 @@ async fn guarded(
     let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
     let access = Arc::new(Access::new(
         Arc::new(rules),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         svc.storage.clone(),
         svc.revocation_cache.clone(),

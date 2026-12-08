@@ -161,6 +161,8 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
             .unwrap();
         let own_session = c
             .jwt
+            .as_ref()
+            .expect("a CE installation issues its own session tokens")
             .issue_access_token(
                 &account.id.to_string(),
                 Some(&account.id.to_string()),
@@ -176,7 +178,7 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
         // rule's and not a broken token's.
         sid_authn::caller::authenticate_token(
             &own_session,
-            c.jwt.verifier(),
+            &c.tokens,
             c.revocation_cache.as_ref(),
         )
         .await
@@ -193,7 +195,8 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
             .find(|i| i.canonical_url == c.issuer)
             .expect("the installation has its base issuer");
         let account_api = c
-            .jwt
+            .oauth2
+            .issuance()
             .access_token_signed_by(
                 c.issuers.signer(&issuer).await.unwrap().as_ref(),
                 sid_authn::jwt::TokenAudience::Resource {
@@ -214,7 +217,7 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
             .unwrap();
         let verified = sid_authn::caller::authenticate_token(
             &account_api,
-            c.jwt.verifier(),
+            &c.tokens,
             c.revocation_cache.as_ref(),
         )
         .await

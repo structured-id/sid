@@ -5,7 +5,7 @@
 use sid::site::{Site, SiteError};
 use sid::web_settings::WebSettingsError;
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -35,22 +35,26 @@ fn refusal(e: SiteError) -> Status {
 }
 
 pub struct SiteServiceImpl {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     site: Arc<Site>,
 }
 
 impl SiteServiceImpl {
-    pub fn new(jwt: Arc<JwtService>, revocation: Arc<RevocationCache>, site: Arc<Site>) -> Self {
+    pub fn new(
+        tokens: Arc<TokenVerifier>,
+        revocation: Arc<RevocationCache>,
+        site: Arc<Site>,
+    ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             site,
         }
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
-        authenticate(req, self.jwt.verifier(), &self.revocation).await
+        authenticate(req, &self.tokens, &self.revocation).await
     }
 }
 

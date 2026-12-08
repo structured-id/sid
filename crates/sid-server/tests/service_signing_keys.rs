@@ -92,7 +92,7 @@ async fn keys() -> Keys {
     let keys = KeyServiceImpl::new(
         svc.storage.clone(),
         svc.issuers.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
     )
     .with_key_services(KeyServices {

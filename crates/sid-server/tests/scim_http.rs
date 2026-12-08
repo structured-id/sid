@@ -181,7 +181,7 @@ impl Installation {
             common::AuthOptions {
                 opaque_router: common::stored_opaque_router(storage.as_ref()).await,
                 jwt: jwt.clone(),
-                oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(jwt.clone())),
+                oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
                 webauthn: common::test_webauthn(storage.clone()),
                 revocation_cache: revocation.clone(),
                 feature_flags: flags.clone(),
@@ -204,7 +204,7 @@ impl Installation {
         );
         let project = Arc::new(ProjectServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            jwt.shared_verifier(),
             revocation.clone(),
             self.issuer.clone(),
             None,
@@ -232,7 +232,7 @@ impl Installation {
         .with_access_tokens(Arc::new(tokens));
         let provisioning = ProvisioningServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            jwt.shared_verifier(),
             revocation.clone(),
             self.issuer.clone(),
             self.directory.clone(),
@@ -242,7 +242,7 @@ impl Installation {
             Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
             storage,
             CedarService::new(),
-            jwt,
+            jwt.shared_verifier(),
             revocation,
             common::RecordingAuditLog::shared(),
         );

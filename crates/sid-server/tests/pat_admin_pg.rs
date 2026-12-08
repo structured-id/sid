@@ -169,7 +169,7 @@ async fn service(
     storage: Arc<dyn StorageBackend>,
 ) -> (PatServiceImpl, Arc<sid_authn::jwt::JwtService>) {
     let jwt = test_jwt();
-    let svc = PatServiceImpl::new(storage, jwt.clone(), common::test_revocation());
+    let svc = PatServiceImpl::new(storage, jwt.shared_verifier(), common::test_revocation());
     (svc, jwt)
 }
 

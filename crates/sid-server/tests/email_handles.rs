@@ -53,7 +53,7 @@ fn harness(storage: Arc<dyn StorageBackend>) -> Harness {
     ));
     let identity = IdentityServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        jwt.shared_verifier(),
         revocation_cache,
         FeatureFlagService::disabled(),
         cascade.clone(),

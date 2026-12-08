@@ -34,13 +34,13 @@ async fn harness(storage: Arc<dyn StorageBackend>) -> Harness {
     Harness {
         account: Arc::new(AccountServiceImpl::new(
             storage.clone(),
-            common::test_jwt(),
+            common::test_jwt().shared_verifier(),
             common::test_revocation(),
         )),
         upstream: Arc::new(UpstreamServiceImpl::new(
             storage.clone(),
             common::test_key_manager(),
-            common::test_jwt(),
+            common::test_jwt().shared_verifier(),
             common::test_revocation(),
             auth,
         )),
@@ -208,7 +208,7 @@ async fn concurrent_rotations_with_one_key_rotate_once(h: Harness) {
     let service = Arc::new(
         sid_server::grpc::machine_user_service::MachineUserServiceImpl::new(
             h.storage.clone(),
-            common::test_jwt(),
+            common::test_jwt().shared_verifier(),
             common::test_revocation(),
             common::test_org(),
         ),
@@ -257,7 +257,7 @@ async fn a_publication_answers_with_the_config_it_published(h: Harness) {
     let token = common::administrator_token(&common::test_jwt(), h.storage.as_ref()).await;
     let branding = sid_server::grpc::branding_service::BrandingServiceImpl::new(
         h.storage.clone(),
-        common::test_jwt(),
+        common::test_jwt().shared_verifier(),
         common::test_revocation(),
     );
     let draft = branding

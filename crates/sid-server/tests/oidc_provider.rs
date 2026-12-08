@@ -636,6 +636,7 @@ impl SignedIn {
         let binding = jkt.map(sid_core::models::dpop::DPopBinding::new);
         self.svc
             .jwt
+            .issuance()
             .access_token_signed_by(
                 signer.as_ref(),
                 sid_authn::jwt::TokenAudience::Resource {
@@ -5295,6 +5296,7 @@ impl Browser {
         let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
         let id_token = svc
             .jwt
+            .issuance()
             .id_token_signed_by(
                 signer.as_ref(),
                 &self.user.profile.id.to_string(),

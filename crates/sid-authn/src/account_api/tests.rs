@@ -177,6 +177,62 @@ async fn an_issuer_at_the_root_origin_keeps_its_session_tokens() {
     ));
 }
 
+/// A host that issues no session tokens of its own accepts the account API's
+/// tokens and refuses any session token, even one signed for its issuer.
+/// Bug prevented: a browser-only installation that still held a session key
+/// would accept bearer tokens it never issued through its own sign-in.
+#[tokio::test]
+async fn a_host_without_session_tokens_accepts_only_account_api_tokens() {
+    let (issuers, issuer, storage) = crate::test_support::installation().await;
+    let issuers = Arc::new(issuers);
+    let only = crate::jwt::TokenVerifier::account_api_only(
+        issuer.canonical_url.clone(),
+        Arc::new(verifier(&issuers, &issuer, &storage).await),
+    );
+    let profile = local_profile(storage.as_ref()).await;
+
+    let sid = session_of(storage.as_ref(), profile).await;
+    let account_api = token(
+        &issuers,
+        &issuer,
+        &profile.to_string(),
+        &sid,
+        ACCOUNT_API_KIND,
+    )
+    .await;
+    assert!(matches!(
+        only.verify(&account_api).await,
+        Ok(crate::jwt::VerifiedAccess::AccountApi(_))
+    ));
+
+    let (private, public) = crate::jwt::generate_signing_key_pem().unwrap();
+    let jwt = crate::jwt::JwtService::new(
+        private.as_bytes(),
+        public.as_bytes(),
+        issuer.canonical_url.clone(),
+    )
+    .unwrap();
+    let session = sid_core::models::Session::new(
+        profile,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    let own = jwt
+        .issue_access_token(
+            &profile.to_string(),
+            Some(&profile.to_string()),
+            &[],
+            &session,
+            &["openid".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(only.verify(&own).await.is_err());
+    assert!(only.validate_access_token(&own).is_err());
+    assert!(only.validate_pending_access_token(&own).is_err());
+}
+
 /// The account API admits only what its issuer stated to be an account API
 /// credential: a token signed by the right key for the right resource but
 /// stating no kind, a delegated or a client kind is refused, so another

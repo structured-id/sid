@@ -158,6 +158,7 @@ async fn user_token(svc: &TestServices, profile: &Profile, indicator: &str) -> S
         .unwrap();
     let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
     svc.jwt
+        .issuance()
         .access_token_signed_by(
             signer.as_ref(),
             sid_authn::jwt::TokenAudience::Resource {

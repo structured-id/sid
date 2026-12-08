@@ -31,7 +31,7 @@ async fn served(svc: &TestServices, projection: Arc<MaintenanceProjection>) -> C
     let access = Arc::new(
         Access::new(
             Arc::new(rules),
-            svc.jwt.clone(),
+            svc.jwt.shared_verifier(),
             svc.revocation_cache.clone(),
             svc.storage.clone(),
             svc.revocation_cache.clone(),
@@ -202,7 +202,7 @@ async fn a_service_without_purposes_is_not_served() {
     let access = Arc::new(
         Access::new(
             Arc::new(rules),
-            svc.jwt.clone(),
+            svc.jwt.shared_verifier(),
             svc.revocation_cache.clone(),
             svc.storage.clone(),
             svc.revocation_cache.clone(),

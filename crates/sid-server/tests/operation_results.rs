@@ -1403,7 +1403,7 @@ async fn test_email_settings_retry_keeps_a_later_change() {
     let svc = TestServices::new(MockStorage::new());
     let realm = sid_server::grpc::realm_service::RealmServiceImpl::new(
         svc.storage.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         common::test_key_manager(),
         common::test_web_settings(svc.storage.clone()),

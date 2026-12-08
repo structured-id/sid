@@ -6,7 +6,7 @@
 
 use sid::authorization::{Authorization, InstallationAdministrator};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authz::cedar::CedarService;
 use sid_infra::authn::caller::authenticate;
@@ -26,19 +26,19 @@ use super::authz_service::refusal;
 
 pub struct GovernanceServiceImpl {
     authorization: Authorization,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
 }
 
 impl GovernanceServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             authorization: Authorization::new(storage, CedarService::new()),
-            jwt,
+            tokens,
             revocation,
         }
     }
@@ -46,7 +46,7 @@ impl GovernanceServiceImpl {
     /// Authenticate the caller of `request`.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation).await
+        authenticate(request, &self.tokens, &self.revocation).await
     }
 
     /// Authenticate the caller as the installation's administrator.

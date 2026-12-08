@@ -37,7 +37,7 @@ async fn harness() -> Harness {
         Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
         storage.clone(),
         CedarService::new(),
-        jwt,
+        jwt.shared_verifier(),
         Arc::new(RevocationCache::new(
             std::time::Duration::from_secs(900),
             Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),

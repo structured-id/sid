@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Application state shared across all request handlers.
 
-use sid_authn::jwt::{AccessTokenClaims, JwtService};
+use sid_authn::jwt::{AccessTokenClaims, TokenVerifier};
 use sid_authn::oauth2::OAuth2Server;
 use sid_authn::opaque::OpaqueRouter;
 use sid_authn::opaque_zkpp::ZkppOpaqueServer;
@@ -18,7 +18,8 @@ pub struct AppState {
     pub storage: Arc<dyn StorageBackend>,
     pub oauth2: Arc<OAuth2Server>,
     pub webauthn: Arc<WebAuthnServer>,
-    pub jwt: Arc<JwtService>,
+    /// What access tokens are verified with.
+    pub tokens: Arc<TokenVerifier>,
     pub opaque_router: Arc<OpaqueRouter>,
     /// OPAQUE-ZKPP server (Pallas + Halo2 ZK proof verification).
     /// Starts as None during async keygen, hot-swapped to Some when ready.
@@ -40,7 +41,7 @@ impl AppState {
     ///
     /// Returns claims if valid and not revoked.
     pub async fn validate_access_token(&self, token: &str) -> SidResult<AccessTokenClaims> {
-        let claims = self.jwt.validate_access_token(token)?;
+        let claims = self.tokens.validate_access_token(token)?;
         let revoked = self
             .revocation_cache
             .is_revoked(&claims.jti, &claims.sid)

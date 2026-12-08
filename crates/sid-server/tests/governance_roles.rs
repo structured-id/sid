@@ -58,7 +58,11 @@ async fn setup() -> Setup {
         .unwrap();
     common::assign_administrator(storage.as_ref(), admin.id).await;
     Setup {
-        svc: GovernanceServiceImpl::new(storage.clone(), test_jwt(), test_revocation()),
+        svc: GovernanceServiceImpl::new(
+            storage.clone(),
+            test_jwt().shared_verifier(),
+            test_revocation(),
+        ),
         storage,
         admin_token: issue_admin_token(&test_jwt(), admin.id),
         user_token: issue_token(&test_jwt(), &user, &["openid".to_string()]),

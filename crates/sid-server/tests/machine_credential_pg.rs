@@ -55,7 +55,7 @@ async fn test_concurrent_attempts_at_the_limit_add_one_credential() {
     let jwt = test_jwt();
     let svc = MachineUserServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        jwt.shared_verifier(),
         common::test_revocation(),
         common::test_org(),
     );

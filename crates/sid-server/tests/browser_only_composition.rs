@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Installations a host composes in one process from the settings, store and
+//! cache it gives each of them. Composed to end their sign-ins in browser
+//! sessions only, they hold no bearer key pair, accept no session token and
+//! offer no token exchange, while their services still accept their own
+//! account API's tokens and refuse a neighbour's. The installations read
+//! nothing of their own from the process environment.
+#![cfg(feature = "storage-pg")]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sid_core::models::{AuditEntry, Profile, ProfileStatus, Session};
+use sid_proto::sid::v1::OAuth2TokenRequest;
+use sid_proto::sid::v1::auth_service_server::AuthService;
+use sid_server::init::{CeComponents, CeHost, HostStore, OwnTokens, Settings};
+use tonic::Request;
+use tonic::codegen::http;
+
+fn database_url() -> String {
+    std::env::var("SID_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://sid:sid_dev@localhost:54399/sid".into())
+}
+
+/// An installation at `issuer`, over a store of its own schema the host
+/// opened and migrated, with its data under `data`.
+async fn installation(issuer: &str, data: &std::path::Path) -> CeComponents {
+    let schema = format!("composed_{}", uuid::Uuid::new_v4().simple());
+    let backend =
+        sid_storage::PostgresBackend::connect(&database_url(), Some(schema.clone()), None)
+            .await
+            .unwrap();
+    sid_storage::migrator::run_migrations(backend.pool(), Some(&schema))
+        .await
+        .unwrap();
+    let settings = HashMap::from([
+        ("SID_ISSUER".to_owned(), issuer.to_owned()),
+        ("SID_DATA_DIR".to_owned(), data.to_str().unwrap().to_owned()),
+        ("SID_NATS_URL".to_owned(), "in-process".to_owned()),
+    ]);
+    sid_server::init::init_ce_with(CeHost {
+        own_tokens: OwnTokens::BrowserOnly,
+        settings: Settings::of(settings),
+        store: Some(HostStore::Postgres(backend)),
+        cache: Some(Arc::new(sid_plugin::cache::InMemoryCacheBackend::new())),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+/// A stored active account of `c` with a stored session.
+async fn account(c: &CeComponents) -> (Profile, Session) {
+    let mut account = Profile::new(Some("browser-only"));
+    account.status = ProfileStatus::Active;
+    c.storage
+        .create_profile(&account, AuditEntry::system("test", "account").into())
+        .await
+        .unwrap();
+    let session = Session::new(
+        account.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    c.storage
+        .create_session(&session, AuditEntry::system("test", "session").into())
+        .await
+        .unwrap();
+    (account, session)
+}
+
+/// The base issuer record of `c`.
+async fn base_issuer(c: &CeComponents) -> sid_core::models::OidcIssuer {
+    c.storage
+        .list_oidc_issuers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.canonical_url == c.issuer)
+        .expect("the installation has its base issuer")
+}
+
+/// The account API's token for `account` in `session`, as `c`'s issuer signs
+/// it for the account's own pages.
+async fn account_api_token(c: &CeComponents, account: &Profile, session: &Session) -> String {
+    let issuer = base_issuer(c).await;
+    c.oauth2
+        .issuance()
+        .access_token_signed_by(
+            c.issuers.signer(&issuer).await.unwrap().as_ref(),
+            sid_authn::jwt::TokenAudience::Resource {
+                indicator: sid_authn::system_integration::account_api_indicator(&c.issuer)
+                    .unwrap()
+                    .as_str(),
+                client_id: "account-pages",
+                grant: sid_authn::jwt::UserGrant::AccountApi,
+            },
+            &account.id.to_string(),
+            None,
+            &account.roles,
+            session,
+            &["openid".to_string()],
+            None,
+            None,
+        )
+        .unwrap()
+}
+
+/// Bug prevented: a host that serves several installations from one process
+/// kept a key pair per installation and accepted bearer tokens signed with
+/// it, or read an installation's settings from the process, so one
+/// installation's token or configuration could act at its neighbour.
+#[test]
+fn composed_installations_keep_their_own_settings_and_tokens() {
+    // Installation settings the process holds but no installation was given:
+    // each refuses to start where it is read, so an installation reading
+    // them from the process instead of its own settings fails to compose.
+    for (name, value) in [
+        ("SID_ZKPP_ENABLED", "maybe"),
+        ("SID_ZKPP_SKIP_PROOF", "maybe"),
+        ("SID_CAPTCHA_PROVIDER", "unknown"),
+        ("SID_ISSUER", "not a url"),
+    ] {
+        // SAFETY: the test's only thread so far; the runtime starts below.
+        unsafe { std::env::set_var(name, value) };
+    }
+    sid_crypto::tls::aws_lc::provider()
+        .install_default()
+        .expect("no TLS provider is installed yet");
+    sid_crypto::jwt::install_jwt_provider().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (data_a, data_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = installation("https://a.sid.example.com", data_a.path()).await;
+        let b = installation("https://b.sid.example.com", data_b.path()).await;
+
+        // Each runs at the issuer its settings name, with no bearer signer
+        // and no key pair written for one.
+        assert_eq!(a.issuer, "https://a.sid.example.com");
+        assert_eq!(b.issuer, "https://b.sid.example.com");
+        for (c, data) in [(&a, &data_a), (&b, &data_b)] {
+            assert!(c.jwt.is_none());
+            assert!(!data.path().join("jwt_private.pem").exists());
+            assert!(!data.path().join("jwt_public.pem").exists());
+        }
+
+        let (account, session) = account(&a).await;
+
+        // A session token signed for A's issuer by any key is refused.
+        let (private, public) = sid_authn::jwt::generate_signing_key_pem().unwrap();
+        let foreign = sid_authn::jwt::JwtService::new(
+            private.as_bytes(),
+            public.as_bytes(),
+            a.issuer.clone(),
+        )
+        .unwrap()
+        .issue_access_token(
+            &account.id.to_string(),
+            Some(&account.id.to_string()),
+            &account.roles,
+            &session,
+            &["openid".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            sid_authn::caller::authenticate_token(&foreign, &a.tokens, a.revocation_cache.as_ref())
+                .await
+                .is_err()
+        );
+
+        // A's account API token authenticates its caller at A, and is
+        // refused at its neighbour B.
+        let token = account_api_token(&a, &account, &session).await;
+        let verified =
+            sid_authn::caller::authenticate_token(&token, &a.tokens, a.revocation_cache.as_ref())
+                .await
+                .expect("the installation accepts its account API token");
+        assert_eq!(verified.source, sid_authn::caller::TokenSource::AccountApi);
+        assert!(
+            sid_authn::caller::authenticate_token(&token, &b.tokens, b.revocation_cache.as_ref())
+                .await
+                .is_err(),
+            "a neighbour's account API token is refused"
+        );
+
+        // The exchange of an own bearer token is not offered: answered as
+        // any grant the server does not support (RFC 6749 §5.2), before any
+        // client is authenticated.
+        let err = a
+            .auth_svc
+            .o_auth2_token(Request::new(OAuth2TokenRequest {
+                grant_type: "urn:ietf:params:oauth:grant-type:token-exchange".to_string(),
+                client_id: Some("mu_unknown".to_string()),
+                client_secret: Some("not-a-secret".to_string()),
+                subject_token: Some(token),
+                subject_token_type: Some(
+                    "urn:ietf:params:oauth:token-type:access_token".to_string(),
+                ),
+                issuer_handle: base_issuer(&a).await.handle.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        let oauth_error = tonic_types::StatusExt::get_details_error_info(&err)
+            .and_then(|info| info.metadata.get("oauthError").cloned());
+        assert_eq!(
+            oauth_error.as_deref(),
+            Some("unsupported_grant_type"),
+            "{err:?}"
+        );
+
+        // Assembled with no listener, each serves a request a host hands its
+        // HTTP form, as itself; stopped, it leaves nothing of it running.
+        for (c, issuer) in [
+            (a, "https://a.sid.example.com"),
+            (b, "https://b.sid.example.com"),
+        ] {
+            let store = Arc::downgrade(&c.storage);
+            let services = sid_server::serve::CeServices::new(&c, Default::default())
+                .await
+                .unwrap();
+            let hosted = sid_server::serve::assemble_hosted(
+                c,
+                services,
+                Some(sid_infra::http::listening_on("127.0.0.1:0")),
+            )
+            .unwrap();
+            let response = tower::ServiceExt::oneshot(
+                hosted.http.clone().expect("an HTTP form was configured"),
+                http::Request::get("/.well-known/openid-configuration")
+                    .body(tonic::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let body = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let discovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(discovery["issuer"], issuer, "{discovery}");
+            hosted.stop().await.unwrap();
+            // Bug prevented: a background task the stop did not end kept the
+            // installation's store, so a host composing and removing
+            // installations accumulated their tasks and connection pools.
+            let released = async {
+                while store.upgrade().is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), released)
+                .await
+                .expect("a stopped installation keeps nothing of its store");
+        }
+    });
+}

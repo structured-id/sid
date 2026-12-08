@@ -4,7 +4,7 @@
 
 use sid::enrollment::{Enrollment, EnrollmentError, Inviter};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::ResourceTokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::service_auth::{AuthenticatedService, ServiceCaller};
@@ -56,7 +56,7 @@ fn denied() -> Status {
 
 pub struct EnrollmentServiceImpl {
     storage: Arc<dyn StorageBackend>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     enrollment: Enrollment,
     /// Services admitted to the invite RPCs; none: administrators only.
@@ -66,13 +66,13 @@ pub struct EnrollmentServiceImpl {
 impl EnrollmentServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             enrollment: Enrollment::new(storage.clone()),
             storage,
-            jwt,
+            tokens,
             revocation,
             invite_services: None,
         }
@@ -98,7 +98,7 @@ impl EnrollmentServiceImpl {
     }
 
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation).await
+        authenticate(request, &self.tokens, &self.revocation).await
     }
 
     /// Who may perform invite `action` on `request`: a service with its own

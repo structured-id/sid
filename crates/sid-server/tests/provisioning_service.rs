@@ -50,7 +50,7 @@ async fn fixture() -> Fixture {
     let engine = Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone()));
     let provisioning = ProvisioningServiceImpl::new(
         svc.storage.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         svc.issuer.clone(),
         directory.clone(),
@@ -67,7 +67,7 @@ async fn fixture() -> Fixture {
         engine.clone(),
         svc.storage.clone(),
         CedarService::new(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),
     );

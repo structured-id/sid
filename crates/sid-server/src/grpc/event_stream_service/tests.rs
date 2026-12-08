@@ -1,4 +1,5 @@
 use super::*;
+use sid_authn::jwt::JwtService;
 use sid_core::models::event::event_types;
 use sid_core::models::{Profile, Session};
 use sid_plugin::event_bus::InProcessEventBus;
@@ -18,7 +19,7 @@ fn test_jwt() -> Arc<JwtService> {
 fn service(bus: Arc<dyn EventBus>) -> EventStreamServiceImpl {
     EventStreamServiceImpl::new(
         bus,
-        test_jwt(),
+        test_jwt().shared_verifier(),
         Arc::new(RevocationCache::new(
             std::time::Duration::from_secs(900),
             Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),

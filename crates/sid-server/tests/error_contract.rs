@@ -94,6 +94,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .await
         .expect("SCIM resource");
     let scim_issuer = issuer.clone();
+    let tokens = jwt.shared_verifier();
     let mut services = sid_serve::Services::new();
     services
         .add(IdentityServiceServer::from_arc(identity))
@@ -118,7 +119,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
             Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
             storage.clone(),
             CedarService::new(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             common::RecordingAuditLog::shared(),
         )))
@@ -128,7 +129,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(BrandingServiceServer::new(
             sid_server::grpc::branding_service::BrandingServiceImpl::new(
                 storage.clone(),
-                jwt.clone(),
+                tokens.clone(),
                 revocation_cache.clone(),
             ),
         ))
@@ -140,7 +141,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(EnrollmentServiceServer::new(
             sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
                 storage.clone(),
-                jwt.clone(),
+                tokens.clone(),
                 revocation_cache.clone(),
             ),
         ))
@@ -150,7 +151,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(GovernanceServiceServer::new(
             sid_server::grpc::governance_service::GovernanceServiceImpl::new(
                 storage.clone(),
-                jwt.clone(),
+                tokens.clone(),
                 revocation_cache.clone(),
             ),
         ))
@@ -158,7 +159,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(EventStreamServiceServer::new(
             sid_server::grpc::event_stream_service::EventStreamServiceImpl::new(
                 event_bus,
-                jwt.clone(),
+                tokens.clone(),
                 revocation_cache.clone(),
             ),
         ))
@@ -175,7 +176,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(ProvisioningServiceServer::new(
             sid_server::grpc::provisioning_service::ProvisioningServiceImpl::new(
                 storage.clone(),
-                jwt.clone(),
+                tokens.clone(),
                 revocation_cache.clone(),
                 scim_issuer,
                 scim_resource,
@@ -203,7 +204,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(RealmServiceServer::new(
             sid_server::grpc::realm_service::RealmServiceImpl::new(
                 storage.clone(),
-                jwt,
+                tokens,
                 revocation_cache,
                 test_key_manager(),
                 common::test_web_settings(storage),

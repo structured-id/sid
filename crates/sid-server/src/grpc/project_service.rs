@@ -9,7 +9,7 @@
 use secrecy::ExposeSecret;
 use sid::projects::{Issued, ProjectError, Projects, RegistrationCheck};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::{authenticate, bearer_token};
 use sid_infra::authn::operation::context;
@@ -26,14 +26,14 @@ use tonic::{Request, Response, Status};
 
 pub struct ProjectServiceImpl {
     projects: Projects,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
 }
 
 impl ProjectServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         issuer: sid_core::models::OidcIssuer,
         sites: Option<sid::projects::SiteRegistrar>,
@@ -44,7 +44,7 @@ impl ProjectServiceImpl {
                 Some(sites) => projects.with_site_registrar(sites),
                 None => projects,
             },
-            jwt,
+            tokens,
             revocation,
         }
     }
@@ -54,7 +54,7 @@ impl ProjectServiceImpl {
     /// first; each operation checks it again for every other entry point.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
+        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
         caller.require_admin().or_status()?;
         Ok(caller)
     }

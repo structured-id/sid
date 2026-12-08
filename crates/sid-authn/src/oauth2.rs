@@ -22,17 +22,18 @@ use sid_core::{
     },
 };
 use std::fmt;
-use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::issuer::IssuerSigner;
-use crate::jwt::JwtService;
+use crate::jwt::TokenIssuance;
 
 /// OAuth2 server handling authorization, token exchange, and token management.
+/// Its tokens are signed by the registered issuer each grant names; it holds
+/// no key of its own.
 pub struct OAuth2Server {
-    jwt: Arc<JwtService>,
+    issuance: TokenIssuance,
     auth_code_ttl: SignedDuration,
     refresh_token_ttl: SignedDuration,
 }
@@ -297,12 +298,17 @@ impl OAuth2Server {
     ///
     /// Default TTLs: auth_code = 5 min, refresh_token = 30 days.
     /// Use `with_refresh_token_ttl` to override.
-    pub fn new(jwt: Arc<JwtService>) -> Self {
+    pub fn new(issuance: TokenIssuance) -> Self {
         Self {
-            jwt,
+            issuance,
             auth_code_ttl: SignedDuration::from_mins(5),
             refresh_token_ttl: SignedDuration::from_hours(30 * 24),
         }
+    }
+
+    /// How this server's tokens are issued: lifetimes and claims.
+    pub fn issuance(&self) -> &TokenIssuance {
+        &self.issuance
     }
 
     /// Set refresh token TTL (default: 30 days, range: 7-30 days per architecture spec).
@@ -577,7 +583,7 @@ impl OAuth2Server {
         custom_claims: Option<&crate::claim_mapping::AddedClaims>,
         id_token: Option<IdTokenSource<'_>>,
     ) -> SidResult<(TokenResponse, RefreshToken<O>)> {
-        let access_token = self.jwt.access_token_signed_by(
+        let access_token = self.issuance.access_token_signed_by(
             issuer,
             crate::jwt::TokenAudience::Resource {
                 indicator: target.audience().as_str(),
@@ -597,7 +603,7 @@ impl OAuth2Server {
         let id_token = if scopes.iter().any(|s| s == "openid") {
             let source = id_token
                 .ok_or_else(|| sid_core::Error::Internal("an ID token needs its account".into()))?;
-            Some(self.jwt.id_token_signed_by(
+            Some(self.issuance.id_token_signed_by(
                 issuer,
                 sub,
                 session,
@@ -645,7 +651,7 @@ impl OAuth2Server {
                 "Bearer"
             }
             .to_string(),
-            expires_in: self.jwt.access_token_ttl_secs(),
+            expires_in: self.issuance.access_token_ttl_secs(),
             refresh_token: Some(raw_refresh),
             id_token,
             // RFC 6749 §5.1: the scope of the access token.

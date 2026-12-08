@@ -72,7 +72,7 @@ fn service(
     UpstreamServiceImpl::new(
         storage,
         common::test_key_manager(),
-        common::test_jwt(),
+        common::test_jwt().shared_verifier(),
         common::test_revocation(),
         auth,
     )

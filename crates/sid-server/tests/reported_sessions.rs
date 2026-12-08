@@ -138,7 +138,7 @@ async fn world() -> World {
     ));
     let identity = IdentityServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        jwt.shared_verifier(),
         revocation,
         FeatureFlagService::disabled(),
         cascade.clone(),

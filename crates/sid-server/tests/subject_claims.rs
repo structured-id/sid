@@ -122,7 +122,7 @@ async fn a_moved_sign_in_address_keeps_the_applications_account() {
 
     let realm = sid_server::grpc::realm_service::RealmServiceImpl::new(
         svc.mock_storage.clone(),
-        common::test_jwt(),
+        common::test_jwt().shared_verifier(),
         common::test_revocation(),
         common::test_key_manager(),
         common::test_web_settings(svc.mock_storage.clone()),

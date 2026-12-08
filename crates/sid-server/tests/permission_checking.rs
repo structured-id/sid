@@ -47,7 +47,7 @@ fn authz_recording(svc: &TestServices, audit: Arc<common::RecordingAuditLog>) ->
         Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
         svc.storage.clone(),
         CedarService::new(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         audit,
     )
@@ -457,6 +457,7 @@ impl Asking {
         let token = self
             .svc
             .jwt
+            .issuance()
             .access_token_signed_by(
                 signer.as_ref(),
                 sid_authn::jwt::TokenAudience::Resource {

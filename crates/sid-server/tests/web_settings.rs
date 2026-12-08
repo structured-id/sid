@@ -25,7 +25,7 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
     let storage = Arc::new(MockStorage::new());
     let svc = RealmServiceImpl::new(
         storage.clone(),
-        test_jwt(),
+        test_jwt().shared_verifier(),
         test_revocation(),
         test_key_manager(),
         common::test_web_settings(storage.clone()),
@@ -310,7 +310,7 @@ async fn the_settings_snapshot_follows_changes() {
     let web = common::test_web_settings(storage.clone());
     let svc = RealmServiceImpl::new(
         storage.clone(),
-        test_jwt(),
+        test_jwt().shared_verifier(),
         test_revocation(),
         test_key_manager(),
         web.clone(),
@@ -375,7 +375,7 @@ async fn cors_admits_the_console_on_a_sibling_host() {
     let web = common::test_web_settings(storage.clone());
     let svc = RealmServiceImpl::new(
         storage.clone(),
-        test_jwt(),
+        test_jwt().shared_verifier(),
         test_revocation(),
         test_key_manager(),
         web.clone(),

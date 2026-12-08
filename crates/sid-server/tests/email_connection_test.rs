@@ -27,7 +27,7 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
     let storage = Arc::new(MockStorage::new());
     let svc = RealmServiceImpl::new(
         storage.clone(),
-        test_jwt(),
+        test_jwt().shared_verifier(),
         test_revocation(),
         test_key_manager(),
         common::test_web_settings(storage.clone()),

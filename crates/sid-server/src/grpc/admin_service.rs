@@ -5,7 +5,7 @@
 
 use sid::admin::{Admin, AdminError};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_infra::authn::caller::authenticate;
@@ -54,7 +54,7 @@ fn refusal(e: AdminError) -> Status {
 }
 
 pub struct AdminServiceImpl {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     admin: Admin,
     /// The registration ceremonies the installation claim starts.
@@ -66,13 +66,13 @@ impl AdminServiceImpl {
     /// signed-in caller presents starts one of them and is finished there.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         cascade: Arc<RevocationCascadeService>,
         ceremonies: Arc<super::auth_service::AuthServiceImpl>,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             admin: Admin::new(storage, cascade),
             ceremonies,
@@ -80,7 +80,7 @@ impl AdminServiceImpl {
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
-        authenticate(req, self.jwt.verifier(), &self.revocation).await
+        authenticate(req, &self.tokens, &self.revocation).await
     }
 
     /// The authenticated administrator: checked before the operation

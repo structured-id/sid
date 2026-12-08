@@ -358,9 +358,16 @@ impl OAuth {
                 self.client_credentials(req, &client()?, client_ip, proof, proof_target)
                     .await
             }
-            "urn:ietf:params:oauth:grant-type:token-exchange" => {
-                self.token_exchange(req, &client()?, client_ip).await
-            }
+            "urn:ietf:params:oauth:grant-type:token-exchange" => match self.jwt.as_deref() {
+                Some(jwt) => self.token_exchange(jwt, req, &client()?, client_ip).await,
+                // The exchange takes and issues the installation's own bearer
+                // token: a host that issues none does not offer the grant
+                // (RFC 6749 §5.2).
+                None => Err(OAuthError::token(
+                    TokenError::UnsupportedGrantType,
+                    "unsupported grant_type",
+                )),
+            },
             DEVICE_CODE_GRANT => self.device_code(req, &client()?, proof, proof_target).await,
             _ => Err(OAuthError::token(
                 TokenError::UnsupportedGrantType,
@@ -387,8 +394,8 @@ impl OAuth {
             .await?;
         let signer = self.issuer_signer(issuer).await?;
         let client_id = actor.client_id;
-        let access_token = self
-            .jwt
+        let issuance = self.oauth2.issuance();
+        let access_token = issuance
             .client_access_token_signed_by(
                 signer.as_ref(),
                 &sid_authn::jwt::ClientGrant {
@@ -412,7 +419,7 @@ impl OAuth {
         };
         info!("Issued client_credentials token for {}", client_id);
         // RFC 6749 §5.1: the lifetime the token actually has.
-        let lifetime = self.jwt.access_token_ttl_secs();
+        let lifetime = issuance.access_token_ttl_secs();
         let expires_in = actor
             .max_lifetime
             .map_or(lifetime, |cap| cap.as_secs().min(lifetime));
@@ -634,8 +641,8 @@ impl OAuth {
             ));
         }
         let signer = self.issuer_signer(&issuer).await?;
-        let access_token = self
-            .jwt
+        let issuance = self.oauth2.issuance();
+        let access_token = issuance
             .client_access_token_signed_by(
                 signer.as_ref(),
                 &sid_authn::jwt::ClientGrant {
@@ -653,7 +660,7 @@ impl OAuth {
         Ok(Some(OAuth2TokenResponse {
             access_token,
             token_type: "Bearer".to_string(),
-            expires_in: self.jwt.access_token_ttl_secs(),
+            expires_in: issuance.access_token_ttl_secs(),
             refresh_token: None,
             id_token: None,
             scope: Some(scopes.join(" ")),
@@ -899,6 +906,7 @@ impl OAuth {
     /// short-lived impersonation token with an `act` claim.
     async fn token_exchange(
         &self,
+        jwt: &sid_authn::jwt::JwtService,
         req: &OAuth2TokenRequest,
         auth: &ClientAuthentication,
         client_ip: Option<std::net::IpAddr>,
@@ -957,7 +965,7 @@ impl OAuth {
         let invalid_subject =
             || OAuthError::token(TokenError::InvalidRequest, "invalid subject_token");
         let target_claims =
-            sid_authn::caller::verify_token(subject_token, self.jwt.verifier(), &self.revocation)
+            sid_authn::caller::verify_token(subject_token, jwt.verifier(), &self.revocation)
                 .await
                 .map_err(|e| match e {
                     unavailable @ sid_authn::caller::CallerError::Unavailable { .. } => {
@@ -1039,8 +1047,7 @@ impl OAuth {
             )
             .await?;
         // sub = target, act.sub = machine user.
-        let access_token = self
-            .jwt
+        let access_token = jwt
             .issue_impersonation_token(&target_profile_id, &session, &mu.client_id, &scopes)
             .map_err(|e| internal("issue impersonation token", e))?;
         Ok(OAuth2TokenResponse {

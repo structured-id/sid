@@ -10,7 +10,7 @@
 use sid::upstream::{Upstream, UpstreamError};
 use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::upstream::oidc::OidcProviderClient;
 use sid_core::models::{AuditEntry, Profile, UpstreamIdentity, UpstreamLogin};
@@ -80,7 +80,7 @@ pub struct UpstreamServiceImpl {
     storage: Arc<dyn StorageBackend>,
     providers: Upstream,
     auth_state: ChallengeStore<UpstreamAuthState>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     /// Admits and completes a verified upstream sign-in as this authority
     /// admits and completes every sign-in: its enrollment policy, sign-in
@@ -95,12 +95,12 @@ impl UpstreamServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         key_manager: Arc<dyn KeyManager>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         auth: Arc<AuthServiceImpl>,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             auth_state: ChallengeStore::new(
                 storage.clone(),
@@ -115,7 +115,7 @@ impl UpstreamServiceImpl {
     }
 
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation).await
+        authenticate(request, &self.tokens, &self.revocation).await
     }
 
     /// The authenticated administrator: checked before the operation

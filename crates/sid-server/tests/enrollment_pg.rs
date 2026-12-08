@@ -56,7 +56,7 @@ async fn setup_named(
     let bearer = common::issue_token(&jwt, &profile, &["openid".to_string()]);
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         storage,
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
     (svc, bearer, username)

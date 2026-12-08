@@ -752,7 +752,7 @@ impl SecondFactors {
         // back the same way, whoever it is (a native client or a BFF).
         Ok(SignedIn {
             session_id,
-            expires_in: jwt.access_token_ttl_secs(),
+            expires_in: jwt.issuance().access_token_ttl_secs(),
             delivery: Delivery::bearer(access_token.into()),
         })
     }

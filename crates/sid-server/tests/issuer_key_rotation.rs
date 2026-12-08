@@ -48,7 +48,7 @@ fn keys_of(svc: &TestServices) -> KeyServiceImpl {
     KeyServiceImpl::new(
         svc.storage.clone(),
         svc.issuers.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
     )
 }

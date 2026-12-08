@@ -7,7 +7,7 @@
 //! stream serves administrators only.
 
 use dashmap::DashMap;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::ProfileId;
 use sid_core::models::event::{Event, EventFilter};
@@ -40,7 +40,7 @@ const MAX_REPLAY_EVENTS: usize = 10_000;
 
 pub struct EventStreamServiceImpl {
     event_bus: Arc<dyn EventBus>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     streams: Arc<Semaphore>,
     per_caller: Arc<DashMap<ProfileId, usize>>,
@@ -65,12 +65,12 @@ impl Drop for StreamSlot {
 impl EventStreamServiceImpl {
     pub fn new(
         event_bus: Arc<dyn EventBus>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             event_bus,
-            jwt,
+            tokens,
             revocation,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             per_caller: Arc::new(DashMap::new()),
@@ -80,7 +80,7 @@ impl EventStreamServiceImpl {
     /// Authenticate an administrator and reserve a stream for them.
     #[allow(clippy::result_large_err)]
     async fn open_stream<T>(&self, request: &Request<T>) -> Result<StreamSlot, Status> {
-        let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
+        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
         caller.require_admin().or_status()?;
         let permit = self
             .streams

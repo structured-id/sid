@@ -138,7 +138,6 @@ mod verify {
 
     use super::*;
     use crate::client_assertion::AssertionJtiLog;
-    use crate::jwt::JwtService;
     use crate::oauth2::OAuth2Server;
     use jiff::Timestamp;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -150,9 +149,7 @@ mod verify {
     const PUBLIC_PEM: &[u8] = include_bytes!("../../tests/fixtures/test_ed25519_public.pem");
 
     fn oauth2() -> OAuth2Server {
-        OAuth2Server::new(Arc::new(
-            JwtService::new(PRIVATE_PEM, PUBLIC_PEM, ISSUER.to_owned()).expect("JWT service"),
-        ))
+        OAuth2Server::new(crate::jwt::TokenIssuance::default())
     }
 
     /// The registered key of [`PRIVATE_PEM`] as a JWK set.

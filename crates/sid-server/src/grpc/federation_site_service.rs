@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use sid::federation_site::{FederationSite, FederationSiteError};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_fed::participant::{Mount, Participant};
 use sid_infra::authn::caller::authenticate;
@@ -83,26 +83,26 @@ fn view(site: Participant) -> wire::FederationSite {
 /// gRPC service for the installation's enrollment as a site.
 pub struct FederationSiteServiceImpl {
     site: Arc<FederationSite>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
 }
 
 impl FederationSiteServiceImpl {
     pub fn new(
         site: Arc<FederationSite>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             site,
-            jwt,
+            tokens,
             revocation,
         }
     }
 
     /// The authenticated administrator.
     async fn admin<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
+        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
         caller.require_admin().map_err(|e| e.into_status())?;
         Ok(caller)
     }

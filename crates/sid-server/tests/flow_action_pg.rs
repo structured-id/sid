@@ -34,7 +34,11 @@ async fn setup() -> (
     common::adopt_operation_period(storage.as_ref()).await;
     let jwt = test_jwt();
     let token = issue_admin_token(&jwt, ProfileId::generate());
-    let svc = FlowActionServiceImpl::new(storage.clone(), jwt, common::test_revocation());
+    let svc = FlowActionServiceImpl::new(
+        storage.clone(),
+        jwt.shared_verifier(),
+        common::test_revocation(),
+    );
     (svc, storage, token, installation)
 }
 

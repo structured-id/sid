@@ -29,7 +29,7 @@ fn authz(svc: &TestServices) -> AuthzServiceImpl {
         Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
         svc.storage.clone(),
         CedarService::new(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),
     )

@@ -2694,7 +2694,7 @@ async fn test_list_projects() {
 #[tokio::test]
 async fn test_token_response_expires_in_matches_ttl() {
     let jwt = test_jwt();
-    assert_eq!(jwt.access_token_ttl_secs(), 300);
+    assert_eq!(jwt.issuance().access_token_ttl_secs(), 300);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -6362,6 +6362,7 @@ async fn test_introspect_expired_token() {
     let userinfo = sid_authn::issuer::userinfo_endpoint(&svc.issuer.canonical_url);
     let expired = svc
         .jwt
+        .issuance()
         .access_token_signed_by(
             signer.as_ref(),
             sid_authn::jwt::TokenAudience::Resource {
@@ -8459,7 +8460,7 @@ async fn test_enrollment_create_invite_with_bearer_uses_real_profile_id() {
     let jwt = test_jwt();
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt.clone(),
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -8496,7 +8497,7 @@ async fn test_enrollment_create_invite_without_bearer_is_rejected() {
     let jwt = test_jwt();
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt.clone(),
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -8520,7 +8521,7 @@ async fn test_governance_decide_request_requires_bearer_token() {
     let jwt = test_jwt();
     let svc = sid_server::grpc::governance_service::GovernanceServiceImpl::new(
         Arc::new(storage),
-        jwt.clone(),
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -8544,7 +8545,7 @@ async fn test_governance_decide_request_with_bearer_extracts_reviewer() {
     let jwt = test_jwt();
     let svc = sid_server::grpc::governance_service::GovernanceServiceImpl::new(
         Arc::new(storage),
-        jwt.clone(),
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9572,7 +9573,7 @@ async fn test_enrollment_get_policy_returns_ce_defaults() {
     let jwt = test_jwt();
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9598,7 +9599,7 @@ async fn test_enrollment_update_policy_requires_authentication() {
     let jwt = test_jwt();
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         storage.clone(),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9618,7 +9619,7 @@ async fn test_enrollment_list_invites_empty() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9645,7 +9646,7 @@ async fn test_enrollment_create_invite_returns_valid_response() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9677,7 +9678,7 @@ async fn test_enrollment_create_invite_default_max_uses() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9707,7 +9708,7 @@ async fn test_enrollment_list_invites_with_mock_returns_empty() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9734,7 +9735,7 @@ async fn test_enrollment_revoke_nonexistent_returns_not_found() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9757,7 +9758,7 @@ async fn test_enrollment_revoke_invalid_id_returns_invalid_argument() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9781,7 +9782,7 @@ async fn test_enrollment_bulk_create_invites() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9820,7 +9821,7 @@ async fn test_enrollment_bulk_create_zero_returns_error() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 
@@ -9848,7 +9849,7 @@ async fn test_enrollment_get_registration_stats() {
     let token = issue_admin_token(&jwt, ProfileId::generate());
     let svc = sid_server::grpc::enrollment_service::EnrollmentServiceImpl::new(
         Arc::new(storage),
-        jwt,
+        jwt.shared_verifier(),
         common::test_revocation(),
     );
 

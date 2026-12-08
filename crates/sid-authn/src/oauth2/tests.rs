@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use super::*;
 use crate::jwt::JwtService;
 use sid_core::models::LoginStrategy;
@@ -138,7 +140,7 @@ fn oidc_request() -> AuthorizeRequest {
 
 #[test]
 fn test_validate_authorize_request() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let client = create_test_client();
 
     let validated = server
@@ -152,7 +154,7 @@ fn test_validate_authorize_request() {
 
 #[test]
 fn test_all_clients_require_pkce() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let client = create_test_client();
 
     let req = AuthorizeRequest {
@@ -170,7 +172,7 @@ fn test_all_clients_require_pkce() {
 /// endpoint rather than failing later at the token endpoint.
 #[test]
 fn test_challenge_without_method_is_plain_and_refused() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let client = create_test_client();
     for method in [None, Some("plain".to_string())] {
         let req = AuthorizeRequest {
@@ -188,7 +190,7 @@ fn test_challenge_without_method_is_plain_and_refused() {
 /// `state` is required (CSRF protection for the client's redirect).
 #[test]
 fn test_state_is_required() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let client = create_test_client();
 
     for state in [None, Some(String::new())] {
@@ -207,7 +209,7 @@ fn test_state_is_required() {
 /// `nonce` is required when `openid` is requested, and only then.
 #[test]
 fn test_nonce_required_for_openid() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let client = create_test_client();
 
     let req = AuthorizeRequest {
@@ -245,7 +247,7 @@ fn test_nonce_required_for_openid() {
 
 #[test]
 fn test_invalid_redirect_uri() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let client = create_test_client();
 
     let req = AuthorizeRequest {
@@ -267,7 +269,7 @@ fn test_invalid_redirect_uri() {
 
 #[test]
 fn test_auth_code_generation_and_pkce() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let profile = create_test_profile();
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let challenge = compute_s256_challenge(verifier);
@@ -328,7 +330,7 @@ fn test_auth_code_generation_and_pkce() {
 /// A code carrying no PKCE challenge is not exchanged, even without a verifier.
 #[test]
 fn test_code_without_pkce_is_not_exchanged() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let profile = create_test_profile();
     let validated = ValidatedAuthorizeRequest {
         client_id: "test-client".to_string(),
@@ -365,7 +367,7 @@ fn test_code_without_pkce_is_not_exchanged() {
 /// and could still be turned into tokens for that destination.
 #[test]
 fn test_code_for_a_removed_callback_is_not_exchanged() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let profile = create_test_profile();
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let validated = ValidatedAuthorizeRequest {
@@ -407,7 +409,7 @@ fn test_code_for_a_removed_callback_is_not_exchanged() {
 /// from another client's authorization.
 #[test]
 fn test_code_of_another_client_is_not_exchanged() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let profile = create_test_profile();
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let validated = ValidatedAuthorizeRequest {
@@ -449,7 +451,7 @@ fn test_code_of_another_client_is_not_exchanged() {
 #[tokio::test]
 async fn test_issue_tokens() {
     let jwt = create_test_jwt();
-    let server = OAuth2Server::new(jwt.clone());
+    let server = OAuth2Server::new(*jwt.issuance());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let profile = create_test_profile();
@@ -534,7 +536,7 @@ fn payload(token: &str) -> serde_json::Value {
 #[tokio::test]
 async fn the_id_token_alone_carries_the_binding_presentation() {
     let jwt = create_test_jwt();
-    let server = OAuth2Server::new(jwt);
+    let server = OAuth2Server::new(*jwt.issuance());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let profile = create_test_profile();
@@ -580,7 +582,7 @@ async fn the_id_token_alone_carries_the_binding_presentation() {
 
 #[tokio::test]
 async fn test_issue_tokens_without_openid_scope() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let profile = create_test_profile();
@@ -618,7 +620,7 @@ struct OtherAccount(u64);
 // the session's user.
 #[tokio::test]
 async fn test_issue_tokens_for_another_user_representation() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let session = Session::new(
@@ -664,7 +666,7 @@ async fn test_issue_tokens_for_another_user_representation() {
 /// it, so a caller's mistake widens the token past its resource.
 #[tokio::test]
 async fn test_issue_tokens_bounds_the_scope_by_the_target() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let session = Session::new(
@@ -706,7 +708,7 @@ async fn test_issue_tokens_bounds_the_scope_by_the_target() {
 // token carries that user.
 #[tokio::test]
 async fn test_issue_tokens_for_a_user_representation_that_is_not_copy() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let session = Session::new(
@@ -746,7 +748,7 @@ async fn test_issue_tokens_for_a_user_representation_that_is_not_copy() {
 // without one the grant is refused rather than issued without it.
 #[tokio::test]
 async fn test_openid_without_an_id_token_source_is_refused() {
-    let server = OAuth2Server::new(create_test_jwt());
+    let server = OAuth2Server::new(TokenIssuance::default());
     let (issuers, issuer) = crate::test_support::installation_issuer().await;
     let signer = issuers.signer(&issuer).await.unwrap();
     let profile = create_test_profile();

@@ -445,8 +445,8 @@ impl Served {
         );
         let oauth = Arc::new(OAuth::new(OAuthParts {
             storage: storage.clone(),
-            oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(jwt.clone())),
-            jwt: jwt.clone(),
+            oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
+            jwt: Some(jwt.clone()),
             issuers: installation.issuers.clone(),
             installation_org: installation.organization.id,
             authz: Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),

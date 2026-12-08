@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use sid::entry_connections::{EntryConnectionError, EntryConnections};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -71,19 +71,19 @@ fn refusal(e: EntryConnectionError) -> Status {
 /// gRPC service for the installation's entry connections.
 pub struct EntryConnectionServiceImpl {
     connections: Arc<EntryConnections>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
 }
 
 impl EntryConnectionServiceImpl {
     pub fn new(
         connections: Arc<EntryConnections>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             connections,
-            jwt,
+            tokens,
             revocation,
         }
     }
@@ -91,7 +91,7 @@ impl EntryConnectionServiceImpl {
     /// The authenticated administrator: checked before the operation
     /// context, so a refused caller learns nothing more about it.
     async fn admin<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
+        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
         caller.require_admin().map_err(|e| e.into_status())?;
         Ok(caller)
     }

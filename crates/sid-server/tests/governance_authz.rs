@@ -27,7 +27,11 @@ fn authed<T>(msg: T, token: &str) -> Request<T> {
 }
 
 fn service(storage: MockStorage) -> GovernanceServiceImpl {
-    GovernanceServiceImpl::new(Arc::new(storage), test_jwt(), test_revocation())
+    GovernanceServiceImpl::new(
+        Arc::new(storage),
+        test_jwt().shared_verifier(),
+        test_revocation(),
+    )
 }
 
 fn in_one_day() -> prost_types::Timestamp {
@@ -153,7 +157,11 @@ async fn test_pending_queue_with_unreadable_requester_is_reported() {
         .await
         .unwrap();
     common::assign_administrator(storage.as_ref(), admin.id).await;
-    let svc = GovernanceServiceImpl::new(storage.clone(), test_jwt(), test_revocation());
+    let svc = GovernanceServiceImpl::new(
+        storage.clone(),
+        test_jwt().shared_verifier(),
+        test_revocation(),
+    );
     let user_token = issue_token(&test_jwt(), &user, &["openid".to_string()]);
     svc.request_access(authed(
         AccessRequestMessage {

@@ -55,8 +55,11 @@ impl TokenSigner for JwtService {
 ///
 /// Services that only accept tokens hold this, never the signing key, so a
 /// compromised verifier cannot mint tokens.
+#[derive(Clone)]
 pub struct TokenVerifier {
-    decoding_key: DecodingKey,
+    /// The key of the installation's own session tokens; none in a host that
+    /// issues no session tokens, which then accepts none.
+    decoding_key: Option<DecodingKey>,
     issuer: String,
     /// The account API's tokens, when this installation serves the account
     /// integration's API.
@@ -87,10 +90,32 @@ impl TokenVerifier {
         let decoding_key = DecodingKey::from_ed_pem(public_key_pem)
             .map_err(|e| SidError::Internal(format!("Invalid Ed25519 public key: {}", e)))?;
         Ok(Self {
-            decoding_key,
+            decoding_key: Some(decoding_key),
             issuer,
             account: None,
         })
+    }
+
+    /// A verifier of a host that issues no session tokens of its own: it
+    /// accepts only the account API's tokens, verified by `account`.
+    pub fn account_api_only(
+        issuer: String,
+        account: std::sync::Arc<crate::account_api::AccountApiVerifier>,
+    ) -> Self {
+        Self {
+            decoding_key: None,
+            issuer,
+            account: Some(account),
+        }
+    }
+
+    /// Accept the account integration's API tokens, verified by `account`.
+    pub fn with_account_api(
+        mut self,
+        account: std::sync::Arc<crate::account_api::AccountApiVerifier>,
+    ) -> Self {
+        self.account = Some(account);
+        self
     }
 
     /// Verify `token` as either kind the installation's services accept: an
@@ -148,6 +173,9 @@ impl TokenVerifier {
     /// The checks every installation session token passes.
     fn validate_session_token(&self, token: &str) -> SidResult<AccessTokenClaims> {
         let refused = |why: &str| SidError::AuthenticationFailed(format!("Invalid token: {why}"));
+        let Some(key) = &self.decoding_key else {
+            return Err(refused("this installation issues no session tokens"));
+        };
         // RFC 7519 §5.1: `typ` JWT (case-insensitive), or absent.
         let typ = decode_header(token)
             .map_err(|e| refused(&e.to_string()))?
@@ -161,7 +189,7 @@ impl TokenVerifier {
         validation.validate_aud = false;
         validation.set_required_spec_claims(&["sub", "iss", "exp", "iat", "aud"]);
 
-        let claims = decode::<AccessTokenClaims>(token, &self.decoding_key, &validation)
+        let claims = decode::<AccessTokenClaims>(token, key, &validation)
             .map_err(|e| refused(&e.to_string()))?
             .claims;
         if claims.aud != [self.issuer.as_str()] {
@@ -191,11 +219,13 @@ fn awaits_second_factor(claims: &AccessTokenClaims) -> bool {
 /// for `encoding_key` to prevent accidental key leakage in logs.
 pub struct JwtService {
     encoding_key: EncodingKey,
-    verifier: TokenVerifier,
+    /// Shared with the services that only verify, which hold no signing key.
+    verifier: std::sync::Arc<TokenVerifier>,
     decoding_key: DecodingKey,
     issuer: String,
-    access_token_ttl: SignedDuration,
-    id_token_ttl: SignedDuration,
+    /// The lifetimes every token this installation issues is given, whoever
+    /// signs it.
+    issuance: TokenIssuance,
     /// Base64url-encoded SHA-256 thumbprint of the public key (used as `kid`)
     key_id: String,
     /// Raw public key bytes (32 bytes Ed25519) for JWK Set
@@ -208,8 +238,7 @@ impl fmt::Debug for JwtService {
             .field("encoding_key", &"[REDACTED]")
             .field("decoding_key", &"[REDACTED]")
             .field("issuer", &self.issuer)
-            .field("access_token_ttl", &self.access_token_ttl)
-            .field("id_token_ttl", &self.id_token_ttl)
+            .field("issuance", &self.issuance)
             .field("key_id", &self.key_id)
             .finish()
     }
@@ -526,18 +555,23 @@ impl JwtService {
 
         let public_key_bytes = extract_ed25519_pubkey(public_key_pem)?;
         let key_id = compute_key_thumbprint(&public_key_bytes);
-        let verifier = TokenVerifier::new(public_key_pem, issuer.clone())?;
+        let verifier = std::sync::Arc::new(TokenVerifier::new(public_key_pem, issuer.clone())?);
 
         Ok(Self {
             encoding_key,
             verifier,
             decoding_key,
             issuer,
-            access_token_ttl: AccessTokenTtl::default().duration(),
-            id_token_ttl: SignedDuration::from_hours(1),
+            issuance: TokenIssuance::default(),
             key_id,
             public_key_bytes,
         })
+    }
+
+    /// The lifetimes this installation's tokens are issued with, and the
+    /// issuance of tokens a registered issuer signs.
+    pub fn issuance(&self) -> &TokenIssuance {
+        &self.issuance
     }
 
     /// Accept the account integration's API tokens beside the installation's
@@ -546,25 +580,21 @@ impl JwtService {
         mut self,
         account: std::sync::Arc<crate::account_api::AccountApiVerifier>,
     ) -> Self {
-        self.verifier.account = Some(account);
+        // Copied only when the verifier is already shared.
+        std::sync::Arc::make_mut(&mut self.verifier).account = Some(account);
         self
     }
 
     /// Set the access token TTL.
     pub fn with_access_token_ttl(mut self, ttl: AccessTokenTtl) -> Self {
-        self.access_token_ttl = ttl.duration();
+        self.issuance = self.issuance.with_access_token_ttl(ttl);
         self
     }
 
     /// Set ID token TTL (default: 1 hour).
     pub fn with_id_token_ttl(mut self, ttl: SignedDuration) -> Self {
-        self.id_token_ttl = ttl;
+        self.issuance = self.issuance.with_id_token_ttl(ttl);
         self
-    }
-
-    /// Get access token TTL in seconds.
-    pub fn access_token_ttl_secs(&self) -> i64 {
-        self.access_token_ttl.as_secs()
     }
 
     /// Issue an access token JWT.
@@ -588,7 +618,7 @@ impl JwtService {
         dpop_binding: Option<&DPopBinding>,
         custom_claims: Option<&crate::claim_mapping::AddedClaims>,
     ) -> SidResult<String> {
-        self.access_token_signed_by(
+        self.issuance.access_token_signed_by(
             self,
             TokenAudience::Installation,
             sub,
@@ -601,8 +631,115 @@ impl JwtService {
         )
     }
 
+    /// Reissue an access token with updated session state (after step-up elevation).
+    ///
+    /// Preserves sub, pid, scope, roles, cnf, act from the original claims.
+    /// Updates acr, amr, iat, exp, jti from the elevated session.
+    pub fn reissue_elevated_token(
+        &self,
+        original: &AccessTokenClaims,
+        session: &Session,
+    ) -> SidResult<String> {
+        let now = Timestamp::now();
+        let (acr, exp) = token_assurance(session, now, now + self.issuance.access_token_ttl);
+
+        let claims = AccessTokenClaims {
+            sub: original.sub.clone(),
+            pid: original.pid.clone(),
+            iss: self.issuer.clone(),
+            aud: vec![self.issuer.clone()],
+            client_id: None,
+            exp: exp.as_second(),
+            iat: now.as_second(),
+            auth_time: session.authenticated_at.as_second(),
+            acr: acr.acr_value().to_string(),
+            scope: original.scope.clone(),
+            roles: original.roles.clone(),
+            amr: session.amr.clone(),
+            sid: session.id.to_string(),
+            jti: uuid::Uuid::now_v7().to_string(),
+            cnf: original.cnf.clone(),
+            act: original.act.clone(),
+            // The installation's own token: no resource credential kind.
+            credential_kind: None,
+        };
+
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(self.key_id.clone());
+
+        encode(&header, &claims, &self.encoding_key)
+            .map_err(|e| SidError::Internal(format!("JWT encoding failed: {}", e)))
+    }
+
+    /// Validate an access token JWT and return its claims.
+    pub fn validate_access_token(&self, token: &str) -> SidResult<AccessTokenClaims> {
+        self.verifier.validate_access_token(token)
+    }
+
+    /// The verify-only half of this service, for components that accept tokens.
+    pub fn verifier(&self) -> &TokenVerifier {
+        &self.verifier
+    }
+
+    /// The verifier, for a service that only accepts tokens.
+    pub fn shared_verifier(&self) -> std::sync::Arc<TokenVerifier> {
+        self.verifier.clone()
+    }
+
+    /// Issue an OIDC ID token.
+    pub fn issue_id_token(
+        &self,
+        sub: &str,
+        session: &Session,
+        client_id: &str,
+        nonce: Option<&str>,
+    ) -> SidResult<String> {
+        self.issuance
+            .id_token_signed_by(self, sub, session, client_id, nonce, None)
+    }
+}
+
+/// The lifetimes an installation issues its tokens with, and the issuance of
+/// tokens a registered issuer signs: the claims and lifetimes are decided
+/// here, the `iss` and the key are the signer's. Needs no key of its own, so
+/// a composition that signs only through its registered issuers holds it
+/// without an installation bearer key.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenIssuance {
+    access_token_ttl: SignedDuration,
+    id_token_ttl: SignedDuration,
+}
+
+impl Default for TokenIssuance {
+    /// The default lifetimes: [`AccessTokenTtl::default`] and one hour.
+    fn default() -> Self {
+        Self {
+            access_token_ttl: AccessTokenTtl::default().duration(),
+            id_token_ttl: SignedDuration::from_hours(1),
+        }
+    }
+}
+
+impl TokenIssuance {
+    /// Set the access token TTL.
+    pub fn with_access_token_ttl(mut self, ttl: AccessTokenTtl) -> Self {
+        self.access_token_ttl = ttl.duration();
+        self
+    }
+
+    /// Set ID token TTL (default: 1 hour).
+    pub fn with_id_token_ttl(mut self, ttl: SignedDuration) -> Self {
+        self.id_token_ttl = ttl;
+        self
+    }
+
+    /// Get access token TTL in seconds.
+    pub fn access_token_ttl_secs(&self) -> i64 {
+        self.access_token_ttl.as_secs()
+    }
+
     /// An access token issued by `signer` (its `iss` and key) to `audience`
-    /// with this service's lifetime; otherwise as [`Self::issue_access_token`].
+    /// with these lifetimes; otherwise as [`JwtService::issue_access_token`].
     /// `roles` are the authenticated account's, whatever its type; the
     /// session supplies the authentication evidence.
     #[allow(clippy::too_many_arguments)]
@@ -721,69 +858,8 @@ impl JwtService {
         signer.sign_claims(Some(ACCESS_TOKEN_TYP), &claims)
     }
 
-    /// Reissue an access token with updated session state (after step-up elevation).
-    ///
-    /// Preserves sub, pid, scope, roles, cnf, act from the original claims.
-    /// Updates acr, amr, iat, exp, jti from the elevated session.
-    pub fn reissue_elevated_token(
-        &self,
-        original: &AccessTokenClaims,
-        session: &Session,
-    ) -> SidResult<String> {
-        let now = Timestamp::now();
-        let (acr, exp) = token_assurance(session, now, now + self.access_token_ttl);
-
-        let claims = AccessTokenClaims {
-            sub: original.sub.clone(),
-            pid: original.pid.clone(),
-            iss: self.issuer.clone(),
-            aud: vec![self.issuer.clone()],
-            client_id: None,
-            exp: exp.as_second(),
-            iat: now.as_second(),
-            auth_time: session.authenticated_at.as_second(),
-            acr: acr.acr_value().to_string(),
-            scope: original.scope.clone(),
-            roles: original.roles.clone(),
-            amr: session.amr.clone(),
-            sid: session.id.to_string(),
-            jti: uuid::Uuid::now_v7().to_string(),
-            cnf: original.cnf.clone(),
-            act: original.act.clone(),
-            // The installation's own token: no resource credential kind.
-            credential_kind: None,
-        };
-
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.key_id.clone());
-
-        encode(&header, &claims, &self.encoding_key)
-            .map_err(|e| SidError::Internal(format!("JWT encoding failed: {}", e)))
-    }
-
-    /// Validate an access token JWT and return its claims.
-    pub fn validate_access_token(&self, token: &str) -> SidResult<AccessTokenClaims> {
-        self.verifier.validate_access_token(token)
-    }
-
-    /// The verify-only half of this service, for components that accept tokens.
-    pub fn verifier(&self) -> &TokenVerifier {
-        &self.verifier
-    }
-
-    /// Issue an OIDC ID token.
-    pub fn issue_id_token(
-        &self,
-        sub: &str,
-        session: &Session,
-        client_id: &str,
-        nonce: Option<&str>,
-    ) -> SidResult<String> {
-        self.id_token_signed_by(self, sub, session, client_id, nonce, None)
-    }
-
-    /// An ID token issued by `signer` with this service's lifetime;
-    /// otherwise as [`Self::issue_id_token`]. `presentation` is the Binding
+    /// An ID token issued by `signer` with these lifetimes; otherwise as
+    /// [`JwtService::issue_id_token`]. `presentation` is the Binding
     /// presentation of a SID installation's federation return, carried as
     /// given. It carries the authentication and the subject only: every
     /// flow issuing it also issues an access token, so the claims the scopes
@@ -820,7 +896,9 @@ impl JwtService {
 
         signer.sign_claims(None, &claims)
     }
+}
 
+impl JwtService {
     /// Get JWK Set for `/.well-known/jwks.json`.
     pub fn jwks(&self) -> JwkSet {
         JwkSet {

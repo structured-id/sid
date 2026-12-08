@@ -909,8 +909,11 @@ async fn test_a_dead_logout_is_listed_and_replayed_by_an_administrator() {
         &sid_core::models::Profile::new(Some("member")),
         &["openid".to_string()],
     );
-    let service =
-        DeliveryManagementServiceImpl::new(storage.clone(), jwt, common::test_revocation());
+    let service = DeliveryManagementServiceImpl::new(
+        storage.clone(),
+        jwt.shared_verifier(),
+        common::test_revocation(),
+    );
     let authed = |token: &str| {
         let value: tonic::metadata::MetadataValue<_> = format!("Bearer {token}").parse().unwrap();
         move |req: &mut tonic::metadata::MetadataMap| {

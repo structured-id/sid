@@ -154,7 +154,7 @@ impl CeServices {
         }
         let mut access = sid_infra::authn::access::Access::new(
             std::sync::Arc::new(rules),
-            c.jwt.clone(),
+            c.tokens.clone(),
             c.revocation_cache.clone(),
             c.storage.clone(),
             c.revocation_cache.clone(),
@@ -272,7 +272,7 @@ impl CeServices {
             .add(GovernanceServiceServer::new(
                 crate::grpc::governance_service::GovernanceServiceImpl::new(
                     c.storage.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -286,7 +286,7 @@ impl CeServices {
             .add(EventStreamServiceServer::new(
                 crate::grpc::event_stream_service::EventStreamServiceImpl::new(
                     c.event_bus.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -298,7 +298,7 @@ impl CeServices {
             .add(EntryConnectionServiceServer::new(
                 crate::grpc::entry_connection_service::EntryConnectionServiceImpl::new(
                     c.entry_connections.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -315,7 +315,7 @@ impl CeServices {
                         c.identities.clone(),
                         c.organization.id,
                     )),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -330,7 +330,7 @@ impl CeServices {
             .add(RealmServiceServer::new(
                 crate::grpc::realm_service::RealmServiceImpl::new(
                     c.storage.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                     c.key_manager.clone(),
                     c.web_settings.clone(),
@@ -340,7 +340,7 @@ impl CeServices {
             .add(
                 sid_proto::sid::v1::admin::site_service_server::SiteServiceServer::new(
                     crate::grpc::site_service::SiteServiceImpl::new(
-                        c.jwt.clone(),
+                        c.tokens.clone(),
                         c.revocation_cache.clone(),
                         c.site.clone(),
                     ),
@@ -392,7 +392,7 @@ impl CeServices {
                 .add(ProvisioningServiceServer::new(
                     crate::grpc::provisioning_service::ProvisioningServiceImpl::new(
                         c.storage.clone(),
-                        c.jwt.clone(),
+                        c.tokens.clone(),
                         c.revocation_cache.clone(),
                         c.scim_issuer.clone(),
                         c.scim_resource.clone(),
@@ -883,6 +883,75 @@ fn assemble(c: CeComponents, services: CeServices) -> anyhow::Result<Assembled<I
         stopped,
         drain,
     })
+}
+
+/// The HTTP form of an installation a host dispatches to: REST, native gRPC
+/// and gRPC-Web as one service, with no listener of its own.
+#[cfg(feature = "http")]
+pub type HostedHttp =
+    tower::util::BoxCloneSyncService<http::Request<Body>, http::Response<Body>, Infallible>;
+
+/// An installation assembled with no listener, for a host that dispatches
+/// its requests to it; its background work runs until [`Self::stop`].
+pub struct HostedInstallation {
+    /// Its gRPC services, behind their access guards.
+    pub routes: tonic::service::Routes,
+    /// Its HTTP form, where a configuration was given.
+    #[cfg(feature = "http")]
+    pub http: Option<HostedHttp>,
+    background: Background,
+}
+
+impl HostedInstallation {
+    /// Stop its background work; attempts in flight record their outcome.
+    pub async fn stop(self) -> anyhow::Result<()> {
+        self.background.stopper.stop();
+        self.background.finish().await
+    }
+}
+
+/// `services` over `c` assembled for a host: their background work started
+/// and, with `config` (a structured-proxy configuration tree), their HTTP
+/// form. A configured HTTP form that cannot be built stops the assembly.
+#[cfg(feature = "http")]
+pub fn assemble_hosted(
+    c: CeComponents,
+    services: CeServices,
+    config: Option<serde_json::Value>,
+) -> anyhow::Result<HostedInstallation> {
+    let Assembled {
+        routes,
+        http,
+        background,
+        ..
+    } = assemble(c, services, config)?;
+    let http = http
+        .map(|form| {
+            form.proxy.service(form.upstream).map(|service| {
+                HostedHttp::new(<_ as tower::ServiceExt<http::Request<Body>>>::map_response(
+                    service,
+                    |response: http::Response<_>| response.map(Body::new),
+                ))
+            })
+        })
+        .transpose()?;
+    Ok(HostedInstallation {
+        routes,
+        http,
+        background,
+    })
+}
+
+/// `services` over `c` assembled for a host, their background work started.
+#[cfg(not(feature = "http"))]
+pub fn assemble_hosted(
+    c: CeComponents,
+    services: CeServices,
+) -> anyhow::Result<HostedInstallation> {
+    let Assembled {
+        routes, background, ..
+    } = assemble(c, services)?;
+    Ok(HostedInstallation { routes, background })
 }
 
 /// A service the HTTP port serves under a path prefix of its own, ahead of
