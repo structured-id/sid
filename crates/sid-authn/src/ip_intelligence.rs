@@ -260,6 +260,15 @@ impl IpIntelligenceAggregator {
         results
     }
 
+    /// The shared-cache lease of this group's refresh, named by the sources
+    /// it refreshes: replicas refreshing the same sources share one lease,
+    /// and another group over the same cache never takes it.
+    pub(crate) fn refresh_lease_key(&self) -> String {
+        let mut names: Vec<&str> = self.providers.iter().map(|p| p.source_name()).collect();
+        names.sort_unstable();
+        format!("ipintel:refresh:lock:{}", names.join(","))
+    }
+
     /// Number of registered providers.
     pub fn provider_count(&self) -> usize {
         self.providers.len()
@@ -1215,10 +1224,13 @@ pub fn spawn_refresh_task(
 /// Refresh on the one replica that takes the lock; every other replica
 /// reloads what that replica published.
 async fn try_leader_refresh(aggregator: &IpIntelligenceAggregator, cache: &Arc<dyn CacheBackend>) {
-    // SETNX-based leader election: set a lock key with TTL.
-    // Only one instance succeeds; others skip.
+    // SETNX-based leader election per refresh group: set the group's lock
+    // key with TTL. Only one instance of the group succeeds; others reload.
     let lock_ttl = Duration::from_secs(300); // 5 min lock
-    match cache.set_nx("ipintel:refresh:lock", b"1", lock_ttl).await {
+    match cache
+        .set_nx(&aggregator.refresh_lease_key(), b"1", lock_ttl)
+        .await
+    {
         Ok(true) => {
             debug!("Acquired IP intelligence refresh leader lock");
             aggregator.refresh_all().await;

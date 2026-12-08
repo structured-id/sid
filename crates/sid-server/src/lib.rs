@@ -22,5 +22,7 @@ pub mod serve;
 pub mod session_establish;
 pub mod state;
 pub mod telemetry;
+#[cfg(test)]
+mod test_tls;
 #[cfg(feature = "ui")]
 pub mod ui;
