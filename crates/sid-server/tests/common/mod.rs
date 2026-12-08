@@ -611,6 +611,7 @@ pub async fn issue_application_token_to(
     let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
     let userinfo = sid_authn::issuer::userinfo_endpoint(&svc.issuer.canonical_url);
     svc.jwt
+        .issuance()
         .access_token_signed_by(
             signer.as_ref(),
             sid_authn::jwt::TokenAudience::Resource {
@@ -1368,7 +1369,7 @@ fn default_auth_options(
     let jwt = test_jwt();
     AuthOptions {
         opaque_router: test_opaque_router(),
-        oauth2: Arc::new(OAuth2Server::new(jwt.clone())),
+        oauth2: Arc::new(OAuth2Server::new(*jwt.issuance())),
         jwt,
         webauthn: test_webauthn(storage.clone()),
         revocation_cache: revocation_cache.clone(),
@@ -1406,7 +1407,7 @@ pub fn auth_service_before_keys(storage: Arc<dyn StorageBackend>) -> Arc<AuthSer
         cache,
         AuthOptions {
             opaque_router: test_opaque_router(),
-            oauth2: Arc::new(OAuth2Server::new(jwt.clone())),
+            oauth2: Arc::new(OAuth2Server::new(*jwt.issuance())),
             jwt,
             webauthn: test_webauthn(storage.clone()),
             revocation_cache: revocation_cache.clone(),
@@ -1862,7 +1863,7 @@ impl TestServices {
             ))
             .expect("account API verifier");
         let jwt = Arc::new(test_jwt_service().with_account_api(Arc::new(account_api)));
-        let oauth2 = Arc::new(OAuth2Server::new(jwt.clone()));
+        let oauth2 = Arc::new(OAuth2Server::new(*jwt.issuance()));
         let webauthn = test_webauthn(storage.clone());
         let revocation_cache = Arc::new(RevocationCache::recorded_in(
             std::time::Duration::from_secs(900),

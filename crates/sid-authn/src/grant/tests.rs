@@ -14,7 +14,6 @@ use sid_core::models::{
 use uuid::Uuid;
 
 use super::*;
-use crate::jwt::JwtService;
 use crate::oauth2::compute_s256_challenge;
 
 const ORDERS: &str = "https://resources.example/orders";
@@ -368,20 +367,12 @@ struct Host {
 
 impl Host {
     async fn new() -> Self {
-        let jwt = Arc::new(
-            JwtService::new(
-                include_bytes!("../../tests/fixtures/test_ed25519_private.pem"),
-                include_bytes!("../../tests/fixtures/test_ed25519_public.pem"),
-                "https://sid.example.com".to_string(),
-            )
-            .expect("JWT service"),
-        );
         let (issuers, issuer) = crate::test_support::installation_issuer().await;
         let client = client();
         let target = target(&client);
         Self {
             grants: MemoryGrants::default(),
-            oauth2: OAuth2Server::new(jwt),
+            oauth2: OAuth2Server::new(crate::jwt::TokenIssuance::default()),
             issuers,
             issuer,
             client,

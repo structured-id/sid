@@ -194,6 +194,7 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
             .expect("the installation has its base issuer");
         let account_api = c
             .jwt
+            .issuance()
             .access_token_signed_by(
                 c.issuers.signer(&issuer).await.unwrap().as_ref(),
                 sid_authn::jwt::TokenAudience::Resource {

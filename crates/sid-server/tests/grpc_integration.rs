@@ -2694,7 +2694,7 @@ async fn test_list_projects() {
 #[tokio::test]
 async fn test_token_response_expires_in_matches_ttl() {
     let jwt = test_jwt();
-    assert_eq!(jwt.access_token_ttl_secs(), 300);
+    assert_eq!(jwt.issuance().access_token_ttl_secs(), 300);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -6362,6 +6362,7 @@ async fn test_introspect_expired_token() {
     let userinfo = sid_authn::issuer::userinfo_endpoint(&svc.issuer.canonical_url);
     let expired = svc
         .jwt
+        .issuance()
         .access_token_signed_by(
             signer.as_ref(),
             sid_authn::jwt::TokenAudience::Resource {

@@ -440,6 +440,47 @@ pub fn env_setting(name: &str) -> anyhow::Result<Option<String>> {
     setting(name, std::env::var(name))
 }
 
+/// Where an installation's own settings are read from: the process
+/// environment, or the values a host composing several installations in one
+/// process gives each of them. Settings of the process itself (its listener,
+/// telemetry, providers it shares) stay in its environment.
+#[derive(Clone)]
+pub struct Settings(Arc<dyn Fn(&str) -> anyhow::Result<Option<String>> + Send + Sync>);
+
+impl Settings {
+    /// The process environment.
+    pub fn environment() -> Self {
+        Self(Arc::new(env_setting))
+    }
+
+    /// Exactly `values`: a setting not named there is unset.
+    pub fn of(values: std::collections::HashMap<String, String>) -> Self {
+        Self(Arc::new(move |name| Ok(values.get(name).cloned())))
+    }
+
+    /// The setting `name`.
+    pub fn get(&self, name: &str) -> anyhow::Result<Option<String>> {
+        (self.0)(name)
+    }
+
+    /// The setting `name` as an environment variable read reports it, for
+    /// readers that take one.
+    fn var(&self, name: &str) -> Result<String, std::env::VarError> {
+        match self.get(name) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(std::env::VarError::NotPresent),
+            // A source failing to read is a value that is no text: refused.
+            Err(_) => Err(std::env::VarError::NotUnicode(std::ffi::OsString::new())),
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::environment()
+    }
+}
+
 /// The installation's management from `SID_INSTALLATION_MANAGEMENT`:
 /// `central` or `self`; unset keeps whatever is recorded. Any other value
 /// stops the start.
@@ -476,6 +517,40 @@ pub struct CeHost {
     /// summary; none is this server's own version and edition, with the
     /// administrator contact read from `SID_ADMIN_CONTACT`.
     pub site: Option<sid::site::SiteBuild>,
+    /// Where the installation's own settings are read from; the process
+    /// environment by default.
+    pub settings: Settings,
+    /// The installation's store as the host already opened it, its schema in
+    /// place; none opens and migrates the store the settings name.
+    pub store: Option<HostStore>,
+    /// The cache the installation's one-time codes, replay and rate state
+    /// live in, scoped to it by the host; none opens the shared cache the
+    /// process environment names.
+    pub cache: Option<Arc<dyn CacheBackend>>,
+    /// Parts every installation of the process shares; none builds them for
+    /// this installation alone.
+    pub shared: Option<SharedParts>,
+}
+
+/// A store the host opened for the installation, with its schema already in
+/// place: it is used as given, nothing is migrated.
+pub enum HostStore {
+    /// A PostgreSQL store, its connections bound to the installation's role
+    /// and schema.
+    #[cfg(feature = "storage-pg")]
+    Postgres(sid_storage::PostgresBackend),
+}
+
+/// What every installation a process composes shares: the public address
+/// intelligence feeds, refreshed once by the host, the GeoIP chain and the
+/// metrics. An installation's own address data (its learned reputation, its
+/// allowlist) stays its own.
+#[derive(Clone)]
+pub struct SharedParts {
+    pub ip_feeds: Vec<Arc<dyn IpIntelligenceProvider>>,
+    pub geoip: Arc<sid_authn::geoip::GeoIpChain>,
+    #[cfg(feature = "telemetry")]
+    pub metrics: Arc<crate::metrics::SidMetrics>,
 }
 
 /// The edition this server's own build reports in the site summary.
@@ -833,7 +908,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     );
 
     // ── OAuth2 ──
-    let oauth2 = Arc::new(OAuth2Server::new(jwt.clone()).with_refresh_token_ttl(refresh_token_ttl));
+    let oauth2 =
+        Arc::new(OAuth2Server::new(*jwt.issuance()).with_refresh_token_ttl(refresh_token_ttl));
 
     let app_state = AppState {
         storage: storage.clone(),

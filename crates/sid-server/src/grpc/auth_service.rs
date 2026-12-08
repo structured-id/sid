@@ -516,7 +516,7 @@ impl AuthServiceImpl {
         let oauth = sid::oauth::OAuth::new(sid::oauth::OAuthParts {
             storage: storage.clone(),
             oauth2,
-            jwt: jwt.clone(),
+            jwt: Some(jwt.clone()),
             issuers,
             installation_org,
             authz,

@@ -1488,7 +1488,7 @@ impl SignIn {
             )
             .map_err(|e| internal("issue access token", e))?;
         // The token expires with the session when the session is shorter.
-        let expires_in = jwt.access_token_ttl_secs().min(
+        let expires_in = jwt.issuance().access_token_ttl_secs().min(
             session
                 .expires_at
                 .duration_since(Timestamp::now())

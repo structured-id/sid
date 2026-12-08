@@ -119,6 +119,7 @@ impl Fixture {
     async fn token(&self, grant: ClientGrant<'_>) -> String {
         let signer = self.registry.signer(&self.issuer).await.unwrap();
         self.jwt
+            .issuance()
             .client_access_token_signed_by(signer.as_ref(), &grant)
             .unwrap()
     }

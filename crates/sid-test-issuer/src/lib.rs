@@ -519,6 +519,7 @@ impl TestIssuer {
         let credential = format!("kid_{}", machine.client_id);
         let token = self
             .jwt
+            .issuance()
             .client_access_token_signed_by(
                 signer.as_ref(),
                 &sid_authn::jwt::ClientGrant {
@@ -645,6 +646,7 @@ impl TestIssuer {
         let client = console(self.resource(indicator));
         let token = self
             .jwt
+            .issuance()
             .access_token_signed_by(
                 signer.as_ref(),
                 sid_authn::jwt::TokenAudience::Resource {
@@ -1142,7 +1144,7 @@ fn auth_service(
     );
     Arc::new(sid_server::grpc::auth_service::AuthServiceImpl::new(
         storage.clone(),
-        Arc::new(sid_authn::oauth2::OAuth2Server::new(jwt.clone())),
+        Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
         webauthn,
         jwt,
         opaque_router,

@@ -130,6 +130,7 @@ fn test_access_token_audience() {
     };
 
     let app = jwt
+        .issuance()
         .access_token_signed_by(
             &jwt,
             TokenAudience::Resource {
@@ -162,6 +163,7 @@ fn test_access_token_audience() {
 
     // A grant for the account API is named as such.
     let account = jwt
+        .issuance()
         .access_token_signed_by(
             &jwt,
             TokenAudience::Resource {
@@ -255,7 +257,8 @@ fn test_client_access_token() {
         max_lifetime,
     };
 
-    let token = jwt
+    let issuance = jwt.issuance();
+    let token = issuance
         .client_access_token_signed_by(&jwt, &grant(None))
         .unwrap();
     assert_eq!(
@@ -278,12 +281,13 @@ fn test_client_access_token() {
     assert!(claims.get("amr").is_none(), "{claims}");
     assert_eq!(
         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
-        jwt.access_token_ttl_secs()
+        issuance.access_token_ttl_secs()
     );
 
     // A shorter cap of the client wins; a longer one does not extend.
     let capped = payload(
-        &jwt.client_access_token_signed_by(&jwt, &grant(Some(SignedDuration::from_secs(60))))
+        &issuance
+            .client_access_token_signed_by(&jwt, &grant(Some(SignedDuration::from_secs(60))))
             .unwrap(),
     );
     assert_eq!(
@@ -291,12 +295,13 @@ fn test_client_access_token() {
         60
     );
     let longer = payload(
-        &jwt.client_access_token_signed_by(&jwt, &grant(Some(SignedDuration::from_hours(24))))
+        &issuance
+            .client_access_token_signed_by(&jwt, &grant(Some(SignedDuration::from_hours(24))))
             .unwrap(),
     );
     assert_eq!(
         longer["exp"].as_i64().unwrap() - longer["iat"].as_i64().unwrap(),
-        jwt.access_token_ttl_secs()
+        issuance.access_token_ttl_secs()
     );
 }
 
@@ -343,7 +348,7 @@ fn test_expired_token_rejected() {
     .expect("JwtService creation failed");
 
     // Set TTL to negative to create an expired token (must exceed jsonwebtoken's 60s leeway)
-    jwt.access_token_ttl = SignedDuration::from_secs(-120);
+    jwt.issuance.access_token_ttl = SignedDuration::from_secs(-120);
 
     let profile = create_test_profile();
     let session = create_test_session(&profile);

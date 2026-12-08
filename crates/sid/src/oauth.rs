@@ -199,7 +199,9 @@ pub(crate) async fn site_admission_stands(
 pub struct OAuthParts {
     pub storage: Arc<dyn StorageBackend>,
     pub oauth2: Arc<OAuth2Server>,
-    pub jwt: Arc<JwtService>,
+    /// The installation's own bearer-token signer; none in a host that
+    /// issues no bearer tokens, which then offers no token exchange.
+    pub jwt: Option<Arc<JwtService>>,
     pub issuers: Arc<IssuerRegistry>,
     /// The installation's organization: machine users and provisioning
     /// connectors belong to it, and only its issuer serves them.
@@ -223,7 +225,7 @@ pub struct OAuthParts {
 pub struct OAuth {
     storage: Arc<dyn StorageBackend>,
     oauth2: Arc<OAuth2Server>,
-    jwt: Arc<JwtService>,
+    jwt: Option<Arc<JwtService>>,
     issuers: Arc<IssuerRegistry>,
     installation_org: OrgId,
     authz: Arc<sid_authz::CeAuthzEngine<dyn StorageBackend>>,

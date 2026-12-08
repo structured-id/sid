@@ -457,6 +457,7 @@ impl Asking {
         let token = self
             .svc
             .jwt
+            .issuance()
             .access_token_signed_by(
                 signer.as_ref(),
                 sid_authn::jwt::TokenAudience::Resource {
