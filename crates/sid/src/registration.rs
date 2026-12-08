@@ -155,6 +155,16 @@ struct Commit {
     consumption: Option<sid_core::models::CeremonyConsumption>,
 }
 
+/// What admits an assigned account's first-password finish.
+#[derive(Debug)]
+pub enum AssignedFinish {
+    /// The live enrollment context the caller verified, spent by the commit.
+    Context(sid_core::models::CeremonyConsumption),
+    /// No live context (spent by the committed finish, or ended): only that
+    /// finish's recorded answer is given.
+    Recorded,
+}
+
 /// A registration finish verified up to its write.
 #[derive(Debug)]
 pub enum PreparedFinish {
@@ -851,9 +861,10 @@ impl Registration {
     }
 
     /// [`Self::finish`] for an assigned account's first password, admitted
-    /// by the enrollment `context` its caller verified: the commit spends
-    /// that context with the factor, so one context enrolls one factor. A
-    /// repeat of a committed finish gets the answer it recorded; any other
+    /// as `admission` says: by the enrollment context its caller verified,
+    /// which the commit spends with the factor, so one context enrolls one
+    /// factor; or, once that context is spent, only as a repeat of the
+    /// committed finish. A repeat gets the answer it recorded; any other
     /// operation is refused with nothing written.
     pub async fn finish_assigned(
         &self,
@@ -861,7 +872,7 @@ impl Registration {
         zkpp: Arc<ZkppOpaqueServer>,
         request: OpaqueZkppRegistrationFinishRequest,
         history_max_age_days: u32,
-        context: sid_core::models::CeremonyConsumption,
+        admission: AssignedFinish,
     ) -> Result<OpaqueZkppRegistrationFinishResponse, RegistrationError> {
         match self
             .prepare_finish_with(
@@ -870,7 +881,7 @@ impl Registration {
                 request,
                 history_max_age_days,
                 false,
-                Some(context),
+                Some(admission),
             )
             .await?
         {
@@ -909,9 +920,10 @@ impl Registration {
         .await
     }
 
-    /// [`Self::prepare_finish`] spending `context`: an assigned account's
-    /// first factor is finished only with the enrollment context that
-    /// admits it, and only it is finished with one.
+    /// [`Self::prepare_finish`] under an assigned account's `admission`: its
+    /// first factor is finished only with the enrollment context that admits
+    /// it, and only it is finished with one; without that context only its
+    /// committed result is answered.
     async fn prepare_finish_with(
         &self,
         operations: &PasswordOperations,
@@ -919,7 +931,7 @@ impl Registration {
         request: OpaqueZkppRegistrationFinishRequest,
         history_max_age_days: u32,
         enabled: bool,
-        context: Option<sid_core::models::CeremonyConsumption>,
+        admission: Option<AssignedFinish>,
     ) -> Result<PreparedFinish, RegistrationError> {
         let id = sid_authn::password_operation::operation_id(request.operation_id.as_ref())?;
         let done = match operations
@@ -948,14 +960,18 @@ impl Registration {
             return Err(PasswordOperationError::NotPending.into());
         };
         let pending = pending.clone();
-        let profile_id = match (&pending, context.is_some()) {
-            (PendingRegistration::NewAccount { profile_id, .. }, false)
-            | (PendingRegistration::AssignedAccount { profile_id, .. }, true) => *profile_id,
+        let (profile_id, context) = match (&pending, admission) {
+            (PendingRegistration::NewAccount { profile_id, .. }, None) => (*profile_id, None),
+            (
+                PendingRegistration::AssignedAccount { profile_id, .. },
+                Some(AssignedFinish::Context(context)),
+            ) => (*profile_id, Some(context)),
             (PendingRegistration::ExistingAccount { .. }, _) => {
                 return Err(self.refuse_held(&pending, enabled).await);
             }
             // An enrollment context admits only its assigned account's first
-            // factor, and that one only with its context.
+            // factor, and that one only with its context; without it only
+            // the committed result is answered, above.
             _ => return Err(RegistrationError::ContextEnded),
         };
         let credential = done.credential(profile_id, done.password_file.clone());

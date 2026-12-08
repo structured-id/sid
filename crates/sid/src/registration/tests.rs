@@ -422,7 +422,7 @@ async fn an_assigned_account_takes_its_first_password_once() {
             zkpp.clone(),
             request.clone(),
             365,
-            enrollment.clone(),
+            AssignedFinish::Context(enrollment.clone()),
         )
         .await
         .unwrap();
@@ -457,9 +457,16 @@ async fn an_assigned_account_takes_its_first_password_once() {
         "the enrollment context is spent"
     );
 
-    // A lost reply's retry is answered from the recorded result.
+    // A lost reply's retry, its context spent, is answered from the
+    // recorded result.
     let repeated = registration
-        .finish_assigned(&operations, zkpp.clone(), request, 365, enrollment)
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            request,
+            365,
+            AssignedFinish::Recorded,
+        )
         .await
         .unwrap();
     assert_eq!(repeated, answered);
@@ -482,7 +489,7 @@ async fn an_assigned_account_takes_its_first_password_once() {
             zkpp.clone(),
             opaque.finish(password, start),
             365,
-            context(&backend).await,
+            AssignedFinish::Context(context(&backend).await),
         )
         .await
         .unwrap_err();
@@ -536,6 +543,26 @@ async fn an_enrollment_context_finishes_only_its_assigned_account() {
         matches!(refused, RegistrationError::ContextEnded),
         "{refused:?}"
     );
+    // Without its context a finish that never committed answers nothing.
+    let opaque = client(password);
+    let start = registration
+        .start_assigned(&operations, &zkpp, "admin", account, opaque.message.clone())
+        .await
+        .unwrap();
+    let refused = registration
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            opaque.finish(password, start),
+            365,
+            AssignedFinish::Recorded,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RegistrationError::ContextEnded),
+        "{refused:?}"
+    );
     assert!(
         storage
             .get_credentials_by_profile(account, None)
@@ -562,7 +589,13 @@ async fn an_enrollment_context_finishes_only_its_assigned_account() {
     .await;
     let enrollment = context(&backend).await;
     let refused = registration
-        .finish_assigned(&operations, zkpp.clone(), request, 365, enrollment.clone())
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            request,
+            365,
+            AssignedFinish::Context(enrollment.clone()),
+        )
         .await
         .unwrap_err();
     assert!(
