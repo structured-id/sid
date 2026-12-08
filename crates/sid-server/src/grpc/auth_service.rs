@@ -9,7 +9,7 @@ use sid::sign_in::{AttemptContext, FirstFactorSignedIn};
 use sid_authn::anomaly::AnomalyDetector;
 use sid_authn::geoip::GeoIpChain;
 use sid_authn::ip_intelligence::IpIntelligenceAggregator;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::{JwtService, TokenVerifier};
 use sid_authn::magic_link::MagicLinkService;
 use sid_authn::oauth2::{OAuth2Server, TokenError};
 use sid_authn::opaque::OpaqueRouter;
@@ -392,7 +392,8 @@ fn password_refusal(e: sid::password::PasswordError) -> Status {
 
 pub struct AuthServiceImpl {
     pub(crate) storage: Arc<dyn StorageBackend>,
-    pub(crate) jwt: Arc<JwtService>,
+    /// What callers' tokens are verified with.
+    tokens: Arc<TokenVerifier>,
     pub(crate) opaque_zkpp: Arc<arc_swap::ArcSwap<Option<Arc<ZkppOpaqueServer>>>>,
     pub(crate) revocation_cache: Arc<RevocationCache>,
     pub(crate) feature_flags: FeatureFlagService,
@@ -482,7 +483,8 @@ impl AuthServiceImpl {
         storage: Arc<dyn StorageBackend>,
         oauth2: Arc<OAuth2Server>,
         webauthn: Arc<WebAuthnServer>,
-        jwt: Arc<JwtService>,
+        jwt: Option<Arc<JwtService>>,
+        tokens: Arc<TokenVerifier>,
         opaque_router: Arc<OpaqueRouter>,
         opaque_zkpp: Arc<arc_swap::ArcSwap<Option<Arc<ZkppOpaqueServer>>>>,
         revocation_cache: Arc<RevocationCache>,
@@ -516,7 +518,7 @@ impl AuthServiceImpl {
         let oauth = sid::oauth::OAuth::new(sid::oauth::OAuthParts {
             storage: storage.clone(),
             oauth2,
-            jwt: Some(jwt.clone()),
+            jwt: jwt.clone(),
             issuers,
             installation_org,
             authz,
@@ -548,7 +550,7 @@ impl AuthServiceImpl {
         );
         let sign_ins = sid::sign_in::SignIn::new(sid::sign_in::SignInParts {
             storage: storage.clone(),
-            jwt: Some(jwt.clone()),
+            jwt,
             revocation: revocation_cache.clone(),
             issuer: issuer.clone(),
             anomaly: Arc::new(AnomalyDetector::ce_default(ceremonies.clone())),
@@ -561,7 +563,7 @@ impl AuthServiceImpl {
         });
         Self {
             storage,
-            jwt,
+            tokens,
             opaque_zkpp,
             revocation_cache,
             feature_flags,
@@ -827,19 +829,14 @@ impl AuthServiceImpl {
         &self,
         request: &Request<T>,
     ) -> Result<sid_authn::caller::Verified, Status> {
-        sid_infra::authn::caller::verify_request(
-            request,
-            self.jwt.verifier(),
-            &self.revocation_cache,
-        )
-        .await
+        sid_infra::authn::caller::verify_request(request, &self.tokens, &self.revocation_cache)
+            .await
     }
 
     /// The authenticated caller of `request`.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<sid_authn::caller::Caller, Status> {
-        sid_infra::authn::caller::authenticate(request, self.jwt.verifier(), &self.revocation_cache)
-            .await
+        sid_infra::authn::caller::authenticate(request, &self.tokens, &self.revocation_cache).await
     }
 
     /// Who verifies the second factor of `request` to `rpc` and the native
@@ -1007,7 +1004,7 @@ impl AuthServiceImpl {
         // The pending context's token is accepted here and nowhere else.
         let (claims, profile_id, pending) = match sid_infra::authn::caller::verify_factor_request(
             request,
-            self.jwt.verifier(),
+            &self.tokens,
             &self.revocation_cache,
         )
         .await?
@@ -2552,7 +2549,7 @@ impl AuthService for AuthServiceImpl {
             Err(refused) => {
                 let committed = match sid_infra::authn::caller::bearer_token(&request)
                     .ok()
-                    .and_then(|token| self.jwt.verifier().validate_access_token(token).ok())
+                    .and_then(|token| self.tokens.validate_access_token(token).ok())
                 {
                     Some(claims) => self
                         .second_factors

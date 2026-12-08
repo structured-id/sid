@@ -358,9 +358,16 @@ impl OAuth {
                 self.client_credentials(req, &client()?, client_ip, proof, proof_target)
                     .await
             }
-            "urn:ietf:params:oauth:grant-type:token-exchange" => {
-                self.token_exchange(req, &client()?, client_ip).await
-            }
+            "urn:ietf:params:oauth:grant-type:token-exchange" => match self.jwt.as_deref() {
+                Some(jwt) => self.token_exchange(jwt, req, &client()?, client_ip).await,
+                // The exchange takes and issues the installation's own bearer
+                // token: a host that issues none does not offer the grant
+                // (RFC 6749 §5.2).
+                None => Err(OAuthError::token(
+                    TokenError::UnsupportedGrantType,
+                    "unsupported grant_type",
+                )),
+            },
             DEVICE_CODE_GRANT => self.device_code(req, &client()?, proof, proof_target).await,
             _ => Err(OAuthError::token(
                 TokenError::UnsupportedGrantType,
@@ -899,20 +906,13 @@ impl OAuth {
     /// short-lived impersonation token with an `act` claim.
     async fn token_exchange(
         &self,
+        jwt: &sid_authn::jwt::JwtService,
         req: &OAuth2TokenRequest,
         auth: &ClientAuthentication,
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
         use sid_core::models::machine_user::IMPERSONATION_MAX_LIFETIME_SECONDS;
 
-        // The exchange takes and issues the installation's own bearer token;
-        // a host that issues none does not offer this grant (RFC 6749 §5.2).
-        let jwt = self.jwt.as_deref().ok_or_else(|| {
-            OAuthError::token(
-                TokenError::UnsupportedGrantType,
-                "token exchange is not offered by this installation",
-            )
-        })?;
         let (mu, _, _issuer) = self
             .authenticate_machine_user(&req.issuer_handle, auth)
             .await?;

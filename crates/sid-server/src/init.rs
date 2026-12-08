@@ -15,7 +15,7 @@ use sid_authn::ip_intelligence::{
     AllowlistProvider, CloudRangeProvider, FireholProvider, IpIntelligenceAggregator,
     IpIntelligenceProvider, SelfLearnedReputationProvider, TorExitProvider,
 };
-use sid_authn::jwt::{JwtService, TokenVerifier};
+use sid_authn::jwt::{JwtService, TokenIssuance, TokenVerifier};
 use sid_authn::magic_link::MagicLinkService;
 use sid_authn::oauth2::OAuth2Server;
 use sid_authn::opaque::OpaqueRouter;
@@ -74,7 +74,9 @@ pub fn audit_retention_from_lookup(
 /// All initialized CE components and gRPC services.
 pub struct CeComponents {
     pub storage: Arc<dyn StorageBackend>,
-    pub jwt: Arc<JwtService>,
+    /// The installation's own bearer-token signer; none in a host whose
+    /// sign-ins end in browser sessions only.
+    pub jwt: Option<Arc<JwtService>>,
     /// What the services that only accept tokens verify them with.
     pub tokens: Arc<TokenVerifier>,
     pub oauth2: Arc<OAuth2Server>,
@@ -447,7 +449,10 @@ pub fn env_setting(name: &str) -> anyhow::Result<Option<String>> {
 /// process gives each of them. Settings of the process itself (its listener,
 /// telemetry, providers it shares) stay in its environment.
 #[derive(Clone)]
-pub struct Settings(Arc<dyn Fn(&str) -> anyhow::Result<Option<String>> + Send + Sync>);
+pub struct Settings(Arc<SettingSource>);
+
+/// Reads one setting by name: unset is `None`.
+type SettingSource = dyn Fn(&str) -> anyhow::Result<Option<String>> + Send + Sync;
 
 impl Settings {
     /// The process environment.
@@ -463,17 +468,6 @@ impl Settings {
     /// The setting `name`.
     pub fn get(&self, name: &str) -> anyhow::Result<Option<String>> {
         (self.0)(name)
-    }
-
-    /// The setting `name` as an environment variable read reports it, for
-    /// readers that take one.
-    fn var(&self, name: &str) -> Result<String, std::env::VarError> {
-        match self.get(name) {
-            Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(std::env::VarError::NotPresent),
-            // A source failing to read is a value that is no text: refused.
-            Err(_) => Err(std::env::VarError::NotUnicode(std::ffi::OsString::new())),
-        }
     }
 }
 
@@ -532,6 +526,20 @@ pub struct CeHost {
     /// Parts every installation of the process shares; none builds them for
     /// this installation alone.
     pub shared: Option<SharedParts>,
+    /// Whether the installation issues bearer tokens of its own.
+    pub own_tokens: OwnTokens,
+}
+
+/// Whether an installation issues bearer tokens of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OwnTokens {
+    /// Its sign-ins may end in its own session tokens, signed with the key
+    /// pair its settings name.
+    #[default]
+    Issued,
+    /// Its sign-ins end in browser sessions only: it holds no key pair,
+    /// accepts no session token and offers no token exchange.
+    BrowserOnly,
 }
 
 /// A store the host opened for the installation, with its schema already in
@@ -662,10 +670,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // ── JWT keys ──
     let data_dir = env_setting("SID_DATA_DIR")?.unwrap_or_else(|| "/var/lib/sid".into());
-    let jwt_private_key_path = env_setting("SID_JWT_PRIVATE_KEY_PATH")?
-        .unwrap_or_else(|| format!("{}/jwt_private.pem", data_dir));
-    let jwt_public_key_path = env_setting("SID_JWT_PUBLIC_KEY_PATH")?
-        .unwrap_or_else(|| format!("{}/jwt_public.pem", data_dir));
     // No default: the issuer names every token and the installation's
     // organization domain, so a guessed one would be wrong everywhere.
     let issuer = env_setting("SID_ISSUER")?
@@ -673,15 +677,24 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         .context("SID_ISSUER is required")?;
     let issuer_base = Url::parse(&issuer).context("SID_ISSUER is not a URL")?;
 
-    if ensure_jwt_key_pair(&jwt_private_key_path, &jwt_public_key_path)? {
-        info!("Generated JWT key pair at '{}'", data_dir);
-        tracing::warn!("Set SID_JWT_PRIVATE_KEY_PATH for production use");
-    }
-
-    let private_pem = std::fs::read(&jwt_private_key_path)
-        .unwrap_or_else(|_| panic!("Cannot read JWT private key: {}", jwt_private_key_path));
-    let public_pem = std::fs::read(&jwt_public_key_path)
-        .unwrap_or_else(|_| panic!("Cannot read JWT public key: {}", jwt_public_key_path));
+    let own_key = match host.own_tokens {
+        OwnTokens::Issued => {
+            let jwt_private_key_path = env_setting("SID_JWT_PRIVATE_KEY_PATH")?
+                .unwrap_or_else(|| format!("{}/jwt_private.pem", data_dir));
+            let jwt_public_key_path = env_setting("SID_JWT_PUBLIC_KEY_PATH")?
+                .unwrap_or_else(|| format!("{}/jwt_public.pem", data_dir));
+            if ensure_jwt_key_pair(&jwt_private_key_path, &jwt_public_key_path)? {
+                info!("Generated JWT key pair at '{}'", data_dir);
+                tracing::warn!("Set SID_JWT_PRIVATE_KEY_PATH for production use");
+            }
+            let private_pem = std::fs::read(&jwt_private_key_path)
+                .with_context(|| format!("read the JWT private key {jwt_private_key_path}"))?;
+            let public_pem = std::fs::read(&jwt_public_key_path)
+                .with_context(|| format!("read the JWT public key {jwt_public_key_path}"))?;
+            Some((zeroize::Zeroizing::new(private_pem), public_pem))
+        }
+        OwnTokens::BrowserOnly => None,
+    };
 
     // A set but malformed or out-of-range lifetime stops startup rather than
     // silently falling back to a default.
@@ -903,22 +916,34 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     )
     .await
     .context("account API verifier")?;
-    let jwt = Arc::new(
-        JwtService::new(&private_pem, &public_pem, issuer.clone())?
-            .with_access_token_ttl(access_token_ttl)
-            .with_account_api(Arc::new(account_api)),
-    );
-    let tokens = jwt.shared_verifier();
+    let account_api = Arc::new(account_api);
+    let (jwt, tokens) = match own_key {
+        Some((private_pem, public_pem)) => {
+            let jwt = Arc::new(
+                JwtService::new(&private_pem, &public_pem, issuer.clone())?
+                    .with_access_token_ttl(access_token_ttl)
+                    .with_account_api(account_api),
+            );
+            let tokens = jwt.shared_verifier();
+            (Some(jwt), tokens)
+        }
+        None => (
+            None,
+            Arc::new(TokenVerifier::account_api_only(issuer.clone(), account_api)),
+        ),
+    };
 
     // ── OAuth2 ──
-    let oauth2 =
-        Arc::new(OAuth2Server::new(*jwt.issuance()).with_refresh_token_ttl(refresh_token_ttl));
+    let oauth2 = Arc::new(
+        OAuth2Server::new(TokenIssuance::default().with_access_token_ttl(access_token_ttl))
+            .with_refresh_token_ttl(refresh_token_ttl),
+    );
 
     let app_state = AppState {
         storage: storage.clone(),
         oauth2: oauth2.clone(),
         webauthn: webauthn.clone(),
-        jwt: jwt.clone(),
+        tokens: tokens.clone(),
         opaque_router: opaque_router.clone(),
         opaque_zkpp: opaque_zkpp.clone(),
         revocation_cache: revocation_cache.clone(),
@@ -1145,6 +1170,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         oauth2.clone(),
         webauthn.clone(),
         jwt.clone(),
+        tokens.clone(),
         opaque_router.clone(),
         opaque_zkpp.clone(),
         revocation_cache.clone(),
