@@ -937,6 +937,36 @@ fn the_relying_party_follows_its_settings() {
     assert!(webauthn_relying_party(&issuer, None, Some("not a url".into())).is_err());
 }
 
+/// The process-wide parts carry the public feeds the given settings enable
+/// and only those: the installation-owned providers are never among them,
+/// and none is built for `none`. A host builds them once and every
+/// installation it composes shares them. Bug prevented: each composed
+/// installation built and refreshed its own copies of the public feeds.
+#[tokio::test]
+async fn shared_parts_carry_the_enabled_public_feeds() {
+    // The feeds' HTTP clients need the process's TLS provider, as a host
+    // installs it at start.
+    sid_crypto::tls::aws_lc::provider()
+        .install_default()
+        .expect("no TLS provider is installed yet");
+    let cache: Arc<dyn sid_plugin::cache::CacheBackend> =
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new());
+    let of = |providers: &str| {
+        Settings::of(
+            [("SID_IPINTEL_PROVIDERS".to_owned(), providers.to_owned())]
+                .into_iter()
+                .collect(),
+        )
+    };
+    let shared = SharedParts::build(&of("firehol,allowlist,self_learned"), cache.clone())
+        .await
+        .unwrap();
+    let names: Vec<_> = shared.ip_feeds.iter().map(|f| f.source_name()).collect();
+    assert_eq!(names, ["firehol_level1"]);
+    let none = SharedParts::build(&of("none"), cache).await.unwrap();
+    assert!(none.ip_feeds.is_empty());
+}
+
 /// The address intelligence providers an installation runs are those its
 /// own settings enable, not the process environment's. Bug prevented: a
 /// host composing installations selected each one's allowlist and learned
