@@ -663,6 +663,8 @@ impl SharedParts {
             ));
             // Failures are logged and the refresh task tries again.
             refresher.reload_all().await;
+            // Refreshed under a lease named by these feeds, apart from the
+            // lease of an installation's own providers over the same cache.
             refresh.hold(&sid_authn::ip_intelligence::spawn_refresh_task(
                 refresher,
                 std::time::Duration::from_secs(3600),
