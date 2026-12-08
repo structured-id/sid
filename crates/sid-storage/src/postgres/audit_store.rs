@@ -14,6 +14,19 @@ use crate::audit_log::PostgresAuditLog;
 /// holds the same tables.
 const SCHEMA: &str = include_str!("audit.sql");
 
+/// The first days of the month `now` falls in (UTC) and of the next one: the
+/// partitions kept ready so records never land in the default partition.
+fn prepared_months(now: Timestamp) -> SidResult<[jiff::civil::Date; 2]> {
+    let this = now
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date()
+        .first_of_month();
+    let next = this
+        .checked_add(jiff::Span::new().months(1))
+        .map_err(|_| SidError::Validation(format!("no month after {this}")))?;
+    Ok([this, next])
+}
+
 /// Audit chains in a PostgreSQL database of a host apart from the engine
 /// backend (the SaaS tenant runtime's catalog): its mutations append their
 /// record inside their own transaction ([`Self::record_in_tx`]), and its
@@ -102,15 +115,34 @@ impl PgAuditStore {
     /// so records never land in the default partition. Idempotent and safe
     /// on every replica.
     pub async fn prepare_partitions(&self, now: Timestamp) -> SidResult<()> {
-        let this = now
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .date()
-            .first_of_month();
-        let next = this
-            .checked_add(jiff::Span::new().months(1))
-            .map_err(|_| SidError::Validation(format!("no month after {this}")))?;
-        for month in [this, next] {
+        for month in prepared_months(now)? {
             audit_retention::ensure_partition(&self.pool, month).await?;
+        }
+        Ok(())
+    }
+
+    /// Create, on `conn` inside the transaction the caller holds, the
+    /// partitions of the month `now` falls in and the next one in the
+    /// existing installation schema `schema`: the host that prepared an
+    /// installation's store keeps its audit storage, since the role the
+    /// installation runs as may create no table. Names resolve in `schema`
+    /// alone until that transaction ends (`SET LOCAL`). Idempotent and safe
+    /// on every replica.
+    pub async fn prepare_partitions_in(
+        conn: &mut sqlx::PgConnection,
+        schema: &str,
+        now: Timestamp,
+    ) -> SidResult<()> {
+        crate::migrator::validate_schema_name(schema)?;
+        // The validated identifier, quoted: it cannot end the statement.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL search_path TO \"{schema}\""
+        )))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| SidError::Storage(format!("search path of {schema}: {e}")))?;
+        for month in prepared_months(now)? {
+            audit_retention::ensure_partition(&mut *conn, month).await?;
         }
         Ok(())
     }

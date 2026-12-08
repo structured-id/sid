@@ -53,9 +53,9 @@ pub enum AuditStorage {
     /// The installation prepares them ahead and removes them under its
     /// retention.
     Kept(AuditRetention),
-    /// The host that prepared the installation's store keeps them with
-    /// [`manage_audit_partitions`] under its own access: the installation's
-    /// role may create and drop no table.
+    /// The host that prepared the installation's store keeps them under its
+    /// own access (on PostgreSQL with `PgAuditStore::prepare_partitions_in`):
+    /// the installation's role may create and drop no table.
     Host,
 }
 
