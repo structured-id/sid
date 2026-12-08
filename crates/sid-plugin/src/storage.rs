@@ -2194,11 +2194,24 @@ pub trait StorageBackend:
 
     // === DATA EXPORT OPERATIONS ===
 
-    /// Insert a new export job; an existing id is `Conflict`, never replaced.
-    async fn create_export_job(&self, job: &ExportJob, ctx: MutationContext) -> Result<()>;
+    /// Insert a new export job with its prepared `archive` (a ready job's;
+    /// none for a job that holds none); an existing id is `Conflict`, never
+    /// replaced. The archive is kept with the job, so every process of the
+    /// installation and its moved store serve the same bytes.
+    async fn create_export_job(
+        &self,
+        job: &ExportJob,
+        archive: Option<&[u8]>,
+        ctx: MutationContext,
+    ) -> Result<()>;
+
+    /// The archive of export job `job_id` while the job is ready; none once it
+    /// is downloaded, expired or never held one.
+    async fn get_export_archive(&self, job_id: uuid::Uuid) -> Result<Option<Vec<u8>>>;
 
     /// Record the download of a ready, unexpired export; `false` when the
-    /// export is not ready, has expired or was already acknowledged.
+    /// export is not ready, has expired or was already acknowledged. The
+    /// archive is released with it.
     async fn acknowledge_export_job(
         &self,
         id: uuid::Uuid,
@@ -2207,7 +2220,8 @@ pub trait StorageBackend:
     ) -> Result<bool>;
 
     /// Close the download window of a ready export whose window has passed;
-    /// `false` when it is not ready or its window is still open.
+    /// `false` when it is not ready or its window is still open. The archive
+    /// is released with it.
     async fn expire_export_job(
         &self,
         id: uuid::Uuid,

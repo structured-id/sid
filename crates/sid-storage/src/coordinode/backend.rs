@@ -2500,8 +2500,17 @@ impl StorageBackend for CoordinodeBackend {
 
     // === DATA EXPORT ===
 
-    async fn create_export_job(&self, job: &ExportJob, ctx: MutationContext) -> Result<()> {
-        CoordinodeBackend::create_export_job(self, job, ctx).await
+    async fn create_export_job(
+        &self,
+        job: &ExportJob,
+        archive: Option<&[u8]>,
+        ctx: MutationContext,
+    ) -> Result<()> {
+        CoordinodeBackend::create_export_job(self, job, archive, ctx).await
+    }
+
+    async fn get_export_archive(&self, job_id: Uuid) -> Result<Option<Vec<u8>>> {
+        CoordinodeBackend::get_export_archive(self, job_id).await
     }
 
     async fn acknowledge_export_job(

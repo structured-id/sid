@@ -73,6 +73,30 @@ fn test_a_snapshot_before_issued_subjects_is_refused_by_its_version() {
     assert!(matches!(refused, SnapshotError::Format(18)), "{refused}");
 }
 
+// A snapshot of the format before export jobs carried their archive (23)
+// holds bare jobs: it is refused by its version as a format this build does
+// not read. Bug prevented: an earlier snapshot with an export job passed the
+// version check under an unchanged number and failed deep in its body as
+// if it were damaged.
+#[test]
+fn test_a_snapshot_before_export_archives_is_refused_by_its_version() {
+    let mut job = ExportJob::new(
+        sid_core::models::ProfileId::generate(),
+        sid_core::models::ExportFormat::Json,
+    );
+    job.mark_ready(2, "ab".repeat(32));
+    let mut snapshot = Snapshot::new("sqlite");
+    snapshot.export_jobs.push(ExportJobSnapshot {
+        job: job.clone(),
+        archive: Some(b"{}".to_vec()),
+    });
+    let mut earlier = serde_json::to_value(&snapshot).unwrap();
+    earlier["metadata"]["version"] = serde_json::json!(23);
+    earlier["export_jobs"][0] = serde_json::to_value(&job).unwrap();
+    let refused = Snapshot::parse(earlier.to_string().as_bytes()).unwrap_err();
+    assert!(matches!(refused, SnapshotError::Format(23)), "{refused}");
+}
+
 // A session exported in a snapshot names its Profile as `profile_id` and is
 // read back with the same Profile and session.
 #[test]

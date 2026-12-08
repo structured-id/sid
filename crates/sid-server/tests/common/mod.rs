@@ -1883,10 +1883,7 @@ impl TestServices {
             storage.clone(),
             cascade_service.clone(),
         ));
-        let data_export = Arc::new(DataExportService::new(
-            storage.clone(),
-            "/tmp/sid-test-exports".to_string(),
-        ));
+        let data_export = Arc::new(DataExportService::new(storage.clone()));
 
         let auth = auth_service(
             storage.clone(),

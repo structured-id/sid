@@ -85,10 +85,14 @@ async fn acknowledge_export_answers_by_outcome() {
     );
 
     let mut lapsed = ExportJob::new(owner.id, ExportFormat::Json);
-    lapsed.mark_ready("exports/a.json".into(), 1, "ab".repeat(32));
+    lapsed.mark_ready(1, "ab".repeat(32));
     lapsed.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1));
     svc.storage
-        .create_export_job(&lapsed, AuditEntry::system("test", "export").into())
+        .create_export_job(
+            &lapsed,
+            Some(b"{}"),
+            AuditEntry::system("test", "export").into(),
+        )
         .await
         .unwrap();
     let expired = svc
@@ -104,9 +108,13 @@ async fn acknowledge_export_answers_by_outcome() {
 
     let mut ready = ExportJob::new(owner.id, ExportFormat::Json);
     ready.created_at = lapsed.created_at + jiff::SignedDuration::from_secs(1);
-    ready.mark_ready("exports/b.json".into(), 1, "cd".repeat(32));
+    ready.mark_ready(1, "cd".repeat(32));
     svc.storage
-        .create_export_job(&ready, AuditEntry::system("test", "export").into())
+        .create_export_job(
+            &ready,
+            Some(b"{}"),
+            AuditEntry::system("test", "export").into(),
+        )
         .await
         .unwrap();
     svc.identity

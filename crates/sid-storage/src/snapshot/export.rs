@@ -179,7 +179,10 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
             snapshot.closure_requests.push(closure);
         }
         if let Some(job) = backend.get_export_job(pid).await? {
-            snapshot.export_jobs.push(job);
+            let archive = backend.get_export_archive(job.id).await?;
+            snapshot
+                .export_jobs
+                .push(super::ExportJobSnapshot { job, archive });
         }
         snapshot
             .consents

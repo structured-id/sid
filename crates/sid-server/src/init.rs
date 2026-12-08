@@ -1066,10 +1066,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         &key_manager,
     )?;
 
-    // Under the data directory by default: the installation's volume keeps
-    // prepared exports across restarts, which a temporary directory does not.
-    let export_dir = setting("SID_EXPORT_DIR")?.unwrap_or_else(|| format!("{data_dir}/exports"));
-    let data_export = Arc::new(DataExportService::new(storage.clone(), export_dir));
+    // Prepared exports are kept with their jobs in the installation's store.
+    let data_export = Arc::new(DataExportService::new(storage.clone()));
 
     // Event bus: SID_NATS_URL unset / `embedded` bundles nats-server with
     // JetStream under the data directory, a nats:// or tls:// URL connects to

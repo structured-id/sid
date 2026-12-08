@@ -58,10 +58,7 @@ fn harness(storage: Arc<dyn StorageBackend>) -> Harness {
         FeatureFlagService::disabled(),
         cascade.clone(),
         Arc::new(AccountClosureService::new(storage.clone(), cascade)),
-        Arc::new(DataExportService::new(
-            storage.clone(),
-            "/tmp/sid-test-exports".to_string(),
-        )),
+        Arc::new(DataExportService::new(storage.clone())),
     );
     Harness {
         identity,

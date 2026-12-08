@@ -18,6 +18,14 @@ use super::{
     uuid_col,
 };
 
+/// An export job's columns without its archive, which only a download reads.
+macro_rules! sqlite_export_job_columns {
+    () => {
+        "id, profile_id, format, status, size_bytes, checksum_sha256, created_at, ready_at, \
+         expires_at"
+    };
+}
+
 /// Whitespace-separated list column.
 fn words(row: &sqlx::sqlite::SqliteRow, name: &str) -> SidResult<Vec<String>> {
     let raw: String = col(row, name)?;
@@ -73,7 +81,6 @@ fn row_to_export_job(row: &sqlx::sqlite::SqliteRow) -> SidResult<ExportJob> {
         profile_id: col(row, "profile_id")?,
         format: parsed_col::<ExportFormat>(row, "format")?,
         status: parsed_col::<ExportStatus>(row, "status")?,
-        archive_path: col(row, "archive_path")?,
         size_bytes: col(row, "size_bytes")?,
         checksum_sha256: col(row, "checksum_sha256")?,
         created_at: dt_col(row, "created_at")?,
@@ -502,7 +509,7 @@ impl SqliteBackend {
             id,
             at,
             audit,
-            "UPDATE export_jobs SET status = 'downloaded'
+            "UPDATE export_jobs SET status = 'downloaded', archive = NULL
              WHERE id = ?1 AND status = 'ready' AND expires_at > ?2",
         )
         .await
@@ -518,7 +525,7 @@ impl SqliteBackend {
             id,
             at,
             audit,
-            "UPDATE export_jobs SET status = 'expired'
+            "UPDATE export_jobs SET status = 'expired', archive = NULL
              WHERE id = ?1 AND status = 'ready' AND expires_at <= ?2",
         )
         .await
@@ -527,18 +534,19 @@ impl SqliteBackend {
     pub(crate) async fn create_export_job_impl(
         &self,
         job: &ExportJob,
+        archive: Option<&[u8]>,
         audit: MutationContext,
     ) -> SidResult<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query(
-            "INSERT INTO export_jobs (id, profile_id, format, status, archive_path, size_bytes, checksum_sha256, created_at, ready_at, expires_at)
+            "INSERT INTO export_jobs (id, profile_id, format, status, archive, size_bytes, checksum_sha256, created_at, ready_at, expires_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(job.id)
         .bind(job.profile_id)
         .bind(job.format.as_str())
         .bind(job.status.as_str())
-        .bind(&job.archive_path)
+        .bind(archive)
         .bind(job.size_bytes)
         .bind(&job.checksum_sha256)
         .bind(fmt_dt(&job.created_at))
@@ -554,9 +562,12 @@ impl SqliteBackend {
         &self,
         profile_id: ProfileId,
     ) -> SidResult<Option<ExportJob>> {
-        let row = sqlx::query(
-            "SELECT * FROM export_jobs WHERE profile_id = ? ORDER BY created_at DESC LIMIT 1",
-        )
+        // The job without its archive: a status read never carries the bytes.
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            sqlite_export_job_columns!(),
+            " FROM export_jobs WHERE profile_id = ? ORDER BY created_at DESC LIMIT 1"
+        ))
         .bind(profile_id)
         .fetch_optional(&self.pool)
         .await
@@ -564,15 +575,33 @@ impl SqliteBackend {
         row.as_ref().map(row_to_export_job).transpose()
     }
 
+    pub(crate) async fn get_export_archive_impl(
+        &self,
+        job_id: uuid::Uuid,
+    ) -> SidResult<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT archive FROM export_jobs WHERE id = ? AND status = 'ready'",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))?
+        .flatten())
+    }
+
     pub(crate) async fn get_export_job_by_id_impl(
         &self,
         job_id: uuid::Uuid,
     ) -> SidResult<Option<ExportJob>> {
-        let row = sqlx::query("SELECT * FROM export_jobs WHERE id = ?")
-            .bind(job_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            sqlite_export_job_columns!(),
+            " FROM export_jobs WHERE id = ?"
+        ))
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))?;
         row.as_ref().map(row_to_export_job).transpose()
     }
 

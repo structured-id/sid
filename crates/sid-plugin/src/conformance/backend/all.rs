@@ -270,6 +270,7 @@ macro_rules! __storage_conformance {
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],export_job:
                 test_export_job_roundtrip
+                test_only_a_ready_export_holds_an_archive
                 test_export_job_status_transitions
                 test_export_job_commits_owed_work
             );

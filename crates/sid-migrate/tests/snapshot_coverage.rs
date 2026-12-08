@@ -657,11 +657,18 @@ async fn directory(source: &SqliteBackend, profile: &Profile) {
         )
         .await
         .unwrap();
+    // A ready export with its archive: after the move it serves the same
+    // bytes.
+    let mut export = ExportJob::new(profile.id, ExportFormat::Json);
+    export.mark_ready(EXPORT_ARCHIVE.len() as i64, "ab".repeat(32));
     source
-        .create_export_job(&ExportJob::new(profile.id, ExportFormat::Json), ctx())
+        .create_export_job(&export, Some(EXPORT_ARCHIVE), ctx())
         .await
         .unwrap();
 }
+
+/// The ready export archive the coverage seeds.
+const EXPORT_ARCHIVE: &[u8] = b"{\"export_version\":\"1.0\",\"profile\":{}}";
 
 /// The installation's integrations: a machine user with a credential and an
 /// impersonation grant, a personal access token, an upstream provider with

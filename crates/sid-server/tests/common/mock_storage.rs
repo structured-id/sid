@@ -145,6 +145,8 @@ pub struct MockStorageInner {
     /// The last period issued.
     operation_periods_issued: u64,
     export_jobs: HashMap<Uuid, ExportJob>,
+    /// Ready export jobs' archives.
+    export_archives: HashMap<Uuid, Vec<u8>>,
     /// Password histories by owner, as the checker reads them.
     histories: HashMap<ProfileId, PasswordHistory>,
     /// The history evaluator's own store, in the same mock as a standalone
@@ -6557,7 +6559,12 @@ impl StorageBackend for MockStorage {
     }
 
     // === DATA EXPORT ===
-    async fn create_export_job(&self, job: &ExportJob, ctx: MutationContext) -> SidResult<()> {
+    async fn create_export_job(
+        &self,
+        job: &ExportJob,
+        archive: Option<&[u8]>,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.export_jobs.contains_key(&job.id) {
             return Err(sid_core::Error::Conflict(
@@ -6566,7 +6573,20 @@ impl StorageBackend for MockStorage {
         }
         inner.owe(&ctx)?;
         inner.export_jobs.insert(job.id, job.clone());
+        if let Some(archive) = archive {
+            inner.export_archives.insert(job.id, archive.to_vec());
+        }
         Ok(())
+    }
+    async fn get_export_archive(&self, id: Uuid) -> SidResult<Option<Vec<u8>>> {
+        let inner = self.inner.lock().unwrap();
+        let ready = inner
+            .export_jobs
+            .get(&id)
+            .is_some_and(|job| job.status == ExportStatus::Ready);
+        Ok(ready
+            .then(|| inner.export_archives.get(&id).cloned())
+            .flatten())
     }
     async fn acknowledge_export_job(
         &self,
@@ -6585,6 +6605,7 @@ impl StorageBackend for MockStorage {
         if let Some(job) = inner.export_jobs.get_mut(&id) {
             job.status = ExportStatus::Downloaded;
         }
+        inner.export_archives.remove(&id);
         Ok(true)
     }
     async fn expire_export_job(
@@ -6594,15 +6615,19 @@ impl StorageBackend for MockStorage {
         _: MutationContext,
     ) -> SidResult<bool> {
         let mut inner = self.inner.lock().unwrap();
-        match inner.export_jobs.get_mut(&id) {
+        let expired = match inner.export_jobs.get_mut(&id) {
             Some(job)
                 if job.status == ExportStatus::Ready && job.expires_at.is_some_and(|e| e <= at) =>
             {
                 job.status = ExportStatus::Expired;
-                Ok(true)
+                true
             }
-            _ => Ok(false),
+            _ => false,
+        };
+        if expired {
+            inner.export_archives.remove(&id);
         }
+        Ok(expired)
     }
     async fn get_export_job(&self, profile_id: ProfileId) -> SidResult<Option<ExportJob>> {
         let inner = self.inner.lock().unwrap();

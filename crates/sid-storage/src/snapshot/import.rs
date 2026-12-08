@@ -1475,12 +1475,22 @@ pub async fn import(
         )
         .await?;
     }
-    for job in &snapshot.export_jobs {
+    for moved in &snapshot.export_jobs {
+        let job = &moved.job;
         result.export_jobs += created(
             backend
-                .create_export_job(job, audit("import_export_job", &job.id.to_string()))
+                .create_export_job(
+                    job,
+                    moved.archive.as_deref(),
+                    audit("import_export_job", &job.id.to_string()),
+                )
                 .await,
-            || async { Ok(backend.get_export_job_by_id(job.id).await?.as_ref() == Some(job)) },
+            || async {
+                Ok(
+                    backend.get_export_job_by_id(job.id).await?.as_ref() == Some(job)
+                        && backend.get_export_archive(job.id).await? == moved.archive,
+                )
+            },
         )
         .await?;
     }
