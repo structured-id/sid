@@ -946,9 +946,7 @@ fn the_relying_party_follows_its_settings() {
 async fn shared_parts_carry_the_enabled_public_feeds() {
     // The feeds' HTTP clients need the process's TLS provider, as a host
     // installs it at start.
-    sid_crypto::tls::aws_lc::provider()
-        .install_default()
-        .expect("no TLS provider is installed yet");
+    crate::test_tls::install_provider();
     let cache: Arc<dyn sid_plugin::cache::CacheBackend> =
         Arc::new(sid_plugin::cache::InMemoryCacheBackend::new());
     let of = |providers: &str| {

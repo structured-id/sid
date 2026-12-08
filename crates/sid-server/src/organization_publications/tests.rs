@@ -115,12 +115,7 @@ async fn any_failed_candidate_passes_to_the_next() {
 async fn a_connection_without_a_publication_does_not_hide_the_others() {
     // A publication's HTTPS client needs the process's TLS provider, as the
     // server installs it at start.
-    static PROVIDER: std::sync::Once = std::sync::Once::new();
-    PROVIDER.call_once(|| {
-        sid_crypto::tls::aws_lc::provider()
-            .install_default()
-            .expect("the test process's only TLS provider");
-    });
+    crate::test_tls::install_provider();
     let store = Arc::new(
         sid_storage::sqlite::SqliteBackend::new_in_memory()
             .await

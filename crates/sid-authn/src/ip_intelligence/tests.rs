@@ -322,11 +322,24 @@ async fn test_aggregator_provider_error_fails_classification() {
 #[tokio::test]
 async fn follower_replica_loads_the_leaders_feed() {
     let cache: Arc<dyn CacheBackend> = Arc::new(sid_plugin::cache::InMemoryCacheBackend::new());
-    // Another replica holds the refresh lock and has stored a fresh list.
-    cache
-        .set_nx("ipintel:refresh:lock", b"1", Duration::from_secs(300))
-        .await
-        .unwrap();
+    let tor = Arc::new(with_tls(|| TorExitProvider::new(cache.clone())));
+    let follower = IpIntelligenceAggregator::new(
+        vec![tor as Arc<dyn IpIntelligenceProvider>],
+        no_cache(),
+        Duration::from_secs(60),
+    );
+    // Another replica holds this group's refresh lock and has stored a fresh
+    // list.
+    assert!(
+        cache
+            .set_nx(
+                &follower.refresh_lease_key(),
+                b"1",
+                Duration::from_secs(300)
+            )
+            .await
+            .unwrap()
+    );
     cache
         .set(
             "ipintel:tor:nodes",
@@ -335,13 +348,6 @@ async fn follower_replica_loads_the_leaders_feed() {
         )
         .await
         .unwrap();
-
-    let tor = Arc::new(with_tls(|| TorExitProvider::new(cache.clone())));
-    let follower = IpIntelligenceAggregator::new(
-        vec![tor as Arc<dyn IpIntelligenceProvider>],
-        no_cache(),
-        Duration::from_secs(60),
-    );
     try_leader_refresh(&follower, &cache).await;
 
     let result = follower
@@ -349,6 +355,84 @@ async fn follower_replica_loads_the_leaders_feed() {
         .await
         .unwrap();
     assert!(result.is_tor_exit(), "the follower kept a stale list");
+}
+
+/// A provider that counts its refreshes and reloads.
+struct Counting {
+    name: &'static str,
+    refreshes: std::sync::atomic::AtomicUsize,
+    reloads: std::sync::atomic::AtomicUsize,
+}
+
+impl Counting {
+    fn new(name: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            refreshes: Default::default(),
+            reloads: Default::default(),
+        })
+    }
+    fn refreshes(&self) -> usize {
+        self.refreshes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn reloads(&self) -> usize {
+        self.reloads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl IpIntelligenceProvider for Counting {
+    async fn classify(&self, _ip: IpAddr) -> Result<Option<IpClassification>, IpIntelError> {
+        Ok(None)
+    }
+    async fn refresh(&self) -> Result<(), IpIntelError> {
+        self.refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    async fn reload(&self) -> Result<(), IpIntelError> {
+        self.reloads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn source_name(&self) -> &str {
+        self.name
+    }
+}
+
+/// Two refresh groups over one cache (the process's public feeds and an
+/// installation's own providers) each refresh their own sources: the lease
+/// one group holds does not make the other only reload. Bug prevented: both
+/// took one lease key, so whichever group refreshed first left the other
+/// reading data nobody fetched, the public feeds stale indefinitely.
+#[tokio::test]
+async fn refresh_groups_over_one_cache_each_refresh_their_sources() {
+    let cache: Arc<dyn CacheBackend> = Arc::new(sid_plugin::cache::InMemoryCacheBackend::new());
+    let (public, own) = (Counting::new("public"), Counting::new("own"));
+    let public_group = IpIntelligenceAggregator::new(
+        vec![public.clone() as Arc<dyn IpIntelligenceProvider>],
+        no_cache(),
+        Duration::from_secs(60),
+    );
+    let own_group = IpIntelligenceAggregator::new(
+        vec![own.clone() as Arc<dyn IpIntelligenceProvider>],
+        no_cache(),
+        Duration::from_secs(60),
+    );
+
+    try_leader_refresh(&own_group, &cache).await;
+    try_leader_refresh(&public_group, &cache).await;
+    assert_eq!((own.refreshes(), public.refreshes()), (1, 1));
+    assert_eq!(public.reloads(), 0, "the public feeds only reloaded");
+
+    // Another replica of the same group follows the leader of that group.
+    let replica = IpIntelligenceAggregator::new(
+        vec![public.clone() as Arc<dyn IpIntelligenceProvider>],
+        no_cache(),
+        Duration::from_secs(60),
+    );
+    try_leader_refresh(&replica, &cache).await;
+    assert_eq!((public.refreshes(), public.reloads()), (1, 1));
 }
 
 /// Serves `body` once over plain HTTP and returns its URL.
