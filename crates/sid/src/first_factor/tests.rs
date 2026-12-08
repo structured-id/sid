@@ -440,6 +440,95 @@ async fn a_context_finishes_only_its_own_accounts_operation() {
     );
 }
 
+/// The enrollment page reads its context's CSRF token only for the operation
+/// it continues, only once the context is authorized, and without spending
+/// it: the token read is the one the registration steps accept. Another
+/// context's cookie, an unauthorized or spent context and a native context
+/// read nothing.
+/// Bugs prevented: a page in another tab reading the token of a context it
+/// does not continue, a token disclosed before the assigning authority
+/// confirmed the holder, a read that spent the context.
+#[tokio::test]
+async fn the_page_reads_the_csrf_of_the_authorized_context_it_continues() {
+    let at = installation().await;
+    let account = assigned(&at.backend).await;
+    let opened = at
+        .enrollments
+        .open(account, START, CeremonyClient::Browser)
+        .await
+        .unwrap();
+    let secret = || BrowserSecret::decode(&opened.secret.encode()).unwrap();
+    assert_eq!(
+        at.enrollments
+            .browser_csrf(&secret(), &opened.operation)
+            .await
+            .unwrap(),
+        None,
+        "an unauthorized context discloses its token"
+    );
+    at.enrollments
+        .authorize(&opened.operation, account, START)
+        .await
+        .unwrap();
+    let other = at
+        .enrollments
+        .open(account, START, CeremonyClient::Browser)
+        .await
+        .unwrap();
+    assert_eq!(
+        at.enrollments
+            .browser_csrf(&secret(), &other.operation)
+            .await
+            .unwrap(),
+        None,
+        "a cookie read another operation's token"
+    );
+    let read = at
+        .enrollments
+        .browser_csrf(&secret(), &opened.operation)
+        .await
+        .unwrap();
+    assert_eq!(read, opened.csrf);
+    // Reading spent nothing: the token read enrolls the account.
+    assert_eq!(
+        at.enrollments
+            .browser_csrf(&secret(), &opened.operation)
+            .await
+            .unwrap(),
+        opened.csrf
+    );
+    enroll(&at, &opened, "admin", b"Str0ngP@ssword1")
+        .await
+        .1
+        .unwrap();
+    assert_eq!(
+        at.enrollments
+            .browser_csrf(&secret(), &opened.operation)
+            .await
+            .unwrap(),
+        None,
+        "a spent context discloses its token"
+    );
+
+    let native = at
+        .enrollments
+        .open(account, START, CeremonyClient::Native)
+        .await
+        .unwrap();
+    at.enrollments
+        .authorize(&native.operation, account, START)
+        .await
+        .unwrap();
+    let native_secret = BrowserSecret::decode(&native.secret.encode()).unwrap();
+    assert_eq!(
+        at.enrollments
+            .browser_csrf(&native_secret, &native.operation)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
 /// Two authorized contexts racing for one account enroll one first factor:
 /// the other is refused as an enrolled factor with nothing written.
 #[tokio::test]
