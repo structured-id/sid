@@ -888,11 +888,8 @@ fn assemble(c: CeComponents, services: CeServices) -> anyhow::Result<Assembled<I
 /// The HTTP form of an installation a host dispatches to: REST, native gRPC
 /// and gRPC-Web as one service, with no listener of its own.
 #[cfg(feature = "http")]
-pub type HostedHttp = tower::util::BoxCloneSyncService<
-    http::Request<Body>,
-    http::Response<axum::body::Body>,
-    std::convert::Infallible,
->;
+pub type HostedHttp =
+    tower::util::BoxCloneSyncService<http::Request<Body>, http::Response<Body>, Infallible>;
 
 /// An installation assembled with no listener, for a host that dispatches
 /// its requests to it; its background work runs until [`Self::stop`].
@@ -929,7 +926,14 @@ pub fn assemble_hosted(
         ..
     } = assemble(c, services, config)?;
     let http = http
-        .map(|form| form.proxy.service(form.upstream).map(HostedHttp::new))
+        .map(|form| {
+            form.proxy.service(form.upstream).map(|service| {
+                HostedHttp::new(<_ as tower::ServiceExt<http::Request<Body>>>::map_response(
+                    service,
+                    |response: http::Response<_>| response.map(Body::new),
+                ))
+            })
+        })
         .transpose()?;
     Ok(HostedInstallation {
         routes,
