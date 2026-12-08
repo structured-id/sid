@@ -112,6 +112,18 @@ async fn account_api_token(c: &CeComponents, account: &Profile, session: &Sessio
 /// installation's token or configuration could act at its neighbour.
 #[test]
 fn composed_installations_keep_their_own_settings_and_tokens() {
+    // Installation settings the process holds but no installation was given:
+    // each refuses to start where it is read, so an installation reading
+    // them from the process instead of its own settings fails to compose.
+    for (name, value) in [
+        ("SID_ZKPP_ENABLED", "maybe"),
+        ("SID_ZKPP_SKIP_PROOF", "maybe"),
+        ("SID_CAPTCHA_PROVIDER", "unknown"),
+        ("SID_ISSUER", "not a url"),
+    ] {
+        // SAFETY: the test's only thread so far; the runtime starts below.
+        unsafe { std::env::set_var(name, value) };
+    }
     sid_crypto::tls::aws_lc::provider()
         .install_default()
         .expect("no TLS provider is installed yet");
@@ -203,11 +215,12 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
         );
 
         // Assembled with no listener, each serves a request a host hands its
-        // HTTP form, as itself.
+        // HTTP form, as itself; stopped, it leaves nothing of it running.
         for (c, issuer) in [
             (a, "https://a.sid.example.com"),
             (b, "https://b.sid.example.com"),
         ] {
+            let store = Arc::downgrade(&c.storage);
             let services = sid_server::serve::CeServices::new(&c, Default::default())
                 .await
                 .unwrap();
@@ -233,6 +246,17 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
             let discovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(discovery["issuer"], issuer, "{discovery}");
             hosted.stop().await.unwrap();
+            // Bug prevented: a background task the stop did not end kept the
+            // installation's store, so a host composing and removing
+            // installations accumulated their tasks and connection pools.
+            let released = async {
+                while store.upgrade().is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), released)
+                .await
+                .expect("a stopped installation keeps nothing of its store");
         }
     });
 }

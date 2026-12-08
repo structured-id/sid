@@ -71,8 +71,32 @@ pub fn audit_retention_from_lookup(
     Ok(sid::AuditRetention { days, action })
 }
 
+/// The ZKPP server, swapped in once its keys are ready.
+type ZkppServer = Arc<arc_swap::ArcSwap<Option<Arc<ZkppOpaqueServer>>>>;
+
+/// Tasks an installation runs for as long as it lives: ended when its
+/// components are released, so a host removing it leaves none running.
+#[derive(Default)]
+pub(crate) struct OwnedTasks(Vec<tokio::task::AbortHandle>);
+
+impl OwnedTasks {
+    pub(crate) fn hold(&mut self, task: &tokio::task::JoinHandle<()>) {
+        self.0.push(task.abort_handle());
+    }
+}
+
+impl Drop for OwnedTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// All initialized CE components and gRPC services.
 pub struct CeComponents {
+    /// Its tasks for its whole life, ended with it.
+    pub(crate) _tasks: OwnedTasks,
     pub storage: Arc<dyn StorageBackend>,
     /// The installation's own bearer-token signer; none in a host whose
     /// sign-ins end in browser sessions only.
@@ -684,6 +708,14 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         .parse()?;
     let settings = host.settings.clone();
     let setting = |name: &str| settings.get(name);
+    // The same settings as an environment variable read reports them, for
+    // readers that take one: a setting the source cannot read is refused, as
+    // a value that is no text is, never read as unset.
+    let var = |name: &str| match setting(name) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(std::env::VarError::NotPresent),
+        Err(_) => Err(std::env::VarError::NotUnicode(std::ffi::OsString::new())),
+    };
 
     // ── Storage backend ──
 
@@ -839,7 +871,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // ── ZKPP ──
     let zkpp_cache_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| ".sid-data".to_string());
-    let (opaque_zkpp, zkpp_ready) = init_zkpp(&opaque_router, &zkpp_cache_dir);
+    let (opaque_zkpp, zkpp_ready) = init_zkpp(var, &opaque_router, &zkpp_cache_dir)?;
 
     // ── Feature flags ──
     let feature_flags = init_feature_flags()?;
@@ -1169,6 +1201,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // Background refresh: hourly for the providers this installation owns.
     // Cloud provider uses 2-day cache TTL internally (effectively daily refresh).
     // Self-learned and allowlist refresh from DB every hour.
+    let mut tasks = OwnedTasks::default();
     if !refreshed.is_empty() {
         let refresher = Arc::new(IpIntelligenceAggregator::new(
             refreshed,
@@ -1178,11 +1211,11 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         // Start from what the replicas already published; failures are
         // logged and the refresh task tries again.
         refresher.reload_all().await;
-        sid_authn::ip_intelligence::spawn_refresh_task(
+        tasks.hold(&sid_authn::ip_intelligence::spawn_refresh_task(
             refresher,
             std::time::Duration::from_secs(3600), // 1 hour
             cache_backend.clone(),
-        );
+        ));
     }
 
     // ── GeoIP resolution: priority chain with cache ──
@@ -1192,8 +1225,9 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     };
 
     // A provider that was asked for and cannot run stops startup.
-    let captcha_provider = sid_authn::captcha::build_captcha_provider_from_env(&captcha_pow_key)
-        .map_err(|e| anyhow::anyhow!("CAPTCHA: {e}"))?;
+    let captcha_provider =
+        sid_authn::captcha::captcha_provider_from(|name| var(name).ok(), &captcha_pow_key)
+            .map_err(|e| anyhow::anyhow!("CAPTCHA: {e}"))?;
 
     // One authorization evaluator for every service of this process.
     let authz_engine = Arc::new(sid_authz::CeAuthzEngine::new(storage.clone()));
@@ -1206,13 +1240,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         sid_authn::browser_session::BrowserCookie::for_issuer(&local_issuer.handle);
 
     let history_authority = password_history_authority(
-        // A setting the source cannot read is refused, as a value that is no
-        // text is: never read as unset.
-        |name| match setting(name) {
-            Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(std::env::VarError::NotPresent),
-            Err(_) => Err(std::env::VarError::NotUnicode(std::ffi::OsString::new())),
-        },
+        var,
         storage.as_ref(),
         || local_history_keys.open(),
         std::path::Path::new(&master_key_path),
@@ -1520,6 +1548,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         scim_resource,
         #[cfg(feature = "scim")]
         scim_issuer,
+        _tasks: tasks,
         storage,
         jwt,
         tokens,
@@ -2044,18 +2073,16 @@ fn zkpp_settings(
 /// Proofs are mandatory by default; optional setup still verifies every proof.
 /// The SRS is cached under `cache_dir`.
 fn init_zkpp(
+    var: impl Fn(&str) -> Result<String, std::env::VarError>,
     router: &Arc<OpaqueRouter>,
     cache_dir: &str,
-) -> (
-    Arc<arc_swap::ArcSwap<Option<Arc<ZkppOpaqueServer>>>>,
-    sid_authn::opaque_zkpp::setup::ZkppReady,
-) {
+) -> anyhow::Result<(ZkppServer, sid_authn::opaque_zkpp::setup::ZkppReady)> {
     let settings = zkpp_settings(
-        std::env::var("SID_ZKPP_ENABLED"),
-        std::env::var("SID_ZKPP_SKIP_PROOF"),
-        std::env::var("SID_ZKPP_POLICY_VERSION"),
+        var("SID_ZKPP_ENABLED"),
+        var("SID_ZKPP_SKIP_PROOF"),
+        var("SID_ZKPP_POLICY_VERSION"),
     )
-    .unwrap_or_else(|e| panic!("ZKPP configuration: {e}"));
+    .map_err(|e| anyhow::anyhow!("ZKPP configuration: {e}"))?;
     // Registration, change and reset run their OPAQUE on this server whether
     // or not proofs are verified; a router this server cannot serve is a
     // deployment error found here at start when proofs are verified.
@@ -2064,7 +2091,7 @@ fn init_zkpp(
         &settings,
         std::path::Path::new(cache_dir),
     )
-    .unwrap_or_else(|e| panic!("ZKPP: {e}"))
+    .map_err(|e| anyhow::anyhow!("ZKPP: {e}"))
 }
 
 /// Initialize feature flag service from env vars; a set but unreadable or
