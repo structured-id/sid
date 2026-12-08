@@ -296,7 +296,7 @@ impl TestIssuer {
                 Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
                 storage.clone(),
                 sid_authz::cedar::CedarService::new(),
-                jwt.clone(),
+                jwt.shared_verifier(),
                 revocation.clone(),
                 audit_log,
             )

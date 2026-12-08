@@ -618,7 +618,7 @@ fn guarded_identity(
     let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
     let access = std::sync::Arc::new(Access::new(
         std::sync::Arc::new(rules),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         svc.storage.clone(),
         svc.revocation_cache.clone(),

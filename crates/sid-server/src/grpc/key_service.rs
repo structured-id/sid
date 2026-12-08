@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use sid::signing_keys::{KeyAdministrator, SigningKeyError, SigningKeys};
 use sid_authn::issuer::{IssuerRegistry, JwksCachePolicy};
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::ResourceTokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::service_auth::{AuthenticatedService, ServiceCaller};
@@ -76,7 +76,7 @@ fn denied() -> Status {
 
 pub struct KeyServiceImpl {
     storage: Arc<dyn StorageBackend>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     keys: SigningKeys,
     /// Services admitted besides the administrator; none: administrators
@@ -88,13 +88,13 @@ impl KeyServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         issuers: Arc<IssuerRegistry>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             keys: SigningKeys::new(storage.clone(), issuers, JwksCachePolicy::DEFAULT),
             storage,
-            jwt,
+            tokens,
             revocation,
             services: None,
         }
@@ -174,7 +174,7 @@ impl KeyServiceImpl {
                 Err(status) => return Err(status),
             }
         }
-        let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
+        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
         KeyAdministrator::administrator(&caller).map_err(refusal)
     }
 }

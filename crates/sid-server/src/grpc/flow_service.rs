@@ -5,7 +5,7 @@
 
 use sid::flows::{FlowError, Flows};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -44,7 +44,7 @@ fn refusal(e: FlowError) -> Status {
 /// The authenticated caller and the flows it manages, shared by both
 /// services.
 struct Host {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     flows: Flows,
 }
@@ -52,18 +52,18 @@ struct Host {
 impl Host {
     fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             flows: Flows::new(storage),
         }
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
-        authenticate(req, self.jwt.verifier(), &self.revocation).await
+        authenticate(req, &self.tokens, &self.revocation).await
     }
 }
 
@@ -72,10 +72,10 @@ pub struct FlowConfigServiceImpl(Host);
 impl FlowConfigServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
-        Self(Host::new(storage, jwt, revocation))
+        Self(Host::new(storage, tokens, revocation))
     }
 }
 
@@ -84,10 +84,10 @@ pub struct FlowActionServiceImpl(Host);
 impl FlowActionServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
-        Self(Host::new(storage, jwt, revocation))
+        Self(Host::new(storage, tokens, revocation))
     }
 }
 

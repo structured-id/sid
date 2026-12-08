@@ -154,7 +154,7 @@ impl CeServices {
         }
         let mut access = sid_infra::authn::access::Access::new(
             std::sync::Arc::new(rules),
-            c.jwt.clone(),
+            c.tokens.clone(),
             c.revocation_cache.clone(),
             c.storage.clone(),
             c.revocation_cache.clone(),
@@ -272,7 +272,7 @@ impl CeServices {
             .add(GovernanceServiceServer::new(
                 crate::grpc::governance_service::GovernanceServiceImpl::new(
                     c.storage.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -286,7 +286,7 @@ impl CeServices {
             .add(EventStreamServiceServer::new(
                 crate::grpc::event_stream_service::EventStreamServiceImpl::new(
                     c.event_bus.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -298,7 +298,7 @@ impl CeServices {
             .add(EntryConnectionServiceServer::new(
                 crate::grpc::entry_connection_service::EntryConnectionServiceImpl::new(
                     c.entry_connections.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -315,7 +315,7 @@ impl CeServices {
                         c.identities.clone(),
                         c.organization.id,
                     )),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),
             ))
@@ -330,7 +330,7 @@ impl CeServices {
             .add(RealmServiceServer::new(
                 crate::grpc::realm_service::RealmServiceImpl::new(
                     c.storage.clone(),
-                    c.jwt.clone(),
+                    c.tokens.clone(),
                     c.revocation_cache.clone(),
                     c.key_manager.clone(),
                     c.web_settings.clone(),
@@ -340,7 +340,7 @@ impl CeServices {
             .add(
                 sid_proto::sid::v1::admin::site_service_server::SiteServiceServer::new(
                     crate::grpc::site_service::SiteServiceImpl::new(
-                        c.jwt.clone(),
+                        c.tokens.clone(),
                         c.revocation_cache.clone(),
                         c.site.clone(),
                     ),
@@ -392,7 +392,7 @@ impl CeServices {
                 .add(ProvisioningServiceServer::new(
                     crate::grpc::provisioning_service::ProvisioningServiceImpl::new(
                         c.storage.clone(),
-                        c.jwt.clone(),
+                        c.tokens.clone(),
                         c.revocation_cache.clone(),
                         c.scim_issuer.clone(),
                         c.scim_resource.clone(),

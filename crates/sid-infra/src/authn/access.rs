@@ -24,7 +24,7 @@ use sid_authn::caller::{
     BrowserCaller, BrowserSessionRefusal, CallerError, CurrentToken, TokenKind, TokenSource,
     Verified, authenticate_browser_session, authenticate_token,
 };
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::{OwnTokenError, ResourceTokenVerifier};
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::service_auth::{AuthenticatedService, authenticate_service};
@@ -354,7 +354,7 @@ pub struct BrowserSessions {
 /// What the guard verifies credentials with.
 pub struct Access {
     rules: Arc<AccessRules>,
-    tokens: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     current: Arc<dyn CurrentToken>,
     storage: Arc<dyn StorageBackend>,
     revocation: Arc<RevocationCache>,
@@ -369,11 +369,11 @@ pub struct Access {
 }
 
 impl Access {
-    /// A guard of `rules` verifying the installation's tokens with the
-    /// verifier of `tokens` and their currency with `current`.
+    /// A guard of `rules` verifying the installation's tokens with `tokens`
+    /// and their currency with `current`.
     pub fn new(
         rules: Arc<AccessRules>,
-        tokens: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         current: Arc<dyn CurrentToken>,
         storage: Arc<dyn StorageBackend>,
         revocation: Arc<RevocationCache>,
@@ -530,61 +530,58 @@ impl Access {
             // No bearer: the installation's own page with its session cookie.
             return self.admit_browser(path, rule, headers, extensions).await;
         };
-        let (kind, granted) =
-            match authenticate_token(token, self.tokens.verifier(), self.current.as_ref()).await {
-                Ok(verified) => {
-                    // The same current administrator assignment the browser
-                    // session is admitted with.
-                    let verified = verified
-                        .at_installation(self.storage.as_ref())
-                        .await
-                        .map_err(IntoStatus::into_status)?;
-                    let kind = match (verified.source, verified.caller.kind()) {
-                        (TokenSource::AccountApi, _) => CredentialKind::AccountApi,
-                        (TokenSource::Installation, TokenKind::Interactive) => {
-                            CredentialKind::OwnSession
-                        }
-                        (TokenSource::Installation, TokenKind::Impersonation) => {
-                            CredentialKind::Impersonation
-                        }
-                    };
-                    let granted = scope_set(&verified.claims.scope);
-                    extensions.insert(Arc::new(verified));
-                    (kind, granted)
-                }
-                Err(CallerError::Unauthenticated) => {
-                    let service = path
-                        .strip_prefix('/')
-                        .and_then(|p| p.split_once('/'))
-                        .map(|(service, _)| service)
-                        .unwrap_or_default();
-                    let verifier = match self.service_tokens.get(service) {
-                        Some(verifier) if rule.admits(CredentialKind::Client) => verifier,
-                        _ => return Err(CallerError::Unauthenticated.into_status()),
-                    };
-                    let caller = authenticate_service(
-                        token,
-                        self.storage.as_ref(),
-                        verifier,
-                        &self.revocation,
-                    )
+        let (kind, granted) = match authenticate_token(token, &self.tokens, self.current.as_ref())
+            .await
+        {
+            Ok(verified) => {
+                // The same current administrator assignment the browser
+                // session is admitted with.
+                let verified = verified
+                    .at_installation(self.storage.as_ref())
                     .await
-                    .map_err(|e| match e {
-                        OwnTokenError::Unauthenticated => {
-                            CallerError::Unauthenticated.into_status()
-                        }
-                        storage => storage.into_status(),
-                    })?;
-                    let granted = scopes
-                        .iter()
-                        .filter(|s| caller.may(s))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    extensions.insert(Arc::new(caller));
-                    (CredentialKind::Client, granted)
-                }
-                Err(other) => return Err(other.into_status()),
-            };
+                    .map_err(IntoStatus::into_status)?;
+                let kind = match (verified.source, verified.caller.kind()) {
+                    (TokenSource::AccountApi, _) => CredentialKind::AccountApi,
+                    (TokenSource::Installation, TokenKind::Interactive) => {
+                        CredentialKind::OwnSession
+                    }
+                    (TokenSource::Installation, TokenKind::Impersonation) => {
+                        CredentialKind::Impersonation
+                    }
+                };
+                let granted = scope_set(&verified.claims.scope);
+                extensions.insert(Arc::new(verified));
+                (kind, granted)
+            }
+            Err(CallerError::Unauthenticated) => {
+                let service = path
+                    .strip_prefix('/')
+                    .and_then(|p| p.split_once('/'))
+                    .map(|(service, _)| service)
+                    .unwrap_or_default();
+                let verifier = match self.service_tokens.get(service) {
+                    Some(verifier) if rule.admits(CredentialKind::Client) => verifier,
+                    _ => return Err(CallerError::Unauthenticated.into_status()),
+                };
+                let caller =
+                    authenticate_service(token, self.storage.as_ref(), verifier, &self.revocation)
+                        .await
+                        .map_err(|e| match e {
+                            OwnTokenError::Unauthenticated => {
+                                CallerError::Unauthenticated.into_status()
+                            }
+                            storage => storage.into_status(),
+                        })?;
+                let granted = scopes
+                    .iter()
+                    .filter(|s| caller.may(s))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                extensions.insert(Arc::new(caller));
+                (CredentialKind::Client, granted)
+            }
+            Err(other) => return Err(other.into_status()),
+        };
         if !rule.admits(kind) {
             return Err(CallerError::Denied.into_status());
         }

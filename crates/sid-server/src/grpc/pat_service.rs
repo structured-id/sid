@@ -4,7 +4,7 @@
 
 use sid::pats::{PatError, Pats};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::pat::PAT_MAX_ACTIVE_PER_USER;
 use sid_infra::authn::caller::authenticate;
@@ -64,7 +64,7 @@ fn refusal(e: PatError) -> Status {
 
 /// gRPC service for personal access token management.
 pub struct PatServiceImpl {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation_cache: Arc<RevocationCache>,
     pats: Pats,
 }
@@ -73,18 +73,18 @@ impl PatServiceImpl {
     /// Create a new PAT service instance.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation_cache: Arc<RevocationCache>,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation_cache,
             pats: Pats::new(storage),
         }
     }
 
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation_cache).await
+        authenticate(request, &self.tokens, &self.revocation_cache).await
     }
 }
 

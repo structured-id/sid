@@ -123,7 +123,7 @@ impl Installation {
         let revocations = revocation.listen().await;
         let project = ProjectServiceImpl::new(
             self.storage.clone(),
-            common::test_jwt(),
+            common::test_jwt().shared_verifier(),
             revocation.clone(),
             self.issuer.clone(),
             None,

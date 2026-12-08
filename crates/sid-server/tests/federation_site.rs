@@ -60,7 +60,7 @@ async fn installed() -> Installed {
                 recipient,
                 organization.id,
             )),
-            test_jwt(),
+            test_jwt().shared_verifier(),
             test_revocation(),
         ),
         organization: organization.id.into_uuid(),

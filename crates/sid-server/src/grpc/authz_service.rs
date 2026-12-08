@@ -9,7 +9,7 @@ use sid::authorization::{
     Actor, AssignmentRule, Authorization, AuthorizationError, InstallationAdministrator,
 };
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::ResourceTokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::token_state::{TokenState, current_state};
@@ -241,7 +241,7 @@ pub struct AuthzServiceImpl {
     storage: Arc<dyn StorageBackend>,
     /// Roles, assignments, groups and policies.
     authorization: Authorization,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     /// Verifies the tokens a permission checker obtained for this
     /// installation's authorization API; without it no service may ask
@@ -467,7 +467,7 @@ impl AuthzServiceImpl {
         engine: Arc<CeAuthzEngine<dyn StorageBackend>>,
         storage: Arc<dyn StorageBackend>,
         cedar: CedarService,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         audit: Arc<dyn AuditLog>,
     ) -> Self {
@@ -475,7 +475,7 @@ impl AuthzServiceImpl {
             engine,
             authorization: Authorization::new(storage.clone(), cedar),
             storage,
-            jwt,
+            tokens,
             revocation,
             service_tokens: None,
             managing: None,
@@ -1054,7 +1054,7 @@ impl AuthzServiceImpl {
     /// Authenticate the caller of `request`.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation).await
+        authenticate(request, &self.tokens, &self.revocation).await
     }
 
     /// Authenticate the caller of `request` as the installation's

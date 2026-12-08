@@ -67,7 +67,7 @@ async fn administers(svc: &TestServices, profile: ProfileId) -> bool {
 async fn claim_state(svc: &TestServices) -> AdministratorClaim {
     let enrollment = EnrollmentServiceImpl::new(
         svc.storage.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
     );
     enrollment

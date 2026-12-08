@@ -55,8 +55,11 @@ impl TokenSigner for JwtService {
 ///
 /// Services that only accept tokens hold this, never the signing key, so a
 /// compromised verifier cannot mint tokens.
+#[derive(Clone)]
 pub struct TokenVerifier {
-    decoding_key: DecodingKey,
+    /// The key of the installation's own session tokens; none in a host that
+    /// issues no session tokens, which then accepts none.
+    decoding_key: Option<DecodingKey>,
     issuer: String,
     /// The account API's tokens, when this installation serves the account
     /// integration's API.
@@ -87,10 +90,32 @@ impl TokenVerifier {
         let decoding_key = DecodingKey::from_ed_pem(public_key_pem)
             .map_err(|e| SidError::Internal(format!("Invalid Ed25519 public key: {}", e)))?;
         Ok(Self {
-            decoding_key,
+            decoding_key: Some(decoding_key),
             issuer,
             account: None,
         })
+    }
+
+    /// A verifier of a host that issues no session tokens of its own: it
+    /// accepts only the account API's tokens, verified by `account`.
+    pub fn account_api_only(
+        issuer: String,
+        account: std::sync::Arc<crate::account_api::AccountApiVerifier>,
+    ) -> Self {
+        Self {
+            decoding_key: None,
+            issuer,
+            account: Some(account),
+        }
+    }
+
+    /// Accept the account integration's API tokens, verified by `account`.
+    pub fn with_account_api(
+        mut self,
+        account: std::sync::Arc<crate::account_api::AccountApiVerifier>,
+    ) -> Self {
+        self.account = Some(account);
+        self
     }
 
     /// Verify `token` as either kind the installation's services accept: an
@@ -148,6 +173,9 @@ impl TokenVerifier {
     /// The checks every installation session token passes.
     fn validate_session_token(&self, token: &str) -> SidResult<AccessTokenClaims> {
         let refused = |why: &str| SidError::AuthenticationFailed(format!("Invalid token: {why}"));
+        let Some(key) = &self.decoding_key else {
+            return Err(refused("this installation issues no session tokens"));
+        };
         // RFC 7519 §5.1: `typ` JWT (case-insensitive), or absent.
         let typ = decode_header(token)
             .map_err(|e| refused(&e.to_string()))?
@@ -161,7 +189,7 @@ impl TokenVerifier {
         validation.validate_aud = false;
         validation.set_required_spec_claims(&["sub", "iss", "exp", "iat", "aud"]);
 
-        let claims = decode::<AccessTokenClaims>(token, &self.decoding_key, &validation)
+        let claims = decode::<AccessTokenClaims>(token, key, &validation)
             .map_err(|e| refused(&e.to_string()))?
             .claims;
         if claims.aud != [self.issuer.as_str()] {
@@ -191,7 +219,8 @@ fn awaits_second_factor(claims: &AccessTokenClaims) -> bool {
 /// for `encoding_key` to prevent accidental key leakage in logs.
 pub struct JwtService {
     encoding_key: EncodingKey,
-    verifier: TokenVerifier,
+    /// Shared with the services that only verify, which hold no signing key.
+    verifier: std::sync::Arc<TokenVerifier>,
     decoding_key: DecodingKey,
     issuer: String,
     /// The lifetimes every token this installation issues is given, whoever
@@ -526,7 +555,7 @@ impl JwtService {
 
         let public_key_bytes = extract_ed25519_pubkey(public_key_pem)?;
         let key_id = compute_key_thumbprint(&public_key_bytes);
-        let verifier = TokenVerifier::new(public_key_pem, issuer.clone())?;
+        let verifier = std::sync::Arc::new(TokenVerifier::new(public_key_pem, issuer.clone())?);
 
         Ok(Self {
             encoding_key,
@@ -551,7 +580,8 @@ impl JwtService {
         mut self,
         account: std::sync::Arc<crate::account_api::AccountApiVerifier>,
     ) -> Self {
-        self.verifier.account = Some(account);
+        // Copied only when the verifier is already shared.
+        std::sync::Arc::make_mut(&mut self.verifier).account = Some(account);
         self
     }
 
@@ -649,6 +679,11 @@ impl JwtService {
     /// The verify-only half of this service, for components that accept tokens.
     pub fn verifier(&self) -> &TokenVerifier {
         &self.verifier
+    }
+
+    /// The verifier, for a service that only accepts tokens.
+    pub fn shared_verifier(&self) -> std::sync::Arc<TokenVerifier> {
+        self.verifier.clone()
     }
 
     /// Issue an OIDC ID token.

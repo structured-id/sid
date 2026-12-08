@@ -36,7 +36,7 @@ async fn served(svc: &TestServices) -> AuthServiceClient<tonic::transport::Chann
     let access = Arc::new(
         Access::new(
             Arc::new(rules),
-            svc.jwt.clone(),
+            svc.jwt.shared_verifier(),
             svc.revocation_cache.clone(),
             svc.storage.clone(),
             svc.revocation_cache.clone(),

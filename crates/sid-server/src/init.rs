@@ -15,7 +15,7 @@ use sid_authn::ip_intelligence::{
     AllowlistProvider, CloudRangeProvider, FireholProvider, IpIntelligenceAggregator,
     IpIntelligenceProvider, SelfLearnedReputationProvider, TorExitProvider,
 };
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::{JwtService, TokenVerifier};
 use sid_authn::magic_link::MagicLinkService;
 use sid_authn::oauth2::OAuth2Server;
 use sid_authn::opaque::OpaqueRouter;
@@ -75,6 +75,8 @@ pub fn audit_retention_from_lookup(
 pub struct CeComponents {
     pub storage: Arc<dyn StorageBackend>,
     pub jwt: Arc<JwtService>,
+    /// What the services that only accept tokens verify them with.
+    pub tokens: Arc<TokenVerifier>,
     pub oauth2: Arc<OAuth2Server>,
     pub webauthn: Arc<WebAuthnServer>,
     pub opaque_router: Arc<OpaqueRouter>,
@@ -906,6 +908,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             .with_access_token_ttl(access_token_ttl)
             .with_account_api(Arc::new(account_api)),
     );
+    let tokens = jwt.shared_verifier();
 
     // ── OAuth2 ──
     let oauth2 =
@@ -995,7 +998,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     let identity_svc = Arc::new(IdentityServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
         feature_flags.clone(),
         cascade_service.clone(),
@@ -1225,7 +1228,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let upstream_svc = Arc::new(crate::grpc::upstream_service::UpstreamServiceImpl::new(
         storage.clone(),
         key_manager.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
         auth_svc.clone(),
     ));
@@ -1246,7 +1249,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     let project_svc = Arc::new(ProjectServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
         local_issuer.clone(),
         Some(sid::projects::SiteRegistrar {
@@ -1284,7 +1287,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             authz_engine.clone(),
             storage.clone(),
             cedar,
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             audit_log.clone(),
         )
@@ -1295,30 +1298,30 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     let admin_svc = Arc::new(AdminServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
         cascade_service.clone(),
         auth_svc.clone(),
     ));
     let branding_svc = Arc::new(crate::grpc::branding_service::BrandingServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
     ));
     let flow_config_svc = Arc::new(crate::grpc::flow_service::FlowConfigServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
     ));
     let flow_action_svc = Arc::new(crate::grpc::flow_service::FlowActionServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
     ));
     let delivery_svc = Arc::new(
         crate::grpc::delivery_service::DeliveryManagementServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
         ),
     );
@@ -1340,7 +1343,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let enrollment_svc = Arc::new(
         crate::grpc::enrollment_service::EnrollmentServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
         )
         .with_invite_services(invite_services)
@@ -1366,21 +1369,21 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         crate::grpc::key_service::KeyServiceImpl::new(
             storage.clone(),
             issuers.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
         )
         .with_key_services(key_services),
     );
     let security_svc = Arc::new(crate::grpc::security_service::SecurityServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
         audit_log.clone(),
         cache_backend.clone(),
     ));
     let account_svc = Arc::new(crate::grpc::account_service::AccountServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        tokens.clone(),
         revocation_cache.clone(),
     ));
 
@@ -1432,6 +1435,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         scim_issuer,
         storage,
         jwt,
+        tokens,
         oauth2,
         webauthn,
         opaque_router,

@@ -46,7 +46,7 @@ async fn service() -> (
     ));
     let svc = SecurityServiceImpl::new(
         storage,
-        common::test_jwt(),
+        common::test_jwt().shared_verifier(),
         revocation,
         common::RecordingAuditLog::shared(),
         cache,

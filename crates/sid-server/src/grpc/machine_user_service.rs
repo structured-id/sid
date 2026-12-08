@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use sid::machines::{MachineError, Machines};
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -32,20 +32,20 @@ use tonic::{Request, Response, Status};
 /// gRPC service for machine user management.
 pub struct MachineUserServiceImpl {
     machines: Machines,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
 }
 
 impl MachineUserServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         organization: sid_core::models::OrgId,
     ) -> Self {
         Self {
             machines: Machines::new(storage, revocation.clone(), organization),
-            jwt,
+            tokens,
             revocation,
         }
     }
@@ -55,7 +55,7 @@ impl MachineUserServiceImpl {
     /// first; each operation checks it again for every other entry point.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<sid_authn::caller::Caller, Status> {
-        let caller = authenticate(request, self.jwt.verifier(), &self.revocation).await?;
+        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
         caller.require_admin().or_status()?;
         Ok(caller)
     }

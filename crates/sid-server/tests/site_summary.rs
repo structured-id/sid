@@ -48,7 +48,7 @@ async fn services(admin_contact: Option<&str>) -> Services {
     };
     let settings = common::test_web_settings(storage.clone());
     let site = SiteServiceImpl::new(
-        test_jwt(),
+        test_jwt().shared_verifier(),
         test_revocation(),
         Arc::new(Site::new(
             storage.clone(),
@@ -62,7 +62,7 @@ async fn services(admin_contact: Option<&str>) -> Services {
     );
     let realm = RealmServiceImpl::new(
         storage.clone(),
-        test_jwt(),
+        test_jwt().shared_verifier(),
         test_revocation(),
         test_key_manager(),
         settings,

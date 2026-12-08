@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use sid::provisioning::{Provisioning, ProvisioningError};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::provisioning_connector::MAX_USABLE_CONNECTOR_CREDENTIALS;
 use sid_core::models::{OidcIssuer, ProtectedResource};
@@ -76,7 +76,7 @@ fn refusal(e: ProvisioningError) -> Status {
 /// The organization's provisioning connectors, managed by its
 /// administrators.
 pub struct ProvisioningServiceImpl {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     provisioning: Provisioning,
 }
@@ -86,21 +86,21 @@ impl ProvisioningServiceImpl {
     /// `directory`, served at `scim_base_url`.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         issuer: OidcIssuer,
         directory: ProtectedResource,
         scim_base_url: String,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             provisioning: Provisioning::new(storage, issuer, directory, scim_base_url),
         }
     }
 
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation).await
+        authenticate(request, &self.tokens, &self.revocation).await
     }
 
     /// The authenticated administrator: checked before the operation

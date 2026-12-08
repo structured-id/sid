@@ -47,7 +47,7 @@ fn authz_recording(svc: &TestServices, audit: Arc<common::RecordingAuditLog>) ->
         Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
         svc.storage.clone(),
         CedarService::new(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         audit,
     )

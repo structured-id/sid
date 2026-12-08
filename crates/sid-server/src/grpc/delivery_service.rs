@@ -4,7 +4,7 @@
 
 use sid::deliveries::{Deliveries, DeliveryError};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -36,7 +36,7 @@ fn refusal(e: DeliveryError) -> Status {
 }
 
 pub struct DeliveryManagementServiceImpl {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     deliveries: Deliveries,
 }
@@ -44,18 +44,18 @@ pub struct DeliveryManagementServiceImpl {
 impl DeliveryManagementServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             deliveries: Deliveries::new(storage),
         }
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
-        authenticate(req, self.jwt.verifier(), &self.revocation).await
+        authenticate(req, &self.tokens, &self.revocation).await
     }
 }
 

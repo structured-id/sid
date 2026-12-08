@@ -17,7 +17,7 @@ use sid::email_provider::{EmailProvider, EmailProviderError};
 use sid::login_settings::{LoginSettingsAdmin, LoginSettingsError};
 use sid::web_settings::{WebSettingsAdmin, WebSettingsError};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::{EmailProviderConfig, SmtpAuthMethod, SmtpEncryption};
 use sid_infra::authn::caller::authenticate;
@@ -42,7 +42,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, instrument, warn};
 
 pub struct RealmServiceImpl {
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     email: EmailProvider,
     login: LoginSettingsAdmin,
@@ -97,13 +97,13 @@ impl RealmServiceImpl {
     /// cookie issuer and the UI host that apply them.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         keys: Arc<dyn sid_keys::KeyManager>,
         web: Arc<WebSettingsAdmin>,
     ) -> Self {
         Self {
-            jwt,
+            tokens,
             revocation,
             login: LoginSettingsAdmin::new(storage.clone()),
             email: EmailProvider::new(storage, keys),
@@ -112,7 +112,7 @@ impl RealmServiceImpl {
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
-        authenticate(req, self.jwt.verifier(), &self.revocation).await
+        authenticate(req, &self.tokens, &self.revocation).await
     }
 }
 

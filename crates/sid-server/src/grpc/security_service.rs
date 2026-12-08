@@ -11,7 +11,7 @@
 use sid::security::{Security, SecurityError};
 use sid_admin::integrity::{IntegrityCheckRequest, IntegrityService, VerificationLayer};
 use sid_authn::caller::Caller;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -47,7 +47,7 @@ fn refusal(e: SecurityError) -> Status {
 
 pub struct SecurityServiceImpl {
     storage: Arc<dyn StorageBackend>,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     audit_log: Arc<dyn AuditLog>,
     rate_limit_stats: sid::rate_limit::RateLimitStats,
@@ -57,7 +57,7 @@ pub struct SecurityServiceImpl {
 impl SecurityServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         audit_log: Arc<dyn AuditLog>,
         cache: Arc<dyn sid_plugin::cache::CacheBackend>,
@@ -65,7 +65,7 @@ impl SecurityServiceImpl {
         Self {
             security: Security::new(storage.clone()),
             storage,
-            jwt,
+            tokens,
             revocation,
             audit_log,
             rate_limit_stats: sid::rate_limit::RateLimitStats::new(cache),
@@ -73,7 +73,7 @@ impl SecurityServiceImpl {
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
-        authenticate(req, self.jwt.verifier(), &self.revocation).await
+        authenticate(req, &self.tokens, &self.revocation).await
     }
 
     /// The authenticated administrator, for what the server reports itself.

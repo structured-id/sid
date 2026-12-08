@@ -48,7 +48,7 @@ async fn setup() -> (
     ));
     let svc = SecurityServiceImpl::new(
         storage.clone(),
-        jwt.clone(),
+        jwt.shared_verifier(),
         revocation,
         audit_log,
         no_cache,

@@ -95,7 +95,7 @@ async fn invites() -> Invites {
     );
     let enrollment = EnrollmentServiceImpl::new(
         svc.storage.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
     )
     .with_invite_services(InviteServices {
@@ -460,7 +460,7 @@ async fn the_invite_issuer_role_is_assigned_to_a_machine_user_on_one_resource() 
         Arc::new(sid_authz::CeAuthzEngine::new(i.svc.storage.clone())),
         i.svc.storage.clone(),
         sid_authz::cedar::CedarService::new(),
-        i.svc.jwt.clone(),
+        i.svc.jwt.shared_verifier(),
         i.svc.revocation_cache.clone(),
         common::RecordingAuditLog::shared(),
     );

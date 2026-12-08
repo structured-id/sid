@@ -8,7 +8,7 @@ use sid::identity::{AccountRecord, Identity, IdentityError};
 use sid_authn::account_closure::AccountClosureService;
 use sid_authn::caller::Caller;
 use sid_authn::data_export::DataExportService;
-use sid_authn::jwt::JwtService;
+use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_core::models::{OperationContext, PrincipalType};
@@ -182,7 +182,7 @@ fn deferred<T>(
 
 pub struct IdentityServiceImpl {
     identity: Identity,
-    jwt: Arc<JwtService>,
+    tokens: Arc<TokenVerifier>,
     revocation_cache: Arc<RevocationCache>,
     feature_flags: FeatureFlagService,
 }
@@ -190,7 +190,7 @@ pub struct IdentityServiceImpl {
 impl IdentityServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
-        jwt: Arc<JwtService>,
+        tokens: Arc<TokenVerifier>,
         revocation_cache: Arc<RevocationCache>,
         feature_flags: FeatureFlagService,
         cascade_service: Arc<RevocationCascadeService>,
@@ -199,7 +199,7 @@ impl IdentityServiceImpl {
     ) -> Self {
         Self {
             identity: Identity::new(storage, cascade_service, closure_service, data_export),
-            jwt,
+            tokens,
             revocation_cache,
             feature_flags,
         }
@@ -208,7 +208,7 @@ impl IdentityServiceImpl {
     /// The authenticated caller of `request`.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        authenticate(request, self.jwt.verifier(), &self.revocation_cache).await
+        authenticate(request, &self.tokens, &self.revocation_cache).await
     }
 }
 

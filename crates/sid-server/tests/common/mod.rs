@@ -1910,9 +1910,10 @@ impl TestServices {
             },
         );
 
+        let tokens = jwt.shared_verifier();
         let identity = Arc::new(IdentityServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             feature_flags.clone(),
             cascade_service.clone(),
@@ -1922,7 +1923,7 @@ impl TestServices {
 
         let project = Arc::new(ProjectServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             issuer.clone(),
             // This harness verifies no federation evidence; registering a
@@ -1931,27 +1932,27 @@ impl TestServices {
         ));
         let admin = AdminServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             cascade_service,
             auth.clone(),
         );
         let flow_config =
-            FlowConfigServiceImpl::new(storage.clone(), jwt.clone(), revocation_cache.clone());
+            FlowConfigServiceImpl::new(storage.clone(), tokens.clone(), revocation_cache.clone());
         let flow_action =
-            FlowActionServiceImpl::new(storage.clone(), jwt.clone(), revocation_cache.clone());
+            FlowActionServiceImpl::new(storage.clone(), tokens.clone(), revocation_cache.clone());
         let audit_log: Arc<dyn AuditLog> = Arc::new(NoOpAuditLog);
         let no_cache: Arc<dyn sid_plugin::cache::CacheBackend> = Arc::new(NoCacheBackend);
         let security = SecurityServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             audit_log,
             no_cache,
         );
         let account = sid_server::grpc::account_service::AccountServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
         );
         // The authorization service as a server composes it, without a
@@ -1961,7 +1962,7 @@ impl TestServices {
             Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
             storage.clone(),
             sid_authz::cedar::CedarService::new(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             RecordingAuditLog::shared(),
         ));
@@ -1975,14 +1976,14 @@ impl TestServices {
             .expect("the test server co-locates the history evaluator");
         let machine_user = sid_server::grpc::machine_user_service::MachineUserServiceImpl::new(
             storage.clone(),
-            jwt.clone(),
+            tokens.clone(),
             revocation_cache.clone(),
             test_org(),
         );
         let upstream = sid_server::grpc::upstream_service::UpstreamServiceImpl::new(
             storage.clone(),
             test_key_manager(),
-            jwt.clone(),
+            tokens,
             revocation_cache.clone(),
             auth.clone(),
         );

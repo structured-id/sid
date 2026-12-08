@@ -31,7 +31,7 @@ fn administrator() -> Profile {
 fn enrollment(svc: &TestServices) -> EnrollmentServiceImpl {
     EnrollmentServiceImpl::new(
         svc.storage.clone(),
-        svc.jwt.clone(),
+        svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
     )
 }
