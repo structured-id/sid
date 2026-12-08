@@ -936,3 +936,31 @@ fn the_relying_party_follows_its_settings() {
     assert_eq!(origin.as_str(), "https://login.example.com/");
     assert!(webauthn_relying_party(&issuer, None, Some("not a url".into())).is_err());
 }
+
+/// The address intelligence providers an installation runs are those its
+/// own settings enable, not the process environment's. Bug prevented: a
+/// host composing installations selected each one's allowlist and learned
+/// reputation from its own process, so an installation asking for its
+/// allowlist ran without it and one asking for none ran the process's.
+#[test]
+fn ip_providers_follow_the_installation_settings() {
+    let of = |value: Option<&str>| {
+        let settings = Settings::of(
+            value
+                .map(|v| ("SID_IPINTEL_PROVIDERS".to_owned(), v.to_owned()))
+                .into_iter()
+                .collect(),
+        );
+        enabled_ip_providers(&settings).unwrap()
+    };
+    assert_eq!(
+        of(Some("Allowlist, self_learned")),
+        ["allowlist", "self_learned"]
+    );
+    assert_eq!(of(Some("none")), Vec::<String>::new());
+    assert_eq!(of(Some("")), Vec::<String>::new());
+    assert_eq!(
+        of(None),
+        ["tor", "cloud", "firehol", "self_learned", "allowlist"]
+    );
+}

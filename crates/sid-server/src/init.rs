@@ -463,6 +463,20 @@ pub(crate) fn setting(
     }
 }
 
+/// The address intelligence providers `settings` enable
+/// (`SID_IPINTEL_PROVIDERS`, comma-separated: tor, cloud, firehol,
+/// self_learned, allowlist): all of them when unset, none for an empty list
+/// or `none`. Air-gapped deployments name `self_learned,allowlist`.
+pub(crate) fn enabled_ip_providers(settings: &Settings) -> anyhow::Result<Vec<String>> {
+    Ok(settings
+        .get("SID_IPINTEL_PROVIDERS")?
+        .unwrap_or_else(|| "tor,cloud,firehol,self_learned,allowlist".to_string())
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "none")
+        .collect())
+}
+
 /// The environment setting `name`, as [`setting`] reads it.
 pub fn env_setting(name: &str) -> anyhow::Result<Option<String>> {
     setting(name, std::env::var(name))
@@ -567,7 +581,8 @@ pub enum OwnTokens {
 }
 
 /// A store the host opened for the installation, with its schema already in
-/// place: it is used as given, nothing is migrated.
+/// place (the engine's tables and the history evaluator's): it is used as
+/// given, nothing is migrated.
 pub enum HostStore {
     /// A PostgreSQL store, its connections bound to the installation's role
     /// and schema.
@@ -585,7 +600,7 @@ impl HostStore {
                 audit_log: Arc::new(sid_storage::audit_log::PostgresAuditLog::new(
                     backend.pool().clone(),
                 )),
-                local_history_keys: LocalHistoryKeys::Postgres(
+                local_history_keys: LocalHistoryKeys::HostPostgres(
                     sid_storage::PgHistoryKeyStore::new(backend.pool().clone()),
                 ),
                 storage: Arc::new(backend),
@@ -1112,16 +1127,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     ));
 
     // ── IP Intelligence: configurable provider chain ──
-    // SID_IPINTEL_PROVIDERS: comma-separated list of enabled providers.
-    // Default: all providers enabled. Set to empty or "none" to disable all.
-    // Valid values: tor, cloud, firehol, self_learned, allowlist
-    // Air-gapped deployments: set to "self_learned,allowlist" (no external fetches).
-    let enabled_providers: Vec<String> = env_setting("SID_IPINTEL_PROVIDERS")?
-        .unwrap_or_else(|| "tor,cloud,firehol,self_learned,allowlist".to_string())
-        .split(',')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty() && s != "none")
-        .collect();
+    let enabled_providers = enabled_ip_providers(&settings)?;
 
     // The public feeds: the host's, refreshed once for every installation it
     // composes, or this installation's own.
@@ -1135,7 +1141,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             }
             if enabled_providers.iter().any(|p| p == "cloud") {
                 // Azure: optional, URL changes weekly. Configure via SID_IPINTEL_AZURE_URL.
-                feeds.push(match env_setting("SID_IPINTEL_AZURE_URL")? {
+                feeds.push(match setting("SID_IPINTEL_AZURE_URL")? {
                     Some(azure_url) => Arc::new(CloudRangeProvider::with_azure(
                         cache_backend.clone(),
                         azure_url,
@@ -1953,10 +1959,15 @@ pub fn spawn_cleanup_settlements(
 }
 
 /// The history evaluator's store in this installation's own database, used
-/// only when the evaluator runs in this process: its tables are created then.
+/// only when the evaluator runs in this process: its tables are created then,
+/// unless the host prepared them with the rest of the store.
 pub(crate) enum LocalHistoryKeys {
     #[cfg(feature = "storage-pg")]
     Postgres(sid_storage::PgHistoryKeyStore),
+    /// In a store the host opened: its tables are in place and its role may
+    /// create none.
+    #[cfg(feature = "storage-pg")]
+    HostPostgres(sid_storage::PgHistoryKeyStore),
     #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
     Sqlite(sid_storage::sqlite::SqliteHistoryKeyStore),
 }
@@ -1973,6 +1984,8 @@ impl LocalHistoryKeys {
                     .context("history evaluator migrations")?;
                 Arc::new(store)
             }
+            #[cfg(feature = "storage-pg")]
+            Self::HostPostgres(store) => Arc::new(store),
             #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
             Self::Sqlite(store) => Arc::new(store),
         })
