@@ -142,8 +142,9 @@ pub struct CeComponents {
     pub cascade_service: Arc<RevocationCascadeService>,
     /// Executes account closures whose grace period has ended.
     pub closure_service: Arc<AccountClosureService>,
-    /// How long audit records are kept and what happens to them after.
-    pub audit_retention: sid::AuditRetention,
+    /// Who keeps the audit storage's partitions: the installation under its
+    /// retention, or the host that opened its store.
+    pub audit_storage: sid::AuditStorage,
     /// Days a profile has to finish its password migration.
     pub migration_deadline_days: i64,
     /// The installation's OIDC issuers and their signers.
@@ -736,6 +737,9 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     refuse_renamed_setting(setting("SID_SQLITE_PATH")?.as_deref())?;
 
+    // A store the host opened keeps its tables as the host prepared them:
+    // the host also keeps the audit storage's partitions.
+    let store_of_host = host.store.is_some();
     let OpenedStore {
         storage,
         audit_log,
@@ -1508,7 +1512,11 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         revocation_cache.clone(),
     ));
 
-    let audit_retention = audit_retention_from_lookup(setting)?;
+    let audit_storage = if store_of_host {
+        sid::AuditStorage::Host
+    } else {
+        sid::AuditStorage::Kept(audit_retention_from_lookup(setting)?)
+    };
     let migration_deadline_days = match setting("SID_MIGRATION_DEADLINE_DAYS")? {
         Some(v) => v
             .parse()
@@ -1540,7 +1548,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         magic_link_mail,
         code_mail,
         reset_mail,
-        audit_retention,
+        audit_storage,
         migration_deadline_days,
         issuers,
         sign_in_page: Arc::new(ceremony_page.clone()),
@@ -1773,7 +1781,7 @@ pub fn engine(
             )),
             build_platform_admissions()?,
         ))),
-        audit_retention: c.audit_retention,
+        audit_storage: c.audit_storage,
         migration_deadline_days: c.migration_deadline_days,
         source: "sid-server".into(),
     })?;

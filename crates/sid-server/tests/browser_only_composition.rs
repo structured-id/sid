@@ -210,6 +210,9 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
         assert_eq!(a.issuer, "https://a.sid.example.com");
         assert_eq!(b.issuer, "https://b.sid.example.com");
         for (c, data) in [(&a, &data_a), (&b, &data_b)] {
+            // The host keeps the audit partitions of a store it opened: the
+            // installation's role creates and drops no table.
+            assert_eq!(c.audit_storage, sid::AuditStorage::Host);
             assert!(c.jwt.is_none());
             assert!(!data.path().join("jwt_private.pem").exists());
             assert!(!data.path().join("jwt_public.pem").exists());

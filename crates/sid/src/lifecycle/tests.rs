@@ -224,28 +224,8 @@ async fn an_unrunnable_handler_set_is_refused() {
 /// The CE maintenance names every job an installation owes.
 #[tokio::test]
 async fn the_ce_maintenance_owes_its_jobs() {
-    use crate::maintenance::CeMaintenance;
-    let storage = store().await;
-    let cascade = Arc::new(
-        sid_authn::revocation_cascade::RevocationCascadeService::new(
-            storage.clone(),
-            Arc::new(sid_authn::revocation_cache::RevocationCache::new(
-                Duration::from_secs(900),
-                Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
-            )),
-        ),
-    );
-    let maintenance = Maintenance::ce(CeMaintenance {
-        closures: Arc::new(sid_authn::account_closure::AccountClosureService::new(
-            storage.clone(),
-            cascade,
-        )),
-        storage,
-        history_evaluation: None,
-        audit_retention: crate::AuditRetention::default(),
-        migration_deadline_days: crate::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
-        source: "test".into(),
-    });
+    let maintenance =
+        ce_maintenance(crate::AuditStorage::Kept(crate::AuditRetention::default())).await;
     assert_eq!(
         maintenance.job_names(),
         [
@@ -262,4 +242,46 @@ async fn the_ce_maintenance_owes_its_jobs() {
             "principal_expiry",
         ]
     );
+}
+
+/// An installation over a store whose host keeps the audit partitions
+/// schedules no partition work: its role may create and drop no table, and
+/// the host prepares and removes them. Bug prevented: every hosted
+/// installation failed its audit maintenance daily on a denied DDL, and
+/// months past retention were never removed.
+#[tokio::test]
+async fn a_host_kept_audit_storage_owes_no_partition_job() {
+    let maintenance = ce_maintenance(crate::AuditStorage::Host).await;
+    assert!(
+        !maintenance.job_names().contains(&"audit_partition"),
+        "{:?}",
+        maintenance.job_names()
+    );
+    assert!(maintenance.job_names().contains(&"principal_expiry"));
+}
+
+/// The CE maintenance over a test store, its audit storage kept as `audit`.
+async fn ce_maintenance(audit: crate::AuditStorage) -> Maintenance {
+    use crate::maintenance::CeMaintenance;
+    let storage = store().await;
+    let cascade = Arc::new(
+        sid_authn::revocation_cascade::RevocationCascadeService::new(
+            storage.clone(),
+            Arc::new(sid_authn::revocation_cache::RevocationCache::new(
+                Duration::from_secs(900),
+                Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+            )),
+        ),
+    );
+    Maintenance::ce(CeMaintenance {
+        closures: Arc::new(sid_authn::account_closure::AccountClosureService::new(
+            storage.clone(),
+            cascade,
+        )),
+        storage,
+        history_evaluation: None,
+        audit_storage: audit,
+        migration_deadline_days: crate::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
+        source: "test".into(),
+    })
 }

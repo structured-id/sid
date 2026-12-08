@@ -135,7 +135,7 @@ fn installation(storage: Arc<dyn StorageBackend>, pool: sqlx::PgPool) -> Install
             resets: None,
         }),
         site_admissions: None,
-        audit_retention: sid::AuditRetention::default(),
+        audit_storage: sid::AuditStorage::Kept(sid::AuditRetention::default()),
         migration_deadline_days: sid::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
         source: "test".into(),
     })

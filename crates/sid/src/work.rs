@@ -22,7 +22,7 @@ use sid_plugin::event_bus::EventBus;
 use sid_plugin::storage::StorageBackend;
 
 use crate::auth_mail::{CodeMail, MagicLinkMail, ResetMail};
-use crate::maintenance::{AuditRetention, CeMaintenance, FirstRun, Job, Maintenance};
+use crate::maintenance::{AuditStorage, CeMaintenance, FirstRun, Job, Maintenance};
 
 /// The authentication mail an installation owes: sign-in codes always, and
 /// sign-in and reset links where those are enabled. The host builds them
@@ -57,7 +57,7 @@ pub struct CeWorkParts {
     /// when the host runs a federation site. Without one the publications
     /// the login settings owe still end, publishing nothing.
     pub site_admissions: Option<Arc<crate::federation_site::AdmissionPublications>>,
-    pub audit_retention: AuditRetention,
+    pub audit_storage: AuditStorage,
     pub migration_deadline_days: i64,
     /// The source the maintenance's alerts name.
     pub source: String,
@@ -92,7 +92,7 @@ impl CeWork {
             closures,
             mail,
             site_admissions,
-            audit_retention,
+            audit_storage,
             migration_deadline_days,
             source,
         } = parts;
@@ -153,7 +153,7 @@ impl CeWork {
             storage,
             closures,
             history_evaluation,
-            audit_retention,
+            audit_storage,
             migration_deadline_days,
             source,
         })
