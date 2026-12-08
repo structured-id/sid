@@ -551,6 +551,26 @@ pub enum HostStore {
     Postgres(sid_storage::PostgresBackend),
 }
 
+impl HostStore {
+    /// The store as the installation runs over it: its audit log and the
+    /// history evaluator's store over the same connections.
+    fn opened(self) -> OpenedStore {
+        match self {
+            #[cfg(feature = "storage-pg")]
+            Self::Postgres(backend) => OpenedStore {
+                audit_log: Arc::new(sid_storage::audit_log::PostgresAuditLog::new(
+                    backend.pool().clone(),
+                )),
+                local_history_keys: LocalHistoryKeys::Postgres(
+                    sid_storage::PgHistoryKeyStore::new(backend.pool().clone()),
+                ),
+                storage: Arc::new(backend),
+                sqlite_file: None,
+            },
+        }
+    }
+}
+
 /// What every installation a process composes shares: the public address
 /// intelligence feeds, refreshed once by the host, the GeoIP chain and the
 /// metrics. An installation's own address data (its learned reputation, its
@@ -581,16 +601,19 @@ struct OpenedStore {
 
 /// The PostgreSQL database the storage settings name, migrated.
 #[cfg(feature = "storage-pg")]
-async fn open_store() -> anyhow::Result<OpenedStore> {
-    let database_url = env_setting("SID_DATABASE_URL")?.context("SID_DATABASE_URL must be set")?;
-    let schema = env_setting("SID_STORAGE_POSTGRESQL_SCHEMA")?;
+async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
+    let database_url = settings
+        .get("SID_DATABASE_URL")?
+        .context("SID_DATABASE_URL must be set")?;
+    let schema = settings.get("SID_STORAGE_POSTGRESQL_SCHEMA")?;
     if let Some(ref s) = schema {
         info!(
             "Schema isolation enabled: tables will be created in schema '{}'",
             s
         );
     }
-    let max_connections = env_setting("SID_DATABASE_MAX_CONNECTIONS")?
+    let max_connections = settings
+        .get("SID_DATABASE_MAX_CONNECTIONS")?
         .map(|n| {
             n.parse::<u32>()
                 .context("SID_DATABASE_MAX_CONNECTIONS must be a whole number")
@@ -622,8 +645,9 @@ async fn open_store() -> anyhow::Result<OpenedStore> {
 
 /// The SQLite file the storage setting names, migrated.
 #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
-async fn open_store() -> anyhow::Result<OpenedStore> {
-    let sqlite_setting = env_setting("SID_STORAGE_SQLITE_PATH")?
+async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
+    let sqlite_setting = settings
+        .get("SID_STORAGE_SQLITE_PATH")?
         .unwrap_or_else(|| "/var/lib/sid/auth.db".to_string());
     let backend = sid_storage::sqlite::SqliteBackend::new(&sqlite_setting)
         .await
@@ -653,35 +677,42 @@ pub async fn init_ce() -> anyhow::Result<CeComponents> {
 
 /// Initialize the CE components with what `host` supplies.
 pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
+    // The process's own listener; everything the installation owns is read
+    // from the settings the host gives it.
     let grpc_addr: SocketAddr = env_setting("SID_GRPC_BIND")?
         .unwrap_or_else(|| "127.0.0.1:50051".to_string())
         .parse()?;
+    let settings = host.settings.clone();
+    let setting = |name: &str| settings.get(name);
 
     // ── Storage backend ──
 
-    refuse_renamed_setting(env_setting("SID_SQLITE_PATH")?.as_deref())?;
+    refuse_renamed_setting(setting("SID_SQLITE_PATH")?.as_deref())?;
 
     let OpenedStore {
         storage,
         audit_log,
         local_history_keys,
         sqlite_file,
-    } = open_store().await?;
+    } = match host.store {
+        Some(store) => store.opened(),
+        None => open_store(&settings).await?,
+    };
 
     // ── JWT keys ──
-    let data_dir = env_setting("SID_DATA_DIR")?.unwrap_or_else(|| "/var/lib/sid".into());
+    let data_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| "/var/lib/sid".into());
     // No default: the issuer names every token and the installation's
     // organization domain, so a guessed one would be wrong everywhere.
-    let issuer = env_setting("SID_ISSUER")?
+    let issuer = setting("SID_ISSUER")?
         .filter(|issuer| !issuer.is_empty())
         .context("SID_ISSUER is required")?;
     let issuer_base = Url::parse(&issuer).context("SID_ISSUER is not a URL")?;
 
     let own_key = match host.own_tokens {
         OwnTokens::Issued => {
-            let jwt_private_key_path = env_setting("SID_JWT_PRIVATE_KEY_PATH")?
+            let jwt_private_key_path = setting("SID_JWT_PRIVATE_KEY_PATH")?
                 .unwrap_or_else(|| format!("{}/jwt_private.pem", data_dir));
-            let jwt_public_key_path = env_setting("SID_JWT_PUBLIC_KEY_PATH")?
+            let jwt_public_key_path = setting("SID_JWT_PUBLIC_KEY_PATH")?
                 .unwrap_or_else(|| format!("{}/jwt_public.pem", data_dir));
             if ensure_jwt_key_pair(&jwt_private_key_path, &jwt_public_key_path)? {
                 info!("Generated JWT key pair at '{}'", data_dir);
@@ -698,7 +729,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // A set but malformed or out-of-range lifetime stops startup rather than
     // silently falling back to a default.
-    let access_token_ttl = match env_setting("SID_ACCESS_TOKEN_TTL_MINUTES")? {
+    let access_token_ttl = match setting("SID_ACCESS_TOKEN_TTL_MINUTES")? {
         Some(v) => v
             .parse::<u32>()
             .map_err(|e| format!("SID_ACCESS_TOKEN_TTL_MINUTES: {e}"))
@@ -709,7 +740,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             .unwrap_or_else(|e| panic!("{e}")),
         None => sid_authn::jwt::AccessTokenTtl::default(),
     };
-    let refresh_token_ttl_days: i64 = match env_setting("SID_REFRESH_TOKEN_TTL_DAYS")? {
+    let refresh_token_ttl_days: i64 = match setting("SID_REFRESH_TOKEN_TTL_DAYS")? {
         Some(v) => v
             .parse()
             .unwrap_or_else(|e| panic!("SID_REFRESH_TOKEN_TTL_DAYS: {e}")),
@@ -723,43 +754,48 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         });
 
     // ── Shared cache: one-time codes, replay and rate state ──
-    let cache_backend: Arc<dyn CacheBackend> =
-        sid_infra::shared_cache(sid_infra::cache_url_from_env().as_deref())
+    let cache_backend: Arc<dyn CacheBackend> = match host.cache {
+        Some(cache) => cache,
+        None => sid_infra::shared_cache(sid_infra::cache_url_from_env().as_deref())
             .await
-            .unwrap_or_else(|e| panic!("Shared cache: {e}"));
+            .context("shared cache")?,
+    };
 
     // ── The installation: keys, organization, issuer and their resources ──
     // The master key lives outside the database; the key versions inside.
     let master_key_path =
-        env_setting("SID_MASTER_KEY_FILE")?.unwrap_or_else(|| format!("{}/master.key", data_dir));
-    let settings = sid::InstallationSettings {
+        setting("SID_MASTER_KEY_FILE")?.unwrap_or_else(|| format!("{}/master.key", data_dir));
+    let installation_settings = sid::InstallationSettings {
         issuer: issuer_base.clone(),
         master_key: master_key_path.clone().into(),
         crypto: Arc::new(sid_crypto::AwsLcPrimitives::new()),
         cache: cache_backend.clone(),
         access_token_ttl,
-        management: management_setting(env_setting("SID_INSTALLATION_MANAGEMENT")?.as_deref())?,
-        sod_warnings: crate::config::installation_config(
-            env_setting("SID_CONFIG_FILE")?.as_deref(),
-        )?
-        .governance
-        .sod_warnings,
+        management: management_setting(setting("SID_INSTALLATION_MANAGEMENT")?.as_deref())?,
+        sod_warnings: crate::config::installation_config(setting("SID_CONFIG_FILE")?.as_deref())?
+            .governance
+            .sod_warnings,
     };
     // With SID_KEK_SOURCE=env|file the installation DEK is wrapped under the
     // deployment's rotatable Cluster KEK, apart from the field keys; a
     // selected source that cannot be read stops the start. Without it the DEK
     // stays under the field keys, as an embedding host keeps it.
-    let installation = if env_setting("SID_KEK_SOURCE")?.is_some() {
+    // The KEK material itself is the deployment's, read from the process.
+    let installation = if setting("SID_KEK_SOURCE")?.is_some() {
         let cluster_kek = sid_authn::field_keys::KekKeyManager::open(
             sid_authn::field_keys::kek_source_from_env().context("Cluster KEK source")?,
             Arc::new(sid_crypto::AwsLcPrimitives::new()),
         )
         .await
         .context("Cluster KEK source")?;
-        sid::Installation::open_with_dek_keys(storage.clone(), settings, Arc::new(cluster_kek))
-            .await
+        sid::Installation::open_with_dek_keys(
+            storage.clone(),
+            installation_settings,
+            Arc::new(cluster_kek),
+        )
+        .await
     } else {
-        sid::Installation::open(storage.clone(), settings).await
+        sid::Installation::open(storage.clone(), installation_settings).await
     }
     .context("installation")?;
     if let Some(token) = installation.admin_claim().await? {
@@ -791,8 +827,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // presented on another host than the issuer.
     let (rp_id, rp_origin_url) = webauthn_relying_party(
         &issuer_base,
-        env_setting("SID_RP_ID")?,
-        env_setting("SID_RP_ORIGIN")?,
+        setting("SID_RP_ID")?,
+        setting("SID_RP_ORIGIN")?,
     )?;
     let webauthn = Arc::new(WebAuthnServer::new(
         &rp_id,
@@ -802,29 +838,31 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     )?);
 
     // ── ZKPP ──
-    let zkpp_cache_dir = env_setting("SID_DATA_DIR")?.unwrap_or_else(|| ".sid-data".to_string());
+    let zkpp_cache_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| ".sid-data".to_string());
     let (opaque_zkpp, zkpp_ready) = init_zkpp(&opaque_router, &zkpp_cache_dir);
 
     // ── Feature flags ──
     let feature_flags = init_feature_flags()?;
 
     // ── Telemetry ──
+    // The process's metrics: set up once, by the host when it shares them.
     #[cfg(feature = "telemetry")]
-    let _prometheus_registry = {
-        let registry = prometheus::Registry::new();
-        let exporter = opentelemetry_prometheus::exporter()
-            .with_registry(registry.clone())
-            .build()
-            .expect("Prometheus exporter setup");
-        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
-            .with_reader(exporter)
-            .build();
-        opentelemetry::global::set_meter_provider(provider);
-        info!("Telemetry: Prometheus metrics enabled at /metrics");
-        registry
+    let sid_metrics = match &host.shared {
+        Some(shared) => shared.metrics.clone(),
+        None => {
+            let registry = prometheus::Registry::new();
+            let exporter = opentelemetry_prometheus::exporter()
+                .with_registry(registry)
+                .build()
+                .context("Prometheus exporter setup")?;
+            let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+                .with_reader(exporter)
+                .build();
+            opentelemetry::global::set_meter_provider(provider);
+            info!("Telemetry: Prometheus metrics enabled at /metrics");
+            Arc::new(crate::metrics::SidMetrics::init())
+        }
     };
-    #[cfg(feature = "telemetry")]
-    let sid_metrics = Arc::new(crate::metrics::SidMetrics::init());
 
     // The SCIM directory resource: provisioning connectors hold their roles
     // on it and their tokens target it.
@@ -879,9 +917,9 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     } = match served.or(host.account) {
         Some(account) => account,
         None => account_settings(
-            env_setting("SID_ACCOUNT_URL")?.as_deref(),
-            env_setting("SID_ACCOUNT_CLIENT_URL")?.as_deref(),
-            env_setting("SID_ACCOUNT_CLIENT_JWKS")?.as_deref(),
+            setting("SID_ACCOUNT_URL")?.as_deref(),
+            setting("SID_ACCOUNT_CLIENT_URL")?.as_deref(),
+            setting("SID_ACCOUNT_CLIENT_JWKS")?.as_deref(),
             host.account_client,
         )?,
     };
@@ -966,7 +1004,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     ));
 
     let magic_link = magic_links_enabled(
-        env_setting("SID_MAGIC_LINKS_ENABLED")?.as_deref(),
+        setting("SID_MAGIC_LINKS_ENABLED")?.as_deref(),
         &sid_core::models::SecurityPolicy::ce_default(),
     )?
     .then(|| Arc::new(MagicLinkService::new(storage.clone(), key_manager.clone())));
@@ -979,8 +1017,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // Under the data directory by default: the installation's volume keeps
     // prepared exports across restarts, which a temporary directory does not.
-    let export_dir =
-        env_setting("SID_EXPORT_DIR")?.unwrap_or_else(|| format!("{data_dir}/exports"));
+    let export_dir = setting("SID_EXPORT_DIR")?.unwrap_or_else(|| format!("{data_dir}/exports"));
     let data_export = Arc::new(DataExportService::new(storage.clone(), export_dir));
 
     // Event bus: SID_NATS_URL unset / `embedded` bundles nats-server with
@@ -988,7 +1025,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // an external cluster, `in-process` runs without a broker. The in-process
     // bus is never a fallback: a bus that cannot start stops startup, and
     // committed work waits in the database.
-    let nats_setting = env_setting("SID_NATS_URL")?;
+    let nats_setting = setting("SID_NATS_URL")?;
     let nats_mode = crate::embedded_nats::EventBusMode::from_setting(nats_setting.as_deref())?;
     // This server is the installation's bootstrap, so it owns the event
     // topology unless the deployment names another owner.
@@ -1019,7 +1056,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         refuse_addressed_history(storage.as_ref()).await?;
     }
     let required_receivers =
-        required_receivers(&nats_mode, env_setting("SID_EVENT_RECEIVERS")?.as_deref())?;
+        required_receivers(&nats_mode, setting("SID_EVENT_RECEIVERS")?.as_deref())?;
 
     let identity_svc = Arc::new(IdentityServiceImpl::new(
         storage.clone(),
@@ -1054,36 +1091,39 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         .filter(|s| !s.is_empty() && s != "none")
         .collect();
 
-    let mut ip_intel_providers: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
-
-    if enabled_providers.iter().any(|p| p == "tor") {
-        let tor_provider = Arc::new(TorExitProvider::new(cache_backend.clone())?);
-        ip_intel_providers.push(tor_provider);
-        info!("IP intelligence: Tor exit provider enabled");
-    }
-
-    if enabled_providers.iter().any(|p| p == "cloud") {
-        // Azure: optional, URL changes weekly. Configure via SID_IPINTEL_AZURE_URL.
-        let cloud_provider = if let Some(azure_url) = env_setting("SID_IPINTEL_AZURE_URL")? {
-            Arc::new(CloudRangeProvider::with_azure(
-                cache_backend.clone(),
-                azure_url,
-            )?)
-        } else {
-            Arc::new(CloudRangeProvider::new(cache_backend.clone())?)
-        };
-        ip_intel_providers.push(cloud_provider);
-        info!("IP intelligence: Cloud range provider enabled");
-    }
-
-    if enabled_providers.iter().any(|p| p == "firehol") {
-        let firehol_provider = Arc::new(FireholProvider::new(cache_backend.clone())?);
-        ip_intel_providers.push(firehol_provider);
-        info!("IP intelligence: FireHOL provider enabled");
-    }
+    // The public feeds: the host's, refreshed once for every installation it
+    // composes, or this installation's own.
+    let feeds: Vec<Arc<dyn IpIntelligenceProvider>> = match &host.shared {
+        Some(shared) => shared.ip_feeds.clone(),
+        None => {
+            let mut feeds: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
+            if enabled_providers.iter().any(|p| p == "tor") {
+                feeds.push(Arc::new(TorExitProvider::new(cache_backend.clone())?));
+                info!("IP intelligence: Tor exit provider enabled");
+            }
+            if enabled_providers.iter().any(|p| p == "cloud") {
+                // Azure: optional, URL changes weekly. Configure via SID_IPINTEL_AZURE_URL.
+                feeds.push(match env_setting("SID_IPINTEL_AZURE_URL")? {
+                    Some(azure_url) => Arc::new(CloudRangeProvider::with_azure(
+                        cache_backend.clone(),
+                        azure_url,
+                    )?),
+                    None => Arc::new(CloudRangeProvider::new(cache_backend.clone())?),
+                });
+                info!("IP intelligence: Cloud range provider enabled");
+            }
+            if enabled_providers.iter().any(|p| p == "firehol") {
+                feeds.push(Arc::new(FireholProvider::new(cache_backend.clone())?));
+                info!("IP intelligence: FireHOL provider enabled");
+            }
+            feeds
+        }
+    };
+    // The installation's own address data, read from its store.
+    let mut own_providers: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
 
     if enabled_providers.iter().any(|p| p == "self_learned") {
-        let threshold: f32 = match env_setting("SID_IPINTEL_REPUTATION_THRESHOLD")? {
+        let threshold: f32 = match setting("SID_IPINTEL_REPUTATION_THRESHOLD")? {
             None => 0.7,
             Some(v) => v
                 .parse()
@@ -1099,16 +1139,24 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             storage.clone(),
             threshold,
         ));
-        ip_intel_providers.push(self_learned_provider);
+        own_providers.push(self_learned_provider);
         info!("IP intelligence: Self-learned reputation provider enabled (threshold={threshold})");
     }
 
     if enabled_providers.iter().any(|p| p == "allowlist") {
         let allowlist_provider = Arc::new(AllowlistProvider::new(storage.clone()));
-        ip_intel_providers.push(allowlist_provider);
+        own_providers.push(allowlist_provider);
         info!("IP intelligence: Admin allowlist provider enabled");
     }
 
+    // What this installation refreshes: everything it built itself. Feeds the
+    // host shares are refreshed by the host.
+    let refreshed: Vec<Arc<dyn IpIntelligenceProvider>> = match &host.shared {
+        Some(_) => own_providers.clone(),
+        None => feeds.iter().chain(&own_providers).cloned().collect(),
+    };
+    let ip_intel_providers: Vec<Arc<dyn IpIntelligenceProvider>> =
+        feeds.into_iter().chain(own_providers).collect();
     if ip_intel_providers.is_empty() {
         info!("IP intelligence: no providers enabled (SID_IPINTEL_PROVIDERS=none)");
     }
@@ -1118,23 +1166,30 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         cache_backend.clone(),
         std::time::Duration::from_secs(300), // 5 min cache for aggregated results
     ));
-    // Start from what the replicas already published; failures are logged
-    // and the refresh task tries again.
-    ip_intelligence.reload_all().await;
-
-    // Background refresh: hourly for all providers.
+    // Background refresh: hourly for the providers this installation owns.
     // Cloud provider uses 2-day cache TTL internally (effectively daily refresh).
     // Self-learned and allowlist refresh from DB every hour.
-    if ip_intelligence.provider_count() > 0 {
+    if !refreshed.is_empty() {
+        let refresher = Arc::new(IpIntelligenceAggregator::new(
+            refreshed,
+            cache_backend.clone(),
+            std::time::Duration::from_secs(300),
+        ));
+        // Start from what the replicas already published; failures are
+        // logged and the refresh task tries again.
+        refresher.reload_all().await;
         sid_authn::ip_intelligence::spawn_refresh_task(
-            ip_intelligence.clone(),
+            refresher,
             std::time::Duration::from_secs(3600), // 1 hour
             cache_backend.clone(),
         );
     }
 
     // ── GeoIP resolution: priority chain with cache ──
-    let geoip = Arc::new(build_geoip_chain_from_env(cache_backend.clone())?);
+    let geoip = match &host.shared {
+        Some(shared) => shared.geoip.clone(),
+        None => Arc::new(build_geoip_chain_from_env(cache_backend.clone())?),
+    };
 
     // A provider that was asked for and cannot run stops startup.
     let captcha_provider = sid_authn::captcha::build_captcha_provider_from_env(&captcha_pow_key)
@@ -1151,7 +1206,13 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         sid_authn::browser_session::BrowserCookie::for_issuer(&local_issuer.handle);
 
     let history_authority = password_history_authority(
-        |name| std::env::var(name),
+        // A setting the source cannot read is refused, as a value that is no
+        // text is: never read as unset.
+        |name| match setting(name) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(std::env::VarError::NotPresent),
+            Err(_) => Err(std::env::VarError::NotUnicode(std::ffi::OsString::new())),
+        },
         storage.as_ref(),
         || local_history_keys.open(),
         std::path::Path::new(&master_key_path),
@@ -1288,7 +1349,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let cedar = CedarService::new();
     // The deployment names the services it trusts to confirm checks of
     // original requests; without the setting nobody is trusted.
-    let request_verifiers = match env_setting("SID_AUTHZ_REQUEST_VERIFIERS_FILE")? {
+    let request_verifiers = match setting("SID_AUTHZ_REQUEST_VERIFIERS_FILE")? {
         Some(path) => {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("read SID_AUTHZ_REQUEST_VERIFIERS_FILE {path}"))?;
@@ -1413,8 +1474,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         revocation_cache.clone(),
     ));
 
-    let audit_retention = audit_retention_from_lookup(env_setting)?;
-    let migration_deadline_days = match env_setting("SID_MIGRATION_DEADLINE_DAYS")? {
+    let audit_retention = audit_retention_from_lookup(setting)?;
+    let migration_deadline_days = match setting("SID_MIGRATION_DEADLINE_DAYS")? {
         Some(v) => v
             .parse()
             .with_context(|| format!("SID_MIGRATION_DEADLINE_DAYS {v:?}"))?,
@@ -1436,7 +1497,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             None => sid::site::SiteBuild {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 edition: CE_EDITION.to_string(),
-                admin_contact: env_setting("SID_ADMIN_CONTACT")?,
+                admin_contact: setting("SID_ADMIN_CONTACT")?,
             },
         },
     ));
