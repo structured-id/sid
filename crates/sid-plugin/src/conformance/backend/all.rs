@@ -274,6 +274,14 @@ macro_rules! __storage_conformance {
                 test_export_job_status_transitions
                 test_export_job_commits_owed_work
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],first_factor:
+                test_first_factor_lands_on_the_assigned_account
+                test_a_second_first_factor_is_refused
+                test_concurrent_first_factors_commit_one
+                test_first_factor_needs_a_stored_local_account
+                test_first_factor_spends_its_enrollment_context
+                test_first_factor_with_a_taken_login_writes_nothing
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],flow_action:
                 test_flow_actions_listed_by_point_in_order
                 test_flow_action_write_contract

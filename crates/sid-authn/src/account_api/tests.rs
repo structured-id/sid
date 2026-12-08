@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use sid_core::models::{
-    AuditEntry, NewRegistration, Principal, Profile, ProfileId, ProfileType, ResourceIndicator,
-    SourceRecording,
+    AuditEntry, NewRegistration, Principal, Profile, ProfileId, ProfileType, RegistrationTarget,
+    ResourceIndicator, SourceRecording,
 };
 
 use super::*;
@@ -77,7 +77,7 @@ async fn received_identity(storage: &dyn StorageBackend, received: uuid::Uuid) -
         phone: None,
         credential: None,
         source: None,
-        instance_claim: None,
+        target: RegistrationTarget::NewProfile,
         history: None,
         enrollment: None,
         source_recording: SourceRecording::AsGiven,

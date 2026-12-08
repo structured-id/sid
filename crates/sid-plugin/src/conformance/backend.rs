@@ -34,6 +34,7 @@ pub mod directory_query;
 pub mod email_policy;
 pub mod enrollment_policy;
 pub mod export_job;
+pub mod first_factor;
 pub mod flow_action;
 pub mod group;
 pub mod issued_subject;

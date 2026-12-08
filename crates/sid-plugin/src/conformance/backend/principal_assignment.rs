@@ -284,7 +284,7 @@ fn reference(issuer: &str, subject: Uuid) -> sid_core::models::NewRegistration {
         phone: None,
         credential: None,
         source: None,
-        instance_claim: None,
+        target: sid_core::models::RegistrationTarget::NewProfile,
         history: None,
         enrollment: None,
         source_recording: sid_core::models::SourceRecording::AsGiven,

@@ -7,7 +7,7 @@
 
 use sid_core::models::{
     NewRegistration, Principal, PrincipalBindingId, PrincipalId, PrincipalType, Profile, ProfileId,
-    ProfileType, SourceRecording, StoredPrincipal, federated_subject_value,
+    ProfileType, RegistrationTarget, SourceRecording, StoredPrincipal, federated_subject_value,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -33,7 +33,7 @@ fn reference(issuer: &str, subject: Uuid) -> NewRegistration {
         phone: None,
         credential: None,
         source: None,
-        instance_claim: None,
+        target: RegistrationTarget::NewProfile,
         history: None,
         enrollment: None,
         source_recording: SourceRecording::AsGiven,

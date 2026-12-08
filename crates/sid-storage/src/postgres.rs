@@ -19,8 +19,8 @@ use sid_core::{
         PhoneSettings, PolicyScope, Principal, PrincipalBinding, PrincipalEntity, PrincipalId,
         PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfileGrant, ProfileGrantId,
         ProfileId, ProfileMetadata, ProfilePhone, ProfilePhoneId, Project, ProjectChange,
-        ProjectId, RefreshToken, RegistrationSource, RegistrationSourceType, RevocationReason,
-        Role, RoleAssignment, RoleAssignmentId, RoleAssignmentPrincipal, RoleId,
+        ProjectId, RefreshToken, RegistrationSource, RegistrationSourceType, RegistrationTarget,
+        RevocationReason, Role, RoleAssignment, RoleAssignmentId, RoleAssignmentPrincipal, RoleId,
         ScimOutboundRecord, ScimOutboundTarget, ScimOutboundTargetId, Session,
         SessionAuthentication, SessionEnd, SessionId, UpstreamIdentity, UpstreamIdentityId,
         UpstreamLogin, UpstreamProvider, UpstreamProviderId,
@@ -3074,7 +3074,7 @@ impl StorageBackend for PostgresBackend {
             phone,
             credential,
             source,
-            instance_claim,
+            target,
             history,
             enrollment,
             source_recording,
@@ -3085,6 +3085,16 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
+
+        // The first factor of an assigned account locks that account first:
+        // a concurrent commit for it waits here and is then refused.
+        if *target == RegistrationTarget::AssignedAccount
+            && !directory::lock_first_factor_target(&mut tx, profile.id).await?
+        {
+            return Err(SidError::InvalidState(
+                "the account already has a sign-in factor".into(),
+            ));
+        }
 
         // A self-registration records the source its admitting policy
         // decides; one recorded while tracked asks the policy here.
@@ -3111,7 +3121,7 @@ impl StorageBackend for PostgresBackend {
         // The first administrator's registration consumes the claim first: the
         // removed row serializes two registrants holding the same claim, and a
         // refusal drops the transaction with nothing written.
-        if let Some(claim) = instance_claim {
+        if let RegistrationTarget::InstanceClaim(claim) = target {
             let consumed = sqlx::query(CONSUME_ADMIN_CLAIM_SQL)
                 .bind(sid_core::models::InstanceSecret::AdminClaim.as_str())
                 .bind(claim)
@@ -3166,16 +3176,19 @@ impl StorageBackend for PostgresBackend {
 
         // The claim it consumed above completes the profile the installation
         // prepared, and makes it the first administrator, in the same
-        // commit; any other registration creates its profile.
-        if instance_claim.is_some() {
-            if !directory::update_profile(&mut tx, profile).await? {
-                return Err(SidError::InvalidState(
-                    "the installation has no open administrator claim".into(),
-                ));
+        // commit; an assigned account keeps its profile and its roles; any
+        // other registration creates its profile.
+        match target {
+            RegistrationTarget::InstanceClaim(_) => {
+                if !directory::update_profile(&mut tx, profile).await? {
+                    return Err(SidError::InvalidState(
+                        "the installation has no open administrator claim".into(),
+                    ));
+                }
+                Self::grant_installation_administrator_in_tx(&mut tx, profile.id).await?;
             }
-            Self::grant_installation_administrator_in_tx(&mut tx, profile.id).await?;
-        } else {
-            directory::insert_profile(&mut tx, profile).await?;
+            RegistrationTarget::AssignedAccount => {}
+            RegistrationTarget::NewProfile => directory::insert_profile(&mut tx, profile).await?,
         }
         // A received identity's record owns the subject its trusted issuer
         // named, in the same commit as its assignment: a local Profile or

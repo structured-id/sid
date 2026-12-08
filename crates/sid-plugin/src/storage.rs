@@ -151,7 +151,11 @@ pub trait StorageBackend:
     /// The principal must not exist yet. If any profile already holds it (an
     /// earlier or concurrent registration), nothing is written and
     /// `Error::Conflict` is returned; a registration never attaches to an
-    /// existing account.
+    /// account that already holds a sign-in. The first factor of an assigned
+    /// account ([`sid_core::models::RegistrationTarget::AssignedAccount`])
+    /// writes into that stored local account only while it holds no principal
+    /// and no credential, else `Error::InvalidState` with nothing written;
+    /// concurrent attempts commit one.
     async fn register_profile(
         &self,
         registration: &NewRegistration,
@@ -1149,7 +1153,7 @@ pub trait StorageBackend:
     /// The identifier never changes once prepared. The prepared account is a
     /// stored profile with no login, credential or right. The claim is
     /// completed by the registration that consumes it
-    /// ([`sid_core::models::NewRegistration::instance_claim`]): that commit
+    /// ([`sid_core::models::RegistrationTarget::InstanceClaim`]): that commit
     /// completes this very profile with its sign-in and the administrator
     /// assignment, and creates no other. Nothing afterwards changes this
     /// record: not granting or revoking the administrator role, and not the

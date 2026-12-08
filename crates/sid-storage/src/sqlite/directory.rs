@@ -257,6 +257,24 @@ async fn update_source(
     Ok(())
 }
 
+/// Whether the account `profile` may take its first sign-in factor in `tx`:
+/// a local account holding no principal and no credential yet. The write
+/// transaction holds the database lock, so concurrent first-factor commits
+/// run one after the other and the second sees the first one's principal.
+pub(super) async fn first_factor_target(tx: &mut WriteTx, profile: ProfileId) -> SidResult<bool> {
+    let free: Option<bool> = sqlx::query_scalar(
+        "SELECT profile_type <> 'federated'
+             AND NOT EXISTS (SELECT 1 FROM principal_bindings WHERE profile_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM credentials WHERE profile_id = ?1)
+         FROM profiles WHERE id = ?1",
+    )
+    .bind(profile)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage("first factor target"))?;
+    Ok(free == Some(true))
+}
+
 /// Write `profile` over the stored row while it is still at
 /// `profile.revision`, moving the revision on; its id and creation time never
 /// change. False when the row is gone or changed since it was read. A write

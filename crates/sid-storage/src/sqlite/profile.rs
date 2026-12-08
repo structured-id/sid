@@ -7,7 +7,7 @@ use sid_core::{
         Credential, CredentialData, CredentialId, CredentialType, EmailLabel, HistoryCommit,
         MutationContext, NewRegistration, PhoneLabel, Principal, PrincipalId, PrincipalType,
         Profile, ProfileEmail, ProfileEmailId, ProfileId, ProfileMetadata, ProfilePhone,
-        ProfilePhoneId,
+        ProfilePhoneId, RegistrationTarget,
     },
 };
 use sqlx::Row;
@@ -539,13 +539,23 @@ impl SqliteBackend {
             phone,
             credential,
             source,
-            instance_claim,
+            target,
             history,
             enrollment,
             source_recording,
             webauthn_user_handle,
         } = registration;
         let mut tx = self.begin_write().await?;
+
+        // The first factor of an assigned account goes only to an account
+        // without one; the write lock orders concurrent commits.
+        if *target == RegistrationTarget::AssignedAccount
+            && !super::directory::first_factor_target(&mut tx, profile.id).await?
+        {
+            return Err(SidError::InvalidState(
+                "the account already has a sign-in factor".into(),
+            ));
+        }
 
         // The write transaction holds the database lock: the policy read here
         // is the one in force when the account commits. A self-registration
@@ -573,7 +583,7 @@ impl SqliteBackend {
 
         // The first administrator's registration consumes the claim first; a
         // refusal drops the transaction with nothing written.
-        if let Some(claim) = instance_claim {
+        if let RegistrationTarget::InstanceClaim(claim) = target {
             let consumed = sqlx::query(CONSUME_ADMIN_CLAIM_SQL)
                 .bind(sid_core::models::InstanceSecret::AdminClaim.as_str())
                 .bind(claim)
@@ -621,16 +631,21 @@ impl SqliteBackend {
 
         // The claim it consumed above completes the profile the installation
         // prepared, and makes it the first administrator, in the same
-        // commit; any other registration creates its profile.
-        if instance_claim.is_some() {
-            if !super::directory::update_profile(&mut tx, profile).await? {
-                return Err(SidError::InvalidState(
-                    "the installation has no open administrator claim".into(),
-                ));
+        // commit; an assigned account keeps its profile and its roles; any
+        // other registration creates its profile.
+        match target {
+            RegistrationTarget::InstanceClaim(_) => {
+                if !super::directory::update_profile(&mut tx, profile).await? {
+                    return Err(SidError::InvalidState(
+                        "the installation has no open administrator claim".into(),
+                    ));
+                }
+                super::rbac::grant_installation_administrator(&mut tx, profile.id).await?;
             }
-            super::rbac::grant_installation_administrator(&mut tx, profile.id).await?;
-        } else {
-            super::directory::insert_profile(&mut tx, profile).await?;
+            RegistrationTarget::AssignedAccount => {}
+            RegistrationTarget::NewProfile => {
+                super::directory::insert_profile(&mut tx, profile).await?;
+            }
         }
         // A received identity's record owns the subject its trusted issuer
         // named, in the same commit as its assignment: a local Profile or

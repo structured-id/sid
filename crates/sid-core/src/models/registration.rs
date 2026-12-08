@@ -115,10 +115,10 @@ pub struct NewRegistration {
     pub phone: Option<ProfilePhone>,
     pub credential: Option<Credential>,
     pub source: Option<RegistrationSource>,
-    /// The sealed instance claim the registrant proved: the account becomes the
-    /// first administrator and the claim is consumed in the same transaction,
-    /// which fails if that claim is no longer stored or an administrator exists.
-    pub instance_claim: Option<Vec<u8>>,
+    /// Which account the registration writes: a new one, the prepared
+    /// administrative account by the instance claim, or the first factor of
+    /// an account assigned before.
+    pub target: RegistrationTarget,
     /// The first history epoch and entry of a password registered with an
     /// accepted proof, written with the account. Absent for an unproven
     /// password (D018: no trusted history) or no password.
@@ -136,6 +136,27 @@ pub struct NewRegistration {
     /// passkey registered with, written with the account so the passkey
     /// signs in as a discoverable credential from its first use.
     pub webauthn_user_handle: Option<NewUserHandle>,
+}
+
+/// Which account a registration writes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RegistrationTarget {
+    /// A new account: its Profile is written with it.
+    #[default]
+    NewProfile,
+    /// The administrative account the installation prepared, by the sealed
+    /// instance claim the registrant proved: the claim is consumed and the
+    /// account becomes the first administrator in the same transaction,
+    /// which fails if that claim is no longer stored or an administrator
+    /// exists.
+    InstanceClaim(Vec<u8>),
+    /// The first sign-in factor of the existing account the registration's
+    /// Profile names, assigned before (a centrally managed installation's
+    /// administrative account): only the principal, its contact and the
+    /// first credential are written, no Profile, role or account-created
+    /// event. The transaction fails unless that account is local and holds
+    /// no principal and no credential yet, so concurrent attempts commit one.
+    AssignedAccount,
 }
 
 /// A new account's WebAuthn user handle at one relying party.
@@ -259,7 +280,7 @@ impl NewRegistration {
             phone: None,
             credential,
             source: None,
-            instance_claim: None,
+            target: RegistrationTarget::NewProfile,
             history: None,
             enrollment: None,
             source_recording: SourceRecording::AsGiven,
@@ -346,11 +367,18 @@ impl NewRegistration {
     }
 
     /// Register the installation's first administrator with the sealed claim
-    /// value the registrant proved (see [`NewRegistration::instance_claim`]):
+    /// value the registrant proved (see [`RegistrationTarget::InstanceClaim`]):
     /// the store consumes the claim and assigns the installation administrator
     /// role in the registration's commit.
     pub fn claiming_instance(mut self, sealed_claim: Vec<u8>) -> Self {
-        self.instance_claim = Some(sealed_claim);
+        self.target = RegistrationTarget::InstanceClaim(sealed_claim);
+        self
+    }
+
+    /// Write this registration as the first sign-in factor of the existing
+    /// account its Profile names (see [`RegistrationTarget::AssignedAccount`]).
+    pub fn enrolling_assigned_account(mut self) -> Self {
+        self.target = RegistrationTarget::AssignedAccount;
         self
     }
 
