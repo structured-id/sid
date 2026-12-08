@@ -422,7 +422,10 @@ async fn an_assigned_account_takes_its_first_password_once() {
             zkpp.clone(),
             request.clone(),
             365,
-            AssignedFinish::Context(enrollment.clone()),
+            AssignedFinish::Context {
+                consumption: enrollment.clone(),
+                account,
+            },
         )
         .await
         .unwrap();
@@ -489,7 +492,10 @@ async fn an_assigned_account_takes_its_first_password_once() {
             zkpp.clone(),
             opaque.finish(password, start),
             365,
-            AssignedFinish::Context(context(&backend).await),
+            AssignedFinish::Context {
+                consumption: context(&backend).await,
+                account,
+            },
         )
         .await
         .unwrap_err();
@@ -594,7 +600,10 @@ async fn an_enrollment_context_finishes_only_its_assigned_account() {
             zkpp.clone(),
             request,
             365,
-            AssignedFinish::Context(enrollment.clone()),
+            AssignedFinish::Context {
+                consumption: enrollment.clone(),
+                account,
+            },
         )
         .await
         .unwrap_err();
@@ -613,6 +622,67 @@ async fn an_enrollment_context_finishes_only_its_assigned_account() {
         .is_some(),
         "a refused finish spent the context"
     );
+}
+
+/// A finish refused for its admission does not take the operation: an
+/// assigned account's first password sent to the ordinary finish, or to
+/// its own finish without a live context, is refused and the same request
+/// with its context then commits.
+#[tokio::test]
+async fn a_refused_admission_leaves_the_operation_pending() {
+    let backend = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .await
+            .unwrap(),
+    );
+    let storage: Arc<dyn StorageBackend> = backend.clone();
+    let (registration, _) = registration(storage.clone());
+    let operations = operations(&backend);
+    let zkpp = zkpp();
+    let account = assigned(storage.as_ref()).await;
+    let password = b"Str0ngP@ssword1";
+    let opaque = client(password);
+    let start = registration
+        .start_assigned(&operations, &zkpp, "admin", account, opaque.message.clone())
+        .await
+        .unwrap();
+    let request = opaque.finish(password, start);
+
+    let refused = registration
+        .finish(&operations, zkpp.clone(), request.clone(), 365, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RegistrationError::ContextEnded),
+        "{refused:?}"
+    );
+    let refused = registration
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            request.clone(),
+            365,
+            AssignedFinish::Recorded,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RegistrationError::ContextEnded),
+        "{refused:?}"
+    );
+    registration
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            request,
+            365,
+            AssignedFinish::Context {
+                consumption: context(&backend).await,
+                account,
+            },
+        )
+        .await
+        .expect("the operation is still pending for its own context");
 }
 
 /// A held login starts only a decoy for an assigned account, refused at its

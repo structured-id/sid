@@ -158,11 +158,36 @@ struct Commit {
 /// What admits an assigned account's first-password finish.
 #[derive(Debug)]
 pub enum AssignedFinish {
-    /// The live enrollment context the caller verified, spent by the commit.
-    Context(sid_core::models::CeremonyConsumption),
+    /// The live enrollment context the caller verified, spent by the commit,
+    /// and the account it enrolls: it finishes only that account's
+    /// registration.
+    Context {
+        consumption: sid_core::models::CeremonyConsumption,
+        account: ProfileId,
+    },
     /// No live context (spent by the committed finish, or ended): only that
     /// finish's recorded answer is given.
     Recorded,
+}
+
+/// Whether a finish under `admission` may take the operation of `pending`:
+/// a new account or a held identifier's decoy only by an ordinary finish,
+/// an assigned account's first factor only with a live enrollment context
+/// for that very account. Without a context only a committed finish's
+/// record is answered, before this is asked.
+fn admitted(
+    pending: &PendingRegistration,
+    admission: Option<&AssignedFinish>,
+) -> Result<(), RegistrationError> {
+    match (pending, admission) {
+        (PendingRegistration::NewAccount { .. }, None)
+        | (PendingRegistration::ExistingAccount { .. }, _) => Ok(()),
+        (
+            PendingRegistration::AssignedAccount { profile_id, .. },
+            Some(AssignedFinish::Context { account, .. }),
+        ) if profile_id == account => Ok(()),
+        _ => Err(RegistrationError::ContextEnded),
+    }
 }
 
 /// A registration finish verified up to its write.
@@ -941,8 +966,12 @@ impl Registration {
                 "registration",
                 &request.registration_record,
                 request.proof,
-                |op| match op.purpose {
-                    OperationPurpose::Registration { .. } => Ok(()),
+                // Admission is decided before the operation is taken, so a
+                // refused finish leaves it pending for the right one.
+                |op| match &op.purpose {
+                    OperationPurpose::Registration { pending } => {
+                        admitted(pending, admission.as_ref())
+                    }
                     _ => Err(RegistrationError::from(PasswordOperationError::NotPending)),
                 },
             )
@@ -964,15 +993,13 @@ impl Registration {
             (PendingRegistration::NewAccount { profile_id, .. }, None) => (*profile_id, None),
             (
                 PendingRegistration::AssignedAccount { profile_id, .. },
-                Some(AssignedFinish::Context(context)),
-            ) => (*profile_id, Some(context)),
+                Some(AssignedFinish::Context { consumption, .. }),
+            ) => (*profile_id, Some(consumption)),
             (PendingRegistration::ExistingAccount { .. }, _) => {
                 return Err(self.refuse_held(&pending, enabled).await);
             }
-            // An enrollment context admits only its assigned account's first
-            // factor, and that one only with its context; without it only
-            // the committed result is answered, above.
-            _ => return Err(RegistrationError::ContextEnded),
+            // Refused by `admitted` before the operation was taken.
+            _ => return Err(internal("registration finish", "an admission let through")),
         };
         let credential = done.credential(profile_id, done.password_file.clone());
         let response = OpaqueZkppRegistrationFinishResponse {

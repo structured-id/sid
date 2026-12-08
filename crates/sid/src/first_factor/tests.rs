@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use sid_authn::opaque::{OpaqueRouter, PallasOpaque};
 use sid_core::models::{AuditEntry, MutationContext, PrincipalType, Profile, ProfileType};
+use sid_plugin::CredentialStore as _;
 use sid_plugin::crypto::{CurveId, OpaqueOperations};
 use sid_plugin::storage::StorageBackend;
 use sid_storage::sqlite::SqliteBackend;
@@ -313,6 +314,114 @@ async fn a_context_is_presented_only_as_it_was_opened() {
             .await
             .unwrap(),
         None
+    );
+}
+
+/// A context finishes only the operation of its own account: one account's
+/// live context presented at another account's finish installs nothing and
+/// is not spent, and the operation's own context still finishes it.
+#[tokio::test]
+async fn a_context_finishes_only_its_own_accounts_operation() {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    let at = installation().await;
+    let (a, b) = (assigned(&at.backend).await, assigned(&at.backend).await);
+    let mut opened = Vec::new();
+    for account in [a, b] {
+        let context = at
+            .enrollments
+            .open(account, CeremonyClient::Browser)
+            .await
+            .unwrap();
+        at.enrollments
+            .authorize(&context.operation, account)
+            .await
+            .unwrap();
+        opened.push(context);
+    }
+    let (for_a, for_b) = (&opened[0], &opened[1]);
+    let password = b"Str0ngP@ssword1";
+    let client =
+        sid_opaque_ke::ClientRegistration::<Suite>::start(&mut UnwrapErr(SysRng), password)
+            .unwrap();
+    let csrf_b = for_b.csrf.clone().unwrap();
+    let start = at
+        .enrollments
+        .password_start(
+            &at.registration,
+            &at.operations,
+            &at.zkpp,
+            &cookie(for_b, &csrf_b),
+            "b_admin",
+            client.message.serialize().to_vec(),
+        )
+        .await
+        .unwrap();
+    let upload = client
+        .state
+        .finish(
+            &mut UnwrapErr(SysRng),
+            password,
+            sid_opaque_ke::RegistrationResponse::deserialize(&start.registration_response).unwrap(),
+            sid_opaque_ke::ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    let request = OpaqueZkppRegistrationFinishRequest {
+        operation_id: start.history.expect("its operation").operation_id,
+        registration_record: upload.message.serialize().to_vec(),
+        proof: None,
+    };
+
+    let csrf_a = for_a.csrf.clone().unwrap();
+    let refused = at
+        .enrollments
+        .password_finish(
+            &at.registration,
+            &at.operations,
+            at.zkpp.clone(),
+            &cookie(for_a, &csrf_a),
+            request.clone(),
+            365,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, FirstFactorError::ContextEnded),
+        "{refused:?}"
+    );
+    assert!(
+        at.backend
+            .get_credentials_by_profile(b, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "another account's context installed the factor"
+    );
+    assert_eq!(
+        at.enrollments.authorize(&for_a.operation, a).await.unwrap(),
+        Some(a),
+        "the presented context was spent"
+    );
+
+    // The operation was not taken: its own context finishes it.
+    at.enrollments
+        .password_finish(
+            &at.registration,
+            &at.operations,
+            at.zkpp.clone(),
+            &cookie(for_b, &csrf_b),
+            request,
+            365,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        at.backend
+            .get_credentials_by_profile(b, None)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }
 

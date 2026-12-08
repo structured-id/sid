@@ -264,7 +264,10 @@ impl FirstFactorEnrollments {
         history_max_age_days: u32,
     ) -> Result<OpaqueZkppRegistrationFinishResponse, FirstFactorError> {
         let admission = match self.context(presented).await? {
-            Some((key, read)) => AssignedFinish::Context(self.contexts.consumption(&key, &read)),
+            Some((key, read)) => AssignedFinish::Context {
+                consumption: self.contexts.consumption(&key, &read),
+                account: read.value.account,
+            },
             None => AssignedFinish::Recorded,
         };
         match registration
