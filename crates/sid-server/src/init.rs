@@ -97,6 +97,9 @@ impl Drop for OwnedTasks {
 pub struct CeComponents {
     /// Its tasks for its whole life, ended with it.
     pub(crate) _tasks: OwnedTasks,
+    /// The process-wide parts it runs with; their feed refresh lives while
+    /// any installation holds them.
+    pub(crate) _shared: SharedParts,
     pub storage: Arc<dyn StorageBackend>,
     /// The installation's own bearer-token signer; none in a host whose
     /// sign-ins end in browser sessions only.
@@ -612,7 +615,7 @@ impl HostStore {
 }
 
 /// What every installation a process composes shares: the public address
-/// intelligence feeds, refreshed once by the host, the GeoIP chain and the
+/// intelligence feeds, refreshed once by the process, the GeoIP chain and the
 /// metrics. An installation's own address data (its learned reputation, its
 /// allowlist) stays its own.
 #[derive(Clone)]
@@ -621,6 +624,74 @@ pub struct SharedParts {
     pub geoip: Arc<sid_authn::geoip::GeoIpChain>,
     #[cfg(feature = "telemetry")]
     pub metrics: Arc<crate::metrics::SidMetrics>,
+    /// The feeds' refresh, ended when the last holder is dropped.
+    _refresh: Arc<OwnedTasks>,
+}
+
+impl SharedParts {
+    /// The parts a process builds once over its `cache`: the public feeds
+    /// `settings` enable (`SID_IPINTEL_PROVIDERS`: tor, cloud, firehol;
+    /// `SID_IPINTEL_AZURE_URL`), started from what the replicas already
+    /// published and refreshed hourly, the GeoIP chain and the metrics.
+    pub async fn build(settings: &Settings, cache: Arc<dyn CacheBackend>) -> anyhow::Result<Self> {
+        let enabled = enabled_ip_providers(settings)?;
+        let mut ip_feeds: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
+        if enabled.iter().any(|p| p == "tor") {
+            ip_feeds.push(Arc::new(TorExitProvider::new(cache.clone())?));
+            info!("IP intelligence: Tor exit provider enabled");
+        }
+        if enabled.iter().any(|p| p == "cloud") {
+            // Azure's list moves weekly: its URL is configured, not built in.
+            ip_feeds.push(match settings.get("SID_IPINTEL_AZURE_URL")? {
+                Some(azure_url) => {
+                    Arc::new(CloudRangeProvider::with_azure(cache.clone(), azure_url)?)
+                }
+                None => Arc::new(CloudRangeProvider::new(cache.clone())?),
+            });
+            info!("IP intelligence: Cloud range provider enabled");
+        }
+        if enabled.iter().any(|p| p == "firehol") {
+            ip_feeds.push(Arc::new(FireholProvider::new(cache.clone())?));
+            info!("IP intelligence: FireHOL provider enabled");
+        }
+        let mut refresh = OwnedTasks::default();
+        if !ip_feeds.is_empty() {
+            let refresher = Arc::new(IpIntelligenceAggregator::new(
+                ip_feeds.clone(),
+                cache.clone(),
+                std::time::Duration::from_secs(300),
+            ));
+            // Failures are logged and the refresh task tries again.
+            refresher.reload_all().await;
+            refresh.hold(&sid_authn::ip_intelligence::spawn_refresh_task(
+                refresher,
+                std::time::Duration::from_secs(3600),
+                cache.clone(),
+            ));
+        }
+        let geoip = Arc::new(build_geoip_chain_from_env(cache)?);
+        #[cfg(feature = "telemetry")]
+        let metrics = {
+            let registry = prometheus::Registry::new();
+            let exporter = opentelemetry_prometheus::exporter()
+                .with_registry(registry)
+                .build()
+                .context("Prometheus exporter setup")?;
+            let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+                .with_reader(exporter)
+                .build();
+            opentelemetry::global::set_meter_provider(provider);
+            info!("Telemetry: Prometheus metrics enabled at /metrics");
+            Arc::new(crate::metrics::SidMetrics::init())
+        };
+        Ok(Self {
+            ip_feeds,
+            geoip,
+            #[cfg(feature = "telemetry")]
+            metrics,
+            _refresh: Arc::new(refresh),
+        })
+    }
 }
 
 /// The edition this server's own build reports in the site summary.
@@ -895,25 +966,15 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // ── Feature flags ──
     let feature_flags = init_feature_flags()?;
 
-    // ── Telemetry ──
-    // The process's metrics: set up once, by the host when it shares them.
-    #[cfg(feature = "telemetry")]
-    let sid_metrics = match &host.shared {
-        Some(shared) => shared.metrics.clone(),
-        None => {
-            let registry = prometheus::Registry::new();
-            let exporter = opentelemetry_prometheus::exporter()
-                .with_registry(registry)
-                .build()
-                .context("Prometheus exporter setup")?;
-            let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
-                .with_reader(exporter)
-                .build();
-            opentelemetry::global::set_meter_provider(provider);
-            info!("Telemetry: Prometheus metrics enabled at /metrics");
-            Arc::new(crate::metrics::SidMetrics::init())
-        }
+    // ── Process-wide parts ──
+    // The public address feeds, GeoIP chain and metrics: the host's, built
+    // once for every installation it composes, or built here.
+    let shared = match host.shared.clone() {
+        Some(shared) => shared,
+        None => SharedParts::build(&settings, cache_backend.clone()).await?,
     };
+    #[cfg(feature = "telemetry")]
+    let sid_metrics = shared.metrics.clone();
 
     // The SCIM directory resource: provisioning connectors hold their roles
     // on it and their tokens target it.
@@ -1131,34 +1192,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // ── IP Intelligence: configurable provider chain ──
     let enabled_providers = enabled_ip_providers(&settings)?;
 
-    // The public feeds: the host's, refreshed once for every installation it
-    // composes, or this installation's own.
-    let feeds: Vec<Arc<dyn IpIntelligenceProvider>> = match &host.shared {
-        Some(shared) => shared.ip_feeds.clone(),
-        None => {
-            let mut feeds: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
-            if enabled_providers.iter().any(|p| p == "tor") {
-                feeds.push(Arc::new(TorExitProvider::new(cache_backend.clone())?));
-                info!("IP intelligence: Tor exit provider enabled");
-            }
-            if enabled_providers.iter().any(|p| p == "cloud") {
-                // Azure: optional, URL changes weekly. Configure via SID_IPINTEL_AZURE_URL.
-                feeds.push(match setting("SID_IPINTEL_AZURE_URL")? {
-                    Some(azure_url) => Arc::new(CloudRangeProvider::with_azure(
-                        cache_backend.clone(),
-                        azure_url,
-                    )?),
-                    None => Arc::new(CloudRangeProvider::new(cache_backend.clone())?),
-                });
-                info!("IP intelligence: Cloud range provider enabled");
-            }
-            if enabled_providers.iter().any(|p| p == "firehol") {
-                feeds.push(Arc::new(FireholProvider::new(cache_backend.clone())?));
-                info!("IP intelligence: FireHOL provider enabled");
-            }
-            feeds
-        }
-    };
+    // The public feeds come refreshed with the process-wide parts.
+    let feeds = shared.ip_feeds.clone();
     // The installation's own address data, read from its store.
     let mut own_providers: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
 
@@ -1189,12 +1224,9 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         info!("IP intelligence: Admin allowlist provider enabled");
     }
 
-    // What this installation refreshes: everything it built itself. Feeds the
-    // host shares are refreshed by the host.
-    let refreshed: Vec<Arc<dyn IpIntelligenceProvider>> = match &host.shared {
-        Some(_) => own_providers.clone(),
-        None => feeds.iter().chain(&own_providers).cloned().collect(),
-    };
+    // What this installation refreshes: its own providers; the public feeds
+    // are refreshed with the process-wide parts.
+    let refreshed = own_providers.clone();
     let ip_intel_providers: Vec<Arc<dyn IpIntelligenceProvider>> =
         feeds.into_iter().chain(own_providers).collect();
     if ip_intel_providers.is_empty() {
@@ -1206,9 +1238,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         cache_backend.clone(),
         std::time::Duration::from_secs(300), // 5 min cache for aggregated results
     ));
-    // Background refresh: hourly for the providers this installation owns.
-    // Cloud provider uses 2-day cache TTL internally (effectively daily refresh).
-    // Self-learned and allowlist refresh from DB every hour.
+    // Background refresh: the learned reputation and allowlist from the
+    // store, hourly.
     let mut tasks = OwnedTasks::default();
     if !refreshed.is_empty() {
         let refresher = Arc::new(IpIntelligenceAggregator::new(
@@ -1227,10 +1258,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     }
 
     // ── GeoIP resolution: priority chain with cache ──
-    let geoip = match &host.shared {
-        Some(shared) => shared.geoip.clone(),
-        None => Arc::new(build_geoip_chain_from_env(cache_backend.clone())?),
-    };
+    let geoip = shared.geoip.clone();
 
     // A provider that was asked for and cannot run stops startup.
     let captcha_provider =
@@ -1561,6 +1589,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         #[cfg(feature = "scim")]
         scim_issuer,
         _tasks: tasks,
+        _shared: shared,
         storage,
         jwt,
         tokens,
