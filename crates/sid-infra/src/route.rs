@@ -231,7 +231,8 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
             Some(method)
                 if CONSENT_METHODS.contains(&method)
                     || PENDING_ENROLLING_METHODS.contains(&method)
-                    || STEP_UP_READING_METHODS.contains(&method) =>
+                    || STEP_UP_READING_METHODS.contains(&method)
+                    || admits_own_session(method) =>
             {
                 Some(SessionCookieUse::Read)
             }
@@ -246,6 +247,74 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
         enrollment,
     }
 }
+
+/// Whether the browser RPC `method` (its gRPC path) is published to browsers
+/// (it has an HTTP binding) and declares an access rule admitting the
+/// caller's own session (`sid.v1.common.access`, credential kind
+/// `CREDENTIAL_KIND_OWN_SESSION`): a page acting in the browser's session
+/// (the administration console) calls it with the session cookie, so the
+/// endpoint reads it. A method without an HTTP binding (the RPC form of
+/// authorization, whose browser endpoint is `/oauth2/authorize`) is not one.
+/// Read from the methods' own declarations, which the route declarations
+/// carry; without them no method is classified so.
+#[cfg(feature = "issuer-routes")]
+fn admits_own_session(method: &str) -> bool {
+    OWN_SESSION_METHODS.contains(method)
+}
+
+#[cfg(not(feature = "issuer-routes"))]
+fn admits_own_session(_: &str) -> bool {
+    false
+}
+
+/// `sid.v1.common.CredentialKind.CREDENTIAL_KIND_OWN_SESSION`.
+#[cfg(feature = "issuer-routes")]
+const OWN_SESSION: i32 = 1;
+
+/// The gRPC paths of every method whose access rule admits the caller's own
+/// session, read once from the built-in descriptor set.
+#[cfg(feature = "issuer-routes")]
+static OWN_SESSION_METHODS: std::sync::LazyLock<std::collections::HashSet<String>> =
+    std::sync::LazyLock::new(|| {
+        use prost_reflect::{DescriptorPool, Value};
+        let pool = DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
+            .expect("the built-in descriptor set decodes");
+        let access = pool
+            .get_extension_by_name("sid.v1.common.access")
+            .expect("sid/v1/common carries the access option");
+        let http = pool
+            .get_extension_by_name("google.api.http")
+            .expect("google/api/annotations.proto is in the descriptor set");
+        let mut methods = std::collections::HashSet::new();
+        for service in pool.services() {
+            for method in service.methods() {
+                let options = method.options();
+                if !options.has_extension(&access) || !options.has_extension(&http) {
+                    continue;
+                }
+                let Value::Message(rule) = options.get_extension(&access).into_owned() else {
+                    continue;
+                };
+                let admits = rule
+                    .get_field_by_name("protected")
+                    .and_then(|protected| {
+                        protected.as_message().and_then(|protected| {
+                            protected.get_field_by_name("credentials").map(|list| {
+                                list.as_list()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|kind| kind.as_enum_number() == Some(OWN_SESSION))
+                            })
+                        })
+                    })
+                    .unwrap_or(false);
+                if admits && rule.has_field_by_name("protected") {
+                    methods.insert(format!("/{}/{}", service.full_name(), method.name()));
+                }
+            }
+        }
+        methods
+    });
 
 /// One HTTP route of an issuer method: its path segments, `None` for a
 /// `{variable}` segment.
