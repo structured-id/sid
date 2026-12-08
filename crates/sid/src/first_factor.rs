@@ -200,6 +200,36 @@ impl FirstFactorEnrollments {
         }
     }
 
+    /// The CSRF token of the browser context whose cookie holds `secret`,
+    /// for the enrollment page's origin-checked read: only when that context
+    /// is the one of `operation`, the page's continuation, and its assigning
+    /// authority authorized it. Read without spending it. `None` for another
+    /// operation, an unauthorized, spent, expired or native context.
+    pub async fn browser_csrf(
+        &self,
+        secret: &BrowserSecret,
+        operation: &str,
+    ) -> Result<Option<String>, FirstFactorError> {
+        let key = context_key(secret);
+        if key != operation {
+            return Ok(None);
+        }
+        let Some(read) = self
+            .contexts
+            .read_versioned(&key)
+            .await
+            .map_err(|e| internal("read an enrollment context", e))?
+        else {
+            return Ok(None);
+        };
+        Ok(match read.value.csrf {
+            Some(token) if read.value.authorized => {
+                Some(BrowserCsrf::encode(&BrowserCsrfToken::from_bytes(token)))
+            }
+            _ => None,
+        })
+    }
+
     /// The live authorized context `presented` names, checked against how
     /// it was opened: a browser's by its cookie with its CSRF token, a
     /// native client's by its bearer. `None` when it is gone.
