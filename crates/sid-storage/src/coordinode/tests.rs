@@ -58,7 +58,7 @@ fn a_decision_on_a_node_changed_after_the_snapshot_runs_again() {
     let db = coordinode_embed::Database::open_in_memory().unwrap();
     write(&db, "CREATE (p:SidProbe {k: 1, v: 'old'})");
     let attempts = std::cell::Cell::new(0);
-    let seen = in_transaction(&db, |tx| {
+    let seen = in_transaction(&db, None, |tx| {
         attempts.set(attempts.get() + 1);
         let rows = tx.run(
             "MATCH (p:SidProbe) WHERE p.k = 1 RETURN p.v AS v, id(p) AS node",
@@ -82,7 +82,7 @@ fn a_decision_on_a_node_changed_after_the_snapshot_runs_again() {
 /// Create a child of parent `k` in a transaction of its own, claiming the
 /// parent as a child creation does.
 fn create_child(db: &coordinode_embed::Database, k: i64) {
-    in_transaction(db, |tx| {
+    in_transaction(db, None, |tx| {
         let rows = tx.run(
             &format!("MATCH (p:SidProbe) WHERE p.k = {k} RETURN id(p) AS node"),
             Params::default(),
@@ -107,7 +107,7 @@ fn a_child_created_during_its_parents_deletion_is_seen() {
     let db = coordinode_embed::Database::open_in_memory().unwrap();
     write(&db, "CREATE (p:SidProbe {k: 2})");
     let attempts = std::cell::Cell::new(0);
-    let deleted = in_transaction(&db, |tx| {
+    let deleted = in_transaction(&db, None, |tx| {
         attempts.set(attempts.get() + 1);
         let children = tx.run(
             "MATCH (c:SidProbeChild) WHERE c.parent = 2 RETURN c.parent AS p",
@@ -137,7 +137,7 @@ fn a_child_created_during_its_parents_deletion_is_seen() {
 /// Create a child of probe `k` that writes its parent's turn, committed in a
 /// transaction of its own; false when the parent is gone.
 fn create_child_writing_parent(db: &coordinode_embed::Database, k: i64) -> bool {
-    in_transaction(db, |tx| {
+    in_transaction(db, None, |tx| {
         let rows = tx.run(
             &format!(
                 "MATCH (p:SidProbe) WHERE p.k = {k} SET p.turn = coalesce(p.turn, 0) + 1
@@ -164,7 +164,7 @@ fn a_child_writing_its_parent_during_the_deletion_is_seen() {
     let db = coordinode_embed::Database::open_in_memory().unwrap();
     write(&db, "CREATE (p:SidProbe {k: 3})");
     let attempts = std::cell::Cell::new(0);
-    let deleted = in_transaction(&db, |tx| {
+    let deleted = in_transaction(&db, None, |tx| {
         attempts.set(attempts.get() + 1);
         let children = tx.run(
             "MATCH (c:SidProbeChild) WHERE c.parent = 3 RETURN c.parent AS p",

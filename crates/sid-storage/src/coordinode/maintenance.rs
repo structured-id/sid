@@ -87,7 +87,9 @@ impl CoordinodeBackend {
         expected_revision: u64,
         ctx: MutationContext,
     ) -> SidResult<MaintenanceTransition> {
-        self.transaction(move |tx| {
+        // Every change holds the setting at its commit: the transition takes
+        // its turn behind them instead of losing to the one in flight.
+        self.setting_transaction(move |tx| {
             let (current, rows) = read(tx)?;
             if current.revision != expected_revision {
                 return Ok(Decision::Abandon(MaintenanceTransition::Stale(current)));

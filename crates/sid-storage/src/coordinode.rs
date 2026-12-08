@@ -71,6 +71,11 @@ const CONFLICT_RETRIES: u32 = 64;
 /// The pause before a run again, multiplied by the round (up to 40).
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_micros(50);
 
+/// How long a commit of a node every change holds waits for the changes
+/// already admitted to land. Each of them is one short commit; the bound only
+/// keeps a stuck store from pinning the caller's thread.
+const SETTING_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// SID's storage over the host's CoordiNode database.
 #[derive(Clone)]
 pub struct CoordinodeBackend {
@@ -114,7 +119,22 @@ impl CoordinodeBackend {
         T: Send + 'static,
         F: FnMut(&Statements<'_>) -> SidResult<Decision<T>> + Send + 'static,
     {
-        self.blocking(move |db| in_transaction(db, change)).await
+        self.blocking(move |db| in_transaction(db, None, change))
+            .await
+    }
+
+    /// [`Self::transaction`] for a write of a node every change holds at its
+    /// commit ([`Statements::hold`]): the commit waits its turn behind the
+    /// changes already admitted and reserves the node, so changes arriving
+    /// later run again after it. Refused at once instead, it loses to
+    /// whichever change is in flight and, under steady writes, never commits.
+    async fn setting_transaction<T, F>(&self, change: F) -> SidResult<T>
+    where
+        T: Send + 'static,
+        F: FnMut(&Statements<'_>) -> SidResult<Decision<T>> + Send + 'static,
+    {
+        self.blocking(move |db| in_transaction(db, Some(SETTING_TURN_WAIT), change))
+            .await
     }
 
     /// Run `read` in a transaction that writes nothing.
@@ -392,7 +412,11 @@ impl Params {
     }
 }
 
-fn in_transaction<T, F>(db: &Database, mut change: F) -> SidResult<T>
+fn in_transaction<T, F>(
+    db: &Database,
+    overlap_wait: Option<std::time::Duration>,
+    mut change: F,
+) -> SidResult<T>
 where
     F: FnMut(&Statements<'_>) -> SidResult<Decision<T>>,
 {
@@ -426,7 +450,13 @@ where
                 db.rollback_transaction(id).map_err(storage)?;
                 return Ok(answer);
             }
-            Decision::Commit(answer) => match db.commit_transaction(id) {
+            Decision::Commit(answer) => match db.commit_transaction_with(
+                id,
+                &coordinode_embed::db::CommitOptions {
+                    overlap_wait,
+                    ..Default::default()
+                },
+            ) {
                 Ok(_) => return Ok(answer),
                 Err(e) if contention(&e) => continue,
                 // A statement already refuses a value its snapshot shows
