@@ -24,6 +24,7 @@ use sid_core::models::principal::PrincipalType;
 use sid_core::models::{
     AuditEntry, Credential, CredentialData, CredentialId, CredentialType, EnrollmentMode,
     HistoryCommit, MutationContext, NewRegistration, OperationCompletion, Profile, ProfileId,
+    RegistrationTarget,
 };
 use sid_plugin::storage::StorageBackend;
 use tracing::info;
@@ -57,6 +58,17 @@ pub enum PendingRegistration {
         #[serde(default)]
         invite_code: Option<String>,
     },
+    /// The first sign-in factor of the account `profile_id`, assigned before
+    /// and named by the host's verified enrollment context, never by the
+    /// request: the commit writes the identifier and the first credential
+    /// into that account and nothing else.
+    AssignedAccount {
+        profile_id: ProfileId,
+        principal_type: PrincipalType,
+        value: String,
+        /// For an email, the handle as validated at start.
+        email: Option<sid_authn::email::EmailHandle>,
+    },
     /// The identifier already belongs to an account. Start still evaluates the
     /// OPRF under a key that exists nowhere, so the answer looks like any other;
     /// finishing commits nothing, so a registration never attaches to an
@@ -69,10 +81,10 @@ pub enum PendingRegistration {
         value: String,
         #[serde(default)]
         invite_code: Option<String>,
-        /// The start presented the open instance claim, which a new
-        /// account's commit is admitted by instead of the policy.
+        /// The start was admitted by an authority (the open instance claim,
+        /// an assigned account's enrollment context) instead of the policy.
         #[serde(default)]
-        by_claim: bool,
+        by_authority: bool,
     },
 }
 
@@ -102,6 +114,10 @@ pub enum RegistrationError {
     /// committed, or it starts again.
     #[error("the registration's context ended")]
     ContextEnded,
+    /// The assigned account already holds a sign-in factor: its first one
+    /// was enrolled.
+    #[error("the account already has a sign-in factor")]
+    FactorEnrolled,
     /// The store failed.
     #[error("store: {0}")]
     Store(#[from] SidError),
@@ -199,6 +215,12 @@ impl PreparedRegistration {
             }
             // Another registration took the identifier between start and finish.
             SidError::Conflict(_) => RegistrationError::AlreadyRegistered(self.principal_type),
+            // The assigned account took its first factor meanwhile.
+            SidError::InvalidState(_)
+                if self.registration.target == RegistrationTarget::AssignedAccount =>
+            {
+                RegistrationError::FactorEnrolled
+            }
             // The claim was taken between start and finish.
             SidError::InvalidState(_) => RegistrationError::Restricted("instance_claim"),
             // The policy in force at the commit refuses it, or its invite is
@@ -264,6 +286,55 @@ impl Registration {
             .await
     }
 
+    /// Decide what the first sign-in factor of the assigned account
+    /// `account` may commit for `principal`. The caller's verified
+    /// enrollment context names `account` and admits it, whatever the
+    /// enrollment policy; a held identifier's start is answered like a free
+    /// one and refused at its finish. The commit refuses an account that
+    /// holds a factor by then.
+    pub async fn begin_assigned(
+        &self,
+        principal: &str,
+        account: ProfileId,
+    ) -> Result<PendingRegistration, RegistrationError> {
+        let handle = normalize_principal(principal)
+            .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?;
+        let principal_type = handle.principal_type.to_principal_type();
+        if self.held(principal_type, &handle).await? {
+            return Ok(PendingRegistration::ExistingAccount {
+                principal_type,
+                value: handle.normalized,
+                invite_code: None,
+                by_authority: true,
+            });
+        }
+        Ok(PendingRegistration::AssignedAccount {
+            profile_id: account,
+            principal_type,
+            value: handle.normalized,
+            email: handle.email,
+        })
+    }
+
+    /// Whether `handle` is held: resolvable, or held but not resolvable
+    /// (contested, closed), which is never registered over either.
+    async fn held(
+        &self,
+        principal_type: PrincipalType,
+        handle: &sid_authn::normalize::NormalizedPrincipal,
+    ) -> Result<bool, RegistrationError> {
+        Ok(
+            crate::sign_in::resolve_handle(self.storage.as_ref(), handle)
+                .await?
+                .is_some()
+                || self
+                    .storage
+                    .get_principal_by_value(principal_type, &handle.normalized)
+                    .await?
+                    .is_some(),
+        )
+    }
+
     async fn begin_as(
         &self,
         principal: &str,
@@ -297,23 +368,13 @@ impl Registration {
                 .ok_or(RegistrationError::Restricted("instance_claim"))?,
             None => ProfileId::generate(),
         };
-        let existing = PendingRegistration::ExistingAccount {
-            principal_type,
-            value: handle.normalized.clone(),
-            invite_code: invite_code.map(str::to_string),
-            by_claim: instance_claim.is_some(),
-        };
-        if crate::sign_in::resolve_handle(self.storage.as_ref(), &handle)
-            .await?
-            .is_some()
-            // Held but not resolvable (contested, closed): never registered over.
-            || self
-                .storage
-                .get_principal_by_value(principal_type, &handle.normalized)
-                .await?
-                .is_some()
-        {
-            return Ok(existing);
+        if self.held(principal_type, &handle).await? {
+            return Ok(PendingRegistration::ExistingAccount {
+                principal_type,
+                value: handle.normalized,
+                invite_code: invite_code.map(str::to_string),
+                by_authority: instance_claim.is_some(),
+            });
         }
         Ok(PendingRegistration::NewAccount {
             profile_id,
@@ -329,13 +390,18 @@ impl Registration {
     /// Decide again whether `pending`, admitted when it started, may still
     /// go on, before any later step of it: the instance claim it presented
     /// is still open, else the registration switch and the enrollment policy
-    /// in force now admit it. The commit decides once more in its own
+    /// in force now admit it. An assigned account's first factor is admitted
+    /// by its enrollment context, which its caller presents at every step
+    /// and its commit spends. The commit decides once more in its own
     /// transaction.
     pub async fn readmit(
         &self,
         pending: &PendingRegistration,
         enabled: bool,
     ) -> Result<(), RegistrationError> {
+        if let PendingRegistration::AssignedAccount { .. } = pending {
+            return Ok(());
+        }
         let PendingRegistration::NewAccount {
             principal_type,
             value,
@@ -453,6 +519,24 @@ impl Registration {
         commit: Commit,
         enabled: bool,
     ) -> Result<PreparedRegistration, RegistrationError> {
+        if let PendingRegistration::AssignedAccount {
+            profile_id,
+            principal_type,
+            value,
+            email,
+        } = pending
+        {
+            return self
+                .prepare_assigned(
+                    profile_id,
+                    principal_type,
+                    &value,
+                    email.as_ref(),
+                    credential,
+                    commit,
+                )
+                .await;
+        }
         let Commit {
             history,
             first_passkey,
@@ -471,17 +555,7 @@ impl Registration {
         else {
             return Err(self.refuse_held(&pending, enabled).await);
         };
-        if credential.credential_type == CredentialType::Opaque {
-            credential.data = CredentialData::new(
-                sid_authn::sealed_secret::seal(
-                    self.keys.as_ref(),
-                    &sid_authn::sealed_secret::opaque_context(profile_id),
-                    credential.data.expose(),
-                )
-                .await
-                .map_err(|e| internal("seal OPAQUE envelope", e))?,
-            );
-        }
+        self.seal(profile_id, &mut credential).await?;
         let credential_id = credential.id;
         // A gated registration's source is decided by the storage from the
         // policy that admits it; the claim registration follows the stored
@@ -569,6 +643,88 @@ impl Registration {
         })
     }
 
+    /// Seal an OPAQUE `credential`'s envelope for `profile_id`; any other
+    /// credential is stored as given.
+    async fn seal(
+        &self,
+        profile_id: ProfileId,
+        credential: &mut Credential,
+    ) -> Result<(), RegistrationError> {
+        if credential.credential_type == CredentialType::Opaque {
+            credential.data = CredentialData::new(
+                sid_authn::sealed_secret::seal(
+                    self.keys.as_ref(),
+                    &sid_authn::sealed_secret::opaque_context(profile_id),
+                    credential.data.expose(),
+                )
+                .await
+                .map_err(|e| internal("seal OPAQUE envelope", e))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// The first factor of the assigned account `profile_id`: its identifier
+    /// and `credential` only, audited as the holder's own enrollment. It
+    /// creates no account, so it announces none, and grants nothing; the
+    /// enrollment policy does not govern it.
+    async fn prepare_assigned(
+        &self,
+        profile_id: ProfileId,
+        principal_type: PrincipalType,
+        value: &str,
+        email: Option<&sid_authn::email::EmailHandle>,
+        mut credential: Credential,
+        commit: Commit,
+    ) -> Result<PreparedRegistration, RegistrationError> {
+        let Commit {
+            history,
+            first_passkey,
+            completion,
+            consumption,
+        } = commit;
+        self.seal(profile_id, &mut credential).await?;
+        let credential_id = credential.id;
+        let identifier = crate::identity::signup_identifier(principal_type, value, email)?;
+        let username = matches!(principal_type, PrincipalType::Username).then_some(value);
+        let mut profile = Profile::new(username);
+        profile.id = profile_id;
+        let mut registration = NewRegistration::new(profile, identifier, Some(credential))
+            .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
+            .enrolling_assigned_account();
+        if let Some(user_handle) = first_passkey {
+            registration = registration
+                .with_confirmed_email()
+                .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
+                .with_webauthn_user_handle(user_handle.rp_id, user_handle.handle);
+        }
+        if let Some(history) = history {
+            registration = registration
+                .with_history(history)
+                .map_err(|e| internal("attach password history", e))?;
+        }
+        let mut ctx = MutationContext::from(AuditEntry::user(
+            profile_id.to_string(),
+            "profile.first_factor_enrolled",
+            profile_id.to_string(),
+        ));
+        if let Some(completion) = completion {
+            ctx = ctx.with_operation(completion);
+        }
+        let spends_context = consumption.is_some();
+        if let Some(consumption) = consumption {
+            ctx = ctx.consuming(consumption);
+        }
+        Ok(PreparedRegistration {
+            registration,
+            ctx,
+            profile_id,
+            credential_id,
+            principal_type,
+            spends_context,
+        })
+    }
+
     /// Start a registration of `principal` through `operations`: the
     /// operation is prepared for the new account (or as a decoy for a held
     /// identifier) and the client's OPAQUE request answered under the new
@@ -608,6 +764,22 @@ impl Registration {
             .await
     }
 
+    /// [`Self::start`] for the first password of the assigned account
+    /// `account` its caller's verified enrollment context names
+    /// ([`Self::begin_assigned`]), finished by [`Self::finish_assigned`].
+    pub async fn start_assigned(
+        &self,
+        operations: &PasswordOperations,
+        zkpp: &ZkppOpaqueServer,
+        principal: &str,
+        account: ProfileId,
+        registration_request: Vec<u8>,
+    ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
+        let pending = self.begin_assigned(principal, account).await?;
+        self.start_pending(operations, zkpp, principal, pending, registration_request)
+            .await
+    }
+
     async fn start_pending(
         &self,
         operations: &PasswordOperations,
@@ -628,6 +800,10 @@ impl Registration {
                 instance_claim: Some(_),
                 ..
             } => OperationOwner::Existing(*profile_id),
+            // The first password of an assigned account: a stored owner too.
+            PendingRegistration::AssignedAccount { profile_id, .. } => {
+                OperationOwner::Existing(*profile_id)
+            }
             PendingRegistration::NewAccount { profile_id, .. } => OperationOwner::New(*profile_id),
             PendingRegistration::ExistingAccount { .. } => {
                 OperationOwner::Decoy(ProfileId::generate())
@@ -674,6 +850,38 @@ impl Registration {
         }
     }
 
+    /// [`Self::finish`] for an assigned account's first password, admitted
+    /// by the enrollment `context` its caller verified: the commit spends
+    /// that context with the factor, so one context enrolls one factor. A
+    /// repeat of a committed finish gets the answer it recorded; any other
+    /// operation is refused with nothing written.
+    pub async fn finish_assigned(
+        &self,
+        operations: &PasswordOperations,
+        zkpp: Arc<ZkppOpaqueServer>,
+        request: OpaqueZkppRegistrationFinishRequest,
+        history_max_age_days: u32,
+        context: sid_core::models::CeremonyConsumption,
+    ) -> Result<OpaqueZkppRegistrationFinishResponse, RegistrationError> {
+        match self
+            .prepare_finish_with(
+                operations,
+                zkpp,
+                request,
+                history_max_age_days,
+                false,
+                Some(context),
+            )
+            .await?
+        {
+            PreparedFinish::Answered(response) => Ok(response),
+            PreparedFinish::Ready { prepared, response } => {
+                self.commit_prepared(&prepared).await?;
+                Ok(response)
+            }
+        }
+    }
+
     /// Everything [`Self::finish`] does before it writes: the operation and
     /// its purpose read, the proof and the history verified, the credential
     /// sealed, the result a retry gets recorded in the completion. A host
@@ -689,6 +897,29 @@ impl Registration {
         request: OpaqueZkppRegistrationFinishRequest,
         history_max_age_days: u32,
         enabled: bool,
+    ) -> Result<PreparedFinish, RegistrationError> {
+        self.prepare_finish_with(
+            operations,
+            zkpp,
+            request,
+            history_max_age_days,
+            enabled,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::prepare_finish`] spending `context`: an assigned account's
+    /// first factor is finished only with the enrollment context that
+    /// admits it, and only it is finished with one.
+    async fn prepare_finish_with(
+        &self,
+        operations: &PasswordOperations,
+        zkpp: Arc<ZkppOpaqueServer>,
+        request: OpaqueZkppRegistrationFinishRequest,
+        history_max_age_days: u32,
+        enabled: bool,
+        context: Option<sid_core::models::CeremonyConsumption>,
     ) -> Result<PreparedFinish, RegistrationError> {
         let id = sid_authn::password_operation::operation_id(request.operation_id.as_ref())?;
         let done = match operations
@@ -717,8 +948,15 @@ impl Registration {
             return Err(PasswordOperationError::NotPending.into());
         };
         let pending = pending.clone();
-        let PendingRegistration::NewAccount { profile_id, .. } = pending else {
-            return Err(self.refuse_held(&pending, enabled).await);
+        let profile_id = match (&pending, context.is_some()) {
+            (PendingRegistration::NewAccount { profile_id, .. }, false)
+            | (PendingRegistration::AssignedAccount { profile_id, .. }, true) => *profile_id,
+            (PendingRegistration::ExistingAccount { .. }, _) => {
+                return Err(self.refuse_held(&pending, enabled).await);
+            }
+            // An enrollment context admits only its assigned account's first
+            // factor, and that one only with its context.
+            _ => return Err(RegistrationError::ContextEnded),
         };
         let credential = done.credential(profile_id, done.password_file.clone());
         let response = OpaqueZkppRegistrationFinishResponse {
@@ -738,7 +976,7 @@ impl Registration {
                     history,
                     first_passkey: None,
                     completion: Some(completion),
-                    consumption: None,
+                    consumption: context,
                 },
                 enabled,
             )
@@ -762,12 +1000,12 @@ impl Registration {
             principal_type,
             value,
             invite_code,
-            by_claim,
+            by_authority,
         } = pending
         else {
             return internal("registration finish", "not a held identifier");
         };
-        if !by_claim
+        if !by_authority
             && let Err(refused) = self
                 .admitted_by_enrollment(*principal_type, value, invite_code.as_deref(), enabled)
                 .await

@@ -114,7 +114,7 @@ async fn claim_registration_commits_then_identifier_is_held() {
         held,
         PendingRegistration::ExistingAccount {
             principal_type: PrincipalType::Email,
-            by_claim: false,
+            by_authority: false,
             ..
         }
     ));
@@ -304,17 +304,331 @@ async fn a_verified_finish_is_written_or_refused_as_the_finish_is() {
     }
 }
 
+/// The client's half of an OPAQUE registration with `password`: its start
+/// message and, given the server's answer, the finish request it sends.
+struct Client {
+    state: sid_opaque_ke::ClientRegistration<sid_pake_core::pallas_opaque::PallasCipherSuite>,
+    message: Vec<u8>,
+}
+
+fn client(password: &[u8]) -> Client {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    let start =
+        sid_opaque_ke::ClientRegistration::<sid_pake_core::pallas_opaque::PallasCipherSuite>::start(
+            &mut UnwrapErr(SysRng),
+            password,
+        )
+        .unwrap();
+    Client {
+        message: start.message.serialize().to_vec(),
+        state: start.state,
+    }
+}
+
+impl Client {
+    fn finish(
+        self,
+        password: &[u8],
+        start: OpaqueZkppRegistrationStartResponse,
+    ) -> OpaqueZkppRegistrationFinishRequest {
+        use rand::rand_core::UnwrapErr;
+        use rand::rngs::SysRng;
+        let upload = self
+            .state
+            .finish(
+                &mut UnwrapErr(SysRng),
+                password,
+                sid_opaque_ke::RegistrationResponse::deserialize(&start.registration_response)
+                    .unwrap(),
+                sid_opaque_ke::ClientRegistrationFinishParameters::default(),
+            )
+            .unwrap();
+        OpaqueZkppRegistrationFinishRequest {
+            operation_id: start.history.expect("its operation").operation_id,
+            registration_record: upload.message.serialize().to_vec(),
+            proof: None,
+        }
+    }
+}
+
+const CONTEXTS: &str = "test-first-factor";
+
+/// A live enrollment context in `backend`, as its consumption.
+async fn context(
+    backend: &sid_storage::sqlite::SqliteBackend,
+) -> sid_core::models::CeremonyConsumption {
+    use sid_plugin::CeremonyStateStore as _;
+    let key = uuid::Uuid::now_v7().to_string();
+    backend
+        .put_ceremony_state(
+            CONTEXTS,
+            &key,
+            b"context",
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    sid_core::models::CeremonyConsumption {
+        namespace: CONTEXTS,
+        key,
+        stored: b"context".to_vec(),
+    }
+}
+
+/// The assigned account: a stored Corporate Profile with no login.
+async fn assigned(storage: &dyn StorageBackend) -> ProfileId {
+    let mut account = Profile::new(None::<&str>);
+    account.profile_type = sid_core::models::ProfileType::Corporate;
+    storage
+        .create_profile(
+            &account,
+            MutationContext::from(AuditEntry::system("test", "test")),
+        )
+        .await
+        .unwrap();
+    account.id
+}
+
+/// An assigned account takes its first password through a real start and
+/// client finish: the login resolves that account, the password is its only
+/// credential, no role is granted and the enrollment context is spent. A
+/// repeat of the finish answers its recorded result; another first password
+/// for the account is refused as an enrolled factor.
+#[tokio::test]
+async fn an_assigned_account_takes_its_first_password_once() {
+    let backend = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .await
+            .unwrap(),
+    );
+    let storage: Arc<dyn StorageBackend> = backend.clone();
+    let (registration, _) = registration(storage.clone());
+    let operations = operations(&backend);
+    let zkpp = zkpp();
+    let account = assigned(storage.as_ref()).await;
+    let password = b"Str0ngP@ssword1";
+
+    let opaque = client(password);
+    let start = registration
+        .start_assigned(&operations, &zkpp, "admin", account, opaque.message.clone())
+        .await
+        .unwrap();
+    let request = opaque.finish(password, start);
+    let enrollment = context(&backend).await;
+    let answered = registration
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            request.clone(),
+            365,
+            enrollment.clone(),
+        )
+        .await
+        .unwrap();
+
+    let held = storage
+        .get_profile_by_principal(PrincipalType::Username, "admin")
+        .await
+        .unwrap()
+        .expect("the login resolves its account");
+    assert_eq!(held.id, account);
+    let credentials = storage
+        .get_credentials_by_profile(account, None)
+        .await
+        .unwrap();
+    assert_eq!(credentials.len(), 1);
+    assert!(
+        storage
+            .list_role_assignments_for_profile(account)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        sid_plugin::CeremonyStateStore::read_ceremony_state(
+            backend.as_ref(),
+            CONTEXTS,
+            &enrollment.key
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "the enrollment context is spent"
+    );
+
+    // A lost reply's retry is answered from the recorded result.
+    let repeated = registration
+        .finish_assigned(&operations, zkpp.clone(), request, 365, enrollment)
+        .await
+        .unwrap();
+    assert_eq!(repeated, answered);
+
+    // The account holds its factor: another first password is refused.
+    let opaque = client(password);
+    let start = registration
+        .start_assigned(
+            &operations,
+            &zkpp,
+            "second",
+            account,
+            opaque.message.clone(),
+        )
+        .await
+        .unwrap();
+    let refused = registration
+        .finish_assigned(
+            &operations,
+            zkpp.clone(),
+            opaque.finish(password, start),
+            365,
+            context(&backend).await,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RegistrationError::FactorEnrolled),
+        "{refused:?}"
+    );
+    assert!(
+        storage
+            .get_principal_by_value(PrincipalType::Username, "second")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// An assigned account's first password is finished only with its
+/// enrollment context, and a context finishes nothing else: an ordinary
+/// finish of it and a context-bearing finish of an ordinary registration
+/// both write nothing.
+#[tokio::test]
+async fn an_enrollment_context_finishes_only_its_assigned_account() {
+    let backend = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .await
+            .unwrap(),
+    );
+    let storage: Arc<dyn StorageBackend> = backend.clone();
+    let (registration, keys) = registration(storage.clone());
+    let operations = operations(&backend);
+    let zkpp = zkpp();
+    let account = assigned(storage.as_ref()).await;
+    let password = b"Str0ngP@ssword1";
+
+    let opaque = client(password);
+    let start = registration
+        .start_assigned(&operations, &zkpp, "admin", account, opaque.message.clone())
+        .await
+        .unwrap();
+    let refused = registration
+        .finish(
+            &operations,
+            zkpp.clone(),
+            opaque.finish(password, start),
+            365,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RegistrationError::ContextEnded),
+        "{refused:?}"
+    );
+    assert!(
+        storage
+            .get_credentials_by_profile(account, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // An ordinary registration (the open claim admits it here) is not
+    // finished by an enrollment context.
+    let token = sid_authn::admin_claim::open_claim(storage.as_ref(), keys.as_ref())
+        .await
+        .unwrap()
+        .expect("an open claim");
+    let token = secrecy::ExposeSecret::expose_secret(&token).to_string();
+    let request = started(
+        &registration,
+        &operations,
+        &zkpp,
+        "owner@example.com",
+        &token,
+        password,
+    )
+    .await;
+    let enrollment = context(&backend).await;
+    let refused = registration
+        .finish_assigned(&operations, zkpp.clone(), request, 365, enrollment.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RegistrationError::ContextEnded),
+        "{refused:?}"
+    );
+    assert!(
+        sid_plugin::CeremonyStateStore::read_ceremony_state(
+            backend.as_ref(),
+            CONTEXTS,
+            &enrollment.key
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "a refused finish spent the context"
+    );
+}
+
+/// A held login starts only a decoy for an assigned account, refused at its
+/// finish as already registered whatever the enrollment policy.
+#[tokio::test]
+async fn an_assigned_account_does_not_take_a_held_login() {
+    let storage = storage().await;
+    let (registration, _) = registration(storage.clone());
+    let holder = Profile::new(Some("taken"));
+    storage
+        .register_profile(
+            &NewRegistration::new(
+                holder,
+                sid_core::models::SignupIdentifier::Username("taken"),
+                None,
+            )
+            .unwrap(),
+            MutationContext::from(AuditEntry::system("test", "test")),
+        )
+        .await
+        .unwrap();
+    let account = assigned(storage.as_ref()).await;
+
+    let pending = registration.begin_assigned("taken", account).await.unwrap();
+    assert!(matches!(
+        pending,
+        PendingRegistration::ExistingAccount {
+            by_authority: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        registration.refuse_held(&pending, false).await,
+        RegistrationError::AlreadyRegistered(PrincipalType::Username)
+    ));
+}
+
 /// A held identifier's finish under a policy now closed is refused as the
 /// policy refuses a free one, telling no more than the start did; one
-/// started by the claim is answered as already registered.
+/// started by an authority (the claim, an enrollment context) is answered
+/// as already registered.
 #[tokio::test]
 async fn held_finish_follows_policy_in_force() {
     let (registration, _) = registration(storage().await);
-    let held = |by_claim| PendingRegistration::ExistingAccount {
+    let held = |by_authority| PendingRegistration::ExistingAccount {
         principal_type: PrincipalType::Username,
         value: "alice".to_string(),
         invite_code: None,
-        by_claim,
+        by_authority,
     };
     assert!(matches!(
         registration.refuse_held(&held(false), false).await,

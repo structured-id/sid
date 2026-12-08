@@ -169,6 +169,11 @@ fn registration_refusal(e: sid::registration::RegistrationError) -> Status {
         E::Identity(e) => super::identity_service::refusal(e),
         E::Operation(e) => e.into_status(),
         E::ContextEnded => ceremony_expired("registration"),
+        E::FactorEnrolled => ApiError::new(
+            ErrorReason::InvalidState,
+            "the account already has a sign-in factor",
+        )
+        .into(),
         E::Store(e) => storage_failure(e),
         E::Internal => ApiError::internal().into(),
     }
