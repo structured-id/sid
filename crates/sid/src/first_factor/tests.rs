@@ -92,6 +92,9 @@ fn cookie<'a>(opened: &Opened, csrf: &'a str) -> Presented<'a> {
 
 type Suite = sid_pake_core::pallas_opaque::PallasCipherSuite;
 
+/// The assigning authority's start the browser arrives with.
+const START: &str = "start-of-the-administration";
+
 /// Enroll `login` with `password` through the context `opened`: the
 /// start, the client's finish and the server's finish.
 async fn enroll(
@@ -159,7 +162,7 @@ async fn an_authorized_context_enrolls_its_accounts_first_password_once() {
     let account = assigned(&at.backend).await;
     let opened = at
         .enrollments
-        .open(account, CeremonyClient::Browser)
+        .open(account, START, CeremonyClient::Browser)
         .await
         .unwrap();
     let csrf = opened.csrf.clone().unwrap();
@@ -181,17 +184,26 @@ async fn an_authorized_context_enrolls_its_accounts_first_password_once() {
         "{refused:?}"
     );
 
-    // Another account's confirmation authorizes nothing.
+    // Another account's confirmation authorizes nothing, nor a confirmation
+    // of another start: a context opened for one started interaction never
+    // completes another.
     assert_eq!(
         at.enrollments
-            .authorize(&opened.operation, ProfileId::generate())
+            .authorize(&opened.operation, ProfileId::generate(), START)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         at.enrollments
-            .authorize(&opened.operation, account)
+            .authorize(&opened.operation, account, "another-start")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        at.enrollments
+            .authorize(&opened.operation, account, START)
             .await
             .unwrap(),
         Some(account)
@@ -199,7 +211,7 @@ async fn an_authorized_context_enrolls_its_accounts_first_password_once() {
     // A repeated confirmation changes nothing.
     assert_eq!(
         at.enrollments
-            .authorize(&opened.operation, account)
+            .authorize(&opened.operation, account, START)
             .await
             .unwrap(),
         Some(account)
@@ -249,7 +261,7 @@ async fn an_authorized_context_enrolls_its_accounts_first_password_once() {
     );
     assert_eq!(
         at.enrollments
-            .authorize(&opened.operation, account)
+            .authorize(&opened.operation, account, START)
             .await
             .unwrap(),
         None,
@@ -265,11 +277,11 @@ async fn a_context_is_presented_only_as_it_was_opened() {
     let account = assigned(&at.backend).await;
     let opened = at
         .enrollments
-        .open(account, CeremonyClient::Browser)
+        .open(account, START, CeremonyClient::Browser)
         .await
         .unwrap();
     at.enrollments
-        .authorize(&opened.operation, account)
+        .authorize(&opened.operation, account, START)
         .await
         .unwrap();
 
@@ -310,7 +322,7 @@ async fn a_context_is_presented_only_as_it_was_opened() {
 
     assert_eq!(
         at.enrollments
-            .authorize(&"0".repeat(64), account)
+            .authorize(&"0".repeat(64), account, START)
             .await
             .unwrap(),
         None
@@ -330,11 +342,11 @@ async fn a_context_finishes_only_its_own_accounts_operation() {
     for account in [a, b] {
         let context = at
             .enrollments
-            .open(account, CeremonyClient::Browser)
+            .open(account, START, CeremonyClient::Browser)
             .await
             .unwrap();
         at.enrollments
-            .authorize(&context.operation, account)
+            .authorize(&context.operation, account, START)
             .await
             .unwrap();
         opened.push(context);
@@ -398,7 +410,10 @@ async fn a_context_finishes_only_its_own_accounts_operation() {
         "another account's context installed the factor"
     );
     assert_eq!(
-        at.enrollments.authorize(&for_a.operation, a).await.unwrap(),
+        at.enrollments
+            .authorize(&for_a.operation, a, START)
+            .await
+            .unwrap(),
         Some(a),
         "the presented context was spent"
     );
@@ -435,11 +450,11 @@ async fn racing_contexts_enroll_one_first_factor() {
     for _ in 0..2 {
         let opened = at
             .enrollments
-            .open(account, CeremonyClient::Browser)
+            .open(account, START, CeremonyClient::Browser)
             .await
             .unwrap();
         at.enrollments
-            .authorize(&opened.operation, account)
+            .authorize(&opened.operation, account, START)
             .await
             .unwrap();
         contexts.push(opened);
