@@ -3,13 +3,14 @@
 //! managed installation's administrative account), enrolled by its holder
 //! through an enrollment context.
 //!
-//! The host opens a context for the account it assigned and hands the
-//! browser its secret (an HttpOnly cookie with a CSRF token; a native client
-//! holds it as a bearer). The context admits nothing until the authority
-//! that assigned the account confirms that this browser's operation belongs
-//! to the account's holder: the host then authorizes the context by its
-//! operation, the hash of the secret, which may travel in a URL because it
-//! proves nothing without the secret. The authorized context admits the
+//! The host opens a context for the account it assigned, for the start of
+//! the interaction the browser arrived with from the assigning authority,
+//! and hands the browser its secret (an HttpOnly cookie with a CSRF token; a
+//! native client holds it as a bearer). The context admits nothing until
+//! that authority confirms that this browser's operation belongs to the
+//! account's holder for that same start: the host then authorizes the
+//! context by its operation, the hash of the secret, which may travel in a
+//! URL because it proves nothing without the secret. The authorized context admits the
 //! account's first password, which its commit spends with the factor, so a
 //! context enrolls one factor and the account takes one first factor
 //! however attempts race. The store keeps the context under the secret's
@@ -67,6 +68,10 @@ struct Context {
     /// The assigned account the context enrolls: the host's, never the
     /// browser's choice.
     account: ProfileId,
+    /// The assigning authority's start this context was opened for: only a
+    /// confirmation of that same start authorizes it, so a context opened
+    /// for one started interaction never completes another.
+    start: String,
     /// Whether the assigning authority confirmed the context's operation.
     authorized: bool,
     /// The CSRF token of a browser context; a native context has none.
@@ -103,10 +108,13 @@ impl FirstFactorEnrollments {
     }
 
     /// Open a context enrolling the first factor of `account`, which the
-    /// host assigned, for `client`; it admits nothing until authorized.
+    /// host assigned, for `client`, for the assigning authority's `start`
+    /// the browser arrived with; it admits nothing until authorized for that
+    /// start.
     pub async fn open(
         &self,
         account: ProfileId,
+        start: &str,
         client: CeremonyClient,
     ) -> Result<Opened, FirstFactorError> {
         let csrf = match client {
@@ -127,6 +135,7 @@ impl FirstFactorEnrollments {
                 &operation,
                 &Context {
                     account,
+                    start: start.to_owned(),
                     authorized: false,
                     csrf: csrf.as_ref().map(|token| *token.as_bytes()),
                     expires_at,
@@ -151,13 +160,15 @@ impl FirstFactorEnrollments {
 
     /// Authorize the context `operation` once the authority that assigned
     /// its account confirmed this operation's holder; `expected` is the
-    /// account the authority confirmed. Authorizing an authorized context
-    /// again changes nothing. The account `operation` enrolls, or `None`
-    /// when the context is unknown, expired, spent or for another account.
+    /// account the authority confirmed and `start` the start it confirmed.
+    /// Authorizing an authorized context again changes nothing. The account
+    /// `operation` enrolls, or `None` when the context is unknown, expired,
+    /// spent, for another account or opened for another start.
     pub async fn authorize(
         &self,
         operation: &str,
         expected: ProfileId,
+        start: &str,
     ) -> Result<Option<ProfileId>, FirstFactorError> {
         loop {
             let Some(read) = self
@@ -168,7 +179,7 @@ impl FirstFactorEnrollments {
             else {
                 return Ok(None);
             };
-            if read.value.account != expected {
+            if read.value.account != expected || read.value.start != start {
                 return Ok(None);
             }
             if read.value.authorized {

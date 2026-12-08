@@ -23,6 +23,9 @@ use tonic::{Code, Request, Status};
 
 const PASSWORD: &[u8] = b"a long enough first administrator password";
 
+/// The assigning authority's start the browser arrives with.
+const START: &str = "start-of-the-administration";
+
 struct Installation {
     storage: Arc<dyn StorageBackend>,
     auth: Arc<AuthServiceImpl>,
@@ -114,10 +117,13 @@ async fn the_cookie_enrolls_the_assigned_account(at: Installation) {
     let account = assigned(at.storage.as_ref()).await;
     let opened = at
         .host
-        .open(account, CeremonyClient::Browser)
+        .open(account, START, CeremonyClient::Browser)
         .await
         .unwrap();
-    at.host.authorize(&opened.operation, account).await.unwrap();
+    at.host
+        .authorize(&opened.operation, account, START)
+        .await
+        .unwrap();
 
     at.enroll(&opened, "assigned_admin").await.unwrap();
 
@@ -143,7 +149,7 @@ async fn an_unconfirmed_context_enrolls_nothing(at: Installation) {
     let account = assigned(at.storage.as_ref()).await;
     let opened = at
         .host
-        .open(account, CeremonyClient::Browser)
+        .open(account, START, CeremonyClient::Browser)
         .await
         .unwrap();
 
@@ -164,10 +170,13 @@ async fn an_ended_context_is_not_an_ordinary_registration(at: Installation) {
     let account = assigned(at.storage.as_ref()).await;
     let opened = at
         .host
-        .open(account, CeremonyClient::Browser)
+        .open(account, START, CeremonyClient::Browser)
         .await
         .unwrap();
-    at.host.authorize(&opened.operation, account).await.unwrap();
+    at.host
+        .authorize(&opened.operation, account, START)
+        .await
+        .unwrap();
     at.enroll(&opened, "ended_admin").await.unwrap();
 
     let refused = at.enroll(&opened, "after_end").await.unwrap_err();

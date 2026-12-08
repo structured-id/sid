@@ -570,6 +570,11 @@ pub struct CeHost {
     pub shared: Option<SharedParts>,
     /// Whether the installation issues bearer tokens of its own.
     pub own_tokens: OwnTokens,
+    /// Whether the host assigns the installation's administrative account
+    /// and lets its holder enroll a first password through enrollment
+    /// contexts it opens and authorizes in the installation's own ceremony
+    /// store, under the installation's key manager.
+    pub first_factor_enrollments: bool,
 }
 
 /// Whether an installation issues bearer tokens of its own.
@@ -1324,6 +1329,14 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let auth_svc = match host.own_presentations {
         Some(presentations) => auth_svc.with_own_presentations(presentations),
         None => auth_svc,
+    };
+    let auth_svc = if host.first_factor_enrollments {
+        auth_svc.with_first_factor_enrollments(sid::first_factor::FirstFactorEnrollments::new(
+            storage.clone(),
+            key_manager.clone(),
+        ))
+    } else {
+        auth_svc
     };
     // The recipient side verifies what other installations present, and
     // the admissions their sites were registered on as clients here.
