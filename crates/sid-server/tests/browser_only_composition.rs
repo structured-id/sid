@@ -15,6 +15,7 @@ use sid_proto::sid::v1::OAuth2TokenRequest;
 use sid_proto::sid::v1::auth_service_server::AuthService;
 use sid_server::init::{CeComponents, CeHost, HostStore, OwnTokens, Settings};
 use tonic::Request;
+use tonic::codegen::http;
 
 fn database_url() -> String {
     std::env::var("SID_TEST_DATABASE_URL")
@@ -200,5 +201,38 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
             Some("unsupported_grant_type"),
             "{err:?}"
         );
+
+        // Assembled with no listener, each serves a request a host hands its
+        // HTTP form, as itself.
+        for (c, issuer) in [
+            (a, "https://a.sid.example.com"),
+            (b, "https://b.sid.example.com"),
+        ] {
+            let services = sid_server::serve::CeServices::new(&c, Default::default())
+                .await
+                .unwrap();
+            let hosted = sid_server::serve::assemble_hosted(
+                c,
+                services,
+                Some(sid_infra::http::listening_on("127.0.0.1:0")),
+            )
+            .unwrap();
+            let response = tower::ServiceExt::oneshot(
+                hosted.http.clone().expect("an HTTP form was configured"),
+                http::Request::get("/.well-known/openid-configuration")
+                    .body(tonic::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let body = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let discovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(discovery["issuer"], issuer, "{discovery}");
+            hosted.stop().await.unwrap();
+        }
     });
 }
