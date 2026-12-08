@@ -575,6 +575,10 @@ pub mod event_types {
 
     // Organization (SaaS)
     pub const ORG_TRIAL_ACTIVATED: &str = "sid.organization.trial_activated.v1";
+    /// A hosted site's placement changed: the site, its organization, issuer
+    /// and handle, the pool serving it (none once withdrawn) and the
+    /// placement's revision. Owed to the shared entry's dispatch.
+    pub const SITE_PLACEMENT: &str = "sid.site.placement.v1";
 
     // Principal contestation
     /// A second profile has bound this principal — all existing holders are notified.
@@ -678,7 +682,7 @@ pub mod event_types {
 
     /// Facts of the private SaaS platform; an identity runtime never
     /// publishes them.
-    pub const PLATFORM_FACTS: &[&str] = &[ORG_TRIAL_ACTIVATED];
+    pub const PLATFORM_FACTS: &[&str] = &[ORG_TRIAL_ACTIVATED, SITE_PLACEMENT];
 }
 
 /// Whether the type pattern `pattern` (exact, `prefix.*` or `prefix.>`)

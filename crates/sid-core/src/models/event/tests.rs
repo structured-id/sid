@@ -171,6 +171,12 @@ fn test_registry_routes_each_type_once() {
         event_route(event_types::ORG_TRIAL_ACTIVATED),
         Some(EventRoute::Fact(EventFamily::Platform))
     );
+    // A hosted site's placement travels as a platform fact; outside the
+    // catalogue its relay was refused and no receiver could subscribe.
+    assert_eq!(
+        event_route(event_types::SITE_PLACEMENT),
+        Some(EventRoute::Fact(EventFamily::Platform))
+    );
     assert_eq!(
         event_route(event_types::PASSWORD_HISTORY_CLEANUP_SETTLED),
         Some(EventRoute::Addressed(EventFamily::Identity))
