@@ -205,3 +205,23 @@ fn json_values_round_trip() {
     let value = serde_json::json!({"n": 5, "neg": -3, "f": 1.5, "s": "t", "a": [true, null]});
     assert_eq!(round_trip(&value), value);
 }
+
+/// The pause before a run again grows with the round and varies within it:
+/// two changes that conflict with each other wake at different times. Bug
+/// prevented: both slept the same fixed pause, woke together and conflicted
+/// again every round until the retries ran out.
+#[test]
+fn retry_pauses_grow_and_differ() {
+    for attempt in [1u32, 5, 40, 64] {
+        let base = super::RETRY_PAUSE * attempt.min(40);
+        let pauses: Vec<_> = (0..32).map(|_| super::retry_pause(attempt)).collect();
+        assert!(
+            pauses.iter().all(|p| *p >= base && *p < base * 2),
+            "{pauses:?}"
+        );
+        assert!(
+            pauses.windows(2).any(|w| w[0] != w[1]),
+            "round {attempt}: every pause the same"
+        );
+    }
+}
