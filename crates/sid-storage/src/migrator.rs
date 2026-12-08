@@ -41,8 +41,6 @@ const HISTORY_KEY_MIGRATIONS: &[Migration] = &[Migration {
 /// `_history_key_migrations`, serialized across replicas by an advisory lock
 /// of its own.
 pub async fn run_history_key_migrations(pool: &PgPool) -> SidResult<()> {
-    use sqlx::Connection;
-
     let mut conn = pool
         .acquire()
         .await
@@ -53,25 +51,7 @@ pub async fn run_history_key_migrations(pool: &PgPool) -> SidResult<()> {
         .execute(&mut *conn)
         .await
         .map_err(|e| SidError::Storage(format!("Failed to acquire migration lock: {}", e)))?;
-    let applied: SidResult<()> = async {
-        for migration in pending(&mut conn, HISTORY_KEY_TRACKING, HISTORY_KEY_MIGRATIONS).await? {
-            info!("Running history key migration: {}", migration.name);
-            let fail = |e: sqlx::Error| {
-                SidError::Storage(format!("Migration '{}' failed: {}", migration.name, e))
-            };
-            let mut tx = conn.begin().await.map_err(fail)?;
-            sqlx::raw_sql(migration.sql)
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
-            record(&mut tx, HISTORY_KEY_TRACKING, migration)
-                .await
-                .map_err(fail)?;
-            tx.commit().await.map_err(fail)?;
-        }
-        Ok(())
-    }
-    .await;
+    let applied = apply_pending(&mut conn, HISTORY_KEY_TRACKING, HISTORY_KEY_MIGRATIONS).await;
     let unlocked =
         sqlx::query("SELECT pg_advisory_unlock(hashtextextended('sid.history_key.migrations', 0))")
             .execute(&mut *conn)
@@ -209,12 +189,15 @@ async fn migrate(pool: &PgPool, schema: Option<&str>) -> SidResult<()> {
     Ok(())
 }
 
-/// Apply the engine's migrations into the existing schema `schema` on `conn`,
-/// inside the transaction the caller holds: names resolve in `schema` alone
-/// until that transaction ends (`SET LOCAL`), the migrations are recorded in
-/// the schema's own `_migrations`, and all of it commits or rolls back with
-/// the caller's transaction. No advisory lock is taken: the caller creates
-/// the schema and serializes that creation.
+/// Prepare the existing schema `schema` on `conn` for an installation, inside
+/// the transaction the caller holds: the engine's migrations and the history
+/// evaluator store's, which the installation runs in its own database, so an
+/// installation opened over the schema through a role that may create nothing
+/// finds every table it uses. Names resolve in `schema` alone until that
+/// transaction ends (`SET LOCAL`), each set is recorded in the schema's own
+/// tracking table, and all of it commits or rolls back with the caller's
+/// transaction. No advisory lock is taken: the caller creates the schema and
+/// serializes that creation.
 pub async fn migrate_schema_in(conn: &mut sqlx::PgConnection, schema: &str) -> SidResult<()> {
     validate_schema_name(schema)?;
     // The validated identifier, quoted: it cannot end the statement.
@@ -224,7 +207,8 @@ pub async fn migrate_schema_in(conn: &mut sqlx::PgConnection, schema: &str) -> S
     .execute(&mut *conn)
     .await
     .map_err(|e| SidError::Storage(format!("Failed to set search_path to '{schema}': {e}")))?;
-    apply_pending(conn).await?;
+    apply_pending(conn, ENGINE_TRACKING, MIGRATIONS).await?;
+    apply_pending(conn, HISTORY_KEY_TRACKING, HISTORY_KEY_MIGRATIONS).await?;
     Ok(())
 }
 
@@ -253,7 +237,7 @@ async fn migrate_on(conn: &mut sqlx::PgConnection) -> SidResult<()> {
         .execute(&mut *conn)
         .await
         .map_err(|e| SidError::Storage(format!("Failed to acquire migration lock: {}", e)))?;
-    let applied = apply_pending(conn).await;
+    let applied = apply_pending(conn, ENGINE_TRACKING, MIGRATIONS).await;
     let unlocked = sqlx::query("SELECT pg_advisory_unlock(42)")
         .execute(&mut *conn)
         .await;
@@ -276,11 +260,15 @@ async fn migrate_on(conn: &mut sqlx::PgConnection) -> SidResult<()> {
 /// Apply every migration not yet recorded, each in its own transaction with its `_migrations` row, so a crash leaves a
 /// migration either applied and recorded or not applied at all. Returns how
 /// many were applied.
-async fn apply_pending(conn: &mut sqlx::PgConnection) -> SidResult<u32> {
+async fn apply_pending(
+    conn: &mut sqlx::PgConnection,
+    tracking: &str,
+    migrations: &'static [Migration],
+) -> SidResult<u32> {
     use sqlx::Connection;
 
     let mut applied_count = 0u32;
-    for migration in pending(conn, ENGINE_TRACKING, MIGRATIONS).await? {
+    for migration in pending(conn, tracking, migrations).await? {
         info!("Running migration: {}", migration.name);
 
         let fail = |e: sqlx::Error| {
@@ -291,9 +279,7 @@ async fn apply_pending(conn: &mut sqlx::PgConnection) -> SidResult<u32> {
             .execute(&mut *tx)
             .await
             .map_err(fail)?;
-        record(&mut tx, ENGINE_TRACKING, migration)
-            .await
-            .map_err(fail)?;
+        record(&mut tx, tracking, migration).await.map_err(fail)?;
         tx.commit().await.map_err(fail)?;
         applied_count += 1;
     }
