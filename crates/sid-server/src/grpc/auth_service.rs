@@ -169,7 +169,34 @@ fn registration_refusal(e: sid::registration::RegistrationError) -> Status {
         E::Identity(e) => super::identity_service::refusal(e),
         E::Operation(e) => e.into_status(),
         E::ContextEnded => ceremony_expired("registration"),
+        E::FactorEnrolled => ApiError::new(
+            ErrorReason::InvalidState,
+            "the account already has a sign-in factor",
+        )
+        .into(),
         E::Store(e) => storage_failure(e),
+        E::Internal => ApiError::internal().into(),
+    }
+}
+
+/// The answer to a refused or failed step of an assigned account's first
+/// factor. An ended context is the holder's cue to open the administration
+/// again, not an ordinary registration.
+fn first_factor_refusal(e: sid::first_factor::FirstFactorError) -> Status {
+    use sid::first_factor::FirstFactorError as E;
+    match e {
+        E::ContextEnded => ceremony_expired("enrollment"),
+        E::NotAuthorized => ApiError::new(
+            ErrorReason::InvalidState,
+            "the enrollment is not confirmed; open the administration again",
+        )
+        .into(),
+        E::CsrfInvalid => ApiError::new(
+            ErrorReason::CsrfTokenInvalid,
+            "the enrollment's CSRF token is missing or wrong",
+        )
+        .into(),
+        E::Registration(e) => registration_refusal(e),
         E::Internal => ApiError::internal().into(),
     }
 }
@@ -442,6 +469,9 @@ pub struct AuthServiceImpl {
     registration: sid::registration::Registration,
     /// Passwordless self-registrations between their steps.
     email_registrations: sid::email_registration::EmailRegistrations,
+    /// The first factors of accounts the host assigned, continued by their
+    /// enrollment context; none where the host assigns no account.
+    first_factors: Option<sid::first_factor::FirstFactorEnrollments>,
     /// Browser authorization requests kept while the user signs in, by
     /// reference, shared by every replica.
     authorizations: sid::oauth::authorization::Authorizations,
@@ -597,8 +627,69 @@ impl AuthServiceImpl {
             sign_in_origin: None,
             registration,
             email_registrations,
+            first_factors: None,
             cascade,
         }
+    }
+
+    /// Continue the first password of accounts the host assigned through
+    /// `enrollments`: a password registration presenting an enrollment
+    /// context cookie enrolls that context's account.
+    pub fn with_first_factor_enrollments(
+        mut self,
+        enrollments: sid::first_factor::FirstFactorEnrollments,
+    ) -> Self {
+        self.first_factors = Some(enrollments);
+        self
+    }
+
+    /// The cookie a browser holds an assigned account's enrollment context
+    /// in, named after this authority's session cookie.
+    fn enrollment_cookie(&self) -> sid_authn::browser_session::BrowserCookie {
+        sid_authn::browser_session::BrowserCookie::new(&sid_infra::route::enrollment_cookie(
+            self.sign_ins.cookie().name(),
+        ))
+        .expect("a session cookie name extended by a token is a cookie name")
+    }
+
+    /// The enrollments and the enrollment context a browser's `request`
+    /// presents with its CSRF header; `None` when this authority enrolls no
+    /// assigned account or the request carries no such context, which is an
+    /// ordinary registration.
+    #[allow(clippy::result_large_err)]
+    fn presented_enrollment<'a, T>(
+        &'a self,
+        request: &'a Request<T>,
+    ) -> Result<
+        Option<(
+            &'a sid::first_factor::FirstFactorEnrollments,
+            sid::email_registration::Presented<'a>,
+        )>,
+        Status,
+    > {
+        let Some(enrollments) = &self.first_factors else {
+            return Ok(None);
+        };
+        let metadata = request.metadata();
+        if self.ceremony_client(metadata)? != CeremonyClient::Browser {
+            return Ok(None);
+        }
+        let values = |name| {
+            metadata
+                .get_all(name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+        };
+        let Some(secret) = self.enrollment_cookie().secret(values("cookie")) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            enrollments,
+            sid::email_registration::Presented::Cookie {
+                secret,
+                csrf: values(sid_authn::browser_session::CSRF_HEADER).collect(),
+            },
+        )))
     }
 
     /// The cookie a browser holds its passwordless registration's context
@@ -1397,6 +1488,22 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<OpaqueZkppRegistrationStartResponse>, Status> {
         let zkpp = self.require_zkpp()?;
 
+        // An assigned account's first password, continued by its context.
+        if let Some((enrollments, presented)) = self.presented_enrollment(&request)? {
+            let req = request.get_ref();
+            return enrollments
+                .password_start(
+                    &self.registration,
+                    &self.password_ops,
+                    &zkpp,
+                    &presented,
+                    &req.principal,
+                    req.registration_request.clone(),
+                )
+                .await
+                .map(Response::new)
+                .map_err(first_factor_refusal);
+        }
         let req = request.into_inner();
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.registration
@@ -1427,6 +1534,21 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<OpaqueZkppRegistrationFinishResponse>, Status> {
         let zkpp = self.require_zkpp()?;
 
+        let history_max_age_days = self.security_policy().password.history_max_age_days;
+        if let Some((enrollments, presented)) = self.presented_enrollment(&request)? {
+            return enrollments
+                .password_finish(
+                    &self.registration,
+                    &self.password_ops,
+                    zkpp,
+                    &presented,
+                    request.get_ref().clone(),
+                    history_max_age_days,
+                )
+                .await
+                .map(Response::new)
+                .map_err(first_factor_refusal);
+        }
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.registration
             .finish(

@@ -331,6 +331,35 @@ pub(super) async fn update_profile(tx: &mut Tx<'_>, profile: &Profile) -> SidRes
     Ok(false)
 }
 
+/// Lock the account `profile` for its first sign-in factor in `tx`: true
+/// when it is a local account holding no principal and no credential yet.
+/// The row lock serializes concurrent first-factor commits, so the second
+/// sees the first one's principal and is refused.
+pub(super) async fn lock_first_factor_target(
+    tx: &mut Tx<'_>,
+    profile: ProfileId,
+) -> SidResult<bool> {
+    let local: Option<bool> = sqlx::query_scalar(
+        "SELECT profile_type <> 'federated' FROM profiles WHERE id = $1 FOR UPDATE",
+    )
+    .bind(profile)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage("first factor target"))?;
+    if local != Some(true) {
+        return Ok(false);
+    }
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM principal_bindings WHERE profile_id = $1)
+             OR EXISTS (SELECT 1 FROM credentials WHERE profile_id = $1)",
+    )
+    .bind(profile)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(storage("first factor target"))?;
+    Ok(!held)
+}
+
 /// A Profile type of the stored kind: a federated reference or a local one.
 fn kind(reference: bool) -> sid_core::models::ProfileType {
     if reference {

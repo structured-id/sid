@@ -16,7 +16,7 @@ use sid_core::models::{
     AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
     InstanceSecret, Invite, InviteConfig, InviteCreator, InviteFilter, InviteId, InviteRedemption,
     MachineUserId, MutationContext, NewRegistration, ProfileId, RegistrationSource,
-    RegistrationSourceType, SourceRecording, UtmParams,
+    RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -449,7 +449,7 @@ pub(super) fn register(
         phone,
         credential,
         source,
-        instance_claim,
+        target,
         history,
         enrollment,
         source_recording,
@@ -459,6 +459,23 @@ pub(super) fn register(
         return Err(SidError::Validation(
             "a registration's principal names its own profile".into(),
         ));
+    }
+    // The first factor of an assigned account goes only to a local account
+    // without one. Taking the profile's turn makes concurrent commits for it
+    // conflict, so the one that runs again sees the first one's principal.
+    if *target == RegistrationTarget::AssignedAccount {
+        let local = super::profile::get(tx, profile.id)?.is_some_and(|p| p.profile_type.is_local());
+        if local {
+            super::profile::claim_profile(tx, profile.id)?;
+        }
+        if !local
+            || !super::principal::held_by(tx, profile.id)?.is_empty()
+            || super::credential::held_by_profile(tx, profile.id)?
+        {
+            return Err(SidError::InvalidState(
+                "the account already has a sign-in factor".into(),
+            ));
+        }
     }
     // A self-registration records the source its admitting policy decides;
     // one recorded while tracked asks the policy in force now.
@@ -478,7 +495,7 @@ pub(super) fn register(
     // refusal drops the transaction with nothing written.
     // The claim enrolls the account the installation prepared and no other;
     // an installation claimed before stays claimed, whoever administers it now.
-    if let Some(claim) = instance_claim
+    if let RegistrationTarget::InstanceClaim(claim) = target
         && (!consume_claim(tx, claim)?
             || super::rbac::administrator_exists(tx, None)?
             || !complete_claim(tx, profile.id)?)
@@ -493,20 +510,25 @@ pub(super) fn register(
     if super::principal::by_value(tx, principal.principal_type, &principal.value)?.is_some() {
         return Err(SidError::Conflict("principal already registered".into()));
     }
-    // The claim completes the profile the installation prepared; any other
-    // registration creates its profile.
-    if instance_claim.is_some() {
-        if !super::profile::update(tx, profile)? {
-            return Err(SidError::InvalidState(
-                "the installation has no open administrator claim".into(),
-            ));
+    // The claim completes the profile the installation prepared; an assigned
+    // account keeps its profile and its roles; any other registration creates
+    // its profile.
+    match target {
+        RegistrationTarget::InstanceClaim(_) => {
+            if !super::profile::update(tx, profile)? {
+                return Err(SidError::InvalidState(
+                    "the installation has no open administrator claim".into(),
+                ));
+            }
+            super::rbac::grant_installation_administrator(tx, profile.id, Some(profile.id))?;
         }
-        super::rbac::grant_installation_administrator(tx, profile.id, Some(profile.id))?;
-    } else {
-        super::profile::insert(tx, profile)?;
-        // A federated record answers to the subject it was received under.
-        if !profile.profile_type.is_local() {
-            super::profile::reserve_subject(tx, registration.received_subject()?, profile.id)?;
+        RegistrationTarget::AssignedAccount => {}
+        RegistrationTarget::NewProfile => {
+            super::profile::insert(tx, profile)?;
+            // A federated record answers to the subject it was received under.
+            if !profile.profile_type.is_local() {
+                super::profile::reserve_subject(tx, registration.received_subject()?, profile.id)?;
+            }
         }
     }
     if let Some(email) = email {

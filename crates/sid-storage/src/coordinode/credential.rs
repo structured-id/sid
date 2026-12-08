@@ -111,6 +111,15 @@ pub(super) fn exists(tx: &Statements<'_>, id: CredentialId) -> SidResult<bool> {
     Ok(!rows.is_empty())
 }
 
+/// Whether `profile` holds any credential, read in `tx`.
+pub(super) fn held_by_profile(tx: &Statements<'_>, profile: ProfileId) -> SidResult<bool> {
+    let rows = tx.run(
+        "MATCH (c:SidCredential) WHERE c.profile_id = $profile RETURN c.id AS id LIMIT 1",
+        Params::default().with("profile", profile_value(profile)),
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// `active_password_of` of a credential: its profile while it is the
 /// profile's active password, which a profile has one of.
 fn active_password_of(credential: &Credential) -> Value {

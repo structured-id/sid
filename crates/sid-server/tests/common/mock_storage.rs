@@ -3051,7 +3051,23 @@ impl StorageBackend for MockStorage {
                 invite.use_count += 1;
             }
         }
-        if let Some(ref claim) = registration.instance_claim {
+        let assigned = registration.target == sid_core::models::RegistrationTarget::AssignedAccount;
+        if assigned {
+            let id = registration.profile.id;
+            let free = inner
+                .profiles
+                .get(&id)
+                .is_some_and(|p| p.profile_type.is_local())
+                && !inner.principals.values().any(|p| p.profile_id == id)
+                && !inner.credentials.values().any(|c| c.profile_id == id);
+            if !free {
+                return Err(sid_core::Error::InvalidState(
+                    "the account already has a sign-in factor".into(),
+                ));
+            }
+        }
+        if let sid_core::models::RegistrationTarget::InstanceClaim(ref claim) = registration.target
+        {
             let key = sid_core::models::InstanceSecret::AdminClaim;
             // The claim enrolls the account the installation prepared and no
             // other.
@@ -3076,13 +3092,16 @@ impl StorageBackend for MockStorage {
                 ..prepared
             });
         }
+        // An assigned account keeps its stored profile.
         let profile = &registration.profile;
-        if let Some(ref username) = profile.username {
-            inner
-                .profiles_by_username
-                .insert(username.clone(), profile.id);
+        if !assigned {
+            if let Some(ref username) = profile.username {
+                inner
+                    .profiles_by_username
+                    .insert(username.clone(), profile.id);
+            }
+            inner.profiles.insert(profile.id, profile.clone());
         }
-        inner.profiles.insert(profile.id, profile.clone());
         if let Some(ref email) = registration.email {
             inner
                 .profiles_by_email

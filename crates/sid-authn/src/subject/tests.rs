@@ -374,7 +374,7 @@ async fn register_received(
         phone: None,
         credential: None,
         source: None,
-        instance_claim: None,
+        target: sid_core::models::RegistrationTarget::NewProfile,
         history: None,
         enrollment: None,
         source_recording: sid_core::models::SourceRecording::AsGiven,

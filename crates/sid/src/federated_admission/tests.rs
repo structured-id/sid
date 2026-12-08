@@ -516,7 +516,9 @@ fn returned(i: &Installed, subject: &str, presentation: Option<Vec<u8>>) -> Retu
 // connection to some issuer signing in the organization's own Profiles.
 #[tokio::test]
 async fn own_profiles_resolve_only_through_the_provisioned_authority() {
-    use sid_core::models::{NewRegistration, Principal, Profile, SourceRecording};
+    use sid_core::models::{
+        NewRegistration, Principal, Profile, RegistrationTarget, SourceRecording,
+    };
     let provisioned = installed(ConnectionOwner::Provisioning, None).await;
     let subject = Uuid::now_v7();
     let profile = Profile::new(Some("employee"));
@@ -527,7 +529,7 @@ async fn own_profiles_resolve_only_through_the_provisioned_authority() {
         phone: None,
         credential: None,
         source: None,
-        instance_claim: None,
+        target: RegistrationTarget::NewProfile,
         history: None,
         enrollment: None,
         source_recording: SourceRecording::AsGiven,

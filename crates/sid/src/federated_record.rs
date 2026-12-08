@@ -21,7 +21,7 @@
 
 use sid_core::models::{
     MutationContext, NewRegistration, Principal, PrincipalAssignmentFence, PrincipalType, Profile,
-    ProfileType, SourceRecording, federated_subject_value,
+    ProfileType, RegistrationTarget, SourceRecording, federated_subject_value,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -83,7 +83,7 @@ pub async fn record_of(
         phone: None,
         credential: None,
         source: None,
-        instance_claim: None,
+        target: RegistrationTarget::NewProfile,
         history: None,
         enrollment: None,
         source_recording: SourceRecording::AsGiven,
