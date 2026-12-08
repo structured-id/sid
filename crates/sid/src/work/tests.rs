@@ -87,7 +87,7 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                 None,
             ),
         )),
-        audit_retention: AuditRetention::default(),
+        audit_storage: AuditStorage::Kept(crate::AuditRetention::default()),
         migration_deadline_days: crate::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
         source: "test".into(),
         storage,

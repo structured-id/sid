@@ -45,9 +45,12 @@ fn partition_month(name: &str) -> Option<(i32, u32)> {
 
 pub(super) use crate::month_start;
 
-/// Create the partition of the month starting at `month_start`; `true` when
-/// it did not exist yet.
-pub(super) async fn ensure_partition(pool: &sqlx::PgPool, month_start: Date) -> SidResult<bool> {
+/// Create the partition of the month starting at `month_start` in the schema
+/// `exec` resolves names in; `true` when it did not exist yet.
+pub(super) async fn ensure_partition<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
+    month_start: Date,
+) -> SidResult<bool> {
     if month_start.day() != 1 {
         return Err(SidError::Validation(format!(
             "{month_start} is not the first day of a month"
@@ -56,7 +59,7 @@ pub(super) async fn ensure_partition(pool: &sqlx::PgPool, month_start: Date) -> 
     let outcome: String = sqlx::query_scalar("SELECT create_audit_partition($1, $2)")
         .bind(i32::from(month_start.year()))
         .bind(i32::from(month_start.month()))
-        .fetch_one(pool)
+        .fetch_one(exec)
         .await
         .map_err(|e| SidError::Storage(format!("create audit partition: {e}")))?;
     Ok(outcome.ends_with("(created)"))

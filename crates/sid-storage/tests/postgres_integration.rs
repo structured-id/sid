@@ -1758,6 +1758,74 @@ async fn test_migrations_land_in_their_schema_on_any_connection() {
     );
 }
 
+/// A host keeps the audit partitions of an installation schema it prepared:
+/// this and next month's partitions land in that schema, a repeat changes
+/// nothing, and the connection's path is restored after the transaction.
+/// Bug prevented: the installation's own role, which may create no table,
+/// was the only one that ever prepared them.
+#[tokio::test]
+async fn test_a_host_prepares_an_installation_schemas_audit_partitions() {
+    use sqlx::Connection;
+
+    let shared = setup().await;
+    let mut conn = shared.pool().acquire().await.unwrap();
+    let schema = format!("audit_host_{}", uuid::Uuid::now_v7().simple());
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sid_storage::migrator::migrate_schema_in(&mut tx, &schema)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let path_before: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+
+    let now = jiff::Timestamp::now();
+    let this = now
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date()
+        .first_of_month();
+    let next = this.checked_add(jiff::Span::new().months(1)).unwrap();
+    for _ in 0..2 {
+        let mut tx = conn.begin().await.unwrap();
+        sid_storage::postgres::PgAuditStore::prepare_partitions_in(&mut tx, &schema, now)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let partition = |month: jiff::civil::Date| {
+        format!(
+            "SELECT to_regclass('\"{schema}\".audit_records_{:04}_{:02}')::text",
+            month.year(),
+            month.month()
+        )
+    };
+    let mut found = Vec::new();
+    for month in [this, next] {
+        let name: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(partition(month)))
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        found.push(name);
+    }
+    let path_after: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert!(found.iter().all(Option::is_some), "{found:?}");
+    assert_eq!(path_after, path_before);
+}
+
 /// The engine's schema applied inside a host's transaction lands in the new
 /// schema with its migration record when the transaction commits, leaves
 /// nothing when it rolls back, and leaves the connection's path as it was.

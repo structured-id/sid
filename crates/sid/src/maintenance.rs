@@ -47,6 +47,18 @@ impl Default for AuditRetention {
     }
 }
 
+/// Who keeps the monthly partitions of the installation's audit storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditStorage {
+    /// The installation prepares them ahead and removes them under its
+    /// retention.
+    Kept(AuditRetention),
+    /// The host that prepared the installation's store keeps them under its
+    /// own access (on PostgreSQL with `PgAuditStore::prepare_partitions_in`):
+    /// the installation's role may create and drop no table.
+    Host,
+}
+
 // Job locks of the CE maintenance: one number per job across the installation.
 const LOCK_PAT_AUTO_REVOKE: i64 = 43;
 const LOCK_CREDENTIAL_EXPIRY: i64 = 44;
@@ -133,7 +145,7 @@ pub struct CeMaintenance {
     pub closures: Arc<AccountClosureService>,
     /// The history evaluator, when it runs in this process.
     pub history_evaluation: Option<Arc<HistoryEvaluation>>,
-    pub audit_retention: AuditRetention,
+    pub audit_storage: AuditStorage,
     pub migration_deadline_days: i64,
     /// The source the alerts this maintenance raises name.
     pub source: String,
@@ -146,7 +158,7 @@ impl Maintenance {
             storage,
             closures,
             history_evaluation,
-            audit_retention,
+            audit_storage,
             migration_deadline_days,
             source,
         } = parts;
@@ -295,7 +307,7 @@ impl Maintenance {
                 }),
             ));
         }
-        {
+        if let AuditStorage::Kept(audit_retention) = audit_storage {
             // This and next month's audit storage prepared; months past
             // retention removed when the site chose `delete`.
             let storage = storage.clone();

@@ -56,4 +56,4 @@ mod test_support;
 
 pub use installation::{Installation, InstallationError, InstallationSettings, Management};
 pub use lifecycle::{Drained, Engine, EngineError, EngineParts, Running};
-pub use maintenance::{AuditRetention, CeMaintenance, Maintenance, RetentionAction};
+pub use maintenance::{AuditRetention, AuditStorage, CeMaintenance, Maintenance, RetentionAction};
