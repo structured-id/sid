@@ -856,6 +856,12 @@ async fn test_concurrent_job_lock_taken_once() {
     common::job_lock::test_concurrent_job_lock_taken_once(&a, &b).await;
 }
 
+#[tokio::test]
+async fn test_export_archive_lives_with_its_ready_job() {
+    let (_dir, a, b) = two_instances().await;
+    common::export_job::test_export_archive_lives_with_its_ready_job(&a, &b).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_held_job_locks_leave_the_store_usable() {
     let (_dir, a, _b) = two_instances().await;

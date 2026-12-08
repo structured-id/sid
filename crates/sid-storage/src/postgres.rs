@@ -34,6 +34,14 @@ use uuid::Uuid;
 use crate::pg_time::{FromPg, PgTime, ToPg};
 use jiff::Timestamp;
 
+/// An export job's columns without its archive, which only a download reads.
+macro_rules! export_job_columns {
+    () => {
+        "id, profile_id, format, status, size_bytes, checksum_sha256, created_at, ready_at, \
+         expires_at"
+    };
+}
+
 /// Map an insert failure: a unique-key violation means the row (account, identifier,
 /// active password) already exists, anything else is a storage fault.
 fn insert_error(what: &str, e: sqlx::Error) -> SidError {
@@ -8933,7 +8941,7 @@ impl StorageBackend for PostgresBackend {
             id,
             at,
             ctx,
-            "UPDATE export_jobs SET status = 'downloaded'
+            "UPDATE export_jobs SET status = 'downloaded', archive = NULL
              WHERE id = $1 AND status = 'ready' AND expires_at > $2",
         )
         .await
@@ -8949,20 +8957,25 @@ impl StorageBackend for PostgresBackend {
             id,
             at,
             ctx,
-            "UPDATE export_jobs SET status = 'expired'
+            "UPDATE export_jobs SET status = 'expired', archive = NULL
              WHERE id = $1 AND status = 'ready' AND expires_at <= $2",
         )
         .await
     }
 
-    async fn create_export_job(&self, job: &ExportJob, ctx: MutationContext) -> SidResult<()> {
+    async fn create_export_job(
+        &self,
+        job: &ExportJob,
+        archive: Option<&[u8]>,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         sqlx::query(
-            "INSERT INTO export_jobs (id, profile_id, format, status, archive_path, size_bytes,
+            "INSERT INTO export_jobs (id, profile_id, format, status, archive, size_bytes,
                 checksum_sha256, created_at, ready_at, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
@@ -8970,7 +8983,7 @@ impl StorageBackend for PostgresBackend {
         .bind(job.profile_id)
         .bind(job.format.as_str())
         .bind(job.status.as_str())
-        .bind(&job.archive_path)
+        .bind(archive)
         .bind(job.size_bytes)
         .bind(&job.checksum_sha256)
         .bind(job.created_at.pg())
@@ -8986,10 +8999,24 @@ impl StorageBackend for PostgresBackend {
         Ok(())
     }
 
-    async fn get_export_job(&self, profile_id: ProfileId) -> SidResult<Option<ExportJob>> {
-        sqlx::query_as::<_, crate::pg_row::ExportJobRow>(
-            "SELECT * FROM export_jobs WHERE profile_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    async fn get_export_archive(&self, job_id: Uuid) -> SidResult<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT archive FROM export_jobs WHERE id = $1 AND status = 'ready'",
         )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?
+        .flatten())
+    }
+
+    async fn get_export_job(&self, profile_id: ProfileId) -> SidResult<Option<ExportJob>> {
+        // The job without its archive: a status read never carries the bytes.
+        sqlx::query_as::<_, crate::pg_row::ExportJobRow>(concat!(
+            "SELECT ",
+            export_job_columns!(),
+            " FROM export_jobs WHERE profile_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))
         .bind(profile_id)
         .fetch_optional(&self.pool)
         .await
@@ -8999,13 +9026,17 @@ impl StorageBackend for PostgresBackend {
     }
 
     async fn get_export_job_by_id(&self, job_id: uuid::Uuid) -> SidResult<Option<ExportJob>> {
-        sqlx::query_as::<_, crate::pg_row::ExportJobRow>("SELECT * FROM export_jobs WHERE id = $1")
-            .bind(job_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?
-            .map(|r| r.into_domain())
-            .transpose()
+        sqlx::query_as::<_, crate::pg_row::ExportJobRow>(concat!(
+            "SELECT ",
+            export_job_columns!(),
+            " FROM export_jobs WHERE id = $1"
+        ))
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?
+        .map(|r| r.into_domain())
+        .transpose()
     }
 
     // === MAGIC LINK OPERATIONS ===

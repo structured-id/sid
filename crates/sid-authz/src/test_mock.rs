@@ -2484,8 +2484,16 @@ impl sid_plugin::StorageBackend for MockStorage {
     }
 
     // === DATA EXPORT ===
-    async fn create_export_job(&self, _: &ExportJob, _: MutationContext) -> Result<()> {
+    async fn create_export_job(
+        &self,
+        _: &ExportJob,
+        _: Option<&[u8]>,
+        _: MutationContext,
+    ) -> Result<()> {
         Ok(())
+    }
+    async fn get_export_archive(&self, _: uuid::Uuid) -> Result<Option<Vec<u8>>> {
+        Ok(None)
     }
     async fn acknowledge_export_job(
         &self,

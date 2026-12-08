@@ -97,6 +97,14 @@ pub struct IssuerSnapshot {
     pub keys: Vec<IssuerSigningKey>,
 }
 
+/// A data export job with the archive it holds while ready: a ready export
+/// moved with its installation still serves the same bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportJobSnapshot {
+    pub job: ExportJob,
+    pub archive: Option<Vec<u8>>,
+}
+
 /// Data snapshot of a SID installation.
 ///
 /// Contains all persistent entities needed to recreate the installation.
@@ -297,8 +305,8 @@ pub struct Snapshot {
     /// Closure requests.
     pub closure_requests: Vec<ClosureRequest>,
 
-    /// Data export jobs.
-    pub export_jobs: Vec<ExportJob>,
+    /// Data export jobs, each with the archive a ready one holds.
+    pub export_jobs: Vec<ExportJobSnapshot>,
 
     /// Durable work in every state: owed deliveries still to run and the
     /// failed ones kept as dead letters.

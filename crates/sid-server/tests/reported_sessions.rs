@@ -143,10 +143,7 @@ async fn world() -> World {
         FeatureFlagService::disabled(),
         cascade.clone(),
         Arc::new(AccountClosureService::new(storage.clone(), cascade.clone())),
-        Arc::new(DataExportService::new(
-            storage.clone(),
-            "/tmp/sid-test-exports".to_string(),
-        )),
+        Arc::new(DataExportService::new(storage.clone())),
     );
     World {
         auth: common::auth_service_over(storage.clone(), cache, None),

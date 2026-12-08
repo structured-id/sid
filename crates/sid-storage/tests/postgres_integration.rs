@@ -2452,6 +2452,15 @@ async fn test_concurrent_job_lock_taken_once() {
     common::job_lock::test_concurrent_job_lock_taken_once(&setup().await, &setup().await).await;
 }
 
+#[tokio::test]
+async fn test_export_archive_lives_with_its_ready_job() {
+    common::export_job::test_export_archive_lives_with_its_ready_job(
+        &setup().await,
+        &setup().await,
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_held_job_locks_leave_the_store_usable() {
     common::job_lock::test_held_job_locks_leave_the_store_usable(&setup().await).await;

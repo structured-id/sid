@@ -4,7 +4,6 @@
 //! Collects profile data into a JSON archive for data portability.
 //! The archive format is JSON.
 
-use std::io::Write;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -19,19 +18,15 @@ use sid_core::models::{
 };
 use sid_plugin::StorageBackend;
 
-/// Data export service — prepares and manages GDPR Art. 20 export packages.
+/// Data export service — prepares and manages GDPR Art. 20 export packages,
+/// each kept with its job in the installation's store.
 pub struct DataExportService {
     storage: Arc<dyn StorageBackend>,
-    /// Directory where export archives are written.
-    export_dir: String,
 }
 
 impl DataExportService {
-    pub fn new(storage: Arc<dyn StorageBackend>, export_dir: String) -> Self {
-        Self {
-            storage,
-            export_dir,
-        }
+    pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
+        Self { storage }
     }
 
     /// Prepare a data export for the given profile.
@@ -86,20 +81,13 @@ impl DataExportService {
         hasher.update(&json_bytes);
         let checksum = hex::encode(hasher.finalize());
 
-        // Write to disk.
-        let archive_path = format!("{}/{}.json", self.export_dir, job.id);
-        std::fs::create_dir_all(&self.export_dir)
-            .map_err(|e| SidError::Internal(format!("Failed to create export dir: {}", e)))?;
+        let size_bytes = i64::try_from(json_bytes.len())
+            .map_err(|_| SidError::Internal("export archive too large".into()))?;
+        job.mark_ready(size_bytes, checksum);
 
-        let mut file = std::fs::File::create(&archive_path)
-            .map_err(|e| SidError::Internal(format!("Failed to create export file: {}", e)))?;
-        file.write_all(&json_bytes)
-            .map_err(|e| SidError::Internal(format!("Failed to write export: {}", e)))?;
-
-        let size_bytes = json_bytes.len() as i64;
-        job.mark_ready(archive_path.clone(), size_bytes, checksum);
-
-        // Persist the job, created once.
+        // The job and its archive commit together in the installation's
+        // store: every process serves these bytes, and a repeat of the ready
+        // export answers with them, never with a rebuild.
         let mut ctx = MutationContext::from(AuditEntry::user(
             initiated_by,
             "export.prepared",
@@ -108,7 +96,9 @@ impl DataExportService {
         if let Some(completion) = completion(&job) {
             ctx = ctx.with_operation(completion);
         }
-        self.storage.create_export_job(&job, ctx).await?;
+        self.storage
+            .create_export_job(&job, Some(&json_bytes), ctx)
+            .await?;
 
         info!(
             profile_id = %profile_id,
@@ -170,13 +160,13 @@ impl DataExportService {
             return Err(SidError::InvalidState("export has expired".into()));
         }
 
-        let path = job
-            .archive_path
-            .as_ref()
-            .ok_or_else(|| SidError::Internal("export has no archive path".into()))?;
-
-        let data = std::fs::read(path)
-            .map_err(|e| SidError::Internal(format!("Failed to read export archive: {}", e)))?;
+        // Ended meanwhile (downloaded or expired by another call): its
+        // archive went with it.
+        let data = self
+            .storage
+            .get_export_archive(job.id)
+            .await?
+            .ok_or_else(|| SidError::InvalidState("export is no longer available".into()))?;
 
         Ok((data, job))
     }
@@ -302,60 +292,4 @@ impl DataExportService {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sid_core::models::{EXPORT_DOWNLOAD_WINDOW_HOURS, ExportFormat};
-
-    #[test]
-    fn test_export_job_lifecycle() {
-        let pid = ProfileId::generate();
-        let mut job = ExportJob::new(pid, ExportFormat::Json);
-
-        assert_eq!(job.status, ExportStatus::Preparing);
-        assert!(job.archive_path.is_none());
-        assert!(!job.is_expired());
-
-        job.mark_ready("/tmp/test.json".to_string(), 1024, "abc123".to_string());
-        assert_eq!(job.status, ExportStatus::Ready);
-        assert_eq!(job.size_bytes, Some(1024));
-        assert_eq!(job.checksum_sha256.as_deref(), Some("abc123"));
-        assert!(job.ready_at.is_some());
-        assert!(job.expires_at.is_some());
-        assert!(!job.is_expired());
-
-        job.mark_downloaded();
-        assert_eq!(job.status, ExportStatus::Downloaded);
-    }
-
-    #[test]
-    fn test_export_job_expiry() {
-        let pid = ProfileId::generate();
-        let mut job = ExportJob::new(pid, ExportFormat::Json);
-        job.mark_ready("/tmp/test.json".to_string(), 100, "hash".to_string());
-
-        // Not expired immediately.
-        assert!(!job.is_expired());
-
-        // Force expire.
-        job.expires_at = Some(Timestamp::now() - jiff::SignedDuration::from_hours(1));
-        assert!(job.is_expired());
-    }
-
-    #[test]
-    fn test_export_format_as_str() {
-        assert_eq!(ExportFormat::Json.as_str(), "json");
-    }
-
-    #[test]
-    fn test_export_download_window() {
-        assert_eq!(EXPORT_DOWNLOAD_WINDOW_HOURS, 72);
-    }
-
-    #[test]
-    fn test_export_job_new_has_uuid() {
-        let pid = ProfileId::generate();
-        let job1 = ExportJob::new(pid, ExportFormat::Json);
-        let job2 = ExportJob::new(pid, ExportFormat::Json);
-        assert_ne!(job1.id, job2.id);
-    }
-}
+mod tests;

@@ -999,6 +999,17 @@ mod job_lock {
     }
 }
 
+mod export_archive {
+    use super::*;
+    use sid_plugin::conformance::backend::export_job;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_export_archive_lives_with_its_ready_job() {
+        let (a, b, _store) = two_instances().await;
+        export_job::test_export_archive_lives_with_its_ready_job(&a, &b).await;
+    }
+}
+
 mod audit_retention {
     use std::collections::HashMap;
 

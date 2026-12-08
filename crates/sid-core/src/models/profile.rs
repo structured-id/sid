@@ -339,9 +339,8 @@ pub struct ExportJob {
     pub format: ExportFormat,
     /// Current status.
     pub status: ExportStatus,
-    /// Path to the export archive on disk/blob store.
-    pub archive_path: Option<String>,
-    /// Size of the export archive in bytes.
+    /// Size of the export archive in bytes. The archive itself is kept by the
+    /// installation's store with the job while it is ready.
     pub size_bytes: Option<i64>,
     /// SHA-256 checksum of the archive.
     pub checksum_sha256: Option<String>,
@@ -360,7 +359,6 @@ impl ExportJob {
             profile_id,
             format,
             status: ExportStatus::Preparing,
-            archive_path: None,
             size_bytes: None,
             checksum_sha256: None,
             created_at: Timestamp::now(),
@@ -369,10 +367,9 @@ impl ExportJob {
         }
     }
 
-    /// Mark export as ready with archive metadata.
-    pub fn mark_ready(&mut self, archive_path: String, size_bytes: i64, checksum: String) {
+    /// Mark export as ready with its archive's size and checksum.
+    pub fn mark_ready(&mut self, size_bytes: i64, checksum: String) {
         self.status = ExportStatus::Ready;
-        self.archive_path = Some(archive_path);
         self.size_bytes = Some(size_bytes);
         self.checksum_sha256 = Some(checksum);
         self.ready_at = Some(Timestamp::now());

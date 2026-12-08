@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::{
     CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bool, get_bytes, get_id,
-    get_int, get_opt_int, get_opt_text, get_opt_time, get_parsed, get_text, get_time, get_uuid,
-    opt_text, opt_time, time, uuid,
+    get_int, get_opt_bytes, get_opt_int, get_opt_text, get_opt_time, get_parsed, get_text,
+    get_time, get_uuid, opt_text, opt_time, time, uuid,
 };
 
 const CLOSURE: &str = "c.profile_id AS profile_id, c.mode AS mode,
@@ -30,8 +30,9 @@ const CLOSURE: &str = "c.profile_id AS profile_id, c.mode AS mode,
     c.hold_placed_by AS hold_placed_by, c.hold_counsel AS hold_counsel,
     c.hold_previous_status AS hold_previous_status";
 
+/// An export job without its archive, which only a download reads.
 const EXPORT: &str = "e.id AS id, e.profile_id AS profile_id, e.format AS format,
-    e.status AS status, e.archive_path AS archive_path, e.size_bytes AS size_bytes,
+    e.status AS status, e.size_bytes AS size_bytes,
     e.checksum_sha256 AS checksum_sha256, e.created_at AS created_at, e.ready_at AS ready_at,
     e.expires_at AS expires_at";
 
@@ -160,7 +161,6 @@ fn export(row: &Row) -> SidResult<ExportJob> {
         profile_id: get_id(row, "profile_id")?,
         format: get_parsed(row, "format")?,
         status: get_parsed(row, "status")?,
-        archive_path: get_opt_text(row, "archive_path")?,
         size_bytes: get_opt_int(row, "size_bytes")?,
         checksum_sha256: get_opt_text(row, "checksum_sha256")?,
         created_at: get_time(row, "created_at")?,
@@ -302,9 +302,16 @@ impl CoordinodeBackend {
     pub(super) async fn create_export_job(
         &self,
         job: &ExportJob,
+        archive: Option<&[u8]>,
         ctx: MutationContext,
     ) -> SidResult<()> {
+        if archive.is_some() && job.status.as_str() != "ready" {
+            return Err(SidError::Validation(
+                "only a ready export job holds an archive".into(),
+            ));
+        }
         let job = job.clone();
+        let archive = archive.map_or(Value::Null, |bytes| Value::Binary(bytes.to_vec()));
         self.mutate(format!("export_job:{}", job.id), ctx, move |tx| {
             let held = tx.run(
                 "MATCH (p:SidProfile) WHERE p.id = $id RETURN id(p) AS node",
@@ -318,7 +325,7 @@ impl CoordinodeBackend {
             }
             tx.run(
                 "CREATE (e:SidExportJob {id: $id, profile_id: $profile_id, format: $format,
-                    status: $status, archive_path: $archive_path, size_bytes: $size_bytes,
+                    status: $status, archive: $archive, size_bytes: $size_bytes,
                     checksum_sha256: $checksum, created_at: $created_at, ready_at: $ready_at,
                     expires_at: $expires_at})",
                 Params::default()
@@ -326,7 +333,7 @@ impl CoordinodeBackend {
                     .with("profile_id", bin(job.profile_id.as_bytes()))
                     .with("format", Value::String(job.format.as_str().into()))
                     .with("status", Value::String(job.status.as_str().into()))
-                    .with("archive_path", opt_text(job.archive_path.as_deref()))
+                    .with("archive", archive.clone())
                     .with("size_bytes", job.size_bytes.map_or(Value::Null, Value::Int))
                     .with("checksum", opt_text(job.checksum_sha256.as_deref()))
                     .with("created_at", time(job.created_at))
@@ -360,7 +367,7 @@ impl CoordinodeBackend {
             }
             tx.run(
                 "MATCH (e:SidExportJob) WHERE e.id = $id AND e.status = 'ready'
-                 SET e.status = $to",
+                 SET e.status = $to, e.archive = null",
                 Params::default()
                     .with("id", uuid(&id))
                     .with("to", Value::String(to.into())),
@@ -398,6 +405,22 @@ impl CoordinodeBackend {
                     .into_iter()
                     .max_by_key(|job| (job.created_at, job.id)),
             )
+        })
+        .await
+    }
+
+    pub(super) async fn get_export_archive(&self, id: Uuid) -> SidResult<Option<Vec<u8>>> {
+        self.read(move |tx| {
+            let rows = tx.run(
+                "MATCH (e:SidExportJob) WHERE e.id = $id AND e.status = 'ready'
+                 RETURN e.archive AS archive",
+                Params::default().with("id", uuid(&id)),
+            )?;
+            Ok(rows
+                .first()
+                .map(|row| get_opt_bytes(row, "archive"))
+                .transpose()?
+                .flatten())
         })
         .await
     }

@@ -1588,7 +1588,8 @@ CREATE TABLE IF NOT EXISTS export_jobs (
     format          TEXT NOT NULL CHECK (format IN ('json')),
     status          TEXT NOT NULL
                     CHECK (status IN ('not_started', 'preparing', 'ready', 'downloaded', 'expired')),
-    archive_path    TEXT,
+    -- The prepared archive, kept only while the job is ready.
+    archive         BLOB CHECK (archive IS NULL OR status = 'ready'),
     size_bytes      INTEGER,
     checksum_sha256 TEXT,
     created_at      TEXT NOT NULL,

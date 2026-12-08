@@ -3269,9 +3269,14 @@ impl StorageBackend for SqliteBackend {
     async fn create_export_job(
         &self,
         job: &sid_core::models::ExportJob,
+        archive: Option<&[u8]>,
         audit: MutationContext,
     ) -> SidResult<()> {
-        self.create_export_job_impl(job, audit).await
+        self.create_export_job_impl(job, archive, audit).await
+    }
+
+    async fn get_export_archive(&self, job_id: uuid::Uuid) -> SidResult<Option<Vec<u8>>> {
+        self.get_export_archive_impl(job_id).await
     }
 
     async fn acknowledge_export_job(
