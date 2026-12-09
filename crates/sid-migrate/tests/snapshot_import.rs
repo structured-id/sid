@@ -3023,6 +3023,7 @@ async fn a_completed_claim_restores_its_prepared_work() {
     let claimed = Some(AdministrativeWork {
         profile: work,
         claimed: true,
+        holder: None,
     });
     assert_eq!(source.administrative_work().await.unwrap(), claimed);
     assert!(administers(&source, work).await);

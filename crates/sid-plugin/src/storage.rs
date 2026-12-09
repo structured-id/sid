@@ -1173,6 +1173,22 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<ProfileId>;
 
+    /// Create a centrally managed installation's administrative Work for the
+    /// administrator `holder` when none is recorded: `candidate` is stored as
+    /// its empty profile, recorded as the Work with `holder` and made an
+    /// installation administrator, with the audit, in one transaction.
+    /// Answers the recorded Work: concurrent steps agree on
+    /// the first one stored, a losing candidate is not stored, and a repeat
+    /// writes nothing (an assignment revoked since is not granted again).
+    /// Refused (`InvalidState`) on a self-managed installation, whose Work
+    /// is prepared for its claim.
+    async fn create_installation_work(
+        &self,
+        candidate: &sid_core::models::Profile,
+        holder: ProfileId,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::AdministrativeWork>;
+
     /// Record `work` in a store restored from a snapshot. The same record
     /// held before is `false`; a prepared one whose claim the snapshot
     /// completed becomes claimed; another account, or a claimed record the

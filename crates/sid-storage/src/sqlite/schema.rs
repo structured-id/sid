@@ -908,14 +908,17 @@ CREATE TABLE IF NOT EXISTS bootstrap_policy (
     adopted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 
--- The account the installation prepared for its first administrator, and
--- when its claim was completed (NULL until then). The identifier is fixed
--- from preparation and kept whatever happens to that profile or to the
+-- The installation's administrative Work: prepared for the first
+-- administrator's claim, with when that claim was completed (NULL until
+-- then), or created in a centrally managed installation for the
+-- administrator holding it (holder, NULL for a claim). The identifier is
+-- fixed once recorded and kept whatever happens to that profile or to the
 -- administrator assignments afterwards, so the profile is not referenced.
 CREATE TABLE IF NOT EXISTS installation_claim (
     scope               TEXT PRIMARY KEY CHECK (scope = 'installation'),
     administrative_work BLOB NOT NULL,
-    claimed_at          TEXT
+    claimed_at          TEXT,
+    holder              BLOB
 ) STRICT;
 
 CREATE TRIGGER IF NOT EXISTS instance_secrets_no_claim_when_centrally_managed_insert

@@ -981,19 +981,25 @@ impl PostgresBackend {
     where
         E: sqlx::Executor<'e, Database = sqlx::Postgres>,
     {
-        let stored: Option<(Uuid, bool)> = sqlx::query_as(
-            "SELECT administrative_work, claimed_at IS NOT NULL FROM installation_claim",
+        let stored: Option<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT administrative_work, claimed_at IS NOT NULL, holder FROM installation_claim",
         )
         .fetch_optional(executor)
         .await
         .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
+        let id = |id: Uuid| {
+            ProfileId::from_uuid(id)
+                .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
+        };
         stored
-            .map(|(profile, claimed)| {
-                ProfileId::from_uuid(profile)
-                    .map(|profile| sid_core::models::AdministrativeWork { profile, claimed })
+            .map(|(profile, claimed, holder)| {
+                Ok(sid_core::models::AdministrativeWork {
+                    profile: id(profile)?,
+                    claimed,
+                    holder: holder.map(id).transpose()?,
+                })
             })
             .transpose()
-            .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
     }
 
     /// Complete the claim of the prepared account `profile` in `tx`.
@@ -5278,6 +5284,59 @@ impl StorageBackend for PostgresBackend {
         Ok(candidate.id)
     }
 
+    async fn create_installation_work(
+        &self,
+        candidate: &Profile,
+        holder: ProfileId,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::AdministrativeWork> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        // Only a centrally managed installation creates its Work this way,
+        // read in the same statement: a self-managed one prepares it for its
+        // claim.
+        let created = sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work, holder)
+             SELECT 'installation', $1, $2
+             WHERE EXISTS (SELECT 1 FROM bootstrap_policy)
+             ON CONFLICT (scope) DO NOTHING",
+        )
+        .bind(candidate.id)
+        .bind(holder)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("create the installation Work: {e}")))?
+        .rows_affected()
+            == 1;
+        if !created {
+            return match Self::administrative_work_in(&mut *tx).await? {
+                Some(held) if held.holder.is_some() => Ok(held),
+                Some(_) => Err(SidError::InvalidState(
+                    "the installation's Work was prepared for its claim".into(),
+                )),
+                None => Err(SidError::InvalidState(
+                    "a self-managed installation prepares its Work for its claim".into(),
+                )),
+            };
+        }
+        // The record's row serializes the steps: the one that wrote it
+        // stores its empty profile and its administration with it.
+        directory::insert_profile(&mut tx, candidate).await?;
+        Self::grant_installation_administrator_in_tx(&mut tx, candidate.id).await?;
+        Self::audit_in_tx(&mut tx, "installation:work", audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(sid_core::models::AdministrativeWork {
+            profile: candidate.id,
+            claimed: false,
+            holder: Some(holder),
+        })
+    }
+
     async fn import_administrative_work(
         &self,
         work: sid_core::models::AdministrativeWork,
@@ -5289,12 +5348,13 @@ impl StorageBackend for PostgresBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         let stored = sqlx::query(
-            "INSERT INTO installation_claim (scope, administrative_work, claimed_at)
-             VALUES ('installation', $1, CASE WHEN $2 THEN now() END)
+            "INSERT INTO installation_claim (scope, administrative_work, claimed_at, holder)
+             VALUES ('installation', $1, CASE WHEN $2 THEN now() END, $3)
              ON CONFLICT (scope) DO NOTHING",
         )
         .bind(work.profile)
         .bind(work.claimed)
+        .bind(work.holder)
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("import the installation claim: {e}")))?
@@ -5305,7 +5365,11 @@ impl StorageBackend for PostgresBackend {
                 Some(held) if held == work => return Ok(false),
                 // Prepared here, claimed in the snapshot: the claim is
                 // completed.
-                Some(held) if held.profile == work.profile && !held.claimed => {
+                Some(held)
+                    if held.profile == work.profile
+                        && held.holder == work.holder
+                        && !held.claimed =>
+                {
                     Self::complete_installation_claim_in_tx(&mut tx, work.profile).await?;
                 }
                 _ => {

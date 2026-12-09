@@ -545,10 +545,12 @@ pub async fn test_claim_records_the_administrative_work(backend: &dyn StorageBac
     let prepared = Some(AdministrativeWork {
         profile: work,
         claimed: false,
+        holder: None,
     });
     let claimed = Some(AdministrativeWork {
         profile: work,
         claimed: true,
+        holder: None,
     });
     assert_eq!(backend.administrative_work().await.unwrap(), prepared);
     // The prepared account is a stored profile with no login and no right.
@@ -659,6 +661,7 @@ pub async fn test_claim_records_the_administrative_work(backend: &dyn StorageBac
                 AdministrativeWork {
                     profile: work,
                     claimed: true,
+                    holder: None,
                 },
                 test_audit(),
             )
@@ -669,10 +672,18 @@ pub async fn test_claim_records_the_administrative_work(backend: &dyn StorageBac
         AdministrativeWork {
             profile: ProfileId::generate(),
             claimed: true,
+            holder: None,
         },
         AdministrativeWork {
             profile: work,
             claimed: false,
+            holder: None,
+        },
+        // The same account recorded as another administrator's Work.
+        AdministrativeWork {
+            profile: work,
+            claimed: true,
+            holder: Some(ProfileId::generate()),
         },
     ] {
         let result = backend
@@ -686,6 +697,93 @@ pub async fn test_claim_records_the_administrative_work(backend: &dyn StorageBac
     assert_eq!(backend.administrative_work().await.unwrap(), claimed);
 }
 
+/// A centrally managed installation creates its one administrative Work for
+/// the administrator who takes the step: concurrent steps by two
+/// administrators agree on one Work and its holder, the losing candidate is
+/// not stored, the Work is an empty Corporate Profile administering the
+/// installation, and a repeat answers the same Work without granting again
+/// an administration revoked since. A self-managed installation refuses the
+/// step: its Work is prepared for its claim. Bugs prevented: a second Work
+/// per installation, another administrator taking over the first one's
+/// unfinished Work, and a revoked administration restored by a retry.
+pub async fn test_central_installation_creates_its_work_once(backend: &dyn StorageBackend) {
+    use sid_core::models::AdministrativeWork;
+    // Self-managed: the step is refused and nothing is recorded.
+    let refused = backend
+        .create_installation_work(&empty_work(), ProfileId::generate(), test_audit())
+        .await;
+    assert!(
+        matches!(refused, Err(sid_core::Error::InvalidState(_))),
+        "{refused:?}"
+    );
+    assert_eq!(backend.administrative_work().await.unwrap(), None);
+
+    backend
+        .adopt_central_management(test_audit())
+        .await
+        .unwrap();
+    // Two administrators of the site, as its creation and a later grant
+    // made them.
+    let first = stored_profile(backend, "central_first").await.id;
+    let second = stored_profile(backend, "central_second").await.id;
+    make_admin(backend, first).await;
+    make_admin(backend, second).await;
+    let (ca, cb) = (empty_work(), empty_work());
+    let (ra, rb) = tokio::join!(
+        backend.create_installation_work(&ca, first, test_audit()),
+        backend.create_installation_work(&cb, second, test_audit()),
+    );
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(ra, rb, "both steps answer the one Work");
+    let (won, lost) = if ra.profile == ca.id {
+        (first, cb.id)
+    } else {
+        (second, ca.id)
+    };
+    assert_eq!(
+        ra,
+        AdministrativeWork {
+            profile: ra.profile,
+            claimed: false,
+            holder: Some(won),
+        }
+    );
+    assert!(backend.get_profile(lost).await.unwrap().is_none());
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(ra));
+    let work = backend.get_profile(ra.profile).await.unwrap().unwrap();
+    assert_eq!(work.username, None);
+    assert_eq!(work.profile_type, sid_core::models::ProfileType::Corporate);
+    assert!(administers(backend, ra.profile).await);
+
+    // Its administration revoked, a repeat by the other administrator
+    // answers the same Work and grants nothing again.
+    let granted = backend
+        .list_role_assignments_for_profile(ra.profile)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(RoleAssignment::administers_installation)
+        .unwrap()
+        .id;
+    backend
+        .delete_role_assignment(granted, test_audit())
+        .await
+        .unwrap();
+    let again = backend
+        .create_installation_work(
+            &empty_work(),
+            if won == first { second } else { first },
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, ra);
+    assert!(!administers(backend, ra.profile).await);
+    // A preparation answers the recorded Work and changes nothing.
+    assert_eq!(prepared_work(backend).await, ra.profile);
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(ra));
+}
+
 /// A store restored from a snapshot keeps the prepared account: the
 /// identifier taken before the claim is the one the claim enrolls after the
 /// restore, and a snapshot taken after the claim completes it.
@@ -696,6 +794,7 @@ pub async fn test_restore_keeps_the_prepared_work(backend: &dyn StorageBackend) 
     let prepared = AdministrativeWork {
         profile: work,
         claimed: false,
+        holder: None,
     };
     assert!(
         backend
@@ -710,6 +809,7 @@ pub async fn test_restore_keeps_the_prepared_work(backend: &dyn StorageBackend) 
     let claimed = AdministrativeWork {
         profile: work,
         claimed: true,
+        holder: None,
     };
     assert!(
         backend

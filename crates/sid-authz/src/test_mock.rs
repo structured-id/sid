@@ -1308,6 +1308,14 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<ProfileId> {
         unimplemented!()
     }
+    async fn create_installation_work(
+        &self,
+        _: &sid_core::models::Profile,
+        _: ProfileId,
+        _: MutationContext,
+    ) -> Result<sid_core::models::AdministrativeWork> {
+        unimplemented!()
+    }
     async fn import_administrative_work(
         &self,
         _: sid_core::models::AdministrativeWork,
