@@ -486,6 +486,9 @@ pub struct AuthServiceImpl {
     /// The installation's entry connections: an issuer with a live
     /// provisioned connection offers its federated entry.
     entry_connections: Option<Arc<sid::entry_connections::EntryConnections>>,
+    /// Where the installation's settings place its console now: a sign-in
+    /// page's continuation may be one of its pages, for a direct sign-in.
+    console: Option<Arc<sid::web_settings::WebSettingsAdmin>>,
     /// Browser authorization requests kept while the user signs in, by
     /// reference, shared by every replica.
     authorizations: sid::oauth::authorization::Authorizations,
@@ -644,8 +647,16 @@ impl AuthServiceImpl {
             first_factors: None,
             local_admission: None,
             entry_connections: None,
+            console: None,
             cascade,
         }
+    }
+
+    /// Read a sign-in page's continuation as a page of the console `web`
+    /// places, read at each use, when it is no authorization request.
+    pub fn with_console(mut self, web: Arc<sid::web_settings::WebSettingsAdmin>) -> Self {
+        self.console = Some(web);
+        self
     }
 
     /// Decide through `admission` whether a page may take the issuer's local
@@ -1884,7 +1895,7 @@ impl AuthService for AuthServiceImpl {
         let context = self
             .sign_in_context(
                 request.metadata(),
-                &request.get_ref().authorization_request,
+                &request.get_ref().continuation,
                 addressed.as_ref(),
                 session,
             )

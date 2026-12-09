@@ -1413,8 +1413,11 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     ));
     // A sign-in page is offered an issuer's federated entry while its
     // provisioned connection is live, and its local sign-in where the host
-    // admits it for the page.
-    let auth_svc = auth_svc.with_entry_connections(entry_connections.clone());
+    // admits it for the page. A page of the installation's console signs in
+    // there directly and is returned to.
+    let auth_svc = auth_svc
+        .with_entry_connections(entry_connections.clone())
+        .with_console(web_settings.clone());
     let auth_svc = match host.local_sign_in {
         Some(admission) => auth_svc.with_local_sign_in_admission(admission),
         None => auth_svc,

@@ -4367,7 +4367,7 @@ async fn sign_in_context(
 ) -> Result<sid_proto::sid::v1::SignInContext, tonic::Status> {
     use sid_proto::sid::v1::auth_service_server::AuthService;
     let mut request = tonic::Request::new(sid_proto::sid::v1::GetSignInContextRequest {
-        authorization_request: authorization_request.to_owned(),
+        continuation: authorization_request.to_owned(),
     });
     if let Some(issuer) = addressed {
         request
@@ -4402,7 +4402,7 @@ async fn the_sign_in_context_names_the_admitted_branches() {
     let read = |origin: Option<&'static str>| {
         use sid_proto::sid::v1::auth_service_server::AuthService;
         let mut request = tonic::Request::new(sid_proto::sid::v1::GetSignInContextRequest {
-            authorization_request: rd.clone(),
+            continuation: rd.clone(),
         });
         if let Some(origin) = origin {
             request
@@ -4529,7 +4529,7 @@ async fn the_sign_in_page_is_offered_the_live_sessions_step_up() {
         svc.auth.get_sign_in_context(request).await.unwrap()
     };
     let message = || sid_proto::sid::v1::GetSignInContextRequest {
-        authorization_request: rd.clone(),
+        continuation: rd.clone(),
     };
 
     let answered = read(from_sign_in_page(&browser, message())).await;
@@ -4625,9 +4625,7 @@ async fn offer_with_passkey(
     svc.auth
         .get_sign_in_context(from_sign_in_page(
             &browser,
-            sid_proto::sid::v1::GetSignInContextRequest {
-                authorization_request: rd,
-            },
+            sid_proto::sid::v1::GetSignInContextRequest { continuation: rd },
         ))
         .await
         .unwrap()
@@ -4745,7 +4743,7 @@ async fn a_sign_in_context_must_match_the_kept_request() {
         let field = refused
             .get_details_bad_request()
             .and_then(|bad| bad.field_violations.first().map(|v| v.field.clone()));
-        assert_eq!(field.as_deref(), Some("authorization_request"), "{request}");
+        assert_eq!(field.as_deref(), Some("continuation"), "{request}");
     }
 
     // The refused reads took nothing: the genuine request is still there.

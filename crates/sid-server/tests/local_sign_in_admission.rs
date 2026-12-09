@@ -16,6 +16,7 @@ use sid_pake_core::pallas_opaque::PallasCipherSuite;
 use sid_proto::sid::v1::OpaqueLoginStartRequest;
 use sid_proto::sid::v1::auth_service_server::AuthService;
 use tonic::{Code, Request};
+use tonic_types::StatusExt as _;
 
 /// The site's activated login host, where its host admits the local sign-in.
 const DELEGATED: &str = "https://login.acme.example";
@@ -82,4 +83,101 @@ async fn a_local_sign_in_starts_only_where_the_host_admits_it() {
     auth.opaque_login_start(login_start(&issuer, None))
         .await
         .expect("a native client keeps its own transport");
+}
+
+/// The console's placement for these tests: the root of a sibling host.
+const CONSOLE: &str = "https://admin.sid.example.com/";
+
+/// The sign-in context of `continuation`, read through `issuer`'s route by
+/// the page at `origin`.
+async fn context_of(
+    auth: &sid_server::grpc::auth_service::AuthServiceImpl,
+    issuer: &sid_core::models::OidcIssuer,
+    continuation: &str,
+    origin: &str,
+) -> Result<sid_proto::sid::v1::SignInContext, tonic::Status> {
+    let mut request = Request::new(sid_proto::sid::v1::GetSignInContextRequest {
+        continuation: continuation.to_owned(),
+    });
+    request
+        .metadata_mut()
+        .insert("origin", origin.parse().unwrap());
+    request
+        .extensions_mut()
+        .insert(sid_authn::issuer::AddressedIssuer(issuer.clone()));
+    auth.get_sign_in_context(request)
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+/// A sign-in page sent from the console reads a direct sign-in's context:
+/// the issuer and the branches it admits for that page, nothing of a client.
+/// Only a page of the console where its settings place it now qualifies; a
+/// continuation addressing the authorization endpoint is an authorization
+/// request only, its refusal final even where it lies under the console's
+/// placement. Bugs prevented: the console's signed-out users sent to a
+/// sign-in page that could not read where to return; any page of the host,
+/// or an unknown authorization request, accepted as a console return.
+#[tokio::test]
+async fn a_console_page_reads_its_direct_sign_in_context() {
+    use sid_proto::sid::v1::SignInBranch;
+    let storage: Arc<dyn sid_plugin::StorageBackend> = Arc::new(MockStorage::new());
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        storage.as_ref(),
+        common::test_key_manager().as_ref(),
+        &url::Url::parse(SHARED).unwrap(),
+        common::test_org(),
+    )
+    .await
+    .unwrap();
+    storage
+        .set_web_settings(
+            &sid_core::models::WebSettings {
+                console_url: Some(CONSOLE.into()),
+                revision: 1,
+                ..sid_core::models::WebSettings::default()
+            },
+            None,
+            None,
+            sid_core::models::AuditEntry::system("test", "web_settings").into(),
+        )
+        .await
+        .unwrap();
+    let auth = common::auth_service_with_console(
+        storage.clone(),
+        Arc::new(common::LocalSignInAt(DELEGATED)),
+        common::test_web_settings(storage),
+    );
+
+    let deep_link = format!("{CONSOLE}users?tab=roles");
+    let direct = context_of(&auth, &issuer, &deep_link, DELEGATED)
+        .await
+        .expect("a console page is a direct sign-in");
+    assert_eq!(direct.issuer, issuer.canonical_url);
+    assert_eq!(direct.client_name, "");
+    assert!(direct.step_up.is_none());
+    assert_eq!(direct.admitted_branches, [SignInBranch::Local as i32]);
+    let shared = context_of(&auth, &issuer, &deep_link, SHARED)
+        .await
+        .unwrap();
+    assert!(shared.admitted_branches.is_empty(), "{shared:?}");
+
+    for refused in [
+        format!("{CONSOLE}oauth2/authorize?client_id=sid_x&request_uri=urn:sid:request:none"),
+        "https://sid.example.com/admin/users".to_owned(),
+        "https://evil.example.com/users".to_owned(),
+    ] {
+        let status = context_of(&auth, &issuer, &refused, DELEGATED)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "{refused}: {status:?}"
+        );
+        let field = status
+            .get_details_bad_request()
+            .and_then(|bad| bad.field_violations.first().map(|v| v.field.clone()));
+        assert_eq!(field.as_deref(), Some("continuation"), "{refused}");
+    }
 }

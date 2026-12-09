@@ -226,29 +226,53 @@ impl AuthServiceImpl {
             .map_err(authorization_refusal)
     }
 
-    /// The context of the kept request `authorization_request` continues (see
-    /// [`sid::oauth::authorization::Authorizations::sign_in_context`]).
-    /// With `session`, the sign-in page's live browser session at this
-    /// authority: the context may then offer its step-up. The branches it
-    /// names are the ones the issuer admits for the page that sent
-    /// `metadata`.
+    /// The context of a sign-in page's `continuation`. An authorization
+    /// request is checked as
+    /// [`sid::oauth::authorization::Authorizations::sign_in_context`] checks
+    /// it, its refusal final; with `session`, the page's live browser session
+    /// at this authority, the context may offer its step-up. Anything else is
+    /// read only as a page of the installation's console where its settings
+    /// place it now, for a direct sign-in: the context then names the issuer
+    /// alone. The branches it names are the ones the issuer admits for the
+    /// page that sent `metadata`.
     pub(crate) async fn sign_in_context(
         &self,
         metadata: &MetadataMap,
-        authorization_request: &str,
+        continuation: &str,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
         session: Option<sid_core::models::Session>,
     ) -> Result<SignInContext, Status> {
-        let browser = session.map(|session| sid::oauth::authorization::BrowserProbe {
-            sign_in: &self.sign_ins,
-            factors: &self.second_factors,
-            session,
-        });
-        let (mut context, issuer) = self
-            .authorizations
-            .sign_in_context(&self.oauth, authorization_request, addressed, browser)
-            .await
-            .map_err(authorization_refusal)?;
+        let not_waiting = || {
+            sid_infra::grpc_error::refuse::invalid_field(
+                "continuation",
+                "not a sign-in this issuer is waiting to complete",
+            )
+        };
+        let (mut context, issuer) =
+            if sid::oauth::authorization::is_authorization_request(continuation) {
+                let browser = session.map(|session| sid::oauth::authorization::BrowserProbe {
+                    sign_in: &self.sign_ins,
+                    factors: &self.second_factors,
+                    session,
+                });
+                self.authorizations
+                    .sign_in_context(&self.oauth, continuation, addressed, browser)
+                    .await
+                    .map_err(|e| match e {
+                        AuthorizationError::NotWaiting => not_waiting(),
+                        e => authorization_refusal(e),
+                    })?
+            } else {
+                if !self.console_page(continuation).await? {
+                    return Err(not_waiting());
+                }
+                let issuer = self.ceremony_issuer(addressed).await?;
+                let context = SignInContext {
+                    issuer: issuer.canonical_url.clone(),
+                    ..SignInContext::default()
+                };
+                (context, issuer)
+            };
         context.admitted_branches = self
             .admitted_branches(metadata, &issuer)
             .await?
@@ -256,6 +280,21 @@ impl AuthServiceImpl {
             .map(|branch| branch as i32)
             .collect();
         Ok(context)
+    }
+
+    /// Whether `continuation` is a page of the installation's console where
+    /// its settings place it now; never without a placed console.
+    async fn console_page(&self, continuation: &str) -> Result<bool, Status> {
+        let (Some(web), Ok(page)) = (&self.console, url::Url::parse(continuation)) else {
+            return Ok(false);
+        };
+        let placed = web.recent().await.map_err(|e| {
+            sid_infra::grpc_error::refuse::dependency_unavailable("the console's placement", e)
+        })?;
+        Ok(crate::grpc::federated_entry_service::console_page(
+            &placed.console_url,
+            &page,
+        ))
     }
 
     /// The issuer a ceremony is addressed to: the one its route named, or the
