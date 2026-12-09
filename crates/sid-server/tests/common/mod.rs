@@ -1685,6 +1685,29 @@ impl TestServices {
         )
     }
 
+    /// As [`Self::with_browser_cookie`], its host admitting the local
+    /// sign-in as `admission` decides when given.
+    #[allow(dead_code)]
+    pub fn with_browser_cookie_admitting(
+        storage: MockStorage,
+        cookie: sid_authn::browser_session::BrowserCookie,
+        admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
+    ) -> Self {
+        Self::with_options(
+            storage,
+            FeatureFlagService::disabled(),
+            Options {
+                zkpp: None,
+                magic_links: false,
+                security_policy: None,
+                browser_cookie: Some(cookie),
+                without_sign_in_page: false,
+                login_policy: None,
+                local_admission: admission,
+            },
+        )
+    }
+
     /// TestServices whose deployment configures no browser sign-in page.
     #[allow(dead_code)]
     pub fn without_sign_in_page(storage: MockStorage) -> Self {

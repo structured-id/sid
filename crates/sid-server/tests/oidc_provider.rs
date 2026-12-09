@@ -565,6 +565,16 @@ async fn signed_in_with_cookie(cookie: sid_authn::browser_session::BrowserCookie
 /// A signed-in user of an authority whose browser-session cookie is `cookie`
 /// and whose base issuer is root-addressed when `root`.
 async fn signed_in_at(cookie: sid_authn::browser_session::BrowserCookie, root: bool) -> SignedIn {
+    signed_in_on(cookie, root, None).await
+}
+
+/// [`signed_in_at`] whose host admits the local sign-in as `admission`
+/// decides, when given.
+async fn signed_in_on(
+    cookie: sid_authn::browser_session::BrowserCookie,
+    root: bool,
+    admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
+) -> SignedIn {
     let mut profile = sid_core::models::Profile::new(Some("alice"));
     profile.given_name = Some("Alice".into());
     profile.family_name = Some("Smith".into());
@@ -591,7 +601,7 @@ async fn signed_in_at(cookie: sid_authn::browser_session::BrowserCookie, root: b
         .await
         .unwrap();
     }
-    let svc = TestServices::with_browser_cookie(storage, cookie.clone());
+    let svc = TestServices::with_browser_cookie_admitting(storage, cookie.clone(), admission);
     let now = jiff::Timestamp::now();
     svc.storage
         .create_profile_email(
@@ -4560,6 +4570,116 @@ async fn the_sign_in_page_is_offered_the_live_sessions_step_up() {
         .metadata_mut()
         .insert("origin", "https://evil.example.com".parse().unwrap());
     assert!(read(elsewhere).await.into_inner().step_up.is_none());
+}
+
+/// A host's admission of the local sign-in on one page origin, which the
+/// test withdraws.
+struct AdmittedAt {
+    origin: &'static str,
+    admitted: std::sync::atomic::AtomicBool,
+}
+
+#[tonic::async_trait]
+impl sid_authn::login_policy::LocalSignInAdmission for AdmittedAt {
+    async fn admits(
+        &self,
+        _issuer: &sid_core::models::OidcIssuer,
+        page: &url::Origin,
+    ) -> Result<bool, sid_authn::login_policy::LoginPolicyUnavailable> {
+        Ok(self.admitted.load(std::sync::atomic::Ordering::SeqCst)
+            && page.ascii_serialization() == self.origin)
+    }
+}
+
+/// The same kept request read by a page on an origin the host admits for the
+/// local sign-in, such as a site's delegated login host, is offered the live
+/// session's step-up with that session's CSRF token; once the admission is
+/// withdrawn, the same page is offered neither. Bug prevented: a user signed
+/// in on the delegated host sent through a whole new sign-in, because only
+/// the configured sign-in page was offered the step-up.
+#[tokio::test]
+async fn an_admitted_page_is_offered_the_live_sessions_step_up() {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    const DELEGATED: &str = "https://login.acme.example";
+
+    let admission = Arc::new(AdmittedAt {
+        origin: DELEGATED,
+        admitted: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut client = common::test_client();
+    client.required_amr = vec!["otp".into()];
+    let user = signed_in_on(
+        sid_authn::browser_session::BrowserCookie::default(),
+        false,
+        Some(admission.clone()),
+    )
+    .await;
+    let browser = browser_of(user, Some(LOGIN_URL), client).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let totp = sid_core::models::Credential::new(
+        profile,
+        sid_core::models::CredentialType::Totp,
+        sid_core::models::CredentialData::new(
+            common::sealed_totp_seed(profile, b"JBSWY3DPEHPK3PXP").await,
+        ),
+        None,
+    );
+    svc.storage
+        .create_credential(
+            &totp,
+            sid_core::models::AuditEntry::system("test", "totp").into(),
+        )
+        .await
+        .unwrap();
+    let response = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let rd = redirect_query(&response, LOGIN_URL)["rd"].clone();
+    let delegated = || {
+        let mut request = from_sign_in_page(
+            &browser,
+            sid_proto::sid::v1::GetSignInContextRequest {
+                continuation: rd.clone(),
+            },
+        );
+        request
+            .metadata_mut()
+            .insert("origin", DELEGATED.parse().unwrap());
+        request
+            .extensions_mut()
+            .insert(sid_authn::issuer::AddressedIssuer(svc.issuer.clone()));
+        request
+    };
+
+    let offer = svc
+        .auth
+        .get_sign_in_context(delegated())
+        .await
+        .unwrap()
+        .into_inner()
+        .step_up
+        .expect("the admitted page is offered the step-up");
+    assert_eq!(
+        offer.browser_csrf,
+        sid_authn::browser_session::BrowserCsrf::encode(
+            browser.user.session.browser_csrf.as_ref().unwrap()
+        )
+    );
+
+    admission
+        .admitted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let withdrawn = svc
+        .auth
+        .get_sign_in_context(delegated())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(withdrawn.step_up.is_none(), "{withdrawn:?}");
 }
 
 /// A passkey record registered by `key` for `profile`, stored as its active
