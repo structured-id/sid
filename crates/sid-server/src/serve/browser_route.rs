@@ -90,6 +90,10 @@ pub const BROWSER_METHODS: &[&str] = &[
     // What the page shows before anyone signs in: the choices of the issuer
     // its request is addressed to, not of whoever serves the page.
     "/sid.v1.ui.PublicUiSettingsService/GetPublicUiSettings",
+    // The period every keyed command names, issued by the store that owns
+    // the operation: the addressed installation's for its pages. Open to
+    // every caller, so the own-session rule does not publish it.
+    "/sid.v1.common.OperationService/GetOperationPeriod",
 ];
 
 /// Whether `method` (a gRPC path) is served under an issuer path: the

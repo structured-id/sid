@@ -97,6 +97,23 @@ fn the_own_session_methods_are_published() {
     assert!(!published("/example.v1.HostAdminService/SetSetting"));
 }
 
+/// A page sends a keyed command only after it obtains the operation period
+/// from the store that owns the operation, which for an issuer-addressed page
+/// is the addressed installation: wherever a keyed command is published, the
+/// period is too.
+/// Bug prevented: a hosted console's keyed commands (its local administrator
+/// account among them) never left the page, refused at the period with "no
+/// such method under an issuer path".
+#[test]
+fn the_operation_period_is_published_with_keyed_commands() {
+    assert!(published(
+        "/sid.v1.admin.AdminService/CreateInstallationWork"
+    ));
+    assert!(published(
+        "/sid.v1.common.OperationService/GetOperationPeriod"
+    ));
+}
+
 /// Anything else is no addressed call: no handle, no `api` segment, a longer
 /// segment that only starts with it, the transport-named mount the API path
 /// replaced, another issuer endpoint, a root gRPC path.
