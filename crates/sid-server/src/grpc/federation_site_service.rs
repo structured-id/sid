@@ -30,8 +30,9 @@ fn not_this_sites(description: impl Into<String>) -> Status {
     .into()
 }
 
-/// The status a site refusal answers with.
-fn refusal(e: FederationSiteError) -> Status {
+/// The status a site refusal answers with, to an administrator or to the
+/// host that provisions the site.
+pub fn refusal(e: FederationSiteError) -> Status {
     // What cannot be decided now (no current status, the store) is retried;
     // what is refused is the administrator's to correct.
     if e.undecided() {
