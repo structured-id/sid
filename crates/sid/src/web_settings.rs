@@ -569,6 +569,41 @@ impl WebSettingsAdmin {
             .map_err(CommandError::<WebSettingsError>::refusal)
     }
 
+    /// Place the console at `console`, as the composition preparing the
+    /// installation decides it (a hosted site's console under its issuer
+    /// path), with `audit` recorded in the same commit. The address is
+    /// validated as an administrator's would be; placing it where it already
+    /// is writes nothing, so a repeated preparation changes nothing.
+    pub async fn place_console(
+        &self,
+        console: &str,
+        audit: MutationContext,
+    ) -> Result<(), WebSettingsError> {
+        for _ in 0..WRITE_ATTEMPTS {
+            let stored = self.storage.web_settings().await?;
+            let held = stored.clone().unwrap_or_default();
+            let public = resolve(&self.own, stored.as_ref()).public_url;
+            let placed = console_url(console, &public)?.to_string();
+            if held.console_url.as_deref() == Some(placed.as_str()) {
+                return Ok(());
+            }
+            let changed = WebSettings {
+                console_url: Some(placed),
+                revision: held.revision + 1,
+                ..held
+            };
+            if self
+                .storage
+                .set_web_settings(&changed, stored.as_ref(), None, audit.clone())
+                .await?
+            {
+                self.hold(resolve(&self.own, Some(&changed)));
+                return Ok(());
+            }
+        }
+        Err(WebSettingsError::Contended)
+    }
+
     /// Replace the cookie scope. A scope that admits fewer hosts than the
     /// stored one ends every browser session in the same commit: their
     /// secrets were shared under the former scope.
