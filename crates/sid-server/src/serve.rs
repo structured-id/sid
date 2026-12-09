@@ -931,7 +931,7 @@ pub fn assemble_hosted(
         .map(|form| {
             form.proxy.service(form.upstream).map(|service| {
                 HostedHttp::new(<_ as tower::ServiceExt<http::Request<Body>>>::map_response(
-                    service,
+                    HostConnection { service },
                     |response: http::Response<_>| response.map(Body::new),
                 ))
             })
@@ -942,6 +942,45 @@ pub fn assemble_hosted(
         http,
         background,
     })
+}
+
+/// An installation's HTTP form taking each request on the connection its host
+/// received it on: the host puts that connection on the request as tonic's
+/// `TcpConnectInfo`, and the form resolves the client from it, and from the
+/// proxies its edge trusts, as on a listener of its own. A request without
+/// one has no peer to start from.
+#[cfg(feature = "http")]
+#[derive(Clone)]
+struct HostConnection<U> {
+    service: structured_proxy::ProxyService<U>,
+}
+
+#[cfg(feature = "http")]
+impl<U> Service<http::Request<Body>> for HostConnection<U>
+where
+    U: structured_proxy::upstream::Upstream,
+{
+    type Response = <structured_proxy::ProxyService<U> as Service<http::Request<Body>>>::Response;
+    type Error = Infallible;
+    type Future = <structured_proxy::ProxyService<U> as Service<http::Request<Body>>>::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        Service::<http::Request<Body>>::poll_ready(&mut self.service, cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        match request
+            .extensions()
+            .get::<tonic::transport::server::TcpConnectInfo>()
+            .cloned()
+        {
+            Some(connection) => self.service.for_connection(connection).call(request),
+            None => self.service.call(request),
+        }
+    }
 }
 
 /// `services` over `c` assembled for a host, their background work started.
