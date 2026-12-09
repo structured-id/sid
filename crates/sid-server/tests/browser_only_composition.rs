@@ -175,6 +175,24 @@ async fn account_api_token(c: &CeComponents, account: &Profile, session: &Sessio
 /// kept a key pair per installation and accepted bearer tokens signed with
 /// it, or read an installation's settings from the process, so one
 /// installation's token or configuration could act at its neighbour.
+/// The hosting process's address, the peer its installations' forms trust.
+const HOST_PEER_IP: &str = "10.0.0.9";
+
+/// `request` as a host hands it over: with the connection it arrived on, from
+/// the host, and the client the host resolved in `X-Real-IP`.
+fn by_host(mut request: http::Request<tonic::body::Body>) -> http::Request<tonic::body::Body> {
+    request
+        .headers_mut()
+        .insert("x-real-ip", http::HeaderValue::from_static("203.0.113.7"));
+    request
+        .extensions_mut()
+        .insert(tonic::transport::server::TcpConnectInfo {
+            local_addr: Some("10.0.0.5:8080".parse().unwrap()),
+            remote_addr: Some(format!("{HOST_PEER_IP}:51234").parse().unwrap()),
+        });
+    request
+}
+
 #[test]
 fn composed_installations_keep_their_own_settings_and_tokens() {
     // Installation settings the process holds but no installation was given:
@@ -185,6 +203,10 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
         ("SID_ZKPP_SKIP_PROOF", "maybe"),
         ("SID_CAPTCHA_PROVIDER", "unknown"),
         ("SID_ISSUER", "not a url"),
+        // The deployment's edge: the hosting process forwards each call as
+        // the trusted peer, reporting the client it resolved.
+        ("SID_EDGE_TRUSTED_PROXIES", HOST_PEER_IP),
+        ("SID_EDGE_CLIENT_HEADER", "x-real-ip"),
     ] {
         // SAFETY: the test's only thread so far; the runtime starts below.
         unsafe { std::env::set_var(name, value) };
@@ -303,9 +325,11 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
             .unwrap();
             let response = tower::ServiceExt::oneshot(
                 hosted.http.clone().expect("an HTTP form was configured"),
-                http::Request::get("/.well-known/openid-configuration")
-                    .body(tonic::body::Body::empty())
-                    .unwrap(),
+                by_host(
+                    http::Request::get("/.well-known/openid-configuration")
+                        .body(tonic::body::Body::empty())
+                        .unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -316,6 +340,36 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
                 .to_bytes();
             let discovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(discovery["issuer"], issuer, "{discovery}");
+            // A gRPC-Web call the host hands over with the connection it
+            // arrived on resolves its client from that connection and the
+            // trusted peer's report. Bug prevented: the form ignoring the
+            // host's connection, so a browser's session read was refused with
+            // "no connection information to resolve the client address from".
+            let call = http::Request::post("/sid.v1.authn.AuthService/GetBrowserSession")
+                .header("content-type", "application/grpc-web+proto")
+                .header("x-grpc-web", "1")
+                .body(tonic::body::Body::new(http_body_util::Full::new(
+                    tonic::codegen::Bytes::from_static(&[0, 0, 0, 0, 0]),
+                )))
+                .unwrap();
+            let answered = tower::ServiceExt::oneshot(
+                hosted.http.clone().expect("an HTTP form was configured"),
+                by_host(call),
+            )
+            .await
+            .unwrap();
+            // An address that does not resolve is an internal refusal, its
+            // cause masked; a resolved one reads the (absent) session.
+            let status = answered
+                .headers()
+                .get("grpc-status")
+                .map(|s| s.to_str().unwrap().to_owned());
+            assert_ne!(
+                status.as_deref(),
+                Some("13"),
+                "{:?}",
+                answered.headers().get("grpc-message")
+            );
             hosted.stop().await.unwrap();
             // Bug prevented: a background task the stop did not end kept the
             // installation's store, so a host composing and removing
