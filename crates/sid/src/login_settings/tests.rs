@@ -11,6 +11,60 @@ fn offline(missing: bool, max_stale_seconds: Option<u64>) -> wire::StatusRequire
     }
 }
 
+/// A hosted site's creation admits Personal Profiles at a store whose
+/// settings were never written, as their first revision with nothing else
+/// admitted; a repeat writes nothing, and once an administrator closed the
+/// admission a repeat leaves it closed. Bug prevented: a hosted site's
+/// creator, whose only sign-in is their Personal Binding, refused by the
+/// site's own defaults; or a repeated creation reopening what an
+/// administrator closed.
+#[tokio::test]
+async fn a_new_hosted_site_admits_personal_profiles_once() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let created = || AuditEntry::system("installation", "login_settings.initialize");
+
+    assert!(
+        admit_personal_initially(storage.as_ref(), created())
+            .await
+            .unwrap()
+    );
+    let initial = in_force(storage.as_ref()).await.unwrap();
+    assert!(initial.allow_personal_profiles);
+    assert!(!initial.allow_foreign_corporate_profiles);
+    assert!(initial.admitted_sources.as_slice().is_empty());
+    assert_eq!(initial.status_policy, StatusPolicy::default());
+    assert_eq!(initial.revision, 1);
+
+    assert!(
+        !admit_personal_initially(storage.as_ref(), created())
+            .await
+            .unwrap()
+    );
+    assert_eq!(in_force(storage.as_ref()).await.unwrap(), initial);
+
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let closed = LoginSettingsAdmin::new(storage.clone())
+        .update(
+            &admin,
+            operation(storage.as_ref(), "close-personal").await,
+            UpdateLoginSettingsRequest {
+                allow_personal_profiles: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!closed.allow_personal_profiles);
+    assert!(
+        !admit_personal_initially(storage.as_ref(), created())
+            .await
+            .unwrap()
+    );
+    let kept = in_force(storage.as_ref()).await.unwrap();
+    assert!(!kept.allow_personal_profiles);
+    assert_eq!(kept.revision, closed.revision);
+}
+
 /// An installation that was never configured reads the default policy: a
 /// list within its time from the passport's issuer, the authorities above
 /// on what is held. A change replaces the policy whole, is the next
