@@ -1621,6 +1621,77 @@ async fn the_sign_in_page_steps_its_live_session_up() {
     assert_eq!(reason(&refused).as_deref(), Some("CSRF_TOKEN_INVALID"));
 }
 
+/// A page on an origin the host admits for the local sign-in steps the
+/// browser's live session up with its cookie and CSRF token, as the
+/// configured sign-in page does; once the admission is withdrawn, the same
+/// page is asked nothing and elevates nothing. Bug prevented: a delegated
+/// login host offered the local branch but unable to step an existing
+/// session up, so every higher-assurance request forced a new sign-in.
+#[tokio::test]
+async fn an_admitted_page_steps_its_live_session_up() {
+    let seed = sid_authn::generate_secret();
+    let admission = Arc::new(AdmittedAt {
+        origin: DELEGATED_ORIGIN,
+        admitted: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (svc, _policy, profile) = admitting_services(&seed, admission.clone()).await;
+    let (cookie, csrf, id) = live_browser_session(&svc, profile, jiff::SignedDuration::ZERO).await;
+    let page = |message| {
+        addressed(
+            &svc,
+            from_sign_in_page(message, &cookie, Some(&csrf)),
+            DELEGATED_ORIGIN,
+        )
+    };
+
+    svc.auth
+        .request_step_up(page(RequestStepUpRequest {
+            method: StepUpMethod::Totp as i32,
+        }))
+        .await
+        .expect("the admitted page asks for its step-up");
+    let completed = svc
+        .auth
+        .complete_step_up(addressed(
+            &svc,
+            from_sign_in_page(
+                totp_step_up(sid_authn::generate_current_totp(&seed)),
+                &cookie,
+                Some(&csrf),
+            ),
+            DELEGATED_ORIGIN,
+        ))
+        .await
+        .expect("the admitted page completes its step-up");
+    let elevated = session_named(&svc, &cookie_of(&completed))
+        .await
+        .expect("the new cookie names the session");
+    assert_eq!(elevated.id, id, "elevated in place");
+    assert!(elevated.amr.iter().any(|m| m == "otp"));
+
+    let (cookie, csrf, _) = live_browser_session(&svc, profile, jiff::SignedDuration::ZERO).await;
+    admission
+        .admitted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        svc.auth
+            .request_step_up(addressed(
+                &svc,
+                from_sign_in_page(
+                    RequestStepUpRequest {
+                        method: StepUpMethod::Totp as i32,
+                    },
+                    &cookie,
+                    Some(&csrf),
+                ),
+                DELEGATED_ORIGIN,
+            ))
+            .await
+            .is_err(),
+        "a withdrawn page is asked nothing"
+    );
+}
+
 /// The sign-in page's step-up is judged by its session's decay: a session
 /// signed in five hours ago may step up only with a passkey, so its valid
 /// TOTP code is refused and the session keeps its cookie, unelevated. Bug

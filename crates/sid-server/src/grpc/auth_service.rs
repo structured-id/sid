@@ -1139,7 +1139,11 @@ impl AuthServiceImpl {
         request: &Request<T>,
     ) -> Result<BrowserStepUp, Status> {
         let metadata = request.metadata();
-        if self.ceremony_client(metadata)? != CeremonyClient::Browser {
+        if self
+            .page_client(metadata, request.extensions().get())
+            .await?
+            != CeremonyClient::Browser
+        {
             return Err(session_ended());
         }
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
@@ -1165,7 +1169,10 @@ impl AuthServiceImpl {
         request: &Request<T>,
     ) -> Result<Option<sid_core::models::Session>, Status> {
         let metadata = request.metadata();
-        if !matches!(self.ceremony_client(metadata), Ok(CeremonyClient::Browser)) {
+        if !matches!(
+            self.page_client(metadata, request.extensions().get()).await,
+            Ok(CeremonyClient::Browser)
+        ) {
             return Ok(None);
         }
         let Some(secret) = self.sign_ins.cookie().secret(
