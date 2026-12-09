@@ -34,6 +34,9 @@ sid-infra = { workspace = true, features = [
     "nats",
     "redis",
     "issuer-client",
+    # An issuer path serves the methods admitting the browser's own session,
+    # as their declarations state.
+    "issuer-routes",
     "password-operation",
     "oauth-http",
     # The platform CA set a recipient verifies under: its publication's

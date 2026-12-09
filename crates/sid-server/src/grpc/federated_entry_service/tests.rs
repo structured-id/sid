@@ -83,6 +83,54 @@ fn anything_else_is_refused() {
     }
 }
 
+/// The console where this site's settings place it, on a host it shares with
+/// other sites.
+const CONSOLE: &str = "https://platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/";
+
+/// Whether `rd` is a page of [`CONSOLE`].
+fn at_console(rd: &str) -> bool {
+    url::Url::parse(rd).is_ok_and(|rd| console_page(&url::Url::parse(CONSOLE).unwrap(), &rd))
+}
+
+/// A page of the site's console is a return a sign-in may resume: the
+/// console's own address, a page under it, and a deep link with its query,
+/// with no parameter of its own required.
+/// Bug prevented: a hosted console without a session had no sign-in that
+/// returned to it, since only an authorization or an addressed host page
+/// was accepted.
+#[test]
+fn a_page_of_the_console_is_accepted() {
+    for rd in [
+        CONSOLE.to_owned(),
+        CONSOLE.trim_end_matches('/').to_owned(),
+        format!("{CONSOLE}applications"),
+        format!("{CONSOLE}applications/new?tab=oidc"),
+    ] {
+        assert!(at_console(&rd), "{rd}");
+    }
+}
+
+/// Only this site's console: not another site's console on the same host,
+/// not a path that merely starts like the mount, not another origin or
+/// scheme, not with a fragment or credentials. Otherwise a sign-in would
+/// return a signed-in browser to an address of the requester's choice.
+#[test]
+fn no_other_page_is_a_console_page() {
+    for rd in [
+        "https://platform.sid.example.com/i/00000000000000000000000000000000/admin/",
+        "https://platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/adminx",
+        "https://platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/",
+        "https://platform.sid.example.com/admin/",
+        "https://evil.sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/",
+        "http://platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/",
+        "https://platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/#x",
+        "https://u:p@platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/",
+        "https://platform.sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/../oauth2/token",
+    ] {
+        assert!(!at_console(rd), "{rd}");
+    }
+}
+
 /// A continuation must name exactly one application: its login policy
 /// decides the sign-in, so none, an empty one or two (which application
 /// would decide?) are refused.

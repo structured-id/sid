@@ -6,8 +6,9 @@
 //! `/i/{handle}/api/{package.Service}/{Method}` addressed to one issuer on a
 //! shared origin. Several issuers share the host there, and the sign-in RPCs
 //! carry no issuer of their own, so the path names it. The handle must name an
-//! issuer of this installation, and only the sign-in surface is published
-//! under it. Either way the call reaches the service at its gRPC path,
+//! issuer of this installation; the sign-in surface and the methods admitting
+//! the browser's own session are published under it. Either way the call
+//! reaches the service at its gRPC path,
 //! carrying the path it was received on (and the issuer it addressed). Native
 //! gRPC keeps its own paths.
 
@@ -26,7 +27,8 @@ use tonic::codegen::{BoxFuture, Service, http};
 /// page runs before it holds an account session (entry points included),
 /// their factors and the installation's registration state. The signed-in
 /// user's own account goes through the account API, never through an issuer
-/// path.
+/// path; the pages acting in the browser's own session reach their methods
+/// there by [`published`].
 pub const BROWSER_METHODS: &[&str] = &[
     "/sid.v1.authn.AuthService/ResolvePrincipal",
     "/sid.v1.authn.AuthService/GetZkppPolicy",
@@ -89,6 +91,18 @@ pub const BROWSER_METHODS: &[&str] = &[
     // its request is addressed to, not of whoever serves the page.
     "/sid.v1.ui.PublicUiSettingsService/GetPublicUiSettings",
 ];
+
+/// Whether `method` (a gRPC path) is served under an issuer path: the
+/// sign-in surface, and every published method admitting the browser's own
+/// session, which an installation reached only through its issuer path (a
+/// hosted site) answers there to its own pages. Only SID's built-in public
+/// schema is read, so a host's own services served beside SID's stay off the
+/// issuer path, and a method without an HTTP binding stays internal. The
+/// access guard still admits each call by its rule, the installation's
+/// session and the page's origin.
+pub(crate) fn published(method: &str) -> bool {
+    BROWSER_METHODS.contains(&method) || sid_infra::route::admits_own_session(method)
+}
 
 /// The handle and the gRPC path of a call to `/i/{handle}/api/...`; `None`
 /// for any other path.
@@ -192,12 +206,11 @@ where
         let issuers = self.issuers.clone();
         Box::pin(async move {
             let received = request.uri().path().to_owned();
-            // The method is checked first: a path outside the sign-in surface
-            // costs no registry read.
-            let Some((handle, method)) = addressed(&received).and_then(|(handle, method)| {
-                let published = BROWSER_METHODS.iter().find(|m| **m == method)?;
-                Some((handle, *published))
-            }) else {
+            // The method is checked first: an unpublished path costs no
+            // registry read.
+            let Some((handle, method)) =
+                addressed(&received).filter(|(_, method)| published(method))
+            else {
                 return Ok(Status::unimplemented("no such method under an issuer path").into_http());
             };
             let issuer = match issuers.by_handle(handle).await {

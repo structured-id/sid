@@ -137,6 +137,35 @@ async fn a_console_the_browser_cannot_use_is_refused() {
     assert_eq!(storage.web_settings().await.unwrap(), None);
 }
 
+// A composition preparing an installation places its console: under a
+// hosted site's issuer path on a shared host, read back from the settings in
+// force; a repeat writes nothing; an address an administrator could not set
+// is refused and nothing is stored. Bug prevented: a hosted site whose
+// console stays at the shared origin's /admin/, which the shared host's
+// dispatch never sends to the site.
+#[tokio::test]
+async fn a_composition_places_the_console() {
+    let storage = Arc::new(MockStorage::new());
+    let web = common::test_web_settings(storage.clone());
+    let audit = || {
+        sid_core::models::MutationContext::from(sid_core::models::AuditEntry::system(
+            "site.prepared",
+            "web_settings",
+        ))
+    };
+    let site = "https://sid.example.com/i/c33049901234268c3b5523658a5fb92b/admin/";
+    for bad in ["https://admin.example.net/", "https://sid.example.com/api/"] {
+        assert!(web.place_console(bad, audit()).await.is_err(), "{bad}");
+    }
+    assert_eq!(storage.web_settings().await.unwrap(), None);
+
+    web.place_console(site, audit()).await.unwrap();
+    assert_eq!(web.in_force().await.unwrap().console_url.as_str(), site);
+    let placed = storage.web_settings().await.unwrap().unwrap();
+    web.place_console(site, audit()).await.unwrap();
+    assert_eq!(storage.web_settings().await.unwrap().unwrap(), placed);
+}
+
 /// A stored session for `profile`, holding a browser secret when `browser`.
 async fn session(storage: &MockStorage, profile: ProfileId, browser: bool) -> Session {
     let mut session = Session::new(

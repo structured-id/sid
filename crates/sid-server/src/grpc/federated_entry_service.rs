@@ -50,7 +50,14 @@ pub struct FederatedEntryServiceImpl {
     identities: Arc<dyn PresentedIdentities>,
     /// Pages of the host composition an entry may also return to.
     hosts: Vec<HostContinuation>,
+    /// Where this installation's console is placed now, when an entry may
+    /// return to its pages.
+    console: Option<Arc<sid::web_settings::WebSettingsAdmin>>,
 }
+
+/// The console's placement could not be read: whether a return is one of
+/// its pages is undecided, which is not a refusal.
+struct ConsoleUnread;
 
 /// A page of the host composition, at each installation issuer, that an
 /// entry may return the browser to: `<issuer>{path}?{parameter}=<value>`, one
@@ -127,6 +134,7 @@ impl FederatedEntryServiceImpl {
             auth,
             identities,
             hosts: Vec::new(),
+            console: None,
         }
     }
 
@@ -137,9 +145,34 @@ impl FederatedEntryServiceImpl {
         self
     }
 
-    /// `rd` as a continuation at `issuer_url` (see [`continuation_at`]).
-    fn continuation_of(&self, issuer_url: &str, rd: &str) -> Option<Continuation> {
-        continuation_at(issuer_url, rd, &self.hosts)
+    /// The entry also returning to the pages of the console where `web`
+    /// places it, read on every step: a console moved meanwhile is returned
+    /// to only at its new address.
+    #[must_use]
+    pub fn with_console(mut self, web: Arc<sid::web_settings::WebSettingsAdmin>) -> Self {
+        self.console = Some(web);
+        self
+    }
+
+    /// `rd` as a continuation at `issuer_url` (see [`continuation_at`]), or
+    /// a page of this installation's console, which the organization's login
+    /// requirements decide as a host page.
+    async fn continuation_of(
+        &self,
+        issuer_url: &str,
+        rd: &str,
+    ) -> Result<Option<Continuation>, ConsoleUnread> {
+        if let Some(continuation) = continuation_at(issuer_url, rd, &self.hosts) {
+            return Ok(Some(continuation));
+        }
+        let (Some(web), Ok(rd)) = (&self.console, url::Url::parse(rd)) else {
+            return Ok(None);
+        };
+        let placed = web.recent().await.map_err(|e| {
+            warn!(error = %e, "console placement unreadable");
+            ConsoleUnread
+        })?;
+        Ok(console_page(&placed.console_url, &rd).then_some(Continuation::Host(rd)))
     }
 
     /// The step at the installation issuer `issuer_handle` names, through
@@ -244,10 +277,13 @@ impl FederatedEntryServiceImpl {
         // What the entry continues: an application's authorization, whose
         // login requirements decide the sign-in, or a page of the host, under
         // the organization's.
-        let Some(continuation) =
-            self.continuation_of(&step.issuer.canonical_url, &returned.continuation)
-        else {
-            return Err(Refusal::over("Sign-in was not completed"));
+        let continuation = match self
+            .continuation_of(&step.issuer.canonical_url, &returned.continuation)
+            .await
+        {
+            Ok(Some(continuation)) => continuation,
+            Ok(None) => return Err(Refusal::over("Sign-in was not completed")),
+            Err(ConsoleUnread) => return Err(Refusal::retry()),
         };
         // The admission and its session commit hold to one reading of the
         // login settings: a settings write in between moves the commit off,
@@ -360,25 +396,15 @@ impl FederatedEntryServiceImpl {
             // A page of the host waits for no application's answer: the
             // sign-in it waited for did not happen, and the host's own
             // operation stays as it was.
-            Ok(continuation)
-                if matches!(
-                    self.continuation_of(&step.issuer.canonical_url, &continuation),
-                    Some(Continuation::Host(_))
-                ) =>
+            Ok(continuation) => match self
+                .continuation_of(&step.issuer.canonical_url, &continuation)
+                .await
             {
-                oauth_http::page(403, "Sign-in was not completed")
-            }
-            Ok(continuation) => match self.auth.declined_sign_in(&continuation).await {
-                Ok(answer) => oauth_http::redirect(&answer),
-                Err(status) => {
-                    warn!(error = %status, "declined authorization not answered");
-                    match status.code() {
-                        tonic::Code::Unavailable | tonic::Code::Internal => {
-                            oauth_http::page(503, Refusal::retry().text)
-                        }
-                        _ => oauth_http::page(403, "Sign-in was not completed"),
-                    }
+                Ok(Some(Continuation::Host(_))) => {
+                    oauth_http::page(403, "Sign-in was not completed")
                 }
+                Err(ConsoleUnread) => oauth_http::page(503, Refusal::retry().text),
+                Ok(_) => self.declined_authorization(&continuation).await,
             },
             Err(EntryError::Store(e)) => {
                 warn!(error = %e, "declined entry not read");
@@ -393,6 +419,23 @@ impl FederatedEntryServiceImpl {
             return oauth_http::page(502, "Sign-in is temporarily unavailable");
         }
         response
+    }
+
+    /// The answer to the authorization `continuation` an entry ended
+    /// without a sign-in: `access_denied` to its application.
+    async fn declined_authorization(&self, continuation: &str) -> Response<HttpBody> {
+        match self.auth.declined_sign_in(continuation).await {
+            Ok(answer) => oauth_http::redirect(&answer),
+            Err(status) => {
+                warn!(error = %status, "declined authorization not answered");
+                match status.code() {
+                    tonic::Code::Unavailable | tonic::Code::Internal => {
+                        oauth_http::page(503, Refusal::retry().text)
+                    }
+                    _ => oauth_http::page(403, "Sign-in was not completed"),
+                }
+            }
+        }
     }
 
     /// Send the browser to the connection's issuer for an entry continuing
@@ -555,6 +598,21 @@ fn continuation_at(issuer_url: &str, rd: &str, hosts: &[HostContinuation]) -> Op
     Some(Continuation::Host(rd))
 }
 
+/// Whether `rd` is a page of the console placed at `console` (ending with
+/// `/`): its origin, its mount or a path below it, a deep link's query kept,
+/// no fragment or credentials. The mount is compared whole, so a console of
+/// another site sharing the host, or a path that merely starts like the
+/// mount, is no page of it. A parsed URL has no dot segments left
+/// (WHATWG URL, path state), so none leads out of the mount.
+fn console_page(console: &url::Url, rd: &url::Url) -> bool {
+    let mount = console.path();
+    rd.origin() == console.origin()
+        && (rd.path().starts_with(mount) || format!("{}/", rd.path()) == mount)
+        && rd.fragment().is_none()
+        && rd.username().is_empty()
+        && rd.password().is_none()
+}
+
 /// The one `client_id` an authorization request names (RFC 6749 §4.1.1;
 /// §3.1: a parameter is not repeated), else `None`.
 fn client_of(authorization: &url::Url) -> Option<String> {
@@ -584,9 +642,13 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
             }
             Err(NoStep::Unavailable) => return Ok(oauth_http::page(503, Refusal::retry().text)),
         };
-        let Some(continuation) = self.continuation_of(&step.issuer.canonical_url, &message.rd)
-        else {
-            return Ok(oauth_http::page(400, "Sign-in request refused"));
+        let continuation = match self
+            .continuation_of(&step.issuer.canonical_url, &message.rd)
+            .await
+        {
+            Ok(Some(continuation)) => continuation,
+            Ok(None) => return Ok(oauth_http::page(400, "Sign-in request refused")),
+            Err(ConsoleUnread) => return Ok(oauth_http::page(503, Refusal::retry().text)),
         };
         // This installation's policy weighs whatever the issuer returns; the
         // first request asks the issuer for what the kept authorization it

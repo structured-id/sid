@@ -152,6 +152,44 @@ fn a_first_factor_enrollment_reads_the_pending_sign_in() {
     }
 }
 
+/// The administration console acts in the browser's own session against its
+/// installation's API: every method whose declared access rule admits the
+/// caller's own session reads the session cookie and sets none, read from
+/// the methods' own declarations; a method that admits no own session gets
+/// no cookie.
+/// Bug prevented: an edge in front of several issuers stripping the session
+/// from a hosted console's calls, so `GetBrowserSession` and every
+/// administrative call through the edge were refused as unauthenticated.
+#[cfg(feature = "issuer-routes")]
+#[test]
+fn a_method_admitting_the_own_session_reads_it() {
+    for method in [
+        "/sid.v1.authn.AuthService/GetBrowserSession",
+        "/sid.v1.projects.ProjectService/CreateApplication",
+    ] {
+        let cookies = issuer_cookies(&format!("/api{method}"));
+        assert_eq!(cookies.session, Some(SessionCookieUse::Read), "{method}");
+        assert!(cookies.receives_session() && !cookies.sets_session());
+    }
+    // Admits no own session: open, before anyone signs in.
+    assert_eq!(
+        issuer_cookies("/api/sid.v1.authn.AuthService/OpaqueLoginStart"),
+        IssuerCookies::default()
+    );
+}
+
+/// A console signing out of the installation's own session reads it and
+/// clears its cookie in the answer.
+/// Bug prevented: an edge reading the sign-out as a read only, stripping the
+/// clearing `Set-Cookie`, so the revoked session's cookie stayed in the
+/// browser.
+#[test]
+fn the_browser_sign_out_reads_and_clears_the_session() {
+    let cookies = issuer_cookies("/api/sid.v1.authn.AuthService/EndBrowserSession");
+    assert_eq!(cookies.session, Some(SessionCookieUse::ReadAndClear));
+    assert!(cookies.receives_session() && cookies.sets_session());
+}
+
 /// The sign-in page steps its live session up by its cookie: the context
 /// read that offers the step-up and the challenge request read the session,
 /// and the completion reads it and sets the rotated cookie.

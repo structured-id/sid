@@ -99,6 +99,23 @@ async fn the_adapter_calls_the_installations_services_in_process() {
 /// A console over a store whose settings are `stored`, with a bundle in a
 /// temporary directory.
 async fn console(stored: Option<WebSettings>) -> (Console, tempfile::TempDir) {
+    let (web, dir) = web_settings(stored).await;
+    (
+        Console {
+            dir: dir.path().to_owned(),
+            web,
+            reach: Reach::Own,
+            served: Mutex::new(None),
+        },
+        dir,
+    )
+}
+
+/// The settings of an installation at `https://sid.example.com` over a
+/// store holding `stored`, beside a console bundle in a temporary directory.
+async fn web_settings(
+    stored: Option<WebSettings>,
+) -> (Arc<sid::web_settings::WebSettingsAdmin>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("index.html"),
@@ -125,14 +142,121 @@ async fn console(stored: Option<WebSettings>) -> (Console, tempfile::TempDir) {
         storage,
         &url::Url::parse("https://sid.example.com").unwrap(),
     ));
-    (
-        Console {
-            dir: dir.path().to_owned(),
-            web,
-            served: Mutex::new(None),
-        },
-        dir,
+    (web, dir)
+}
+
+/// A site's sign-in start that a test can change.
+struct SignInStart(std::sync::Mutex<Option<url::Url>>);
+
+#[async_trait::async_trait]
+impl crate::grpc::oidc_provider_service::SignInPage for SignInStart {
+    async fn sign_in_page(
+        &self,
+        _: crate::grpc::oidc_provider_service::SignInChoice,
+    ) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(None)
+    }
+}
+
+/// The served `config.json` of `console` at `path`, as JSON.
+async fn config_of(console: &Console, host: &str, path: &str) -> serde_json::Value {
+    let response = console.handle(get(host, path)).await;
+    assert_eq!(response.status, http::StatusCode::OK, "{path}");
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+/// A hosted site's console, placed under its issuer path on a host it
+/// shares, is answered by path whatever `Host` the shared host's dispatch
+/// sends, and only under its mount. Its configuration names the site's
+/// issuer as the installation, not the shared origin, and the sign-in start
+/// the site's policy offers; a changed start reaches the next page load.
+/// Bug prevented: a hosted console calling the shared origin's `/api`, or
+/// sending its signed-out user to account pages the site does not have.
+#[tokio::test]
+async fn a_hosted_console_serves_its_site() {
+    const SITE: &str = "https://sid.example.com/i/c33049901234268c3b5523658a5fb92b";
+    let (web, dir) = web_settings(Some(WebSettings {
+        console_url: Some(format!("{SITE}/admin/")),
+        revision: 1,
+        ..WebSettings::default()
+    }))
+    .await;
+    let start = Arc::new(SignInStart(std::sync::Mutex::new(Some(
+        url::Url::parse(&format!("{SITE}/auth/federation/start")).unwrap(),
+    ))));
+    let console = Console::addressed(
+        dir.path().to_owned(),
+        web,
+        url::Url::parse(SITE).unwrap(),
+        start.clone(),
+    );
+    let mount = "/i/c33049901234268c3b5523658a5fb92b/admin/";
+    shell_of(
+        &console
+            .handle(get(
+                "runtime.internal:8080",
+                &format!("{mount}applications"),
+            ))
+            .await,
+        mount,
+    );
+    let config = config_of(
+        &console,
+        "runtime.internal:8080",
+        &format!("{mount}config.json"),
     )
+    .await;
+    assert_eq!(config["installationUrl"], SITE);
+    assert_eq!(config["signInUrl"], format!("{SITE}/auth/federation/start"));
+    for path in [
+        "/admin/",
+        "/i/00000000000000000000000000000000/admin/",
+        "/i/c33049901234268c3b5523658a5fb92b/",
+    ] {
+        assert_eq!(
+            console.handle(get("sid.example.com", path)).await.status,
+            http::StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    // The site's policy now offers its own page with a choice of branches.
+    let page = url::Url::parse("https://sid.example.com/account/login?federated=1").unwrap();
+    *start.0.lock().unwrap() = Some(page.clone());
+    tokio::time::sleep(SIGN_IN_RECENT).await;
+    let config = config_of(
+        &console,
+        "runtime.internal:8080",
+        &format!("{mount}config.json"),
+    )
+    .await;
+    assert_eq!(config["signInUrl"], page.as_str());
+
+    // The site offers no sign-in now: the console is told so (null), never
+    // left to fall back to account pages the site does not have.
+    *start.0.lock().unwrap() = None;
+    tokio::time::sleep(SIGN_IN_RECENT).await;
+    let config = config_of(
+        &console,
+        "runtime.internal:8080",
+        &format!("{mount}config.json"),
+    )
+    .await;
+    assert_eq!(config.get("signInUrl"), Some(&serde_json::Value::Null));
+}
+
+/// An installation on its own URL keeps its contract: the console names its
+/// public URL and no sign-in start, so its account pages sign in.
+#[tokio::test]
+async fn an_own_console_names_its_public_url() {
+    let (console, _dir) = console(None).await;
+    let config = config_of(&console, "sid.example.com", "/admin/config.json").await;
+    assert_eq!(config["installationUrl"], "https://sid.example.com/");
+    assert!(config.get("signInUrl").is_none());
 }
 
 /// A GET of `path` on `host`.

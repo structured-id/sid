@@ -244,6 +244,7 @@ pub async fn start(c: &CeComponents, prepared: Prepared) -> anyhow::Result<Start
     let console: Arc<dyn ExtraRouteHandler> = Arc::new(Console {
         dir: prepared.console_dir,
         web: c.web_settings.clone(),
+        reach: Reach::Own,
         served: Mutex::new(None),
     });
     let mut routes = Vec::new();
@@ -362,22 +363,93 @@ async fn serve_router(router: &axum::Router, request: RouteRequest) -> RouteResp
 struct Console {
     dir: PathBuf,
     web: Arc<sid::web_settings::WebSettingsAdmin>,
+    reach: Reach,
     /// The placement served last and the bundle router built for it.
     served: Mutex<Option<Served>>,
 }
+
+/// How browsers reach the installation the console administers.
+enum Reach {
+    /// At its own public URL: the console calls its API there and a
+    /// signed-out user signs in at its account pages.
+    Own,
+    /// Only through its issuer path on a host it shares with other sites
+    /// (a hosted site): the console calls the API under `installation` and a
+    /// signed-out user starts the sign-in the site's policy offers. The
+    /// shared host's dispatch chose the site by its path, so the request's
+    /// `Host` names the dispatcher's upstream, not the browser's host.
+    Addressed {
+        installation: url::Url,
+        sign_in: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>,
+    },
+}
+
+/// How long a hosted console reuses the sign-in start it read: the site's
+/// policy decides it, and a change reaches the next page loads within this.
+const SIGN_IN_RECENT: Duration = Duration::from_secs(1);
 
 struct Served {
     revision: u64,
     host: String,
     mount: String,
-    public_url: String,
+    installation: String,
+    sign_in: Option<String>,
+    read: std::time::Instant,
     router: axum::Router,
 }
 
 impl Console {
+    /// The console of an installation reached through its issuer path:
+    /// where `web` places it, its bundle in `dir`, administering the
+    /// installation at `installation`, its signed-out users starting the
+    /// ordinary sign-in `sign_in` names.
+    fn addressed(
+        dir: PathBuf,
+        web: Arc<sid::web_settings::WebSettingsAdmin>,
+        installation: url::Url,
+        sign_in: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>,
+    ) -> Self {
+        Self {
+            dir,
+            web,
+            reach: Reach::Addressed {
+                installation,
+                sign_in,
+            },
+            served: Mutex::new(None),
+        }
+    }
+
+    /// Where a signed-out user of an addressed console starts signing in
+    /// now, as the site's policy offers it, and when that was read: reused
+    /// from `last` within [`SIGN_IN_RECENT`]. `None` for a console of an
+    /// installation on its own URL, whose account pages sign in.
+    async fn sign_in(
+        &self,
+        last: Option<&Served>,
+    ) -> Result<(Option<String>, std::time::Instant), ()> {
+        let now = std::time::Instant::now();
+        let Reach::Addressed { sign_in, .. } = &self.reach else {
+            return Ok((None, now));
+        };
+        if let Some(last) = last.filter(|s| s.read.elapsed() < SIGN_IN_RECENT) {
+            return Ok((last.sign_in.clone(), last.read));
+        }
+        match sign_in
+            .sign_in_page(crate::grpc::oidc_provider_service::SignInChoice::Ordinary)
+            .await
+        {
+            Ok(page) => Ok((page.map(String::from), now)),
+            Err(e) => {
+                tracing::warn!(error = %e, "console sign-in start unreadable");
+                Err(())
+            }
+        }
+    }
+
     /// The router of the console's current placement, rebuilt when the
-    /// settings changed; none when they cannot be read or the bundle cannot
-    /// be served there.
+    /// settings or the sign-in start changed; none when they cannot be read
+    /// or the bundle cannot be served there.
     async fn placed(&self) -> Option<(String, String, axum::Router)> {
         let placed = match self.web.recent().await {
             Ok(placed) => placed,
@@ -388,24 +460,35 @@ impl Console {
         };
         let host = placed.console_url.host_str().unwrap_or_default().to_owned();
         let mount = placed.console_url.path().to_owned();
-        let public_url = placed.public_url.to_string();
+        let installation = match &self.reach {
+            Reach::Own => placed.public_url.to_string(),
+            Reach::Addressed { installation, .. } => installation.to_string(),
+        };
         let mut served = self.served.lock().await;
+        let (sign_in, read) = self.sign_in(served.as_ref()).await.ok()?;
         let reuse = served
             .as_ref()
             .filter(|s| {
                 s.revision == placed.revision
                     && s.mount == mount
                     && s.host == host
-                    && s.public_url == public_url
+                    && s.installation == installation
+                    && s.sign_in == sign_in
             })
             .map(|s| s.router.clone());
         let router = match reuse {
             Some(router) => router,
             None => {
-                let config = bundle_config(serde_json::json!({
-                    "installationUrl": placed.public_url.as_str(),
-                }));
-                match UiBundle::new(&self.dir, &mount, &config) {
+                let mut extra = serde_json::json!({ "installationUrl": installation });
+                // An addressed console always names its sign-in: `null` when
+                // the site offers none now, which is not the account pages
+                // an installation on its own URL signs in at.
+                if matches!(self.reach, Reach::Addressed { .. }) {
+                    extra["signInUrl"] = sign_in
+                        .as_deref()
+                        .map_or(serde_json::Value::Null, serde_json::Value::from);
+                }
+                match UiBundle::new(&self.dir, &mount, &bundle_config(extra)) {
                     Ok(bundle) => sid_ui_host::router(bundle),
                     Err(e) => {
                         tracing::error!(error = %e, %mount, "console bundle cannot be served");
@@ -418,7 +501,9 @@ impl Console {
             revision: placed.revision,
             host: host.clone(),
             mount: mount.clone(),
-            public_url,
+            installation,
+            sign_in,
+            read,
             router: router.clone(),
         });
         Some((host, mount, router))
@@ -432,21 +517,56 @@ impl ExtraRouteHandler for Console {
         let Some((host, mount, router)) = self.placed().await else {
             return not_found();
         };
-        // The host the browser asked for, without its port; the console's
-        // own host only.
-        let asked = request
-            .headers
-            .get(http::header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .map(host_name)
-            .unwrap_or_default();
         let path = request.uri.path();
         let under = path.starts_with(&mount) || format!("{path}/") == mount;
-        if !asked.eq_ignore_ascii_case(&host) || !under {
+        // The host the browser asked for, without its port; the console's
+        // own host only. An addressed console was chosen by its path.
+        let own_host = match self.reach {
+            Reach::Own => request
+                .headers
+                .get(http::header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .map(host_name)
+                .is_some_and(|asked| asked.eq_ignore_ascii_case(&host)),
+            Reach::Addressed { .. } => true,
+        };
+        if !own_host || !under {
             return not_found();
         }
         serve_router(&router, request).await
     }
+}
+
+/// The administration console of an installation reached only through its
+/// issuer path on a shared host (a hosted site), served by the site's own
+/// HTTP form: where its settings place it, its bundle in `dir`, calling the
+/// installation's API under `installation` (its issuer's URL) and sending a
+/// signed-out user to the ordinary sign-in the site's policy offers.
+pub fn addressed_console(
+    c: &CeComponents,
+    dir: PathBuf,
+    installation: url::Url,
+) -> Vec<ExtraRoute> {
+    let console: Arc<dyn ExtraRouteHandler> = Arc::new(Console::addressed(
+        dir,
+        c.web_settings.clone(),
+        installation,
+        c.sign_in_page.clone(),
+    ));
+    ["/", "/{*path}"]
+        .into_iter()
+        .map(|path| ExtraRoute::new(http::Method::GET, path, console.clone()))
+        .collect()
+}
+
+/// The console bundle's directory (`admin` under `SID_UI_DIR` or the
+/// delivery's own UI directory), once its entry page can be served: a
+/// composition serving the console does not start without it.
+pub fn console_bundle() -> anyhow::Result<PathBuf> {
+    let dir = bundle_dir(crate::init::env_setting("SID_UI_DIR")?).join("admin");
+    UiBundle::new(&dir, "/admin/", &bundle_config(serde_json::json!({})))
+        .with_context(|| format!("the administration console in {}", dir.display()))?;
+    Ok(dir)
 }
 
 /// The host name of a `Host` header value, without its port; an IPv6

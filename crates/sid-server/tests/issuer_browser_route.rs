@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Browser sign-in calls addressed to an issuer on a shared origin
+//! Browser calls addressed to an issuer on a shared origin
 //! (`/i/{handle}/api/{package.Service}/{Method}`): a stored handle and a
-//! sign-in method reach the same service as the root path, with the issuer
-//! and the received path attached; anything else under the prefix is
-//! refused there, and nothing falls back to another issuer.
+//! sign-in method, or a method admitting the browser's own session, reach the
+//! same service as the root path, with the issuer and the received path
+//! attached; anything else under the prefix is refused there, and nothing
+//! falls back to another issuer.
 
 mod common;
 
@@ -128,12 +129,45 @@ async fn unknown_handle_is_not_found() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
-/// Under the prefix only the sign-in surface exists: another method of the
-/// same service, a management service, the transport-named mount the API
-/// path replaced and a path that is no addressed call are UNIMPLEMENTED
-/// there, even under a stored handle, and reach nothing.
+/// A method admitting the browser's own session under a stored handle (a
+/// hosted site's console: its session check and its administration) reaches
+/// the service at its gRPC path with that issuer, as a sign-in call does;
+/// the access guard behind it admits the call.
+/// Bug prevented: a hosted site's console refused as UNIMPLEMENTED on every
+/// call but sign-in.
 #[tokio::test]
-async fn only_the_sign_in_surface_is_published() {
+async fn an_own_session_call_reaches_its_service_with_the_issuer() {
+    let svc = TestServices::new(MockStorage::new());
+    let handle = svc.issuer.handle.to_string();
+    for method in [
+        "/sid.v1.authn.AuthService/GetBrowserSession",
+        "/sid.v1.projects.ProjectService/CreateApplication",
+    ] {
+        let seen = Seen::default();
+        let received = format!("/i/{handle}/api{method}");
+        assert_eq!(
+            through_route_as(&svc, &seen, &received, "application/grpc-web+proto").await,
+            None,
+            "{method}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(
+                method.to_owned(),
+                Some(handle.clone()),
+                Some(TranscodedRequest::new("POST", received)),
+            )]
+        );
+    }
+}
+
+/// Under the prefix nothing else exists: a method that admits no browser
+/// session and is off the sign-in surface, a method the schema lacks, the
+/// transport-named mount the API path replaced and a path that is no
+/// addressed call are UNIMPLEMENTED there, even under a stored handle, and
+/// reach nothing.
+#[tokio::test]
+async fn nothing_else_is_published_under_the_prefix() {
     let svc = TestServices::new(MockStorage::new());
     let seen = Seen::default();
     let handle = svc.issuer.handle.to_string();
