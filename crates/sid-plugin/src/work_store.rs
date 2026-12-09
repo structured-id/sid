@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use sid_core::Result;
 use sid_core::models::{
     ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot,
+    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 
 #[async_trait]
@@ -127,6 +127,25 @@ pub trait WorkStore: Send + Sync {
             .await?
             .iter()
             .any(|work| &work.record.kind == kind))
+    }
+
+    /// Whether any work of any kind is claimable now: pending work that is
+    /// due, or claimed work whose lease may have run out. Claims and changes
+    /// nothing: a host that brings up a store's worker only when it owes
+    /// something asks this first. The default reads every item and counts
+    /// all claimed work, whose lease it cannot see, as possibly lapsed; a
+    /// backend that can ask for it answers with a query instead.
+    async fn has_due_work(&self) -> Result<bool> {
+        let now = jiff::Timestamp::now();
+        Ok(self
+            .export_work()
+            .await?
+            .iter()
+            .any(|work| match work.record.state {
+                WorkState::Pending => work.record.not_before <= now,
+                WorkState::Claimed => true,
+                _ => false,
+            }))
     }
 
     /// Every stored piece of work with its payload, to carry to another store.

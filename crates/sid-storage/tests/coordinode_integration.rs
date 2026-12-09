@@ -538,6 +538,8 @@ mod work_store {
         completions_together_fence_each_claim_of_one_work,
         completion_owing_a_stored_child_keeps_it,
         concurrent_completions_owing_work_all_commit,
+        // An isolated store each: its own work alone.
+        due_work_is_reported_on_its_own_store,
     );
 }
 

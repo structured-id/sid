@@ -2291,6 +2291,26 @@ impl common::namespace::NativeNamespaces for ForeignSchema {
     }
 }
 
+/// Due work on an instance's own schema, as a hosted site's store holds it:
+/// the shared test schema holds other scenarios' work.
+#[tokio::test]
+async fn test_due_work_is_reported_on_its_own_schema() {
+    let admin = setup().await;
+    let own = own_instance(admin.pool(), "due").await;
+    let outcome = tokio::spawn({
+        let backend = own.backend.clone();
+        async move {
+            sid_plugin::conformance::work_store::due_work_is_reported_on_its_own_store(&backend)
+                .await
+        }
+    })
+    .await;
+    drop_own_instances(admin.pool(), vec![own]).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic.into_panic());
+    }
+}
+
 #[tokio::test]
 async fn test_instances_are_isolated() {
     let admin = setup().await;
