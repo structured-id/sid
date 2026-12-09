@@ -1032,6 +1032,9 @@ struct Options {
     without_sign_in_page: bool,
     /// The host's login policy source; None keeps the fixed requirements.
     login_policy: Option<Arc<dyn sid_authn::login_policy::LoginPolicySource>>,
+    /// The host's admission of the local sign-in; None keeps the sign-in
+    /// page the only page running local ceremonies.
+    local_admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
 }
 
 /// What the authentication service is built from besides its storage and
@@ -1631,6 +1634,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1653,6 +1657,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1675,6 +1680,7 @@ impl TestServices {
                 browser_cookie: Some(cookie),
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1692,6 +1698,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: true,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1712,6 +1719,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1733,6 +1741,30 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: Some(source),
+                local_admission: None,
+            },
+        )
+    }
+
+    /// As [`Self::with_login_policy`], its host admitting the local sign-in
+    /// as `admission` decides.
+    #[allow(dead_code)]
+    pub fn with_login_policy_admitting(
+        storage: MockStorage,
+        source: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+        admission: Arc<dyn sid_authn::login_policy::LocalSignInAdmission>,
+    ) -> Self {
+        Self::with_options(
+            storage,
+            FeatureFlagService::disabled(),
+            Options {
+                zkpp: None,
+                magic_links: false,
+                security_policy: None,
+                browser_cookie: None,
+                without_sign_in_page: false,
+                login_policy: Some(source),
+                local_admission: Some(admission),
             },
         )
     }
@@ -1749,6 +1781,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1764,6 +1797,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1787,6 +1821,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
+                local_admission: None,
             },
         )
     }
@@ -1885,6 +1920,7 @@ impl TestServices {
                 browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy,
+                local_admission: None,
             },
         );
         let mut replica = replica;
@@ -1906,6 +1942,7 @@ impl TestServices {
             browser_cookie,
             without_sign_in_page,
             login_policy,
+            local_admission,
         } = options;
         let storage: Arc<dyn StorageBackend> = mock_storage.clone();
         // A scoped (`/i/<handle>`) issuer of the installation, the form of a
@@ -1980,7 +2017,7 @@ impl TestServices {
         ));
         let data_export = Arc::new(DataExportService::new(storage.clone()));
 
-        let auth = auth_service(
+        let auth = build_auth_service(
             storage.clone(),
             cache_backend.clone(),
             AuthOptions {
@@ -2001,7 +2038,12 @@ impl TestServices {
                 without_sign_in_page,
                 login_policy,
             },
+            true,
         );
+        let auth = Arc::new(match local_admission {
+            Some(admission) => auth.with_local_sign_in_admission(admission),
+            None => auth,
+        });
 
         let tokens = jwt.shared_verifier();
         let identity = Arc::new(IdentityServiceImpl::new(

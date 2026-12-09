@@ -919,6 +919,27 @@ impl AuthServiceImpl {
         sid_infra::authn::ceremony::ceremony_client(metadata, self.sign_in_origin.as_ref())
     }
 
+    /// Who completes a ceremony sent with `metadata`, addressed as
+    /// `addressed` names: as [`Self::ceremony_client`], and also the sign-in
+    /// page on an origin the host admits for the issuer's local sign-in (a
+    /// site's delegated login host), so what such a page is offered it can
+    /// complete.
+    pub(crate) async fn page_client(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+    ) -> Result<CeremonyClient, Status> {
+        let classified = self.ceremony_client(metadata);
+        if classified.is_ok() || self.local_admission.is_none() {
+            return classified;
+        }
+        let issuer = self.ceremony_issuer(addressed).await?;
+        if self.local_branch_admitted(metadata, &issuer).await? {
+            return Ok(CeremonyClient::Browser);
+        }
+        classified
+    }
+
     /// The client address of `request`; a call whose address did not resolve
     /// is refused before anything counts it.
     fn client_ip<T>(&self, request: &Request<T>) -> Result<Option<std::net::IpAddr>, Status> {
@@ -1183,7 +1204,8 @@ impl AuthServiceImpl {
         if metadata.get("authorization").is_none() {
             // Only the exact sign-in page completes a pending sign-in with its
             // cookie; a native client presents its token.
-            if self.ceremony_client(metadata)? != CeremonyClient::Browser {
+            let addressed = request.extensions().get();
+            if self.page_client(metadata, addressed).await? != CeremonyClient::Browser {
                 return Err(session_ended());
             }
             use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
@@ -1191,9 +1213,20 @@ impl AuthServiceImpl {
                 match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref())
                     .await?
                 {
-                    BrowserFactor::Pending(session) => FactorRequest::Caller(
-                        FactorCaller::Pending(session, CeremonyClient::Browser),
-                    ),
+                    BrowserFactor::Pending(session) => {
+                        // A pending sign-in whose first factor was the
+                        // issuer's own ceremony (it recorded what SID
+                        // verified) completes only while the page may
+                        // still take the local sign-in; an upstream
+                        // sign-in records none and is not local.
+                        if !session.amr.is_empty() {
+                            self.admit_local_branch(metadata, addressed).await?;
+                        }
+                        FactorRequest::Caller(FactorCaller::Pending(
+                            session,
+                            CeremonyClient::Browser,
+                        ))
+                    }
                     BrowserFactor::Completed(completed) => {
                         FactorRequest::Caller(FactorCaller::Completed(completed))
                     }
@@ -1495,7 +1528,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<OpaqueLoginFinishRequest>,
     ) -> Result<Response<OpaqueLoginFinishResponse>, Status> {
         // Refused before the attempt is consumed.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
@@ -1826,7 +1861,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<WebAuthnAuthenticationFinishRequest>,
     ) -> Result<Response<WebAuthnAuthenticationFinishResponse>, Status> {
         // Refused before the ceremony is consumed.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
@@ -2048,7 +2085,9 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<VerifyMagicLinkResponse>, Status> {
         let magic_link = self.require_magic_links()?;
         // Refused before the link is consumed.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
@@ -2234,7 +2273,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<LegacyMigrateFinishRequest>,
     ) -> Result<Response<LegacyMigrateFinishResponse>, Status> {
         // Refused before the migration is consumed.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
@@ -2451,7 +2492,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<VerifyOtpRequest>,
     ) -> Result<Response<VerifyOtpResponse>, Status> {
         // Refused before the code is spent.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
@@ -2907,7 +2950,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<CompletePasswordResetRequest>,
     ) -> Result<Response<CompletePasswordResetResponse>, Status> {
         // Refused before the reset is consumed.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;

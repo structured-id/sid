@@ -1086,6 +1086,154 @@ async fn completion_is_judged_by_the_policy_in_force() {
     assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
 }
 
+/// A host's admission of the local sign-in on one page origin, which the
+/// test withdraws.
+struct AdmittedAt {
+    origin: &'static str,
+    admitted: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl sid_authn::login_policy::LocalSignInAdmission for AdmittedAt {
+    async fn admits(
+        &self,
+        _issuer: &sid_core::models::OidcIssuer,
+        page: &url::Origin,
+    ) -> Result<bool, LoginPolicyUnavailable> {
+        Ok(self.admitted.load(std::sync::atomic::Ordering::SeqCst)
+            && page.ascii_serialization() == self.origin)
+    }
+}
+
+/// [`services`] whose host admits the local sign-in as `admission` decides.
+async fn admitting_services(
+    seed: &[u8],
+    admission: Arc<AdmittedAt>,
+) -> (TestServices, Arc<HostPolicy>, ProfileId) {
+    let policy = Arc::new(HostPolicy(Mutex::new(Some(requiring(&[])))));
+    let svc =
+        TestServices::with_login_policy_admitting(MockStorage::new(), policy.clone(), admission);
+    register(&svc, &svc, PRINCIPAL, PASSWORD).await;
+    let profile = svc
+        .storage
+        .get_profile_by_email(PRINCIPAL)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let credential = Credential::new(
+        profile,
+        CredentialType::Totp,
+        CredentialData::new(common::sealed_totp_seed(profile, seed).await),
+        None,
+    );
+    svc.storage
+        .create_credential(&credential, AuditEntry::system("test", "totp").into())
+        .await
+        .unwrap();
+    policy.set(Some(requiring(&["otp"])));
+    (svc, policy, profile)
+}
+
+/// The site's delegated login host, admitted by its host but not the
+/// configured sign-in page.
+const DELEGATED_ORIGIN: &str = "https://login.acme.example";
+
+/// `request` addressed to the test issuer by its route, as a site's page
+/// sends it, from `origin`.
+fn addressed<T>(svc: &TestServices, mut request: Request<T>, origin: &str) -> Request<T> {
+    request
+        .metadata_mut()
+        .insert("origin", origin.parse().unwrap());
+    request
+        .extensions_mut()
+        .insert(sid_authn::issuer::AddressedIssuer(svc.issuer.clone()));
+    request
+}
+
+/// A page on an origin the host admits for the local sign-in completes what
+/// it is offered there: the password finish and its second factor, with its
+/// cookie and CSRF token, as from the configured sign-in page. Bug
+/// prevented: the context offering the local branch on a delegated login
+/// host while every ceremony finish from it was refused as no sign-in page.
+#[tokio::test]
+async fn an_admitted_page_completes_its_local_sign_in() {
+    let seed = sid_authn::generate_secret();
+    let admission = Arc::new(AdmittedAt {
+        origin: DELEGATED_ORIGIN,
+        admitted: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (svc, _policy, _profile) = admitting_services(&seed, admission).await;
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let first = svc
+        .auth
+        .opaque_login_finish(addressed(&svc, Request::new(finish), DELEGATED_ORIGIN))
+        .await
+        .expect("the admitted page finishes the password");
+    let pending_cookie = cookie_of(&first);
+    let csrf = first
+        .into_inner()
+        .browser_csrf
+        .expect("the CSRF token of the continuation");
+    let verify = browser_verify(
+        sid_authn::generate_current_totp(&seed),
+        &pending_cookie,
+        Some(&csrf),
+    );
+    let completed = svc
+        .auth
+        .verify_totp(addressed(&svc, verify, DELEGATED_ORIGIN))
+        .await
+        .expect("the admitted page completes the sign-in");
+    assert_ne!(cookie_of(&completed), pending_cookie);
+}
+
+/// A pending local sign-in completes only while its page may still take the
+/// local sign-in: withdrawn after the password, the second factor is
+/// refused as a sign-in refusal and no session is installed. Bug prevented:
+/// a withdrawn delegation stopping only those who had not yet given their
+/// first factor.
+#[tokio::test]
+async fn a_withdrawn_admission_completes_no_pending_local_sign_in() {
+    let seed = sid_authn::generate_secret();
+    let admission = Arc::new(AdmittedAt {
+        origin: SIGN_IN_ORIGIN,
+        admitted: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (svc, _policy, profile) = admitting_services(&seed, admission.clone()).await;
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let first = svc
+        .auth
+        .opaque_login_finish(addressed(&svc, Request::new(finish), SIGN_IN_ORIGIN))
+        .await
+        .expect("pending context");
+    let pending_cookie = cookie_of(&first);
+    let csrf = first
+        .into_inner()
+        .browser_csrf
+        .expect("the CSRF token of the continuation");
+
+    admission
+        .admitted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let verify = browser_verify(
+        sid_authn::generate_current_totp(&seed),
+        &pending_cookie,
+        Some(&csrf),
+    );
+    let refused = svc
+        .auth
+        .verify_totp(addressed(&svc, verify, SIGN_IN_ORIGIN))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused).as_deref(), Some("SIGN_IN_REFUSED"));
+    assert_eq!(
+        svc.mock_storage.sessions_of(profile),
+        1,
+        "still the pending one"
+    );
+}
+
 /// A VerifyTotp from the sign-in page carrying `cookie` and `csrf`.
 fn browser_verify(code: String, cookie: &str, csrf: Option<&str>) -> Request<VerifyTotpRequest> {
     let mut request = Request::new(VerifyTotpRequest { code });
