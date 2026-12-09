@@ -80,6 +80,11 @@ impl AccountPages {
         self.page(SIGN_IN_PATH)
     }
 
+    /// The URL the pages are served at.
+    pub fn url(&self) -> &url::Url {
+        &self.account_url
+    }
+
     /// The account UI's page an emailed sign-in link opens, on the same
     /// trusted URL as the sign-in page, never a request's Host.
     pub fn magic_link_page(&self) -> url::Url {

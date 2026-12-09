@@ -859,6 +859,61 @@ fn account_settings_need_the_url_and_the_keys() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Account pages this process serves itself sign in with the installation's
+/// own key. Alone they are the account pages too, and open the emailed links.
+/// Beside the shared sign-in pages a host names (a site reached through its
+/// issuer path on a shared host), the cabinet is apart from them: its
+/// endpoints under its own mount, the pages staying the host's and opening no
+/// emailed link. Bug prevented: a hosted site's cabinet registered with its
+/// callback at the shared origin's root, where the host never sends it, or
+/// replacing the shared sign-in pages its sign-ins use.
+#[test]
+fn served_account_pages_alone_or_apart_from_the_hosts_pages() {
+    let keys = || {
+        sid_core::models::ClientKeySet::from_json(
+            r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"own"}]}"#,
+        )
+        .unwrap()
+    };
+    let own = served_account_settings("https://sid.example.com/account/", keys(), None).unwrap();
+    assert_eq!(
+        own.integration.unwrap().callback(),
+        "https://sid.example.com/auth/callback"
+    );
+    assert_eq!(
+        own.mailed.unwrap().password_reset_page().as_str(),
+        "https://sid.example.com/account/reset/new"
+    );
+
+    let shared = account_settings(
+        Some("https://sid.example.com/account/"),
+        None,
+        None,
+        AccountClient::Apart,
+    )
+    .unwrap();
+    let site = served_account_settings(
+        "https://sid.example.com/i/0123abcd/account/",
+        keys(),
+        Some(&shared),
+    )
+    .unwrap();
+    let integration = site.integration.unwrap();
+    assert_eq!(
+        integration.callback(),
+        "https://sid.example.com/i/0123abcd/account/auth/callback"
+    );
+    assert_eq!(
+        integration.backchannel_logout(),
+        "https://sid.example.com/i/0123abcd/account/auth/backchannel-logout"
+    );
+    assert_eq!(
+        site.pages.unwrap().sign_in_page().as_str(),
+        "https://sid.example.com/account/login"
+    );
+    assert!(site.mailed.is_none());
+}
+
 async fn store() -> sid_storage::sqlite::SqliteBackend {
     sid_storage::sqlite::SqliteBackend::new_in_memory()
         .await

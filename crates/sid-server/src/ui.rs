@@ -559,6 +559,163 @@ pub fn addressed_console(
         .collect()
 }
 
+/// The account application of an installation reached only through its
+/// issuer path on a shared host (a hosted site), served by the site's own
+/// HTTP form under `{issuer path}/account/`: the routes of its pages and of
+/// its adapter's sign-in navigations, and the mount its other calls reach
+/// (the back-channel logout, the page's adapter and account API calls).
+pub struct AddressedAccount {
+    /// The cabinet's `GET` routes: its pages, and the adapter's sign-in start
+    /// and callback, ahead of the console's catch-all.
+    pub routes: Vec<ExtraRoute>,
+    /// The cabinet's mount without its trailing `/`, the prefix of
+    /// [`Self::service`].
+    pub mount: String,
+    /// Its calls under the mount: the adapter's annotated routes and the
+    /// page's gRPC-Web calls, the account API with the session's bearer.
+    pub service: MountFactory,
+}
+
+/// The account application of the installation at `installation` (its
+/// issuer's URL on the shared host), its bundle in `dir`: served under that
+/// URL's path at `account/`, the base its pages read their installation's
+/// path from. Its adapter signs in as the installation's account client with
+/// the installation's own key ([`crate::init::served_account_settings`]
+/// registers its endpoints under the mount) and keeps its sessions in the
+/// installation's store; its cookie is named for the site, since every site
+/// shares the host.
+pub fn addressed_account(
+    c: &CeComponents,
+    dir: PathBuf,
+    installation: &url::Url,
+) -> anyhow::Result<AddressedAccount> {
+    let key = c
+        .account_client_key
+        .clone()
+        .context("the installation provisioned no account client key")?;
+    let site = installation.path().trim_matches('/');
+    let mount = format!("/{site}{ACCOUNT_MOUNT}");
+    let cookie = format!("{ACCOUNT_COOKIE}-{}", site.replace('/', "-"));
+    let own = OwnServices::default();
+    let channel = sid_infra::deadline::in_process(own.clone());
+    let client = RpClient::new(key, c.issuer.clone(), channel.clone())?;
+    let store: Arc<dyn sid_plugin::CeremonyStateStore> = c.storage.clone();
+    let sessions = Arc::new(ApplicationSessions::new(
+        Arc::new(client),
+        Arc::new(IssuerDirectory::new(Arc::new(GrpcIssuerSource::new(
+            channel,
+        )))),
+        Arc::new(BffSessionStore::new(
+            store,
+            SESSION_MAX_AGE,
+            SESSION_IDLE,
+            SIGN_IN_TTL,
+        )),
+        c.revocation_cache.clone(),
+        cookie,
+    ));
+    // The adapter's annotated routes and the page's gRPC-Web calls, as a UI
+    // host serves them on a listener of its own; the account API is the
+    // installation's own services, in process, placed once they exist.
+    let proxy = sid_infra::http::embedded_transcoder(
+        &sid_infra::http::listening_on("127.0.0.1:0"),
+        &sid_ui_host::application_session::FORWARDED_HEADERS,
+        |file| file == sid_ui_host::host::ADAPTER_PROTO,
+    )?
+    .with_grpc_web_translation(true);
+    let calls = proxy.service(HostUpstream::new(sessions, Some(own.clone())))?;
+    let calls = MountedService::new(
+        <_ as tower::ServiceExt<http::Request<tonic::body::Body>>>::map_response(
+            calls,
+            |response: http::Response<_>| response.map(tonic::body::Body::new),
+        ),
+    );
+
+    let (bundle, settings) = UiBundle::live(&dir, &mount, &bundle_config(serde_json::json!({})))?;
+    serve_settings(settings, c.public_settings.subscribe())?;
+    let pages: Arc<dyn ExtraRouteHandler> = Arc::new(AddressedAccountPages {
+        mount: mount.clone(),
+        bundle: sid_ui_host::router(bundle),
+        calls: calls.clone(),
+    });
+    let bare = mount.trim_end_matches('/').to_owned();
+    let routes = [bare.clone(), mount.clone(), format!("{mount}{{*path}}")]
+        .into_iter()
+        .map(|path| ExtraRoute::new(http::Method::GET, &path, pages.clone()))
+        .collect();
+    Ok(AddressedAccount {
+        routes,
+        mount: bare,
+        service: Box::new(move |routes| {
+            own.place(routes);
+            calls
+        }),
+    })
+}
+
+/// The pages of an addressed account application, and its adapter's sign-in
+/// navigations under the same mount, answered by its calls with the mount
+/// removed, as a UI host on a listener of its own receives them.
+struct AddressedAccountPages {
+    mount: String,
+    bundle: axum::Router,
+    calls: MountedService,
+}
+
+#[async_trait::async_trait]
+impl ExtraRouteHandler for AddressedAccountPages {
+    async fn handle(&self, request: RouteRequest) -> RouteResponse {
+        let Some(navigation) = request
+            .uri
+            .path()
+            .strip_prefix(&self.mount)
+            .filter(|rest| rest.starts_with("auth/"))
+            .map(|rest| format!("/{rest}"))
+        else {
+            return serve_router(&self.bundle, request).await;
+        };
+        let query = request
+            .uri
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let Ok(uri) = http::Uri::try_from(format!("{navigation}{query}")) else {
+            return RouteResponse::new(http::StatusCode::BAD_REQUEST, "");
+        };
+        let mut forwarded = http::Request::new(tonic::body::Body::new(http_body_util::Full::new(
+            request.body,
+        )));
+        *forwarded.method_mut() = request.method;
+        *forwarded.uri_mut() = uri;
+        *forwarded.headers_mut() = request.headers;
+        serve_service(self.calls.clone(), forwarded).await
+    }
+}
+
+/// `request` answered by `service`, read whole: the adapter's navigations
+/// answer with a redirect and no body worth streaming.
+async fn serve_service(
+    service: MountedService,
+    request: http::Request<tonic::body::Body>,
+) -> RouteResponse {
+    use http_body_util::BodyExt as _;
+    let answer = match service.oneshot(request).await {
+        Ok(answer) => answer,
+        Err(never) => match never {},
+    };
+    let (parts, body) = answer.into_parts();
+    let body = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read an adapter answer");
+            return RouteResponse::new(http::StatusCode::INTERNAL_SERVER_ERROR, "");
+        }
+    };
+    let mut response = RouteResponse::new(parts.status, body);
+    response.headers = parts.headers;
+    response
+}
+
 /// The console bundle's directory (`admin` under `SID_UI_DIR` or the
 /// delivery's own UI directory), once its entry page can be served: a
 /// composition serving the console does not start without it.
@@ -566,6 +723,17 @@ pub fn console_bundle() -> anyhow::Result<PathBuf> {
     let dir = bundle_dir(crate::init::env_setting("SID_UI_DIR")?).join("admin");
     UiBundle::new(&dir, "/admin/", &bundle_config(serde_json::json!({})))
         .with_context(|| format!("the administration console in {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The directory of the account application a host serves under its sites'
+/// issuer paths (`profile` under `SID_UI_DIR` or the delivery's own UI
+/// directory), once its entry page can be served: a composition serving it
+/// does not start without it.
+pub fn profile_bundle() -> anyhow::Result<PathBuf> {
+    let dir = bundle_dir(crate::init::env_setting("SID_UI_DIR")?).join("profile");
+    UiBundle::new(&dir, ACCOUNT_MOUNT, &bundle_config(serde_json::json!({})))
+        .with_context(|| format!("the account application in {}", dir.display()))?;
     Ok(dir)
 }
 
