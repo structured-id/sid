@@ -489,10 +489,6 @@ pub struct AuthServiceImpl {
     /// Where the installation's settings place its console now: a sign-in
     /// page's continuation may be one of its pages, for a direct sign-in.
     console: Option<Arc<sid::web_settings::WebSettingsAdmin>>,
-    /// The issuer's sign-in page as its host composed it, bound once the
-    /// host replaced the default one: it says whether its flow offers the
-    /// federated entry beside the local sign-in. Unbound, it does not.
-    sign_in_page: std::sync::OnceLock<Arc<dyn crate::grpc::oidc_provider_service::SignInPage>>,
     /// Browser authorization requests kept while the user signs in, by
     /// reference, shared by every replica.
     authorizations: sid::oauth::authorization::Authorizations,
@@ -652,17 +648,7 @@ impl AuthServiceImpl {
             local_admission: None,
             entry_connections: None,
             console: None,
-            sign_in_page: std::sync::OnceLock::new(),
             cascade,
-        }
-    }
-
-    /// Offer the branches of the sign-in page `page` its host composed:
-    /// whether its flow presents the federated entry beside the local
-    /// sign-in. The first binding stands; an installation has one page.
-    pub fn bind_sign_in_page(&self, page: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>) {
-        if self.sign_in_page.set(page).is_err() {
-            tracing::error!("the sign-in page was bound twice; the first binding stands");
         }
     }
 

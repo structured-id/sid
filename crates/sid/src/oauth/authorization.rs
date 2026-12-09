@@ -1009,7 +1009,7 @@ impl Authorizations {
         authorization_request: &str,
         addressed: Option<&AddressedIssuer>,
         browser: Option<BrowserProbe<'_>>,
-    ) -> Result<(SignInContext, OidcIssuer), AuthorizationError> {
+    ) -> Result<ReadContext, AuthorizationError> {
         let named = named(oauth, authorization_request).await?;
         let (client, issuer, kept) = match named.request_uri.strip_prefix(OPERATION_URI_PREFIX) {
             Some(operation) => {
@@ -1038,13 +1038,18 @@ impl Authorizations {
         // With the issuer the request was checked at: the branches depend on
         // the page asking and the host serving it, so the server that answers
         // the page names them for that issuer.
+        let federation_button = client.show_federation_button;
         let context = SignInContext {
             issuer: issuer.canonical_url.clone(),
             client_name: client.client_name,
             step_up,
             admitted_branches: Vec::new(),
         };
-        Ok((context, issuer))
+        Ok(ReadContext {
+            context,
+            issuer,
+            federation_button,
+        })
     }
 
     /// What the kept request `authorization_request` continues asks of the
@@ -1111,6 +1116,17 @@ impl Authorizations {
         }
         Ok((reference.to_owned(), kept, client, issuer))
     }
+}
+
+/// A kept request's sign-in context as its issuer read it.
+pub struct ReadContext {
+    /// The context, its branches still to be named for the page.
+    pub context: SignInContext,
+    /// The issuer the request was checked at.
+    pub issuer: OidcIssuer,
+    /// Whether the requesting client's entry presents the federated entry as
+    /// its own way in beside the local sign-in, as its registration sets.
+    pub federation_button: bool,
 }
 
 /// The sign-in page's live browser session at an issuer, with what judges

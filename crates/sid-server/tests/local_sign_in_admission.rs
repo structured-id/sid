@@ -183,41 +183,14 @@ async fn a_console_page_reads_its_direct_sign_in_context() {
     }
 }
 
-/// A sign-in page whose flow does or does not present the federated entry
-/// beside the local sign-in.
-struct PageFlow {
-    federation_beside_local: bool,
-}
-
-#[tonic::async_trait]
-impl sid_server::grpc::oidc_provider_service::SignInPage for PageFlow {
-    async fn sign_in_page(
-        &self,
-        _sign_in: sid_server::grpc::oidc_provider_service::SignInChoice,
-    ) -> Result<Option<url::Url>, tonic::Status> {
-        Ok(None)
-    }
-
-    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
-        Ok(None)
-    }
-
-    async fn federation_beside_local(&self) -> Result<bool, tonic::Status> {
-        Ok(self.federation_beside_local)
-    }
-}
-
-/// With the issuer's provisioned federated entry live, a page that takes the
-/// local sign-in is offered the federated entry beside it only where its
-/// entry's flow presents it there (an installation on its own surface); a
-/// direct form, such as the platform's operator sign-in, stays the local
-/// form alone; a page without the local sign-in, such as a hosted Community
-/// site's on the shared host, has the federated entry as its one way in.
-/// Bugs prevented: the platform's "continue with your StructuredID account"
-/// button reappearing because a connection is live, and a hosted site's page
-/// offering nothing at all.
+/// With the issuer's provisioned federated entry live, the console's direct
+/// sign-in, whose own flow starts at the federated entry, is offered it
+/// beside the local sign-in where the page takes that, and as its one way in
+/// where it does not, such as a hosted Community site's page on the shared
+/// host. Bug prevented: a console page offering nothing at all, or losing
+/// its federated entry once a delegated host admits the local sign-in.
 #[tokio::test]
-async fn the_federated_entry_is_beside_the_local_sign_in_only_where_presented() {
+async fn the_consoles_direct_sign_in_offers_its_federated_entry() {
     use sid_proto::sid::v1::SignInBranch;
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn sid_plugin::StorageBackend> = Arc::new(
@@ -268,41 +241,28 @@ async fn the_federated_entry_is_beside_the_local_sign_in_only_where_presented() 
         )
         .await
         .unwrap();
-    let auth = |federation_beside_local: bool| {
-        let auth = common::auth_service_with_console(
-            storage.clone(),
-            Arc::new(common::LocalSignInAt(DELEGATED)),
-            common::test_web_settings(storage.clone()),
-            Some(connections.clone()),
-        );
-        auth.bind_sign_in_page(Arc::new(PageFlow {
-            federation_beside_local,
-        }));
-        auth
-    };
+    let auth = common::auth_service_with_console(
+        storage.clone(),
+        Arc::new(common::LocalSignInAt(DELEGATED)),
+        common::test_web_settings(storage.clone()),
+        Some(connections),
+    );
     let console = "https://sid.example.com/admin/users";
-    let branches = async |federation_beside_local: bool, origin: &str| {
-        context_of(&auth(federation_beside_local), &issuer, console, origin)
+    let branches = async |origin: &str| {
+        context_of(&auth, &issuer, console, origin)
             .await
             .unwrap()
             .admitted_branches
     };
 
     assert_eq!(
-        branches(false, DELEGATED).await,
-        [SignInBranch::Local as i32],
-        "a direct form stays the local form alone"
+        branches(DELEGATED).await,
+        [SignInBranch::Local as i32, SignInBranch::Federation as i32],
+        "the delegated host's page offers both"
     );
     assert_eq!(
-        branches(true, DELEGATED).await,
-        [SignInBranch::Local as i32, SignInBranch::Federation as i32],
-        "an own surface presents the federated entry beside it"
+        branches(SHARED).await,
+        [SignInBranch::Federation as i32],
+        "the shared host's page enters through the federated entry"
     );
-    for federation_beside_local in [false, true] {
-        assert_eq!(
-            branches(federation_beside_local, SHARED).await,
-            [SignInBranch::Federation as i32],
-            "the shared host's page enters through the federated entry"
-        );
-    }
 }

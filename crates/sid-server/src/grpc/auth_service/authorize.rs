@@ -248,33 +248,41 @@ impl AuthServiceImpl {
                 "not a sign-in this issuer is waiting to complete",
             )
         };
-        let (mut context, issuer) =
-            if sid::oauth::authorization::is_authorization_request(continuation) {
-                let browser = session.map(|session| sid::oauth::authorization::BrowserProbe {
-                    sign_in: &self.sign_ins,
-                    factors: &self.second_factors,
-                    session,
-                });
-                self.authorizations
-                    .sign_in_context(&self.oauth, continuation, addressed, browser)
-                    .await
-                    .map_err(|e| match e {
-                        AuthorizationError::NotWaiting => not_waiting(),
-                        e => authorization_refusal(e),
-                    })?
-            } else {
-                if !self.console_page(continuation).await? {
-                    return Err(not_waiting());
-                }
-                let issuer = self.ceremony_issuer(addressed).await?;
-                let context = SignInContext {
+        let sid::oauth::authorization::ReadContext {
+            mut context,
+            issuer,
+            federation_button,
+        } = if sid::oauth::authorization::is_authorization_request(continuation) {
+            let browser = session.map(|session| sid::oauth::authorization::BrowserProbe {
+                sign_in: &self.sign_ins,
+                factors: &self.second_factors,
+                session,
+            });
+            self.authorizations
+                .sign_in_context(&self.oauth, continuation, addressed, browser)
+                .await
+                .map_err(|e| match e {
+                    AuthorizationError::NotWaiting => not_waiting(),
+                    e => authorization_refusal(e),
+                })?
+        } else {
+            if !self.console_page(continuation).await? {
+                return Err(not_waiting());
+            }
+            let issuer = self.ceremony_issuer(addressed).await?;
+            sid::oauth::authorization::ReadContext {
+                context: SignInContext {
                     issuer: issuer.canonical_url.clone(),
                     ..SignInContext::default()
-                };
-                (context, issuer)
-            };
+                },
+                issuer,
+                // The console's own flow starts at the federated entry; a
+                // page that also takes the local sign-in offers both.
+                federation_button: true,
+            }
+        };
         context.admitted_branches = self
-            .admitted_branches(metadata, &issuer)
+            .admitted_branches(metadata, &issuer, federation_button)
             .await?
             .into_iter()
             .map(|branch| branch as i32)
@@ -316,12 +324,16 @@ impl AuthServiceImpl {
 
     /// The sign-in branches `issuer` admits for the page that sent `metadata`:
     /// its local sign-in where [`Self::local_branch_admitted`] says so, and its
-    /// federated entry while its provisioned connection is live, beside the
-    /// local sign-in only where the page's flow presents it there.
+    /// federated entry while its provisioned connection is live. Beside the
+    /// local sign-in the federated entry is offered only where the entry's
+    /// own configuration presents it (`federation_button`); otherwise the
+    /// connections are not even read, so a direct local form never depends on
+    /// them.
     pub(crate) async fn admitted_branches(
         &self,
         metadata: &MetadataMap,
         issuer: &OidcIssuer,
+        federation_button: bool,
     ) -> Result<Vec<sid_proto::sid::v1::authn::SignInBranch>, Status> {
         use sid_proto::sid::v1::authn::SignInBranch;
         let mut branches = Vec::new();
@@ -329,20 +341,10 @@ impl AuthServiceImpl {
         if local {
             branches.push(SignInBranch::Local);
         }
-        if self.federation_live(issuer).await? && (!local || self.federation_beside_local().await?)
-        {
+        if (!local || federation_button) && self.federation_live(issuer).await? {
             branches.push(SignInBranch::Federation);
         }
         Ok(branches)
-    }
-
-    /// Whether the bound sign-in page's flow presents the federated entry
-    /// beside the local sign-in; never without a bound page.
-    async fn federation_beside_local(&self) -> Result<bool, Status> {
-        match self.sign_in_page.get() {
-            Some(page) => page.federation_beside_local().await,
-            None => Ok(false),
-        }
     }
 
     /// Whether the page that sent `metadata` may take `issuer`'s local
