@@ -153,6 +153,19 @@ async fn the_provisioning_host_enrolls_the_site() {
     );
 }
 
+// A certificate the provisioning host holds is audited with that host as its
+// actor and the site's enrollment as its resource. Bug prevented: the host's
+// name recorded as the resource under a generic system actor, so the audit
+// neither named who held the certificate nor what was changed.
+#[test]
+fn the_provisioning_host_is_the_audited_actor() {
+    let audit = provisioned_audit("tenant-runtime");
+    assert_eq!(audit.actor_id, "tenant-runtime");
+    assert_eq!(audit.actor_type, sid_core::models::ActorType::Machine);
+    assert_eq!(audit.action, "federation_site.hold_enrollment");
+    assert_eq!(audit.resource, "site_enrollment");
+}
+
 // Only this site's own enrollment is held: a certificate for another key,
 // for another organization, listing an address this installation does not
 // serve, or one no held platform authority issued is refused and nothing is

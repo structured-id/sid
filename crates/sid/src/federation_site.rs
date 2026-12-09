@@ -262,12 +262,8 @@ impl FederationSite {
         certificate: Vec<u8>,
         chain: Vec<Vec<u8>>,
     ) -> Result<Participant, FederationSiteError> {
-        self.hold_as(
-            || AuditEntry::system("federation_site.hold_enrollment", actor),
-            certificate,
-            chain,
-        )
-        .await
+        self.hold_as(|| provisioned_audit(actor), certificate, chain)
+            .await
     }
 
     async fn hold_as(
@@ -400,6 +396,12 @@ impl FederationSite {
             Ok::<_, FederationSiteError>(key.sign(input))
         })
     }
+}
+
+/// The audit of a certificate the provisioning host `actor` holds for the
+/// site.
+fn provisioned_audit(actor: &str) -> AuditEntry {
+    AuditEntry::machine(actor, "federation_site.hold_enrollment", "site_enrollment")
 }
 
 /// Delivers the site's statements to the platform its build names, as the
