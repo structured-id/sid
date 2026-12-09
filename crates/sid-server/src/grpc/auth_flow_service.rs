@@ -22,14 +22,24 @@ use sid_proto::sid::v1::ids::AuthorizationOperationId as WireOperationId;
 use tonic::{Request, Response, Status};
 
 use super::auth_service::AuthServiceImpl;
+use super::oidc_provider_service::SignInPage;
 
 pub struct AuthFlowServiceImpl {
     auth: Arc<AuthServiceImpl>,
+    /// Where the authorization endpoint sends a review: the consent page
+    /// that calls this interaction.
+    pages: Arc<dyn SignInPage>,
 }
 
 impl AuthFlowServiceImpl {
-    pub fn new(auth: Arc<AuthServiceImpl>) -> Self {
-        Self { auth }
+    pub fn new(auth: Arc<AuthServiceImpl>, pages: Arc<dyn SignInPage>) -> Self {
+        Self { auth, pages }
+    }
+
+    /// The origin of the consent page the authorization endpoint sends a
+    /// review to now, if it has one.
+    async fn consent_page(&self) -> Result<Option<url::Origin>, Status> {
+        Ok(self.pages.consent_page().await?.map(|page| page.origin()))
     }
 }
 
@@ -165,9 +175,15 @@ impl AuthFlowService for AuthFlowServiceImpl {
         request: Request<GetConsentRequest>,
     ) -> Result<Response<ConsentDetails>, Status> {
         let operation = operation_of(request.get_ref().operation_id.as_ref())?;
+        let page = self.consent_page().await?;
         let review = self
             .auth
-            .review_consent(request.metadata(), request.extensions().get(), operation)
+            .review_consent(
+                request.metadata(),
+                request.extensions().get(),
+                page.as_ref(),
+                operation,
+            )
             .await?;
         no_store(details(review))
     }
@@ -183,9 +199,15 @@ impl AuthFlowService for AuthFlowServiceImpl {
             csrf: message.csrf_token.clone(),
             decision: submitted(message)?,
         };
+        let page = self.consent_page().await?;
         let view = self
             .auth
-            .submit_consent(request.metadata(), request.extensions().get(), submission)
+            .submit_consent(
+                request.metadata(),
+                request.extensions().get(),
+                page.as_ref(),
+                submission,
+            )
             .await?;
         no_store(state(view))
     }
@@ -195,9 +217,15 @@ impl AuthFlowService for AuthFlowServiceImpl {
         request: Request<GetFlowStateRequest>,
     ) -> Result<Response<FlowState>, Status> {
         let operation = operation_of(request.get_ref().operation_id.as_ref())?;
+        let page = self.consent_page().await?;
         let view = self
             .auth
-            .flow_state(request.metadata(), request.extensions().get(), operation)
+            .flow_state(
+                request.metadata(),
+                request.extensions().get(),
+                page.as_ref(),
+                operation,
+            )
             .await?;
         no_store(state(view))
     }

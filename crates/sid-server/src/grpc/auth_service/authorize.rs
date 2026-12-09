@@ -129,25 +129,42 @@ impl AuthServiceImpl {
     }
 
     /// The browser IdP session of a consent interaction call: from this
-    /// authority's sign-in page, by its exact Origin (a missing, `null` or
-    /// foreign Origin is refused), then by its session cookie
-    /// (authz/consent-flow.md, narrow interaction API authority). Alongside,
-    /// the issuer the call was addressed to: the one its route named, or the
-    /// root-addressed base issuer.
+    /// authority's sign-in page or from `consent_page`, the page its
+    /// authorization endpoint sends a review to (a hosted site's, on its
+    /// platform's shared host, where the site serves no sign-in page), by one
+    /// exact Origin (RFC 6454 §7; a missing, `null`, repeated or foreign
+    /// Origin is refused), then by its session cookie (authz/consent-flow.md,
+    /// narrow interaction API authority). Alongside, the issuer the call was
+    /// addressed to: the one its route named, or the root-addressed base
+    /// issuer.
     pub(crate) async fn consent_caller(
         &self,
         metadata: &MetadataMap,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+        consent_page: Option<&url::Origin>,
     ) -> Result<(Option<sid_core::models::Session>, OidcIssuer), Status> {
-        if !matches!(
-            self.ceremony_client(metadata)?,
-            sid_authn::sign_in_delivery::CeremonyClient::Browser
-        ) {
-            return Err(ApiError::new(
+        let not_the_page = || -> Status {
+            ApiError::new(
                 ErrorReason::InsufficientPermissions,
                 "the consent interaction is called by this authority's sign-in page",
             )
-            .into());
+            .into()
+        };
+        match self.ceremony_client(metadata) {
+            Ok(sid_authn::sign_in_delivery::CeremonyClient::Browser) => {}
+            Ok(sid_authn::sign_in_delivery::CeremonyClient::Native) => return Err(not_the_page()),
+            Err(not_sign_in_page) => {
+                let mut origins = metadata.get_all("origin").iter();
+                let from_consent_page = match (origins.next(), origins.next(), consent_page) {
+                    (Some(origin), None, Some(page)) => origin
+                        .to_str()
+                        .is_ok_and(|origin| sid_authn::browser_session::origin_is(origin, page)),
+                    _ => false,
+                };
+                if !from_consent_page {
+                    return Err(not_sign_in_page);
+                }
+            }
         }
         let issuer = match addressed {
             Some(addressed) => addressed.0.clone(),
@@ -166,9 +183,12 @@ impl AuthServiceImpl {
         &self,
         metadata: &MetadataMap,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+        consent_page: Option<&url::Origin>,
         operation: sid_core::models::AuthorizationOperationId,
     ) -> Result<sid::oauth::consent::ConsentReview, Status> {
-        let (session, issuer) = self.consent_caller(metadata, addressed).await?;
+        let (session, issuer) = self
+            .consent_caller(metadata, addressed, consent_page)
+            .await?;
         self.oauth
             .review_consent(
                 &self.sign_ins,
@@ -186,9 +206,12 @@ impl AuthServiceImpl {
         &self,
         metadata: &MetadataMap,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+        consent_page: Option<&url::Origin>,
         submission: sid::oauth::consent::Submission,
     ) -> Result<sid::oauth::consent::FlowView, Status> {
-        let (session, issuer) = self.consent_caller(metadata, addressed).await?;
+        let (session, issuer) = self
+            .consent_caller(metadata, addressed, consent_page)
+            .await?;
         self.oauth
             .submit_consent(
                 &self.sign_ins,
@@ -206,9 +229,12 @@ impl AuthServiceImpl {
         &self,
         metadata: &MetadataMap,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+        consent_page: Option<&url::Origin>,
         operation: sid_core::models::AuthorizationOperationId,
     ) -> Result<sid::oauth::consent::FlowView, Status> {
-        let (session, issuer) = self.consent_caller(metadata, addressed).await?;
+        let (session, issuer) = self
+            .consent_caller(metadata, addressed, consent_page)
+            .await?;
         self.oauth
             .flow_state(&self.sign_ins, &issuer, session.as_ref(), operation)
             .await

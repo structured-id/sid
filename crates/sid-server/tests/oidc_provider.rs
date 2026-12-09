@@ -2470,7 +2470,16 @@ async fn a_continuation_is_the_reviewing_sessions_and_needs_current_consent() {
 
 /// The consent interaction service of `browser`'s installation.
 fn consent_service(browser: &Browser) -> sid_server::grpc::auth_flow_service::AuthFlowServiceImpl {
-    sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(browser.user.svc.auth.clone())
+    sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(
+        browser.user.svc.auth.clone(),
+        login_pages(),
+    )
+}
+
+/// The pages of an installation signing in at [`LOGIN_URL`], its consent
+/// page beside it.
+fn login_pages() -> Arc<dyn SignInPage> {
+    Arc::new(Some(url::Url::parse(LOGIN_URL).unwrap()))
 }
 
 /// `message` as the sign-in page sends it: its Origin, the browser's IdP
@@ -2924,7 +2933,10 @@ async fn the_consent_http_binding_answers_as_the_generated_client() {
             Some(LOGIN_URL),
         )))
         .add_service(AuthFlowServiceServer::new(
-            sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(user.svc.auth.clone()),
+            sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(
+                user.svc.auth.clone(),
+                login_pages(),
+            ),
         )),
         user.svc.issuers.clone(),
     )
@@ -5231,7 +5243,10 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
             .insert(sid_authn::issuer::AddressedIssuer(issuer.clone()));
         request
     }
-    let service = sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(b.auth.clone());
+    let service = sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(
+        b.auth.clone(),
+        login_pages(),
+    );
     let review = service
         .get_consent(on(
             GetConsentRequest {
@@ -5272,6 +5287,155 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
         .count();
     assert_eq!(codes, 1, "{answers:?}");
     assert!(answers.iter().any(|r| r.status() == 400), "{answers:?}");
+}
+
+/// The consent page of a hosted site on its platform's shared host: the site
+/// serves no sign-in page of its own, its users sign in through federation.
+const SHARED_CONSENT: &str = "https://shared.sid.example.com/account/consent";
+const SHARED_ORIGIN: &str = "https://shared.sid.example.com";
+
+/// A hosted site's pages: sign-in through its federation entry, the review on
+/// the shared host's consent page.
+struct HostedSitePages;
+
+#[tonic::async_trait]
+impl SignInPage for HostedSitePages {
+    async fn sign_in_page(&self, _: SignInChoice) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(Some(url::Url::parse(AUTHORITY_ENTRY).unwrap()))
+    }
+
+    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(Some(url::Url::parse(SHARED_CONSENT).unwrap()))
+    }
+}
+
+/// A hosted site without a sign-in page of its own sends the review to the
+/// shared host's consent page, and that page reviews and decides it: a
+/// denial completes as `access_denied` at the client's redirect URI. Another
+/// origin calling the consent interaction is refused.
+/// Bug prevented: a hosted site's consent page refused at every step ("the
+/// consent interaction is called by this authority's sign-in page"), so its
+/// applications could neither be granted nor denied.
+#[tokio::test]
+async fn a_hosted_sites_consent_page_decides_its_review() {
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
+    use sid_proto::sid::v1::authn::{
+        AuthorizationStep, ConsentDecision, GetConsentRequest, SubmitConsentRequest,
+    };
+    let svc = TestServices::without_sign_in_page(MockStorage::new());
+    let client = common::test_client();
+    common::store_client(&*svc.storage, &client).await.unwrap();
+    common::open_userinfo_to_clients(&svc).await;
+    let profile = sid_core::models::Profile::new(Some("hosted"));
+    svc.storage
+        .create_profile(
+            &profile,
+            sid_core::models::AuditEntry::system("test", "profile").into(),
+        )
+        .await
+        .unwrap();
+    let secret = sid_authn::browser_session::BrowserSecret::generate();
+    let mut session = sid_core::models::Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    session.browser_secret_hash = Some(secret.hash());
+    session.browser_csrf = Some(sid_authn::browser_session::BrowserCsrf::generate());
+    svc.storage
+        .create_session(
+            &session,
+            sid_core::models::AuditEntry::system("test", "session").into(),
+        )
+        .await
+        .unwrap();
+    let cookie = cookie_of(&secret);
+    let pages: Arc<dyn SignInPage> = Arc::new(HostedSitePages);
+
+    let base = over_http(provider_asking(&svc, pages.clone())).await;
+    let authorize = format!("{base}/i/{}/oauth2/authorize", svc.issuer.handle);
+    let got = no_redirects()
+        .get(with_query(&authorize, &authorize_query(REDIRECT_URI)))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let query = redirect_query(&got, &format!("{SHARED_CONSENT}?"));
+    let operation = sid_core::models::AuthorizationOperationId::parse(&query["operation"]).unwrap();
+
+    /// `message` from the page at `origin` with `cookie`, addressed to
+    /// `issuer`.
+    fn on<T>(
+        origin: &str,
+        message: T,
+        cookie: &str,
+        issuer: &sid_core::models::OidcIssuer,
+    ) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request
+            .metadata_mut()
+            .insert("origin", origin.parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        request
+            .extensions_mut()
+            .insert(sid_authn::issuer::AddressedIssuer(issuer.clone()));
+        request
+    }
+    let service =
+        sid_server::grpc::auth_flow_service::AuthFlowServiceImpl::new(svc.auth.clone(), pages);
+    let review_request = || GetConsentRequest {
+        operation_id: Some(operation.into()),
+    };
+
+    let foreign = service
+        .get_consent(on(
+            "https://elsewhere.example.com",
+            review_request(),
+            &cookie,
+            &svc.issuer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code(), Code::PermissionDenied, "{foreign:?}");
+
+    let review = service
+        .get_consent(on(SHARED_ORIGIN, review_request(), &cookie, &svc.issuer))
+        .await
+        .unwrap()
+        .into_inner();
+    let state = service
+        .submit_consent(on(
+            SHARED_ORIGIN,
+            SubmitConsentRequest {
+                operation_id: Some(operation.into()),
+                revision: review.revision,
+                csrf_token: review.csrf_token,
+                decision: ConsentDecision::Deny as i32,
+                choices: vec![],
+            },
+            &cookie,
+            &svc.issuer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(state.step, AuthorizationStep::Denied as i32);
+    let continuation = state.continuation_uri.expect("the denial continues");
+    let continued = continuation.replacen(
+        &format!("{}/oauth2/authorize", svc.issuer.canonical_url),
+        &authorize,
+        1,
+    );
+    let answer = no_redirects()
+        .get(&continued)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let query = redirect_query(&answer, REDIRECT_URI);
+    assert_eq!(query["error"], "access_denied", "{query:?}");
 }
 
 impl Browser {

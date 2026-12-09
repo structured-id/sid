@@ -221,7 +221,10 @@ impl CeServices {
             .await
             .add(
                 sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowServiceServer::new(
-                    crate::grpc::auth_flow_service::AuthFlowServiceImpl::new(c.auth_svc.clone()),
+                    crate::grpc::auth_flow_service::AuthFlowServiceImpl::new(
+                        c.auth_svc.clone(),
+                        c.sign_in_page.clone(),
+                    ),
                 ),
             )
             .await
