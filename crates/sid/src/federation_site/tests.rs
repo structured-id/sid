@@ -106,6 +106,53 @@ async fn a_site_is_enrolled_with_the_key_it_asked_for() {
     );
 }
 
+// The host that provisions the installation enrolls its site without an
+// administrator: its request answers the same key and mounts, holding the
+// certificate checks it as an administrator's hold does and owes the
+// platform the site's statements, and a repeat changes nothing. Bug
+// prevented: a hosted site that could never take part in federation because
+// only an administrator could ask for and hold its certificate.
+#[tokio::test]
+async fn the_provisioning_host_enrolls_the_site() {
+    let i = installed().await;
+    let request = i.site.provisioned_request().await.unwrap();
+    assert_eq!(request, i.site.enrollment_request(&i.admin).await.unwrap());
+
+    let other_key = SiteKey::read(&SiteKey::generate().unwrap())
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let own = i.organization.into_uuid();
+    assert!(matches!(
+        i.site
+            .hold_provisioned(
+                "tenant-runtime",
+                enroll(own, site_id(), &other_key, &[i.mount.as_str()]),
+                vec![],
+            )
+            .await,
+        Err(FederationSiteError::AnotherKey)
+    ));
+    assert_eq!(i.storage.site_enrollment().await.unwrap(), None);
+
+    let certificate = i.certificate(own, &[i.mount.as_str()]).await;
+    let enrolled = i
+        .site
+        .hold_provisioned("tenant-runtime", certificate.clone(), vec![])
+        .await
+        .unwrap();
+    assert_eq!(enrolled.site, site_id());
+    assert_eq!(enrolled.mounts, request.mounts);
+    assert!(i.storage.site_enrollment().await.unwrap().is_some());
+    assert_eq!(
+        i.site
+            .hold_provisioned("tenant-runtime", certificate, vec![])
+            .await
+            .unwrap(),
+        enrolled
+    );
+}
+
 // Only this site's own enrollment is held: a certificate for another key,
 // for another organization, listing an address this installation does not
 // serve, or one no held platform authority issued is refused and nothing is

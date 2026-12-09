@@ -178,6 +178,13 @@ impl FederationSite {
         caller: &Caller,
     ) -> Result<EnrollmentRequest, FederationSiteError> {
         caller.require_admin()?;
+        self.provisioned_request().await
+    }
+
+    /// What the host that provisions this installation takes to the
+    /// platform to enroll its site: the same key and mounts an
+    /// administrator's request answers.
+    pub async fn provisioned_request(&self) -> Result<EnrollmentRequest, FederationSiteError> {
         let public_key = self.key().await?.public_key()?;
         Ok(EnrollmentRequest {
             key_record: key_record(&public_key),
@@ -232,6 +239,43 @@ impl FederationSite {
         chain: Vec<Vec<u8>>,
     ) -> Result<Participant, FederationSiteError> {
         caller.require_admin()?;
+        self.hold_as(
+            || {
+                AuditEntry::admin(
+                    caller.profile_id.to_string(),
+                    "federation_site.hold_enrollment",
+                    "site_enrollment",
+                )
+            },
+            certificate,
+            chain,
+        )
+        .await
+    }
+
+    /// Hold the certificate the platform issued for this site, for the host
+    /// that provisions it (`actor`, its audit name), with the same checks and
+    /// publication as an administrator's [`hold`](Self::hold).
+    pub async fn hold_provisioned(
+        &self,
+        actor: &str,
+        certificate: Vec<u8>,
+        chain: Vec<Vec<u8>>,
+    ) -> Result<Participant, FederationSiteError> {
+        self.hold_as(
+            || AuditEntry::system("federation_site.hold_enrollment", actor),
+            certificate,
+            chain,
+        )
+        .await
+    }
+
+    async fn hold_as(
+        &self,
+        audit_entry: impl Fn() -> AuditEntry,
+        certificate: Vec<u8>,
+        chain: Vec<Vec<u8>>,
+    ) -> Result<Participant, FederationSiteError> {
         let accepted = self.accept(&certificate, &chain, SystemTime::now()).await?;
         let enrollment = SiteEnrollment { certificate, chain };
         for _ in 0..WRITE_ATTEMPTS {
@@ -239,11 +283,7 @@ impl FederationSite {
             if held.as_ref() == Some(&enrollment) {
                 return Ok(accepted.participant);
             }
-            let mut audit = MutationContext::from(AuditEntry::admin(
-                caller.profile_id.to_string(),
-                "federation_site.hold_enrollment",
-                "site_enrollment",
-            ));
+            let mut audit = MutationContext::from(audit_entry());
             // The platform holds statements signed under the certificate it
             // knows; a first or renewed one owes it the current statements.
             audit
