@@ -575,6 +575,10 @@ pub struct CeHost {
     /// contexts it opens and authorizes in the installation's own ceremony
     /// store, under the installation's key manager.
     pub first_factor_enrollments: bool,
+    /// Whether a page may take the installation's local sign-in, decided by
+    /// the host for each page origin (a hosted site's routing owner); none
+    /// admits it on the installation's own sign-in page only.
+    pub local_sign_in: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
 }
 
 /// Whether an installation issues bearer tokens of its own.
@@ -1330,11 +1334,17 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(presentations) => auth_svc.with_own_presentations(presentations),
         None => auth_svc,
     };
+    // Where the installation's pages are placed: the public URL and the
+    // console, as its settings hold them.
+    let web_settings = Arc::new(sid::web_settings::WebSettingsAdmin::new(
+        storage.clone(),
+        &issuer_base,
+    ));
     let auth_svc = if host.first_factor_enrollments {
-        auth_svc.with_first_factor_enrollments(sid::first_factor::FirstFactorEnrollments::new(
-            storage.clone(),
-            key_manager.clone(),
-        ))
+        auth_svc.with_first_factor_enrollments(
+            sid::first_factor::FirstFactorEnrollments::new(storage.clone(), key_manager.clone()),
+            Arc::new(crate::serve::ConsolePage(web_settings.clone())),
+        )
     } else {
         auth_svc
     };
@@ -1388,17 +1398,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some((resets, mail)) => (auth_svc.with_password_resets(resets), Some(mail)),
         None => (auth_svc, None),
     };
-    let auth_svc = Arc::new(auth_svc);
-    // Sign-in through upstream providers completes as the other ceremonies
-    // do: the same sign-in page, cookie, security rules and session policy.
-    let upstream_svc = Arc::new(crate::grpc::upstream_service::UpstreamServiceImpl::new(
-        storage.clone(),
-        key_manager.clone(),
-        tokens.clone(),
-        revocation_cache.clone(),
-        auth_svc.clone(),
-    ));
-
     // Platform sign-in goes through the registration at the platform this
     // build was made for, never another environment's.
     let build_platform =
@@ -1411,6 +1410,27 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             build_platform.as_ref(),
             &sid_infra::platform_ca::PLATFORMS,
         ),
+    ));
+    // A sign-in page is offered an issuer's federated entry while its
+    // provisioned connection is live, and its local sign-in where the host
+    // admits it for the page. A page of the installation's console signs in
+    // there directly and is returned to.
+    let auth_svc = auth_svc
+        .with_entry_connections(entry_connections.clone())
+        .with_console(web_settings.clone());
+    let auth_svc = match host.local_sign_in {
+        Some(admission) => auth_svc.with_local_sign_in_admission(admission),
+        None => auth_svc,
+    };
+    let auth_svc = Arc::new(auth_svc);
+    // Sign-in through upstream providers completes as the other ceremonies
+    // do: the same sign-in page, cookie, security rules and session policy.
+    let upstream_svc = Arc::new(crate::grpc::upstream_service::UpstreamServiceImpl::new(
+        storage.clone(),
+        key_manager.clone(),
+        tokens.clone(),
+        revocation_cache.clone(),
+        auth_svc.clone(),
     ));
 
     let project_svc = Arc::new(ProjectServiceImpl::new(
@@ -1565,10 +1585,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         None => sid::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
     };
 
-    let web_settings = Arc::new(sid::web_settings::WebSettingsAdmin::new(
-        storage.clone(),
-        &issuer_base,
-    ));
     // The site summary: what the host says of its build, else this server's
     // own, and the administrator contact the installation's configuration
     // names, if any.

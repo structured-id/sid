@@ -71,6 +71,24 @@ pub trait LoginPolicySource: Send + Sync {
     ) -> Result<LoginRequirements, LoginPolicyUnavailable>;
 }
 
+/// Whether a host admits an issuer's local sign-in from a page at a given
+/// origin now. A hosted site's routing owner decides it from the site's
+/// activated login domain: a hosted Community signs in locally only on its
+/// delegated host, a hosted EE also on its shared-host entry while that
+/// delegation is active (login-flows §2.4, §3.6). The same answer decides the
+/// branches a sign-in page offers and whether a local ceremony started from
+/// that page may start and complete, so a delegation withdrawn after the page
+/// was shown refuses the ceremony.
+#[async_trait]
+pub trait LocalSignInAdmission: Send + Sync {
+    /// Whether `issuer`'s local sign-in is admitted from a page at `page`.
+    async fn admits(
+        &self,
+        issuer: &sid_core::models::OidcIssuer,
+        page: &url::Origin,
+    ) -> Result<bool, LoginPolicyUnavailable>;
+}
+
 /// A policy that never changes: the same requirements for every application,
 /// with no fence.
 #[derive(Debug, Clone)]

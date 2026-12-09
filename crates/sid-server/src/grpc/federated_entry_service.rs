@@ -604,7 +604,7 @@ fn continuation_at(issuer_url: &str, rd: &str, hosts: &[HostContinuation]) -> Op
 /// another site sharing the host, or a path that merely starts like the
 /// mount, is no page of it. A parsed URL has no dot segments left
 /// (WHATWG URL, path state), so none leads out of the mount.
-fn console_page(console: &url::Url, rd: &url::Url) -> bool {
+pub(crate) fn console_page(console: &url::Url, rd: &url::Url) -> bool {
     let mount = console.path();
     rd.origin() == console.origin()
         && (rd.path().starts_with(mount) || format!("{}/", rd.path()) == mount)

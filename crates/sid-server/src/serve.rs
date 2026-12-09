@@ -65,6 +65,25 @@ pub struct HostServices<'a> {
     )>,
 }
 
+/// The origin of the installation's console, as its settings place it now:
+/// the page that opens the installation Work's enrollment context and sets
+/// its first password there.
+pub(crate) struct ConsolePage(pub(crate) std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
+
+#[async_trait::async_trait]
+impl sid_infra::authn::access::AdmittedOrigins for ConsolePage {
+    async fn admits(&self, origin: &str) -> bool {
+        match self.0.recent().await {
+            Ok(placed) => placed.console_url.origin().ascii_serialization() == origin,
+            // Settings that cannot be read admit no page.
+            Err(e) => {
+                tracing::warn!(error = %e, "web settings unavailable; console page refused");
+                false
+            }
+        }
+    }
+}
+
 /// The origins of the installation's own pages, as its settings place them
 /// now: the public URL's and the console's.
 struct InstallationPages(std::sync::Arc<sid::web_settings::WebSettingsAdmin>);

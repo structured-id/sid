@@ -1009,7 +1009,7 @@ impl Authorizations {
         authorization_request: &str,
         addressed: Option<&AddressedIssuer>,
         browser: Option<BrowserProbe<'_>>,
-    ) -> Result<SignInContext, AuthorizationError> {
+    ) -> Result<ReadContext, AuthorizationError> {
         let named = named(oauth, authorization_request).await?;
         let (client, issuer, kept) = match named.request_uri.strip_prefix(OPERATION_URI_PREFIX) {
             Some(operation) => {
@@ -1035,10 +1035,20 @@ impl Authorizations {
             (Some(browser), Some(kept)) => step_up_offer(oauth, &client, &kept, browser).await?,
             _ => None,
         };
-        Ok(SignInContext {
-            issuer: issuer.canonical_url,
+        // With the issuer the request was checked at: the branches depend on
+        // the page asking and the host serving it, so the server that answers
+        // the page names them for that issuer.
+        let federation_button = Some(client.show_federation_button);
+        let context = SignInContext {
+            issuer: issuer.canonical_url.clone(),
             client_name: client.client_name,
             step_up,
+            admitted_branches: Vec::new(),
+        };
+        Ok(ReadContext {
+            context,
+            issuer,
+            federation_button,
         })
     }
 
@@ -1106,6 +1116,19 @@ impl Authorizations {
         }
         Ok((reference.to_owned(), kept, client, issuer))
     }
+}
+
+/// A kept request's sign-in context as its issuer read it.
+pub struct ReadContext {
+    /// The context, its branches still to be named for the page.
+    pub context: SignInContext,
+    /// The issuer the request was checked at.
+    pub issuer: OidcIssuer,
+    /// Whether the asking entry presents the federated entry as its own way
+    /// in beside the local sign-in, as its configuration sets; `None` where
+    /// no configuration of that presentation exists, so every admitted way
+    /// in is reported.
+    pub federation_button: Option<bool>,
 }
 
 /// The sign-in page's live browser session at an issuer, with what judges
@@ -1190,16 +1213,8 @@ struct Named {
 async fn named(oauth: &OAuth, authorization_request: &str) -> Result<Named, AuthorizationError> {
     let refused = || AuthorizationError::NotWaiting;
     let url = url::Url::parse(authorization_request).map_err(|_| refused())?;
-    // The authorization endpoint's route: the root for the root-addressed
-    // base issuer, `/i/<handle>` for a scoped one; what is held is held
-    // under the handle of the issuer that route reached.
-    let route = match url.path() {
-        "/oauth2/authorize" => "",
-        path => path
-            .strip_prefix("/i/")
-            .and_then(|rest| rest.strip_suffix("/oauth2/authorize"))
-            .ok_or_else(refused)?,
-    };
+    // What is held is held under the handle of the issuer the route reached.
+    let route = authorization_route(&url).ok_or_else(refused)?;
     let handle = oauth
         .routed_issuer(route)
         .await?
@@ -1223,6 +1238,25 @@ async fn named(oauth: &OAuth, authorization_request: &str) -> Result<Named, Auth
         }),
         _ => Err(refused()),
     }
+}
+
+/// The issuer route of the authorization endpoint `url` addresses: the root
+/// (`""`) for the root-addressed base issuer, the handle of `/i/<handle>`
+/// for a scoped one; `None` for any other path.
+fn authorization_route(url: &url::Url) -> Option<&str> {
+    match url.path() {
+        "/oauth2/authorize" => Some(""),
+        path => path
+            .strip_prefix("/i/")
+            .and_then(|rest| rest.strip_suffix("/oauth2/authorize")),
+    }
+}
+
+/// Whether a sign-in page's `continuation` addresses an issuer's
+/// authorization endpoint: it is then an authorization request and nothing
+/// else, checked in full, its refusal final.
+pub fn is_authorization_request(continuation: &str) -> bool {
+    url::Url::parse(continuation).is_ok_and(|url| authorization_route(&url).is_some())
 }
 
 /// Whether `authorization_request` is at `issuer`'s own canonical URL, not
