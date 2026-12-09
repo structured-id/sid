@@ -58,6 +58,15 @@ pub trait SignInPage: Send + Sync {
     /// The consent page now, on the issuer's own UI wherever its sign-in
     /// starts. `None` sends the client `interaction_required`.
     async fn consent_page(&self) -> Result<Option<url::Url>, Status>;
+
+    /// Whether the page, where it takes the issuer's local sign-in, also
+    /// offers the federated entry beside it, as this entry's flow presents
+    /// it now. A live connection alone offers no second way in; where the
+    /// local sign-in is not taken, the federated entry is the page's way in
+    /// regardless.
+    async fn federation_beside_local(&self) -> Result<bool, Status> {
+        Ok(false)
+    }
 }
 
 /// A deployment's fixed page, or none: every request signs in there, and the

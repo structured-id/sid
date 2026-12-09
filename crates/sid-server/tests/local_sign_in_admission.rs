@@ -147,6 +147,7 @@ async fn a_console_page_reads_its_direct_sign_in_context() {
         storage.clone(),
         Arc::new(common::LocalSignInAt(DELEGATED)),
         common::test_web_settings(storage),
+        None,
     );
 
     let deep_link = format!("{CONSOLE}users?tab=roles");
@@ -179,5 +180,129 @@ async fn a_console_page_reads_its_direct_sign_in_context() {
             .get_details_bad_request()
             .and_then(|bad| bad.field_violations.first().map(|v| v.field.clone()));
         assert_eq!(field.as_deref(), Some("continuation"), "{refused}");
+    }
+}
+
+/// A sign-in page whose flow does or does not present the federated entry
+/// beside the local sign-in.
+struct PageFlow {
+    federation_beside_local: bool,
+}
+
+#[tonic::async_trait]
+impl sid_server::grpc::oidc_provider_service::SignInPage for PageFlow {
+    async fn sign_in_page(
+        &self,
+        _sign_in: sid_server::grpc::oidc_provider_service::SignInChoice,
+    ) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(None)
+    }
+
+    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(None)
+    }
+
+    async fn federation_beside_local(&self) -> Result<bool, tonic::Status> {
+        Ok(self.federation_beside_local)
+    }
+}
+
+/// With the issuer's provisioned federated entry live, a page that takes the
+/// local sign-in is offered the federated entry beside it only where its
+/// entry's flow presents it there (an installation on its own surface); a
+/// direct form, such as the platform's operator sign-in, stays the local
+/// form alone; a page without the local sign-in, such as a hosted Community
+/// site's on the shared host, has the federated entry as its one way in.
+/// Bugs prevented: the platform's "continue with your StructuredID account"
+/// button reappearing because a connection is live, and a hosted site's page
+/// offering nothing at all.
+#[tokio::test]
+async fn the_federated_entry_is_beside_the_local_sign_in_only_where_presented() {
+    use sid_proto::sid::v1::SignInBranch;
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn sid_plugin::StorageBackend> = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new(dir.path().join("sid.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let keys = common::test_key_manager();
+    let organization = sid_core::models::Organization::implicit_community("sid.example.com");
+    storage
+        .insert_instance_organization(
+            &organization,
+            sid_core::models::AuditEntry::system("test", "organization").into(),
+        )
+        .await
+        .unwrap();
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        storage.as_ref(),
+        keys.as_ref(),
+        &url::Url::parse(SHARED).unwrap(),
+        organization.id,
+    )
+    .await
+    .unwrap();
+    let connections = Arc::new(sid::entry_connections::EntryConnections::new(
+        storage.clone(),
+        keys.clone(),
+        Arc::new(sid_authn::issuer::IssuerRegistry::new(
+            storage.clone(),
+            keys.clone(),
+        )),
+        sid::entry_connections::PlatformScope::default(),
+    ));
+    connections
+        .provision(
+            "provisioning",
+            &issuer,
+            sid::entry_connections::Provisioned {
+                name: "StructuredID".to_owned(),
+                issuer: "https://central.sid.example.com".to_owned(),
+                source: None,
+                client_id: "site-entry".to_owned(),
+                client_secret: secrecy::SecretString::from(
+                    "the-entry-secret-0123456789abcdef0123".to_owned(),
+                ),
+                use_return: None,
+            },
+        )
+        .await
+        .unwrap();
+    let auth = |federation_beside_local: bool| {
+        let auth = common::auth_service_with_console(
+            storage.clone(),
+            Arc::new(common::LocalSignInAt(DELEGATED)),
+            common::test_web_settings(storage.clone()),
+            Some(connections.clone()),
+        );
+        auth.bind_sign_in_page(Arc::new(PageFlow {
+            federation_beside_local,
+        }));
+        auth
+    };
+    let console = "https://sid.example.com/admin/users";
+    let branches = async |federation_beside_local: bool, origin: &str| {
+        context_of(&auth(federation_beside_local), &issuer, console, origin)
+            .await
+            .unwrap()
+            .admitted_branches
+    };
+
+    assert_eq!(
+        branches(false, DELEGATED).await,
+        [SignInBranch::Local as i32],
+        "a direct form stays the local form alone"
+    );
+    assert_eq!(
+        branches(true, DELEGATED).await,
+        [SignInBranch::Local as i32, SignInBranch::Federation as i32],
+        "an own surface presents the federated entry beside it"
+    );
+    for federation_beside_local in [false, true] {
+        assert_eq!(
+            branches(federation_beside_local, SHARED).await,
+            [SignInBranch::Federation as i32],
+            "the shared host's page enters through the federated entry"
+        );
     }
 }

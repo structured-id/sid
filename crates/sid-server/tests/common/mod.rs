@@ -1279,24 +1279,28 @@ pub fn auth_service_admitting(
     )
 }
 
-/// As [`auth_service_admitting`], its console placed by `web`.
+/// As [`auth_service_admitting`], its console placed by `web`, offering the
+/// federated entry of `connections` when given.
 #[allow(dead_code)]
 pub fn auth_service_with_console(
     storage: Arc<dyn StorageBackend>,
     admission: Arc<dyn sid_authn::login_policy::LocalSignInAdmission>,
     web: Arc<sid::web_settings::WebSettingsAdmin>,
+    connections: Option<Arc<sid::entry_connections::EntryConnections>>,
 ) -> Arc<AuthServiceImpl> {
     let options = default_auth_options(storage.clone(), None, None, test_revocation());
-    Arc::new(
-        build_auth_service(
-            storage,
-            Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
-            options,
-            true,
-        )
-        .with_local_sign_in_admission(admission)
-        .with_console(web),
+    let service = build_auth_service(
+        storage,
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+        options,
+        true,
     )
+    .with_local_sign_in_admission(admission)
+    .with_console(web);
+    Arc::new(match connections {
+        Some(connections) => service.with_entry_connections(connections),
+        None => service,
+    })
 }
 
 /// The authentication service over `storage` and `cache` with the test

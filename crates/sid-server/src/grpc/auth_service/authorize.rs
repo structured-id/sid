@@ -316,7 +316,8 @@ impl AuthServiceImpl {
 
     /// The sign-in branches `issuer` admits for the page that sent `metadata`:
     /// its local sign-in where [`Self::local_branch_admitted`] says so, and its
-    /// federated entry while its provisioned connection is live.
+    /// federated entry while its provisioned connection is live, beside the
+    /// local sign-in only where the page's flow presents it there.
     pub(crate) async fn admitted_branches(
         &self,
         metadata: &MetadataMap,
@@ -324,13 +325,24 @@ impl AuthServiceImpl {
     ) -> Result<Vec<sid_proto::sid::v1::authn::SignInBranch>, Status> {
         use sid_proto::sid::v1::authn::SignInBranch;
         let mut branches = Vec::new();
-        if self.local_branch_admitted(metadata, issuer).await? {
+        let local = self.local_branch_admitted(metadata, issuer).await?;
+        if local {
             branches.push(SignInBranch::Local);
         }
-        if self.federation_live(issuer).await? {
+        if self.federation_live(issuer).await? && (!local || self.federation_beside_local().await?)
+        {
             branches.push(SignInBranch::Federation);
         }
         Ok(branches)
+    }
+
+    /// Whether the bound sign-in page's flow presents the federated entry
+    /// beside the local sign-in; never without a bound page.
+    async fn federation_beside_local(&self) -> Result<bool, Status> {
+        match self.sign_in_page.get() {
+            Some(page) => page.federation_beside_local().await,
+            None => Ok(false),
+        }
     }
 
     /// Whether the page that sent `metadata` may take `issuer`'s local
