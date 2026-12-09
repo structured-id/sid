@@ -643,6 +643,41 @@ impl AuthServiceImpl {
         self
     }
 
+    /// Open the browser enrollment context of the installation's Work
+    /// `account` for its `holder`: the answer's `InstallationWorkEnrollment`
+    /// and the `set-cookie` value delivering its secret. `None` when this
+    /// authority enrolls no assigned account.
+    #[allow(clippy::result_large_err)]
+    pub(crate) async fn open_work_enrollment(
+        &self,
+        account: sid_core::models::ProfileId,
+        holder: sid_core::models::ProfileId,
+    ) -> Result<Option<(InstallationWorkEnrollment, String)>, Status> {
+        let Some(enrollments) = &self.first_factors else {
+            return Ok(None);
+        };
+        let opened = enrollments
+            .open_for_holder(account, holder)
+            .await
+            .map_err(first_factor_refusal)?;
+        let csrf = opened.csrf.ok_or_else(|| {
+            internal(
+                "open the Work's enrollment",
+                "a browser context without CSRF",
+            )
+        })?;
+        let cookie = self
+            .enrollment_cookie()
+            .set(&opened.secret, opened.expires_in);
+        Ok(Some((
+            InstallationWorkEnrollment {
+                expires_in: opened.expires_in,
+                browser_csrf: csrf,
+            },
+            cookie,
+        )))
+    }
+
     /// The cookie a browser holds an assigned account's enrollment context
     /// in, named after this authority's session cookie.
     fn enrollment_cookie(&self) -> sid_authn::browser_session::BrowserCookie {

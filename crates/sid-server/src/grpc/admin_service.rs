@@ -50,6 +50,12 @@ fn refusal(e: AdminError) -> Status {
         .with_precondition("INSTANCE_CLAIM", "installation", "claimed")
         .into(),
         AdminError::ChangedConcurrently => changed_concurrently(),
+        AdminError::WorkPreparedForClaim => ApiError::new(
+            ErrorReason::InvalidState,
+            "a self-managed installation prepares its Work for its claim",
+        )
+        .with_precondition("INSTALLATION_WORK", "installation", "self-managed")
+        .into(),
     }
 }
 
@@ -118,6 +124,45 @@ impl AdminService for AdminServiceImpl {
                 Err(e) => Err(refusal(e)),
             },
         }
+    }
+
+    /// The installation's local administrative Work, created for the
+    /// administrator taking the step or returned as created before; its
+    /// holder, while it has no first factor, gets the enrollment context of
+    /// its first password in this answer (the context's cookie with it).
+    #[instrument(skip_all, name = "admin.create_installation_work")]
+    async fn create_installation_work(
+        &self,
+        request: Request<CreateInstallationWorkRequest>,
+    ) -> Result<Response<CreateInstallationWorkResponse>, Status> {
+        let caller = self.admin(&request).await?;
+        // The command's key is required; the creation itself is idempotent
+        // by the installation's record of its Work.
+        context(&request)?;
+        let created = self
+            .admin
+            .create_installation_work(&caller)
+            .await
+            .map_err(refusal)?;
+        let opened = if created.enrolls {
+            self.ceremonies
+                .open_work_enrollment(created.account, caller.profile_id)
+                .await?
+        } else {
+            None
+        };
+        let (enrollment, cookie) = match opened {
+            Some((enrollment, cookie)) => (Some(enrollment), Some(cookie)),
+            None => (None, None),
+        };
+        let mut response = Response::new(CreateInstallationWorkResponse { enrollment });
+        if let Some(cookie) = cookie {
+            let value = cookie
+                .parse()
+                .map_err(|_| ApiError::internal().into_status())?;
+            response.metadata_mut().insert("set-cookie", value);
+        }
+        Ok(response)
     }
 
     #[instrument(skip_all, name = "admin.update_profile")]

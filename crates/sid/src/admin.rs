@@ -65,6 +65,10 @@ pub enum AdminError {
     /// The record changed since it was read.
     #[error("changed concurrently")]
     ChangedConcurrently,
+    /// A self-managed installation creates no Work by an administration
+    /// step: its Work is prepared for its claim.
+    #[error("a self-managed installation prepares its Work for its claim")]
+    WorkPreparedForClaim,
 }
 
 impl From<AdminError> for Effect<AdminError> {
@@ -101,6 +105,15 @@ fn admin_command<M: sid_proto::KeyedMethod>(
     KeyedCommand::of::<M>(format!("profile:{}", caller.profile_id), operation, req)
 }
 
+/// The installation's Work as its creation step answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedWork {
+    /// The installation's administrative Work.
+    pub account: ProfileId,
+    /// Whether the caller is to enroll its first factor now.
+    pub enrolls: bool,
+}
+
 /// The Profile administration of one installation.
 pub struct Admin {
     storage: Arc<dyn StorageBackend>,
@@ -128,6 +141,54 @@ impl Admin {
                 Err(AdminError::Internal)
             }
         }
+    }
+
+    /// Create the installation's one local administrative Work for the
+    /// administrator `caller`, or return the one created before
+    /// (enrollment-policy.md, hosted creator administrator). The account is
+    /// the installation's choice: an empty Corporate Profile administering
+    /// the installation, stored with its holder in one transaction; the
+    /// caller's own account and administration stay as they are. Answers
+    /// whether `caller` is to enroll its first factor now: only its holder,
+    /// and only while it holds no sign-in (a principal is written with its
+    /// first credential). The creation is idempotent by that record, so a
+    /// retry under any key answers the same Work; nothing records an answer
+    /// to replay, since whether a context opens follows the Work's state at
+    /// each call.
+    pub async fn create_installation_work(
+        &self,
+        caller: &Caller,
+    ) -> Result<CreatedWork, AdminError> {
+        caller.require_admin()?;
+        let mut candidate = sid_core::models::Profile::new(None::<&str>);
+        candidate.profile_type = sid_core::models::ProfileType::Corporate;
+        let work = self
+            .storage
+            .create_installation_work(
+                &candidate,
+                caller.profile_id,
+                AuditEntry::admin(
+                    caller.profile_id.to_string(),
+                    "installation.create_work",
+                    "installation",
+                )
+                .into(),
+            )
+            .await
+            .map_err(|e| match e {
+                SidError::InvalidState(_) => AdminError::WorkPreparedForClaim,
+                e => AdminError::Store(e),
+            })?;
+        let enrolls = work.holder == Some(caller.profile_id)
+            && self
+                .storage
+                .get_principals_by_profile(work.profile)
+                .await?
+                .is_empty();
+        Ok(CreatedWork {
+            account: work.profile,
+            enrolls,
+        })
     }
 
     /// Change a Profile's status (active or suspended) and roles over the

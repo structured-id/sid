@@ -328,23 +328,33 @@ fn a_registration_gets_its_context_cookie() {
 }
 
 /// The password registration steps read the enrollment context cookie an
-/// assigned account's first factor continues with, and nothing else does:
-/// no endpoint here sets it, its host opens it on its own route.
+/// assigned account's first factor continues with; the creation of the
+/// installation's Work opens it on the issuer's own route, reading the
+/// administrator's session; nothing else reads or sets it. Bug prevented:
+/// the context the Work's creation opened never reaching the browser, or the
+/// registration steps, through an edge that forwards only what the route
+/// contract names.
 #[test]
 fn only_the_password_registration_reads_the_enrollment_context() {
     for method in ENROLLMENT_CONTEXT_METHODS {
         let cookies = issuer_cookies(&format!("/api{method}"));
-        assert!(cookies.enrollment, "{method}");
+        assert!(cookies.receives_enrollment(), "{method}");
+        assert!(!cookies.sets_enrollment(), "{method}");
         assert_eq!(cookies.session, None, "{method}");
         assert_eq!(cookies.registration, None, "{method}");
     }
+    let opening = issuer_cookies(&format!("/api{ENROLLMENT_OPENING_METHOD}"));
+    assert!(opening.sets_enrollment());
+    assert!(!opening.receives_enrollment());
+    assert_eq!(opening.session, Some(SessionCookieUse::Read));
     for endpoint in [
         "/api/sid.v1.authn.AuthService/PasskeyRegistrationStart",
         "/api/sid.v1.authn.AuthService/VerifyEmailRegistration",
         "/api/sid.v1.authn.AuthService/OpaqueLoginFinish",
+        "/api/sid.v1.admin.AdminService/ClaimInstance",
         "/oauth2/authorize",
     ] {
-        assert!(!issuer_cookies(endpoint).enrollment, "{endpoint}");
+        assert_eq!(issuer_cookies(endpoint).enrollment, None, "{endpoint}");
     }
     assert_eq!(
         enrollment_cookie("__Host-sid_session-ab12"),
