@@ -33,13 +33,19 @@ async fn administrative_work<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let row: Option<(ProfileId, bool)> = sqlx::query_as(
-        "SELECT administrative_work, claimed_at IS NOT NULL FROM installation_claim",
+    let row: Option<(ProfileId, bool, Option<ProfileId>)> = sqlx::query_as(
+        "SELECT administrative_work, claimed_at IS NOT NULL, holder FROM installation_claim",
     )
     .fetch_optional(executor)
     .await
     .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
-    Ok(row.map(|(profile, claimed)| sid_core::models::AdministrativeWork { profile, claimed }))
+    Ok(row.map(
+        |(profile, claimed, holder)| sid_core::models::AdministrativeWork {
+            profile,
+            claimed,
+            holder,
+        },
+    ))
 }
 
 /// Complete the claim of the prepared account `profile` on `conn`, inside
@@ -1604,6 +1610,72 @@ impl SqliteBackend {
     }
 
     /// The PostgreSQL backend states the contract.
+    pub(crate) async fn create_installation_work_impl(
+        &self,
+        candidate: &Profile,
+        holder: ProfileId,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::AdministrativeWork> {
+        let mut tx = self.begin_write().await?;
+        let held = administrative_work(&mut *tx).await?;
+        if let Some(held) = held
+            && held.holder.is_some()
+        {
+            return Ok(held);
+        }
+        let central: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bootstrap_policy)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("bootstrap policy: {e}")))?;
+        match held {
+            // A Work prepared for a claim that central management adopted
+            // before anyone claimed it is taken by this step, keeping its
+            // identifier.
+            Some(prepared) if central && !prepared.claimed => {
+                sqlx::query("UPDATE installation_claim SET holder = ?")
+                    .bind(holder)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| SidError::Storage(format!("take the prepared Work: {e}")))?;
+                super::rbac::grant_installation_administrator(&mut tx, prepared.profile).await?;
+                Self::commit_mutation(tx, "installation:work", audit).await?;
+                return Ok(sid_core::models::AdministrativeWork {
+                    holder: Some(holder),
+                    ..prepared
+                });
+            }
+            Some(_) => {
+                return Err(SidError::InvalidState(
+                    "the installation's Work was prepared for its claim".into(),
+                ));
+            }
+            None if !central => {
+                return Err(SidError::InvalidState(
+                    "a self-managed installation prepares its Work for its claim".into(),
+                ));
+            }
+            None => {}
+        }
+        super::directory::insert_profile(&mut tx, candidate).await?;
+        sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work, holder)
+             VALUES ('installation', ?, ?)",
+        )
+        .bind(candidate.id)
+        .bind(holder)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("create the installation Work: {e}")))?;
+        super::rbac::grant_installation_administrator(&mut tx, candidate.id).await?;
+        Self::commit_mutation(tx, "installation:work", audit).await?;
+        Ok(sid_core::models::AdministrativeWork {
+            profile: candidate.id,
+            claimed: false,
+            holder: Some(holder),
+        })
+    }
+
+    /// The PostgreSQL backend states the contract.
     pub(crate) async fn import_administrative_work_impl(
         &self,
         work: sid_core::models::AdministrativeWork,
@@ -1612,7 +1684,9 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         match administrative_work(&mut *tx).await? {
             Some(held) if held == work => return Ok(false),
-            Some(held) if held.profile == work.profile && !held.claimed => {
+            Some(held)
+                if held.profile == work.profile && held.holder == work.holder && !held.claimed =>
+            {
                 complete_installation_claim(&mut tx, work.profile).await?;
             }
             Some(_) => {
@@ -1622,12 +1696,13 @@ impl SqliteBackend {
             }
             None => {
                 sqlx::query(
-                    "INSERT INTO installation_claim (scope, administrative_work, claimed_at)
+                    "INSERT INTO installation_claim (scope, administrative_work, claimed_at, holder)
                      VALUES ('installation', ?,
-                             CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)",
+                             CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END, ?)",
                 )
                 .bind(work.profile)
                 .bind(work.claimed)
+                .bind(work.holder)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| SidError::Storage(format!("import the installation claim: {e}")))?;

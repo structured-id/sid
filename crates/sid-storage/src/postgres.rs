@@ -146,6 +146,19 @@ use crate::CENTRALLY_MANAGED_SQL;
 const CONSUME_ADMIN_CLAIM_SQL: &str = "DELETE FROM instance_secrets
      WHERE name = $1 AND sealed = $2 AND NOT EXISTS (SELECT 1 FROM bootstrap_policy)";
 
+/// The status of the administrator Profile `p` as the last-administrator
+/// guard counts it: its stored status, except that the installation's Work
+/// created by an administrator's step is `unenrolled` until it holds a
+/// principal, since nobody can sign in to it before.
+macro_rules! administrator_status {
+    () => {
+        "CASE WHEN p.id IN (
+             SELECT administrative_work FROM installation_claim WHERE holder IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM principals pr WHERE pr.assigned_profile_id = p.id)
+         THEN 'unenrolled' ELSE p.status END"
+    };
+}
+
 /// The stored enrollment policy, read on `conn`.
 async fn stored_enrollment_policy(
     conn: &mut sqlx::PgConnection,
@@ -981,19 +994,25 @@ impl PostgresBackend {
     where
         E: sqlx::Executor<'e, Database = sqlx::Postgres>,
     {
-        let stored: Option<(Uuid, bool)> = sqlx::query_as(
-            "SELECT administrative_work, claimed_at IS NOT NULL FROM installation_claim",
+        let stored: Option<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT administrative_work, claimed_at IS NOT NULL, holder FROM installation_claim",
         )
         .fetch_optional(executor)
         .await
         .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
+        let id = |id: Uuid| {
+            ProfileId::from_uuid(id)
+                .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
+        };
         stored
-            .map(|(profile, claimed)| {
-                ProfileId::from_uuid(profile)
-                    .map(|profile| sid_core::models::AdministrativeWork { profile, claimed })
+            .map(|(profile, claimed, holder)| {
+                Ok(sid_core::models::AdministrativeWork {
+                    profile: id(profile)?,
+                    claimed,
+                    holder: holder.map(id).transpose()?,
+                })
             })
             .transpose()
-            .map_err(|e| SidError::Storage(format!("installation claim: {e}")))
     }
 
     /// Complete the claim of the prepared account `profile` in `tx`.
@@ -1052,18 +1071,21 @@ impl PostgresBackend {
     }
 
     /// Lock, in `tx`, every Profile holding a live installation administrator
-    /// assignment, in one order, and read its status: closures and
-    /// assignment removals are then decided one after the other.
+    /// assignment, in one order, and read its status as an administrator
+    /// (`administrator_status!`): closures and assignment removals are then
+    /// decided one after the other.
     async fn lock_administrators_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> SidResult<Vec<(ProfileId, String)>> {
-        sqlx::query_as(
-            "SELECT id, status FROM profiles WHERE id IN (
+        sqlx::query_as(concat!(
+            "SELECT id, ",
+            administrator_status!(),
+            " FROM profiles p WHERE id IN (
                  SELECT profile_id FROM role_assignments
                  WHERE role_id = $1 AND scope = $2
                    AND (expires_at IS NULL OR expires_at > NOW()))
-             ORDER BY id FOR UPDATE",
-        )
+             ORDER BY id FOR UPDATE"
+        ))
         .bind(Role::installation_administrator().id)
         .bind(sid_core::models::INSTALLATION_SCOPE)
         .fetch_all(&mut **tx)
@@ -1091,13 +1113,15 @@ impl PostgresBackend {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> SidResult<Vec<(Uuid, String)>> {
         Self::lock_administrators_in_tx(tx).await?;
-        sqlx::query_as(
-            "SELECT ra.id, p.status FROM role_assignments ra
+        sqlx::query_as(concat!(
+            "SELECT ra.id, ",
+            administrator_status!(),
+            " FROM role_assignments ra
              JOIN profiles p ON p.id = ra.profile_id
              WHERE ra.role_id = $1 AND ra.scope = $2
                AND (ra.expires_at IS NULL OR ra.expires_at > NOW())
-             ORDER BY ra.id FOR UPDATE OF ra",
-        )
+             ORDER BY ra.id FOR UPDATE OF ra"
+        ))
         .bind(Role::installation_administrator().id)
         .bind(sid_core::models::INSTALLATION_SCOPE)
         .fetch_all(&mut **tx)
@@ -5278,6 +5302,86 @@ impl StorageBackend for PostgresBackend {
         Ok(candidate.id)
     }
 
+    async fn create_installation_work(
+        &self,
+        candidate: &Profile,
+        holder: ProfileId,
+        audit: MutationContext,
+    ) -> SidResult<sid_core::models::AdministrativeWork> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        // Only a centrally managed installation creates its Work this way,
+        // read in the same statement: a self-managed one prepares it for its
+        // claim.
+        let created = sqlx::query(
+            "INSERT INTO installation_claim (scope, administrative_work, holder)
+             SELECT 'installation', $1, $2
+             WHERE EXISTS (SELECT 1 FROM bootstrap_policy)
+             ON CONFLICT (scope) DO NOTHING",
+        )
+        .bind(candidate.id)
+        .bind(holder)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("create the installation Work: {e}")))?
+        .rows_affected()
+            == 1;
+        if !created {
+            // A Work prepared for a claim that central management adopted
+            // before anyone claimed it is taken by this step, keeping its
+            // identifier; the record's row serializes the steps.
+            let taken: Option<Uuid> = sqlx::query_scalar(
+                "UPDATE installation_claim SET holder = $1
+                 WHERE holder IS NULL AND claimed_at IS NULL
+                   AND EXISTS (SELECT 1 FROM bootstrap_policy)
+                 RETURNING administrative_work",
+            )
+            .bind(holder)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("take the prepared Work: {e}")))?;
+            let Some(taken) = taken else {
+                return match Self::administrative_work_in(&mut *tx).await? {
+                    Some(held) if held.holder.is_some() => Ok(held),
+                    Some(_) => Err(SidError::InvalidState(
+                        "the installation's Work was prepared for its claim".into(),
+                    )),
+                    None => Err(SidError::InvalidState(
+                        "a self-managed installation prepares its Work for its claim".into(),
+                    )),
+                };
+            };
+            let taken = ProfileId::from_uuid(taken)
+                .map_err(|e| SidError::Storage(format!("installation claim: {e}")))?;
+            Self::grant_installation_administrator_in_tx(&mut tx, taken).await?;
+            Self::audit_in_tx(&mut tx, "installation:work", audit).await?;
+            tx.commit()
+                .await
+                .map_err(|e| SidError::Storage(e.to_string()))?;
+            return Ok(sid_core::models::AdministrativeWork {
+                profile: taken,
+                claimed: false,
+                holder: Some(holder),
+            });
+        }
+        // The record's row serializes the steps: the one that wrote it
+        // stores its empty profile and its administration with it.
+        directory::insert_profile(&mut tx, candidate).await?;
+        Self::grant_installation_administrator_in_tx(&mut tx, candidate.id).await?;
+        Self::audit_in_tx(&mut tx, "installation:work", audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(sid_core::models::AdministrativeWork {
+            profile: candidate.id,
+            claimed: false,
+            holder: Some(holder),
+        })
+    }
+
     async fn import_administrative_work(
         &self,
         work: sid_core::models::AdministrativeWork,
@@ -5289,12 +5393,13 @@ impl StorageBackend for PostgresBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         let stored = sqlx::query(
-            "INSERT INTO installation_claim (scope, administrative_work, claimed_at)
-             VALUES ('installation', $1, CASE WHEN $2 THEN now() END)
+            "INSERT INTO installation_claim (scope, administrative_work, claimed_at, holder)
+             VALUES ('installation', $1, CASE WHEN $2 THEN now() END, $3)
              ON CONFLICT (scope) DO NOTHING",
         )
         .bind(work.profile)
         .bind(work.claimed)
+        .bind(work.holder)
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("import the installation claim: {e}")))?
@@ -5305,7 +5410,11 @@ impl StorageBackend for PostgresBackend {
                 Some(held) if held == work => return Ok(false),
                 // Prepared here, claimed in the snapshot: the claim is
                 // completed.
-                Some(held) if held.profile == work.profile && !held.claimed => {
+                Some(held)
+                    if held.profile == work.profile
+                        && held.holder == work.holder
+                        && !held.claimed =>
+                {
                     Self::complete_installation_claim_in_tx(&mut tx, work.profile).await?;
                 }
                 _ => {

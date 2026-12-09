@@ -148,7 +148,8 @@ fn held_central(tx: &Statements<'_>) -> SidResult<bool> {
 fn held_work(tx: &Statements<'_>) -> SidResult<Option<sid_core::models::AdministrativeWork>> {
     let rows = tx.run(
         "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
-         RETURN id(p) AS node, p.administrative_work AS work, p.work_claimed AS claimed",
+         RETURN id(p) AS node, p.administrative_work AS work, p.work_claimed AS claimed,
+                p.work_holder AS holder",
         Params::default().with("scope", scope()),
     )?;
     if !hold_first(tx, &rows)? {
@@ -157,21 +158,56 @@ fn held_work(tx: &Statements<'_>) -> SidResult<Option<sid_core::models::Administ
     // `work_claimed` is written with the account, so it is read only then.
     get_opt_id::<ProfileId>(&rows[0], "work")?
         .map(|profile| {
-            get_bool(&rows[0], "claimed")
-                .map(|claimed| sid_core::models::AdministrativeWork { profile, claimed })
+            Ok(sid_core::models::AdministrativeWork {
+                profile,
+                claimed: get_bool(&rows[0], "claimed")?,
+                holder: get_opt_id::<ProfileId>(&rows[0], "holder")?,
+            })
         })
         .transpose()
+}
+
+/// The installation's Work created by an administrator's step while it holds
+/// no principal: nobody can sign in to it yet, so it administers nothing for
+/// the last-administrator guard. Read without holding: a principal written
+/// meanwhile only makes the guard count one administrator fewer.
+pub(super) fn unenrolled_work(tx: &Statements<'_>) -> SidResult<Option<ProfileId>> {
+    let rows = tx.run(
+        "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
+         RETURN p.administrative_work AS work, p.work_holder AS holder",
+        Params::default().with("scope", scope()),
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let (Some(work), Some(_)) = (
+        get_opt_id::<ProfileId>(row, "work")?,
+        get_opt_id::<ProfileId>(row, "holder")?,
+    ) else {
+        return Ok(None);
+    };
+    let signed_in = tx.run(
+        "MATCH (p:SidPrincipal) WHERE p.assigned_profile_id = $work RETURN p.id AS id LIMIT 1",
+        Params::default().with("work", bin(work.as_bytes())),
+    )?;
+    Ok(signed_in.is_empty().then_some(work))
 }
 
 /// Store `work` as the installation's administrative account.
 fn store_work(tx: &Statements<'_>, work: sid_core::models::AdministrativeWork) -> SidResult<()> {
     tx.run(
         "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
-         SET p.administrative_work = $work, p.work_claimed = $claimed, p.claimed_at = $at",
+         SET p.administrative_work = $work, p.work_claimed = $claimed, p.claimed_at = $at,
+             p.work_holder = $holder",
         Params::default()
             .with("scope", scope())
             .with("work", bin(work.profile.as_bytes()))
             .with("claimed", Value::Bool(work.claimed))
+            .with(
+                "holder",
+                work.holder
+                    .map_or(Value::Null, |holder| bin(holder.as_bytes())),
+            )
             .with(
                 "at",
                 if work.claimed {
@@ -193,8 +229,8 @@ fn complete_claim(tx: &Statements<'_>, profile: ProfileId) -> SidResult<bool> {
             store_work(
                 tx,
                 sid_core::models::AdministrativeWork {
-                    profile,
                     claimed: true,
+                    ..work
                 },
             )?;
             Ok(true)
@@ -720,10 +756,68 @@ impl CoordinodeBackend {
                 sid_core::models::AdministrativeWork {
                     profile: candidate.id,
                     claimed: false,
+                    holder: None,
                 },
             )?;
             finalize(tx, "installation:claim", ctx.clone())?;
             Ok(Decision::Commit(candidate.id))
+        })
+        .await
+    }
+
+    pub(super) async fn create_installation_work(
+        &self,
+        candidate: &sid_core::models::Profile,
+        holder: ProfileId,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::AdministrativeWork> {
+        let candidate = candidate.clone();
+        self.transaction(move |tx| {
+            let held = held_work(tx)?;
+            if let Some(held) = held
+                && held.holder.is_some()
+            {
+                return Ok(Decision::Abandon(held));
+            }
+            let central = held_central(tx)?;
+            match held {
+                // A Work prepared for a claim that central management
+                // adopted before anyone claimed it is taken by this step,
+                // keeping its identifier.
+                Some(prepared) if central && !prepared.claimed => {
+                    let work = sid_core::models::AdministrativeWork {
+                        holder: Some(holder),
+                        ..prepared
+                    };
+                    store_work(tx, work)?;
+                    super::rbac::grant_installation_administrator(tx, prepared.profile, None)?;
+                    finalize(tx, "installation:work", ctx.clone())?;
+                    return Ok(Decision::Commit(work));
+                }
+                Some(_) => {
+                    return Err(SidError::InvalidState(
+                        "the installation's Work was prepared for its claim".into(),
+                    ));
+                }
+                None if !central => {
+                    return Err(SidError::InvalidState(
+                        "a self-managed installation prepares its Work for its claim".into(),
+                    ));
+                }
+                None => {}
+            }
+            // The empty profile, the record naming it and its
+            // administration, together.
+            super::profile::insert(tx, &candidate)?;
+            let work = sid_core::models::AdministrativeWork {
+                profile: candidate.id,
+                claimed: false,
+                holder: Some(holder),
+            };
+            store_work(tx, work)?;
+            super::rbac::grant_installation_administrator(tx, candidate.id, Some(candidate.id))?;
+            finalize(tx, "installation:work", ctx.clone())?;
+            Ok(Decision::Commit(work))
         })
         .await
     }
@@ -738,7 +832,10 @@ impl CoordinodeBackend {
                 Some(held) if held == work => return Ok(Decision::Abandon(false)),
                 // Prepared here, claimed in the snapshot: the claim is
                 // completed.
-                Some(held) if held.profile == work.profile && !held.claimed => {}
+                Some(held)
+                    if held.profile == work.profile
+                        && held.holder == work.holder
+                        && !held.claimed => {}
                 Some(_) => {
                     return Err(SidError::Conflict(
                         "the installation records another claim".into(),

@@ -1256,6 +1256,8 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                 sid_core::models::AdministrativeWork {
                     profile: ProfileId::generate(),
                     claimed: true,
+                    // Every column moves, the holder included.
+                    holder: Some(ProfileId::generate()),
                 },
                 ctx(),
             )

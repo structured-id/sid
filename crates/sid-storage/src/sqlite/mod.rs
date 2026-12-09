@@ -2087,6 +2087,16 @@ impl StorageBackend for SqliteBackend {
         self.prepare_administrative_work_impl(candidate, ctx).await
     }
 
+    async fn create_installation_work(
+        &self,
+        candidate: &sid_core::models::Profile,
+        holder: sid_core::models::ProfileId,
+        ctx: MutationContext,
+    ) -> SidResult<sid_core::models::AdministrativeWork> {
+        self.create_installation_work_impl(candidate, holder, ctx)
+            .await
+    }
+
     async fn import_administrative_work(
         &self,
         work: sid_core::models::AdministrativeWork,

@@ -38,19 +38,26 @@ impl core::fmt::Display for BootstrapPolicy {
     }
 }
 
-/// The account a self-managed installation prepared for its first
-/// administrator (enrollment-policy.md, Claim binds the prepared
-/// administrator account). Its identifier is fixed when the claim opens and
-/// never changes: not by the claim, a repeat of it, a restore, a later
-/// administrator or the account's removal.
+/// The installation's one administrative Work (enrollment-policy.md, Claim
+/// binds the prepared administrator account; hosted creator administrator).
+/// A self-managed installation prepares it for its claim; a centrally
+/// managed one creates it when an administrator takes the site's step that
+/// creates its local administrative Work. Its identifier never changes once
+/// recorded: not by the
+/// claim, a repeat of it or of the step, a restore, a later administrator
+/// or the account's removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdministrativeWork {
-    /// The prepared account. No profile holds this identifier before the
-    /// claim.
+    /// The account. No profile holds this identifier before the claim or
+    /// the step that created it.
     pub profile: super::ProfileId,
     /// Whether the claim was completed: the account got its sign-in and the
     /// first administrator assignment together.
     pub claimed: bool,
+    /// The administrator who took the step that created it, the only one
+    /// its first factor is enrolled for; `None` for a Work prepared for a
+    /// claim.
+    pub holder: Option<super::ProfileId>,
 }
 
 /// The outcome of recording an installation as centrally managed.

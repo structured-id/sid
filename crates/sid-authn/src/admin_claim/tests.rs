@@ -139,7 +139,8 @@ async fn claiming_makes_the_first_admin_once() {
         storage.administrative_work().await.unwrap(),
         Some(AdministrativeWork {
             profile: prepared,
-            claimed: true
+            claimed: true,
+            holder: None,
         })
     );
 
@@ -168,6 +169,7 @@ async fn a_claimed_installation_stays_claimed_without_its_administrator() {
     let claimed = Some(AdministrativeWork {
         profile: work,
         claimed: true,
+        holder: None,
     });
 
     storage
@@ -206,6 +208,7 @@ async fn role_changes_leave_the_recorded_account() {
     let claimed = Some(AdministrativeWork {
         profile: work,
         claimed: true,
+        holder: None,
     });
 
     // The claim stored the administrator role; another profile is assigned it.

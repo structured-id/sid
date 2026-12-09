@@ -3074,6 +3074,7 @@ impl StorageBackend for MockStorage {
             let prepared = sid_core::models::AdministrativeWork {
                 profile: registration.profile.id,
                 claimed: false,
+                holder: None,
             };
             let open = inner.instance_secrets.get(&key) == Some(claim)
                 && !inner.centrally_managed
@@ -4762,8 +4763,39 @@ impl StorageBackend for MockStorage {
         inner.administrative_work = Some(sid_core::models::AdministrativeWork {
             profile: candidate.id,
             claimed: false,
+            holder: None,
         });
         Ok(candidate.id)
+    }
+    async fn create_installation_work(
+        &self,
+        candidate: &Profile,
+        holder: ProfileId,
+        _ctx: MutationContext,
+    ) -> SidResult<sid_core::models::AdministrativeWork> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.administrative_work {
+            Some(held) if held.holder.is_some() => return Ok(held),
+            Some(_) => {
+                return Err(sid_core::Error::InvalidState(
+                    "the installation's Work was prepared for its claim".into(),
+                ));
+            }
+            None => {}
+        }
+        if !inner.centrally_managed {
+            return Err(sid_core::Error::InvalidState(
+                "a self-managed installation prepares its Work for its claim".into(),
+            ));
+        }
+        inner.profiles.insert(candidate.id, candidate.clone());
+        let work = sid_core::models::AdministrativeWork {
+            profile: candidate.id,
+            claimed: false,
+            holder: Some(holder),
+        };
+        inner.administrative_work = Some(work);
+        Ok(work)
     }
     async fn import_administrative_work(
         &self,

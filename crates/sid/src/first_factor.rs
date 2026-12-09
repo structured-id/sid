@@ -158,6 +158,28 @@ impl FirstFactorEnrollments {
         })
     }
 
+    /// Open a browser context enrolling the first factor of the
+    /// installation's own Work `account` for its `holder`, the administrator
+    /// whose step created it: this installation assigned the account itself,
+    /// so the context is authorized as it opens, for that holder alone.
+    pub async fn open_for_holder(
+        &self,
+        account: ProfileId,
+        holder: ProfileId,
+    ) -> Result<Opened, FirstFactorError> {
+        let start = format!("installation-work:{holder}");
+        let opened = self.open(account, &start, CeremonyClient::Browser).await?;
+        self.authorize(&opened.operation, account, &start)
+            .await?
+            .ok_or_else(|| {
+                internal(
+                    "authorize the Work's enrollment context",
+                    "the context just opened is gone",
+                )
+            })?;
+        Ok(opened)
+    }
+
     /// Authorize the context `operation` once the authority that assigned
     /// its account confirmed this operation's holder; `expected` is the
     /// account the authority confirmed and `start` the start it confirmed.

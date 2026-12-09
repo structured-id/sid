@@ -1123,6 +1123,7 @@ fn keep_last_administrator(tx: &Statements<'_>, assignment_id: RoleAssignmentId)
 /// The live installation administrator assignments of existing Profiles,
 /// each with its holder's status, the Profiles held for the commit.
 fn held_administrator_assignments(tx: &Statements<'_>) -> SidResult<Vec<(uuid::Uuid, String)>> {
+    let unenrolled = super::enrollment::unenrolled_work(tx)?;
     let mut administrators = Vec::new();
     for a in administrator_assignments(tx, None)? {
         let RoleAssignmentPrincipal::Profile(holder) = a.principal else {
@@ -1133,14 +1134,32 @@ fn held_administrator_assignments(tx: &Statements<'_>) -> SidResult<Vec<(uuid::U
             Params::default().with("id", bin(holder.as_bytes())),
         )?;
         if hold_first(tx, &rows)? {
-            administrators.push((a.id.into_uuid(), get_text(&rows[0], "status")?));
+            administrators.push((
+                a.id.into_uuid(),
+                administrator_status(holder, unenrolled, get_text(&rows[0], "status")?),
+            ));
         }
     }
     Ok(administrators)
 }
 
+/// The status of administrator `holder` as the last-administrator guard
+/// counts it: its stored `status`, except `unenrolled` for the installation's
+/// Work still holding no sign-in (`unenrolled`).
+fn administrator_status(
+    holder: ProfileId,
+    unenrolled: Option<ProfileId>,
+    status: String,
+) -> String {
+    if unenrolled == Some(holder) {
+        "unenrolled".to_owned()
+    } else {
+        status
+    }
+}
+
 /// The Profiles holding a live installation administrator assignment, with
-/// their stored status. The administrator role's turn and each Profile are
+/// their status as the guard counts it. The administrator role's turn and each Profile are
 /// held by the caller's commit, so an assignment removed or an
 /// administrator's status changed meanwhile conflicts with it.
 pub(super) fn held_administrators(tx: &Statements<'_>) -> SidResult<Vec<(ProfileId, String)>> {
@@ -1150,6 +1169,7 @@ pub(super) fn held_administrators(tx: &Statements<'_>) -> SidResult<Vec<(Profile
         "id",
         bin(Role::installation_administrator().id.as_bytes()),
     )?;
+    let unenrolled = super::enrollment::unenrolled_work(tx)?;
     let mut held = Vec::new();
     for a in administrator_assignments(tx, None)? {
         let RoleAssignmentPrincipal::Profile(holder) = a.principal else {
@@ -1160,7 +1180,10 @@ pub(super) fn held_administrators(tx: &Statements<'_>) -> SidResult<Vec<(Profile
             Params::default().with("id", bin(holder.as_bytes())),
         )?;
         if hold_first(tx, &rows)? {
-            held.push((holder, get_text(&rows[0], "status")?));
+            held.push((
+                holder,
+                administrator_status(holder, unenrolled, get_text(&rows[0], "status")?),
+            ));
         }
     }
     Ok(held)

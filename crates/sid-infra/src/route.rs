@@ -54,10 +54,19 @@ pub struct IssuerCookies {
     pub session: Option<SessionCookieUse>,
     pub entry: Option<EntryCookieUse>,
     pub registration: Option<RegistrationCookieUse>,
-    /// Whether the endpoint reads the enrollment context cookie of an
-    /// assigned account's first factor. The host that assigned the account
-    /// opens that context on its own route; no endpoint here sets it.
-    pub enrollment: bool,
+    /// What the endpoint does with the enrollment context cookie of an
+    /// assigned account's first factor.
+    pub enrollment: Option<EnrollmentCookieUse>,
+}
+
+/// What an endpoint does with the enrollment context cookie of an assigned
+/// account's first factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentCookieUse {
+    /// Sets the context the installation's Work creation opens; reads none.
+    Open,
+    /// Reads the context the first password continues with; sets nothing.
+    Present,
 }
 
 /// The cookie a browser holds its issuer's first-factor enrollment context
@@ -72,6 +81,10 @@ pub const ENROLLMENT_CONTEXT_METHODS: &[&str] = &[
     "/sid.v1.authn.AuthService/OpaqueZkppRegistrationStart",
     "/sid.v1.authn.AuthService/OpaqueZkppRegistrationFinish",
 ];
+
+/// The administration step whose answer opens the enrollment context: the
+/// creation of the installation's Work, for the holder who creates it.
+pub const ENROLLMENT_OPENING_METHOD: &str = "/sid.v1.admin.AdminService/CreateInstallationWork";
 
 /// The cookie a browser holds its issuer's passwordless registration
 /// context in, named after that issuer's session cookie `session`.
@@ -97,6 +110,16 @@ impl IssuerCookies {
     /// Whether the endpoint's answer may set the registration context cookie.
     pub fn sets_registration(&self) -> bool {
         self.registration == Some(RegistrationCookieUse::Open)
+    }
+
+    /// Whether the endpoint is sent the enrollment context cookie.
+    pub fn receives_enrollment(&self) -> bool {
+        self.enrollment == Some(EnrollmentCookieUse::Present)
+    }
+
+    /// Whether the endpoint's answer may set the enrollment context cookie.
+    pub fn sets_enrollment(&self) -> bool {
+        self.enrollment == Some(EnrollmentCookieUse::Open)
     }
 
     /// Whether the endpoint is sent the issuer's session cookie.
@@ -245,7 +268,13 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
             _ => None,
         },
     };
-    let enrollment = api_method(endpoint).is_some_and(|m| ENROLLMENT_CONTEXT_METHODS.contains(&m));
+    let enrollment = match api_method(endpoint) {
+        Some(ENROLLMENT_OPENING_METHOD) => Some(EnrollmentCookieUse::Open),
+        Some(method) if ENROLLMENT_CONTEXT_METHODS.contains(&method) => {
+            Some(EnrollmentCookieUse::Present)
+        }
+        _ => None,
+    };
     IssuerCookies {
         session,
         entry: None,

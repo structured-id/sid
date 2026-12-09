@@ -1411,6 +1411,15 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::prepare_administrative_work(self, candidate, ctx).await
     }
 
+    async fn create_installation_work(
+        &self,
+        candidate: &sid_core::models::Profile,
+        holder: ProfileId,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::AdministrativeWork> {
+        CoordinodeBackend::create_installation_work(self, candidate, holder, ctx).await
+    }
+
     async fn import_administrative_work(
         &self,
         work: sid_core::models::AdministrativeWork,

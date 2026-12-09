@@ -402,6 +402,7 @@ CREATE TABLE installation_claim (
     scope text NOT NULL,
     administrative_work uuid NOT NULL,
     claimed_at timestamp with time zone,
+    holder uuid,
     CONSTRAINT installation_claim_scope_check CHECK ((scope = 'installation'::text)),
     CONSTRAINT installation_claim_pkey PRIMARY KEY (scope)
 );
