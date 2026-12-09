@@ -417,6 +417,13 @@ fn password_refusal(e: sid::password::PasswordError) -> Status {
     }
 }
 
+/// The first factors of accounts the host assigned, and the installation's
+/// own pages their enrollment contexts are continued on.
+struct FirstFactors {
+    enrollments: sid::first_factor::FirstFactorEnrollments,
+    pages: Arc<dyn sid_infra::authn::access::AdmittedOrigins>,
+}
+
 pub struct AuthServiceImpl {
     pub(crate) storage: Arc<dyn StorageBackend>,
     /// What callers' tokens are verified with.
@@ -471,7 +478,7 @@ pub struct AuthServiceImpl {
     email_registrations: sid::email_registration::EmailRegistrations,
     /// The first factors of accounts the host assigned, continued by their
     /// enrollment context; none where the host assigns no account.
-    first_factors: Option<sid::first_factor::FirstFactorEnrollments>,
+    first_factors: Option<FirstFactors>,
     /// Browser authorization requests kept while the user signs in, by
     /// reference, shared by every replica.
     authorizations: sid::oauth::authorization::Authorizations,
@@ -634,12 +641,15 @@ impl AuthServiceImpl {
 
     /// Continue the first password of accounts the host assigned through
     /// `enrollments`: a password registration presenting an enrollment
-    /// context cookie enrolls that context's account.
+    /// context cookie enrolls that context's account. The context is opened
+    /// on one of the installation's own pages (its console), which `pages`
+    /// admits, and continued there.
     pub fn with_first_factor_enrollments(
         mut self,
         enrollments: sid::first_factor::FirstFactorEnrollments,
+        pages: Arc<dyn sid_infra::authn::access::AdmittedOrigins>,
     ) -> Self {
-        self.first_factors = Some(enrollments);
+        self.first_factors = Some(FirstFactors { enrollments, pages });
         self
     }
 
@@ -653,7 +663,7 @@ impl AuthServiceImpl {
         account: sid_core::models::ProfileId,
         holder: sid_core::models::ProfileId,
     ) -> Result<Option<(InstallationWorkEnrollment, String)>, Status> {
-        let Some(enrollments) = &self.first_factors else {
+        let Some(FirstFactors { enrollments, .. }) = &self.first_factors else {
             return Ok(None);
         };
         let opened = enrollments
@@ -690,9 +700,13 @@ impl AuthServiceImpl {
     /// The enrollments and the enrollment context a browser's `request`
     /// presents with its CSRF header; `None` when this authority enrolls no
     /// assigned account or the request carries no such context, which is an
-    /// ordinary registration.
+    /// ordinary registration. The context is continued on the sign-in page
+    /// or on the installation's own page that opened it (a hosted site's
+    /// console, the site serving no sign-in page): one exact `Origin`
+    /// (RFC 6454 §7), as the installation's browser session admits its
+    /// pages; the context's cookie and CSRF token bind the holder.
     #[allow(clippy::result_large_err)]
-    fn presented_enrollment<'a, T>(
+    async fn presented_enrollment<'a, T>(
         &'a self,
         request: &'a Request<T>,
     ) -> Result<
@@ -702,12 +716,26 @@ impl AuthServiceImpl {
         )>,
         Status,
     > {
-        let Some(enrollments) = &self.first_factors else {
+        let Some(FirstFactors { enrollments, pages }) = &self.first_factors else {
             return Ok(None);
         };
         let metadata = request.metadata();
-        if self.ceremony_client(metadata)? != CeremonyClient::Browser {
-            return Ok(None);
+        match self.ceremony_client(metadata) {
+            Ok(CeremonyClient::Browser) => {}
+            Ok(CeremonyClient::Native) => return Ok(None),
+            Err(not_sign_in_page) => {
+                let mut origins = metadata.get_all("origin").iter();
+                let page = match (origins.next(), origins.next()) {
+                    (Some(origin), None) => match origin.to_str() {
+                        Ok(origin) => pages.admits(origin).await,
+                        Err(_) => false,
+                    },
+                    _ => false,
+                };
+                if !page {
+                    return Err(not_sign_in_page);
+                }
+            }
         }
         let values = |name| {
             metadata
@@ -1524,7 +1552,7 @@ impl AuthService for AuthServiceImpl {
         let zkpp = self.require_zkpp()?;
 
         // An assigned account's first password, continued by its context.
-        if let Some((enrollments, presented)) = self.presented_enrollment(&request)? {
+        if let Some((enrollments, presented)) = self.presented_enrollment(&request).await? {
             let req = request.get_ref();
             return enrollments
                 .password_start(
@@ -1570,7 +1598,7 @@ impl AuthService for AuthServiceImpl {
         let zkpp = self.require_zkpp()?;
 
         let history_max_age_days = self.security_policy().password.history_max_age_days;
-        if let Some((enrollments, presented)) = self.presented_enrollment(&request)? {
+        if let Some((enrollments, presented)) = self.presented_enrollment(&request).await? {
             return enrollments
                 .password_finish(
                     &self.registration,

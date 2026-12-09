@@ -1224,7 +1224,43 @@ pub fn auth_service_enrolling(
             options,
             true,
         )
-        .with_first_factor_enrollments(enrollments),
+        .with_first_factor_enrollments(enrollments, Arc::new(HostedPages)),
+    )
+}
+
+/// The console origin of a hosted test installation, which serves no
+/// sign-in page of its own.
+#[allow(dead_code)]
+pub const HOSTED_CONSOLE_ORIGIN: &str = "https://hosted.sid.example.com";
+
+/// The pages of a hosted test installation: its console only.
+#[allow(dead_code)]
+pub struct HostedPages;
+
+#[async_trait::async_trait]
+impl sid_infra::authn::access::AdmittedOrigins for HostedPages {
+    async fn admits(&self, origin: &str) -> bool {
+        origin == HOSTED_CONSOLE_ORIGIN
+    }
+}
+
+/// As [`auth_service_enrolling`] for a hosted installation: no sign-in page
+/// of its own, its console at [`HOSTED_CONSOLE_ORIGIN`].
+#[allow(dead_code)]
+pub fn auth_service_enrolling_hosted(
+    storage: Arc<dyn StorageBackend>,
+    enrollments: sid::first_factor::FirstFactorEnrollments,
+) -> Arc<AuthServiceImpl> {
+    let mut options = default_auth_options(storage.clone(), None, None, test_revocation());
+    options.without_sign_in_page = true;
+    Arc::new(
+        build_auth_service(
+            storage,
+            Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+            options,
+            true,
+        )
+        .with_first_factor_enrollments(enrollments, Arc::new(HostedPages)),
     )
 }
 

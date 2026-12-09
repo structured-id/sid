@@ -88,9 +88,34 @@ struct Installation {
     admin: Admin,
     auth: Arc<AuthServiceImpl>,
     enrollments: FirstFactorEnrollments,
+    /// The page that continues the enrollment: the sign-in page, or a
+    /// hosted installation's console.
+    page: &'static str,
 }
 
 fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
+    installation_with(
+        storage,
+        common::auth_service_enrolling,
+        common::SIGN_IN_ORIGIN,
+    )
+}
+
+/// A hosted installation: no sign-in page of its own, its console the page
+/// that opens and continues the Work's enrollment.
+fn hosted_installation(storage: Arc<dyn StorageBackend>) -> Installation {
+    installation_with(
+        storage,
+        common::auth_service_enrolling_hosted,
+        common::HOSTED_CONSOLE_ORIGIN,
+    )
+}
+
+fn installation_with(
+    storage: Arc<dyn StorageBackend>,
+    auth: fn(Arc<dyn StorageBackend>, FirstFactorEnrollments) -> Arc<AuthServiceImpl>,
+    page: &'static str,
+) -> Installation {
     let enrollments = || FirstFactorEnrollments::new(storage.clone(), common::test_key_manager());
     Installation {
         admin: Admin::new(
@@ -100,19 +125,20 @@ fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
                 common::test_revocation(),
             )),
         ),
-        auth: common::auth_service_enrolling(storage.clone(), enrollments()),
+        auth: auth(storage.clone(), enrollments()),
         enrollments: enrollments(),
+        page,
         storage,
     }
 }
 
-/// `message` sent by the console presenting `opened`'s cookie and its CSRF
-/// token.
-fn presenting<T>(auth: &AuthServiceImpl, opened: &Opened, message: T) -> Request<T> {
+/// `message` sent by the page at `origin` presenting `opened`'s cookie and
+/// its CSRF token.
+fn presenting<T>(auth: &AuthServiceImpl, origin: &str, opened: &Opened, message: T) -> Request<T> {
     let name = sid_infra::route::enrollment_cookie(auth.browser_cookie().name());
     let mut request = Request::new(message);
     let metadata = request.metadata_mut();
-    metadata.insert("origin", common::SIGN_IN_ORIGIN.parse().unwrap());
+    metadata.insert("origin", origin.parse().unwrap());
     metadata.insert(
         "cookie",
         format!("{name}={}", opened.secret.encode().as_str())
@@ -129,11 +155,18 @@ fn presenting<T>(auth: &AuthServiceImpl, opened: &Opened, message: T) -> Request
 impl Installation {
     /// Enroll `login` through `opened`, as the console sends the steps.
     async fn enroll(&self, opened: &Opened, login: &str) -> Result<(), Status> {
+        self.enroll_from(self.page, opened, login).await
+    }
+
+    /// Enroll `login` through `opened`, the steps sent by the page at
+    /// `origin`.
+    async fn enroll_from(&self, origin: &str, opened: &Opened, login: &str) -> Result<(), Status> {
         let started = common::zkpp_client::start(PASSWORD);
         let start = self
             .auth
             .opaque_zkpp_registration_start(presenting(
                 &self.auth,
+                origin,
                 opened,
                 OpaqueZkppRegistrationStartRequest {
                     principal: login.to_string(),
@@ -147,6 +180,7 @@ impl Installation {
         self.auth
             .opaque_zkpp_registration_finish(presenting(
                 &self.auth,
+                origin,
                 opened,
                 OpaqueZkppRegistrationFinishRequest {
                     operation_id: start.history.expect("its operation").operation_id,
@@ -267,6 +301,43 @@ async fn the_holder_enrolls_the_work_once(at: &Installation) {
     );
 }
 
+/// A hosted installation serves no sign-in page of its own: its console
+/// opens the Work's enrollment and continues it from its own origin, which
+/// the installation admits as one of its pages; another origin presenting
+/// the same context enrolls nothing. Bug prevented: a hosted console's
+/// first password refused with "a browser signs in only on the configured
+/// sign-in page", leaving the hosted Work without a sign-in.
+async fn a_hosted_console_enrolls_the_work(at: &Installation) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let holder = site_administrator(at.storage.as_ref()).await;
+    let created = at
+        .admin
+        .create_installation_work(&administrator(holder))
+        .await
+        .unwrap();
+    assert!(created.enrolls);
+    let opened = at
+        .enrollments
+        .open_for_holder(created.account, holder)
+        .await
+        .unwrap();
+
+    let foreign = at
+        .enroll_from("https://elsewhere.example.com", &opened, "local_admin")
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code(), Code::PermissionDenied, "{foreign:?}");
+
+    at.enroll(&opened, "local_admin").await.unwrap();
+    let held = at
+        .storage
+        .get_profile_by_principal(PrincipalType::Username, "local_admin")
+        .await
+        .unwrap()
+        .expect("the login resolves the Work");
+    assert_eq!(held.id, created.account);
+}
+
 /// The scenarios over isolated PostgreSQL copies, removed at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installation_work() {
@@ -280,6 +351,12 @@ async fn installation_work() {
         common::adopt_operation_period(&backend).await;
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
         the_holder_enrolls_the_work_once(&installation(storage)).await;
+    })
+    .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        a_hosted_console_enrolls_the_work(&hosted_installation(storage)).await;
     })
     .await;
 }

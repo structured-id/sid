@@ -1330,11 +1330,17 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(presentations) => auth_svc.with_own_presentations(presentations),
         None => auth_svc,
     };
+    // Where the installation's pages are placed: the public URL and the
+    // console, as its settings hold them.
+    let web_settings = Arc::new(sid::web_settings::WebSettingsAdmin::new(
+        storage.clone(),
+        &issuer_base,
+    ));
     let auth_svc = if host.first_factor_enrollments {
-        auth_svc.with_first_factor_enrollments(sid::first_factor::FirstFactorEnrollments::new(
-            storage.clone(),
-            key_manager.clone(),
-        ))
+        auth_svc.with_first_factor_enrollments(
+            sid::first_factor::FirstFactorEnrollments::new(storage.clone(), key_manager.clone()),
+            Arc::new(crate::serve::InstallationPages(web_settings.clone())),
+        )
     } else {
         auth_svc
     };
@@ -1565,10 +1571,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         None => sid::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
     };
 
-    let web_settings = Arc::new(sid::web_settings::WebSettingsAdmin::new(
-        storage.clone(),
-        &issuer_base,
-    ));
     // The site summary: what the host says of its build, else this server's
     // own, and the administrator contact the installation's configuration
     // names, if any.
