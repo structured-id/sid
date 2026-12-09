@@ -784,6 +784,81 @@ pub async fn test_central_installation_creates_its_work_once(backend: &dyn Stora
     assert_eq!(backend.administrative_work().await.unwrap(), Some(ra));
 }
 
+/// An installation that prepared its Work for a claim and was then adopted
+/// by central management before anyone claimed it: the step takes that same
+/// prepared Work for its administrator, keeping its identifier, records the
+/// holder and grants it the installation administration. Bug prevented: an
+/// adopted installation whose prepared Work could be neither claimed (the
+/// claim is gone) nor created by the step.
+pub async fn test_an_adopted_installation_takes_its_prepared_work(backend: &dyn StorageBackend) {
+    use sid_core::models::AdministrativeWork;
+    let prepared = prepared_work(backend).await;
+    backend
+        .adopt_central_management(test_audit())
+        .await
+        .unwrap();
+    let holder = stored_profile(backend, "adopted_holder").await.id;
+    make_admin(backend, holder).await;
+
+    let work = backend
+        .create_installation_work(&empty_work(), holder, test_audit())
+        .await
+        .unwrap();
+    assert_eq!(
+        work,
+        AdministrativeWork {
+            profile: prepared,
+            claimed: false,
+            holder: Some(holder),
+        }
+    );
+    assert_eq!(backend.administrative_work().await.unwrap(), Some(work));
+    assert!(administers(backend, prepared).await);
+    // A repeat by another administrator answers the same Work.
+    assert_eq!(
+        backend
+            .create_installation_work(&empty_work(), ProfileId::generate(), test_audit())
+            .await
+            .unwrap(),
+        work
+    );
+}
+
+/// The installation's Work created by the step holds no sign-in until its
+/// holder enrolls one, so it administers nothing yet for the last-
+/// administrator guard: its only administrator cannot remove their own
+/// assignment on its strength. Bug prevented: the site left administered
+/// only by an account nobody can sign in to, its holder unable to reopen
+/// the enrollment without administrator rights.
+pub async fn test_an_unenrolled_work_is_no_last_administrator(backend: &dyn StorageBackend) {
+    backend
+        .adopt_central_management(test_audit())
+        .await
+        .unwrap();
+    let creator = stored_profile(backend, "central_creator").await.id;
+    make_admin(backend, creator).await;
+    let work = backend
+        .create_installation_work(&empty_work(), creator, test_audit())
+        .await
+        .unwrap();
+    assert!(administers(backend, work.profile).await);
+
+    let own = backend
+        .list_role_assignments_for_profile(creator)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(RoleAssignment::administers_installation)
+        .unwrap()
+        .id;
+    let refused = backend.delete_role_assignment(own, test_audit()).await;
+    assert!(
+        matches!(refused, Err(sid_core::Error::InvalidState(_))),
+        "{refused:?}"
+    );
+    assert!(administers(backend, creator).await);
+}
+
 /// A store restored from a snapshot keeps the prepared account: the
 /// identifier taken before the claim is the one the claim enrolls after the
 /// restore, and a snapshot taken after the claim completes it.

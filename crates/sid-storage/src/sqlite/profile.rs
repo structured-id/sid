@@ -1617,23 +1617,44 @@ impl SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<sid_core::models::AdministrativeWork> {
         let mut tx = self.begin_write().await?;
-        match administrative_work(&mut *tx).await? {
-            Some(held) if held.holder.is_some() => return Ok(held),
-            Some(_) => {
-                return Err(SidError::InvalidState(
-                    "the installation's Work was prepared for its claim".into(),
-                ));
-            }
-            None => {}
+        let held = administrative_work(&mut *tx).await?;
+        if let Some(held) = held
+            && held.holder.is_some()
+        {
+            return Ok(held);
         }
         let central: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bootstrap_policy)")
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(format!("bootstrap policy: {e}")))?;
-        if !central {
-            return Err(SidError::InvalidState(
-                "a self-managed installation prepares its Work for its claim".into(),
-            ));
+        match held {
+            // A Work prepared for a claim that central management adopted
+            // before anyone claimed it is taken by this step, keeping its
+            // identifier.
+            Some(prepared) if central && !prepared.claimed => {
+                sqlx::query("UPDATE installation_claim SET holder = ?")
+                    .bind(holder)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| SidError::Storage(format!("take the prepared Work: {e}")))?;
+                super::rbac::grant_installation_administrator(&mut tx, prepared.profile).await?;
+                Self::commit_mutation(tx, "installation:work", audit).await?;
+                return Ok(sid_core::models::AdministrativeWork {
+                    holder: Some(holder),
+                    ..prepared
+                });
+            }
+            Some(_) => {
+                return Err(SidError::InvalidState(
+                    "the installation's Work was prepared for its claim".into(),
+                ));
+            }
+            None if !central => {
+                return Err(SidError::InvalidState(
+                    "a self-managed installation prepares its Work for its claim".into(),
+                ));
+            }
+            None => {}
         }
         super::directory::insert_profile(&mut tx, candidate).await?;
         sqlx::query(

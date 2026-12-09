@@ -206,17 +206,32 @@ where
     .map_err(|e| SidError::Storage(format!("administrator exists: {e}")))
 }
 
+/// The status of the administrator Profile `p` as the last-administrator
+/// guard counts it: its stored status, except that the installation's Work
+/// created by an administrator's step is `unenrolled` until it holds a
+/// principal, since nobody can sign in to it before.
+macro_rules! administrator_status {
+    () => {
+        "CASE WHEN p.id IN (
+             SELECT administrative_work FROM installation_claim WHERE holder IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM principals pr WHERE pr.assigned_profile_id = p.id)
+         THEN 'unenrolled' ELSE p.status END"
+    };
+}
+
 /// The Profiles holding a live installation administrator assignment, with
-/// their status.
+/// their status as the last-administrator guard counts it.
 pub(crate) async fn administrators(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> SidResult<Vec<(ProfileId, String)>> {
-    sqlx::query_as(
-        "SELECT id, status FROM profiles WHERE id IN (
+    sqlx::query_as(concat!(
+        "SELECT id, ",
+        administrator_status!(),
+        " FROM profiles p WHERE id IN (
              SELECT profile_id FROM role_assignments
              WHERE role_id = ? AND scope = ?
-               AND (expires_at IS NULL OR expires_at > ?))",
-    )
+               AND (expires_at IS NULL OR expires_at > ?))"
+    ))
     .bind(Role::installation_administrator().id)
     .bind(sid_core::models::INSTALLATION_SCOPE)
     .bind(fmt_dt(&jiff::Timestamp::now()))
@@ -286,12 +301,14 @@ async fn keep_last_administrator(
 pub(super) async fn administrator_assignments(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> SidResult<Vec<(uuid::Uuid, String)>> {
-    sqlx::query_as(
-        "SELECT ra.id, p.status FROM role_assignments ra
+    sqlx::query_as(concat!(
+        "SELECT ra.id, ",
+        administrator_status!(),
+        " FROM role_assignments ra
          JOIN profiles p ON p.id = ra.profile_id
          WHERE ra.role_id = ? AND ra.scope = ?
-           AND (ra.expires_at IS NULL OR ra.expires_at > ?)",
-    )
+           AND (ra.expires_at IS NULL OR ra.expires_at > ?)"
+    ))
     .bind(Role::installation_administrator().id)
     .bind(sid_core::models::INSTALLATION_SCOPE)
     .bind(fmt_dt(&jiff::Timestamp::now()))

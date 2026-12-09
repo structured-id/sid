@@ -167,6 +167,32 @@ fn held_work(tx: &Statements<'_>) -> SidResult<Option<sid_core::models::Administ
         .transpose()
 }
 
+/// The installation's Work created by an administrator's step while it holds
+/// no principal: nobody can sign in to it yet, so it administers nothing for
+/// the last-administrator guard. Read without holding: a principal written
+/// meanwhile only makes the guard count one administrator fewer.
+pub(super) fn unenrolled_work(tx: &Statements<'_>) -> SidResult<Option<ProfileId>> {
+    let rows = tx.run(
+        "MATCH (p:SidBootstrapPolicy) WHERE p.scope = $scope
+         RETURN p.administrative_work AS work, p.work_holder AS holder",
+        Params::default().with("scope", scope()),
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let (Some(work), Some(_)) = (
+        get_opt_id::<ProfileId>(row, "work")?,
+        get_opt_id::<ProfileId>(row, "holder")?,
+    ) else {
+        return Ok(None);
+    };
+    let signed_in = tx.run(
+        "MATCH (p:SidPrincipal) WHERE p.assigned_profile_id = $work RETURN p.id AS id LIMIT 1",
+        Params::default().with("work", bin(work.as_bytes())),
+    )?;
+    Ok(signed_in.is_empty().then_some(work))
+}
+
 /// Store `work` as the installation's administrative account.
 fn store_work(tx: &Statements<'_>, work: sid_core::models::AdministrativeWork) -> SidResult<()> {
     tx.run(
@@ -747,19 +773,38 @@ impl CoordinodeBackend {
     ) -> SidResult<sid_core::models::AdministrativeWork> {
         let candidate = candidate.clone();
         self.transaction(move |tx| {
-            match held_work(tx)? {
-                Some(held) if held.holder.is_some() => return Ok(Decision::Abandon(held)),
+            let held = held_work(tx)?;
+            if let Some(held) = held
+                && held.holder.is_some()
+            {
+                return Ok(Decision::Abandon(held));
+            }
+            let central = held_central(tx)?;
+            match held {
+                // A Work prepared for a claim that central management
+                // adopted before anyone claimed it is taken by this step,
+                // keeping its identifier.
+                Some(prepared) if central && !prepared.claimed => {
+                    let work = sid_core::models::AdministrativeWork {
+                        holder: Some(holder),
+                        ..prepared
+                    };
+                    store_work(tx, work)?;
+                    super::rbac::grant_installation_administrator(tx, prepared.profile, None)?;
+                    finalize(tx, "installation:work", ctx.clone())?;
+                    return Ok(Decision::Commit(work));
+                }
                 Some(_) => {
                     return Err(SidError::InvalidState(
                         "the installation's Work was prepared for its claim".into(),
                     ));
                 }
+                None if !central => {
+                    return Err(SidError::InvalidState(
+                        "a self-managed installation prepares its Work for its claim".into(),
+                    ));
+                }
                 None => {}
-            }
-            if !held_central(tx)? {
-                return Err(SidError::InvalidState(
-                    "a self-managed installation prepares its Work for its claim".into(),
-                ));
             }
             // The empty profile, the record naming it and its
             // administration, together.
