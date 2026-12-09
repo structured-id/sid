@@ -171,6 +171,10 @@ pub const STEP_UP_READING_METHODS: &[&str] = &[
 /// session's rotated cookie.
 pub const STEP_UP_COMPLETING_METHOD: &str = "/sid.v1.authn.AuthService/CompleteStepUp";
 
+/// The sign-out of the installation's own browser session (the console's):
+/// it reads the session it ends and clears its cookie.
+pub const BROWSER_SIGN_OUT_METHOD: &str = "/sid.v1.authn.AuthService/EndBrowserSession";
+
 /// The consent interaction: the sign-in page reviews and decides, for the
 /// browser's session, the operation the authorization endpoint raised.
 pub const CONSENT_METHODS: &[&str] = &[
@@ -182,7 +186,8 @@ pub const CONSENT_METHODS: &[&str] = &[
 /// The cookies of its issuer the CE endpoint `endpoint` (the path below
 /// `/i/{handle}`) receives and sets: authorization reads the session for
 /// single sign-on, the consent interaction reads it for the operation
-/// authorization raised, end-session reads and clears it, the sign-in ceremonies
+/// authorization raised, end-session and the browser sign-out read and clear
+/// it, a method admitting the browser's own session reads it, the sign-in ceremonies
 /// that complete a session set it, a second factor completing a pending
 /// sign-in (TOTP or a recovery code) reads that context first, the
 /// first-factor enrollment it is offered only reads it, and a step-up of the
@@ -228,6 +233,7 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
                 Some(SessionCookieUse::ReadAndIssue)
             }
             Some(method) if ISSUING_METHODS.contains(&method) => Some(SessionCookieUse::Issue),
+            Some(BROWSER_SIGN_OUT_METHOD) => Some(SessionCookieUse::ReadAndClear),
             Some(method)
                 if CONSENT_METHODS.contains(&method)
                     || PENDING_ENROLLING_METHODS.contains(&method)

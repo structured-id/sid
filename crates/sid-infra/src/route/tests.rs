@@ -178,6 +178,18 @@ fn a_method_admitting_the_own_session_reads_it() {
     );
 }
 
+/// A console signing out of the installation's own session reads it and
+/// clears its cookie in the answer.
+/// Bug prevented: an edge reading the sign-out as a read only, stripping the
+/// clearing `Set-Cookie`, so the revoked session's cookie stayed in the
+/// browser.
+#[test]
+fn the_browser_sign_out_reads_and_clears_the_session() {
+    let cookies = issuer_cookies("/api/sid.v1.authn.AuthService/EndBrowserSession");
+    assert_eq!(cookies.session, Some(SessionCookieUse::ReadAndClear));
+    assert!(cookies.receives_session() && cookies.sets_session());
+}
+
 /// The sign-in page steps its live session up by its cookie: the context
 /// read that offers the step-up and the challenge request read the session,
 /// and the completion reads it and sets the rotated cookie.
