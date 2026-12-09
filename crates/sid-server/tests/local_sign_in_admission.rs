@@ -184,11 +184,11 @@ async fn a_console_page_reads_its_direct_sign_in_context() {
 }
 
 /// With the issuer's provisioned federated entry live, the console's direct
-/// sign-in, whose own flow starts at the federated entry, is offered it
-/// beside the local sign-in where the page takes that, and as its one way in
-/// where it does not, such as a hosted Community site's page on the shared
-/// host. Bug prevented: a console page offering nothing at all, or losing
-/// its federated entry once a delegated host admits the local sign-in.
+/// sign-in, the site's ordinary entry with no configured presentation of its
+/// ways in, reports every admitted way in: both where the page takes the
+/// local sign-in, the federated entry alone where it does not, such as a
+/// hosted Community site's page on the shared host. Bug prevented: a console
+/// page offering nothing at all, or a way in dropped by an invented setting.
 #[tokio::test]
 async fn the_consoles_direct_sign_in_offers_its_federated_entry() {
     use sid_proto::sid::v1::SignInBranch;

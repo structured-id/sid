@@ -1038,7 +1038,7 @@ impl Authorizations {
         // With the issuer the request was checked at: the branches depend on
         // the page asking and the host serving it, so the server that answers
         // the page names them for that issuer.
-        let federation_button = client.show_federation_button;
+        let federation_button = Some(client.show_federation_button);
         let context = SignInContext {
             issuer: issuer.canonical_url.clone(),
             client_name: client.client_name,
@@ -1124,9 +1124,11 @@ pub struct ReadContext {
     pub context: SignInContext,
     /// The issuer the request was checked at.
     pub issuer: OidcIssuer,
-    /// Whether the requesting client's entry presents the federated entry as
-    /// its own way in beside the local sign-in, as its registration sets.
-    pub federation_button: bool,
+    /// Whether the asking entry presents the federated entry as its own way
+    /// in beside the local sign-in, as its configuration sets; `None` where
+    /// no configuration of that presentation exists, so every admitted way
+    /// in is reported.
+    pub federation_button: Option<bool>,
 }
 
 /// The sign-in page's live browser session at an issuer, with what judges

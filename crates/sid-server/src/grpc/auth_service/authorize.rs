@@ -276,9 +276,10 @@ impl AuthServiceImpl {
                     ..SignInContext::default()
                 },
                 issuer,
-                // The console's own flow starts at the federated entry; a
-                // page that also takes the local sign-in offers both.
-                federation_button: true,
+                // The site's ordinary entry, as the console starts it: no
+                // configuration of how its ways in are presented exists
+                // here, so the context reports every admitted way in.
+                federation_button: None,
             }
         };
         context.admitted_branches = self
@@ -326,14 +327,15 @@ impl AuthServiceImpl {
     /// its local sign-in where [`Self::local_branch_admitted`] says so, and its
     /// federated entry while its provisioned connection is live. Beside the
     /// local sign-in the federated entry is offered only where the entry's
-    /// own configuration presents it (`federation_button`); otherwise the
-    /// connections are not even read, so a direct local form never depends on
-    /// them.
+    /// own configuration presents it (`federation_button`), and the
+    /// connections are then not even read, so a direct local form never
+    /// depends on them; an entry without such a configuration reports every
+    /// admitted way in.
     pub(crate) async fn admitted_branches(
         &self,
         metadata: &MetadataMap,
         issuer: &OidcIssuer,
-        federation_button: bool,
+        federation_button: Option<bool>,
     ) -> Result<Vec<sid_proto::sid::v1::authn::SignInBranch>, Status> {
         use sid_proto::sid::v1::authn::SignInBranch;
         let mut branches = Vec::new();
@@ -341,7 +343,7 @@ impl AuthServiceImpl {
         if local {
             branches.push(SignInBranch::Local);
         }
-        if (!local || federation_button) && self.federation_live(issuer).await? {
+        if (!local || federation_button != Some(false)) && self.federation_live(issuer).await? {
             branches.push(SignInBranch::Federation);
         }
         Ok(branches)
