@@ -1059,9 +1059,9 @@ checksum = "396de984970346b0d9e93d1415082923c679e5ae5c3ee3dcbd104f5610af126b"
 
 [[package]]
 name = "coordinode-cluster"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cbc1445f7a04e48413aa6273c001e608872046308b6d1f0d57e9a9cffd419fa"
+checksum = "9303f823855c34c8d0a71b9aefb355fe6dc67d0295e77d323c9fe469100e976b"
 dependencies = [
  "coordinode-storage",
  "parking_lot 0.13.0",
@@ -1074,9 +1074,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-core"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9626df20dc0212b25bece974cdafd193e6d72248813e8be0ef30c494f5802d12"
+checksum = "ef23527b0458f5eb5397b9d068251a74434a3b0ebfac819b43d9a707faa69963"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1096,9 +1096,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-embed"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a4c8f4416252353afb9b08c598dee5453a4aa96eb7b9e98562bb1c02b55c79f"
+checksum = "9ab1c4706cc9b9c6179303ca93fe4436e4b46c316b20b11d47e55d7dc89b495d"
 dependencies = [
  "coordinode-core",
  "coordinode-lsm-tree",
@@ -1149,9 +1149,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-modality"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ea18d62e03f4c65154426fbfbeb2e238e0b8e5c7405912e798df71f230b6159"
+checksum = "7423fc410456c5cc0d1f9f9d078d8595aa495e84ad1ae0c1605546eeb5a2da14"
 dependencies = [
  "coordinode-core",
  "coordinode-lsm-tree",
@@ -1168,9 +1168,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-query"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae91a2664bf6b2f861b4177269948f7e4e939628905e25336902d43fa6afa561"
+checksum = "654dbd6ff71d0c97dcc26bd738d23736f5ed82568a0a830f21d853afa78ff953"
 dependencies = [
  "coordinode-cluster",
  "coordinode-core",
@@ -1201,9 +1201,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-replicate"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45132cd8d784f1be5f740677b98966af1b0a2e0450c2f273fc8e1643c809cb04"
+checksum = "5bdd16fca76568932c19600d032f8bdd53b1fd20c8d60123cdac7dd4b6c81c5d"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -1217,9 +1217,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-search"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aec1c1e26e5c28437e64be7945af5a8c0230c11fa48ee9550be1883689c60341"
+checksum = "8512647c8365f2851f4511a07b73374d26df88a1a8f1eb772b9e864ea0f667e4"
 dependencies = [
  "aes-gcm",
  "coordinode-core",
@@ -1237,9 +1237,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-storage"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f09b0255568d0637b1fdeb51e5498f4e8e566997dd77ad497155fd44721c6f3f"
+checksum = "c5ce95fae4fe136fbefffb3d1c170e51413f6cc65390bd4e8ce0ecec9781cb5a"
 dependencies = [
  "byteorder-lite",
  "bytes",
@@ -1272,9 +1272,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-vector"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "447b1b17b6e6b831675a34b861b5d0274d74a7e57a2c65f4cbd25ddc2bb27724"
+checksum = "6524c79046e1617958cd09a1657fc6b34f25dbb106a77305be431f7cf32feb74"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
