@@ -256,14 +256,15 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
 /// endpoint reads it. A method without an HTTP binding (the RPC form of
 /// authorization, whose browser endpoint is `/oauth2/authorize`) is not one.
 /// Read from the methods' own declarations, which the route declarations
-/// carry; without them no method is classified so.
+/// carry; without them no method is classified so. An issuer path serves
+/// these methods beside its sign-in surface.
 #[cfg(feature = "issuer-routes")]
-fn admits_own_session(method: &str) -> bool {
+pub fn admits_own_session(method: &str) -> bool {
     OWN_SESSION_METHODS.contains(method)
 }
 
 #[cfg(not(feature = "issuer-routes"))]
-fn admits_own_session(_: &str) -> bool {
+pub fn admits_own_session(_: &str) -> bool {
     false
 }
 

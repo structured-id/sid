@@ -73,6 +73,26 @@ fn the_public_settings_are_published() {
     assert!(BROWSER_METHODS.contains(&method), "{method}");
 }
 
+/// An installation reached only through its issuer path (a hosted site on a
+/// shared host) has its pages call every published method that admits their
+/// own session there: the console's session check and its administration.
+/// The edge forwards the session to exactly these methods.
+/// Bug prevented: a hosted console refused every call but sign-in with "no
+/// such method under an issuer path".
+#[test]
+fn the_own_session_methods_are_published() {
+    for method in [
+        "/sid.v1.authn.AuthService/GetBrowserSession",
+        "/sid.v1.projects.ProjectService/CreateApplication",
+        "/sid.v1.authz.AuthzService/ListRoles",
+    ] {
+        assert!(published(method), "{method}");
+    }
+    // The sign-in surface stays published; a method the schema lacks is not.
+    assert!(published("/sid.v1.authn.AuthService/OpaqueLoginStart"));
+    assert!(!published("/sid.v1.authn.AuthService/NoSuchMethod"));
+}
+
 /// Anything else is no addressed call: no handle, no `api` segment, a longer
 /// segment that only starts with it, the transport-named mount the API path
 /// replaced, another issuer endpoint, a root gRPC path.
