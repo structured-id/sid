@@ -235,6 +235,18 @@ async fn a_hosted_console_serves_its_site() {
     )
     .await;
     assert_eq!(config["signInUrl"], page.as_str());
+
+    // The site offers no sign-in now: the console is told so (null), never
+    // left to fall back to account pages the site does not have.
+    *start.0.lock().unwrap() = None;
+    tokio::time::sleep(SIGN_IN_RECENT).await;
+    let config = config_of(
+        &console,
+        "runtime.internal:8080",
+        &format!("{mount}config.json"),
+    )
+    .await;
+    assert_eq!(config.get("signInUrl"), Some(&serde_json::Value::Null));
 }
 
 /// An installation on its own URL keeps its contract: the console names its

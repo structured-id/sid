@@ -480,8 +480,13 @@ impl Console {
             Some(router) => router,
             None => {
                 let mut extra = serde_json::json!({ "installationUrl": installation });
-                if let Some(sign_in) = &sign_in {
-                    extra["signInUrl"] = serde_json::Value::from(sign_in.as_str());
+                // An addressed console always names its sign-in: `null` when
+                // the site offers none now, which is not the account pages
+                // an installation on its own URL signs in at.
+                if matches!(self.reach, Reach::Addressed { .. }) {
+                    extra["signInUrl"] = sign_in
+                        .as_deref()
+                        .map_or(serde_json::Value::Null, serde_json::Value::from);
                 }
                 match UiBundle::new(&self.dir, &mount, &bundle_config(extra)) {
                     Ok(bundle) => sid_ui_host::router(bundle),
