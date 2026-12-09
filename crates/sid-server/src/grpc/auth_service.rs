@@ -1139,13 +1139,13 @@ impl AuthServiceImpl {
         request: &Request<T>,
     ) -> Result<BrowserStepUp, Status> {
         let metadata = request.metadata();
-        if self
-            .page_client(metadata, request.extensions().get())
-            .await?
-            != CeremonyClient::Browser
-        {
+        let addressed = request.extensions().get();
+        if self.page_client(metadata, addressed).await? != CeremonyClient::Browser {
             return Err(session_ended());
         }
+        // A step-up is the issuer's own ceremony: only a page that may take
+        // the local sign-in now performs it, the configured page included.
+        self.admit_local_branch(metadata, addressed).await?;
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
         match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
             BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
@@ -1169,10 +1169,16 @@ impl AuthServiceImpl {
         request: &Request<T>,
     ) -> Result<Option<sid_core::models::Session>, Status> {
         let metadata = request.metadata();
+        let addressed = request.extensions().get();
         if !matches!(
-            self.page_client(metadata, request.extensions().get()).await,
+            self.page_client(metadata, addressed).await,
             Ok(CeremonyClient::Browser)
         ) {
+            return Ok(None);
+        }
+        // Its step-up is offered only to a page that may take the local
+        // sign-in now, the configured page included.
+        if self.admit_local_branch(metadata, addressed).await.is_err() {
             return Ok(None);
         }
         let Some(secret) = self.sign_ins.cookie().secret(

@@ -1692,6 +1692,44 @@ async fn an_admitted_page_steps_its_live_session_up() {
     );
 }
 
+/// The configured sign-in page itself steps no live session up once the
+/// host withdraws its local sign-in: the step-up is a local ceremony and
+/// follows the same admission as every other. Bug prevented: a page whose
+/// admitted branches exclude the local sign-in still elevating a session
+/// with a local factor because it is the configured page.
+#[tokio::test]
+async fn a_withdrawn_configured_page_steps_no_session_up() {
+    let seed = sid_authn::generate_secret();
+    let admission = Arc::new(AdmittedAt {
+        origin: SIGN_IN_ORIGIN,
+        admitted: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (svc, _policy, profile) = admitting_services(&seed, admission).await;
+    let (cookie, csrf, _) = live_browser_session(&svc, profile, jiff::SignedDuration::ZERO).await;
+    let refused = svc
+        .auth
+        .request_step_up(addressed(
+            &svc,
+            from_sign_in_page(
+                RequestStepUpRequest {
+                    method: StepUpMethod::Totp as i32,
+                },
+                &cookie,
+                Some(&csrf),
+            ),
+            SIGN_IN_ORIGIN,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused).as_deref(), Some("SIGN_IN_REFUSED"));
+    assert!(
+        session_named(&svc, &cookie)
+            .await
+            .is_some_and(|s| !s.amr.iter().any(|m| m == "otp")),
+        "nothing elevated"
+    );
+}
+
 /// The sign-in page's step-up is judged by its session's decay: a session
 /// signed in five hours ago may step up only with a passkey, so its valid
 /// TOTP code is refused and the session keeps its cookie, unelevated. Bug
