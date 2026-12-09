@@ -417,6 +417,13 @@ fn password_refusal(e: sid::password::PasswordError) -> Status {
     }
 }
 
+/// The first factors of accounts the host assigned, and the console page
+/// that opens their enrollment contexts and continues them.
+struct FirstFactors {
+    enrollments: sid::first_factor::FirstFactorEnrollments,
+    console: Arc<dyn sid_infra::authn::access::AdmittedOrigins>,
+}
+
 pub struct AuthServiceImpl {
     pub(crate) storage: Arc<dyn StorageBackend>,
     /// What callers' tokens are verified with.
@@ -471,7 +478,14 @@ pub struct AuthServiceImpl {
     email_registrations: sid::email_registration::EmailRegistrations,
     /// The first factors of accounts the host assigned, continued by their
     /// enrollment context; none where the host assigns no account.
-    first_factors: Option<sid::first_factor::FirstFactorEnrollments>,
+    first_factors: Option<FirstFactors>,
+    /// Where the host decides whether a page may take the issuer's local
+    /// sign-in (a hosted site's routing owner); none where the installation's
+    /// own sign-in page is the only page that runs its ceremonies.
+    local_admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
+    /// The installation's entry connections: an issuer with a live
+    /// provisioned connection offers its federated entry.
+    entry_connections: Option<Arc<sid::entry_connections::EntryConnections>>,
     /// Browser authorization requests kept while the user signs in, by
     /// reference, shared by every replica.
     authorizations: sid::oauth::authorization::Authorizations,
@@ -628,18 +642,46 @@ impl AuthServiceImpl {
             registration,
             email_registrations,
             first_factors: None,
+            local_admission: None,
+            entry_connections: None,
             cascade,
         }
     }
 
+    /// Decide through `admission` whether a page may take the issuer's local
+    /// sign-in: the branches a sign-in page is offered and every local
+    /// ceremony's start and completion follow it.
+    pub fn with_local_sign_in_admission(
+        mut self,
+        admission: Arc<dyn sid_authn::login_policy::LocalSignInAdmission>,
+    ) -> Self {
+        self.local_admission = Some(admission);
+        self
+    }
+
+    /// Offer the federated entry of an issuer whose provisioned connection
+    /// among `connections` is live.
+    pub fn with_entry_connections(
+        mut self,
+        connections: Arc<sid::entry_connections::EntryConnections>,
+    ) -> Self {
+        self.entry_connections = Some(connections);
+        self
+    }
+
     /// Continue the first password of accounts the host assigned through
     /// `enrollments`: a password registration presenting an enrollment
-    /// context cookie enrolls that context's account.
+    /// context cookie enrolls that context's account, from the sign-in page
+    /// or from the `console` page that opened the context.
     pub fn with_first_factor_enrollments(
         mut self,
         enrollments: sid::first_factor::FirstFactorEnrollments,
+        console: Arc<dyn sid_infra::authn::access::AdmittedOrigins>,
     ) -> Self {
-        self.first_factors = Some(enrollments);
+        self.first_factors = Some(FirstFactors {
+            enrollments,
+            console,
+        });
         self
     }
 
@@ -653,7 +695,7 @@ impl AuthServiceImpl {
         account: sid_core::models::ProfileId,
         holder: sid_core::models::ProfileId,
     ) -> Result<Option<(InstallationWorkEnrollment, String)>, Status> {
-        let Some(enrollments) = &self.first_factors else {
+        let Some(FirstFactors { enrollments, .. }) = &self.first_factors else {
             return Ok(None);
         };
         let opened = enrollments
@@ -690,9 +732,11 @@ impl AuthServiceImpl {
     /// The enrollments and the enrollment context a browser's `request`
     /// presents with its CSRF header; `None` when this authority enrolls no
     /// assigned account or the request carries no such context, which is an
-    /// ordinary registration.
+    /// ordinary registration. A context is continued on the sign-in page or
+    /// on the console page that opened it, by one exact Origin (RFC 6454
+    /// §7); the console is admitted for nothing but a presented context.
     #[allow(clippy::result_large_err)]
-    fn presented_enrollment<'a, T>(
+    async fn presented_enrollment<'a, T>(
         &'a self,
         request: &'a Request<T>,
     ) -> Result<
@@ -702,20 +746,39 @@ impl AuthServiceImpl {
         )>,
         Status,
     > {
-        let Some(enrollments) = &self.first_factors else {
+        let Some(FirstFactors {
+            enrollments,
+            console,
+        }) = &self.first_factors
+        else {
             return Ok(None);
         };
         let metadata = request.metadata();
-        if self.ceremony_client(metadata)? != CeremonyClient::Browser {
-            return Ok(None);
-        }
         let values = |name| {
             metadata
                 .get_all(name)
                 .iter()
                 .filter_map(|value| value.to_str().ok())
         };
-        let Some(secret) = self.enrollment_cookie().secret(values("cookie")) else {
+        let secret = self.enrollment_cookie().secret(values("cookie"));
+        match self.ceremony_client(metadata) {
+            Ok(CeremonyClient::Browser) => {}
+            Ok(CeremonyClient::Native) => return Ok(None),
+            Err(not_sign_in_page) => {
+                let mut origins = metadata.get_all("origin").iter();
+                let from_console = match (secret.is_some(), origins.next(), origins.next()) {
+                    (true, Some(origin), None) => match origin.to_str() {
+                        Ok(origin) => console.admits(origin).await,
+                        Err(_) => false,
+                    },
+                    _ => false,
+                };
+                if !from_console {
+                    return Err(not_sign_in_page);
+                }
+            }
+        }
+        let Some(secret) = secret else {
             return Ok(None);
         };
         Ok(Some((
@@ -1399,6 +1462,8 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueLoginStartRequest>,
     ) -> Result<Response<OpaqueLoginStartResponse>, Status> {
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let req = request.into_inner();
         let started = self
@@ -1420,6 +1485,8 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<OpaqueLoginFinishResponse>, Status> {
         // Refused before the attempt is consumed.
         let client = self.ceremony_client(request.metadata())?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
@@ -1524,7 +1591,7 @@ impl AuthService for AuthServiceImpl {
         let zkpp = self.require_zkpp()?;
 
         // An assigned account's first password, continued by its context.
-        if let Some((enrollments, presented)) = self.presented_enrollment(&request)? {
+        if let Some((enrollments, presented)) = self.presented_enrollment(&request).await? {
             let req = request.get_ref();
             return enrollments
                 .password_start(
@@ -1570,7 +1637,7 @@ impl AuthService for AuthServiceImpl {
         let zkpp = self.require_zkpp()?;
 
         let history_max_age_days = self.security_policy().password.history_max_age_days;
-        if let Some((enrollments, presented)) = self.presented_enrollment(&request)? {
+        if let Some((enrollments, presented)) = self.presented_enrollment(&request).await? {
             return enrollments
                 .password_finish(
                     &self.registration,
@@ -1732,6 +1799,8 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnAuthenticationStartRequest>,
     ) -> Result<Response<WebAuthnAuthenticationStartResponse>, Status> {
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         self.passkeys
             .authentication_start(&self.sign_ins, request.into_inner())
             .await
@@ -1747,6 +1816,8 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<WebAuthnAuthenticationFinishResponse>, Status> {
         // Refused before the ceremony is consumed.
         let client = self.ceremony_client(request.metadata())?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
@@ -1812,6 +1883,7 @@ impl AuthService for AuthServiceImpl {
         let offered = session.is_some();
         let context = self
             .sign_in_context(
+                request.metadata(),
                 &request.get_ref().authorization_request,
                 addressed.as_ref(),
                 session,
@@ -1948,6 +2020,8 @@ impl AuthService for AuthServiceImpl {
         request: Request<RequestMagicLinkRequest>,
     ) -> Result<Response<RequestMagicLinkResponse>, Status> {
         let magic_link = self.require_magic_links()?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         self.email_sign_in()
             .request_link(magic_link, &request.into_inner().principal)
             .await
@@ -1964,6 +2038,8 @@ impl AuthService for AuthServiceImpl {
         let magic_link = self.require_magic_links()?;
         // Refused before the link is consumed.
         let client = self.ceremony_client(request.metadata())?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
@@ -2130,6 +2206,8 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<LegacyMigrateStartRequest>,
     ) -> Result<Response<LegacyMigrateStartResponse>, Status> {
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         self.imported_passwords
             .start(&self.sign_ins, client_ip, request.into_inner())
@@ -2146,6 +2224,8 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<LegacyMigrateFinishResponse>, Status> {
         // Refused before the migration is consumed.
         let client = self.ceremony_client(request.metadata())?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
@@ -2345,6 +2425,8 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestOtpRequest>,
     ) -> Result<Response<RequestOtpResponse>, Status> {
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         self.email_sign_in()
             .request_code(&self.otp, &request.into_inner().principal)
             .await
@@ -2359,6 +2441,8 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<VerifyOtpResponse>, Status> {
         // Refused before the code is spent.
         let client = self.ceremony_client(request.metadata())?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
@@ -2767,6 +2851,8 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestPasswordResetRequest>,
     ) -> Result<Response<RequestPasswordResetResponse>, Status> {
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         self.password_resets()
             .request(&request.into_inner().principal)
             .await
@@ -2811,6 +2897,8 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<CompletePasswordResetResponse>, Status> {
         // Refused before the reset is consumed.
         let client = self.ceremony_client(request.metadata())?;
+        self.admit_local_branch(request.metadata(), request.extensions().get())
+            .await?;
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let zkpp = self.require_zkpp()?;

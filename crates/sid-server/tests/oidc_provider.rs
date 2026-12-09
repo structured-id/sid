@@ -4380,6 +4380,53 @@ async fn sign_in_context(
         .map(tonic::Response::into_inner)
 }
 
+/// The context names the branches the issuer admits for the page reading it:
+/// its own sign-in page is offered the local sign-in, a read without that
+/// page's Origin none, and no federated entry without a live provisioned
+/// connection. URL hints play no part. Bug prevented: a sign-in page that
+/// could only guess its issuer's branches from URL hints.
+#[tokio::test]
+async fn the_sign_in_context_names_the_admitted_branches() {
+    use sid_proto::sid::v1::SignInBranch;
+    let browser = browser(Some(LOGIN_URL)).await;
+    let response = no_redirects()
+        .get(with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .send()
+        .await
+        .unwrap();
+    let rd = redirect_query(&response, LOGIN_URL)["rd"].clone();
+    let svc = &browser.user.svc;
+    let read = |origin: Option<&'static str>| {
+        use sid_proto::sid::v1::auth_service_server::AuthService;
+        let mut request = tonic::Request::new(sid_proto::sid::v1::GetSignInContextRequest {
+            authorization_request: rd.clone(),
+        });
+        if let Some(origin) = origin {
+            request
+                .metadata_mut()
+                .insert("origin", origin.parse().unwrap());
+        }
+        request
+            .extensions_mut()
+            .insert(sid_authn::issuer::AddressedIssuer(svc.issuer.clone()));
+        async move { svc.auth.get_sign_in_context(request).await }
+    };
+
+    let from_page = read(Some(common::SIGN_IN_ORIGIN))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        from_page.admitted_branches,
+        vec![SignInBranch::Local as i32]
+    );
+    let elsewhere = read(None).await.unwrap().into_inner();
+    assert!(elsewhere.admitted_branches.is_empty(), "{elsewhere:?}");
+}
+
 /// The sign-in page reads the context of the request it was sent to
 /// complete: the issuer the request addressed and the client's name. Reading
 /// consumes nothing: twice gives the same answer, and the kept request still

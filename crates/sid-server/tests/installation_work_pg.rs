@@ -106,13 +106,13 @@ fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
     }
 }
 
-/// `message` sent by the console presenting `opened`'s cookie and its CSRF
-/// token.
-fn presenting<T>(auth: &AuthServiceImpl, opened: &Opened, message: T) -> Request<T> {
+/// `message` sent by the page at `origin` presenting `opened`'s cookie and
+/// its CSRF token.
+fn presenting<T>(auth: &AuthServiceImpl, origin: &str, opened: &Opened, message: T) -> Request<T> {
     let name = sid_infra::route::enrollment_cookie(auth.browser_cookie().name());
     let mut request = Request::new(message);
     let metadata = request.metadata_mut();
-    metadata.insert("origin", common::SIGN_IN_ORIGIN.parse().unwrap());
+    metadata.insert("origin", origin.parse().unwrap());
     metadata.insert(
         "cookie",
         format!("{name}={}", opened.secret.encode().as_str())
@@ -127,13 +127,21 @@ fn presenting<T>(auth: &AuthServiceImpl, opened: &Opened, message: T) -> Request
 }
 
 impl Installation {
-    /// Enroll `login` through `opened`, as the console sends the steps.
+    /// Enroll `login` through `opened`, as the sign-in page sends the steps.
     async fn enroll(&self, opened: &Opened, login: &str) -> Result<(), Status> {
+        self.enroll_from(common::SIGN_IN_ORIGIN, opened, login)
+            .await
+    }
+
+    /// Enroll `login` through `opened`, the steps sent by the page at
+    /// `origin`.
+    async fn enroll_from(&self, origin: &str, opened: &Opened, login: &str) -> Result<(), Status> {
         let started = common::zkpp_client::start(PASSWORD);
         let start = self
             .auth
             .opaque_zkpp_registration_start(presenting(
                 &self.auth,
+                origin,
                 opened,
                 OpaqueZkppRegistrationStartRequest {
                     principal: login.to_string(),
@@ -147,6 +155,7 @@ impl Installation {
         self.auth
             .opaque_zkpp_registration_finish(presenting(
                 &self.auth,
+                origin,
                 opened,
                 OpaqueZkppRegistrationFinishRequest {
                     operation_id: start.history.expect("its operation").operation_id,
@@ -267,6 +276,61 @@ async fn the_holder_enrolls_the_work_once(at: &Installation) {
     );
 }
 
+/// The console the administrator placed on its own host sets the Work's
+/// first password through the context it opened, from that exact origin;
+/// another origin presenting the same context enrolls nothing, and the
+/// console without a context is no sign-in page: its ordinary registration is
+/// refused. Bug prevented: an administrator whose console was moved to a
+/// permitted host could not set the first password of the Work they created
+/// ("a browser signs in only on the configured sign-in page").
+async fn the_console_sets_the_first_password(at: &Installation) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let holder = site_administrator(at.storage.as_ref()).await;
+    let created = at
+        .admin
+        .create_installation_work(&administrator(holder))
+        .await
+        .unwrap();
+    let opened = at
+        .enrollments
+        .open_for_holder(created.account, holder)
+        .await
+        .unwrap();
+
+    let foreign = at
+        .enroll_from("https://elsewhere.example.com", &opened, "local_admin")
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code(), Code::PermissionDenied, "{foreign:?}");
+
+    let mut ordinary = Request::new(OpaqueZkppRegistrationStartRequest {
+        principal: "someone".into(),
+        registration_request: common::zkpp_client::start(PASSWORD).request,
+        claim_token: None,
+        invite_code: None,
+    });
+    ordinary
+        .metadata_mut()
+        .insert("origin", common::CONSOLE_ORIGIN.parse().unwrap());
+    let refused = at
+        .auth
+        .opaque_zkpp_registration_start(ordinary)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+
+    at.enroll_from(common::CONSOLE_ORIGIN, &opened, "local_admin")
+        .await
+        .unwrap();
+    let held = at
+        .storage
+        .get_profile_by_principal(PrincipalType::Username, "local_admin")
+        .await
+        .unwrap()
+        .expect("the login resolves the Work");
+    assert_eq!(held.id, created.account);
+}
+
 /// The scenarios over isolated PostgreSQL copies, removed at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installation_work() {
@@ -280,6 +344,12 @@ async fn installation_work() {
         common::adopt_operation_period(&backend).await;
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
         the_holder_enrolls_the_work_once(&installation(storage)).await;
+    })
+    .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        the_console_sets_the_first_password(&installation(storage)).await;
     })
     .await;
 }

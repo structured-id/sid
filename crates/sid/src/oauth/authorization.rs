@@ -1009,7 +1009,7 @@ impl Authorizations {
         authorization_request: &str,
         addressed: Option<&AddressedIssuer>,
         browser: Option<BrowserProbe<'_>>,
-    ) -> Result<SignInContext, AuthorizationError> {
+    ) -> Result<(SignInContext, OidcIssuer), AuthorizationError> {
         let named = named(oauth, authorization_request).await?;
         let (client, issuer, kept) = match named.request_uri.strip_prefix(OPERATION_URI_PREFIX) {
             Some(operation) => {
@@ -1035,11 +1035,16 @@ impl Authorizations {
             (Some(browser), Some(kept)) => step_up_offer(oauth, &client, &kept, browser).await?,
             _ => None,
         };
-        Ok(SignInContext {
-            issuer: issuer.canonical_url,
+        // With the issuer the request was checked at: the branches depend on
+        // the page asking and the host serving it, so the server that answers
+        // the page names them for that issuer.
+        let context = SignInContext {
+            issuer: issuer.canonical_url.clone(),
             client_name: client.client_name,
             step_up,
-        })
+            admitted_branches: Vec::new(),
+        };
+        Ok((context, issuer))
     }
 
     /// What the kept request `authorization_request` continues asks of the

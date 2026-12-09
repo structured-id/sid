@@ -1208,9 +1208,25 @@ fn build_auth_service(
     }
 }
 
+/// The console origin of the test installations: another host than their
+/// sign-in page, as an administrator may place it.
+#[allow(dead_code)]
+pub const CONSOLE_ORIGIN: &str = "https://console.sid.example.com";
+
+/// The test installations' console page, at [`CONSOLE_ORIGIN`].
+#[allow(dead_code)]
+pub struct TestConsole;
+
+#[async_trait::async_trait]
+impl sid_infra::authn::access::AdmittedOrigins for TestConsole {
+    async fn admits(&self, origin: &str) -> bool {
+        origin == CONSOLE_ORIGIN
+    }
+}
+
 /// The authentication service over `storage` with the CE defaults, whose
 /// host continues the first password of the accounts it assigns through
-/// `enrollments`.
+/// `enrollments`, from the sign-in page or its console.
 #[allow(dead_code)]
 pub fn auth_service_enrolling(
     storage: Arc<dyn StorageBackend>,
@@ -1224,7 +1240,42 @@ pub fn auth_service_enrolling(
             options,
             true,
         )
-        .with_first_factor_enrollments(enrollments),
+        .with_first_factor_enrollments(enrollments, Arc::new(TestConsole)),
+    )
+}
+
+/// A host's admission of the local sign-in for one page origin only.
+#[allow(dead_code)]
+pub struct LocalSignInAt(pub &'static str);
+
+#[async_trait::async_trait]
+impl sid_authn::login_policy::LocalSignInAdmission for LocalSignInAt {
+    async fn admits(
+        &self,
+        _issuer: &sid_core::models::OidcIssuer,
+        page: &url::Origin,
+    ) -> Result<bool, sid_authn::login_policy::LoginPolicyUnavailable> {
+        Ok(page.ascii_serialization() == self.0)
+    }
+}
+
+/// The authentication service over `storage` with the CE defaults and the
+/// test sign-in page, whose host admits the local sign-in as `admission`
+/// decides.
+#[allow(dead_code)]
+pub fn auth_service_admitting(
+    storage: Arc<dyn StorageBackend>,
+    admission: Arc<dyn sid_authn::login_policy::LocalSignInAdmission>,
+) -> Arc<AuthServiceImpl> {
+    let options = default_auth_options(storage.clone(), None, None, test_revocation());
+    Arc::new(
+        build_auth_service(
+            storage,
+            Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+            options,
+            true,
+        )
+        .with_local_sign_in_admission(admission),
     )
 }
 

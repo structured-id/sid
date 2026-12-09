@@ -229,9 +229,12 @@ impl AuthServiceImpl {
     /// The context of the kept request `authorization_request` continues (see
     /// [`sid::oauth::authorization::Authorizations::sign_in_context`]).
     /// With `session`, the sign-in page's live browser session at this
-    /// authority: the context may then offer its step-up.
+    /// authority: the context may then offer its step-up. The branches it
+    /// names are the ones the issuer admits for the page that sent
+    /// `metadata`.
     pub(crate) async fn sign_in_context(
         &self,
+        metadata: &MetadataMap,
         authorization_request: &str,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
         session: Option<sid_core::models::Session>,
@@ -241,10 +244,133 @@ impl AuthServiceImpl {
             factors: &self.second_factors,
             session,
         });
-        self.authorizations
+        let (mut context, issuer) = self
+            .authorizations
             .sign_in_context(&self.oauth, authorization_request, addressed, browser)
             .await
-            .map_err(authorization_refusal)
+            .map_err(authorization_refusal)?;
+        context.admitted_branches = self
+            .admitted_branches(metadata, &issuer)
+            .await?
+            .into_iter()
+            .map(|branch| branch as i32)
+            .collect();
+        Ok(context)
+    }
+
+    /// The issuer a ceremony is addressed to: the one its route named, or the
+    /// root-addressed base issuer.
+    pub(crate) async fn ceremony_issuer(
+        &self,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+    ) -> Result<OidcIssuer, Status> {
+        match addressed {
+            Some(addressed) => Ok(addressed.0.clone()),
+            None => self
+                .oauth
+                .routed_issuer("")
+                .await
+                .map_err(|e| authorization_refusal(e.into()))?
+                .ok_or_else(|| authorization_refusal(AuthorizationError::NotWaiting)),
+        }
+    }
+
+    /// The sign-in branches `issuer` admits for the page that sent `metadata`:
+    /// its local sign-in where [`Self::local_branch_admitted`] says so, and its
+    /// federated entry while its provisioned connection is live.
+    pub(crate) async fn admitted_branches(
+        &self,
+        metadata: &MetadataMap,
+        issuer: &OidcIssuer,
+    ) -> Result<Vec<sid_proto::sid::v1::authn::SignInBranch>, Status> {
+        use sid_proto::sid::v1::authn::SignInBranch;
+        let mut branches = Vec::new();
+        if self.local_branch_admitted(metadata, issuer).await? {
+            branches.push(SignInBranch::Local);
+        }
+        if self.federation_live(issuer).await? {
+            branches.push(SignInBranch::Federation);
+        }
+        Ok(branches)
+    }
+
+    /// Whether the page that sent `metadata` may take `issuer`'s local
+    /// sign-in now. With a host's admission, it decides for the page's exact
+    /// Origin (RFC 6454 §7); a missing, `null` or repeated Origin admits
+    /// nothing. Without one, the installation's own sign-in page is the page
+    /// that runs its local ceremonies.
+    pub(crate) async fn local_branch_admitted(
+        &self,
+        metadata: &MetadataMap,
+        issuer: &OidcIssuer,
+    ) -> Result<bool, Status> {
+        let Some(admission) = &self.local_admission else {
+            return Ok(matches!(
+                self.ceremony_client(metadata),
+                Ok(sid_authn::sign_in_delivery::CeremonyClient::Browser)
+            ));
+        };
+        let mut origins = metadata.get_all("origin").iter();
+        let page = match (origins.next(), origins.next()) {
+            (Some(origin), None) => origin
+                .to_str()
+                .ok()
+                .and_then(|origin| url::Url::parse(origin).ok())
+                .map(|url| url.origin())
+                .filter(url::Origin::is_tuple),
+            _ => None,
+        };
+        let Some(page) = page else {
+            return Ok(false);
+        };
+        admission.admits(issuer, &page).await.map_err(|e| {
+            sid_infra::grpc_error::refuse::dependency_unavailable("local sign-in admission", e)
+        })
+    }
+
+    /// A browser ceremony sent with `metadata`, addressed as `addressed`
+    /// names, taking the issuer's local branch: refused, before anything is
+    /// spent, where the branch is not admitted for its page now. A native
+    /// client (no Origin) keeps its own transport contract.
+    pub(crate) async fn admit_local_branch(
+        &self,
+        metadata: &MetadataMap,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+    ) -> Result<(), Status> {
+        if self.local_admission.is_none() || metadata.get("origin").is_none() {
+            return Ok(());
+        }
+        let issuer = self.ceremony_issuer(addressed).await?;
+        if self.local_branch_admitted(metadata, &issuer).await? {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            ErrorReason::SignInRefused,
+            "this issuer admits no local sign-in on this page",
+        )
+        .into())
+    }
+
+    /// Whether `issuer`'s provisioned federated entry is a live connection.
+    async fn federation_live(&self, issuer: &OidcIssuer) -> Result<bool, Status> {
+        let Some(connections) = &self.entry_connections else {
+            return Ok(false);
+        };
+        let unreadable = |e: sid::entry_connections::EntryConnectionError| {
+            sid_infra::grpc_error::refuse::dependency_unavailable("the issuer's authority", e)
+        };
+        let Some(handle) = connections
+            .unnamed_entry(issuer)
+            .await
+            .map_err(unreadable)?
+        else {
+            return Ok(false);
+        };
+        Ok(connections
+            .for_entry(issuer, handle)
+            .await
+            .map_err(unreadable)?
+            .is_some())
     }
 
     /// The authorization response telling the client of the kept request
