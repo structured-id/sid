@@ -95,9 +95,11 @@ pub const BROWSER_METHODS: &[&str] = &[
 /// Whether `method` (a gRPC path) is served under an issuer path: the
 /// sign-in surface, and every published method admitting the browser's own
 /// session, which an installation reached only through its issuer path (a
-/// hosted site) answers there to its own pages. The access guard still
-/// admits each call by its rule, the installation's session and the page's
-/// origin.
+/// hosted site) answers there to its own pages. Only SID's built-in public
+/// schema is read, so a host's own services served beside SID's stay off the
+/// issuer path, and a method without an HTTP binding stays internal. The
+/// access guard still admits each call by its rule, the installation's
+/// session and the page's origin.
 pub(crate) fn published(method: &str) -> bool {
     BROWSER_METHODS.contains(&method) || sid_infra::route::admits_own_session(method)
 }

@@ -91,6 +91,10 @@ fn the_own_session_methods_are_published() {
     // The sign-in surface stays published; a method the schema lacks is not.
     assert!(published("/sid.v1.authn.AuthService/OpaqueLoginStart"));
     assert!(!published("/sid.v1.authn.AuthService/NoSuchMethod"));
+    // Only the built-in public schema is read: a host's own service served
+    // beside SID's, whatever its access rule, is never reached through an
+    // issuer path.
+    assert!(!published("/example.v1.HostAdminService/SetSetting"));
 }
 
 /// Anything else is no addressed call: no handle, no `api` segment, a longer
