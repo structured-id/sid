@@ -210,6 +210,54 @@ pub async fn work_of_a_kind_is_reported(store: &dyn WorkStore) {
     assert!(!store.has_work_of_kind(&kind).await.unwrap(), "purged");
 }
 
+/// On a store of its own (one holding no other scenario's work, as a hosted
+/// site's is): due work is reported until it ends, work not yet due is not,
+/// and claimed work is reported again once its lease ran out. Nothing is
+/// claimed by asking. Bug prevented: a host bringing up a store's worker only
+/// for due work, and the work never run because it was not reported, or a
+/// probe that claimed it away from the worker.
+pub async fn due_work_is_reported_on_its_own_store(store: &dyn WorkStore) {
+    assert!(!store.has_due_work().await.unwrap(), "nothing stored");
+    let kind = unique_kind("due");
+    let mut later = work(&kind);
+    later.not_before = Some(Timestamp::now() + Duration::from_hours(1));
+    store.enqueue_work(&later).await.unwrap();
+    assert!(!store.has_due_work().await.unwrap(), "work not yet due");
+
+    let due = work(&kind);
+    store.enqueue_work(&due).await.unwrap();
+    assert!(store.has_due_work().await.unwrap(), "due work");
+    assert!(
+        store.has_due_work().await.unwrap(),
+        "asking claimed nothing"
+    );
+
+    let claimed = store
+        .claim_work(from_ref(&kind), "w", 10, SHORT_LEASE)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "the due item alone");
+    tokio::time::sleep(PAST_SHORT_LEASE).await;
+    assert!(
+        store.has_due_work().await.unwrap(),
+        "claimed work whose lease ran out"
+    );
+    let reclaimed = store
+        .claim_work(from_ref(&kind), "w", 10, LEASE)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .complete_work(reclaimed[0].id, reclaimed[0].generation, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store.has_due_work().await.unwrap(),
+        "ended work, the rest not yet due"
+    );
+}
+
 /// Work under a live lease is not handed to another worker, however many
 /// times it asks.
 pub async fn live_lease_is_exclusive(store: &dyn WorkStore) {

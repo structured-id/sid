@@ -191,6 +191,14 @@ const CLAIM_SQL: &str = "UPDATE durable_work w SET state = 'claimed', attempts =
      RETURNING w.id, w.kind, w.payload, w.attempts, w.max_attempts,
         w.generation, w.expires_at, w.created_at, w.not_before";
 
+/// Whether any work is claimable now, through the due and lease partial
+/// indexes, which hold open work only: the read is bounded by the open
+/// backlog, never by ended work kept for its owners.
+const HAS_DUE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
+         WHERE state = 'pending' AND not_before <= NOW())
+     OR EXISTS (SELECT 1 FROM durable_work
+         WHERE state = 'claimed' AND lease_until <= NOW())";
+
 /// Each statement commits on its own: a sweep only ends work that is already
 /// over, so it needs nothing in common with the claim that follows it.
 async fn claim(
@@ -662,6 +670,13 @@ macro_rules! work_store_over_pool {
                     .fetch_one(&self.pool)
                     .await
                     .map_err(|e| SidError::Storage(format!("work of a kind: {e}")))
+            }
+
+            async fn has_due_work(&self) -> SidResult<bool> {
+                sqlx::query_scalar(HAS_DUE_SQL)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| SidError::Storage(format!("due work: {e}")))
             }
 
             async fn import_work(&self, work: &WorkSnapshot) -> SidResult<bool> {
