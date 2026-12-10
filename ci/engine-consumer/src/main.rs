@@ -1487,6 +1487,9 @@ fn engine(
         )),
         mail,
         site_admissions,
+        // An embedding application has no platform to tell who holds its
+        // installation's Work.
+        work_holder: None,
         audit_storage: sid::AuditStorage::Kept(sid::AuditRetention::default()),
         migration_deadline_days: sid::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
         source: "engine-package-consumer".into(),
