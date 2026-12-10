@@ -7290,9 +7290,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "structured-asn1"
-version = "0.34.1"
+version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "678f80751d3a4ca60cfe9a9cba505a2848de7eb1ce4c4892ce9b870c1312a581"
+checksum = "2b0b86a3bf5be44e40dfd22ed89f873455c20fbaa44f917fe26b2868e778e46d"
 dependencies = [
  "allocator-api2 0.2.22",
  "allocator-api2 0.4.0",
@@ -7362,9 +7362,9 @@ dependencies = [
 
 [[package]]
 name = "structured-pkix"
-version = "0.34.1"
+version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6971b7d2d58b97364c6a2fc14e3865bddec37d99d92c58aae88c9b3f7f9d1b43"
+checksum = "3e383de8607d0501d07708cc1a77eee8c5de63252c8d74a547ee9031428a95f5"
 dependencies = [
  "structured-asn1",
  "structured-email-address",
