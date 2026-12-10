@@ -739,25 +739,23 @@ async fn http_forwarded_host_does_not_choose_the_proof_uri() {
 // Envoy over ext_authz, and the typed RPC over gRPC
 // ═══════════════════════════════════════════════════════════════
 
+// The envoy-types messages are non-exhaustive: built from their defaults.
 fn envoy_check(application: &str, headers: &[(&str, &str)]) -> CheckRequest {
-    CheckRequest {
-        attributes: Some(AttributeContext {
-            request: Some(EnvoyAttributeRequest {
-                http: Some(EnvoyHttpRequest {
-                    method: "GET".into(),
-                    path: "/items".into(),
-                    headers: headers
-                        .iter()
-                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                        .collect(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            context_extensions: [("application".to_owned(), application.to_owned())].into(),
-            ..Default::default()
-        }),
-    }
+    let mut http = EnvoyHttpRequest::default();
+    http.method = "GET".into();
+    http.path = "/items".into();
+    http.headers = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request = EnvoyAttributeRequest::default();
+    request.http = Some(http);
+    let mut attributes = AttributeContext::default();
+    attributes.request = Some(request);
+    attributes.context_extensions = [("application".to_owned(), application.to_owned())].into();
+    let mut check = CheckRequest::default();
+    check.attributes = Some(attributes);
+    check
 }
 
 /// Envoy gets the same decision over ext_authz: allowed with the identity
