@@ -233,3 +233,35 @@ fn nothing_is_asked_twice_or_beyond_what_an_issuer_states() {
         None
     );
 }
+
+/// Regression: a return kept pending for the account's factor sent the
+/// browser to its authorization continuation, which consumed the kept
+/// request and sent it to sign in under a new reference: the page then read
+/// another continuation than the pending sign-in's and was offered nothing.
+/// A pending return goes to the sign-in page told to return to the very
+/// continuation the pending sign-in holds; a session goes on to it at once.
+#[test]
+fn a_pending_return_goes_to_the_sign_in_page_with_its_continuation() {
+    let continuation =
+        url::Url::parse("https://sid.example.com/oauth2/authorize?client_id=c&request_uri=urn%3Ar")
+            .unwrap();
+    let page = url::Url::parse("https://login.sid.example.com/account/login").unwrap();
+
+    assert_eq!(
+        return_target(&continuation, false, None),
+        Some(continuation.clone())
+    );
+    let target = return_target(&continuation, true, Some(&page)).expect("the sign-in page");
+    assert_eq!(target.origin(), page.origin());
+    assert_eq!(target.path(), page.path());
+    let rd = target
+        .query_pairs()
+        .find(|(name, _)| name == "rd")
+        .map(|(_, value)| value.into_owned());
+    assert_eq!(rd.as_deref(), Some(continuation.as_str()));
+    assert_eq!(
+        return_target(&continuation, true, None),
+        None,
+        "without a sign-in page nothing completes it"
+    );
+}

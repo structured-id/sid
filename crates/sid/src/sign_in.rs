@@ -26,7 +26,8 @@ use sid_authn::password_sign_in::{
 };
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::second_factor::pending::{
-    CommitError, CompletedContext, Completion, FirstFactorProofs, PendingError, PendingSignInHost,
+    CommitError, CompletedContext, Completion, FirstFactorFence, FirstFactorProofs, PendingError,
+    PendingSignInHost,
 };
 use sid_authn::second_factor::{FactorError, FactorSpend};
 use sid_authn::sign_in_delivery::{BrowserCredential, CeremonyClient, Delivery, SignedIn};
@@ -230,6 +231,18 @@ pub struct FirstFactorSignedIn {
     pub second_factors: Vec<i32>,
     pub enrollable_factors: Vec<i32>,
     pub browser_csrf: Option<String>,
+}
+
+impl FirstFactorSignedIn {
+    /// A full session, owing nothing.
+    pub fn signed_in(signed_in: SignedIn) -> Self {
+        Self {
+            signed_in,
+            second_factors: Vec::new(),
+            enrollable_factors: Vec::new(),
+            browser_csrf: None,
+        }
+    }
 }
 
 /// The operation a sign-in completes, whose result is its delivery sealed
@@ -998,17 +1011,12 @@ impl SignIn {
         admission: FirstFactor,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         match admission {
-            FirstFactor::Admitted(policy) => Ok(FirstFactorSignedIn {
-                signed_in: self
-                    .sign_in_by(
-                        profile, method, device_id, client_ip, client, native_key, proved_by,
-                        policy,
-                    )
-                    .await?,
-                second_factors: Vec::new(),
-                enrollable_factors: Vec::new(),
-                browser_csrf: None,
-            }),
+            FirstFactor::Admitted(policy) => Ok(FirstFactorSignedIn::signed_in(
+                self.sign_in_by(
+                    profile, method, device_id, client_ip, client, native_key, proved_by, policy,
+                )
+                .await?,
+            )),
             FirstFactor::AwaitsSecondFactor {
                 factors,
                 enrollable,
@@ -1034,6 +1042,7 @@ impl SignIn {
                         client,
                         proved_by.map(SignInProof::Credential),
                         fence,
+                        None,
                     )
                     .await?;
                 info!(profile = %profile.id, ?factors, ?enrollable, "Sign-in awaits its second factor");
@@ -1079,17 +1088,29 @@ impl SignIn {
         .await
     }
 
-    /// The credential `pending`'s first factor proved, while it still holds:
-    /// it commits with what the context completes, as in a sign-in that needs
-    /// no second factor. One replaced or revoked since completes nothing
-    /// (`Fenced`), and a context whose proof is gone has ended.
+    /// What `pending`'s first factor proved, while it still holds: it
+    /// commits with what the context completes, as in a sign-in that needs
+    /// no second factor. A credential replaced or revoked since completes
+    /// nothing (`Fenced`), and a context whose proof is gone has ended.
     pub async fn first_factor_fence(
         &self,
         pending: &Session,
-    ) -> Result<Option<CredentialFence>, SignInError> {
+    ) -> Result<Option<FirstFactorFence>, SignInError> {
         Ok(self
             .first_factor_proofs
             .fence(self.storage.as_ref(), pending)
+            .await?)
+    }
+
+    /// The continuation `pending`'s admitted sign-in returns to; `None` for
+    /// a context its own first factor started.
+    pub async fn admitted_continuation(
+        &self,
+        pending: &Session,
+    ) -> Result<Option<String>, SignInError> {
+        Ok(self
+            .first_factor_proofs
+            .admitted_continuation(pending)
             .await?)
     }
 
@@ -1191,7 +1212,7 @@ impl SignIn {
         sid_authn::second_factor::pending::second_factor_requirements(
             &self.pending_host(login_policy),
             pending,
-            method,
+            &method.into(),
         )
         .await
     }
@@ -1226,10 +1247,10 @@ impl SignIn {
         }
     }
 
-    /// Complete `pending` with the verified second factor `method` (RFC
+    /// Complete `pending` with the verified second factor `factor` (RFC
     /// 8176): the login requirements `login_policy` states now are met by
-    /// the completed authentication, the first factor's credential still
-    /// holds, the pending context ends exactly once and the account gets its
+    /// the completed authentication, the first factor's proof still holds,
+    /// the pending context ends exactly once and the account gets its
     /// session with a new credential, delivered to `client` (with the
     /// refresh generation bound to `native_key` when it proved one); the
     /// factor's `spend` commits with that session or not at all.
@@ -1237,7 +1258,7 @@ impl SignIn {
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
         pending: Session,
-        method: &str,
+        factor: impl Into<sid_authn::second_factor::pending::CompletingFactor<'_>>,
         client: CeremonyClient,
         native_key: Option<&str>,
         spend: Option<FactorSpend>,
@@ -1245,7 +1266,7 @@ impl SignIn {
         sid_authn::second_factor::pending::complete_second_factor(
             &self.pending_host(login_policy),
             pending,
-            method,
+            factor,
             client,
             native_key,
             spend,
@@ -1323,7 +1344,9 @@ impl SignIn {
     /// credential as [`Self::sign_in`] does, with the CSRF token a browser
     /// completes it with. It takes no place under the session limit: the
     /// session it completes into does. A pending context is never renewable:
-    /// it gets no refresh generation, the session completing it does.
+    /// it gets no refresh generation, the session completing it does. With
+    /// `retained`, the context commits with that operation's completion, its
+    /// delivery sealed for a lost response.
     pub async fn sign_in_pending(
         &self,
         profile: &Profile,
@@ -1331,9 +1354,10 @@ impl SignIn {
         client: CeremonyClient,
         proved_by: Option<SignInProof<'_>>,
         policy: Option<ActorFence>,
+        retained: Option<RetainedSignIn<'_>>,
     ) -> Result<(SignedIn, Option<String>), SignInError> {
         self.deliver(
-            profile, session, client, None, proved_by, policy, 0, None, None,
+            profile, session, client, None, proved_by, policy, 0, None, retained,
         )
         .await
     }
@@ -1886,7 +1910,7 @@ impl PendingSignInHost for PendingHost<'_> {
                 completion.session,
                 completion.client,
                 completion.native_key,
-                completion.proved_by.as_ref().map(SignInProof::Credential),
+                completion.proved_by.as_ref().map(FirstFactorFence::proof),
                 completion.policy,
                 (completion.spend, retained),
             )

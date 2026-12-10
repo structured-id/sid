@@ -289,7 +289,7 @@ fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) 
 /// Whether a step-up by `method` is admitted at a session's `decay`: every
 /// method while fresh, a phishing-resistant passkey only at medium decay, and
 /// none past it, when only a full sign-in renews the session.
-fn decay_admits(decay: SessionDecayLevel, method: StepUpMethod) -> bool {
+pub(crate) fn decay_admits(decay: SessionDecayLevel, method: StepUpMethod) -> bool {
     match decay {
         SessionDecayLevel::Full | SessionDecayLevel::High => true,
         SessionDecayLevel::Medium => method == StepUpMethod::Webauthn,
@@ -1086,6 +1086,92 @@ impl SecondFactors {
                 self.browser_step_up(sign_in, *session, request).await
             }
         }
+    }
+
+    /// Complete the sign-in page's pending admitted sign-in `pending` (a
+    /// federated return of the account's own Profile, kept for one of the
+    /// account's own factors) with the step-up proof `request` carries: the
+    /// proof is judged as a step-up of that context, then the context
+    /// completes as every pending sign-in does, under the requirements
+    /// `login_policy` states now and while the assignment it resolved still
+    /// holds. The session's cookie is delivered in the response metadata.
+    /// A proof spends the account's sign-in budget as every second factor of
+    /// a pending sign-in does: a locked-out account completes nothing, and a
+    /// wrong proof is counted against `client_ip`.
+    pub async fn admitted_step_up_complete(
+        &self,
+        sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
+        pending: Session,
+        request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let identity = pending.profile_id.to_string();
+        sign_in.refuse_if_locked(&identity).await?;
+        let (amr_methods, level, spend) = match self
+            .judge_step_up(sign_in, &pending.id.to_string(), &pending, request)
+            .await
+        {
+            Ok(judged) => judged,
+            Err(SecondFactorError::AuthenticationFailed) => {
+                sign_in.record_failed_login(&identity, client_ip).await?;
+                return Err(SecondFactorError::AuthenticationFailed);
+            }
+            Err(e) => return Err(e),
+        };
+        // Every method the proof records completes the context, at the level
+        // it reaches: a passkey's key method with `pop` and `mfa`, a code's
+        // own method.
+        let factor = sid_authn::second_factor::pending::CompletingFactor {
+            methods: amr_methods,
+            level,
+        };
+        let signed_in = sign_in
+            .complete_second_factor(
+                login_policy,
+                pending,
+                factor,
+                CeremonyClient::Browser,
+                None,
+                spend,
+            )
+            .await?;
+        self.step_up_completed(sign_in, signed_in).await
+    }
+
+    /// A completed pending sign-in that `completed` names, delivered again
+    /// after a lost response as [`Self::admitted_step_up_complete`] answered.
+    pub async fn admitted_step_up_redeliver(
+        &self,
+        sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
+        completed: &CompletedContext,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let signed_in = redelivered(sign_in, login_policy, completed).await?;
+        self.step_up_completed(sign_in, signed_in).await
+    }
+
+    /// The step-up answer for the session `signed_in` completed.
+    async fn step_up_completed(
+        &self,
+        sign_in: &SignIn,
+        signed_in: SignedIn,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let session = sign_in
+            .storage()
+            .get_session(signed_in.session_id)
+            .await?
+            .ok_or(SecondFactorError::SessionEnded)?;
+        Ok(StepUpCompleted {
+            response: CompleteStepUpResponse {
+                acr: session
+                    .assurance_at(jiff::Timestamp::now())
+                    .acr_value()
+                    .to_string(),
+                amr: session.amr,
+            },
+            delivery: signed_in.delivery,
+        })
     }
 
     /// Judge the step-up proof `request` carries for `session`, keyed

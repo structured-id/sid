@@ -17,7 +17,7 @@ use sid_authn::opaque_zkpp::ZkppOpaqueServer;
 use sid_authn::otp::OtpService;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
-use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
+use sid_authn::sign_in_delivery::CeremonyClient;
 use sid_authn::webauthn::WebAuthnServer;
 use sid_core::models::OidcIssuer;
 use sid_core::models::SessionId;
@@ -67,12 +67,35 @@ enum FactorRequest {
     SignedIn(sid_core::models::Session),
 }
 
+/// The application a sign-in page's `continuation` continues: the one
+/// `client_id` of an authorization request, none for a console page.
+fn authorization_client(continuation: &str) -> Option<String> {
+    if !sid::oauth::authorization::is_authorization_request(continuation) {
+        return None;
+    }
+    let url = url::Url::parse(continuation).ok()?;
+    crate::grpc::federated_entry_service::client_of(&url)
+}
+
+/// What the sign-in page's cookie names at a context read.
+enum PageSession {
+    /// A live session, whose step-up the context may offer.
+    Live(sid_core::models::Session),
+    /// A pending admitted sign-in, which the context may offer to complete.
+    Pending(sid_core::models::Session),
+}
+
 /// What the sign-in page's cookie presents to a browser step-up.
 enum BrowserStepUp {
     /// Its live session, the CSRF token matched.
     Live(Box<sid_core::models::Session>),
+    /// Its pending admitted sign-in (an own Profile's federated return kept
+    /// for one of the account's factors), the CSRF token matched: the
+    /// step-up completes it.
+    Pending(Box<sid_core::models::Session>),
     /// A cookie no session holds any more, with the CSRF token it was given:
-    /// the context of a step-up that committed.
+    /// the context of a step-up, or of a pending sign-in's completion, that
+    /// committed.
     Completed {
         secret: sid_core::models::BrowserSecretHash,
         csrf: String,
@@ -1130,10 +1153,11 @@ impl AuthServiceImpl {
 
     /// The sign-in page's browser session a cookie-authenticated step-up in
     /// `request` names: only the exact sign-in page steps up by its cookie,
-    /// with that session's CSRF token. A pending sign-in completes with its
-    /// second factor instead; a cookie no session holds any more is the
-    /// context of a committed step-up, which may only receive that step-up
-    /// again.
+    /// with that session's CSRF token. A pending admitted sign-in is
+    /// completed by the step-up; any other pending sign-in completes with
+    /// its second factor instead. A cookie no session holds any more is the
+    /// context of a committed step-up or completion, which may only receive
+    /// that result again.
     async fn browser_step_up_session<T>(
         &self,
         request: &Request<T>,
@@ -1149,9 +1173,21 @@ impl AuthServiceImpl {
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
         match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
             BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
-            BrowserFactor::Pending(session) => Err(second_factor_refusal(
-                sid::second_factor::SecondFactorError::SessionProvisional(session.id),
-            )),
+            BrowserFactor::Pending(session) => {
+                let admitted = self
+                    .sign_ins
+                    .admitted_continuation(&session)
+                    .await
+                    .map_err(sign_in_refusal)?
+                    .is_some();
+                if admitted {
+                    Ok(BrowserStepUp::Pending(Box::new(session)))
+                } else {
+                    Err(second_factor_refusal(
+                        sid::second_factor::SecondFactorError::SessionProvisional(session.id),
+                    ))
+                }
+            }
             BrowserFactor::Completed(
                 sid_authn::second_factor::pending::CompletedContext::Browser { secret, csrf },
             ) => Ok(BrowserStepUp::Completed { secret, csrf }),
@@ -1159,15 +1195,15 @@ impl AuthServiceImpl {
         }
     }
 
-    /// The live session the exact sign-in page's cookie in `request` names
-    /// at this authority, for an origin-checked context read; `None` for
-    /// any other caller, no cookie, or a session ended, expired or still
-    /// owing its second factor. The read itself supplies the CSRF token, so
-    /// none is required here.
-    async fn browser_live_session<T>(
+    /// The live session, or the pending admitted sign-in, the exact sign-in
+    /// page's cookie in `request` names at this authority, for an
+    /// origin-checked context read; `None` for any other caller, no cookie,
+    /// or a session ended or expired, or pending for anything else. The read
+    /// itself supplies the CSRF token, so none is required here.
+    async fn browser_page_session<T>(
         &self,
         request: &Request<T>,
-    ) -> Result<Option<sid_core::models::Session>, Status> {
+    ) -> Result<Option<PageSession>, Status> {
         let metadata = request.metadata();
         let addressed = request.extensions().get();
         if !matches!(
@@ -1189,12 +1225,25 @@ impl AuthServiceImpl {
         ) else {
             return Ok(None);
         };
-        Ok(self
+        let Some(session) = self
             .storage
             .get_session_by_browser_secret(&secret.hash())
             .await
             .map_err(sid_infra::grpc_error::refuse::storage_failure)?
-            .filter(|session| !session.is_expired() && !session.awaits_second_factor()))
+            .filter(|session| !session.is_expired())
+        else {
+            return Ok(None);
+        };
+        if !session.awaits_second_factor() {
+            return Ok(Some(PageSession::Live(session)));
+        }
+        let admitted = self
+            .sign_ins
+            .admitted_continuation(&session)
+            .await
+            .map_err(sign_in_refusal)?
+            .is_some();
+        Ok(admitted.then_some(PageSession::Pending(session)))
     }
 
     /// Who verifies a second factor in `request`: a sign-in's pending
@@ -1358,7 +1407,9 @@ impl AuthServiceImpl {
     /// return), the session commits with that operation's completion and
     /// its delivery sealed for a lost response: a repeat of the operation
     /// gets the same live session again, after the current checks, never a
-    /// second one (the recoverable federation callback completion contract).
+    /// second one (the recoverable federation callback completion contract);
+    /// a sign-in owing one of the account's enrolled factors gets its pending
+    /// context instead, completed at this issuer before it continues.
     /// `admission` holds the session to the login settings an outside
     /// identity was admitted under (see `SignIn::admitted_sign_in`).
     #[allow(clippy::too_many_arguments)]
@@ -1371,7 +1422,7 @@ impl AuthServiceImpl {
         authentication: &sid_core::models::session::SessionAuthentication,
         client_id: Option<&str>,
         completion: Option<AdmittedCompletion<'_>>,
-    ) -> Result<SignedIn, Status> {
+    ) -> Result<FirstFactorSignedIn, Status> {
         let client_ip = self.client_ip(request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
@@ -1940,20 +1991,36 @@ impl AuthService for AuthServiceImpl {
             .extensions()
             .get::<sid_authn::issuer::AddressedIssuer>()
             .cloned();
-        let session = self.browser_live_session(&request).await?;
-        let offered = session.is_some();
-        let context = self
-            .sign_in_context(
-                request.metadata(),
-                &request.get_ref().continuation,
-                addressed.as_ref(),
-                session,
-            )
+        let page = self.browser_page_session(&request).await?;
+        let offered = page.is_some();
+        let (live, pending) = match page {
+            Some(PageSession::Live(session)) => (Some(session), None),
+            Some(PageSession::Pending(session)) => (None, Some(session)),
+            None => (None, None),
+        };
+        let continuation = &request.get_ref().continuation;
+        let mut context = self
+            .sign_in_context(request.metadata(), continuation, addressed.as_ref(), live)
             .await?;
+        // The pending admitted sign-in the cookie names, offered only for the
+        // continuation it returns to.
+        if let Some(pending) = pending {
+            let client_id = authorization_client(continuation);
+            context.pending_sign_in = self
+                .sign_ins
+                .admitted_offer(
+                    self.oauth.login_policy(),
+                    &pending,
+                    continuation,
+                    client_id.as_deref(),
+                )
+                .await
+                .map_err(sign_in_refusal)?;
+        }
         let mut response = Response::new(context);
         if offered {
-            // An answer that may carry the session's CSRF token: no cache
-            // keeps it.
+            // An answer that may carry the session's or the pending
+            // sign-in's CSRF token: no cache keeps it.
             response.metadata_mut().insert(
                 "cache-control",
                 tonic::metadata::MetadataValue::from_static("no-store"),
@@ -2789,9 +2856,11 @@ impl AuthService for AuthServiceImpl {
         request: Request<RequestStepUpRequest>,
     ) -> Result<Response<StepUpChallenge>, Status> {
         if request.metadata().get("authorization").is_none() {
-            // The sign-in page steps its own live session up by its cookie.
+            // The sign-in page steps its own live session up by its cookie,
+            // or completes its pending admitted sign-in the same way: the
+            // methods and passkey challenge are that context's own.
             let session = match self.browser_step_up_session(&request).await? {
-                BrowserStepUp::Live(session) => session,
+                BrowserStepUp::Live(session) | BrowserStepUp::Pending(session) => session,
                 BrowserStepUp::Completed { .. } => return Err(session_ended()),
             };
             return self
@@ -2838,14 +2907,42 @@ impl AuthService for AuthServiceImpl {
                     )
                     .await
                     .map_err(second_factor_refusal)?,
-                // The cookie of a step-up that committed before its response
-                // was lost: the same new cookie again, nothing judged twice.
-                BrowserStepUp::Completed { secret, csrf } => self
+                BrowserStepUp::Pending(pending) => {
+                    let client_ip = self.client_ip(&request)?;
+                    self.second_factors
+                        .admitted_step_up_complete(
+                            &self.sign_ins,
+                            self.oauth.login_policy(),
+                            *pending,
+                            request.into_inner(),
+                            client_ip,
+                        )
+                        .await
+                        .map_err(second_factor_refusal)?
+                }
+                // The cookie of a step-up, or of a pending sign-in's
+                // completion, that committed before its response was lost:
+                // the same new cookie again, nothing judged twice.
+                BrowserStepUp::Completed { secret, csrf } => match self
                     .second_factors
                     .browser_step_up_redeliver(&self.sign_ins, &secret, &csrf)
                     .await
                     .map_err(second_factor_refusal)?
-                    .ok_or_else(session_ended)?,
+                {
+                    Some(completed) => completed,
+                    None => self
+                        .second_factors
+                        .admitted_step_up_redeliver(
+                            &self.sign_ins,
+                            self.oauth.login_policy(),
+                            &sid_authn::second_factor::pending::CompletedContext::Browser {
+                                secret,
+                                csrf,
+                            },
+                        )
+                        .await
+                        .map_err(second_factor_refusal)?,
+                },
             };
             return respond(completed);
         }
