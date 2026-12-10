@@ -64,7 +64,9 @@ pub enum PendingError {
 /// What a pending context's first factor proved: a credential (its id and
 /// the SHA-256 of the data it held then), or the principal assignment a
 /// trusted issuer's evidence resolved the account by, with the continuation
-/// that admitted sign-in was returning to.
+/// that admitted sign-in was returning to. Only this form is read: a
+/// context kept in another lives at most one sign-in's lifetime, and the
+/// sign-in it belongs to starts again.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum FirstFactorProof {
     Credential {

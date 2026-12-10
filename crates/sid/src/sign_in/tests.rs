@@ -234,6 +234,7 @@ async fn a_browser_only_host_signs_browsers_in_without_a_token_signer() {
             CeremonyClient::Browser,
             None,
             None,
+            None,
         )
         .await
         .unwrap();

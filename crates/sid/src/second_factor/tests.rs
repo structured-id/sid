@@ -241,6 +241,7 @@ async fn an_unserved_totp_delivery_spends_no_code() {
             CeremonyClient::Native,
             None,
             None,
+            None,
         )
         .await
         .unwrap();

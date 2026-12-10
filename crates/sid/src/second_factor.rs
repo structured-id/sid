@@ -1095,16 +1095,30 @@ impl SecondFactors {
     /// completes as every pending sign-in does, under the requirements
     /// `login_policy` states now and while the assignment it resolved still
     /// holds. The session's cookie is delivered in the response metadata.
+    /// A proof spends the account's sign-in budget as every second factor of
+    /// a pending sign-in does: a locked-out account completes nothing, and a
+    /// wrong proof is counted against `client_ip`.
     pub async fn admitted_step_up_complete(
         &self,
         sign_in: &SignIn,
         login_policy: &dyn LoginPolicySource,
         pending: Session,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
-        let (amr_methods, _, spend) = self
+        let identity = pending.profile_id.to_string();
+        sign_in.refuse_if_locked(&identity).await?;
+        let (amr_methods, _, spend) = match self
             .judge_step_up(sign_in, &pending.id.to_string(), &pending, request)
-            .await?;
+            .await
+        {
+            Ok(judged) => judged,
+            Err(SecondFactorError::AuthenticationFailed) => {
+                sign_in.record_failed_login(&identity, client_ip).await?;
+                return Err(SecondFactorError::AuthenticationFailed);
+            }
+            Err(e) => return Err(e),
+        };
         // Every method the proof records completes the context: a passkey's
         // key method with `pop` and `mfa`, a code's own method.
         let factor = sid_authn::second_factor::pending::CompletingFactor {

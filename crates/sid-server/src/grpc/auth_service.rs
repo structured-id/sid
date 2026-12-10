@@ -2907,16 +2907,19 @@ impl AuthService for AuthServiceImpl {
                     )
                     .await
                     .map_err(second_factor_refusal)?,
-                BrowserStepUp::Pending(pending) => self
-                    .second_factors
-                    .admitted_step_up_complete(
-                        &self.sign_ins,
-                        self.oauth.login_policy(),
-                        *pending,
-                        request.into_inner(),
-                    )
-                    .await
-                    .map_err(second_factor_refusal)?,
+                BrowserStepUp::Pending(pending) => {
+                    let client_ip = self.client_ip(&request)?;
+                    self.second_factors
+                        .admitted_step_up_complete(
+                            &self.sign_ins,
+                            self.oauth.login_policy(),
+                            *pending,
+                            request.into_inner(),
+                            client_ip,
+                        )
+                        .await
+                        .map_err(second_factor_refusal)?
+                }
                 // The cookie of a step-up, or of a pending sign-in's
                 // completion, that committed before its response was lost:
                 // the same new cookie again, nothing judged twice.

@@ -49,13 +49,16 @@ impl AdmittedCompletion<'_> {
 
 /// An admitted return owing the account's own factor: the Profile its
 /// confirmed assignment resolved, the authentication its evidence actually
-/// attests and the continuation it returns to, from the browser at
-/// `client_ip` on `device_id`.
+/// attests and the keyed operation it completes (with the continuation it
+/// returns to), weighed under `login_policy` for `client_id`, from the
+/// browser at `client_ip` on `device_id`.
 struct AdmittedReturn<'a> {
+    login_policy: &'a dyn LoginPolicySource,
+    client_id: Option<&'a str>,
     profile: &'a Profile,
     assignment: PrincipalAssignmentFence,
     authentication: &'a SessionAuthentication,
-    continuation: &'a str,
+    completion: &'a AdmittedCompletion<'a>,
     client_ip: Option<IpAddr>,
     device_id: Option<uuid::Uuid>,
 }
@@ -259,18 +262,27 @@ impl SignIn {
             && let Some((delivery, session)) = self.admitted_session(completion, assignment).await?
         {
             let requirements = requirements_for(login_policy, client_id).await?;
-            self.check(
-                profile.id,
-                client_ip,
-                (attempt(), context),
-                &requirements,
-                session.ip_address,
-            )
-            .await?;
+            match self
+                .check(
+                    profile.id,
+                    client_ip,
+                    (attempt(), context),
+                    &requirements,
+                    session.ip_address,
+                )
+                .await
+            {
+                Ok(()) => {}
+                // The step-up the kept pending sign-in exists to answer: it
+                // is delivered again, owing the same factor.
+                Err(SignInError::Rules(
+                    SignInRefusal::StepUp(_) | SignInRefusal::StepUpAfterAnomaly(_),
+                )) if session.awaits_second_factor() => {}
+                Err(refused) => return Err(refused),
+            }
             return self
                 .deliver_admitted(login_policy, delivery, &session, client_id, assignment)
-                .await
-                .map(FirstFactorSignedIn::signed_in);
+                .await;
         }
         let proved_by = Some(SignInProof::Assignment(assignment));
         // The rules for this verified sign-in, recorded once admitted as
@@ -308,14 +320,16 @@ impl SignIn {
         if let Some(owed) = owed {
             // Only a keyed operation names where it returns; without one
             // nothing could continue after the factor.
-            let Some(continuation) = completion.as_ref().map(|c| c.continuation) else {
+            let Some(completion) = completion.as_ref() else {
                 return Err(owed);
             };
             let returning = AdmittedReturn {
+                login_policy,
+                client_id,
                 profile,
                 assignment,
                 authentication,
-                continuation,
+                completion,
                 client_ip,
                 device_id: context.user_agent.map(device_id),
             };
@@ -370,13 +384,15 @@ impl SignIn {
         {
             // A concurrent repeat committed first: its session is this one.
             // Anything else keeps its refusal.
-            Err(refused) => match self
-                .redeliver_admitted(login_policy, &completion, client_id, assignment)
-                .await
-            {
-                Ok(Some(signed_in)) => signed_in,
-                Ok(None) | Err(_) => return Err(fenced(refused)),
-            },
+            Err(refused) => {
+                return match self
+                    .redeliver_admitted(login_policy, &completion, client_id, assignment)
+                    .await
+                {
+                    Ok(Some(signed_in)) => Ok(signed_in),
+                    Ok(None) | Err(_) => Err(fenced(refused)),
+                };
+            }
             Ok(signed_in) => signed_in,
         };
         Ok(FirstFactorSignedIn::signed_in(signed_in))
@@ -387,7 +403,9 @@ impl SignIn {
     /// (with the account's protection): the context keeps the evidence's
     /// actual authentication, the assignment it resolved and the
     /// continuation it returns to, and commits under `policy` while the
-    /// assignment holds. Otherwise the refusal `owed`.
+    /// assignment holds. Otherwise the refusal `owed`. It commits with the
+    /// return's operation, so a repeat of that operation gets this pending
+    /// sign-in again, never a second one.
     async fn admitted_awaiting_factor(
         &self,
         returning: AdmittedReturn<'_>,
@@ -396,10 +414,12 @@ impl SignIn {
         owed: SignInError,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         let AdmittedReturn {
+            login_policy,
+            client_id,
             profile,
             assignment,
             authentication,
-            continuation,
+            completion,
             client_ip,
             device_id,
         } = returning;
@@ -428,20 +448,46 @@ impl SignIn {
         // completes nothing.
         if !self
             .first_factor_proofs
-            .keep_admitted(&pending, assignment, continuation)
+            .keep_admitted(&pending, assignment, completion.continuation)
             .await?
         {
             return Err(SignInError::Expired);
         }
-        let (signed_in, browser_csrf) = self
+        // The delivery lives no longer than the operation, nor than the
+        // pending sign-in it delivers.
+        let retained = RetainedSignIn {
+            keys: self.keys.as_ref(),
+            namespace: ADMITTED_NAMESPACE,
+            method: ADMITTED_METHOD,
+            completion_key: completion.key()?,
+            context: self.admitted_context(completion),
+            deadline: completion.deadline.min(pending.expires_at),
+            inputs: admitted_inputs(assignment),
+        };
+        let (signed_in, browser_csrf) = match self
             .sign_in_pending(
                 profile,
                 pending,
                 CeremonyClient::Browser,
                 Some(SignInProof::Assignment(assignment)),
                 policy,
+                Some(retained),
             )
-            .await?;
+            .await
+        {
+            Ok(delivered) => delivered,
+            // A concurrent repeat committed first: its pending sign-in is
+            // this one. Anything else keeps its refusal.
+            Err(refused) => {
+                return match self
+                    .redeliver_admitted(login_policy, completion, client_id, assignment)
+                    .await
+                {
+                    Ok(Some(signed_in)) => Ok(signed_in),
+                    Ok(None) | Err(_) => Err(refused),
+                };
+            }
+        };
         tracing::info!(profile = %profile.id, ?factors, "Admitted sign-in awaits the account's factor");
         Ok(FirstFactorSignedIn {
             signed_in,
@@ -591,7 +637,7 @@ impl SignIn {
         completion: &AdmittedCompletion<'_>,
         client_id: Option<&str>,
         assignment: PrincipalAssignmentFence,
-    ) -> Result<Option<SignedIn>, SignInError> {
+    ) -> Result<Option<FirstFactorSignedIn>, SignInError> {
         match self.admitted_session(completion, assignment).await? {
             Some((delivery, session)) => self
                 .deliver_admitted(login_policy, delivery, &session, client_id, assignment)
@@ -656,6 +702,11 @@ impl SignIn {
     /// `session`'s retained `delivery`, while `assignment` still assigns the
     /// session's Profile and its authentication meets `client_id`'s current
     /// requirements: a retired or moved association delivers nothing again.
+    /// A pending sign-in the operation kept is delivered again, owing what
+    /// the account's enrolled factors complete it with now. One whose
+    /// completion already committed is no longer stored and delivers
+    /// nothing: its cookie completed it, so the response that carried that
+    /// cookie was received and there is no lost response to recover.
     async fn deliver_admitted(
         &self,
         login_policy: &dyn LoginPolicySource,
@@ -663,7 +714,7 @@ impl SignIn {
         session: &Session,
         client_id: Option<&str>,
         assignment: PrincipalAssignmentFence,
-    ) -> Result<SignedIn, SignInError> {
+    ) -> Result<FirstFactorSignedIn, SignInError> {
         let current = self
             .storage
             .get_principal(assignment.principal)
@@ -683,11 +734,39 @@ impl SignIn {
                 session.profile_id,
             )
             .await?;
+        if session.awaits_second_factor() {
+            let first = sid_authn::login_policy::local_authentication(
+                session.profile_id,
+                session.assurance_level,
+                &session.amr,
+                session.authenticated_at,
+            );
+            let factors = self
+                .admitted_factors(session.profile_id, &requirements, &first)
+                .await?;
+            if factors.is_empty() {
+                return Err(SignInError::AuthenticationFailed);
+            }
+            let browser_csrf = session
+                .browser_csrf
+                .as_ref()
+                .map(sid_authn::browser_session::BrowserCsrf::encode);
+            let signed_in = delivery
+                .signed_in(&self.cookie, session)
+                .ok_or(SignInError::AuthenticationFailed)?;
+            return Ok(FirstFactorSignedIn {
+                signed_in,
+                second_factors: factors.into_iter().map(i32::from).collect(),
+                enrollable_factors: Vec::new(),
+                browser_csrf,
+            });
+        }
         if let LoginDecision::StepUp(unmet) = requirements.decide(session, Timestamp::now()) {
             return Err(SignInRefusal::StepUp(unmet).into());
         }
         delivery
             .signed_in(&self.cookie, session)
+            .map(FirstFactorSignedIn::signed_in)
             .ok_or(SignInError::AuthenticationFailed)
     }
 }

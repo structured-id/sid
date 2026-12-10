@@ -465,6 +465,55 @@ async fn an_admitted_sign_in_owing_the_accounts_factor_awaits_it() {
     assert_eq!(sessions_of(&storage, id).await, 0);
 }
 
+// Regression: a repeat of the federated return that is kept pending (a lost
+// response, or the same return arriving twice) started another pending
+// sign-in each time, each of which could complete into its own session.
+// The repeat gets the same pending sign-in, under the same cookie.
+#[tokio::test]
+async fn a_repeated_return_gets_the_same_pending_sign_in() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "liam").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+    let assignment = stored_assignment(&storage, id).await;
+    let policy = fixed_policy();
+    let evidence = password_evidence();
+    let admit = || {
+        sign_in.admitted_sign_in(
+            &policy,
+            &profile,
+            assignment,
+            None,
+            &evidence,
+            Some("app"),
+            Some(federated_return("federated-return-4")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+    };
+
+    let first = admit().await.expect("the pending sign-in");
+    let again = admit().await.expect("the same pending sign-in again");
+
+    assert_eq!(again.signed_in.session_id, first.signed_in.session_id);
+    assert_eq!(again.second_factors, first.second_factors);
+    assert_eq!(again.browser_csrf, first.browser_csrf);
+    let cookie = |s: &FirstFactorSignedIn| match &s.signed_in.delivery {
+        Delivery::Cookie(c) => c.split(';').next().unwrap().to_owned(),
+        Delivery::Bearer { .. } => panic!("a cookie"),
+    };
+    assert_eq!(cookie(&again), cookie(&first));
+    let pending = storage
+        .list_sessions(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.awaits_second_factor())
+        .count();
+    assert_eq!(pending, 1, "one pending sign-in");
+}
+
 // Evidence no enrolled factor of the account can complete stays refused with
 // the step-up it owes, and leaves no pending sign-in behind.
 #[tokio::test]

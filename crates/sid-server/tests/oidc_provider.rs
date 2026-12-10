@@ -4819,12 +4819,35 @@ async fn own_return_owing_passkey(
     String,
     sid_core::models::PrincipalAssignmentFence,
 ) {
+    let browser = browser_requiring("pop").await;
+    enroll_passkey(&browser.user.svc, browser.user.profile.id, key).await;
+    let (cookie, rd, assignment) = own_return(
+        &browser,
+        "entry-own-return",
+        sid_proto::sid::v1::StepUpMethod::Webauthn,
+    )
+    .await;
+    (browser, cookie, rd, assignment)
+}
+
+/// A browser whose application client requires the method `required`.
+async fn browser_requiring(required: &str) -> Browser {
     let mut client = common::test_client();
-    client.required_amr = vec!["pop".into()];
-    let browser = browser_with(Some(LOGIN_URL), client).await;
+    client.required_amr = vec![required.into()];
+    browser_with(Some(LOGIN_URL), client).await
+}
+
+/// The own Corporate return `operation` of `browser`'s account, admitted on
+/// evidence of a password alone and pending for `owed`: its pending
+/// sign-in's cookie (the `Cookie` header), the continuation it returns to
+/// and the assignment it resolved.
+async fn own_return(
+    browser: &Browser,
+    operation: &str,
+    owed: sid_proto::sid::v1::StepUpMethod,
+) -> (String, String, sid_core::models::PrincipalAssignmentFence) {
     let svc = &browser.user.svc;
     let profile = browser.user.profile.clone();
-    enroll_passkey(svc, profile.id, key).await;
     let response = browser
         .get(&with_query(
             &browser.authorize,
@@ -4849,22 +4872,19 @@ async fn own_return_owing_passkey(
             &evidence,
             Some("test-client"),
             Some(sid_server::grpc::auth_service::AdmittedCompletion {
-                operation: "entry-own-return",
+                operation,
                 deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
                 continuation: &rd,
             }),
         )
         .await
         .expect("the pending sign-in, not a step-up asked of the returning issuer");
-    assert_eq!(
-        pending.second_factors,
-        [sid_proto::sid::v1::StepUpMethod::Webauthn as i32]
-    );
+    assert_eq!(pending.second_factors, [owed as i32]);
     let sid_authn::sign_in_delivery::Delivery::Cookie(set) = &pending.signed_in.delivery else {
         panic!("the browser gets the pending sign-in's cookie");
     };
     let cookie = set.split(';').next().unwrap().to_owned();
-    (browser, cookie, rd, assignment)
+    (cookie, rd, assignment)
 }
 
 /// The pending sign-in's offer as the page at `rd` reads it with `cookie`.
@@ -4948,7 +4968,7 @@ async fn complete_with_passkey(
 async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
     use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
     let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
-    let (browser, cookie, rd, _) = own_return_owing_passkey(&mut key).await;
+    let (browser, cookie, rd, assignment) = own_return_owing_passkey(&mut key).await;
     let svc = &browser.user.svc;
     let profile = browser.user.profile.id;
 
@@ -5004,6 +5024,32 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
         before + 1,
         "one new session"
     );
+
+    // The return repeated after its completion starts nothing new: no
+    // further challenge, no second session.
+    let replayed = svc
+        .auth
+        .complete_admitted_sign_in(
+            &tonic::Request::new(()),
+            &browser.user.profile,
+            assignment,
+            None,
+            &sid_core::models::session::SessionAuthentication {
+                assurance_level: sid_core::models::session::AuthLevel::Basic,
+                elevation: None,
+                authenticated_at: jiff::Timestamp::now(),
+                amr: vec!["pwd".to_string()],
+            },
+            Some("test-client"),
+            Some(sid_server::grpc::auth_service::AdmittedCompletion {
+                operation: "entry-own-return",
+                deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+                continuation: &rd,
+            }),
+        )
+        .await;
+    assert!(replayed.is_err(), "a completed return is not started again");
+    assert_eq!(full_sessions(svc, profile).await, before + 1);
     assert!(
         svc.storage
             .list_sessions(&profile)
@@ -5013,6 +5059,91 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
             .all(|s| !s.awaits_second_factor()),
         "the pending context ended with it"
     );
+}
+
+/// A TOTP step-up of the pending sign-in `cookie` names, its CSRF token
+/// `csrf`, with `code`.
+async fn complete_with_totp(
+    browser: &Browser,
+    cookie: &str,
+    csrf: &str,
+    code: String,
+) -> Result<tonic::Response<sid_proto::sid::v1::CompleteStepUpResponse>, tonic::Status> {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{CompleteStepUpRequest, StepUpMethod, complete_step_up_request};
+    browser
+        .user
+        .svc
+        .auth
+        .complete_step_up(page_call(
+            browser,
+            CompleteStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+                challenge_id: None,
+                proof: Some(complete_step_up_request::Proof::TotpCode(code)),
+            },
+            cookie,
+            Some(csrf),
+        ))
+        .await
+}
+
+/// Regression: a pending own return completed by TOTP judged its codes
+/// without the account's sign-in attempt budget, so its holder could guess
+/// without limit and complete after the account was locked out. Wrong codes
+/// count against the budget, and a locked-out account completes nothing,
+/// the right code included.
+#[tokio::test]
+async fn pending_own_return_codes_spend_the_sign_in_budget() {
+    let seed = sid_authn::generate_secret();
+    let browser = browser_requiring("otp").await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let totp = sid_core::models::Credential::new(
+        profile,
+        sid_core::models::CredentialType::Totp,
+        sid_core::models::CredentialData::new(common::sealed_totp_seed(profile, &seed).await),
+        None,
+    );
+    svc.storage
+        .create_credential(
+            &totp,
+            sid_core::models::AuditEntry::system("test", "totp").into(),
+        )
+        .await
+        .unwrap();
+    let (cookie, rd, _) = own_return(
+        &browser,
+        "entry-own-return-totp",
+        sid_proto::sid::v1::StepUpMethod::Totp,
+    )
+    .await;
+    let offer = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("offered");
+
+    for _ in 0..5 {
+        assert!(
+            complete_with_totp(&browser, &cookie, &offer.browser_csrf, "000000".into())
+                .await
+                .is_err()
+        );
+    }
+    let before = full_sessions(svc, profile).await;
+    let refused = complete_with_totp(
+        &browser,
+        &cookie,
+        &offer.browser_csrf,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect_err("a locked-out account completes nothing");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::ResourceExhausted,
+        "{refused:?}"
+    );
+    assert_eq!(full_sessions(svc, profile).await, before);
 }
 
 /// How many full sessions (no pending contexts) `profile` holds.

@@ -1042,6 +1042,7 @@ impl SignIn {
                         client,
                         proved_by.map(SignInProof::Credential),
                         fence,
+                        None,
                     )
                     .await?;
                 info!(profile = %profile.id, ?factors, ?enrollable, "Sign-in awaits its second factor");
@@ -1343,7 +1344,9 @@ impl SignIn {
     /// credential as [`Self::sign_in`] does, with the CSRF token a browser
     /// completes it with. It takes no place under the session limit: the
     /// session it completes into does. A pending context is never renewable:
-    /// it gets no refresh generation, the session completing it does.
+    /// it gets no refresh generation, the session completing it does. With
+    /// `retained`, the context commits with that operation's completion, its
+    /// delivery sealed for a lost response.
     pub async fn sign_in_pending(
         &self,
         profile: &Profile,
@@ -1351,9 +1354,10 @@ impl SignIn {
         client: CeremonyClient,
         proved_by: Option<SignInProof<'_>>,
         policy: Option<ActorFence>,
+        retained: Option<RetainedSignIn<'_>>,
     ) -> Result<(SignedIn, Option<String>), SignInError> {
         self.deliver(
-            profile, session, client, None, proved_by, policy, 0, None, None,
+            profile, session, client, None, proved_by, policy, 0, None, retained,
         )
         .await
     }
