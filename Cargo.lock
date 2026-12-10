@@ -6713,6 +6713,7 @@ dependencies = [
  "jiff 1.1.0",
  "jiff-sqlx",
  "libsqlite3-sys",
+ "parking_lot 0.13.0",
  "pasta_curves",
  "rmp-serde",
  "rmpv",
