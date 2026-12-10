@@ -21,6 +21,7 @@ use sid_core::models::{
     RoleAssignmentPrincipal,
 };
 use sid_plugin::StorageBackend;
+use sid_plugin::WorkStore as _;
 use sid_proto::sid::v1::auth_service_server::AuthService;
 use sid_proto::sid::v1::{OpaqueZkppRegistrationFinishRequest, OpaqueZkppRegistrationStartRequest};
 use sid_server::grpc::auth_service::AuthServiceImpl;
@@ -331,6 +332,75 @@ async fn the_console_sets_the_first_password(at: &Installation) {
     assert_eq!(held.id, created.account);
 }
 
+/// The relays of administrative-account facts owed now, as a worker claims
+/// them.
+async fn owed_admin_facts(storage: &dyn StorageBackend) -> Vec<sid_core::models::Event> {
+    let relay = sid_core::models::WorkKind::new(sid_core::models::EVENT_RELAY_KIND).unwrap();
+    storage
+        .claim_work(&[relay], "test", 100, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|work| serde_json::from_slice::<sid_core::models::Event>(&work.payload).unwrap())
+        .filter(|event| event.event_type == sid_core::models::event::event_types::ADMIN_CREATED)
+        .collect()
+}
+
+/// The holder named by an administrative-account fact.
+fn holder_of(event: &sid_core::models::Event) -> String {
+    event.data["holder_profile_id"].as_str().unwrap().to_owned()
+}
+
+/// The step owes the fact that the Work is held, naming its holder, with
+/// the Work, once however often it runs; a Work whose creation committed no
+/// fact gets it when the step runs again, naming the Work's holder rather
+/// than the caller. Bugs prevented: a hosted Work whose holder association
+/// Central never learns of (no delivery, so the Work stays unconfirmed for
+/// good), and a repeat by another administrator owing a second fact or one
+/// naming that administrator.
+async fn the_step_owes_the_holder_fact_once(at: &Installation) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let (holder, other) = (
+        site_administrator(at.storage.as_ref()).await,
+        site_administrator(at.storage.as_ref()).await,
+    );
+    at.admin
+        .create_installation_work(&administrator(holder))
+        .await
+        .unwrap();
+    at.admin
+        .create_installation_work(&administrator(other))
+        .await
+        .unwrap();
+    let owed = owed_admin_facts(at.storage.as_ref()).await;
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(holder_of(&owed[0]), holder.to_string());
+}
+
+/// A Work created by a commit that owed no fact (before the step owed one)
+/// gets it on the next step, naming its own holder.
+async fn a_work_without_its_fact_gets_it(at: &Installation) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let (holder, other) = (
+        site_administrator(at.storage.as_ref()).await,
+        site_administrator(at.storage.as_ref()).await,
+    );
+    let mut candidate = Profile::new(None::<&str>);
+    candidate.profile_type = sid_core::models::ProfileType::Corporate;
+    at.storage
+        .create_installation_work(&candidate, holder, audit())
+        .await
+        .unwrap();
+    assert!(owed_admin_facts(at.storage.as_ref()).await.is_empty());
+    at.admin
+        .create_installation_work(&administrator(other))
+        .await
+        .unwrap();
+    let owed = owed_admin_facts(at.storage.as_ref()).await;
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(holder_of(&owed[0]), holder.to_string());
+}
+
 /// The scenarios over isolated PostgreSQL copies, removed at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installation_work() {
@@ -350,6 +420,18 @@ async fn installation_work() {
         common::adopt_operation_period(&backend).await;
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
         the_console_sets_the_first_password(&installation(storage)).await;
+    })
+    .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        the_step_owes_the_holder_fact_once(&installation(storage)).await;
+    })
+    .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        a_work_without_its_fact_gets_it(&installation(storage)).await;
     })
     .await;
 }
