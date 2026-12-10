@@ -106,22 +106,6 @@ fn admin_command<M: sid_proto::KeyedMethod>(
     KeyedCommand::of::<M>(format!("profile:{}", caller.profile_id), operation, req)
 }
 
-/// The identity of the fact that the installation's one administrative Work
-/// is held: fixed, so however often the step runs it is owed once.
-const WORK_CREATED_ID: &str = "installation-work";
-
-/// The fact that the installation's administrative Work was created for
-/// `holder`, owed with the Work to whichever receivers the deployment
-/// requires (a hosted organization's platform reconciles the holder's
-/// association with it); the Work itself is the installation's one.
-fn work_created(holder: ProfileId) -> Event {
-    let mut event = Event::new("sid-admin", event_types::ADMIN_CREATED)
-        .with_subject("installation/work")
-        .with_data(serde_json::json!({ "holder_profile_id": holder.to_string() }));
-    event.id = WORK_CREATED_ID.to_owned();
-    event
-}
-
 /// The installation's Work as its creation step answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedWork {
@@ -184,7 +168,7 @@ impl Admin {
             "installation.create_work",
             "installation",
         ))
-        .with_work(work_created(caller.profile_id).relay());
+        .with_work(crate::work_holder::report(caller.profile_id));
         let work = self
             .storage
             .create_installation_work(&candidate, caller.profile_id, ctx)
@@ -193,14 +177,14 @@ impl Admin {
                 SidError::InvalidState(_) => AdminError::WorkPreparedForClaim,
                 e => AdminError::Store(e),
             })?;
-        // A Work created before is answered without a commit: its fact is
+        // A Work created before is answered without a commit: its report is
         // owed again under the same identity, which the store keeps once, so
-        // a creation whose fact never committed still has it relayed.
+        // a creation whose report never committed still has it made.
         if work.profile != candidate.id
             && let Some(holder) = work.holder
         {
             self.storage
-                .enqueue_work(&work_created(holder).relay())
+                .enqueue_work(&crate::work_holder::report(holder))
                 .await?;
         }
         let enrolls = work.holder == Some(caller.profile_id)

@@ -332,32 +332,24 @@ async fn the_console_sets_the_first_password(at: &Installation) {
     assert_eq!(held.id, created.account);
 }
 
-/// The relays of administrative-account facts owed now, as a worker claims
-/// them.
-async fn owed_admin_facts(storage: &dyn StorageBackend) -> Vec<sid_core::models::Event> {
-    let relay = sid_core::models::WorkKind::new(sid_core::models::EVENT_RELAY_KIND).unwrap();
+/// The holders named by the Work holder reports owed now, as a worker
+/// claims them.
+async fn reported_holders(storage: &dyn StorageBackend) -> Vec<ProfileId> {
+    let kind = sid_core::models::WorkKind::new(sid::work_holder::WORK_HOLDER_REPORT_KIND).unwrap();
     storage
-        .claim_work(&[relay], "test", 100, std::time::Duration::from_secs(60))
+        .claim_work(&[kind], "test", 100, std::time::Duration::from_secs(60))
         .await
         .unwrap()
         .into_iter()
-        .map(|work| serde_json::from_slice::<sid_core::models::Event>(&work.payload).unwrap())
-        .filter(|event| event.event_type == sid_core::models::event::event_types::ADMIN_CREATED)
+        .map(|work| ProfileId::from_slice(&work.payload).unwrap())
         .collect()
 }
 
-/// The holder named by an administrative-account fact.
-fn holder_of(event: &sid_core::models::Event) -> String {
-    event.data["holder_profile_id"].as_str().unwrap().to_owned()
-}
-
-/// The step owes the fact that the Work is held, naming its holder, with
-/// the Work, once however often it runs; a Work whose creation committed no
-/// fact gets it when the step runs again, naming the Work's holder rather
-/// than the caller. Bugs prevented: a hosted Work whose holder association
-/// Central never learns of (no delivery, so the Work stays unconfirmed for
-/// good), and a repeat by another administrator owing a second fact or one
-/// naming that administrator.
+/// The step owes the report that the Work is held, naming its holder, with
+/// the Work, once however often it runs. Bugs prevented: a hosted Work
+/// whose holder association Central never learns of (no delivery, so the
+/// Work stays unconfirmed for good), and a repeat by another administrator
+/// owing a second report or one naming that administrator.
 async fn the_step_owes_the_holder_fact_once(at: &Installation) {
     at.storage.adopt_central_management(audit()).await.unwrap();
     let (holder, other) = (
@@ -372,13 +364,11 @@ async fn the_step_owes_the_holder_fact_once(at: &Installation) {
         .create_installation_work(&administrator(other))
         .await
         .unwrap();
-    let owed = owed_admin_facts(at.storage.as_ref()).await;
-    assert_eq!(owed.len(), 1, "{owed:?}");
-    assert_eq!(holder_of(&owed[0]), holder.to_string());
+    assert_eq!(reported_holders(at.storage.as_ref()).await, vec![holder]);
 }
 
-/// A Work created by a commit that owed no fact (before the step owed one)
-/// gets it on the next step, naming its own holder.
+/// A Work created by a commit that owed no report gets it on the next step,
+/// naming its own holder rather than the caller.
 async fn a_work_without_its_fact_gets_it(at: &Installation) {
     at.storage.adopt_central_management(audit()).await.unwrap();
     let (holder, other) = (
@@ -391,14 +381,12 @@ async fn a_work_without_its_fact_gets_it(at: &Installation) {
         .create_installation_work(&candidate, holder, audit())
         .await
         .unwrap();
-    assert!(owed_admin_facts(at.storage.as_ref()).await.is_empty());
+    assert!(reported_holders(at.storage.as_ref()).await.is_empty());
     at.admin
         .create_installation_work(&administrator(other))
         .await
         .unwrap();
-    let owed = owed_admin_facts(at.storage.as_ref()).await;
-    assert_eq!(owed.len(), 1, "{owed:?}");
-    assert_eq!(holder_of(&owed[0]), holder.to_string());
+    assert_eq!(reported_holders(at.storage.as_ref()).await, vec![holder]);
 }
 
 /// The scenarios over isolated PostgreSQL copies, removed at the end.

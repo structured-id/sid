@@ -57,6 +57,9 @@ pub struct CeWorkParts {
     /// when the host runs a federation site. Without one the publications
     /// the login settings owe still end, publishing nothing.
     pub site_admissions: Option<Arc<crate::federation_site::AdmissionPublications>>,
+    /// Tells the host's platform who holds the installation's Work, when the
+    /// host has one; without it the owed reports end, telling nobody.
+    pub work_holder: Option<Arc<dyn crate::work_holder::WorkHolderReporter>>,
     pub audit_storage: AuditStorage,
     pub migration_deadline_days: i64,
     /// The source the maintenance's alerts name.
@@ -92,6 +95,7 @@ impl CeWork {
             closures,
             mail,
             site_admissions,
+            work_holder,
             audit_storage,
             migration_deadline_days,
             source,
@@ -112,6 +116,10 @@ impl CeWork {
             site_admissions.unwrap_or_else(|| {
                 Arc::new(crate::federation_site::AdmissionPublications::without_site())
             }),
+            Arc::new(crate::work_holder::WorkHolderReports::new(
+                storage.clone(),
+                work_holder,
+            )),
         ];
         if let Some(CeMail {
             codes,
