@@ -137,6 +137,20 @@ async fn without_a_platform_the_report_ends() {
     ));
 }
 
+/// A report outlives any platform outage: its attempts are as many as the
+/// store counts, so the hourly retries go on until the platform answers;
+/// only a refusal ends it. Bug prevented: five attempts used up within the
+/// first 21 minutes of an outage failed the report for good, and its fixed
+/// identity kept a later step from owing it again, so the holder's
+/// association was never reported.
+#[test]
+fn a_report_outlives_a_platform_outage() {
+    assert_eq!(
+        report(ProfileId::generate()).max_attempts,
+        sid_core::models::event::EVENT_RELAY_ATTEMPTS
+    );
+}
+
 /// Every report of an installation has one identity, whoever it names, so
 /// the store keeps it once however often the step runs.
 #[test]

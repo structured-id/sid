@@ -28,6 +28,10 @@ pub fn report(holder: ProfileId) -> NewWork {
     let kind = WorkKind::new(WORK_HOLDER_REPORT_KIND).expect("the report kind is valid");
     let mut work = NewWork::new(kind, holder.as_bytes().to_vec());
     work.id = WorkId(WORK_HOLDER_REPORT_ID);
+    // A platform that is away leaves the report pending, never failed: a
+    // failed report keeps its identity, so no later step could owe it again.
+    // A refusal no attempt can cure still ends it at once.
+    work.max_attempts = sid_core::models::event::EVENT_RELAY_ATTEMPTS;
     work
 }
 
