@@ -362,6 +362,7 @@ impl<'a> HostTransaction<'a> {
                 id,
                 snapshot_floor,
                 contended: Cell::new(false),
+                takes_turn: Cell::new(false),
             },
         })
     }
@@ -392,8 +393,16 @@ impl<'a> HostTransaction<'a> {
 
     /// Commit the host's writes and SID's together.
     pub fn commit(self) -> Result<(), HostWriteError> {
-        let Statements { db, id, .. } = self.statements;
-        match db.commit_transaction(id) {
+        let Statements {
+            db, id, takes_turn, ..
+        } = self.statements;
+        // As `in_transaction`: an audit append commits in turn behind the
+        // commits already admitted.
+        let options = coordinode_embed::db::CommitOptions {
+            overlap_wait: takes_turn.get().then_some(SETTING_TURN_WAIT),
+            ..Default::default()
+        };
+        match db.commit_transaction_with(id, &options) {
             Ok(_) => Ok(()),
             // As `in_transaction`: a refusal for a concurrent transaction, or
             // a unique value taken by a commit after the snapshot, applied
