@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/structured-id/sid/compare/sid-crypto-v0.1.4...sid-crypto-v0.1.5) - 2026-12-10
+
+### Added
+
+- *(work)* report the installation Work holder to the host's platform ([#1047](https://github.com/structured-id/sid/pull/1047))
+
 ## [0.1.4](https://github.com/structured-id/sid/compare/sid-crypto-v0.1.3...sid-crypto-v0.1.4) - 2026-11-23
 
 ### Fixed

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.79](https://github.com/structured-id/sid/compare/v0.2.78...v0.2.79) - 2026-12-10
+
+### Added
+
+- *(work)* report the installation Work holder to the host's platform ([#1047](https://github.com/structured-id/sid/pull/1047))
+
+### Fixed
+
+- *(authn)* never regenerate a lost history key ([#1051](https://github.com/structured-id/sid/pull/1051))
+- *(route)* a hosted site's account application exchanges its own cookies ([#1043](https://github.com/structured-id/sid/pull/1043))
+- *(storage)* concurrent CoordiNode audit appends land in turn ([#1045](https://github.com/structured-id/sid/pull/1045))
+
+### Other
+
+- update Cargo.lock dependencies
+- update Cargo.toml dependencies
+
 ## [0.2.78](https://github.com/structured-id/sid/compare/v0.2.77...v0.2.78) - 2026-12-10
 
 ### Added
