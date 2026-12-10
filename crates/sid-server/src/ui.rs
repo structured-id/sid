@@ -37,8 +37,9 @@ use tower::{Layer as _, ServiceExt as _};
 use crate::init::CeComponents;
 use crate::serve::{MountFactory, MountedService};
 
-/// Where the account pages are served.
-pub const ACCOUNT_MOUNT: &str = "/account/";
+/// Where the account pages are served: the account application's mount of
+/// the issuer route contract.
+pub const ACCOUNT_MOUNT: &str = sid_infra::route::ACCOUNT_MOUNT;
 
 /// The account pages' session cookie: host-only, apart from the
 /// installation's own session cookie.
@@ -595,7 +596,13 @@ pub fn addressed_account(
         .context("the installation provisioned no account client key")?;
     let site = installation.path().trim_matches('/');
     let mount = format!("/{site}{ACCOUNT_MOUNT}");
-    let cookie = format!("{ACCOUNT_COOKIE}-{}", site.replace('/', "-"));
+    // Named by the issuer route contract, which the edge in front of the
+    // shared host reads to forward this application's cookies.
+    let handle = site
+        .strip_prefix("i/")
+        .filter(|handle| !handle.is_empty() && !handle.contains('/'))
+        .with_context(|| format!("{installation} is no issuer path on the shared host"))?;
+    let cookie = sid_infra::route::account_cookie(handle);
     let own = OwnServices::default();
     let channel = sid_infra::deadline::in_process(own.clone());
     let client = RpClient::new(key, c.issuer.clone(), channel.clone())?;
