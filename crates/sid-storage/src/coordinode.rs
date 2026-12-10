@@ -63,20 +63,26 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-/// How often one change is run again after a conflicting commit before it is
-/// reported: each retry follows a commit that changed what it read, so a
-/// change that keeps losing is contended past any useful bound.
-const CONFLICT_RETRIES: u32 = 64;
+/// How long one change keeps running again after conflicts before it is
+/// reported. A conflict is refused for a claim or commit of another
+/// transaction and clears only when that one ends, which under load takes as
+/// long as the other's statements do: a bound on time, not on a count of
+/// short pauses, lets contending writers each land in turn however slowly
+/// they run, and still reports a store that never lets the change through.
+const CONFLICT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The pause before a run again, multiplied by the round (up to 40), plus as
-/// much again at random.
+/// The first pause before a run again; it doubles each round up to 512 times
+/// this, plus as much again at random.
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_micros(50);
 
-/// The pause before run `attempt` of a conflicted change: grows with the
-/// round, and a random part of the same size keeps two changes that conflict
-/// with each other from waking together and conflicting again every round.
+/// The pause before run `attempt` of a conflicted change: doubles with the
+/// round so a long-held claim is waited out with few runs, and a random part
+/// of the same size keeps two changes that conflict with each other from
+/// waking together and conflicting again every round.
 fn retry_pause(attempt: u32) -> std::time::Duration {
-    let base = RETRY_PAUSE * attempt.min(40);
+    // Only a run again pauses: the first run is attempt 0.
+    debug_assert!(attempt > 0);
+    let base = RETRY_PAUSE * (1u32 << (attempt - 1).min(9));
     let base_nanos = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
     // Any 64 random bits; a v4 identifier carries 122.
     let random = uuid::Uuid::new_v4().as_u64_pair().0;
@@ -453,8 +459,12 @@ fn in_transaction<T, F>(
 where
     F: FnMut(&Statements<'_>) -> SidResult<Decision<T>>,
 {
-    for attempt in 0..=CONFLICT_RETRIES {
+    let started = std::time::Instant::now();
+    for attempt in 0u32.. {
         if attempt > 0 {
+            if started.elapsed() >= CONFLICT_WAIT {
+                break;
+            }
             // A refusal for a claim another transaction holds clears only
             // when that one ends: give it the time, longer each round.
             std::thread::sleep(retry_pause(attempt));
@@ -504,7 +514,7 @@ where
         }
     }
     Err(SidError::Storage(format!(
-        "CoordiNode transaction conflicted {CONFLICT_RETRIES} times in a row"
+        "CoordiNode transaction kept conflicting for {CONFLICT_WAIT:?}"
     )))
 }
 
