@@ -525,63 +525,82 @@ async fn password_lifecycle(adapter: &str) {
         original_oprf_id
     );
 
-    // Mailbox verification supplies reset authority, not a new sign-in.
-    let reset_secret = "conformance-reset-link";
-    let reset = PasswordResetSession::new(
-        profile_id,
-        principal.clone(),
-        principal.clone(),
-        Sha256::digest(reset_secret)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    );
-    storage
-        .create_reset_session(&reset, AuditEntry::system("test", "reset").into())
-        .await
-        .unwrap();
-    let verified = auth
-        .verify_password_reset(VerifyPasswordResetRequest {
-            reset_session_id: Some(
-                sid_ids::ResetSessionId::from_uuid(reset.id.0)
-                    .unwrap()
-                    .into(),
-            ),
-            token: reset_secret.into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let context = verified.history.unwrap();
-    let request = bytes(
-        kernel
-            .call(json!({"method":"start","password":RESET}))
+    // Mailbox verification supplies reset authority, not a new sign-in. The
+    // reset knows no old password, yet the retained history still applies:
+    // the current password (SECOND) is refused and changes nothing, a new one
+    // is installed.
+    for (password, reused) in [(SECOND, true), (RESET, false)] {
+        let reset_secret = format!("conformance-reset-link-{}", uuid::Uuid::now_v7().simple());
+        let reset = PasswordResetSession::new(
+            profile_id,
+            principal.clone(),
+            principal.clone(),
+            Sha256::digest(&reset_secret)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        );
+        storage
+            .create_reset_session(&reset, AuditEntry::system("test", "reset").into())
             .await
-            .unwrap(),
-    );
-    let executed = auth
-        .execute_password_reset(ExecutePasswordResetRequest {
-            operation_id: context.operation_id.clone(),
-            registration_request: request,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let proof = prove(&mut kernel, &mut evaluator, RESET, &context).await;
-    let record = bytes(
-        kernel
-            .call(json!({"method":"record","password":RESET,
-        "response":executed.registration_response}))
+            .unwrap();
+        let verified = auth
+            .verify_password_reset(VerifyPasswordResetRequest {
+                reset_session_id: Some(
+                    sid_ids::ResetSessionId::from_uuid(reset.id.0)
+                        .unwrap()
+                        .into(),
+                ),
+                token: reset_secret,
+            })
             .await
-            .unwrap(),
-    );
-    auth.complete_password_reset(CompletePasswordResetRequest {
-        operation_id: context.operation_id,
-        registration_record: record,
-        proof: Some(proof),
-    })
-    .await
-    .unwrap();
+            .unwrap()
+            .into_inner();
+        let context = verified.history.unwrap();
+        let request = bytes(
+            kernel
+                .call(json!({"method":"start","password":password}))
+                .await
+                .unwrap(),
+        );
+        let executed = auth
+            .execute_password_reset(ExecutePasswordResetRequest {
+                operation_id: context.operation_id.clone(),
+                registration_request: request,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let proof = prove(&mut kernel, &mut evaluator, password, &context).await;
+        let record = bytes(
+            kernel
+                .call(json!({"method":"record","password":password,
+            "response":executed.registration_response}))
+                .await
+                .unwrap(),
+        );
+        let result = auth
+            .complete_password_reset(CompletePasswordResetRequest {
+                operation_id: context.operation_id,
+                registration_record: record,
+                proof: Some(proof),
+            })
+            .await;
+        if reused {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.get_details_error_info().unwrap().reason,
+                "PASSWORD_REUSED"
+            );
+            assert_eq!(error.code(), Code::FailedPrecondition);
+            // The refused reset leaves the current credential usable.
+            login(&mut kernel, &mut auth, &principal, SECOND)
+                .await
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+    }
     assert!(
         login(&mut kernel, &mut auth, &principal, SECOND)
             .await

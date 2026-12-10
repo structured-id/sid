@@ -1821,11 +1821,18 @@ impl HistoryEvaluation {
                         "more domains than an operation holds",
                     ));
                 }
-                let epochs = self
-                    .current_epochs(&owner_domain, live.revision, policy)
+                let stored = self
+                    .keys
+                    .get_key_epochs(&owner_domain)
+                    .await
+                    .map_err(internal)?;
+                // Every key the retained history names is resolved before any
+                // key is made: a lost one is restored from custody, never
+                // replaced (password-history.md, recovery and restore).
+                let window = window_epochs(&stored, &admission.window, live)?;
+                let live = live_epochs(&stored, live)?;
+                self.current_epochs(&owner_domain, stored, live.revision, policy)
                     .await?;
-                let window = window_epochs(&epochs, &admission.window, live)?;
-                let live = live_epochs(&epochs, live)?;
                 let selected = self
                     .keys
                     .prepare_epochs(
@@ -1862,22 +1869,18 @@ impl HistoryEvaluation {
         Ok(())
     }
 
-    /// The owner's epochs with a current active one: one is created (key
-    /// sealed and stored before first use) when the owner has none, and an
-    /// active epoch the [`EpochPolicy`] no longer accepts is replaced from
-    /// the revision after `revision`, staying comparable while it retains
-    /// entries.
+    /// The owner's epochs, read as `epochs`, with a current active one: one
+    /// is created (key sealed and stored before first use) when the owner has
+    /// none, and an active epoch the [`EpochPolicy`] no longer accepts is
+    /// replaced from the revision after `revision`, staying comparable while
+    /// it retains entries.
     async fn current_epochs(
         &self,
         owner_domain: &[u8; 32],
+        epochs: KeyEpochs,
         revision: i64,
         policy: &EpochPolicy,
     ) -> Result<KeyEpochs, PasswordOperationError> {
-        let epochs = self
-            .keys
-            .get_key_epochs(owner_domain)
-            .await
-            .map_err(internal)?;
         let replaces = match epochs.active_epoch() {
             Some(active) if policy.is_current(active) => return Ok(epochs),
             Some(active) => Some(active.id),
