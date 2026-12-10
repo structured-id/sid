@@ -3332,13 +3332,13 @@ fn unique_key_version() -> u32 {
 
 /// Concurrent appends to one audit chain serialize: each record gets its own
 /// sequence number and links to the record before it, from the first on.
-/// Every append commits however the writers interleave: a writer refused
-/// because another one extended the chain first is not a failure of its
-/// append, so the case runs several rounds, each its own chain, and every
-/// round must pass.
+/// Every append commits however many writers contend and however they
+/// interleave: a writer refused because another one extended the chain first
+/// is not a failure of its append, so the case runs several rounds of many
+/// writers, each its own chain, and every round must pass.
 pub async fn test_audit_chain_concurrent_appends(log: std::sync::Arc<dyn sid_plugin::AuditLog>) {
-    const WRITERS: u64 = 16;
-    const ROUNDS: usize = 8;
+    const WRITERS: u64 = 64;
+    const ROUNDS: usize = 4;
     for round in 0..ROUNDS {
         let chain = format!("conformance:{}", Uuid::now_v7());
         let tasks: Vec<_> = (0..WRITERS)
