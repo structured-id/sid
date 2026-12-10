@@ -26,7 +26,8 @@ use sid_authn::password_sign_in::{
 };
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::second_factor::pending::{
-    CommitError, CompletedContext, Completion, FirstFactorProofs, PendingError, PendingSignInHost,
+    CommitError, CompletedContext, Completion, FirstFactorFence, FirstFactorProofs, PendingError,
+    PendingSignInHost,
 };
 use sid_authn::second_factor::{FactorError, FactorSpend};
 use sid_authn::sign_in_delivery::{BrowserCredential, CeremonyClient, Delivery, SignedIn};
@@ -1023,18 +1024,9 @@ impl SignIn {
                 session.device_id = device_id;
                 // Kept for as long as the context lives; a completion that
                 // finds none completes nothing.
-                let kept = self.first_factor_proofs.keep(&session, proved_by).await?;
-                if !kept {
-                    return Err(SignInError::Expired);
-                }
+                let proved_by = proved_by.map(SignInProof::Credential);
                 let (signed_in, browser_csrf) = self
-                    .sign_in_pending(
-                        profile,
-                        session,
-                        client,
-                        proved_by.map(SignInProof::Credential),
-                        fence,
-                    )
+                    .await_second_factor(profile, session, client, proved_by, fence)
                     .await?;
                 info!(profile = %profile.id, ?factors, ?enrollable, "Sign-in awaits its second factor");
                 Ok(FirstFactorSignedIn {
@@ -1045,6 +1037,25 @@ impl SignIn {
                 })
             }
         }
+    }
+
+    /// Keep what `pending`'s first factor proved for as long as the context
+    /// lives, then store and deliver the context (see
+    /// [`Self::sign_in_pending`]); a context whose proof could not be kept
+    /// is not delivered, since its completion would find none.
+    async fn await_second_factor(
+        &self,
+        profile: &Profile,
+        pending: Session,
+        client: CeremonyClient,
+        proved_by: Option<SignInProof<'_>>,
+        policy: Option<ActorFence>,
+    ) -> Result<(SignedIn, Option<String>), SignInError> {
+        if !self.first_factor_proofs.keep(&pending, proved_by).await? {
+            return Err(SignInError::Expired);
+        }
+        self.sign_in_pending(profile, pending, client, proved_by, policy)
+            .await
     }
 
     /// Sign `profile` in with a full session authenticated by `method`, at
@@ -1079,14 +1090,14 @@ impl SignIn {
         .await
     }
 
-    /// The credential `pending`'s first factor proved, while it still holds:
-    /// it commits with what the context completes, as in a sign-in that needs
-    /// no second factor. One replaced or revoked since completes nothing
-    /// (`Fenced`), and a context whose proof is gone has ended.
+    /// What `pending`'s first factor proved, while it still holds: it
+    /// commits with what the context completes, as in a sign-in that needs
+    /// no second factor. A credential replaced or revoked since completes
+    /// nothing (`Fenced`), and a context whose proof is gone has ended.
     pub async fn first_factor_fence(
         &self,
         pending: &Session,
-    ) -> Result<Option<CredentialFence>, SignInError> {
+    ) -> Result<Option<FirstFactorFence>, SignInError> {
         Ok(self
             .first_factor_proofs
             .fence(self.storage.as_ref(), pending)
@@ -1886,7 +1897,7 @@ impl PendingSignInHost for PendingHost<'_> {
                 completion.session,
                 completion.client,
                 completion.native_key,
-                completion.proved_by.as_ref().map(SignInProof::Credential),
+                completion.proved_by.as_ref().map(FirstFactorFence::proof),
                 completion.policy,
                 (completion.spend, retained),
             )

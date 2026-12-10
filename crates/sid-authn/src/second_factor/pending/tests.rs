@@ -172,7 +172,7 @@ impl PendingSignInHost for Host {
                 &completion.end,
                 &session,
                 0,
-                completion.proved_by.as_ref().map(SignInProof::Credential),
+                completion.proved_by.as_ref().map(FirstFactorFence::proof),
                 ctx,
             )
             .await
@@ -241,7 +241,12 @@ async fn pending(h: &Host) -> (Session<ProfileId>, CredentialFence) {
         vec!["pwd".to_string()],
     );
     BrowserCredential::bind(&mut session);
-    assert!(h.proofs.keep(&session, Some(&fence)).await.unwrap());
+    assert!(
+        h.proofs
+            .keep(&session, Some(SignInProof::Credential(&fence)))
+            .await
+            .unwrap()
+    );
     h.store
         .create_session_atomic(&session, 0, None, ctx())
         .await
