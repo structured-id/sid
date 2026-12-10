@@ -320,6 +320,7 @@ impl FederatedEntryServiceImpl {
             let completion = AdmittedCompletion {
                 operation: &returned.operation,
                 deadline: returned.deadline,
+                continuation: continuation.url().as_str(),
             };
             let status = match self
                 .auth
@@ -360,8 +361,13 @@ impl FederatedEntryServiceImpl {
                 _ => Refusal::over("Sign-in was refused"),
             });
         };
+        // A session continues the original request. A sign-in that owes the
+        // account's own factor goes there too, with its pending context: the
+        // request finds no session and sends the browser to this issuer's
+        // sign-in page, which completes that factor and then the request.
         let mut response = oauth_http::redirect(continuation.url());
         signed_in
+            .signed_in
             .delivery
             .deliver(response.metadata_mut())
             .map_err(|status| {

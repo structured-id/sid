@@ -13,11 +13,12 @@ use sid_authn::login_policy::{LoginDecision, LoginPolicySource};
 use sid_authn::native_session::{NativePolicy, RefreshRequest};
 use sid_authn::sign_in_delivery::{CeremonyClient, RetainedDelivery, SignedIn};
 use sid_authn::sign_in_security::{AttemptAuthentication, SignInRefusal, device_id};
-use sid_core::models::session::SessionAuthentication;
+use sid_core::models::session::{AuthLevel, SessionAuthentication};
 use sid_core::models::{
     ActorFence, OperationKey, PrincipalAssignmentFence, Profile, ProfileId, Session, SignInProof,
 };
 use sid_ids::OpaqueLoginId;
+use sid_proto::sid::v1::authn::StepUpMethod;
 
 use sid_core::models::CredentialFence;
 
@@ -34,6 +35,9 @@ pub struct AdmittedCompletion<'a> {
     pub operation: &'a str,
     /// When the operation ends; nothing is delivered again after.
     pub deadline: Timestamp,
+    /// Where the operation returns the browser once signed in: a sign-in
+    /// that owes the account's own factor is kept pending for it.
+    pub continuation: &'a str,
 }
 
 impl AdmittedCompletion<'_> {
@@ -41,6 +45,19 @@ impl AdmittedCompletion<'_> {
         OperationKey::parse(self.operation)
             .map_err(|e| internal("the admitted sign-in's operation reference", e))
     }
+}
+
+/// An admitted return owing the account's own factor: the Profile its
+/// confirmed assignment resolved, the authentication its evidence actually
+/// attests and the continuation it returns to, from the browser at
+/// `client_ip` on `device_id`.
+struct AdmittedReturn<'a> {
+    profile: &'a Profile,
+    assignment: PrincipalAssignmentFence,
+    authentication: &'a SessionAuthentication,
+    continuation: &'a str,
+    client_ip: Option<IpAddr>,
+    device_id: Option<uuid::Uuid>,
 }
 
 /// Who completes a sign-in: its client, its address and what the rules
@@ -194,7 +211,12 @@ impl SignIn {
     /// return), the session commits with that operation's completion and its
     /// delivery sealed for a lost response: a repeat of the operation gets
     /// the same live session again, after the current checks, never a second
-    /// one (the recoverable federation callback completion contract).
+    /// one (the recoverable federation callback completion contract). When
+    /// the rules ask a step-up that one of the account's enrolled factors
+    /// answers, that operation's sign-in is kept pending instead, with the
+    /// assignment and the operation's continuation, and the factor completes
+    /// it here: the issuer that returned is not asked for a factor of this
+    /// account.
     ///
     /// `admission`, the login settings an outside identity was admitted
     /// under, holds the new session to them as the policy fence does: a
@@ -213,7 +235,7 @@ impl SignIn {
         completion: Option<AdmittedCompletion<'_>>,
         client_ip: Option<IpAddr>,
         context: AttemptContext<'_>,
-    ) -> Result<SignedIn, SignInError> {
+    ) -> Result<FirstFactorSignedIn, SignInError> {
         if !profile.status.can_authenticate() || assignment.profile != profile.id {
             return Err(SignInError::AuthenticationFailed);
         }
@@ -247,39 +269,67 @@ impl SignIn {
             .await?;
             return self
                 .deliver_admitted(login_policy, delivery, &session, client_id, assignment)
-                .await;
+                .await
+                .map(FirstFactorSignedIn::signed_in);
         }
         let proved_by = Some(SignInProof::Assignment(assignment));
-        let policy = self
-            .admitted_by_rules(
-                login_policy,
-                profile.id,
-                client_ip,
-                (attempt(), context),
-                client_id,
-            )
-            .await?;
+        // The rules for this verified sign-in, recorded once admitted as
+        // evidence for later sign-ins. A step-up they ask may be one of the
+        // account's own enrolled factors: that factor is completed here, at
+        // the account's issuer, not asked of the issuer that returned.
+        let requirements = requirements_for(login_policy, client_id).await?;
+        let owed = match self
+            .evaluate(profile.id, client_ip, (attempt(), context), &requirements)
+            .await
+        {
+            Ok(_) => None,
+            Err(
+                owed @ SignInError::Rules(
+                    SignInRefusal::StepUp(_) | SignInRefusal::StepUpAfterAnomaly(_),
+                ),
+            ) => Some(owed),
+            Err(refused) => return Err(refused),
+        };
         // One fence holds the commit to both the policy and the admission:
         // both are the login-policy epoch, and two different epochs mean the
         // settings moved between the two reads.
-        let policy = match (policy, admission) {
+        let policy = match (requirements.fence, admission) {
             (policy, None) => policy,
             (None, admission) => admission,
             (Some(policy), Some(admission)) if policy == admission => Some(policy),
             (Some(_), Some(_)) => return Err(SignInError::AdmissionChanged),
         };
-        let mut session = self.new_session(profile.id, client_ip);
-        session.device_id = context.user_agent.map(device_id);
-        session.assurance_level = authentication.assurance_level;
-        session.elevation = authentication.elevation;
-        session.authenticated_at = authentication.authenticated_at;
-        session.amr = authentication.amr.clone();
         // A commit fenced under an admission is the admission's to decide
         // again; without one, a fenced commit stays refused as before.
         let fenced = |e: SignInError| match e {
             SignInError::Fenced if admission.is_some() => SignInError::AdmissionChanged,
             e => e,
         };
+        if let Some(owed) = owed {
+            // Only a keyed operation names where it returns; without one
+            // nothing could continue after the factor.
+            let Some(continuation) = completion.as_ref().map(|c| c.continuation) else {
+                return Err(owed);
+            };
+            let returning = AdmittedReturn {
+                profile,
+                assignment,
+                authentication,
+                continuation,
+                client_ip,
+                device_id: context.user_agent.map(device_id),
+            };
+            return self
+                .admitted_awaiting_factor(returning, &requirements, policy, owed)
+                .await
+                .map_err(fenced);
+        }
+        let mut session = self.new_session(profile.id, client_ip);
+        session.device_id = context.user_agent.map(device_id);
+        session.assurance_level = authentication.assurance_level;
+        session.elevation = authentication.elevation;
+        session.authenticated_at = authentication.authenticated_at;
+        session.amr = authentication.amr.clone();
         let Some(completion) = completion else {
             return self
                 .sign_in(
@@ -292,6 +342,7 @@ impl SignIn {
                     None,
                 )
                 .await
+                .map(FirstFactorSignedIn::signed_in)
                 .map_err(fenced);
         };
         // The delivery lives no longer than the operation, nor than the
@@ -305,7 +356,7 @@ impl SignIn {
             deadline: completion.deadline.min(session.expires_at),
             inputs: admitted_inputs(assignment),
         };
-        match self
+        let signed_in = match self
             .sign_in(
                 profile,
                 session,
@@ -323,11 +374,117 @@ impl SignIn {
                 .redeliver_admitted(login_policy, &completion, client_id, assignment)
                 .await
             {
-                Ok(Some(signed_in)) => Ok(signed_in),
-                Ok(None) | Err(_) => Err(fenced(refused)),
+                Ok(Some(signed_in)) => signed_in,
+                Ok(None) | Err(_) => return Err(fenced(refused)),
             },
-            Ok(signed_in) => Ok(signed_in),
+            Ok(signed_in) => signed_in,
+        };
+        Ok(FirstFactorSignedIn::signed_in(signed_in))
+    }
+
+    /// The pending sign-in of an admitted return that owes `owed`, when one
+    /// of the account's enrolled factors completes it under `requirements`
+    /// (with the account's protection): the context keeps the evidence's
+    /// actual authentication, the assignment it resolved and the
+    /// continuation it returns to, and commits under `policy` while the
+    /// assignment holds. Otherwise the refusal `owed`.
+    async fn admitted_awaiting_factor(
+        &self,
+        returning: AdmittedReturn<'_>,
+        requirements: &sid_authn::login_policy::LoginRequirements,
+        policy: Option<ActorFence>,
+        owed: SignInError,
+    ) -> Result<FirstFactorSignedIn, SignInError> {
+        let AdmittedReturn {
+            profile,
+            assignment,
+            authentication,
+            continuation,
+            client_ip,
+            device_id,
+        } = returning;
+        let requirements = self.for_account(requirements, profile.id).await?;
+        let first = sid_authn::login_policy::local_authentication(
+            profile.id,
+            authentication.assurance_level,
+            &authentication.amr,
+            authentication.authenticated_at,
+        );
+        let factors = self
+            .admitted_factors(profile.id, &requirements, &first)
+            .await?;
+        if factors.is_empty() {
+            return Err(owed);
         }
+        let mut pending = Session::new_awaiting_second_factor(
+            profile.id,
+            client_ip,
+            authentication.assurance_level,
+            authentication.amr.clone(),
+        );
+        pending.authenticated_at = authentication.authenticated_at;
+        pending.device_id = device_id;
+        // Kept for as long as the context lives; a completion that finds none
+        // completes nothing.
+        if !self
+            .first_factor_proofs
+            .keep_admitted(&pending, assignment, continuation)
+            .await?
+        {
+            return Err(SignInError::Expired);
+        }
+        let (signed_in, browser_csrf) = self
+            .sign_in_pending(
+                profile,
+                pending,
+                CeremonyClient::Browser,
+                Some(SignInProof::Assignment(assignment)),
+                policy,
+            )
+            .await?;
+        tracing::info!(profile = %profile.id, ?factors, "Admitted sign-in awaits the account's factor");
+        Ok(FirstFactorSignedIn {
+            signed_in,
+            second_factors: factors.into_iter().map(i32::from).collect(),
+            enrollable_factors: Vec::new(),
+            browser_csrf,
+        })
+    }
+
+    /// The enrolled factors of `owner` that complete `first` under
+    /// `requirements`: a registered passkey whose key method meets them, and
+    /// the second factors a local first factor is offered. None is enrolled
+    /// here: a factor the account does not hold is not added in the middle of
+    /// another issuer's return.
+    async fn admitted_factors(
+        &self,
+        owner: ProfileId,
+        requirements: &sid_authn::login_policy::LoginRequirements,
+        first: &Session,
+    ) -> Result<Vec<StepUpMethod>, SignInError> {
+        use sid_core::models::CredentialType;
+        use sid_plugin::CredentialStore;
+        let now = Timestamp::now();
+        let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
+        let mut factors = Vec::new();
+        for passkey in credentials
+            .get_credentials_by_profile(owner, Some(CredentialType::WebAuthn))
+            .await?
+            .into_iter()
+            .filter(|c| c.status.is_active())
+        {
+            let info = sid_authn::webauthn::passkey_info(passkey.data.expose())?;
+            if requirements.met_with(first, AuthLevel::Standard, info.key_amr, now) {
+                factors.push(StepUpMethod::Webauthn);
+                break;
+            }
+        }
+        factors.extend(
+            sid_authn::second_factor::offered_factors(credentials, owner, requirements, first, now)
+                .await
+                .map_err(super::factor_failure)?,
+        );
+        Ok(factors)
     }
 
     /// Renew a native session with one credential of its current generation
@@ -362,24 +519,6 @@ impl SignIn {
             .ok_or(SignInError::SessionEnded)?;
         self.native_access(&profile, &refreshed.session, Some(refreshed.set))
             .await
-    }
-
-    /// The sign-in rules for `profile_id`'s verified sign-in from
-    /// `client_ip` under the login requirements of `client_id` (none: the
-    /// organization's), recorded once admitted as evidence for later
-    /// sign-ins. Returns the policy fence the session commits under.
-    async fn admitted_by_rules(
-        &self,
-        login_policy: &dyn LoginPolicySource,
-        profile_id: ProfileId,
-        client_ip: Option<IpAddr>,
-        attempt: (AttemptAuthentication<'_>, AttemptContext<'_>),
-        client_id: Option<&str>,
-    ) -> Result<Option<ActorFence>, SignInError> {
-        let requirements = requirements_for(login_policy, client_id).await?;
-        self.evaluate(profile_id, client_ip, attempt, &requirements)
-            .await?;
-        Ok(requirements.fence)
     }
 
     /// The sealing context of an admitted sign-in's delivery: its operation

@@ -63,27 +63,18 @@ pub enum PendingError {
 
 /// What a pending context's first factor proved: a credential (its id and
 /// the SHA-256 of the data it held then), or the principal assignment a
-/// trusted issuer's evidence resolved the account by.
+/// trusted issuer's evidence resolved the account by, with the continuation
+/// that admitted sign-in was returning to.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum FirstFactorProof {
     Credential {
         credential: uuid::Uuid,
         digest: [u8; 32],
     },
-    Assignment(PrincipalAssignmentFence),
-}
-
-impl FirstFactorProof {
-    fn of(proof: SignInProof<'_>) -> Self {
-        use sha2::Digest;
-        match proof {
-            SignInProof::Credential(fence) => Self::Credential {
-                credential: fence.id.0,
-                digest: sha2::Sha256::digest(fence.data.expose()).into(),
-            },
-            SignInProof::Assignment(assignment) => Self::Assignment(assignment),
-        }
-    }
+    Assignment {
+        assignment: PrincipalAssignmentFence,
+        continuation: String,
+    },
 }
 
 /// Whether `credential` is the one `(id, digest)` names, holding the same
@@ -131,22 +122,61 @@ impl FirstFactorProofs {
         ))
     }
 
-    /// Keep what `pending`'s first factor proved for as long as the context
-    /// lives; `false` when it could not be kept, and the context must not be
-    /// delivered (a completion that finds none completes nothing).
+    /// Keep the credential `pending`'s first factor proved (none for a
+    /// first factor that proved no credential of the account) for as long as
+    /// the context lives; `false` when it could not be kept, and the context
+    /// must not be delivered (a completion that finds none completes
+    /// nothing).
     pub async fn keep<O>(
         &self,
         pending: &Session<O>,
-        proved_by: Option<SignInProof<'_>>,
+        proved_by: Option<&CredentialFence>,
+    ) -> Result<bool, PendingError> {
+        use sha2::Digest;
+        let proof = proved_by.map(|fence| FirstFactorProof::Credential {
+            credential: fence.id.0,
+            digest: sha2::Sha256::digest(fence.data.expose()).into(),
+        });
+        self.insert(pending, &proof).await
+    }
+
+    /// Keep `assignment`, which an admitted sign-in returning to
+    /// `continuation` resolved `pending`'s account by, as
+    /// [`Self::keep`] keeps a credential.
+    pub async fn keep_admitted<O>(
+        &self,
+        pending: &Session<O>,
+        assignment: PrincipalAssignmentFence,
+        continuation: &str,
+    ) -> Result<bool, PendingError> {
+        let proof = Some(FirstFactorProof::Assignment {
+            assignment,
+            continuation: continuation.to_owned(),
+        });
+        self.insert(pending, &proof).await
+    }
+
+    async fn insert<O>(
+        &self,
+        pending: &Session<O>,
+        proof: &Option<FirstFactorProof>,
     ) -> Result<bool, PendingError> {
         Ok(self
             .0
-            .insert_until(
-                &pending.id.to_string(),
-                &proved_by.map(FirstFactorProof::of),
-                pending.expires_at,
-            )
+            .insert_until(&pending.id.to_string(), proof, pending.expires_at)
             .await?)
+    }
+
+    /// The continuation `pending`'s admitted sign-in was returning to;
+    /// `None` for a context its own first factor started, or one ended.
+    pub async fn admitted_continuation<O>(
+        &self,
+        pending: &Session<O>,
+    ) -> Result<Option<String>, PendingError> {
+        Ok(match self.0.read(&pending.id.to_string()).await? {
+            Some(Some(FirstFactorProof::Assignment { continuation, .. })) => Some(continuation),
+            _ => None,
+        })
     }
 
     /// What `pending`'s first factor proved: the credential, while it still
@@ -167,7 +197,7 @@ impl FirstFactorProofs {
             .ok_or(PendingError::SessionEnded)?;
         let (id, digest) = match proof {
             None => return Ok(None),
-            Some(FirstFactorProof::Assignment(assignment)) => {
+            Some(FirstFactorProof::Assignment { assignment, .. }) => {
                 return Ok(Some(FirstFactorFence::Assignment(assignment)));
             }
             Some(FirstFactorProof::Credential { credential, digest }) => (credential, digest),

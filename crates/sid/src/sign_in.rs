@@ -233,6 +233,18 @@ pub struct FirstFactorSignedIn {
     pub browser_csrf: Option<String>,
 }
 
+impl FirstFactorSignedIn {
+    /// A full session, owing nothing.
+    pub fn signed_in(signed_in: SignedIn) -> Self {
+        Self {
+            signed_in,
+            second_factors: Vec::new(),
+            enrollable_factors: Vec::new(),
+            browser_csrf: None,
+        }
+    }
+}
+
 /// The operation a sign-in completes, whose result is its delivery sealed
 /// for a lost response: the session commits with that completion, and a
 /// repeat of the operation finds it instead of a second session.
@@ -999,17 +1011,12 @@ impl SignIn {
         admission: FirstFactor,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         match admission {
-            FirstFactor::Admitted(policy) => Ok(FirstFactorSignedIn {
-                signed_in: self
-                    .sign_in_by(
-                        profile, method, device_id, client_ip, client, native_key, proved_by,
-                        policy,
-                    )
-                    .await?,
-                second_factors: Vec::new(),
-                enrollable_factors: Vec::new(),
-                browser_csrf: None,
-            }),
+            FirstFactor::Admitted(policy) => Ok(FirstFactorSignedIn::signed_in(
+                self.sign_in_by(
+                    profile, method, device_id, client_ip, client, native_key, proved_by, policy,
+                )
+                .await?,
+            )),
             FirstFactor::AwaitsSecondFactor {
                 factors,
                 enrollable,
@@ -1024,9 +1031,18 @@ impl SignIn {
                 session.device_id = device_id;
                 // Kept for as long as the context lives; a completion that
                 // finds none completes nothing.
-                let proved_by = proved_by.map(SignInProof::Credential);
+                let kept = self.first_factor_proofs.keep(&session, proved_by).await?;
+                if !kept {
+                    return Err(SignInError::Expired);
+                }
                 let (signed_in, browser_csrf) = self
-                    .await_second_factor(profile, session, client, proved_by, fence)
+                    .sign_in_pending(
+                        profile,
+                        session,
+                        client,
+                        proved_by.map(SignInProof::Credential),
+                        fence,
+                    )
                     .await?;
                 info!(profile = %profile.id, ?factors, ?enrollable, "Sign-in awaits its second factor");
                 Ok(FirstFactorSignedIn {
@@ -1037,25 +1053,6 @@ impl SignIn {
                 })
             }
         }
-    }
-
-    /// Keep what `pending`'s first factor proved for as long as the context
-    /// lives, then store and deliver the context (see
-    /// [`Self::sign_in_pending`]); a context whose proof could not be kept
-    /// is not delivered, since its completion would find none.
-    async fn await_second_factor(
-        &self,
-        profile: &Profile,
-        pending: Session,
-        client: CeremonyClient,
-        proved_by: Option<SignInProof<'_>>,
-        policy: Option<ActorFence>,
-    ) -> Result<(SignedIn, Option<String>), SignInError> {
-        if !self.first_factor_proofs.keep(&pending, proved_by).await? {
-            return Err(SignInError::Expired);
-        }
-        self.sign_in_pending(profile, pending, client, proved_by, policy)
-            .await
     }
 
     /// Sign `profile` in with a full session authenticated by `method`, at
@@ -1101,6 +1098,18 @@ impl SignIn {
         Ok(self
             .first_factor_proofs
             .fence(self.storage.as_ref(), pending)
+            .await?)
+    }
+
+    /// The continuation `pending`'s admitted sign-in returns to; `None` for
+    /// a context its own first factor started.
+    pub async fn admitted_continuation(
+        &self,
+        pending: &Session,
+    ) -> Result<Option<String>, SignInError> {
+        Ok(self
+            .first_factor_proofs
+            .admitted_continuation(pending)
             .await?)
     }
 

@@ -9,6 +9,7 @@ use sid_plugin::storage::StorageBackend as _;
 
 use super::*;
 use crate::test_support::{fixed_policy, sign_in, storage, stored_profile};
+use sid_authn::second_factor::pending::FirstFactorFence;
 
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
 
@@ -344,6 +345,201 @@ async fn an_admission_of_older_settings_commits_no_session() {
     assert!(storage.list_sessions(&id).await.unwrap().is_empty());
 }
 
+const CONTINUATION: &str = "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Ar";
+
+/// A federated entry's return `operation`, open for a minute, continuing at
+/// [`CONTINUATION`].
+fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
+    AdmittedCompletion {
+        operation,
+        deadline: Timestamp::now() + jiff::SignedDuration::from_secs(60),
+        continuation: CONTINUATION,
+    }
+}
+
+/// Evidence of a password alone, as an upstream issuer attests it.
+fn password_evidence() -> SessionAuthentication {
+    SessionAuthentication {
+        assurance_level: AuthLevel::Basic,
+        elevation: None,
+        authenticated_at: Timestamp::now(),
+        amr: vec!["pwd".to_string()],
+    }
+}
+
+/// A trusted issuer's subject newly assigned to `profile`, as a federated
+/// entry's host resolves the Profile its return admits.
+async fn stored_assignment(
+    storage: &sid_storage::sqlite::SqliteBackend,
+    profile: ProfileId,
+) -> PrincipalAssignmentFence {
+    use sid_core::models::{AuditEntry, Principal, PrincipalType};
+    let principal = Principal::new_federated_subject(
+        profile,
+        "https://central.sid.example.com/i/c",
+        &uuid::Uuid::now_v7().to_string(),
+    );
+    storage
+        .save_principal(&principal, AuditEntry::system("test", "principal").into())
+        .await
+        .unwrap();
+    let stored = storage
+        .get_principal_by_value(PrincipalType::FederatedSubject, &principal.value)
+        .await
+        .unwrap()
+        .expect("the stored principal");
+    PrincipalAssignmentFence::of(&stored).expect("assigned to its Profile")
+}
+
+/// `id`'s enrolled TOTP, the protection its sign-ins owe.
+async fn enroll_totp(storage: &sid_storage::sqlite::SqliteBackend, id: ProfileId) {
+    use sid_core::models::{AuditEntry, Credential, CredentialData, CredentialType};
+    use sid_plugin::CredentialStore as _;
+    storage
+        .create_credential(
+            &Credential::new(
+                id,
+                CredentialType::Totp,
+                CredentialData::new(vec![7; 32]),
+                None,
+            ),
+            AuditEntry::system("test", "totp").into(),
+        )
+        .await
+        .unwrap();
+}
+
+// Regression: a confirmed own assignment whose evidence lacks the account's
+// own factor was refused with a step-up the returning issuer was then asked
+// for, which cannot attest a factor of this account: the entry looped. The
+// account's issuer keeps the sign-in pending, with the assignment and the
+// continuation it returns to, until its enrolled factor completes it.
+#[tokio::test]
+async fn an_admitted_sign_in_owing_the_accounts_factor_awaits_it() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "ivan").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+    let assignment = stored_assignment(&storage, id).await;
+
+    let pending = sign_in
+        .admitted_sign_in(
+            &fixed_policy(),
+            &profile,
+            assignment,
+            None,
+            &password_evidence(),
+            Some("app"),
+            Some(federated_return("federated-return-2")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await
+        .expect("the pending sign-in, not a step-up refusal");
+
+    assert_eq!(
+        pending.second_factors,
+        [i32::from(sid_proto::sid::v1::authn::StepUpMethod::Totp)]
+    );
+    assert!(pending.browser_csrf.is_some());
+    let session = storage
+        .get_session(pending.signed_in.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session.awaits_second_factor());
+    assert_eq!(session.amr, ["pwd"]);
+    assert!(matches!(
+        sign_in.first_factor_fence(&session).await.unwrap(),
+        Some(FirstFactorFence::Assignment(kept)) if kept == assignment
+    ));
+    assert_eq!(
+        sign_in
+            .admitted_continuation(&session)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(CONTINUATION)
+    );
+    assert_eq!(sessions_of(&storage, id).await, 0);
+}
+
+// Evidence no enrolled factor of the account can complete stays refused with
+// the step-up it owes, and leaves no pending sign-in behind.
+#[tokio::test]
+async fn an_admitted_sign_in_no_enrolled_factor_completes_is_refused() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "judy").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    let policy = WrittenAfterRead::new(storage.clone(), 0).await;
+    policy.required.lock().unwrap().insert("hwk".to_string());
+
+    let refused = sign_in
+        .admitted_sign_in(
+            &policy,
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &password_evidence(),
+            Some("app"),
+            Some(federated_return("federated-return-3")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SignInError::Rules(
+                sid_authn::sign_in_security::SignInRefusal::StepUp(_)
+            ))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+}
+
+// An admitted sign-in that is no keyed operation names no place to continue
+// after the factor: it stays refused with the step-up it owes.
+#[tokio::test]
+async fn an_admitted_sign_in_without_an_operation_is_not_kept_pending() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "karl").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+
+    let refused = sign_in
+        .admitted_sign_in(
+            &fixed_policy(),
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &password_evidence(),
+            Some("app"),
+            None,
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SignInError::Rules(
+                sid_authn::sign_in_security::SignInRefusal::StepUp(_)
+            ))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+}
+
 // An operation past its deadline admits neither a new sign-in nor a repeat.
 #[tokio::test]
 async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
@@ -364,6 +560,7 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
             Some(AdmittedCompletion {
                 operation,
                 deadline: Timestamp::now() - jiff::SignedDuration::from_secs(1),
+                continuation: CONTINUATION,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),

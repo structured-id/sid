@@ -41,6 +41,7 @@ async fn repeats_record_no_further_sign_in() {
     let completion = || sid_server::grpc::auth_service::AdmittedCompletion {
         operation: "entry-evidence",
         deadline,
+        continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
     };
     let assignment = common::federated_assignment(svc.storage.as_ref(), profile.id).await;
 

@@ -17,7 +17,7 @@ use sid_authn::opaque_zkpp::ZkppOpaqueServer;
 use sid_authn::otp::OtpService;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
-use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
+use sid_authn::sign_in_delivery::CeremonyClient;
 use sid_authn::webauthn::WebAuthnServer;
 use sid_core::models::OidcIssuer;
 use sid_core::models::SessionId;
@@ -1358,7 +1358,9 @@ impl AuthServiceImpl {
     /// return), the session commits with that operation's completion and
     /// its delivery sealed for a lost response: a repeat of the operation
     /// gets the same live session again, after the current checks, never a
-    /// second one (the recoverable federation callback completion contract).
+    /// second one (the recoverable federation callback completion contract);
+    /// a sign-in owing one of the account's enrolled factors gets its pending
+    /// context instead, completed at this issuer before it continues.
     /// `admission` holds the session to the login settings an outside
     /// identity was admitted under (see `SignIn::admitted_sign_in`).
     #[allow(clippy::too_many_arguments)]
@@ -1371,7 +1373,7 @@ impl AuthServiceImpl {
         authentication: &sid_core::models::session::SessionAuthentication,
         client_id: Option<&str>,
         completion: Option<AdmittedCompletion<'_>>,
-    ) -> Result<SignedIn, Status> {
+    ) -> Result<FirstFactorSignedIn, Status> {
         let client_ip = self.client_ip(request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());

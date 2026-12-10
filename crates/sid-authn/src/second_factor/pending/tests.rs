@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use sid_core::models::{
     ActorFence, AuditEntry, CredentialData, CredentialType, EnforcementMode, MfaEnforcement,
-    MutationContext, OperationCompletion, Profile, ProfileId, SignInProof,
+    MutationContext, OperationCompletion, Profile, ProfileId,
 };
 use sid_plugin::{CeremonyStateStore, InProcessCeremonyState, StorageBackend};
 use sid_storage::sqlite::SqliteBackend;
@@ -241,12 +241,7 @@ async fn pending(h: &Host) -> (Session<ProfileId>, CredentialFence) {
         vec!["pwd".to_string()],
     );
     BrowserCredential::bind(&mut session);
-    assert!(
-        h.proofs
-            .keep(&session, Some(SignInProof::Credential(&fence)))
-            .await
-            .unwrap()
-    );
+    assert!(h.proofs.keep(&session, Some(&fence)).await.unwrap());
     h.store
         .create_session_atomic(&session, 0, None, ctx())
         .await

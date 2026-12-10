@@ -110,7 +110,8 @@ async fn sufficient_evidence_signs_in_with_the_cookie() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .signed_in;
     let sid_authn::sign_in_delivery::Delivery::Cookie(cookie) = &signed_in.delivery else {
         panic!("the browser gets its cookie");
     };
@@ -209,7 +210,8 @@ async fn a_sign_in_for_no_application_is_weighed_by_the_organization() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .signed_in;
     assert!(
         storage
             .list_sessions(&profile.id)
@@ -247,7 +249,8 @@ async fn an_elevated_policy_needs_the_window_of_the_real_authentication() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .signed_in;
     let sessions = storage.list_sessions(&profile.id).await.unwrap();
     let session = sessions
         .iter()
@@ -338,6 +341,7 @@ fn completion(
     sid_server::grpc::auth_service::AdmittedCompletion {
         operation,
         deadline,
+        continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
     }
 }
 
@@ -377,7 +381,8 @@ async fn a_repeated_operation_gets_the_same_session_again() {
             Some(completion(&op, deadline)),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .signed_in;
     let again = auth
         .complete_admitted_sign_in(
             &request,
@@ -389,7 +394,8 @@ async fn a_repeated_operation_gets_the_same_session_again() {
             Some(completion(&op, deadline)),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .signed_in;
     assert_eq!(again.session_id, first.session_id);
     assert_eq!(cookie(&again), cookie(&first));
     let sessions = storage.list_sessions(&profile.id).await.unwrap();
@@ -650,7 +656,7 @@ async fn concurrent_repeats_commit_one_session() {
     let sessions = storage.list_sessions(&profile.id).await.unwrap();
     assert_eq!(sessions.len(), 1);
     for answer in [a, b].into_iter().flatten() {
-        assert_eq!(answer.session_id, sessions[0].id);
+        assert_eq!(answer.signed_in.session_id, sessions[0].id);
     }
 }
 
@@ -739,6 +745,7 @@ async fn a_sign_in_owes_the_revocation_of_what_it_evicted() {
         )
         .await
         .expect("the session to evict")
+        .signed_in
         .session_id;
 
     outage.down.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -755,7 +762,8 @@ async fn a_sign_in_owes_the_revocation_of_what_it_evicted() {
             Some(completion(&op, deadline)),
         )
         .await
-        .expect("committed, its eviction owed");
+        .expect("committed, its eviction owed")
+        .signed_in;
     let owed = sid_core::models::SessionRevocation {
         session_id: evicted.to_string(),
     }
@@ -785,7 +793,7 @@ async fn a_sign_in_owes_the_revocation_of_what_it_evicted() {
             )
             .await
             .expect("the committed sign-in delivered again");
-        assert_eq!(again.session_id, signed_in.session_id);
+        assert_eq!(again.signed_in.session_id, signed_in.session_id);
     }
     assert_eq!(storage.list_sessions(&profile.id).await.unwrap().len(), 1);
 }
@@ -867,7 +875,8 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
             Some(completion(&op, deadline)),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .signed_in;
     storage
         .delete_session(
             first.session_id,
