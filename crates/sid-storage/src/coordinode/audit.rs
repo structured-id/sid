@@ -103,7 +103,7 @@ pub(super) fn append(
     // concurrent first appenders meet on its unique chain. Every append of
     // the chain writes it, so the commit waits its turn behind the appends
     // already admitted.
-    tx.take_turn();
+    tx.take_turn(chain);
     let head_query = if head.is_empty() {
         "CREATE (h:SidAuditHead {chain: $chain, last_hash: $hash, sequence: $sequence})"
     } else {
