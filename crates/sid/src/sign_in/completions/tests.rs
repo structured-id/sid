@@ -557,6 +557,123 @@ async fn an_outside_identity_is_not_kept_pending() {
     assert!(storage.list_sessions(&id).await.unwrap().is_empty());
 }
 
+// Regression: evidence authenticated hours ago was kept pending for a TOTP
+// the step-up then refuses at that age, so no proof could ever complete it.
+// A factor the completion would not admit at the evidence's age is not
+// offered: here none is, and the return keeps its step-up refusal.
+#[tokio::test]
+async fn a_factor_too_weak_for_the_evidences_age_is_not_offered() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "nils").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+    let mut evidence = password_evidence();
+    evidence.authenticated_at = Timestamp::now() - jiff::SignedDuration::from_hours(5);
+
+    let refused = sign_in
+        .admitted_sign_in(
+            &fixed_policy(),
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &evidence,
+            Some("app"),
+            Some(federated_return("federated-return-6")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SignInError::Rules(
+                sid_authn::sign_in_security::SignInRefusal::StepUp(_)
+            ))
+        ),
+        "{:?}",
+        refused.err().map(|e| e.to_string())
+    );
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+}
+
+/// The fixed policy, asking at least `min_acr` and the methods `amr`.
+struct Requiring {
+    min_acr: AuthLevel,
+    amr: &'static [&'static str],
+}
+
+#[async_trait::async_trait]
+impl LoginPolicySource for Requiring {
+    async fn requirements(
+        &self,
+        client_id: Option<&str>,
+    ) -> Result<
+        sid_authn::login_policy::LoginRequirements,
+        sid_authn::login_policy::LoginPolicyUnavailable,
+    > {
+        let mut requirements = fixed_policy().requirements(client_id).await?;
+        requirements.min_acr = self.min_acr;
+        requirements.required_amr = self.amr.iter().map(|m| (*m).to_string()).collect();
+        Ok(requirements)
+    }
+}
+
+// Regression: evidence still holding its elevation, short only of a method
+// the account's TOTP adds, lost that elevation in the pending sign-in, so
+// the TOTP was not offered under an Elevated requirement and the issuer
+// that returned was asked again. The evidence's elevation is kept: the TOTP
+// is offered, and the completed session holds that elevation.
+#[tokio::test]
+async fn the_evidences_elevation_is_kept_through_the_pending_sign_in() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "olga").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+    let policy = Requiring {
+        min_acr: AuthLevel::Elevated,
+        amr: &["otp"],
+    };
+    let until = Timestamp::now() + jiff::SignedDuration::from_mins(10);
+    let evidence = SessionAuthentication {
+        assurance_level: AuthLevel::Standard,
+        elevation: Some(sid_core::models::session::Elevation {
+            level: AuthLevel::Elevated,
+            until,
+        }),
+        authenticated_at: Timestamp::now(),
+        amr: vec!["pwd".to_string(), "hwk".to_string()],
+    };
+
+    let pending = sign_in
+        .admitted_sign_in(
+            &policy,
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &evidence,
+            Some("app"),
+            Some(federated_return("federated-return-7")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await
+        .expect("the TOTP completes it within the evidence's elevation");
+
+    assert_eq!(
+        pending.second_factors,
+        [i32::from(sid_proto::sid::v1::authn::StepUpMethod::Totp)]
+    );
+    let session = storage
+        .get_session(pending.signed_in.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.elevation.map(|e| e.until), Some(until));
+}
+
 // Evidence no enrolled factor of the account can complete stays refused with
 // the step-up it owes, and leaves no pending sign-in behind.
 #[tokio::test]

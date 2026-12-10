@@ -431,18 +431,8 @@ impl SignIn {
             device_id,
         } = returning;
         let requirements = self.for_account(requirements, profile.id).await?;
-        let first = sid_authn::login_policy::local_authentication(
-            profile.id,
-            authentication.assurance_level,
-            &authentication.amr,
-            authentication.authenticated_at,
-        );
-        let factors = self
-            .admitted_factors(profile.id, &requirements, &first)
-            .await?;
-        if factors.is_empty() {
-            return Err(owed);
-        }
+        // The evidence's actual authentication, its bounded elevation
+        // included: the factors are chosen on what the completion will hold.
         let mut pending = Session::new_awaiting_second_factor(
             profile.id,
             client_ip,
@@ -450,7 +440,14 @@ impl SignIn {
             authentication.amr.clone(),
         );
         pending.authenticated_at = authentication.authenticated_at;
+        pending.elevation = authentication.elevation;
         pending.device_id = device_id;
+        let factors = self
+            .admitted_factors(profile.id, &requirements, &pending)
+            .await?;
+        if factors.is_empty() {
+            return Err(owed);
+        }
         // Kept for as long as the context lives; a completion that finds none
         // completes nothing.
         if !self
@@ -537,14 +534,8 @@ impl SignIn {
                 pending.profile_id,
             )
             .await?;
-        let first = sid_authn::login_policy::local_authentication(
-            pending.profile_id,
-            pending.assurance_level,
-            &pending.amr,
-            pending.authenticated_at,
-        );
         let factors = self
-            .admitted_factors(pending.profile_id, &requirements, &first)
+            .admitted_factors(pending.profile_id, &requirements, pending)
             .await?;
         Ok(
             (!factors.is_empty()).then(|| sid_proto::sid::v1::StepUpOffer {
@@ -593,6 +584,10 @@ impl SignIn {
                 .await
                 .map_err(super::factor_failure)?,
         );
+        // The completion judges its proof as a step-up of a context as old as
+        // the evidence: a method it refuses at that age is not offered.
+        let decay = first.decay_level();
+        factors.retain(|method| crate::second_factor::decay_admits(decay, *method));
         Ok(factors)
     }
 
@@ -743,14 +738,8 @@ impl SignIn {
             )
             .await?;
         if session.awaits_second_factor() {
-            let first = sid_authn::login_policy::local_authentication(
-                session.profile_id,
-                session.assurance_level,
-                &session.amr,
-                session.authenticated_at,
-            );
             let factors = self
-                .admitted_factors(session.profile_id, &requirements, &first)
+                .admitted_factors(session.profile_id, &requirements, session)
                 .await?;
             if factors.is_empty() {
                 return Err(SignInError::AuthenticationFailed);

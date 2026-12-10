@@ -289,7 +289,7 @@ fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) 
 /// Whether a step-up by `method` is admitted at a session's `decay`: every
 /// method while fresh, a phishing-resistant passkey only at medium decay, and
 /// none past it, when only a full sign-in renews the session.
-fn decay_admits(decay: SessionDecayLevel, method: StepUpMethod) -> bool {
+pub(crate) fn decay_admits(decay: SessionDecayLevel, method: StepUpMethod) -> bool {
     match decay {
         SessionDecayLevel::Full | SessionDecayLevel::High => true,
         SessionDecayLevel::Medium => method == StepUpMethod::Webauthn,
