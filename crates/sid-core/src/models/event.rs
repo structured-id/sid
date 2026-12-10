@@ -579,6 +579,11 @@ pub mod event_types {
     /// and handle, the pool serving it (none once withdrawn) and the
     /// placement's revision. Owed to the shared entry's dispatch.
     pub const SITE_PLACEMENT: &str = "sid.site.placement.v1";
+    /// A hosted organization's site has its administrative Work held: the
+    /// site, the holder's account there and the subjects the issuers that
+    /// sign it in know it by. Owed to the platform, which reconciles the
+    /// holder's association with the Work.
+    pub const ORG_WORK_HELD: &str = "sid.organization.work_held.v1";
 
     // Principal contestation
     /// A second profile has bound this principal — all existing holders are notified.
@@ -682,7 +687,7 @@ pub mod event_types {
 
     /// Facts of the private SaaS platform; an identity runtime never
     /// publishes them.
-    pub const PLATFORM_FACTS: &[&str] = &[ORG_TRIAL_ACTIVATED, SITE_PLACEMENT];
+    pub const PLATFORM_FACTS: &[&str] = &[ORG_TRIAL_ACTIVATED, SITE_PLACEMENT, ORG_WORK_HELD];
 }
 
 /// Whether the type pattern `pattern` (exact, `prefix.*` or `prefix.>`)
