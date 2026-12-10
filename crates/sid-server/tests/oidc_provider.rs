@@ -4875,6 +4875,7 @@ async fn own_return(
                 operation,
                 deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
                 continuation: &rd,
+                own_profile: true,
             }),
         )
         .await
@@ -5045,6 +5046,7 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
                 operation: "entry-own-return",
                 deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
                 continuation: &rd,
+                own_profile: true,
             }),
         )
         .await;

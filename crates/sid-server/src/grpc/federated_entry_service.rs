@@ -53,6 +53,9 @@ pub struct FederatedEntryServiceImpl {
     /// Where this installation's console is placed now, when an entry may
     /// return to its pages.
     console: Option<Arc<sid::web_settings::WebSettingsAdmin>>,
+    /// The issuer's sign-in page, where a return owing the account's own
+    /// factor completes it.
+    sign_in_page: Option<Arc<dyn super::oidc_provider_service::SignInPage>>,
 }
 
 /// The console's placement could not be read: whether a return is one of
@@ -135,7 +138,19 @@ impl FederatedEntryServiceImpl {
             identities,
             hosts: Vec::new(),
             console: None,
+            sign_in_page: None,
         }
+    }
+
+    /// The entry sending a return owing the account's own factor to the
+    /// sign-in page `page` names, which completes it.
+    #[must_use]
+    pub fn with_sign_in_page(
+        mut self,
+        page: Arc<dyn super::oidc_provider_service::SignInPage>,
+    ) -> Self {
+        self.sign_in_page = Some(page);
+        self
     }
 
     /// The entry also returning to the host's pages `hosts`.
@@ -321,6 +336,7 @@ impl FederatedEntryServiceImpl {
                 operation: &returned.operation,
                 deadline: returned.deadline,
                 continuation: continuation.url().as_str(),
+                own_profile: resolved.own_profile,
             };
             let status = match self
                 .auth
@@ -361,11 +377,25 @@ impl FederatedEntryServiceImpl {
                 _ => Refusal::over("Sign-in was refused"),
             });
         };
-        // A session continues the original request. A sign-in that owes the
-        // account's own factor goes there too, with its pending context: the
-        // request finds no session and sends the browser to this issuer's
-        // sign-in page, which completes that factor and then the request.
-        let mut response = oauth_http::redirect(continuation.url());
+        // A session continues the original request; a sign-in that owes the
+        // account's own factor goes, with its pending context, to this
+        // issuer's sign-in page for that same request (see `return_target`).
+        let pending = !signed_in.second_factors.is_empty();
+        let page = match (&self.sign_in_page, pending) {
+            (Some(page), true) => page
+                .sign_in_page(super::oidc_provider_service::SignInChoice::Ordinary)
+                .await
+                .map_err(|status| {
+                    warn!(error = %status, "the sign-in page is not known");
+                    Refusal::retry()
+                })?,
+            _ => None,
+        };
+        let Some(target) = return_target(continuation.url(), pending, page.as_ref()) else {
+            warn!("a pending sign-in has no sign-in page to complete it");
+            return Err(Refusal::over("Sign-in was refused"));
+        };
+        let mut response = oauth_http::redirect(&target);
         signed_in
             .signed_in
             .delivery
@@ -574,6 +604,28 @@ fn further_request(refusal: &Status, asked: &EntryRequest) -> Option<EntryReques
         }
     }
     Some(further)
+}
+
+/// Where a signed-in return sends the browser: a session goes on to its
+/// `continuation` at once. A sign-in kept `pending` for the account's own
+/// factor goes to the issuer's `sign_in_page`, told to return to that same
+/// continuation: the page reads the pending sign-in for it, and the
+/// continuation, read there and not taken, is still waiting once the factor
+/// completes. Sent to the continuation instead, an authorization request
+/// would be taken and kept again under another reference the pending
+/// sign-in does not hold. `None` when no page can complete it.
+fn return_target(
+    continuation: &url::Url,
+    pending: bool,
+    sign_in_page: Option<&url::Url>,
+) -> Option<url::Url> {
+    if !pending {
+        return Some(continuation.clone());
+    }
+    let mut page = sign_in_page?.clone();
+    page.query_pairs_mut()
+        .append_pair("rd", continuation.as_str());
+    Some(page)
 }
 
 /// `rd` as a continuation at `issuer_url`: a kept authorization request at

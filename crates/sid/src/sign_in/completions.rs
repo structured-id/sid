@@ -38,6 +38,11 @@ pub struct AdmittedCompletion<'a> {
     /// Where the operation returns the browser once signed in: a sign-in
     /// that owes the account's own factor is kept pending for it.
     pub continuation: &'a str,
+    /// The return resolved the organization's own Profile by its confirmed
+    /// assignment. Only such a return is kept pending for the account's
+    /// factor: an outside identity's admission is decided by settings its
+    /// later completion would not hold to, so it keeps the step-up refusal.
+    pub own_profile: bool,
 }
 
 impl AdmittedCompletion<'_> {
@@ -319,8 +324,10 @@ impl SignIn {
         };
         if let Some(owed) = owed {
             // Only a keyed operation names where it returns; without one
-            // nothing could continue after the factor.
-            let Some(completion) = completion.as_ref() else {
+            // nothing could continue after the factor. Only the
+            // organization's own Profile waits for it: an outside identity's
+            // admission is not held to by the later completion.
+            let Some(completion) = completion.as_ref().filter(|c| c.own_profile) else {
                 return Err(owed);
             };
             let returning = AdmittedReturn {
@@ -574,6 +581,7 @@ impl SignIn {
             // user-verified.
             let factor = sid_authn::second_factor::pending::CompletingFactor {
                 methods: sid_authn::webauthn::passkey_amr(info.key_amr, true),
+                level: sid_core::models::session::AuthLevel::Elevated,
             };
             if factor.meets(requirements, first, now) {
                 factors.push(StepUpMethod::Webauthn);

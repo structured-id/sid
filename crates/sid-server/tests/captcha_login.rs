@@ -265,6 +265,7 @@ fn completion(operation: &str) -> sid_server::grpc::auth_service::AdmittedComple
         operation,
         deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
         continuation: "https://sid.example.com/oauth2/authorize?client_id=ops-bff&request_uri=r",
+        own_profile: true,
     }
 }
 

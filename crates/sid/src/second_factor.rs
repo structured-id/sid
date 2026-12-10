@@ -1108,7 +1108,7 @@ impl SecondFactors {
     ) -> Result<StepUpCompleted, SecondFactorError> {
         let identity = pending.profile_id.to_string();
         sign_in.refuse_if_locked(&identity).await?;
-        let (amr_methods, _, spend) = match self
+        let (amr_methods, level, spend) = match self
             .judge_step_up(sign_in, &pending.id.to_string(), &pending, request)
             .await
         {
@@ -1119,10 +1119,12 @@ impl SecondFactors {
             }
             Err(e) => return Err(e),
         };
-        // Every method the proof records completes the context: a passkey's
-        // key method with `pop` and `mfa`, a code's own method.
+        // Every method the proof records completes the context, at the level
+        // it reaches: a passkey's key method with `pop` and `mfa`, a code's
+        // own method.
         let factor = sid_authn::second_factor::pending::CompletingFactor {
             methods: amr_methods,
+            level,
         };
         let signed_in = sign_in
             .complete_second_factor(

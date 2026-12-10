@@ -561,6 +561,45 @@ async fn a_policy_written_twice_fences_the_completion() {
     assert!(h.completed.lock().unwrap().is_empty());
 }
 
+/// Regression: a pending context completed by a user-verifying passkey was
+/// held at the multi-factor level, so an Elevated requirement never offered
+/// the passkey that reaches it. The factor's level holds as a step-up's
+/// time-bound elevation; a code stays at the multi-factor level.
+#[test]
+fn a_factor_completes_at_the_level_it_reaches() {
+    let pending = Session::<ProfileId>::new_awaiting_second_factor(
+        ProfileId::generate(),
+        None,
+        AuthLevel::Basic,
+        vec!["pwd".to_string()],
+    );
+    let requirements = LoginRequirements {
+        min_acr: AuthLevel::Elevated,
+        required_amr: BTreeSet::new(),
+        max_authentication_age: None,
+        enforcement: EnforcementMode::Hard,
+        new_device: crate::anomaly::RuleReaction::StepUp,
+        fence: None,
+        mfa: MfaEnforcement::Optional,
+        passkey_satisfies_mfa: true,
+        account_protection: AuthLevel::Basic,
+    };
+    let now = Timestamp::now();
+    let passkey = CompletingFactor {
+        methods: vec!["hwk", "pop", "mfa"],
+        level: AuthLevel::Elevated,
+    };
+    assert!(passkey.meets(&requirements, &pending, now));
+    let completed = passkey.completes(&pending);
+    assert_eq!(completed.assurance_level, AuthLevel::Standard);
+    assert!(
+        completed
+            .elevation
+            .is_some_and(|e| e.level == AuthLevel::Elevated && e.until > now)
+    );
+    assert!(!CompletingFactor::from("otp").meets(&requirements, &pending, now));
+}
+
 /// A context that never completed has nothing to deliver again.
 #[tokio::test]
 async fn an_uncompleted_context_has_nothing_to_redeliver() {

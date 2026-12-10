@@ -377,16 +377,20 @@ pub trait PendingSignInHost: Send + Sync {
 
 /// The verified factor that completes a pending context: the methods it
 /// records (RFC 8176), one for a code, a passkey's key method with `pop`
-/// and, user-verified, `mfa`. The completion reaches the multi-factor level.
+/// and, user-verified, `mfa`; and the level it reaches, at least the
+/// multi-factor level. A higher level (a user-verifying passkey reaches
+/// Elevated) holds as a step-up's time-bound elevation does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletingFactor<'a> {
     pub methods: Vec<&'a str>,
+    pub level: AuthLevel,
 }
 
 impl<'a> From<&'a str> for CompletingFactor<'a> {
     fn from(method: &'a str) -> Self {
         Self {
             methods: vec![method],
+            level: AuthLevel::Standard,
         }
     }
 }
@@ -396,6 +400,24 @@ impl CompletingFactor<'_> {
     pub fn completes<O: Clone>(&self, pending: &Session<O>) -> Session<O> {
         let mut completed = pending.clone();
         completed.assurance_level = completed.assurance_level.max(AuthLevel::Standard);
+        // A level above the multi-factor one holds for a step-up's window
+        // only; an elevation held already at a higher level is kept.
+        if self.level >= AuthLevel::Elevated {
+            let now = Timestamp::now();
+            let held = completed
+                .elevation
+                .filter(|e| e.until > now)
+                .map(|e| e.level);
+            if held.is_none_or(|held| self.level >= held) {
+                completed.elevation = Some(sid_core::models::session::Elevation {
+                    level: self.level,
+                    until: now
+                        + jiff::SignedDuration::from_mins(
+                            sid_core::models::session::ELEVATION_TTL_MINUTES,
+                        ),
+                });
+            }
+        }
         for method in &self.methods {
             if !completed.amr.iter().any(|m| m == method) {
                 completed.amr.push((*method).to_string());
@@ -567,6 +589,7 @@ async fn commit_completion<H: PendingSignInHost>(
     session.user_agent = pending.user_agent.clone();
     let completed_by = factor.completes(pending);
     session.assurance_level = completed_by.assurance_level;
+    session.elevation = completed_by.elevation;
     session.amr = completed_by.amr;
     // The authentication began with the first factor.
     session.authenticated_at = pending.authenticated_at;

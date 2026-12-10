@@ -342,6 +342,7 @@ fn completion(
         operation,
         deadline,
         continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
+        own_profile: true,
     }
 }
 

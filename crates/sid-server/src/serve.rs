@@ -529,7 +529,8 @@ pub fn federated_entry(
             c.identities.clone(),
         )
         .with_host_continuations(c.entry_continuations.clone())
-        .with_console(c.web_settings.clone()),
+        .with_console(c.web_settings.clone())
+        .with_sign_in_page(c.sign_in_page.clone()),
     )
 }
 

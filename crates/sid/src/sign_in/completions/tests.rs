@@ -354,6 +354,7 @@ fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
         operation,
         deadline: Timestamp::now() + jiff::SignedDuration::from_secs(60),
         continuation: CONTINUATION,
+        own_profile: true,
     }
 }
 
@@ -514,6 +515,48 @@ async fn a_repeated_return_gets_the_same_pending_sign_in() {
     assert_eq!(pending, 1, "one pending sign-in");
 }
 
+// Regression: an outside identity's return owing the account's factor was
+// kept pending too, and completing that factor later issued a session even
+// after its admission was withdrawn meanwhile. Only the organization's own
+// Profile is kept pending; an outside identity keeps the step-up refusal.
+#[tokio::test]
+async fn an_outside_identity_is_not_kept_pending() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "mona").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+
+    let refused = sign_in
+        .admitted_sign_in(
+            &fixed_policy(),
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &password_evidence(),
+            Some("app"),
+            Some(AdmittedCompletion {
+                own_profile: false,
+                ..federated_return("federated-return-5")
+            }),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SignInError::Rules(
+                sid_authn::sign_in_security::SignInRefusal::StepUp(_)
+            ))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+}
+
 // Evidence no enrolled factor of the account can complete stays refused with
 // the step-up it owes, and leaves no pending sign-in behind.
 #[tokio::test]
@@ -610,6 +653,7 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
                 operation,
                 deadline: Timestamp::now() - jiff::SignedDuration::from_secs(1),
                 continuation: CONTINUATION,
+                own_profile: true,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),
