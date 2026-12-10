@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.80](https://github.com/structured-id/sid/compare/v0.2.79...v0.2.80) - 2026-12-10
+
+### Fixed
+
+- *(sign-in)* complete an own return's missing factor at its issuer ([#1053](https://github.com/structured-id/sid/pull/1053))
+
 ## [0.2.79](https://github.com/structured-id/sid/compare/v0.2.78...v0.2.79) - 2026-12-10
 
 ### Added
