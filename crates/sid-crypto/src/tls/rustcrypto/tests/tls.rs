@@ -163,7 +163,7 @@ fn interoperability(tls13: bool) {
                 let our = || profile(super::super::provider(), suite.suite(), group.name());
                 let other = || {
                     profile(
-                        rustls::crypto::aws_lc_rs::default_provider(),
+                        rustls::crypto::ring::default_provider(),
                         suite.suite(),
                         group.name(),
                     )
@@ -290,7 +290,7 @@ fn rsa_tls12_servers_remain_verifiable() {
         rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     ] {
         let server_provider = profile(
-            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::crypto::ring::default_provider(),
             suite,
             rustls::NamedGroup::X25519,
         );

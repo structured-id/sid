@@ -1,4 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
+// rustls deprecates its ring provider for lacking post-quantum algorithms.
+// Here ring is only the independent oracle the rustcrypto provider is checked
+// against (TLS 1.2 AEADs, ChaCha20 included, and handshakes); aws-lc cannot
+// stand in, since its FIPS build carries no ChaCha20.
+#![expect(
+    deprecated,
+    reason = "ring is the independent TLS oracle of these tests"
+)]
 
 use alloc::vec::Vec;
 use rustls::crypto::SupportedKxGroup;
@@ -27,7 +35,7 @@ fn tls12_record_limit(suite: rustls::CipherSuite, keys: &dyn Fn() -> (AeadKey, A
     use rustls::crypto::cipher::{InboundOpaqueMessage, OutboundPlainMessage};
     use rustls::{ContentType, ProtocolVersion};
 
-    let oracle = tls12_aead(&rustls::crypto::aws_lc_rs::default_provider(), suite);
+    let oracle = tls12_aead(&rustls::crypto::ring::default_provider(), suite);
     let ours = tls12_aead(&super::provider(), suite);
     let shape = oracle.key_block_shape();
     let iv = alloc::vec![0; shape.fixed_iv_len];
@@ -90,7 +98,7 @@ fn handshake_aes128_keys() -> (AeadKey, AeadKey) {
 
     let certified = rcgen::generate_simple_self_signed(alloc::vec!["localhost".into()]).unwrap();
     let cert = certified.cert.der().clone();
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut provider = rustls::crypto::ring::default_provider();
     provider
         .cipher_suites
         .retain(|suite| suite.suite() == SUITE);
