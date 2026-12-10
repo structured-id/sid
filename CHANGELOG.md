@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.78](https://github.com/structured-id/sid/compare/v0.2.77...v0.2.78) - 2026-12-10
+
+### Added
+
+- *(ui)* serve the account application under an issuer path ([#1041](https://github.com/structured-id/sid/pull/1041))
+- *(authn)* admitted sign-in branches and console continuation ([#1039](https://github.com/structured-id/sid/pull/1039))
+- *(admin)* create a hosted installation's local Work ([#1028](https://github.com/structured-id/sid/pull/1028))
+- *(federation)* let a host enroll the site it provisions ([#1027](https://github.com/structured-id/sid/pull/1027))
+- *(ui)* let a hosted site serve and sign in its console ([#1021](https://github.com/structured-id/sid/pull/1021))
+- *(server)* let a host enable first-factor enrollment ([#1017](https://github.com/structured-id/sid/pull/1017))
+- *(registration)* enroll the first factor of an assigned account ([#1015](https://github.com/structured-id/sid/pull/1015))
+- *(server)* build the process-wide parts once with their refresh ([#1009](https://github.com/structured-id/sid/pull/1009))
+- *(storage)* let a host ask whether any work is due ([#1030](https://github.com/structured-id/sid/pull/1030))
+- *(registration)* read an enrollment context's CSRF for its page ([#1019](https://github.com/structured-id/sid/pull/1019))
+
+### Fixed
+
+- *(serve)* publish the operation period under an issuer path ([#1035](https://github.com/structured-id/sid/pull/1035))
+- *(server)* take a hosted call on its host's connection ([#1032](https://github.com/structured-id/sid/pull/1032))
+- *(server)* give each refresh group its own lease ([#1011](https://github.com/structured-id/sid/pull/1011))
+- *(storage)* keep a prepared export with its job in the store ([#1005](https://github.com/structured-id/sid/pull/1005))
+- *(server)* leave a host store's audit partitions to the host ([#1003](https://github.com/structured-id/sid/pull/1003))
+- *(server)* read hosted installation settings, never migrate host store ([#999](https://github.com/structured-id/sid/pull/999))
+- *(core)* catalogue the hosted site placement fact ([#1013](https://github.com/structured-id/sid/pull/1013))
+- *(storage)* lease job locks instead of holding pool connections ([#1001](https://github.com/structured-id/sid/pull/1001))
+- *(storage)* randomize CoordiNode conflict retry pauses ([#1007](https://github.com/structured-id/sid/pull/1007))
+- *(storage)* let a maintenance transition take its turn ([#994](https://github.com/structured-id/sid/pull/994))
+- *(login)* admit Personal Profiles on hosted site creation ([#1024](https://github.com/structured-id/sid/pull/1024))
+
+### Other
+
+- *(server)* compose an installation from host settings and storage ([#997](https://github.com/structured-id/sid/pull/997))
+- *(consent)* never approve an undeliverable attestation ([#989](https://github.com/structured-id/sid/pull/989))
+- *(oidc)* openid alone discloses no Profile field in tokens ([#986](https://github.com/structured-id/sid/pull/986))
+- update Cargo.lock dependencies
+- *(deps)* take CoordiNode 0.13 ([#1033](https://github.com/structured-id/sid/pull/1033))
+- *(storage)* name the suites of isolated installations ([#995](https://github.com/structured-id/sid/pull/995))
+
 ## [0.2.77](https://github.com/structured-id/sid/compare/v0.2.76...v0.2.77) - 2026-12-07
 
 ### Added
