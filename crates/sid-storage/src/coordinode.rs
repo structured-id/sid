@@ -241,9 +241,21 @@ pub(super) struct Statements<'a> {
     /// Set when a statement was refused for a concurrent transaction: the
     /// whole transaction runs again rather than failing.
     contended: Cell<bool>,
+    /// Set when the transaction wrote a node every change of its kind writes
+    /// (an audit chain's head): its commit waits its turn behind the commits
+    /// already admitted instead of being refused at once.
+    takes_turn: Cell<bool>,
 }
 
 impl Statements<'_> {
+    /// Commit this transaction in turn: it writes a node every concurrent
+    /// change of its kind writes too. Refused at once, a commit loses to
+    /// whichever one is in flight, and under steady writers it never lands;
+    /// waiting behind the admitted commits, each round lands one of them.
+    pub(super) fn take_turn(&self) {
+        self.takes_turn.set(true);
+    }
+
     pub(super) fn run(&self, query: &str, params: Params) -> SidResult<Vec<Row>> {
         self.db
             .execute_in_transaction(self.id, query, Some(params.0))
@@ -445,6 +457,7 @@ where
             id,
             snapshot_floor,
             contended: Cell::new(false),
+            takes_turn: Cell::new(false),
         };
         let decided = match change(&statements) {
             Ok(decided) => decided,
@@ -465,7 +478,8 @@ where
             Decision::Commit(answer) => match db.commit_transaction_with(
                 id,
                 &coordinode_embed::db::CommitOptions {
-                    overlap_wait,
+                    overlap_wait: overlap_wait
+                        .or(statements.takes_turn.get().then_some(SETTING_TURN_WAIT)),
                     ..Default::default()
                 },
             ) {
