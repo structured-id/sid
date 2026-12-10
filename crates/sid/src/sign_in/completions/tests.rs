@@ -671,7 +671,11 @@ async fn the_evidences_elevation_is_kept_through_the_pending_sign_in() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(session.elevation.map(|e| e.until), Some(until));
+    // As the store keeps instants: to the microsecond.
+    assert_eq!(
+        session.elevation.map(|e| e.until.as_microsecond()),
+        Some(until.as_microsecond())
+    );
 }
 
 // Evidence no enrolled factor of the account can complete stays refused with
