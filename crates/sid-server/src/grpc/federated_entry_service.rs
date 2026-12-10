@@ -621,7 +621,7 @@ pub(crate) fn console_page(console: &url::Url, rd: &url::Url) -> bool {
 
 /// The one `client_id` an authorization request names (RFC 6749 §4.1.1;
 /// §3.1: a parameter is not repeated), else `None`.
-fn client_of(authorization: &url::Url) -> Option<String> {
+pub(crate) fn client_of(authorization: &url::Url) -> Option<String> {
     let mut ids = authorization
         .query_pairs()
         .filter(|(name, _)| name == "client_id")

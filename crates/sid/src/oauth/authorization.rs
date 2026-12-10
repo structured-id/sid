@@ -1044,6 +1044,9 @@ impl Authorizations {
             client_name: client.client_name,
             step_up,
             admitted_branches: Vec::new(),
+            // The page's pending sign-in is the page server's to name: it
+            // holds the cookie this read does not see.
+            pending_sign_in: None,
         };
         Ok(ReadContext {
             context,

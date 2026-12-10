@@ -1211,7 +1211,7 @@ impl SignIn {
         sid_authn::second_factor::pending::second_factor_requirements(
             &self.pending_host(login_policy),
             pending,
-            method,
+            &method.into(),
         )
         .await
     }
@@ -1246,10 +1246,10 @@ impl SignIn {
         }
     }
 
-    /// Complete `pending` with the verified second factor `method` (RFC
+    /// Complete `pending` with the verified second factor `factor` (RFC
     /// 8176): the login requirements `login_policy` states now are met by
-    /// the completed authentication, the first factor's credential still
-    /// holds, the pending context ends exactly once and the account gets its
+    /// the completed authentication, the first factor's proof still holds,
+    /// the pending context ends exactly once and the account gets its
     /// session with a new credential, delivered to `client` (with the
     /// refresh generation bound to `native_key` when it proved one); the
     /// factor's `spend` commits with that session or not at all.
@@ -1257,7 +1257,7 @@ impl SignIn {
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
         pending: Session,
-        method: &str,
+        factor: impl Into<sid_authn::second_factor::pending::CompletingFactor<'_>>,
         client: CeremonyClient,
         native_key: Option<&str>,
         spend: Option<FactorSpend>,
@@ -1265,7 +1265,7 @@ impl SignIn {
         sid_authn::second_factor::pending::complete_second_factor(
             &self.pending_host(login_policy),
             pending,
-            method,
+            factor,
             client,
             native_key,
             spend,

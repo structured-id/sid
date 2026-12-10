@@ -1088,6 +1088,76 @@ impl SecondFactors {
         }
     }
 
+    /// Complete the sign-in page's pending admitted sign-in `pending` (a
+    /// federated return of the account's own Profile, kept for one of the
+    /// account's own factors) with the step-up proof `request` carries: the
+    /// proof is judged as a step-up of that context, then the context
+    /// completes as every pending sign-in does, under the requirements
+    /// `login_policy` states now and while the assignment it resolved still
+    /// holds. The session's cookie is delivered in the response metadata.
+    pub async fn admitted_step_up_complete(
+        &self,
+        sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
+        pending: Session,
+        request: CompleteStepUpRequest,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let (amr_methods, _, spend) = self
+            .judge_step_up(sign_in, &pending.id.to_string(), &pending, request)
+            .await?;
+        // Every method the proof records completes the context: a passkey's
+        // key method with `pop` and `mfa`, a code's own method.
+        let factor = sid_authn::second_factor::pending::CompletingFactor {
+            methods: amr_methods,
+        };
+        let signed_in = sign_in
+            .complete_second_factor(
+                login_policy,
+                pending,
+                factor,
+                CeremonyClient::Browser,
+                None,
+                spend,
+            )
+            .await?;
+        self.step_up_completed(sign_in, signed_in).await
+    }
+
+    /// A completed pending sign-in that `completed` names, delivered again
+    /// after a lost response as [`Self::admitted_step_up_complete`] answered.
+    pub async fn admitted_step_up_redeliver(
+        &self,
+        sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
+        completed: &CompletedContext,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let signed_in = redelivered(sign_in, login_policy, completed).await?;
+        self.step_up_completed(sign_in, signed_in).await
+    }
+
+    /// The step-up answer for the session `signed_in` completed.
+    async fn step_up_completed(
+        &self,
+        sign_in: &SignIn,
+        signed_in: SignedIn,
+    ) -> Result<StepUpCompleted, SecondFactorError> {
+        let session = sign_in
+            .storage()
+            .get_session(signed_in.session_id)
+            .await?
+            .ok_or(SecondFactorError::SessionEnded)?;
+        Ok(StepUpCompleted {
+            response: CompleteStepUpResponse {
+                acr: session
+                    .assurance_at(jiff::Timestamp::now())
+                    .acr_value()
+                    .to_string(),
+                amr: session.amr,
+            },
+            delivery: signed_in.delivery,
+        })
+    }
+
     /// Judge the step-up proof `request` carries for `session`, keyed
     /// `session_key` (its passkey challenges are that session's): the
     /// methods it adds, the level it reaches and the recovery code it

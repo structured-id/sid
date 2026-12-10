@@ -4784,6 +4784,282 @@ async fn a_passkey_step_up_is_offered_only_for_the_key_methods_it_records() {
     assert_eq!(offer.allowed_methods, webauthn);
 }
 
+/// A sign-in page's call `message` from the configured sign-in origin,
+/// presenting `cookie` and, when given, the CSRF token `csrf`.
+fn page_call<T>(
+    browser: &Browser,
+    message: T,
+    cookie: &str,
+    csrf: Option<&str>,
+) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    let metadata = request.metadata_mut();
+    metadata.insert("origin", "https://login.sid.example.com".parse().unwrap());
+    metadata.insert("cookie", cookie.parse().unwrap());
+    if let Some(csrf) = csrf {
+        metadata.insert("x-csrf-token", csrf.parse().unwrap());
+    }
+    request
+        .extensions_mut()
+        .insert(sid_authn::issuer::AddressedIssuer(
+            browser.user.svc.issuer.clone(),
+        ));
+    request
+}
+
+/// An own Corporate return, admitted on evidence of a password alone, for
+/// an account whose client requires proof of possession and which holds the
+/// passkey `key`: its pending sign-in's cookie (the `Cookie` header) and the
+/// continuation it returns to, with the assignment it resolved.
+async fn own_return_owing_passkey(
+    key: &mut sid_authn::webauthn::soft_authenticator::SoftAuthenticator,
+) -> (
+    Browser,
+    String,
+    String,
+    sid_core::models::PrincipalAssignmentFence,
+) {
+    let mut client = common::test_client();
+    client.required_amr = vec!["pop".into()];
+    let browser = browser_with(Some(LOGIN_URL), client).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.clone();
+    enroll_passkey(svc, profile.id, key).await;
+    let response = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let rd = redirect_query(&response, LOGIN_URL)["rd"].clone();
+    let assignment = common::federated_assignment(svc.storage.as_ref(), profile.id).await;
+    let evidence = sid_core::models::session::SessionAuthentication {
+        assurance_level: sid_core::models::session::AuthLevel::Basic,
+        elevation: None,
+        authenticated_at: jiff::Timestamp::now(),
+        amr: vec!["pwd".to_string()],
+    };
+    let pending = svc
+        .auth
+        .complete_admitted_sign_in(
+            &tonic::Request::new(()),
+            &profile,
+            assignment,
+            None,
+            &evidence,
+            Some("test-client"),
+            Some(sid_server::grpc::auth_service::AdmittedCompletion {
+                operation: "entry-own-return",
+                deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+                continuation: &rd,
+            }),
+        )
+        .await
+        .expect("the pending sign-in, not a step-up asked of the returning issuer");
+    assert_eq!(
+        pending.second_factors,
+        [sid_proto::sid::v1::StepUpMethod::Webauthn as i32]
+    );
+    let sid_authn::sign_in_delivery::Delivery::Cookie(set) = &pending.signed_in.delivery else {
+        panic!("the browser gets the pending sign-in's cookie");
+    };
+    let cookie = set.split(';').next().unwrap().to_owned();
+    (browser, cookie, rd, assignment)
+}
+
+/// The pending sign-in's offer as the page at `rd` reads it with `cookie`.
+async fn pending_offer(
+    browser: &Browser,
+    cookie: &str,
+    rd: &str,
+) -> Option<sid_proto::sid::v1::StepUpOffer> {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    browser
+        .user
+        .svc
+        .auth
+        .get_sign_in_context(page_call(
+            browser,
+            sid_proto::sid::v1::GetSignInContextRequest {
+                continuation: rd.to_owned(),
+            },
+            cookie,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .pending_sign_in
+}
+
+/// The passkey step-up of the pending sign-in `cookie` names, its CSRF token
+/// `csrf`, answered by `key`.
+async fn complete_with_passkey(
+    browser: &Browser,
+    cookie: &str,
+    csrf: &str,
+    key: &mut sid_authn::webauthn::soft_authenticator::SoftAuthenticator,
+) -> Result<tonic::Response<sid_proto::sid::v1::CompleteStepUpResponse>, tonic::Status> {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{
+        CompleteStepUpRequest, RequestStepUpRequest, StepUpMethod, complete_step_up_request,
+        step_up_challenge,
+    };
+    let svc = &browser.user.svc;
+    let challenge = svc
+        .auth
+        .request_step_up(page_call(
+            browser,
+            RequestStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+            },
+            cookie,
+            Some(csrf),
+        ))
+        .await?
+        .into_inner();
+    let Some(step_up_challenge::Challenge::WebauthnOptions(options)) = challenge.challenge else {
+        panic!("a passkey challenge");
+    };
+    svc.auth
+        .complete_step_up(page_call(
+            browser,
+            CompleteStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+                challenge_id: challenge.challenge_id,
+                proof: Some(complete_step_up_request::Proof::WebauthnAssertion(
+                    key.assert(&options),
+                )),
+            },
+            cookie,
+            Some(csrf),
+        ))
+        .await
+}
+
+/// Regression: an own Corporate return whose evidence lacks the factor the
+/// account's own protection asks (here a passkey a client's `pop` needs) was
+/// refused, and the returning issuer was asked for a level it cannot attest
+/// for this account: the entry looped. The issuer keeps the sign-in pending;
+/// its page reads the offer with that cookie (again on a reload, never for
+/// another continuation or the continuation alone), completes it with the
+/// account's passkey, and the session records the evidence and the passkey.
+#[tokio::test]
+async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let (browser, cookie, rd, _) = own_return_owing_passkey(&mut key).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+
+    let offer = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("the pending sign-in is offered to its own page");
+    assert_eq!(
+        offer.allowed_methods,
+        [sid_proto::sid::v1::StepUpMethod::Webauthn as i32]
+    );
+    let reloaded = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("a reload reads the same pending sign-in");
+    assert_eq!(reloaded, offer, "the read consumed nothing");
+
+    let other = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let other_rd = redirect_query(&other, LOGIN_URL)["rd"].clone();
+    assert_ne!(other_rd, rd);
+    assert_eq!(
+        pending_offer(&browser, &cookie, &other_rd).await,
+        None,
+        "another continuation learns nothing of it"
+    );
+    assert_eq!(
+        pending_offer(&browser, "__Host-sid_session=unknown", &rd).await,
+        None,
+        "the continuation alone learns nothing of it"
+    );
+
+    let before = full_sessions(svc, profile).await;
+    let completed = complete_with_passkey(&browser, &cookie, &offer.browser_csrf, &mut key)
+        .await
+        .expect("the account's passkey completes the pending sign-in");
+    let set = completed
+        .metadata()
+        .get("set-cookie")
+        .expect("the session's cookie")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(set.split(';').next().unwrap(), cookie);
+    let body = completed.into_inner();
+    for method in ["pwd", "pop"] {
+        assert!(body.amr.iter().any(|m| m == method), "{:?}", body.amr);
+    }
+    assert_eq!(
+        full_sessions(svc, profile).await,
+        before + 1,
+        "one new session"
+    );
+    assert!(
+        svc.storage
+            .list_sessions(&profile)
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| !s.awaits_second_factor()),
+        "the pending context ended with it"
+    );
+}
+
+/// How many full sessions (no pending contexts) `profile` holds.
+async fn full_sessions(svc: &common::TestServices, profile: sid_core::models::ProfileId) -> usize {
+    svc.storage
+        .list_sessions(&profile)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|s| !s.awaits_second_factor())
+        .count()
+}
+
+/// An assignment released while the pending sign-in waits for its factor
+/// issues no session: the completion commits only while the association it
+/// resolved still holds.
+#[tokio::test]
+async fn a_released_assignment_completes_no_pending_own_return() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let (browser, cookie, rd, assignment) = own_return_owing_passkey(&mut key).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let offer = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("offered");
+    assert!(
+        svc.storage
+            .unbind_principal(
+                assignment.principal,
+                profile,
+                sid_core::models::AuditEntry::system("principal.release", "test").into()
+            )
+            .await
+            .unwrap()
+    );
+
+    let before = full_sessions(svc, profile).await;
+    let refused = complete_with_passkey(&browser, &cookie, &offer.browser_csrf, &mut key).await;
+    assert!(refused.is_err(), "a released assignment issues no session");
+    assert_eq!(
+        full_sessions(svc, profile).await,
+        before,
+        "no session was issued"
+    );
+}
+
 /// A request that does not match what the issuer kept is refused before the
 /// page asks for anything, as an invalid `authorization_request`: a forged or
 /// missing reference, another client, another issuer's handle or host, a call

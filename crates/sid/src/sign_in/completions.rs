@@ -13,7 +13,7 @@ use sid_authn::login_policy::{LoginDecision, LoginPolicySource};
 use sid_authn::native_session::{NativePolicy, RefreshRequest};
 use sid_authn::sign_in_delivery::{CeremonyClient, RetainedDelivery, SignedIn};
 use sid_authn::sign_in_security::{AttemptAuthentication, SignInRefusal, device_id};
-use sid_core::models::session::{AuthLevel, SessionAuthentication};
+use sid_core::models::session::SessionAuthentication;
 use sid_core::models::{
     ActorFence, OperationKey, PrincipalAssignmentFence, Profile, ProfileId, Session, SignInProof,
 };
@@ -451,6 +451,56 @@ impl SignIn {
         })
     }
 
+    /// What the sign-in page reading the context of `continuation` is offered
+    /// for `pending`, the pending sign-in its cookie names: the methods the
+    /// account's enrolled factors complete it with now, under the login
+    /// requirements of `client_id` (none: the organization's), and the
+    /// context's CSRF token. `None` when `pending` is no admitted sign-in
+    /// returning to exactly `continuation`, or nothing completes it any
+    /// more. Reading it changes nothing and starts no challenge.
+    pub async fn admitted_offer(
+        &self,
+        login_policy: &dyn LoginPolicySource,
+        pending: &Session,
+        continuation: &str,
+        client_id: Option<&str>,
+    ) -> Result<Option<sid_proto::sid::v1::StepUpOffer>, SignInError> {
+        // The same continuation as a URL (WHATWG URL serialization), not as
+        // the bytes either side happened to send.
+        let same = self
+            .admitted_continuation(pending)
+            .await?
+            .and_then(|kept| url::Url::parse(&kept).ok())
+            .is_some_and(|kept| url::Url::parse(continuation).is_ok_and(|read| read == kept));
+        if !same {
+            return Ok(None);
+        }
+        let Some(csrf) = pending.browser_csrf.as_ref() else {
+            return Ok(None);
+        };
+        let requirements = self
+            .for_account(
+                &requirements_for(login_policy, client_id).await?,
+                pending.profile_id,
+            )
+            .await?;
+        let first = sid_authn::login_policy::local_authentication(
+            pending.profile_id,
+            pending.assurance_level,
+            &pending.amr,
+            pending.authenticated_at,
+        );
+        let factors = self
+            .admitted_factors(pending.profile_id, &requirements, &first)
+            .await?;
+        Ok(
+            (!factors.is_empty()).then(|| sid_proto::sid::v1::StepUpOffer {
+                allowed_methods: factors.into_iter().map(i32::from).collect(),
+                browser_csrf: sid_authn::browser_session::BrowserCsrf::encode(csrf),
+            }),
+        )
+    }
+
     /// The enrolled factors of `owner` that complete `first` under
     /// `requirements`: a registered passkey whose key method meets them, and
     /// the second factors a local first factor is offered. None is enrolled
@@ -474,7 +524,12 @@ impl SignIn {
             .filter(|c| c.status.is_active())
         {
             let info = sid_authn::webauthn::passkey_info(passkey.data.expose())?;
-            if requirements.met_with(first, AuthLevel::Standard, info.key_amr, now) {
+            // As its completion records it: the step-up's assertion is
+            // user-verified.
+            let factor = sid_authn::second_factor::pending::CompletingFactor {
+                methods: sid_authn::webauthn::passkey_amr(info.key_amr, true),
+            };
+            if factor.meets(requirements, first, now) {
                 factors.push(StepUpMethod::Webauthn);
                 break;
             }

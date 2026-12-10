@@ -373,21 +373,63 @@ pub trait PendingSignInHost: Send + Sync {
     async fn record_completed(&self, owner: Self::Owner, ip_address: Option<std::net::IpAddr>);
 }
 
+/// The verified factor that completes a pending context: the methods it
+/// records (RFC 8176), one for a code, a passkey's key method with `pop`
+/// and, user-verified, `mfa`. The completion reaches the multi-factor level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletingFactor<'a> {
+    pub methods: Vec<&'a str>,
+}
+
+impl<'a> From<&'a str> for CompletingFactor<'a> {
+    fn from(method: &'a str) -> Self {
+        Self {
+            methods: vec![method],
+        }
+    }
+}
+
+impl CompletingFactor<'_> {
+    /// `pending`'s authentication as this factor completes it.
+    pub fn completes<O: Clone>(&self, pending: &Session<O>) -> Session<O> {
+        let mut completed = pending.clone();
+        completed.assurance_level = completed.assurance_level.max(AuthLevel::Standard);
+        for method in &self.methods {
+            if !completed.amr.iter().any(|m| m == method) {
+                completed.amr.push((*method).to_string());
+            }
+        }
+        completed
+    }
+
+    /// Whether `requirements` admit `pending` completed by this factor at
+    /// `now`, by the same decision as [`LoginRequirements::decide`].
+    pub fn meets<O: Clone>(
+        &self,
+        requirements: &LoginRequirements,
+        pending: &Session<O>,
+        now: Timestamp,
+    ) -> bool {
+        matches!(
+            requirements.decide(&self.completes(pending), now),
+            LoginDecision::Allow { .. }
+        )
+    }
+}
+
 /// The requirements in force now for `pending`'s account when `pending`
-/// completed by the second factor `method` would meet them; the step-up they
+/// completed by the second factor `factor` would meet them; the step-up they
 /// ask otherwise. A factor spent on the completion is checked here before it
 /// is spent.
 pub async fn second_factor_requirements<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
-    method: &str,
+    factor: &CompletingFactor<'_>,
 ) -> Result<LoginRequirements, H::Error> {
     let now = Timestamp::now();
     let requirements = host.requirements(pending.profile_id).await?;
-    if !requirements.met_with(pending, AuthLevel::Standard, method, now) {
-        let mut completed = pending.clone();
-        completed.assurance_level = completed.assurance_level.max(AuthLevel::Standard);
-        completed.amr.push(method.to_string());
+    if !factor.meets(&requirements, pending, now) {
+        let completed = factor.completes(pending);
         return Err(PendingError::StepUp(requirements.unmet(&completed, now)).into());
     }
     Ok(requirements)
@@ -431,7 +473,7 @@ fn sealing_context(issuer: &str, completed: &CompletedContext) -> Result<String,
     ))
 }
 
-/// Complete `pending` with the verified second factor `method` (RFC 8176):
+/// Complete `pending` with the verified second factor `factor` (RFC 8176):
 /// the requirements in force now are met by the completed authentication,
 /// the first factor's credential still holds, the pending context ends
 /// exactly once and the account gets its session with a new credential,
@@ -442,11 +484,12 @@ fn sealing_context(issuer: &str, completed: &CompletedContext) -> Result<String,
 pub async fn complete_second_factor<H: PendingSignInHost>(
     host: &H,
     pending: Session<H::Owner>,
-    method: &str,
+    factor: impl Into<CompletingFactor<'_>>,
     client: CeremonyClient,
     native_key: Option<&str>,
     spend: Option<FactorSpend>,
 ) -> Result<SignedIn, H::Error> {
+    let factor = factor.into();
     let owner = pending.profile_id;
     if !host.can_sign_in(owner).await? {
         return Err(PendingError::AuthenticationFailed.into());
@@ -458,7 +501,7 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     let mut spend = spend;
     let mut decided_again = false;
     loop {
-        let requirements = second_factor_requirements(host, &pending, method).await?;
+        let requirements = second_factor_requirements(host, &pending, &factor).await?;
         // The last attempt spends the factor itself; an earlier one a copy.
         let attempt_spend = if decided_again {
             spend.take()
@@ -468,7 +511,7 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
         match commit_completion(
             host,
             &pending,
-            method,
+            &factor,
             client,
             native_key,
             &requirements,
@@ -501,13 +544,13 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     }
 }
 
-/// Commit `pending` completed by `method` under `requirements` with `spend`;
+/// Commit `pending` completed by `factor` under `requirements` with `spend`;
 /// `None` when a fence stopped the commit.
 #[allow(clippy::too_many_arguments)]
 async fn commit_completion<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
-    method: &str,
+    factor: &CompletingFactor<'_>,
     client: CeremonyClient,
     native_key: Option<&str>,
     requirements: &LoginRequirements,
@@ -520,11 +563,9 @@ async fn commit_completion<H: PendingSignInHost>(
     let mut session = host.new_session(owner, pending.ip_address);
     session.device_id = pending.device_id;
     session.user_agent = pending.user_agent.clone();
-    session.assurance_level = pending.assurance_level.max(AuthLevel::Standard);
-    session.amr = pending.amr.clone();
-    if !session.amr.iter().any(|m| m == method) {
-        session.amr.push(method.to_string());
-    }
+    let completed_by = factor.completes(pending);
+    session.assurance_level = completed_by.assurance_level;
+    session.amr = completed_by.amr;
     // The authentication began with the first factor.
     session.authenticated_at = pending.authenticated_at;
     let retained = match completed {
