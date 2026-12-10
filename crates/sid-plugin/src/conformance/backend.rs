@@ -3332,33 +3332,46 @@ fn unique_key_version() -> u32 {
 
 /// Concurrent appends to one audit chain serialize: each record gets its own
 /// sequence number and links to the record before it, from the first on.
+/// Every append commits however many writers contend and however they
+/// interleave: a writer refused because another one extended the chain first
+/// is not a failure of its append, so the case runs several rounds of many
+/// writers, each its own chain, and every round must pass.
 pub async fn test_audit_chain_concurrent_appends(log: std::sync::Arc<dyn sid_plugin::AuditLog>) {
-    const WRITERS: u64 = 16;
-    let chain = format!("conformance:{}", Uuid::now_v7());
-    let tasks: Vec<_> = (0..WRITERS)
-        .map(|i| {
-            let log = log.clone();
-            let chain = chain.clone();
-            tokio::spawn(async move {
-                log.log(&chain, AuditEntry::system("append", format!("writer-{i}")))
-                    .await
+    const WRITERS: u64 = 64;
+    const ROUNDS: usize = 4;
+    for round in 0..ROUNDS {
+        let chain = format!("conformance:{}", Uuid::now_v7());
+        let tasks: Vec<_> = (0..WRITERS)
+            .map(|i| {
+                let log = log.clone();
+                let chain = chain.clone();
+                tokio::spawn(async move {
+                    log.log(&chain, AuditEntry::system("append", format!("writer-{i}")))
+                        .await
+                })
             })
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap().expect("every append succeeds");
-    }
+            .collect();
+        for task in tasks {
+            task.await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("round {round}: every append succeeds: {e}"));
+        }
 
-    let records = log.query(&chain, None, None).await.unwrap();
-    let sequences: Vec<u64> = records.iter().map(|r| r.sequence).collect();
-    assert_eq!(sequences, (1..=WRITERS).collect::<Vec<_>>());
-    let verify = log.verify_chain(&chain).await.unwrap();
-    assert!(
-        verify.valid,
-        "chain forked: {:?}",
-        verify.first_broken_record
-    );
-    assert_eq!(verify.records_verified, WRITERS);
+        let records = log.query(&chain, None, None).await.unwrap();
+        let sequences: Vec<u64> = records.iter().map(|r| r.sequence).collect();
+        assert_eq!(
+            sequences,
+            (1..=WRITERS).collect::<Vec<_>>(),
+            "round {round}"
+        );
+        let verify = log.verify_chain(&chain).await.unwrap();
+        assert!(
+            verify.valid,
+            "round {round}: chain forked: {:?}",
+            verify.first_broken_record
+        );
+        assert_eq!(verify.records_verified, WRITERS, "round {round}");
+    }
 }
 
 /// Every field of a closure request survives a create and a reload, including

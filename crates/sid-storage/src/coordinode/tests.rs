@@ -206,14 +206,22 @@ fn json_values_round_trip() {
     assert_eq!(round_trip(&value), value);
 }
 
-/// The pause before a run again grows with the round and varies within it:
-/// two changes that conflict with each other wake at different times. Bug
+/// The pause before a run again doubles with the round up to its cap and
+/// varies within it: two changes that conflict with each other wake at
+/// different times, and a long-held claim is waited out with few runs. Bug
 /// prevented: both slept the same fixed pause, woke together and conflicted
-/// again every round until the retries ran out.
+/// again every round until the retries ran out; or the pause stayed so short
+/// that a writer under load gave up before the claim it waited on ended.
 #[test]
 fn retry_pauses_grow_and_differ() {
-    for attempt in [1u32, 5, 40, 64] {
-        let base = super::RETRY_PAUSE * attempt.min(40);
+    let micros = std::time::Duration::from_micros;
+    for (attempt, base) in [
+        (1u32, micros(50)),
+        (5, micros(800)),
+        (10, micros(25_600)),
+        // Capped from the tenth round on.
+        (64, micros(25_600)),
+    ] {
         let pauses: Vec<_> = (0..32).map(|_| super::retry_pause(attempt)).collect();
         assert!(
             pauses.iter().all(|p| *p >= base && *p < base * 2),

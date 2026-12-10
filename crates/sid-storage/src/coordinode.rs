@@ -63,20 +63,26 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-/// How often one change is run again after a conflicting commit before it is
-/// reported: each retry follows a commit that changed what it read, so a
-/// change that keeps losing is contended past any useful bound.
-const CONFLICT_RETRIES: u32 = 64;
+/// How long one change keeps running again after conflicts before it is
+/// reported. A conflict is refused for a claim or commit of another
+/// transaction and clears only when that one ends, which under load takes as
+/// long as the other's statements do: a bound on time, not on a count of
+/// short pauses, lets contending writers each land in turn however slowly
+/// they run, and still reports a store that never lets the change through.
+const CONFLICT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The pause before a run again, multiplied by the round (up to 40), plus as
-/// much again at random.
+/// The first pause before a run again; it doubles each round up to 512 times
+/// this, plus as much again at random.
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_micros(50);
 
-/// The pause before run `attempt` of a conflicted change: grows with the
-/// round, and a random part of the same size keeps two changes that conflict
-/// with each other from waking together and conflicting again every round.
+/// The pause before run `attempt` of a conflicted change: doubles with the
+/// round so a long-held claim is waited out with few runs, and a random part
+/// of the same size keeps two changes that conflict with each other from
+/// waking together and conflicting again every round.
 fn retry_pause(attempt: u32) -> std::time::Duration {
-    let base = RETRY_PAUSE * attempt.min(40);
+    // Only a run again pauses: the first run is attempt 0.
+    debug_assert!(attempt > 0);
+    let base = RETRY_PAUSE * (1u32 << (attempt - 1).min(9));
     let base_nanos = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
     // Any 64 random bits; a v4 identifier carries 122.
     let random = uuid::Uuid::new_v4().as_u64_pair().0;
@@ -241,9 +247,37 @@ pub(super) struct Statements<'a> {
     /// Set when a statement was refused for a concurrent transaction: the
     /// whole transaction runs again rather than failing.
     contended: Cell<bool>,
+    /// The turn of the audit chain whose head the transaction wrote, a node
+    /// every change of that chain writes: its commit waits behind the commits
+    /// already admitted instead of being refused at once, and after a
+    /// conflict its runs again queue behind the chain's other writers.
+    turn: Cell<Option<usize>>,
 }
 
+/// The turns of contending writers of one audit chain in this process, one
+/// per chain hash bucket: a writer that lost a conflict on its chain's head
+/// takes its bucket's turn before running again and keeps it until its
+/// change ends, so the chain's writers land one after another instead of
+/// each rerun losing to the next. The store still decides every commit (a
+/// writer in another process stays contended only by its own conflicts);
+/// chains sharing a bucket only queue their reruns together.
+static CHAIN_TURNS: [parking_lot::Mutex<()>; 64] = [const { parking_lot::Mutex::new(()) }; 64];
+
 impl Statements<'_> {
+    /// Commit this transaction in turn for `chain`: it writes the chain's
+    /// head, which every concurrent change of the chain writes too. Refused
+    /// at once, a commit loses to whichever one is in flight, and under
+    /// steady writers it never lands.
+    pub(super) fn take_turn(&self, chain: &str) {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        chain.hash(&mut hasher);
+        const BUCKETS: u64 = CHAIN_TURNS.len() as u64;
+        let bucket = usize::try_from(hasher.finish() % BUCKETS)
+            .expect("a bucket below the turn count fits a usize");
+        self.turn.set(Some(bucket));
+    }
+
     pub(super) fn run(&self, query: &str, params: Params) -> SidResult<Vec<Row>> {
         self.db
             .execute_in_transaction(self.id, query, Some(params.0))
@@ -350,6 +384,7 @@ impl<'a> HostTransaction<'a> {
                 id,
                 snapshot_floor,
                 contended: Cell::new(false),
+                turn: Cell::new(None),
             },
         })
     }
@@ -380,8 +415,15 @@ impl<'a> HostTransaction<'a> {
 
     /// Commit the host's writes and SID's together.
     pub fn commit(self) -> Result<(), HostWriteError> {
-        let Statements { db, id, .. } = self.statements;
-        match db.commit_transaction(id) {
+        let Statements { db, id, turn, .. } = self.statements;
+        // As `in_transaction`: an audit append commits in turn behind the
+        // commits already admitted. A host's conflict is reported to the
+        // host, which runs its claim again; it takes no chain turn here.
+        let options = coordinode_embed::db::CommitOptions {
+            overlap_wait: turn.get().is_some().then_some(SETTING_TURN_WAIT),
+            ..Default::default()
+        };
+        match db.commit_transaction_with(id, &options) {
             Ok(_) => Ok(()),
             // As `in_transaction`: a refusal for a concurrent transaction, or
             // a unique value taken by a commit after the snapshot, applied
@@ -432,8 +474,25 @@ fn in_transaction<T, F>(
 where
     F: FnMut(&Statements<'_>) -> SidResult<Decision<T>>,
 {
-    for attempt in 0..=CONFLICT_RETRIES {
+    let mut started = std::time::Instant::now();
+    // The chain turn this change queued for after a conflict, held until it
+    // ends; and the chain the last conflicted run wrote, if any.
+    let mut queued: Option<parking_lot::MutexGuard<'static, ()>> = None;
+    let mut conflicted_turn: Option<usize> = None;
+    for attempt in 0u32.. {
         if attempt > 0 {
+            // A run that conflicted on its chain's head waits for the chain's
+            // other writers in this process first: they land one after
+            // another, and the conflicts counted from here are the store's.
+            if queued.is_none()
+                && let Some(bucket) = conflicted_turn
+            {
+                queued = Some(CHAIN_TURNS[bucket].lock());
+                started = std::time::Instant::now();
+            }
+            if started.elapsed() >= CONFLICT_WAIT {
+                break;
+            }
             // A refusal for a claim another transaction holds clears only
             // when that one ends: give it the time, longer each round.
             std::thread::sleep(retry_pause(attempt));
@@ -445,6 +504,7 @@ where
             id,
             snapshot_floor,
             contended: Cell::new(false),
+            turn: Cell::new(None),
         };
         let decided = match change(&statements) {
             Ok(decided) => decided,
@@ -452,6 +512,7 @@ where
                 // A failed statement already ended the transaction.
                 db.rollback_transaction(id).ok();
                 if statements.contended.get() {
+                    conflicted_turn = statements.turn.get();
                     continue;
                 }
                 return Err(e);
@@ -465,23 +526,33 @@ where
             Decision::Commit(answer) => match db.commit_transaction_with(
                 id,
                 &coordinode_embed::db::CommitOptions {
-                    overlap_wait,
+                    overlap_wait: overlap_wait.or(statements
+                        .turn
+                        .get()
+                        .is_some()
+                        .then_some(SETTING_TURN_WAIT)),
                     ..Default::default()
                 },
             ) {
                 Ok(_) => return Ok(answer),
-                Err(e) if contention(&e) => continue,
+                Err(e) if contention(&e) => {
+                    conflicted_turn = statements.turn.get();
+                    continue;
+                }
                 // A statement already refuses a value its snapshot shows
                 // held, so a unique value refused at commit was taken by a
                 // commit after the snapshot. The commit applied nothing; the
                 // run again decides on what that commit left.
-                Err(DatabaseError::UniqueViolation { .. }) => continue,
+                Err(DatabaseError::UniqueViolation { .. }) => {
+                    conflicted_turn = statements.turn.get();
+                    continue;
+                }
                 Err(e) => return Err(storage(e)),
             },
         }
     }
     Err(SidError::Storage(format!(
-        "CoordiNode transaction conflicted {CONFLICT_RETRIES} times in a row"
+        "CoordiNode transaction kept conflicting for {CONFLICT_WAIT:?}"
     )))
 }
 

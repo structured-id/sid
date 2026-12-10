@@ -2,7 +2,9 @@
 //! The audit chains in CoordiNode: one `SidAuditRecord` node per record and
 //! one `SidAuditHead` per chain. Every append writes its chain's head, so
 //! concurrent appenders of one chain conflict and append one after another
-//! instead of forking the chain from one head.
+//! instead of forking the chain from one head; each commits in turn behind
+//! those already admitted, so contending appenders do not exhaust their
+//! retries refusing each other.
 //!
 //! Retention removes the records of months past it; the chain's last
 //! removed record is kept as its `SidAuditCheckpoint`, from which the rest
@@ -98,7 +100,10 @@ pub(super) fn append(
             .with("hash", digest_value(record.hash)),
     )?;
     // The head moves to this record; a chain's first record creates it, and
-    // concurrent first appenders meet on its unique chain.
+    // concurrent first appenders meet on its unique chain. Every append of
+    // the chain writes it, so the commit waits its turn behind the appends
+    // already admitted.
+    tx.take_turn(chain);
     let head_query = if head.is_empty() {
         "CREATE (h:SidAuditHead {chain: $chain, last_hash: $hash, sequence: $sequence})"
     } else {
