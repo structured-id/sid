@@ -817,7 +817,16 @@ async fn an_unopenable_history_key_is_unavailable_and_never_replaced() {
         .unwrap();
     let domain = owner_domain(installation.as_bytes(), profile.id);
     let sealed = original
-        .current_epochs(&domain, 0, &original.epoch_policy().await.unwrap())
+        .current_epochs(
+            &domain,
+            storage
+                .history_keys()
+                .get_key_epochs(&domain)
+                .await
+                .unwrap(),
+            0,
+            &original.epoch_policy().await.unwrap(),
+        )
         .await
         .unwrap();
     let epoch = sealed.active_epoch().unwrap().id;
@@ -862,6 +871,99 @@ async fn an_unopenable_history_key_is_unavailable_and_never_replaced() {
         .unwrap()
         .expect("the evaluator's record");
     assert!(record.evaluation.is_none(), "nothing was evaluated");
+}
+
+/// A key the owner's retained history names but the evaluator's store no
+/// longer holds (an evaluator store restored without it): the change is
+/// unavailable and no substitute key is generated for that owner, so the
+/// exact key can still be restored from server custody. Bug prevented: the
+/// evaluator created a new active epoch for an owner whose live set named
+/// the lost one, before refusing the preparation.
+#[tokio::test]
+async fn a_lost_history_key_is_unavailable_and_never_regenerated() {
+    use sid_core::models::{CredentialData, Profile};
+
+    let storage = sqlite().await;
+    let installation = sid_core::models::OrgId::generate();
+    let (_, original) = split(storage.clone(), installation, manager(3), manager(3));
+    let ctx = || MutationContext::from(AuditEntry::system("test", "lost key"));
+    let profile = Profile::new(Some("lost-key"));
+    storage.create_profile(&profile, ctx()).await.unwrap();
+    let password = Credential::new(profile.id, CredentialType::Opaque, b"p0".to_vec(), None);
+    storage.create_credential(&password, ctx()).await.unwrap();
+    let domain = owner_domain(installation.as_bytes(), profile.id);
+
+    // One accepted password retained under the owner's only key.
+    let first = original
+        .evaluator
+        .new_epoch(domain, HistoryKsf::DEFAULT)
+        .await
+        .unwrap();
+    storage
+        .history_keys()
+        .create_first_epoch(&first, uuid::Uuid::now_v7(), audit("test"))
+        .await
+        .unwrap();
+    let mut changed = password.clone();
+    changed.data = CredentialData::new(b"p1".to_vec());
+    let commit = HistoryCommit {
+        owner: profile.id,
+        expected_revision: 0,
+        entries: vec![(first.epoch.id, [1; 32])],
+        epochs: vec![first.epoch.descriptor()],
+        evidence: HistoryEvidence {
+            operation: uuid::Uuid::now_v7(),
+            policy_version: 1,
+        },
+        retention: 24,
+        max_age_days: 0,
+    };
+    assert!(
+        storage
+            .change_password(password.id, b"p0", &changed, Some(&commit), ctx())
+            .await
+            .unwrap()
+    );
+
+    // The evaluator's store without that key.
+    let lost = sqlite().await;
+    let ceremonies: Arc<dyn CeremonyStateStore> = lost.clone();
+    let evaluation = Arc::new(HistoryEvaluation::new(
+        Arc::new(lost.history_keys()),
+        ceremonies,
+        manager(3),
+    ));
+    let ops = PasswordOperations::new(
+        storage.clone(),
+        storage.clone(),
+        manager(3),
+        installation,
+        evaluation,
+    );
+    let refused = ops
+        .prepare(
+            &zkpp_without_proofs(),
+            change(),
+            OperationOwner::Existing(profile.id),
+            profile.id.to_string(),
+            None,
+        )
+        .await
+        .err()
+        .expect("a change needing the lost key");
+    assert!(
+        matches!(refused, PasswordOperationError::Unavailable(_)),
+        "{refused:?}"
+    );
+    assert!(
+        lost.history_keys()
+            .get_key_epochs(&domain)
+            .await
+            .unwrap()
+            .epochs
+            .is_empty(),
+        "no substitute key"
+    );
 }
 
 /// The comparison window is the newest `depth` accepted passwords and nothing
@@ -937,6 +1039,7 @@ async fn a_comparison_window_selects_without_deleting() {
     let rotated = evaluation
         .current_epochs(
             &domain,
+            keys.get_key_epochs(&domain).await.unwrap(),
             history.revision,
             &evaluation.epoch_policy().await.unwrap(),
         )
@@ -1297,8 +1400,9 @@ async fn a_stale_active_epoch_is_replaced_at_preparation() {
 
     let history = storage.get_password_history(profile.id).await.unwrap();
     let policy = async || evaluation.epoch_policy().await.unwrap();
+    let stored = async || keys.get_key_epochs(&domain).await.unwrap();
     let rotated = evaluation
-        .current_epochs(&domain, history.revision, &policy().await)
+        .current_epochs(&domain, stored().await, history.revision, &policy().await)
         .await
         .unwrap();
     let current = rotated.active_epoch().unwrap().clone();
@@ -1310,7 +1414,7 @@ async fn a_stale_active_epoch_is_replaced_at_preparation() {
         "the accepted password is still compared under its epoch"
     );
     let again = evaluation
-        .current_epochs(&domain, history.revision, &policy().await)
+        .current_epochs(&domain, stored().await, history.revision, &policy().await)
         .await
         .unwrap();
     assert_eq!(again, rotated, "a current epoch stays");
@@ -1325,7 +1429,7 @@ async fn a_stale_active_epoch_is_replaced_at_preparation() {
         .await
         .unwrap();
     let cut = evaluation
-        .current_epochs(&domain, history.revision, &policy().await)
+        .current_epochs(&domain, stored().await, history.revision, &policy().await)
         .await
         .unwrap();
     let replacement = cut.active_epoch().unwrap().clone();
