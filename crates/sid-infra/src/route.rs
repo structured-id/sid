@@ -57,6 +57,28 @@ pub struct IssuerCookies {
     /// What the endpoint does with the enrollment context cookie of an
     /// assigned account's first factor.
     pub enrollment: Option<EnrollmentCookieUse>,
+    /// Whether the endpoint belongs to the issuer's account application
+    /// (below [`ACCOUNT_MOUNT`]), which receives and sets its own session
+    /// and sign-in correlation cookies ([`is_account_cookie`]).
+    pub account: bool,
+}
+
+/// The mount of an issuer's account application below `/i/{handle}`: a
+/// hosted site serves its cabinet there.
+pub const ACCOUNT_MOUNT: &str = "/account/";
+
+/// The session cookie of the account application served below the issuer
+/// `handle`: every site on the shared host has its own.
+pub fn account_cookie(handle: &str) -> String {
+    format!("__Host-sid_account-i-{handle}")
+}
+
+/// Whether `name` is one of the account application's cookies whose session
+/// cookie is `account`: that cookie, or the correlation cookie of one of its
+/// sign-ins, named under it as `{account}-signin-{digest}`.
+pub fn is_account_cookie(account: &str, name: &str) -> bool {
+    name.strip_prefix(account)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("-signin-"))
 }
 
 /// What an endpoint does with the enrollment context cookie of an assigned
@@ -146,6 +168,17 @@ impl IssuerCookies {
         )
     }
 
+    /// Whether the endpoint is sent the account application's cookies.
+    pub fn receives_account(&self) -> bool {
+        self.account
+    }
+
+    /// Whether the endpoint's answer may set or clear the account
+    /// application's cookies.
+    pub fn sets_account(&self) -> bool {
+        self.account
+    }
+
     /// Whether the endpoint is sent the entries' correlation cookies.
     pub fn receives_entry(&self) -> bool {
         self.entry == Some(EntryCookieUse::Return)
@@ -218,10 +251,20 @@ pub const CONSENT_METHODS: &[&str] = &[
 /// federated entry's start sets the
 /// correlation cookie of the entry it starts and reads none; its return
 /// reads and clears that cookie, may set a further entry's and sets the
-/// session it admits. Discovery, keys, token, UserInfo, introspection,
-/// revocation and every other method use no cookie.
+/// session it admits. The account application below [`ACCOUNT_MOUNT`]
+/// exchanges its own cookies on every endpoint of its mount and no issuer
+/// cookie. Discovery, keys, token, UserInfo, introspection, revocation and
+/// every other method use no cookie.
 pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
     use sid_core::models::entry_connection::{CALLBACK, START};
+    // The account application's mount exchanges that application's cookies
+    // only: its pages, its sign-in navigations and its calls.
+    if endpoint.starts_with(ACCOUNT_MOUNT) || endpoint == ACCOUNT_MOUNT.trim_end_matches('/') {
+        return IssuerCookies {
+            account: true,
+            ..IssuerCookies::default()
+        };
+    }
     match endpoint {
         START => {
             return IssuerCookies {
@@ -280,6 +323,7 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
         entry: None,
         registration,
         enrollment,
+        account: false,
     }
 }
 

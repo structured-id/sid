@@ -391,3 +391,78 @@ fn capabilities_name_their_directions() {
     assert!(!none.receives_session() && !none.sets_session());
     assert!(!none.receives_entry() && !none.sets_entry());
 }
+
+/// An issuer's account application, served under its issuer path, exchanges
+/// its own session and sign-in correlation cookies on every endpoint of its
+/// mount, and no issuer cookie; the issuer's other endpoints exchange none of
+/// its cookies.
+/// Bug prevented: an edge in front of a hosted site stripping the account
+/// application's correlation cookie from its sign-in start, so every
+/// callback failed as a sign-in started in another browser.
+#[test]
+fn the_account_application_exchanges_its_own_cookies() {
+    for endpoint in [
+        "/account",
+        "/account/",
+        "/account/auth/login",
+        "/account/auth/callback",
+        "/account/sid.v1.profile.AccountService/GetProfile",
+    ] {
+        let cookies = issuer_cookies(endpoint);
+        assert!(
+            cookies.receives_account() && cookies.sets_account(),
+            "{endpoint}"
+        );
+        assert!(!cookies.receives_session() && !cookies.sets_session());
+        assert!(!cookies.receives_entry() && !cookies.sets_entry());
+    }
+    for endpoint in [
+        "/oauth2/authorize",
+        "/api/sid.v1.authn.AuthService/OpaqueLoginFinish",
+        "/accounts",
+    ] {
+        let cookies = issuer_cookies(endpoint);
+        assert!(
+            !cookies.receives_account() && !cookies.sets_account(),
+            "{endpoint}"
+        );
+    }
+}
+
+/// The account application's cookies of one issuer are its session cookie
+/// and the correlation cookies named under it; a sibling issuer's are not.
+#[test]
+fn the_account_cookies_are_named_for_their_issuer() {
+    let account = account_cookie("0123456789abcdef0123456789abcdef");
+    assert_eq!(
+        account,
+        "__Host-sid_account-i-0123456789abcdef0123456789abcdef"
+    );
+    assert!(is_account_cookie(&account, &account));
+    assert!(is_account_cookie(
+        &account,
+        &format!("{account}-signin-0011223344556677")
+    ));
+    let sibling = account_cookie("fedcba9876543210fedcba9876543210");
+    assert!(!is_account_cookie(&account, &sibling));
+    assert!(!is_account_cookie(
+        &account,
+        &format!("{sibling}-signin-0011223344556677")
+    ));
+    assert!(!is_account_cookie(
+        &account,
+        "__Host-sid_session-0123456789abcdef0123456789abcdef"
+    ));
+}
+
+/// The correlation cookie a relying party names for a sign-in is one of its
+/// account application's cookies.
+/// Bug prevented: the relying party renaming its correlation cookie while the
+/// edge still recognizes the old form, so sign-ins break again behind it.
+#[cfg(feature = "authn-grpc")]
+#[test]
+fn a_relying_party_correlation_cookie_is_an_account_cookie() {
+    let account = account_cookie("0123456789abcdef0123456789abcdef");
+    let correlation = sid_authn::relying_party::sign_in_cookie(&account, "any state");
+    assert!(is_account_cookie(&account, &correlation));
+}
