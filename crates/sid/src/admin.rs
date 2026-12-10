@@ -19,7 +19,6 @@ use sid_core::models::{
     AuditEntry, MutationContext, OperationContext, ProfileId, ProfileMetadata, ProfileStatus,
     RevocationReason,
 };
-use sid_plugin::WorkStore as _;
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::admin_service as keyed;
 use sid_proto::sid::v1::{

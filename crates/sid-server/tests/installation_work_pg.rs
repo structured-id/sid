@@ -21,7 +21,6 @@ use sid_core::models::{
     RoleAssignmentPrincipal,
 };
 use sid_plugin::StorageBackend;
-use sid_plugin::WorkStore as _;
 use sid_proto::sid::v1::auth_service_server::AuthService;
 use sid_proto::sid::v1::{OpaqueZkppRegistrationFinishRequest, OpaqueZkppRegistrationStartRequest};
 use sid_server::grpc::auth_service::AuthServiceImpl;
