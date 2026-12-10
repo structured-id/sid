@@ -638,19 +638,35 @@ pub fn addressed_account(
         bundle: sid_ui_host::router(bundle),
         calls: calls.clone(),
     });
-    let bare = mount.trim_end_matches('/').to_owned();
-    let routes = [bare.clone(), mount.clone(), format!("{mount}{{*path}}")]
+    let routes = addressed_paths(&mount)
         .into_iter()
-        .map(|path| ExtraRoute::new(http::Method::GET, &path, pages.clone()))
+        .map(|(method, path)| ExtraRoute::new(method, path, pages.clone()))
         .collect();
     Ok(AddressedAccount {
         routes,
-        mount: bare,
+        mount: mount.trim_end_matches('/').to_owned(),
         service: Box::new(move |routes| {
             own.place(routes);
             calls
         }),
     })
+}
+
+/// The routes of an addressed account application under `mount`: its pages
+/// and the adapter's sign-in navigations (`GET`), and the issuer's
+/// back-channel logout, a form `POST` the outer transcoder forwards only
+/// through a route of its own (OpenID Connect Back-Channel Logout 1.0 §2.5).
+fn addressed_paths(mount: &str) -> Vec<(http::Method, String)> {
+    let bare = mount.trim_end_matches('/').to_owned();
+    let mut paths: Vec<_> = [bare, mount.to_owned(), format!("{mount}{{*path}}")]
+        .into_iter()
+        .map(|path| (http::Method::GET, path))
+        .collect();
+    paths.push((
+        http::Method::POST,
+        format!("{mount}auth/backchannel-logout"),
+    ));
+    paths
 }
 
 /// The pages of an addressed account application, and its adapter's sign-in
