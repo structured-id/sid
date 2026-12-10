@@ -65,7 +65,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"
 criterion = { version = "0.8", features = ["html_reports"] }
 rcgen = "0.14"
 # An independent TLS implementation is an oracle, never a product dependency.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
