@@ -2058,18 +2058,6 @@ dependencies = [
 
 [[package]]
 name = "envoy-types"
-version = "0.7.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1fdd3fa7e8347872dd5d6e8626441589f0fd87d7fcf3003a4cca2103ecc39c0"
-dependencies = [
- "futures-core",
- "prost",
- "tonic",
- "tonic-prost",
-]
-
-[[package]]
-name = "envoy-types"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bbd03169a4de9f7e1e91f704f806884f2f3e34e53310f41ab50e8924ebbc221"
@@ -2523,16 +2511,6 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
-]
-
-[[package]]
-name = "granit-parser"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
-dependencies = [
- "arraydeque",
- "smallvec",
 ]
 
 [[package]]
@@ -5699,20 +5677,6 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
-dependencies = [
- "annotate-snippets",
- "encoding_rs_io",
- "granit-parser 2.2.0",
- "num-traits",
- "serde_core",
- "smallvec",
-]
-
-[[package]]
-name = "serde-saphyr"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58"
@@ -5720,7 +5684,7 @@ dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
  "encoding_rs_io",
- "granit-parser 3.0.1",
+ "granit-parser",
  "nohash-hasher",
  "num-traits",
  "serde_core",
@@ -6025,7 +5989,7 @@ dependencies = [
  "async-trait",
  "axum",
  "ed25519-dalek 3.0.0",
- "envoy-types 0.8.0",
+ "envoy-types",
  "globset",
  "http",
  "http-body-util",
@@ -6035,7 +5999,7 @@ dependencies = [
  "rand 0.10.5",
  "secrecy",
  "serde",
- "serde-saphyr 3.0.0",
+ "serde-saphyr",
  "serde_json",
  "sid-authn",
  "sid-core",
@@ -6076,7 +6040,7 @@ dependencies = [
  "reqwest",
  "secrecy",
  "serde",
- "serde-saphyr 3.0.0",
+ "serde-saphyr",
  "serde_json",
  "sha2 0.11.3",
  "sid-authn",
@@ -6333,7 +6297,7 @@ dependencies = [
  "reqwest",
  "secrecy",
  "serde",
- "serde-saphyr 3.0.0",
+ "serde-saphyr",
  "serde_json",
  "sha2 0.11.3",
  "sid-authn",
@@ -6678,7 +6642,7 @@ dependencies = [
  "reqwest",
  "secrecy",
  "serde",
- "serde-saphyr 3.0.0",
+ "serde-saphyr",
  "serde_json",
  "sha2 0.11.3",
  "sid-admin",
@@ -7375,9 +7339,9 @@ dependencies = [
 
 [[package]]
 name = "structured-proxy"
-version = "9.0.0"
+version = "9.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c694c1c79e1e0cf8f109fd64829b2a350f85f6602ee26e1479c6e15706d1373"
+checksum = "8549b988613b41d3195d456e184b50e5f3d8c8b9386860dc558a3a339ccd11bb"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7385,7 +7349,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "dashmap",
- "envoy-types 0.7.7",
+ "envoy-types",
  "futures",
  "getrandom 0.4.4",
  "globset",
@@ -7404,7 +7368,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "serde",
- "serde-saphyr 2.2.0",
+ "serde-saphyr",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.3",
