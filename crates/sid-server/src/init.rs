@@ -382,6 +382,40 @@ pub struct Account {
     pub mailed: Option<sid_authn::system_integration::AccountPages>,
 }
 
+/// The account settings of an account cabinet this process serves itself at
+/// `url`, its client signing with the installation's own `keys`. Alone, its
+/// pages are the account pages and open the emailed links. Beside the shared
+/// sign-in pages `host` names without a client of their own (a site reached
+/// through its issuer path on a shared host), the cabinet is apart from them:
+/// its endpoints under its own mount, the pages staying the host's and
+/// opening no emailed link, as for a cabinet any closed host serves.
+pub fn served_account_settings(
+    url: &str,
+    keys: sid_core::models::ClientKeySet,
+    host: Option<&Account>,
+) -> anyhow::Result<Account> {
+    let shared = host
+        .filter(|account| account.integration.is_none())
+        .and_then(|account| account.pages.as_ref());
+    let Some(shared) = shared else {
+        let integration = sid_authn::system_integration::AccountSettings::new(url, keys)
+            .map_err(|e| anyhow::anyhow!("account pages {url}: {e}"))?;
+        return Ok(Account {
+            pages: Some(integration.pages().clone()),
+            mailed: Some(integration.pages().clone()),
+            integration: Some(integration),
+        });
+    };
+    let integration =
+        sid_authn::system_integration::AccountSettings::apart(shared.url().as_str(), url, keys)
+            .map_err(|e| anyhow::anyhow!("account cabinet {url}: {e}"))?;
+    Ok(Account {
+        pages: Some(integration.pages().clone()),
+        integration: Some(integration),
+        mailed: None,
+    })
+}
+
 /// The account configuration from `SID_ACCOUNT_URL` (the account pages'
 /// public URL, with their mount), `SID_ACCOUNT_CLIENT_URL` (where a closed
 /// host serves the account cabinet client, under that URL's path) and
@@ -1023,13 +1057,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
                 .context("the account client key has no public half")?;
             let keys = sid_core::models::ClientKeySet::from_json(&jwks.to_string())
                 .map_err(|e| anyhow::anyhow!("account client key: {e}"))?;
-            let integration = sid_authn::system_integration::AccountSettings::new(url, keys)
-                .map_err(|e| anyhow::anyhow!("account pages {url}: {e}"))?;
-            Some(Account {
-                pages: Some(integration.pages().clone()),
-                mailed: Some(integration.pages().clone()),
-                integration: Some(integration),
-            })
+            Some(served_account_settings(url, keys, host.account.as_ref())?)
         }
         _ => None,
     };

@@ -249,6 +249,144 @@ async fn a_hosted_console_serves_its_site() {
     assert_eq!(config.get("signInUrl"), Some(&serde_json::Value::Null));
 }
 
+/// The calls of an addressed account application as a test sees them: the
+/// path and query each call reached them with.
+fn recording_calls() -> (MountedService, Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let calls = MountedService::new(tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| {
+            let record = record.clone();
+            async move {
+                record
+                    .lock()
+                    .unwrap()
+                    .push(request.uri().path_and_query().unwrap().to_string());
+                let mut answer = http::Response::new(tonic::body::Body::empty());
+                *answer.status_mut() = http::StatusCode::FOUND;
+                Ok::<_, std::convert::Infallible>(answer)
+            }
+        },
+    ));
+    (calls, seen)
+}
+
+/// A hosted site's account application under its issuer path: its pages are
+/// the bundle's shell, naming the whole mount as their base (the pages read
+/// their installation's path there), and the adapter's sign-in start and
+/// callback under the same mount reach its calls with the mount removed, as
+/// a UI host on a listener of its own receives them, query kept.
+/// Bug prevented: a site's sign-in start or callback answered by the shell
+/// or by the console's catch-all, so a signed-out holder never signs in to
+/// the site's cabinet; or pages calling the shared origin's root API.
+#[tokio::test]
+async fn a_hosted_account_routes_its_pages_and_its_adapter() {
+    const MOUNT: &str = "/i/c33049901234268c3b5523658a5fb92b/account/";
+    let dir = bundles(&["profile"]);
+    let (bundle, _settings) = UiBundle::live(
+        &dir.path().join("profile"),
+        MOUNT,
+        &bundle_config(serde_json::json!({})),
+    )
+    .unwrap();
+    let (calls, seen) = recording_calls();
+    let pages = AddressedAccountPages {
+        mount: MOUNT.to_owned(),
+        bundle: sid_ui_host::router(bundle),
+        calls,
+    };
+
+    for path in [MOUNT.to_owned(), format!("{MOUNT}security")] {
+        shell_of(
+            &pages.handle(get("runtime.internal:8080", &path)).await,
+            MOUNT,
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+
+    let started = pages
+        .handle(get(
+            "runtime.internal:8080",
+            &format!(
+                "{MOUNT}auth/login?rd=%2Fi%2Fc33049901234268c3b5523658a5fb92b%2Faccount%2Fsecurity"
+            ),
+        ))
+        .await;
+    assert_eq!(started.status, http::StatusCode::FOUND);
+    pages
+        .handle(get(
+            "runtime.internal:8080",
+            &format!("{MOUNT}auth/callback?state=s&code=c"),
+        ))
+        .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "/auth/login?rd=%2Fi%2Fc33049901234268c3b5523658a5fb92b%2Faccount%2Fsecurity",
+            "/auth/callback?state=s&code=c",
+        ]
+    );
+}
+
+/// The issuer's back-channel logout reaches a hosted site's cabinet under its
+/// mount: a form POST, which the outer transcoder forwards only through a
+/// route of its own, answered by the adapter with the mount removed, its
+/// method and form kept. Bug prevented: a site's holder signing out at the
+/// issuer while the cabinet's session stays open, its logout answered 404.
+#[tokio::test]
+async fn a_hosted_account_receives_its_back_channel_logout() {
+    const MOUNT: &str = "/i/c33049901234268c3b5523658a5fb92b/account/";
+    let posted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = posted.clone();
+    let calls = MountedService::new(tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| {
+            let record = record.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_owned();
+                let form = http_body_util::BodyExt::collect(request.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                record.lock().unwrap().push((method, path, form));
+                Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::Body::empty()))
+            }
+        },
+    ));
+    let logout = format!("{MOUNT}auth/backchannel-logout");
+    assert!(
+        addressed_paths(MOUNT).contains(&(http::Method::POST, logout.clone())),
+        "no POST route for the back-channel logout"
+    );
+    let pages = AddressedAccountPages {
+        mount: MOUNT.to_owned(),
+        bundle: axum::Router::new(),
+        calls,
+    };
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    pages
+        .handle(RouteRequest::new(
+            http::Method::POST,
+            logout.parse().unwrap(),
+            headers,
+            axum::body::Bytes::from_static(b"logout_token=t"),
+            structured_proxy::ClientAddress::from_peer(None),
+        ))
+        .await;
+    assert_eq!(
+        *posted.lock().unwrap(),
+        [(
+            http::Method::POST,
+            "/auth/backchannel-logout".to_owned(),
+            axum::body::Bytes::from_static(b"logout_token=t")
+        )]
+    );
+}
+
 /// An installation on its own URL keeps its contract: the console names its
 /// public URL and no sign-in start, so its account pages sign in.
 #[tokio::test]
