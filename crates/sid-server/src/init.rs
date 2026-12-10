@@ -101,6 +101,9 @@ pub struct CeComponents {
     /// any installation holds them.
     pub(crate) _shared: SharedParts,
     pub storage: Arc<dyn StorageBackend>,
+    /// Tells the host's platform who holds the installation's Work; none in
+    /// a host with no platform.
+    pub(crate) work_holder: Option<Arc<dyn sid::work_holder::WorkHolderReporter>>,
     /// The installation's own bearer-token signer; none in a host whose
     /// sign-ins end in browser sessions only.
     pub jwt: Option<Arc<JwtService>>,
@@ -613,6 +616,10 @@ pub struct CeHost {
     /// the host for each page origin (a hosted site's routing owner); none
     /// admits it on the installation's own sign-in page only.
     pub local_sign_in: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
+    /// Tells the host's platform who holds the installation's administrative
+    /// Work (a hosted organization's site, whose platform reconciles the
+    /// holder's association); none owes that report to nobody.
+    pub work_holder: Option<Arc<dyn sid::work_holder::WorkHolderReporter>>,
 }
 
 /// Whether an installation issues bearer tokens of its own.
@@ -1650,6 +1657,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         _tasks: tasks,
         _shared: shared,
         storage,
+        work_holder: host.work_holder,
         jwt,
         tokens,
         oauth2,
@@ -1867,6 +1875,7 @@ pub fn engine(
             )),
             build_platform_admissions()?,
         ))),
+        work_holder: c.work_holder.clone(),
         audit_storage: c.audit_storage,
         migration_deadline_days: c.migration_deadline_days,
         source: "sid-server".into(),

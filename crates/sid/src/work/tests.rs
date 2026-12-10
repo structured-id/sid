@@ -87,6 +87,7 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                 None,
             ),
         )),
+        work_holder: None,
         audit_storage: AuditStorage::Kept(crate::AuditRetention::default()),
         migration_deadline_days: crate::maintenance::DEFAULT_MIGRATION_DEADLINE_DAYS,
         source: "test".into(),
@@ -120,6 +121,7 @@ async fn every_owed_kind_has_its_handler() {
         OWNER_PURGE_KIND,
         sid_authn::otp::OTP_EMAIL_KIND,
         SITE_ADMISSION_PUBLICATION_KIND,
+        crate::work_holder::WORK_HOLDER_REPORT_KIND,
     ];
     let without = CeWork::assemble(parts(storage.clone(), false)).unwrap();
     assert_eq!(

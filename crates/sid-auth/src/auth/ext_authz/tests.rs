@@ -16,24 +16,29 @@ fn check_request(
     if let Some(application) = application {
         context_extensions.insert(APPLICATION_EXTENSION.to_owned(), application.to_owned());
     }
-    Request::new(CheckRequest {
-        attributes: Some(AttributeContext {
-            request: Some(AttributeRequest {
-                http: Some(HttpRequest {
-                    method: method.into(),
-                    path: path.into(),
-                    headers: headers
-                        .iter()
-                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                        .collect(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            context_extensions,
-            ..Default::default()
-        }),
-    })
+    // The envoy-types messages are non-exhaustive: built from their defaults.
+    let mut http = HttpRequest::default();
+    http.method = method.into();
+    http.path = path.into();
+    http.headers = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request = AttributeRequest::default();
+    request.http = Some(http);
+    let mut attributes = AttributeContext::default();
+    attributes.request = Some(request);
+    attributes.context_extensions = context_extensions;
+    let mut check = CheckRequest::default();
+    check.attributes = Some(attributes);
+    Request::new(check)
+}
+
+fn raw_header(key: &str, raw_value: &[u8]) -> EnvoyHeaderValue {
+    let mut header = EnvoyHeaderValue::default();
+    header.key = key.into();
+    header.raw_value = raw_value.to_vec();
+    header
 }
 
 fn header<'a>(options: &'a [HeaderValueOption], name: &str) -> Option<&'a str> {
@@ -121,23 +126,13 @@ async fn route_without_application_is_refused() {
 /// taken for one with a single proof.
 #[test]
 fn raw_headers_keep_repeated_values() {
-    let http = HttpRequest {
-        header_map: Some(EnvoyHeaderMap {
-            headers: vec![
-                EnvoyHeaderValue {
-                    key: "dpop".into(),
-                    raw_value: b"proof-a".to_vec(),
-                    ..Default::default()
-                },
-                EnvoyHeaderValue {
-                    key: "dpop".into(),
-                    raw_value: b"proof-b".to_vec(),
-                    ..Default::default()
-                },
-            ],
-        }),
-        ..Default::default()
-    };
+    let mut header_map = EnvoyHeaderMap::default();
+    header_map.headers = vec![
+        raw_header("dpop", b"proof-a"),
+        raw_header("dpop", b"proof-b"),
+    ];
+    let mut http = HttpRequest::default();
+    http.header_map = Some(header_map);
     let headers = request_headers(&http);
     assert_eq!(headers.get_all("dpop").iter().count(), 2);
 }

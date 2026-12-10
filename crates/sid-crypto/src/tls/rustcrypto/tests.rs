@@ -1,4 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
+// rustls deprecates its ring provider for lacking post-quantum algorithms.
+// Here ring is only the independent oracle the rustcrypto provider is checked
+// against (TLS 1.2 AEADs, ChaCha20 included, and handshakes); aws-lc cannot
+// stand in, since its FIPS build carries no ChaCha20.
+#![expect(
+    deprecated,
+    reason = "ring is the independent TLS oracle of these tests"
+)]
 
 use alloc::vec::Vec;
 use rustls::crypto::SupportedKxGroup;

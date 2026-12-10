@@ -51,6 +51,7 @@ pub mod upstream;
 pub mod web_settings;
 mod wire;
 pub mod work;
+pub mod work_holder;
 
 #[cfg(test)]
 mod test_support;

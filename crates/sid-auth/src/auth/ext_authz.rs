@@ -81,59 +81,55 @@ fn header_options(headers: &HeaderMap) -> Vec<HeaderValueOption> {
     headers
         .iter()
         .filter_map(|(name, value)| {
-            Some(HeaderValueOption {
-                header: Some(EnvoyHeaderValue {
-                    key: name.as_str().to_owned(),
-                    value: value.to_str().ok()?.to_owned(),
-                    ..Default::default()
-                }),
-                append_action: HeaderAppendAction::OverwriteIfExistsOrAdd as i32,
-                ..Default::default()
-            })
+            // The envoy messages are non-exhaustive: each is built from its
+            // default and the fields it carries.
+            let mut header = EnvoyHeaderValue::default();
+            header.key = name.as_str().to_owned();
+            header.value = value.to_str().ok()?.to_owned();
+            let mut option = HeaderValueOption::default();
+            option.header = Some(header);
+            option.append_action = HeaderAppendAction::OverwriteIfExistsOrAdd as i32;
+            Some(option)
         })
         .collect()
+}
+
+/// An rpc.Status carrying `code`.
+fn rpc_status(code: tonic::Code) -> RpcStatus {
+    let mut status = RpcStatus::default();
+    status.code = code as i32;
+    status
 }
 
 /// The verdict as a Check answer: allowed with the identity headers set and
 /// every client-supplied identity header removed, or denied with its status
 /// and headers.
 fn check_response(verdict: Verdict) -> CheckResponse {
+    let mut response = CheckResponse::default();
     if verdict.allowed() {
-        return CheckResponse {
-            status: Some(RpcStatus {
-                code: tonic::Code::Ok as i32,
-                ..Default::default()
-            }),
-            http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-                headers: header_options(&verdict.headers),
-                headers_to_remove: IDENTITY_HEADERS
-                    .iter()
-                    .filter(|name| !verdict.headers.contains_key(**name))
-                    .map(|name| (*name).to_owned())
-                    .collect(),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let mut ok = OkHttpResponse::default();
+        ok.headers = header_options(&verdict.headers);
+        ok.headers_to_remove = IDENTITY_HEADERS
+            .iter()
+            .filter(|name| !verdict.headers.contains_key(**name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        response.status = Some(rpc_status(tonic::Code::Ok));
+        response.http_response = Some(HttpResponse::OkResponse(ok));
+        return response;
     }
     let code = match verdict.status.as_u16() {
         401 => tonic::Code::Unauthenticated,
         _ => tonic::Code::PermissionDenied,
     };
-    CheckResponse {
-        status: Some(RpcStatus {
-            code: code as i32,
-            ..Default::default()
-        }),
-        http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
-            status: Some(HttpStatus {
-                code: i32::from(verdict.status.as_u16()),
-            }),
-            headers: header_options(&verdict.headers),
-            ..Default::default()
-        })),
-        ..Default::default()
-    }
+    let mut status = HttpStatus::default();
+    status.code = i32::from(verdict.status.as_u16());
+    let mut denied = DeniedHttpResponse::default();
+    denied.status = Some(status);
+    denied.headers = header_options(&verdict.headers);
+    response.status = Some(rpc_status(code));
+    response.http_response = Some(HttpResponse::DeniedResponse(denied));
+    response
 }
 
 #[tonic::async_trait]

@@ -331,6 +331,63 @@ async fn the_console_sets_the_first_password(at: &Installation) {
     assert_eq!(held.id, created.account);
 }
 
+/// The holders named by the Work holder reports owed now, as a worker
+/// claims them.
+async fn reported_holders(storage: &dyn StorageBackend) -> Vec<ProfileId> {
+    let kind = sid_core::models::WorkKind::new(sid::work_holder::WORK_HOLDER_REPORT_KIND).unwrap();
+    storage
+        .claim_work(&[kind], "test", 100, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|work| ProfileId::from_slice(&work.payload).unwrap())
+        .collect()
+}
+
+/// The step owes the report that the Work is held, naming its holder, with
+/// the Work, once however often it runs. Bugs prevented: a hosted Work
+/// whose holder association Central never learns of (no delivery, so the
+/// Work stays unconfirmed for good), and a repeat by another administrator
+/// owing a second report or one naming that administrator.
+async fn the_step_owes_the_holder_fact_once(at: &Installation) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let (holder, other) = (
+        site_administrator(at.storage.as_ref()).await,
+        site_administrator(at.storage.as_ref()).await,
+    );
+    at.admin
+        .create_installation_work(&administrator(holder))
+        .await
+        .unwrap();
+    at.admin
+        .create_installation_work(&administrator(other))
+        .await
+        .unwrap();
+    assert_eq!(reported_holders(at.storage.as_ref()).await, vec![holder]);
+}
+
+/// A Work created by a commit that owed no report gets it on the next step,
+/// naming its own holder rather than the caller.
+async fn a_work_without_its_fact_gets_it(at: &Installation) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let (holder, other) = (
+        site_administrator(at.storage.as_ref()).await,
+        site_administrator(at.storage.as_ref()).await,
+    );
+    let mut candidate = Profile::new(None::<&str>);
+    candidate.profile_type = sid_core::models::ProfileType::Corporate;
+    at.storage
+        .create_installation_work(&candidate, holder, audit())
+        .await
+        .unwrap();
+    assert!(reported_holders(at.storage.as_ref()).await.is_empty());
+    at.admin
+        .create_installation_work(&administrator(other))
+        .await
+        .unwrap();
+    assert_eq!(reported_holders(at.storage.as_ref()).await, vec![holder]);
+}
+
 /// The scenarios over isolated PostgreSQL copies, removed at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installation_work() {
@@ -350,6 +407,18 @@ async fn installation_work() {
         common::adopt_operation_period(&backend).await;
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
         the_console_sets_the_first_password(&installation(storage)).await;
+    })
+    .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        the_step_owes_the_holder_fact_once(&installation(storage)).await;
+    })
+    .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        a_work_without_its_fact_gets_it(&installation(storage)).await;
     })
     .await;
 }

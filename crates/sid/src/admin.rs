@@ -162,23 +162,30 @@ impl Admin {
         caller.require_admin()?;
         let mut candidate = sid_core::models::Profile::new(None::<&str>);
         candidate.profile_type = sid_core::models::ProfileType::Corporate;
+        let ctx = MutationContext::from(AuditEntry::admin(
+            caller.profile_id.to_string(),
+            "installation.create_work",
+            "installation",
+        ))
+        .with_work(crate::work_holder::report(caller.profile_id));
         let work = self
             .storage
-            .create_installation_work(
-                &candidate,
-                caller.profile_id,
-                AuditEntry::admin(
-                    caller.profile_id.to_string(),
-                    "installation.create_work",
-                    "installation",
-                )
-                .into(),
-            )
+            .create_installation_work(&candidate, caller.profile_id, ctx)
             .await
             .map_err(|e| match e {
                 SidError::InvalidState(_) => AdminError::WorkPreparedForClaim,
                 e => AdminError::Store(e),
             })?;
+        // A Work created before is answered without a commit: its report is
+        // owed again under the same identity, which the store keeps once, so
+        // a creation whose report never committed still has it made.
+        if work.profile != candidate.id
+            && let Some(holder) = work.holder
+        {
+            self.storage
+                .enqueue_work(&crate::work_holder::report(holder))
+                .await?;
+        }
         let enrolls = work.holder == Some(caller.profile_id)
             && self
                 .storage
