@@ -891,6 +891,71 @@ async fn test_a_finite_window_on_a_quiet_history_completes() {
     drop_topology(&t).await;
 }
 
+/// A replay whose window loses messages to the history's age limit before
+/// they were read is interrupted, not completed: a later publication does
+/// not take a lost message's place, and on a quiet history the replay does
+/// not wait for one.
+/// Bug prevented: a window counted in messages took a later event for an
+/// expired one and declared itself complete, or waited forever for it.
+#[tokio::test]
+async fn test_a_replay_that_loses_part_of_its_window_is_interrupted() {
+    use futures::future::join_all;
+    for late in [true, false] {
+        let mut t = topology();
+        t.history_max_age = Duration::from_secs(3);
+        let bus = owner(&t).await;
+        let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+        const EVENTS: usize = 2_000;
+        for chunk in (0..EVENTS).collect::<Vec<_>>().chunks(200) {
+            join_all(
+                chunk
+                    .iter()
+                    .map(|_| bus.publish(Event::new("sid-test", event_types::USER_CREATED))),
+            )
+            .await
+            .into_iter()
+            .for_each(|r| r.unwrap());
+        }
+        // One event's room: the reader holds the history back after the
+        // first one, while the server expires what was not pulled.
+        let replayed = bus
+            .replay(
+                start,
+                None,
+                EventFilter::default(),
+                SubscriptionBudget::new(1),
+            )
+            .await
+            .unwrap();
+        let (mut events, complete) = (replayed.events, replayed.complete);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let after = Event::new("sid-test", event_types::USER_CREATED);
+        if late {
+            bus.publish(after.clone()).await.unwrap();
+        }
+
+        let mut read = 0;
+        let mut saw_late = false;
+        while let Some(observed) = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the replay waits for lost positions (late: {late})"))
+        {
+            saw_late |= observed.event.id == after.id;
+            read += 1;
+        }
+        assert!(read < EVENTS, "nothing expired (late: {late})");
+        assert!(!saw_late, "a later event took a lost one's place");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), complete)
+                .await
+                .unwrap()
+                .is_err(),
+            "a window that lost messages was reported complete (late: {late})"
+        );
+        drop_topology(&t).await;
+    }
+}
+
 /// The history reader of a subscription whose receiver is dropped stops by
 /// itself, on a quiet history and while its budget is full: its consumer is
 /// gone once the server's inactivity threshold passes.
