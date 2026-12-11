@@ -402,7 +402,18 @@ fn forward(
             }
             // The admission of the stream is no grant beyond its session: a
             // revocation known here withholds this event and every later one.
-            if let Err(refused) = slot.admits().await {
+            // The check reads records; one that stalls holds neither a
+            // stopping server nor a client that left.
+            let admitted = tokio::select! {
+                biased;
+                () = &mut stop => {
+                    preempt(server_stopping());
+                    break;
+                }
+                () = tx.closed() => break,
+                admitted = slot.admits() => admitted,
+            };
+            if let Err(refused) = admitted {
                 preempt(refused);
                 break;
             }

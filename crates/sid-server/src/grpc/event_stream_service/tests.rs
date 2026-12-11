@@ -80,6 +80,18 @@ impl Fixture {
 }
 
 async fn service(bus: Arc<dyn EventBus>) -> Fixture {
+    service_with(
+        bus,
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+    )
+    .await
+}
+
+/// [`service`] whose revocation record is `cache`.
+async fn service_with(
+    bus: Arc<dyn EventBus>,
+    cache: Arc<dyn sid_plugin::cache::CacheBackend>,
+) -> Fixture {
     use sid_core::models::AuditEntry;
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(
@@ -102,7 +114,7 @@ async fn service(bus: Arc<dyn EventBus>) -> Fixture {
             test_jwt().shared_verifier(),
             Arc::new(RevocationCache::new(
                 std::time::Duration::from_secs(900),
-                Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+                cache,
             )),
             stopped,
         ),
@@ -746,6 +758,88 @@ async fn test_a_stopping_server_ends_its_streams() {
         .expect("with a status, not as complete")
         .expect_err("no event");
     assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+}
+
+/// A revocation record that stops answering once `stalled` is set.
+struct Stalling {
+    inner: sid_plugin::cache::InMemoryCacheBackend,
+    stalled: std::sync::atomic::AtomicBool,
+}
+
+#[tonic::async_trait]
+impl sid_plugin::cache::CacheBackend for Stalling {
+    async fn get(&self, key: &str) -> sid_plugin::cache::CacheResult<Option<Vec<u8>>> {
+        self.inner.get(key).await
+    }
+    async fn set(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: std::time::Duration,
+    ) -> sid_plugin::cache::CacheResult<()> {
+        self.inner.set(key, value, ttl).await
+    }
+    async fn delete(&self, key: &str) -> sid_plugin::cache::CacheResult<()> {
+        self.inner.delete(key).await
+    }
+    async fn take(&self, key: &str) -> sid_plugin::cache::CacheResult<Option<Vec<u8>>> {
+        self.inner.take(key).await
+    }
+    async fn exists(&self, key: &str) -> sid_plugin::cache::CacheResult<bool> {
+        if self.stalled.load(std::sync::atomic::Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.exists(key).await
+    }
+    async fn publish(&self, channel: &str, message: &[u8]) -> sid_plugin::cache::CacheResult<()> {
+        self.inner.publish(channel, message).await
+    }
+    async fn subscribe(
+        &self,
+        channel: &str,
+    ) -> sid_plugin::cache::CacheResult<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>> {
+        self.inner.subscribe(channel).await
+    }
+    async fn health_check(&self) -> sid_plugin::cache::CacheResult<()> {
+        self.inner.health_check().await
+    }
+}
+
+/// While a stream's authority check waits on a record that does not
+/// answer, stopping the server, and separately its client leaving, still
+/// let go of the stream's slot at once.
+/// Bug prevented: a stalled revocation or assignment read held the stream,
+/// its subscription and its caller's slot until the dependency answered.
+#[tokio::test]
+async fn test_a_stalled_authority_check_does_not_hold_the_stream() {
+    for stop in [true, false] {
+        let bus = Arc::new(InProcessEventBus::new());
+        let record = Arc::new(Stalling {
+            inner: sid_plugin::cache::InMemoryCacheBackend::new(),
+            stalled: std::sync::atomic::AtomicBool::new(false),
+        });
+        let svc = service_with(bus.clone(), record.clone()).await;
+        let stream = admin_stream(&svc).await;
+        record
+            .stalled
+            .store(true, std::sync::atomic::Ordering::Release);
+        bus.publish(Event::new("test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if stop {
+            svc.stopper.stop();
+        } else {
+            drop(stream);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while svc.per_caller.get(&*ADMIN).is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the slot is held by a stalled check (stop: {stop})"));
+    }
 }
 
 /// A token that expires ends its stream at the next event after `exp`.
