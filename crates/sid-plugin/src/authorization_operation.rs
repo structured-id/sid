@@ -48,7 +48,11 @@ pub trait AuthorizationOperationStore: Send + Sync {
     /// contacts, read in the same commit and held unchanged until it ends,
     /// still give `shown`, the values the holder reviewed
     /// ([`AuthorizationOperation::shown`]); otherwise it is
-    /// [`DecisionOutcome::Stale`] and nothing is written.
+    /// [`DecisionOutcome::Stale`] and nothing is written. It also commits
+    /// only while the operation's client exists and is active, read in the
+    /// same commit and held against a concurrent change: an approval for a
+    /// client disabled after the review is [`DecisionOutcome::NotFound`] and
+    /// grants nothing. A denial grants nothing and does not read the client.
     ///
     /// The same decision repeated for the revision it was recorded at answers
     /// [`DecisionOutcome::Replayed`] and writes nothing, without reading the

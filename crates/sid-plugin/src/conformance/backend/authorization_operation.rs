@@ -37,10 +37,11 @@ async fn awaiting(backend: &dyn StorageBackend) -> (AuthorizationOperation, Sess
         .await
         .unwrap();
     let now = Timestamp::now();
+    let client = super::stored_oauth2_client(backend, "rp").await;
     let operation = AuthorizationOperation {
         id: AuthorizationOperationId::generate(),
         issuer_id: instance_issuer(backend).await,
-        client_id: format!("rp-{}", Uuid::now_v7().simple()),
+        client_id: client.client_id,
         redirect_uri: "https://rp.sid.example.com/callback".into(),
         response_type: "code".into(),
         state: Some("state-1".into()),
@@ -445,6 +446,113 @@ pub async fn test_denial_grants_nothing(backend: &dyn StorageBackend) {
             .unwrap()
             .is_none()
     );
+}
+
+/// Disable the operation's client, as an administrator's update does.
+async fn disable_client(backend: &dyn StorageBackend, operation: &AuthorizationOperation) {
+    let mut client = backend
+        .get_oauth2_client(&operation.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    client.active = false;
+    assert!(
+        backend
+            .update_oauth2_client(&client, test_audit())
+            .await
+            .unwrap()
+    );
+}
+
+/// An approval for a client disabled after the review grants nothing: the
+/// commit reads the client again, so no reusable consent is stored that a
+/// later refusal at code issuance would leave behind, and the operation still
+/// awaits a decision. A denial grants nothing and is still recorded, and an
+/// approval recorded before the client was disabled is still its replay.
+/// Bug prevented: the approval stored a new consent for a disabled client.
+pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn StorageBackend) {
+    let (operation, session) = awaiting(backend).await;
+    disable_client(backend, &operation).await;
+    assert_eq!(
+        backend
+            .decide_authorization_operation(
+                operation.id,
+                session.id,
+                0,
+                &approve(),
+                &reviewed(),
+                Timestamp::now(),
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        DecisionOutcome::NotFound
+    );
+    assert!(
+        backend
+            .get_consent_by_client(operation.profile_id, &operation.client_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a consent was stored for a disabled client"
+    );
+    let stored = backend
+        .authorization_operation(operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);
+    let denied = backend
+        .decide_authorization_operation(
+            operation.id,
+            session.id,
+            0,
+            &AuthorizationDecision::Deny,
+            &[],
+            Timestamp::now(),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied, DecisionOutcome::Recorded(ref op) if op.status == AuthorizationStatus::Denied),
+        "{denied:?}"
+    );
+
+    let (operation, session) = awaiting(backend).await;
+    let now = Timestamp::now();
+    let recorded = backend
+        .decide_authorization_operation(
+            operation.id,
+            session.id,
+            0,
+            &approve(),
+            &reviewed(),
+            now,
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(recorded, DecisionOutcome::Recorded(_)),
+        "{recorded:?}"
+    );
+    disable_client(backend, &operation).await;
+    assert!(matches!(
+        backend
+            .decide_authorization_operation(
+                operation.id,
+                session.id,
+                0,
+                &approve(),
+                &reviewed(),
+                now,
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        DecisionOutcome::Replayed(_)
+    ));
 }
 
 /// Another session, or an expired operation, takes no decision.

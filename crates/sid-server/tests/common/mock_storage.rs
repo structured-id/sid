@@ -1896,6 +1896,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         if matches!(decision, AuthorizationDecision::Approve { .. }) {
+            // As the stores: an approval grants nothing to a client gone or
+            // disabled since the review.
+            if !inner
+                .oauth2_clients
+                .get(&decided.client_id)
+                .is_some_and(|client| client.active)
+            {
+                return Ok(DecisionOutcome::NotFound);
+            }
             let owner = decided.profile_id;
             let values = inner
                 .profiles

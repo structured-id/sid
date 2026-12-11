@@ -247,6 +247,23 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                 DecisionStep::Conflict => return Ok(Decision::Abandon(DecisionOutcome::Conflict)),
                 DecisionStep::NotFound => return Ok(Decision::Abandon(DecisionOutcome::NotFound)),
             };
+            // An approval grants a reusable consent: its client must still be
+            // active at this commit, and the client is held for it, so a
+            // disable committed meanwhile makes it run again and see that.
+            if matches!(decision, AuthorizationDecision::Approve { .. }) {
+                let rows = tx.run(
+                    "MATCH (c:SidClient) WHERE c.client_id = $client
+                     RETURN id(c) AS node, c.active AS active",
+                    Params::default().with("client", Value::String(decided.client_id.clone())),
+                )?;
+                let active = rows
+                    .first()
+                    .map(|row| super::get_bool(row, "active"))
+                    .transpose()?;
+                if active != Some(true) || !super::hold_first(tx, &rows)? {
+                    return Ok(Decision::Abandon(DecisionOutcome::NotFound));
+                }
+            }
             if matches!(decision, AuthorizationDecision::Approve { .. })
                 && decided.shown(&super::profile::held_claim_values(tx, decided.profile_id)?)
                     != shown

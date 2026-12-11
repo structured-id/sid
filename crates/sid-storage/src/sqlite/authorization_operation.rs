@@ -308,8 +308,22 @@ impl AuthorizationOperationStore for SqliteBackend {
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         // Under the write lock of `BEGIN IMMEDIATE` no other writer commits,
-        // so the Profile read now stays as read until this decision commits.
+        // so the client and the Profile read now stay as read until this
+        // decision commits. An approval grants a reusable consent: its
+        // client must still be active.
         if matches!(decision, AuthorizationDecision::Approve { .. }) {
+            let active: Option<bool> =
+                sqlx::query_scalar("SELECT active FROM oauth2_clients WHERE client_id = ?")
+                    .bind(&decided.client_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(storage("read the operation's client"))?;
+            if active != Some(true) {
+                tx.rollback()
+                    .await
+                    .map_err(storage("roll back an approval for an inactive client"))?;
+                return Ok(DecisionOutcome::NotFound);
+            }
             let values = Self::profile_contacts_on(&mut tx, decided.profile_id)
                 .await?
                 .map(|found| {
