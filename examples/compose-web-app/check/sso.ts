@@ -129,6 +129,98 @@ async function freshSignIn(stand: SsoStand, at: Endpoints): Promise<void> {
   stand.expect("the completed request's state", got.searchParams.get("state"), fresh.state);
 }
 
+/**
+ * Step-up during authorization: an account signed in with its password adds
+ * a passkey, so its next authorization needs more than that password. The
+ * sign-in page offers the passkey, and the same request completes without
+ * the password; the session from before the step-up still cannot complete a
+ * request on its own.
+ */
+async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
+  const context = await stand.browser.newContext();
+  const page = await context.newPage();
+  // A platform authenticator that approves every ceremony by itself.
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  await stand.register(page, stand.account("step-up"));
+
+  // The application allowed once, with the password session.
+  const first = request(stand, at);
+  const reached = page.waitForURL(
+    (address) => address.href.startsWith(`${stand.app}/callback`),
+    { timeout: 60_000 },
+  );
+  await page.goto(first.url);
+  const allow = page.getByRole("button", { name: "Allow", exact: true });
+  await Promise.race([allow.waitFor({ timeout: 60_000 }).then(() => allow.click()), reached]);
+  await reached;
+  stand.expect("the password session gets a code", new URL(page.url()).searchParams.has("code"), true);
+  const before = await context.cookies(stand.sid);
+
+  // A passkey added from the account's own page.
+  await page.goto(`${stand.sid}/account/security`, { waitUntil: "networkidle" });
+  const add = page.locator('[data-test="add-passkey"]');
+  // The account pages are an application of the installation: a new account
+  // allows it once, as any other.
+  const allowAccount = page.getByRole("button", { name: "Allow", exact: true });
+  if (await Promise.race([
+    allowAccount.waitFor({ timeout: 30_000 }).then(() => true, () => false),
+    add.waitFor({ timeout: 30_000 }).then(() => false, () => false),
+  ])) {
+    // The email it asks for is a choice the account makes before allowing.
+    const share = page.getByText("Share once", { exact: true });
+    if (await share.isVisible()) await share.click();
+    await allowAccount.click();
+  }
+  if (!(await add.waitFor({ timeout: 30_000 }).then(() => true, () => false))) {
+    throw new Error(
+      `no passkey button at ${page.url()}: ${(await page.locator("body").innerText()).slice(0, 600)}`,
+    );
+  }
+  await add.click();
+  await page.getByText("Passkey added").waitFor({ timeout: 60_000 });
+
+  // The next request asks for the passkey and completes itself.
+  const raised = request(stand, at);
+  await page.goto(raised.url);
+  await page.waitForURL((url) => url.pathname === "/account/login/step-up", { timeout: 60_000 });
+  const completed = page.waitForURL(
+    (address) => address.href.startsWith(`${stand.app}/callback`),
+    { timeout: 120_000 },
+  );
+  await page.getByText("Passkey or security key", { exact: true }).click();
+  await completed;
+  const got = new URL(page.url());
+  stand.expect("the request completes after the step-up", got.searchParams.has("code"), true);
+  stand.expect("the stepped-up request's state", got.searchParams.get("state"), raised.state);
+  stand.expect("the password asked again", page.url().includes("/account/login?"), false);
+
+  // The session from before the step-up, in another browser.
+  const stale = await stand.browser.newContext();
+  await stale.addCookies(before);
+  const old = await stale.newPage();
+  const again = request(stand, at);
+  await old.goto(again.url, { waitUntil: "networkidle" });
+  await old.waitForURL((url) => url.pathname.startsWith("/account/login"), { timeout: 60_000 });
+  stand.expect(
+    "the session before the step-up completes a request",
+    old.url().startsWith(`${stand.app}/callback`),
+    false,
+  );
+  await stale.close();
+  await context.close();
+}
+
 /** The session cookie is out of the page's reach and no token is kept in it. */
 async function nothingForScripts(stand: SsoStand): Promise<void> {
   const page = stand.owner;
@@ -221,4 +313,5 @@ export async function ssoScenarios(stand: SsoStand): Promise<void> {
   await refusals(stand, at);
   await unsolicitedLogout(stand, at);
   await freshSignIn(stand, at);
+  await stepUp(stand, at);
 }
