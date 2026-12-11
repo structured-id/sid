@@ -437,19 +437,29 @@ impl Statements<'_> {
                     storage(e)
                 }),
             #[cfg(feature = "storage-coordinode-network")]
-            Tx::Network(tx) => tx.run(query, params.0).map_err(|refusal| match refusal {
-                network::Refusal::Contended => {
+            Tx::Network(tx) => tx
+                .run(query, params.0)
+                .map_err(|refusal| self.refused(refusal, absent)),
+        }
+    }
+
+    /// A network statement's refusal as an error; a refusal for a concurrent
+    /// transaction (and, when `absent`, a unique-key collision) marks the
+    /// transaction to run again.
+    #[cfg(feature = "storage-coordinode-network")]
+    fn refused(&self, refusal: network::Refusal, absent: bool) -> SidError {
+        match refusal {
+            network::Refusal::Contended => {
+                self.contended.set(true);
+                SidError::Storage("CoordiNode: refused for a concurrent transaction".into())
+            }
+            network::Refusal::Unique { index } => {
+                if absent {
                     self.contended.set(true);
-                    SidError::Storage("CoordiNode: refused for a concurrent transaction".into())
                 }
-                network::Refusal::Unique { index } => {
-                    if absent {
-                        self.contended.set(true);
-                    }
-                    SidError::Conflict(format!("{index} already exists"))
-                }
-                network::Refusal::Failed(e) => e,
-            }),
+                SidError::Conflict(format!("{index} already exists"))
+            }
+            network::Refusal::Failed(e) => e,
         }
     }
 
@@ -484,15 +494,20 @@ impl Statements<'_> {
                     .map_err(storage)?;
                 Ok(true)
             }
-            // The version must come from the transaction's own snapshot and
-            // be checked at its commit: the client reaches neither yet, and
-            // a version read outside the transaction would commit a decision
-            // over a newer node. Refused until the server's read-for-update
-            // of a node is available to it.
+            // Read for update inside the transaction: the server protects the
+            // version this read saw (from the transaction's own view) and
+            // refuses the commit when another commit changed or deleted the
+            // node, before or after this read.
             #[cfg(feature = "storage-coordinode-network")]
-            Tx::Network(_) => Err(SidError::Unavailable(format!(
-                "holding node {node} needs CoordiNode's read-for-update, which this client lacks"
-            ))),
+            Tx::Network(tx) => {
+                let rows = tx
+                    .read_for_update(
+                        "MATCH (n) WHERE id(n) = $node RETURN id(n) AS node",
+                        Params::default().with("node", Value::Int(node)).0,
+                    )
+                    .map_err(|refusal| self.refused(refusal, false))?;
+                Ok(!rows.is_empty())
+            }
         }
     }
 

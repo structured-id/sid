@@ -287,6 +287,25 @@ impl OpenTransaction<'_> {
         query: &str,
         params: HashMap<String, Value>,
     ) -> Result<Vec<Row>, Refusal> {
+        self.statement(query, params, false)
+    }
+
+    /// Run a statement that reads for update: every node it reads stays as
+    /// this transaction saw it, or the commit is refused as contended.
+    pub(crate) fn read_for_update(
+        &self,
+        query: &str,
+        params: HashMap<String, Value>,
+    ) -> Result<Vec<Row>, Refusal> {
+        self.statement(query, params, true)
+    }
+
+    fn statement(
+        &self,
+        query: &str,
+        params: HashMap<String, Value>,
+        for_update: bool,
+    ) -> Result<Vec<Row>, Refusal> {
         let params = params
             .into_iter()
             .map(|(name, value)| to_wire(value).map(|value| (name, value)))
@@ -296,10 +315,14 @@ impl OpenTransaction<'_> {
         let tx = slot.as_mut().ok_or_else(|| {
             Refusal::Failed(SidError::Internal("transaction already ended".into()))
         })?;
-        let rows = self
-            .server
-            .block_on(tx.execute_with_params(query.to_owned(), params))
-            .map_err(refusal)?;
+        let statement = if for_update {
+            self.server
+                .block_on(tx.execute_for_update(query.to_owned(), params))
+        } else {
+            self.server
+                .block_on(tx.execute_with_params(query.to_owned(), params))
+        };
+        let rows = statement.map_err(refusal)?;
         rows.into_iter()
             .map(|row| {
                 row.into_iter()
@@ -480,9 +503,8 @@ fn client_error(e: ClientError) -> SidError {
     SidError::Storage(format!("CoordiNode: {e}"))
 }
 
-/// `value` as the client sends it. A document has no typed form in this
-/// client yet: sending it as bytes or a map would store another type, so it
-/// is refused rather than approximated.
+/// `value` as the client sends it: a document as the client's typed
+/// document, never as bytes or a map, which would store another type.
 fn to_wire(value: Value) -> SidResult<Wire> {
     Ok(match value {
         Value::Null => Wire::Null,
@@ -502,11 +524,7 @@ fn to_wire(value: Value) -> SidResult<Wire> {
                 .map(|(k, v)| to_wire(v).map(|v| (k, v)))
                 .collect::<SidResult<_>>()?,
         ),
-        Value::Document(_) => {
-            return Err(SidError::Unavailable(
-                "this CoordiNode client carries no typed document value".into(),
-            ));
-        }
+        Value::Document(document) => Wire::Document(document),
         other => {
             return Err(SidError::Internal(format!(
                 "no network form for a {other:?} parameter"
@@ -525,6 +543,7 @@ fn from_wire(value: Wire) -> SidResult<Value> {
         Wire::String(s) => Value::String(s),
         Wire::Timestamp(t) => Value::Timestamp(t),
         Wire::Bytes(b) => Value::Binary(b),
+        Wire::Document(document) => Value::Document(document),
         Wire::Vector(v) => Value::Vector(v),
         Wire::MultiVector(v) => Value::MultiVector(v),
         Wire::List(items) => {

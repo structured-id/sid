@@ -562,8 +562,7 @@ fn decide_on_probe(
 /// of the old one; when another session deletes A meanwhile, B stays as it
 /// was; a change to another node lets the decision through. Bug prevented: a
 /// stale decision committed over a newer version of the node it read, or
-/// over a node that no longer exists. Needs CoordiNode's read-for-update in
-/// the network client; until then the hold is refused.
+/// over a node that no longer exists.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale() {
     let (namespace, store) = network_store().await;
@@ -631,10 +630,11 @@ async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale(
 /// A document written through the network client, committed and read back
 /// by a new connection, is a document, while the same bytes written as a
 /// binary value come back binary: the two kinds never collapse into one.
+/// A document that JSON cannot express is kept whole as well: nested binary,
+/// an unsigned integer above `i64::MAX` and the order of an array.
 /// Bug prevented: a free-form record stored as bytes (or bytes as a
-/// document), so a later reader decodes the wrong kind. Needs CoordiNode's
-/// typed document value in the network client; until then the write is
-/// refused.
+/// document), so a later reader decodes the wrong kind, or a document
+/// changed on the way through a read and a write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
     use super::super::{Decision, Params, document, in_transaction};
@@ -646,14 +646,33 @@ async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
     };
     let mut bytes = Vec::new();
     rmpv::encode::write_value(&mut bytes, inner).unwrap();
+    let rich = Value::Document(rmpv::Value::Map(vec![
+        (
+            rmpv::Value::from("bin"),
+            rmpv::Value::Binary(vec![0, 1, 255]),
+        ),
+        (rmpv::Value::from("big"), rmpv::Value::from(u64::MAX)),
+        (
+            rmpv::Value::from("order"),
+            rmpv::Value::Array(vec![3.into(), 1.into(), 2.into()]),
+        ),
+    ]));
     let written = {
-        let (doc, bin) = (as_document.clone(), Value::Binary(bytes.clone()));
+        let (doc, bin, rich) = (
+            as_document.clone(),
+            Value::Binary(bytes.clone()),
+            rich.clone(),
+        );
         tokio::task::spawn_blocking(move || {
             in_transaction(&store, None, |tx| {
                 let mut params = Params::default();
                 params.0.insert("doc".into(), doc.clone());
                 params.0.insert("bin".into(), bin.clone());
-                tx.run("CREATE (p:SidKinds {doc: $doc, bin: $bin})", params)?;
+                params.0.insert("rich".into(), rich.clone());
+                tx.run(
+                    "CREATE (p:SidKinds {doc: $doc, bin: $bin, rich: $rich})",
+                    params,
+                )?;
                 Ok(Decision::Commit(()))
             })
         })
@@ -678,7 +697,7 @@ async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
         let read = |label: &str| {
             in_transaction(&reread, None, |tx| {
                 let rows = tx.run(
-                    &format!("MATCH (p:{label}) RETURN p.doc AS doc, p.bin AS bin"),
+                    &format!("MATCH (p:{label}) RETURN p.doc AS doc, p.bin AS bin, p.rich AS rich"),
                     Params::default(),
                 )?;
                 Ok(Decision::Abandon(rows.into_iter().next()))
@@ -689,12 +708,15 @@ async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
         let row = read("SidKinds");
         in_transaction(&reread, None, |tx| {
             let mut params = Params::default();
-            for field in ["doc", "bin"] {
+            for field in ["doc", "bin", "rich"] {
                 params
                     .0
                     .insert(field.into(), row.get(field).cloned().unwrap());
             }
-            tx.run("CREATE (p:SidKindsAgain {doc: $doc, bin: $bin})", params)?;
+            tx.run(
+                "CREATE (p:SidKindsAgain {doc: $doc, bin: $bin, rich: $rich})",
+                params,
+            )?;
             Ok(Decision::Commit(()))
         })
         .unwrap();
@@ -709,6 +731,7 @@ async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
             Some(&Value::Binary(bytes.clone())),
             "{case}"
         );
+        assert_eq!(read.get("rich"), Some(&rich), "{case}");
     }
 }
 
@@ -793,25 +816,21 @@ fn every_parameter_value_round_trips_through_the_client() {
     }
 }
 
-/// A document has no typed form in this client: sending it as bytes would
-/// store a BINARY property and lose its fields, so it is refused instead.
+/// A document travels as the client's typed document, alone or nested in a
+/// list or a map, and comes back the same document, never as bytes.
+/// Bug prevented: a document sent as a BINARY property (losing its fields)
+/// or refused although the client carries it.
 #[test]
-fn a_document_parameter_is_refused_not_approximated() {
-    let document = Value::Document(rmpv::Value::Map(vec![(
-        rmpv::Value::from("field"),
-        rmpv::Value::from(1),
-    )]));
-    let refused = to_wire(document).expect_err("no typed document on the wire");
-    assert!(
-        matches!(refused, sid_core::Error::Unavailable(_)),
-        "{refused:?}"
-    );
-}
-
-/// A document nested in a list or a map is refused as well: the whole
-/// parameter would otherwise reach the server with a changed member.
-#[test]
-fn a_nested_document_parameter_is_refused() {
-    let nested = Value::Array(vec![Value::Document(rmpv::Value::from(1))]);
-    assert!(to_wire(nested).is_err());
+fn a_document_parameter_travels_as_a_document() {
+    let document = Value::Document(rmpv::Value::Map(vec![
+        (rmpv::Value::from("field"), rmpv::Value::from(1)),
+        (rmpv::Value::from("bin"), rmpv::Value::Binary(vec![9])),
+        (rmpv::Value::from("big"), rmpv::Value::from(u64::MAX)),
+    ]));
+    let nested = Value::Array(vec![document.clone()]);
+    let in_map = Value::Map(BTreeMap::from([("d".to_owned(), document.clone())]));
+    for value in [document, nested, in_map] {
+        let wire = to_wire(value.clone()).expect("sendable");
+        assert_eq!(from_wire(wire).expect("readable"), value);
+    }
 }
