@@ -5053,6 +5053,86 @@ async fn complete_with_passkey(
         .await
 }
 
+/// A passkey challenge belongs to the pending sign-in that asked it: another
+/// pending sign-in presenting that challenge and an assertion over it, with
+/// its own cookie and CSRF token, is refused, gets no cookie and creates no
+/// session, and the challenge stays its owner's, which still completes with
+/// the same assertion. Bug prevented: an assertion obtained for one sign-in
+/// (another browser, another operation) completing a different one.
+#[tokio::test]
+async fn a_passkey_challenge_completes_only_its_own_sign_in() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{
+        CompleteStepUpRequest, RequestStepUpRequest, StepUpMethod, complete_step_up_request,
+        step_up_challenge,
+    };
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let (browser, owner, owner_rd, _) = own_return_owing_passkey(&mut key).await;
+    let (other, other_rd, _) =
+        own_return(&browser, "entry-other-return", StepUpMethod::Webauthn).await;
+    assert_ne!(owner, other);
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let owner_csrf = pending_offer(&browser, &owner, &owner_rd)
+        .await
+        .expect("the owner's offer")
+        .browser_csrf;
+    let other_csrf = pending_offer(&browser, &other, &other_rd)
+        .await
+        .expect("the other sign-in's offer")
+        .browser_csrf;
+
+    let challenge = svc
+        .auth
+        .request_step_up(page_call(
+            &browser,
+            RequestStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+            },
+            &owner,
+            Some(&owner_csrf),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(step_up_challenge::Challenge::WebauthnOptions(options)) = challenge.challenge else {
+        panic!("a passkey challenge");
+    };
+    let completion = CompleteStepUpRequest {
+        method: StepUpMethod::Webauthn as i32,
+        challenge_id: challenge.challenge_id,
+        proof: Some(complete_step_up_request::Proof::WebauthnAssertion(
+            key.assert(&options),
+        )),
+    };
+
+    let before = full_sessions(svc, profile).await;
+    let refused = svc
+        .auth
+        .complete_step_up(page_call(
+            &browser,
+            completion.clone(),
+            &other,
+            Some(&other_csrf),
+        ))
+        .await
+        .expect_err("another sign-in cannot use the challenge");
+    assert!(
+        refused.metadata().get("set-cookie").is_none(),
+        "{refused:?}"
+    );
+    assert_eq!(full_sessions(svc, profile).await, before, "no session");
+
+    let completed = svc
+        .auth
+        .complete_step_up(page_call(&browser, completion, &owner, Some(&owner_csrf)))
+        .await
+        .expect("the owner still completes with its challenge");
+    assert!(completed.metadata().get("set-cookie").is_some());
+    assert_eq!(full_sessions(svc, profile).await, before + 1);
+}
+
 /// Regression: an own Corporate return whose evidence lacks the factor the
 /// account's own protection asks (here a passkey a client's `pop` needs) was
 /// refused, and the returning issuer was asked for a level it cannot attest
