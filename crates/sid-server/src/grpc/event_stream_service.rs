@@ -59,6 +59,8 @@ pub struct EventStreamServiceImpl {
     revocation: Arc<RevocationCache>,
     streams: Arc<Semaphore>,
     per_caller: Arc<DashMap<ProfileId, usize>>,
+    /// Resolves when the server the streams run in stops.
+    stopped: sid_serve::Stopped,
 }
 
 /// One open stream's share of the limits, released when the stream ends,
@@ -138,6 +140,7 @@ impl EventStreamServiceImpl {
         storage: Arc<dyn StorageBackend>,
         tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
+        stopped: sid_serve::Stopped,
     ) -> Self {
         Self {
             event_bus,
@@ -146,6 +149,7 @@ impl EventStreamServiceImpl {
             revocation,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             per_caller: Arc::new(DashMap::new()),
+            stopped,
         }
     }
 
@@ -351,21 +355,33 @@ fn reader_behind() -> Status {
 /// Forward bus events into a gRPC stream bounded in events and bytes until
 /// the client disconnects, an event cannot be encoded, or `limit` events
 /// were sent. A live subscription never ends as complete: the bus ending it
-/// (a subscriber that fell behind is dropped) or the reader falling behind
-/// ends it with a status.
+/// (a subscriber that fell behind is dropped), the reader falling behind or
+/// the server stopping ends it with a status.
 fn forward(
     mut event_rx: mpsc::Receiver<Event>,
     slot: StreamSlot,
     limit: Option<usize>,
+    stopped: sid_serve::Stopped,
 ) -> EventStream {
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
     let held = Arc::new(AtomicUsize::new(0));
     let holding = held.clone();
     tokio::spawn(async move {
         let mut sent = 0usize;
+        let stop = stopped.wait();
+        tokio::pin!(stop);
         loop {
             // A client that leaves frees its stream at once, not on the next event.
             let event = tokio::select! {
+                // The stream ends within the server's drain, told so: its
+                // client opens it again on a running server.
+                () = &mut stop => {
+                    let stopping = dependency_unavailable("this server", "it is stopping");
+                    if tx.send(Err(stopping)).await.is_err() {
+                        info!("event stream client left before the stop was reported");
+                    }
+                    break;
+                }
                 event = event_rx.recv() => match event {
                     Some(event) => event,
                     None => {
@@ -479,7 +495,12 @@ impl EventStreamService for EventStreamServiceImpl {
             .await
             .map_err(|e| dependency_unavailable("event bus", e))?;
 
-        Ok(Response::new(forward(event_rx, slot, None)))
+        Ok(Response::new(forward(
+            event_rx,
+            slot,
+            None,
+            self.stopped.clone(),
+        )))
     }
 
     type ReplayStream = EventStream;
@@ -527,6 +548,7 @@ impl EventStreamService for EventStreamServiceImpl {
             event_rx,
             slot,
             Some(MAX_REPLAY_EVENTS),
+            self.stopped.clone(),
         )))
     }
 }

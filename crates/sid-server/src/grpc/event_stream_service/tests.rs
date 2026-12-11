@@ -27,6 +27,8 @@ static ADMIN: std::sync::LazyLock<ProfileId> = std::sync::LazyLock::new(ProfileI
 struct Fixture {
     svc: EventStreamServiceImpl,
     storage: Arc<dyn StorageBackend>,
+    /// Stops the server the service runs in.
+    stopper: sid_serve::Stopper,
     _dir: tempfile::TempDir,
 }
 
@@ -93,6 +95,7 @@ async fn service(bus: Arc<dyn EventBus>) -> Fixture {
     sid_authz::builtin::ensure_installation_administrator_role(storage.as_ref())
         .await
         .unwrap();
+    let (stopper, stopped) = sid_serve::stop_signal();
     let fixture = Fixture {
         svc: EventStreamServiceImpl::new(
             bus,
@@ -102,8 +105,10 @@ async fn service(bus: Arc<dyn EventBus>) -> Fixture {
                 std::time::Duration::from_secs(900),
                 Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
             )),
+            stopped,
         ),
         storage,
+        stopper,
         _dir: dir,
     };
     let mut admin = Profile::new(Some("events-admin"));
@@ -115,18 +120,22 @@ async fn service(bus: Arc<dyn EventBus>) -> Fixture {
 /// A token of `profile` in a new session ending at `ends`, and the session.
 fn session_token(profile: &Profile, ends: jiff::Timestamp) -> (String, Session) {
     let session = Session::new(profile.id, None, ends);
-    let token = test_jwt()
+    (token_in(profile, &session), session)
+}
+
+/// Another token of `profile` in `session`.
+fn token_in(profile: &Profile, session: &Session) -> String {
+    test_jwt()
         .issue_access_token(
             &profile.id.to_string(),
             Some(&profile.id.to_string()),
             &profile.roles,
-            &session,
+            session,
             &["openid".to_string()],
             None,
             None,
         )
-        .unwrap();
-    (token, session)
+        .unwrap()
 }
 
 fn token_for(profile: &Profile) -> String {
@@ -660,11 +669,17 @@ async fn test_an_expired_assignment_receives_no_later_event() {
 async fn test_a_revoked_token_receives_no_later_event() {
     let bus = Arc::new(InProcessEventBus::new());
     let svc = service(bus.clone()).await;
-    let token = token_for(&admin_profile());
-    let other = token_for(&admin_profile());
+    let (token, session) = session_token(
+        &admin_profile(),
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    let other = token_in(&admin_profile(), &session);
+    let claims = test_jwt().validate_access_token(&token).unwrap();
+    let other_claims = test_jwt().validate_access_token(&other).unwrap();
+    assert_eq!(claims.sid, other_claims.sid, "one session");
+    assert_ne!(claims.jti, other_claims.jti, "two tokens");
     let mut stream = subscribe_with(&svc, &token).await;
     let mut kept = subscribe_with(&svc, &other).await;
-    let claims = test_jwt().validate_access_token(&token).unwrap();
     svc.revocation
         .revoke_jti(claims.jti, std::time::Duration::from_secs(900))
         .await
@@ -679,6 +694,26 @@ async fn test_a_revoked_token_receives_no_later_event() {
         .await
         .unwrap();
     assert_eq!(next.unwrap().unwrap().subject, "profile/after");
+}
+
+/// When the server it runs in stops, an open stream ends at once with
+/// UNAVAILABLE, idle or not, so its client sees the interruption and opens
+/// it again on a running server.
+/// Bug prevented: a stream whose bus subscription outlives the stop was
+/// never ended by the server; its connection, outliving the drain interval
+/// in a process that keeps running, held it open indefinitely.
+#[tokio::test]
+async fn test_a_stopping_server_ends_its_streams() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone()).await;
+    let mut stream = subscribe_with(&svc, &token_for(&admin_profile())).await;
+    svc.stopper.stop();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("the stream ends when the server stops")
+        .expect("with a status, not as complete")
+        .expect_err("no event");
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
 }
 
 /// A token that expires ends its stream at the next event after `exp`.

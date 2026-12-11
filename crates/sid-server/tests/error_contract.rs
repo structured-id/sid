@@ -162,6 +162,13 @@ async fn services(svc: TestServices) -> sid_serve::Services {
                 storage.clone(),
                 tokens.clone(),
                 revocation_cache.clone(),
+                // The probed server never stops: its stopper lives as long as
+                // the test process.
+                {
+                    let (stopper, stopped) = sid_serve::stop_signal();
+                    Box::leak(Box::new(stopper));
+                    stopped
+                },
             ),
         ))
         .await

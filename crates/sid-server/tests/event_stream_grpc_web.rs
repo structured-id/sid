@@ -94,11 +94,13 @@ async fn browser_session(
 /// subscribes to the event stream and receives each event as it is
 /// published, frame by frame before the stream ends (no whole-response
 /// buffering). Once its session is revoked at the server, the next event is
-/// withheld and the stream ends with status 16. A stream still open when the
-/// server stops ends within the drain bound.
+/// withheld and the stream ends with status 16. A native client with its own
+/// token follows the same bus on the gRPC listener. Streams still open when
+/// the server stops end at once with status 14, and the native client opens
+/// its stream again on the server started anew over the same store.
 /// Bugs prevented: a gRPC-Web subscription that delivers only when the
 /// response completes; a revoked session that keeps receiving events; a
-/// stopping server held open by a live subscription.
+/// native stream held open past the stop by a process that keeps running.
 #[test]
 fn a_grpc_web_client_follows_the_event_stream() {
     let data = tempfile::tempdir().unwrap();
@@ -136,9 +138,11 @@ fn a_grpc_web_client_follows_the_event_stream() {
         .unwrap();
     runtime.block_on(async {
         let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc.local_addr().unwrap();
         let c = sid_server::init::init_ce_with(Default::default())
             .await
             .unwrap();
+        let jwt = c.jwt.clone().expect("the installation issues tokens");
         let mut admin = Profile::new(Some("stream-admin"));
         admin.status = ProfileStatus::Active;
         c.storage
@@ -204,6 +208,9 @@ fn a_grpc_web_client_follows_the_event_stream() {
         };
         let mut stream = open(first);
         let mut kept = open(subscribe(&kept_secret).await.unwrap());
+        // A native client: gRPC on the gRPC listener, with its own token.
+        let token = common::issue_admin_token(&jwt, admin.id);
+        let mut native = native_subscribe(grpc_addr, &token).await;
         // Both subscriptions are registered on the bus before the first event.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -264,19 +271,100 @@ fn a_grpc_web_client_follows_the_event_stream() {
             ["profile/one", "profile/two", "profile/after"],
             "the kept session's stream"
         );
+        let mut native_saw = Vec::new();
+        while native_saw.len() < 3 {
+            native_saw.push(native_next(&mut native).await.subject);
+        }
+        assert_eq!(
+            native_saw,
+            ["profile/one", "profile/two", "profile/after"],
+            "the native client's stream"
+        );
 
-        // Stopping the server ends the stream still open within the drain
-        // bound: its trailers, or the connection's end once the bound passed
-        // (an interruption the page sees, never a silent continuation).
+        // Stopping the server ends the streams still open at once, each with
+        // status 14 (UNAVAILABLE): an interruption the client sees and
+        // recovers from on a running server, never a silent completion.
         stop.send(()).unwrap();
-        // The server's drain interval (25 s) and some slack.
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            // Its end or its interruption, whichever comes.
-            while let Ok(Some(_)) = kept.body.chunk().await {}
-        })
-        .await;
-        assert!(ended.is_ok(), "the open stream outlived the drain bound");
+        match kept.soon().await {
+            Some(Frame::Trailers(trailers)) => {
+                assert!(trailers.contains("grpc-status:14"), "{trailers}")
+            }
+            Some(Frame::Message(event)) => panic!("an event while stopping: {}", event.subject),
+            None => panic!("the stream ended without its status"),
+        }
+        let native_end = tokio::time::timeout(std::time::Duration::from_secs(5), native.message())
+            .await
+            .expect("the native stream ends when the server stops");
+        match native_end {
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}"),
+            Ok(next) => panic!("the native stream did not report the stop: {next:?}"),
+        }
+        serving.await.unwrap().unwrap();
+
+        // The server starts again on the same store: the native client opens
+        // its stream again under its current authority and follows the bus.
+        let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc.local_addr().unwrap();
+        let c = sid_server::init::init_ce_with(Default::default())
+            .await
+            .unwrap();
+        let bus = c.event_bus.clone();
+        let services = sid_server::serve::CeServices::new(&c, Default::default())
+            .await
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(sid_server::serve::serve_on(grpc, c, services, async {
+            stopped.await.ok();
+        }));
+        let mut reopened = native_subscribe(grpc_addr, &token).await;
+        // The subscription is registered on the bus before the event.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        bus.publish(
+            Event::new("test", event_types::USER_CREATED).with_subject("profile/restarted"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            native_next(&mut reopened).await.subject,
+            "profile/restarted"
+        );
+        drop(reopened);
+        stop.send(()).unwrap();
         serving.await.unwrap().unwrap();
     });
     runtime.shutdown_background();
+}
+
+/// A native gRPC subscription to user events on the gRPC listener at
+/// `addr`, presenting `token`; the listener may still be starting.
+async fn native_subscribe(addr: std::net::SocketAddr, token: &str) -> tonic::Streaming<CloudEvent> {
+    use sid_proto::sid::v1::events::event_stream_service_client::EventStreamServiceClient;
+    let mut tries = 0;
+    let mut client = loop {
+        match EventStreamServiceClient::connect(format!("http://{addr}")).await {
+            Ok(client) => break client,
+            Err(_) if tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("connect: {e}"),
+        }
+    };
+    let mut request = tonic::Request::new(SubscribeRequest {
+        event_types: vec!["sid.user.*".to_owned()],
+        filters: Default::default(),
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    client.subscribe(request).await.unwrap().into_inner()
+}
+
+/// The next event of a native stream within five seconds.
+async fn native_next(stream: &mut tonic::Streaming<CloudEvent>) -> CloudEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.message())
+        .await
+        .expect("the native stream answers within its bound")
+        .expect("the native stream is open")
+        .expect("the native stream has not ended")
 }

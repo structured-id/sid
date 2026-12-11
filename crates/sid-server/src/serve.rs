@@ -135,6 +135,10 @@ const MAINTENANCE_REFRESH: std::time::Duration = std::time::Duration::from_secs(
 pub struct CeServices {
     services: sid_serve::Services,
     access: std::sync::Arc<sid_infra::authn::access::Access>,
+    /// Stops the server these services run in: its listeners, background
+    /// work and the calls that outlive a request.
+    stopper: sid_serve::Stopper,
+    stopped: sid_serve::Stopped,
     /// Receivers this server runs that facts are owed to (SCIM outbound
     /// provisioning while targets are configured).
     receivers: Vec<sid_core::models::RequiredReceiver>,
@@ -217,9 +221,14 @@ impl CeServices {
         maintenance.spawn_refresh(c.storage.clone(), MAINTENANCE_REFRESH);
         access = access.with_maintenance(maintenance);
 
+        // Services whose calls outlive a request (event streams) end them
+        // when the server they run in stops.
+        let (stopper, stopped) = sid_serve::stop_signal();
         let mut services = Self {
             services: served,
             access: std::sync::Arc::new(access),
+            stopper,
+            stopped: stopped.clone(),
             receivers: Vec::new(),
             #[cfg(feature = "http")]
             transcoded: Vec::new(),
@@ -310,6 +319,7 @@ impl CeServices {
                     c.storage.clone(),
                     c.tokens.clone(),
                     c.revocation_cache.clone(),
+                    stopped,
                 ),
             ))
             .await
@@ -811,9 +821,10 @@ fn assemble(
     config: Option<serde_json::Value>,
 ) -> anyhow::Result<Assembled<HttpForm<impl structured_proxy::upstream::Upstream>>> {
     let drain = sid_serve::shutdown::drain_interval_from_env()?;
-    let (stopper, stopped) = sid_serve::stop_signal();
     let CeServices {
         services,
+        stopper,
+        stopped,
         receivers,
         transcoded,
         extra_routes,
@@ -898,9 +909,15 @@ fn assemble(
 #[cfg(not(feature = "http"))]
 fn assemble(c: CeComponents, services: CeServices) -> anyhow::Result<Assembled<Infallible>> {
     let drain = sid_serve::shutdown::drain_interval_from_env()?;
-    let (stopper, stopped) = sid_serve::stop_signal();
-    let (routes, health) = services.services.into_parts();
-    let background = start_background(c, &services.receivers, health, stopper, &stopped)?;
+    let CeServices {
+        services: served,
+        stopper,
+        stopped,
+        receivers,
+        ..
+    } = services;
+    let (routes, health) = served.into_parts();
+    let background = start_background(c, &receivers, health, stopper, &stopped)?;
     Ok(Assembled {
         routes,
         http: None,
