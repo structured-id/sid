@@ -393,6 +393,73 @@ async function unsolicitedLogout(stand: SsoStand, at: Endpoints): Promise<void> 
   );
 }
 
+/** A JSON Web Token's shape: base64url header and payload, dot-separated. */
+const JWT = /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\./;
+
+/**
+ * Watches one page of the installation for as long as the walk uses it:
+ * what it logs and the JSON the installation answers it may carry no token,
+ * its enforced content security policy is never violated, and the password
+ * client proves in a worker under that policy. The returned check also
+ * requires that the installation's pages registered no service worker and
+ * kept no cache. Start it before the page's first navigation.
+ */
+export function watchPage(
+  page: Page,
+  sid: string,
+  expect: SsoStand["expect"],
+): () => Promise<void> {
+  const logged: string[] = [];
+  const answered: string[] = [];
+  const violations: string[] = [];
+  const reads: Promise<void>[] = [];
+  let workers = 0;
+  const origin = new URL(sid).origin;
+  page.on("worker", (worker) => {
+    if (new URL(worker.url()).origin === origin) workers += 1;
+  });
+  page.on("console", (message) => {
+    const text = message.text();
+    if (JWT.test(text)) logged.push(text.slice(0, 80));
+    const own = page.url().startsWith(`${origin}/`);
+    if (own && text.includes("Content Security Policy")) violations.push(text.slice(0, 160));
+  });
+  page.on("response", (response) => {
+    const json = (response.headers()["content-type"] ?? "").includes("json");
+    if (!json || new URL(response.url()).origin !== origin) return;
+    reads.push(
+      response.text().then(
+        (body) => {
+          if (JWT.test(body)) answered.push(new URL(response.url()).pathname);
+        },
+        () => undefined, // a body the page navigated away from
+      ),
+    );
+  });
+  return async () => {
+    await Promise.all(reads);
+    expect(`a token in the page's log (${logged.join(" | ")})`, logged.length, 0);
+    expect(
+      `a token in the installation's JSON to the page (${answered.join(", ")})`,
+      answered.length,
+      0,
+    );
+    expect(
+      `content security policy violations (${violations.join(" | ")})`,
+      violations.length,
+      0,
+    );
+    expect("the password client proved in a worker", workers > 0, true);
+    await page.goto(`${sid}/account/`, { waitUntil: "networkidle" });
+    const kept = await page.evaluate(async () => ({
+      workers: (await navigator.serviceWorker?.getRegistrations())?.length ?? 0,
+      caches: (await caches.keys()).length,
+    }));
+    expect("service workers registered by the installation", kept.workers, 0);
+    expect("caches kept by the installation's pages", kept.caches, 0);
+  };
+}
+
 /** Every browser-session scenario, in an order that keeps the owner signed in. */
 export async function ssoScenarios(stand: SsoStand): Promise<void> {
   const at = await endpoints(stand.sid);
