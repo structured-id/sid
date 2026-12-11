@@ -3,6 +3,7 @@ use prost::Message;
 use sid_authn::jwt::JwtService;
 use sid_core::models::event::event_types;
 use sid_core::models::{Profile, Session};
+use sid_plugin::StorageBackend;
 use sid_plugin::event_bus::InProcessEventBus;
 use tokio_stream::StreamExt;
 
@@ -17,24 +18,104 @@ fn test_jwt() -> Arc<JwtService> {
     )
 }
 
-fn service(bus: Arc<dyn EventBus>) -> EventStreamServiceImpl {
-    EventStreamServiceImpl::new(
-        bus,
-        test_jwt().shared_verifier(),
-        Arc::new(RevocationCache::new(
-            std::time::Duration::from_secs(900),
-            Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
-        )),
-    )
+/// The Profile [`admin`] requests come from; every [`service`] stores it as
+/// an installation administrator.
+static ADMIN: std::sync::LazyLock<ProfileId> = std::sync::LazyLock::new(ProfileId::generate);
+
+/// A service over its own store, which holds [`ADMIN`] as an installation
+/// administrator.
+struct Fixture {
+    svc: EventStreamServiceImpl,
+    storage: Arc<dyn StorageBackend>,
+    _dir: tempfile::TempDir,
 }
 
-fn token_for(profile: &Profile) -> String {
-    let session = Session::new(
-        profile.id,
-        None,
-        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+impl std::ops::Deref for Fixture {
+    type Target = EventStreamServiceImpl;
+
+    fn deref(&self) -> &EventStreamServiceImpl {
+        &self.svc
+    }
+}
+
+impl Fixture {
+    /// Store `profile` and give it the installation administrator role,
+    /// until `expires` when given; the assignment.
+    async fn administrator(
+        &self,
+        profile: &Profile,
+        expires: Option<jiff::Timestamp>,
+    ) -> sid_core::models::RoleAssignmentId {
+        use sid_core::models::{AuditEntry, Role, RoleAssignment, RoleAssignmentPrincipal};
+        if self
+            .storage
+            .get_profile(profile.id)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            self.storage
+                .create_profile(profile, AuditEntry::system("test", "profile").into())
+                .await
+                .unwrap();
+        }
+        let mut assignment = RoleAssignment::new(
+            RoleAssignmentPrincipal::Profile(profile.id),
+            Role::installation_administrator().id,
+        )
+        .on_installation();
+        if let Some(expires) = expires {
+            assignment = assignment.with_expiry(expires);
+        }
+        self.storage
+            .create_role_assignment(
+                &assignment,
+                AuditEntry::system("test", "administrator").into(),
+            )
+            .await
+            .unwrap();
+        assignment.id
+    }
+}
+
+async fn service(bus: Arc<dyn EventBus>) -> Fixture {
+    use sid_core::models::AuditEntry;
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new(dir.path().join("sid.db").to_str().unwrap())
+            .await
+            .unwrap(),
     );
-    test_jwt()
+    storage
+        .ensure_system_project(AuditEntry::system("test", "system-project").into())
+        .await
+        .unwrap();
+    sid_authz::builtin::ensure_installation_administrator_role(storage.as_ref())
+        .await
+        .unwrap();
+    let fixture = Fixture {
+        svc: EventStreamServiceImpl::new(
+            bus,
+            storage.clone(),
+            test_jwt().shared_verifier(),
+            Arc::new(RevocationCache::new(
+                std::time::Duration::from_secs(900),
+                Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+            )),
+        ),
+        storage,
+        _dir: dir,
+    };
+    let mut admin = Profile::new(Some("events-admin"));
+    admin.id = *ADMIN;
+    fixture.administrator(&admin, None).await;
+    fixture
+}
+
+/// A token of `profile` in a new session ending at `ends`, and the session.
+fn session_token(profile: &Profile, ends: jiff::Timestamp) -> (String, Session) {
+    let session = Session::new(profile.id, None, ends);
+    let token = test_jwt()
         .issue_access_token(
             &profile.id.to_string(),
             Some(&profile.id.to_string()),
@@ -44,7 +125,16 @@ fn token_for(profile: &Profile) -> String {
             None,
             None,
         )
-        .unwrap()
+        .unwrap();
+    (token, session)
+}
+
+fn token_for(profile: &Profile) -> String {
+    session_token(
+        profile,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    )
+    .0
 }
 
 fn with_token<T>(msg: T, token: &str) -> Request<T> {
@@ -56,9 +146,15 @@ fn with_token<T>(msg: T, token: &str) -> Request<T> {
 
 /// A request from an administrator.
 fn admin<T>(msg: T) -> Request<T> {
+    with_token(msg, &token_for(&admin_profile()))
+}
+
+/// [`ADMIN`] as its tokens describe it.
+fn admin_profile() -> Profile {
     let mut profile = Profile::new(Some("events-admin"));
+    profile.id = *ADMIN;
     profile.roles = vec!["admin".to_string()];
-    with_token(msg, &token_for(&profile))
+    profile
 }
 
 #[test]
@@ -102,7 +198,7 @@ fn test_event_to_proto_no_subject() {
 /// event stream, which carries profile, session and provisioning events.
 #[tokio::test]
 async fn test_stream_requires_a_token() {
-    let svc = service(Arc::new(InProcessEventBus::new()));
+    let svc = service(Arc::new(InProcessEventBus::new())).await;
     let err = svc
         .subscribe(Request::new(SubscribeRequest {
             event_types: vec!["sid.>".to_string()],
@@ -130,7 +226,7 @@ async fn test_stream_requires_a_token() {
 /// cannot read other users' events.
 #[tokio::test]
 async fn test_stream_refuses_a_non_admin() {
-    let svc = service(Arc::new(InProcessEventBus::new()));
+    let svc = service(Arc::new(InProcessEventBus::new())).await;
     let token = token_for(&Profile::new(Some("mallory")));
     let err = svc
         .subscribe(with_token(
@@ -148,7 +244,7 @@ async fn test_stream_refuses_a_non_admin() {
 #[tokio::test]
 async fn test_subscribe_with_in_process_bus() {
     let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone());
+    let svc = service(bus.clone()).await;
 
     let request = admin(SubscribeRequest {
         event_types: vec!["sid.user.*".to_string()],
@@ -179,7 +275,7 @@ async fn test_subscribe_with_in_process_bus() {
 #[tokio::test]
 async fn test_subscribe_filters_events() {
     let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone());
+    let svc = service(bus.clone()).await;
 
     let request = admin(SubscribeRequest {
         event_types: vec!["sid.security.*".to_string()],
@@ -212,7 +308,7 @@ async fn test_subscribe_filters_events() {
 /// indistinguishable from "nothing happened".
 #[tokio::test]
 async fn test_replay_without_history_is_refused() {
-    let svc = service(Arc::new(InProcessEventBus::new()));
+    let svc = service(Arc::new(InProcessEventBus::new())).await;
 
     let request = admin(ReplayRequest {
         from: Some(prost_types::Timestamp {
@@ -293,7 +389,8 @@ fn replay_from_epoch() -> ReplayRequest {
 async fn test_replay_window_is_bounded() {
     let svc = service(Arc::new(HistoryBus {
         count: MAX_REPLAY_EVENTS + 1,
-    }));
+    }))
+    .await;
     let mut stream = svc
         .replay(admin(replay_from_epoch()))
         .await
@@ -317,7 +414,7 @@ async fn test_replay_window_is_bounded() {
 /// A window within the bound is delivered whole.
 #[tokio::test]
 async fn test_replay_small_window_is_whole() {
-    let svc = service(Arc::new(HistoryBus { count: 3 }));
+    let svc = service(Arc::new(HistoryBus { count: 3 })).await;
     let events: Vec<_> = svc
         .replay(admin(replay_from_epoch()))
         .await
@@ -333,7 +430,7 @@ async fn test_replay_small_window_is_whole() {
 /// starts, is refused; `from` used to become "now" when unreadable.
 #[tokio::test]
 async fn test_replay_invalid_window_is_refused() {
-    let svc = service(Arc::new(HistoryBus { count: 1 }));
+    let svc = service(Arc::new(HistoryBus { count: 1 })).await;
     let bad_from = ReplayRequest {
         from: Some(prost_types::Timestamp {
             seconds: 0,
@@ -366,9 +463,8 @@ async fn test_replay_invalid_window_is_refused() {
 /// stream frees its place.
 #[tokio::test]
 async fn test_streams_per_caller_are_bounded() {
-    let svc = service(Arc::new(InProcessEventBus::new()));
-    let mut profile = Profile::new(Some("stream-admin"));
-    profile.roles = vec!["admin".to_string()];
+    let svc = service(Arc::new(InProcessEventBus::new())).await;
+    let profile = admin_profile();
     let token = token_for(&profile);
     let open = || {
         svc.subscribe(with_token(
@@ -414,25 +510,14 @@ async fn test_streams_per_caller_are_bounded() {
 #[tokio::test]
 async fn test_a_revoked_session_receives_no_later_event() {
     let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone());
+    let svc = service(bus.clone()).await;
     let mut profile = Profile::new(Some("revoked-admin"));
     profile.roles = vec!["admin".to_string()];
-    let session = Session::new(
-        profile.id,
-        None,
+    svc.administrator(&profile, None).await;
+    let (token, session) = session_token(
+        &profile,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    let token = test_jwt()
-        .issue_access_token(
-            &profile.id.to_string(),
-            Some(&profile.id.to_string()),
-            &profile.roles,
-            &session,
-            &["openid".to_string()],
-            None,
-            None,
-        )
-        .unwrap();
     let subscribe = || SubscribeRequest {
         event_types: vec!["sid.user.*".to_string()],
         filters: Default::default(),
@@ -479,6 +564,145 @@ async fn test_a_revoked_session_receives_no_later_event() {
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
 }
 
+/// Subscribe with `token` to user events.
+async fn subscribe_with(svc: &Fixture, token: &str) -> EventStream {
+    svc.subscribe(with_token(
+        SubscribeRequest {
+            event_types: vec!["sid.user.*".to_string()],
+            filters: Default::default(),
+        },
+        token,
+    ))
+    .await
+    .unwrap()
+    .into_inner()
+}
+
+/// Publish a user event with `subject` and what the stream then yields.
+async fn publish_and_read(
+    bus: &InProcessEventBus,
+    stream: &mut EventStream,
+    subject: &str,
+) -> Option<Result<CloudEvent, Status>> {
+    bus.publish(Event::new("test", event_types::USER_CREATED).with_subject(subject))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("the stream answers")
+}
+
+/// An administrator whose installation administrator assignment is removed
+/// while the session stays live receives no event published afterwards: the
+/// stream ends PERMISSION_DENIED at the next event.
+/// Bug prevented: the administrator authority checked when the stream
+/// opened kept every later protected event flowing to a Profile that no
+/// longer held it.
+#[tokio::test]
+async fn test_an_administrator_whose_assignment_is_removed_receives_no_later_event() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone()).await;
+    let mut profile = Profile::new(Some("removed-admin"));
+    profile.roles = vec!["admin".to_string()];
+    let assignment = svc.administrator(&profile, None).await;
+    let mut stream = subscribe_with(&svc, &token_for(&profile)).await;
+
+    let before = publish_and_read(&bus, &mut stream, "profile/before").await;
+    assert_eq!(before.unwrap().unwrap().subject, "profile/before");
+
+    svc.storage
+        .delete_role_assignment(
+            assignment,
+            sid_core::models::AuditEntry::system("test", "revoke").into(),
+        )
+        .await
+        .unwrap();
+    match publish_and_read(&bus, &mut stream, "profile/after").await {
+        Some(Ok(event)) => panic!("an event after the removal: {}", event.subject),
+        Some(Err(status)) => assert_eq!(status.code(), tonic::Code::PermissionDenied),
+        None => panic!("the stream ended without saying why"),
+    }
+}
+
+/// An assignment that expires ends the stream at the next event after its
+/// expiry, with nobody removing it.
+/// Bug prevented: an expiring administrator assignment granted the stream
+/// for as long as it stayed open.
+#[tokio::test]
+async fn test_an_expired_assignment_receives_no_later_event() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone()).await;
+    let mut profile = Profile::new(Some("expiring-admin"));
+    profile.roles = vec!["admin".to_string()];
+    svc.administrator(
+        &profile,
+        Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1)),
+    )
+    .await;
+    let mut stream = subscribe_with(&svc, &token_for(&profile)).await;
+    let before = publish_and_read(&bus, &mut stream, "profile/before").await;
+    assert_eq!(before.unwrap().unwrap().subject, "profile/before");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    match publish_and_read(&bus, &mut stream, "profile/after").await {
+        Some(Ok(event)) => panic!("an event after the expiry: {}", event.subject),
+        Some(Err(status)) => assert_eq!(status.code(), tonic::Code::PermissionDenied),
+        None => panic!("the stream ended without saying why"),
+    }
+}
+
+/// A native client's own token revoked while its session stays live
+/// receives no later event; another token of the same session is not
+/// affected.
+/// Bug prevented: only the session's revocation ended a stream, so a
+/// revoked token kept receiving through the stream it had opened.
+#[tokio::test]
+async fn test_a_revoked_token_receives_no_later_event() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone()).await;
+    let token = token_for(&admin_profile());
+    let other = token_for(&admin_profile());
+    let mut stream = subscribe_with(&svc, &token).await;
+    let mut kept = subscribe_with(&svc, &other).await;
+    let claims = test_jwt().validate_access_token(&token).unwrap();
+    svc.revocation
+        .revoke_jti(claims.jti, std::time::Duration::from_secs(900))
+        .await
+        .unwrap();
+
+    match publish_and_read(&bus, &mut stream, "profile/after").await {
+        Some(Ok(event)) => panic!("an event after the revocation: {}", event.subject),
+        Some(Err(status)) => assert_eq!(status.code(), tonic::Code::Unauthenticated),
+        None => panic!("the stream ended without saying why"),
+    }
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), kept.next())
+        .await
+        .unwrap();
+    assert_eq!(next.unwrap().unwrap().subject, "profile/after");
+}
+
+/// A token that expires ends its stream at the next event after `exp`.
+/// Bug prevented: a stream outlived the token it was opened with.
+#[tokio::test]
+async fn test_an_expired_token_receives_no_later_event() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone()).await;
+    let (token, _) = session_token(
+        &admin_profile(),
+        jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2),
+    );
+    let mut stream = subscribe_with(&svc, &token).await;
+    let before = publish_and_read(&bus, &mut stream, "profile/before").await;
+    assert_eq!(before.unwrap().unwrap().subject, "profile/before");
+
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    match publish_and_read(&bus, &mut stream, "profile/after").await {
+        Some(Ok(event)) => panic!("an event after the expiry: {}", event.subject),
+        Some(Err(status)) => assert_eq!(status.code(), tonic::Code::Unauthenticated),
+        None => panic!("the stream ended without saying why"),
+    }
+}
+
 /// The last item of `stream` once it ends, every earlier one being an
 /// event; with how many events came before it.
 async fn drain(stream: &mut EventStream) -> (usize, Option<Status>) {
@@ -504,7 +728,7 @@ async fn drain(stream: &mut EventStream) -> (usize, Option<Status>) {
 #[tokio::test]
 async fn test_a_reader_that_falls_behind_sees_the_interruption() {
     let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone());
+    let svc = service(bus.clone()).await;
     let mut stream = svc
         .subscribe(admin(SubscribeRequest {
             event_types: vec!["sid.user.*".to_string()],
@@ -541,7 +765,7 @@ async fn test_a_reader_that_falls_behind_sees_the_interruption() {
 #[tokio::test]
 async fn test_a_stream_holds_a_bounded_number_of_bytes() {
     let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone());
+    let svc = service(bus.clone()).await;
     let mut stream = svc
         .subscribe(admin(SubscribeRequest {
             event_types: vec!["sid.user.*".to_string()],
@@ -597,10 +821,11 @@ fn test_an_event_is_sized_as_it_encodes() {
 }
 
 /// Publish `count` events carrying `bytes` of data each to a reader that
-/// does not read, and the bytes its stream then holds.
-async fn held_by_a_stopped_reader(bytes: usize, count: usize) -> (EventStream, usize) {
+/// does not read, and the bytes its stream then holds (with the service, kept
+/// while the stream is read).
+async fn held_by_a_stopped_reader(bytes: usize, count: usize) -> (Fixture, EventStream, usize) {
     let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone());
+    let svc = service(bus.clone()).await;
     let stream = svc
         .subscribe(admin(SubscribeRequest {
             event_types: vec!["sid.user.*".to_string()],
@@ -620,7 +845,7 @@ async fn held_by_a_stopped_reader(bytes: usize, count: usize) -> (EventStream, u
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let held = stream.held.load(Ordering::Acquire);
-    (stream, held)
+    (svc, stream, held)
 }
 
 /// While its reader is stopped, a stream holds at most the bound, whatever
@@ -631,7 +856,7 @@ async fn held_by_a_stopped_reader(bytes: usize, count: usize) -> (EventStream, u
 #[tokio::test]
 async fn test_a_stopped_reader_holds_at_most_the_bound() {
     for (bytes, count) in [(1024, 2048), (64 * 1024, 64), (300 * 1024, 16)] {
-        let (_stream, held) = held_by_a_stopped_reader(bytes, count).await;
+        let (_svc, _stream, held) = held_by_a_stopped_reader(bytes, count).await;
         assert!(held > 0, "{bytes}-byte events were held");
         assert!(
             held <= MAX_STREAM_BYTES,
@@ -640,7 +865,7 @@ async fn test_a_stopped_reader_holds_at_most_the_bound() {
     }
 
     let oversized = 2 * MAX_STREAM_BYTES;
-    let (mut stream, held) = held_by_a_stopped_reader(oversized, 3).await;
+    let (_svc, mut stream, held) = held_by_a_stopped_reader(oversized, 3).await;
     let first = stream.next().await.unwrap().expect("delivered whole");
     assert_eq!(first.data.len(), oversized + 2);
     assert_eq!(held, first.encoded_len(), "only the first was held");
@@ -654,7 +879,7 @@ async fn test_a_stopped_reader_holds_at_most_the_bound() {
 
 #[tokio::test]
 async fn test_replay_requires_from_timestamp() {
-    let svc = service(Arc::new(InProcessEventBus::new()));
+    let svc = service(Arc::new(InProcessEventBus::new())).await;
 
     // Missing `from` → InvalidArgument.
     let request = admin(ReplayRequest {

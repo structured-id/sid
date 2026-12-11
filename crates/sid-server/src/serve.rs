@@ -307,6 +307,7 @@ impl CeServices {
             .add(EventStreamServiceServer::new(
                 crate::grpc::event_stream_service::EventStreamServiceImpl::new(
                     c.event_bus.clone(),
+                    c.storage.clone(),
                     c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),

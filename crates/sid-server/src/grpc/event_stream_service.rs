@@ -8,15 +8,18 @@
 
 use dashmap::DashMap;
 use prost::Message;
+use sid_authn::caller::{Caller, TokenKind, TokenSource};
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::ProfileId;
 use sid_core::models::event::{Event, EventFilter};
-use sid_infra::authn::caller::authenticate;
+use sid_infra::authn::access::browser_caller;
+use sid_infra::authn::caller::verify_request;
 use sid_infra::grpc_error::refuse::{
     dependency_unavailable, internal, invalid_field, missing_field, not_configured,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus, OrStatus};
+use sid_plugin::StorageBackend;
 use sid_plugin::event_bus::{EventBus, EventBusError};
 use sid_proto::sid::v1::events::event_stream_service_server::EventStreamService;
 use sid_proto::sid::v1::events::*;
@@ -50,6 +53,8 @@ const MAX_REPLAY_EVENTS: usize = 10_000;
 
 pub struct EventStreamServiceImpl {
     event_bus: Arc<dyn EventBus>,
+    /// Where the administrator assignment a stream is held under is read.
+    storage: Arc<dyn StorageBackend>,
     tokens: Arc<TokenVerifier>,
     revocation: Arc<RevocationCache>,
     streams: Arc<Semaphore>,
@@ -65,19 +70,56 @@ struct StreamSlot {
     /// The session whose revocation, once known here, ends the stream.
     session_id: String,
     revocation: Arc<RevocationCache>,
+    /// What the stream was opened with and what holds it open.
+    standing: Standing,
+}
+
+/// The credential a stream was opened with: what ends it, and where its
+/// administrator authority comes from.
+struct Standing {
+    /// The token's own identifier, revocable apart from its session; a
+    /// browser session has none of its own beyond the session.
+    jti: Option<String>,
+    /// When the credential stops acting: a token's `exp`, a browser
+    /// session's end or its policy grace deadline.
+    ends: Option<jiff::Timestamp>,
+    /// The Profile's current installation administrator assignment, read
+    /// again at each event, rather than what the credential carried.
+    assignment: Option<Arc<dyn StorageBackend>>,
 }
 
 impl StreamSlot {
-    /// Whether the stream may still hand out an event: false once this
-    /// server knows the session revoked. An answer the revocation record
-    /// cannot give refuses too (the token would be refused on a new call).
+    /// Whether the stream may hand out its next event, decided when that
+    /// event is due (an idle stream is not polled): the credential it was
+    /// opened with still acts, neither it nor its session is revoked here,
+    /// and the Profile still holds the installation administrator role
+    /// under a live assignment (any one of them). An answer a record cannot
+    /// give refuses too (a new call would be refused the same way).
     async fn admits(&self) -> Result<(), Status> {
-        // Session scope: every token of the session is revoked with it.
-        match self.revocation.is_revoked("", &self.session_id).await {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(sid_authn::caller::CallerError::Unauthenticated.into_status()),
-            Err(e) => Err(dependency_unavailable("revocation record", e)),
+        use sid_authn::caller::CallerError;
+        if self
+            .standing
+            .ends
+            .is_some_and(|ends| jiff::Timestamp::now() >= ends)
+        {
+            return Err(CallerError::Unauthenticated.into_status());
         }
+        let jti = self.standing.jti.as_deref().unwrap_or_default();
+        match self.revocation.is_revoked(jti, &self.session_id).await {
+            Ok(false) => {}
+            Ok(true) => return Err(CallerError::Unauthenticated.into_status()),
+            Err(e) => return Err(dependency_unavailable("revocation record", e)),
+        }
+        if let Some(storage) = &self.standing.assignment {
+            match sid_authn::account_roles::administers_installation(storage.as_ref(), self.caller)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Err(CallerError::Denied.into_status()),
+                Err(e) => return Err(dependency_unavailable("role assignments", e)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -93,11 +135,13 @@ impl Drop for StreamSlot {
 impl EventStreamServiceImpl {
     pub fn new(
         event_bus: Arc<dyn EventBus>,
+        storage: Arc<dyn StorageBackend>,
         tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             event_bus,
+            storage,
             tokens,
             revocation,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -105,10 +149,45 @@ impl EventStreamServiceImpl {
         }
     }
 
+    /// The caller of `request` and what holds its stream open: the
+    /// installation's browser session the access guard admitted, else the
+    /// bearer token, its administrator authority taken as the installation
+    /// admits it ([`sid_authn::caller::Verified::at_installation`]).
+    async fn standing<T>(&self, request: &Request<T>) -> Result<(Caller, Standing), Status> {
+        if let Some(browser) = browser_caller(request.extensions()) {
+            let session = &browser.session;
+            let grace = session.grace_deadline.filter(|_| session.policy_grace);
+            let ends = grace.map_or(session.expires_at, |grace| grace.min(session.expires_at));
+            return Ok((
+                browser.caller.clone(),
+                Standing {
+                    jti: None,
+                    ends: Some(ends),
+                    assignment: Some(self.storage.clone()),
+                },
+            ));
+        }
+        let verified = verify_request(request, &self.tokens, &self.revocation)
+            .await?
+            .at_installation(self.storage.as_ref())
+            .await
+            .or_status()?;
+        // The same condition under which admission read the assignment; a
+        // token of another kind keeps the authority it carries until `exp`.
+        let assigned = verified.source == TokenSource::Installation
+            && verified.caller.kind() == TokenKind::Interactive;
+        let standing = Standing {
+            jti: Some(verified.claims.jti.clone()),
+            ends: jiff::Timestamp::from_second(verified.claims.exp).ok(),
+            assignment: assigned.then(|| self.storage.clone()),
+        };
+        Ok((verified.caller, standing))
+    }
+
     /// Authenticate an administrator and reserve a stream for them.
     #[allow(clippy::result_large_err)]
     async fn open_stream<T>(&self, request: &Request<T>) -> Result<StreamSlot, Status> {
-        let caller = authenticate(request, &self.tokens, &self.revocation).await?;
+        let (caller, standing) = self.standing(request).await?;
         caller.require_admin().or_status()?;
         let permit = self
             .streams
@@ -131,6 +210,7 @@ impl EventStreamServiceImpl {
             per_caller: self.per_caller.clone(),
             session_id: caller.session_id,
             revocation: self.revocation.clone(),
+            standing,
         })
     }
 }

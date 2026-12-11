@@ -159,6 +159,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
         .add(EventStreamServiceServer::new(
             sid_server::grpc::event_stream_service::EventStreamServiceImpl::new(
                 event_bus,
+                storage.clone(),
                 tokens.clone(),
                 revocation_cache.clone(),
             ),
