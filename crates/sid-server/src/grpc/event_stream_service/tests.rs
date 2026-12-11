@@ -810,13 +810,17 @@ fn test_an_event_is_sized_as_it_encodes() {
         serde_json::json!({"profile_id": "p", "n": 1}),
         serde_json::json!("y".repeat(300 * 1024)),
     ] {
-        let event = Event::new("test", event_types::USER_CREATED)
+        let plain = Event::new("test", event_types::USER_CREATED).with_data(data);
+        let full = plain
+            .clone()
             .with_subject("subject")
-            .with_data(data);
-        assert_eq!(
-            encoded_size(&event).unwrap(),
-            event_to_proto(&event).unwrap().encoded_len()
-        );
+            .with_sequence(u64::MAX);
+        for event in [plain, full] {
+            assert_eq!(
+                encoded_size(&event).unwrap(),
+                event_to_proto(&event).unwrap().encoded_len()
+            );
+        }
     }
 }
 

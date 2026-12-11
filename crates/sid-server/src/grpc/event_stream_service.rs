@@ -265,12 +265,23 @@ impl std::io::Write for Counted {
     }
 }
 
-/// `CloudEvent.data` field number in `sid/v1/events/event_stream.proto`.
-const DATA_FIELD: u32 = 8;
+/// The encoded length of a length-delimited proto3 field numbered `tag`
+/// holding `len` bytes; an empty string or `bytes` field is not encoded.
+fn delimited_len(tag: u32, len: usize) -> usize {
+    use prost::encoding::{encoded_len_varint, key_len};
+    if len == 0 {
+        0
+    } else {
+        key_len(tag) + encoded_len_varint(len as u64) + len
+    }
+}
 
 /// The encoded size of `event` as [`event_to_proto`] would produce it,
-/// computed before its data is serialized into memory.
+/// computed from the event in place: nothing of it is copied or serialized
+/// into memory. Field numbers are those of `CloudEvent` in
+/// `sid/v1/events/event_stream.proto`.
 fn encoded_size(event: &Event) -> Result<usize, serde_json::Error> {
+    use prost::encoding::{encoded_len_varint, key_len};
     let data = if event.data.is_null() {
         0
     } else {
@@ -278,28 +289,24 @@ fn encoded_size(event: &Event) -> Result<usize, serde_json::Error> {
         serde_json::to_writer(&mut counted, &event.data)?;
         counted.0
     };
-    let envelope = CloudEvent {
-        id: event.id.clone(),
-        source: event.source.clone(),
-        spec_version: event.specversion.clone(),
-        r#type: event.event_type.clone(),
-        subject: event.subject.clone().unwrap_or_default(),
-        time: Some(sid_proto::time::to_proto(event.time)),
-        datacontenttype: event.datacontenttype.clone(),
-        data: Vec::new(),
-        sequence: event.sequence,
-    }
-    .encoded_len();
-    // An empty `bytes` field is not encoded; a present one adds its key,
-    // length prefix and content.
-    let field = if data == 0 {
+    // `time` is always set, so its message field is encoded even when empty.
+    let time = sid_proto::time::to_proto(event.time).encoded_len();
+    let sequence = if event.sequence == 0 {
         0
     } else {
-        prost::encoding::key_len(DATA_FIELD)
-            + prost::encoding::encoded_len_varint(data as u64)
-            + data
+        key_len(9) + encoded_len_varint(event.sequence)
     };
-    Ok(envelope + field)
+    Ok(delimited_len(1, event.id.len())
+        + delimited_len(2, event.source.len())
+        + delimited_len(3, event.specversion.len())
+        + delimited_len(4, event.event_type.len())
+        + delimited_len(5, event.subject.as_deref().map_or(0, str::len))
+        + key_len(6)
+        + encoded_len_varint(time as u64)
+        + time
+        + delimited_len(7, event.datacontenttype.len())
+        + delimited_len(8, data)
+        + sequence)
 }
 
 /// A stream's events on their way to its reader: what it holds is counted in
