@@ -111,6 +111,39 @@ async fn test_magic_link_single_use_enforcement() {
     );
 }
 
+/// Two replicas, each with its own connection pool to the shared database,
+/// open the same link at once (a retried request landing on another
+/// replica): exactly one gets the sign-in, the other is told the link was
+/// used. A link must never sign in twice.
+#[tokio::test]
+async fn test_magic_link_opens_once_across_replicas() {
+    let (first, _storage) = setup().await;
+    let (second, _other) = setup().await;
+    let (result, token) = first
+        .request_own(&unique_email("carol-ml-replicas"))
+        .await
+        .unwrap();
+
+    let (a, b) = tokio::join!(
+        first.verify_magic_link(result.session_id, &token),
+        second.verify_magic_link(result.session_id, &token),
+    );
+    let outcomes = [a.unwrap(), b.unwrap()];
+    let signed_in = outcomes
+        .iter()
+        .filter(|o| matches!(o, MagicLinkVerifyResult::Success { .. }))
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|o| matches!(o, MagicLinkVerifyResult::AlreadyConsumed))
+        .count();
+    assert_eq!(
+        (signed_in, refused),
+        (1, 1),
+        "one sign-in and one refusal, got {outcomes:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_magic_link_invalid_token() {
     let (service, _storage) = setup().await;
