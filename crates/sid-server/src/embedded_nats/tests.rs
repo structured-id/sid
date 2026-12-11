@@ -1,7 +1,12 @@
 use super::*;
 
 use sid_core::models::event::{Event, EventFilter, WorkRecipient, event_types};
-use sid_plugin::event_bus::{DurableConsumer, Settlement};
+use sid_plugin::event_bus::{DurableConsumer, Settlement, SubscriptionBudget};
+
+/// A byte budget no test event comes near.
+fn budget() -> SubscriptionBudget {
+    SubscriptionBudget::new(1 << 20)
+}
 
 /// The bus of `mode` on the default topology, owned by this process.
 async fn connect(mode: &EventBusMode, dir: &Path) -> Result<ConnectedBus, EventBusStartError> {
@@ -74,7 +79,7 @@ async fn in_process_bus_publishes_live_and_refuses_durable_work() {
 
     let mut rx = connected
         .bus
-        .subscribe(EventFilter::default())
+        .subscribe(EventFilter::default(), budget())
         .await
         .unwrap();
     let event = Event::new("test", event_types::SESSION_REVOKED);
@@ -107,7 +112,12 @@ async fn in_process_bus_publishes_live_and_refuses_durable_work() {
     assert!(matches!(
         connected
             .bus
-            .replay(jiff::Timestamp::now(), None, EventFilter::default())
+            .replay(
+                jiff::Timestamp::now(),
+                None,
+                EventFilter::default(),
+                budget()
+            )
             .await,
         Err(sid_plugin::event_bus::EventBusError::ReplayUnsupported)
     ));
@@ -148,7 +158,7 @@ async fn test_embedded_nats_event_bus_publish_subscribe() {
         event_types: vec!["sid.security.>".to_string()],
         ..Default::default()
     };
-    let mut rx = connected.bus.subscribe(filter).await.unwrap();
+    let mut rx = connected.bus.subscribe(filter, budget()).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let event = Event::new("test", "sid.security.brute_force.v1")
@@ -184,9 +194,10 @@ async fn embedded_jetstream_survives_restart() {
         .expect("restart");
     let mut replay = second
         .bus
-        .replay(since, None, EventFilter::default())
+        .replay(since, None, EventFilter::default(), budget())
         .await
-        .expect("replay");
+        .expect("replay")
+        .events;
     let mut seen = false;
     while let Ok(Some(e)) =
         tokio::time::timeout(std::time::Duration::from_secs(2), replay.recv()).await

@@ -324,6 +324,7 @@ async fn test_history_alone_is_not_work() {
             jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5),
             None,
             Default::default(),
+            sid_plugin::event_bus::SubscriptionBudget::new(1 << 20),
         )
         .await
         .unwrap();
@@ -511,8 +512,11 @@ impl EventBus for CutBeforeHistory {
     async fn subscribe(
         &self,
         filter: sid_core::models::event::EventFilter,
-    ) -> sid_plugin::event_bus::EventBusResult<tokio::sync::mpsc::Receiver<Event>> {
-        self.0.subscribe(filter).await
+        budget: sid_plugin::event_bus::SubscriptionBudget,
+    ) -> sid_plugin::event_bus::EventBusResult<
+        tokio::sync::mpsc::Receiver<sid_plugin::event_bus::Observed>,
+    > {
+        self.0.subscribe(filter, budget).await
     }
 
     async fn health_check(&self) -> sid_plugin::event_bus::EventBusResult<()> {

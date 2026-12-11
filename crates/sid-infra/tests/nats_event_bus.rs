@@ -7,9 +7,16 @@
 use async_nats::jetstream::{self, stream};
 use sid_core::models::event::{Event, EventFilter, WorkRecipient, event_types};
 use sid_infra::{NatsEventBus, Topology, TopologyError, TopologyRole};
-use sid_plugin::event_bus::{Delivery, DurableConsumer, EventBus, EventBusError, Settlement};
+use sid_plugin::event_bus::{
+    Delivery, DurableConsumer, EventBus, EventBusError, Settlement, SubscriptionBudget,
+};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// A byte budget no test event comes near.
+fn budget() -> SubscriptionBudget {
+    SubscriptionBudget::new(64 << 20)
+}
 
 fn nats_url() -> String {
     std::env::var("SID_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4399".to_string())
@@ -644,9 +651,10 @@ async fn test_replay_reads_history_only() {
         .await
         .unwrap();
     let mut replayed = bus
-        .replay(start, None, EventFilter::default())
+        .replay(start, None, EventFilter::default(), budget())
         .await
-        .unwrap();
+        .unwrap()
+        .events;
     let first = tokio::time::timeout(Duration::from_secs(5), replayed.recv())
         .await
         .unwrap()
@@ -684,9 +692,10 @@ async fn test_replay_waits_for_a_slow_reader() {
         .for_each(|r| r.unwrap());
     }
     let mut replayed = bus
-        .replay(start, None, EventFilter::default())
+        .replay(start, None, EventFilter::default(), budget())
         .await
-        .unwrap();
+        .unwrap()
+        .events;
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let js = jetstream().await;
@@ -734,20 +743,76 @@ async fn test_a_stalled_replay_reader_gets_each_event_once() {
         .for_each(|r| r.unwrap());
     }
     let mut replayed = bus
-        .replay(start, None, EventFilter::default())
+        .replay(start, None, EventFilter::default(), budget())
         .await
-        .unwrap();
+        .unwrap()
+        .events;
     tokio::time::sleep(Duration::from_secs(40)).await;
 
     let mut seen = HashSet::new();
     let mut read = 0;
-    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(5), replayed.recv()).await
+    while let Ok(Some(observed)) =
+        tokio::time::timeout(Duration::from_secs(5), replayed.recv()).await
     {
         read += 1;
-        seen.insert(event.id);
+        seen.insert(observed.event.id);
     }
     assert_eq!(seen.len(), EVENTS, "a replayed event was lost");
     assert_eq!(read, EVENTS, "a replayed event arrived twice");
+    drop_topology(&t).await;
+}
+
+/// A window larger than the reader's byte budget is read in parts: while the
+/// reader holds the whole budget, the history waits, and every event of the
+/// window arrives once it reads, with the window reported complete at its
+/// end. The budget is never exceeded on the way.
+/// Bug prevented: a replay buffering a slow reader's window in events of any
+/// size, or ending a window it had not read whole as if it were complete.
+#[tokio::test]
+async fn test_replay_reads_a_window_larger_than_the_budget_in_parts() {
+    let t = topology();
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    const EVENTS: usize = 40;
+    let data = serde_json::Value::String("x".repeat(4096));
+    for _ in 0..EVENTS {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED).with_data(data.clone()))
+            .await
+            .unwrap();
+    }
+    // The window ends before anything published after it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let end = jiff::Timestamp::now();
+    bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+    let budget = SubscriptionBudget::new(5 * 4096);
+    let replayed = bus
+        .replay(start, Some(end), EventFilter::default(), budget.clone())
+        .await
+        .unwrap();
+    let (mut events, mut complete) = (replayed.events, replayed.complete);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        budget.held() <= 5 * 4096,
+        "{} bytes held by a reader that read nothing",
+        budget.held()
+    );
+    assert!(complete.try_recv().is_err(), "complete before it was read");
+
+    let mut read = 0;
+    while let Some(observed) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the window keeps coming while it is read")
+    {
+        assert!(budget.held() <= 5 * 4096 + observed.charge.size());
+        read += 1;
+    }
+    assert_eq!(read, EVENTS, "the window, whole");
+    tokio::time::timeout(Duration::from_secs(5), complete)
+        .await
+        .unwrap()
+        .expect("the window is reported complete");
     drop_topology(&t).await;
 }
 

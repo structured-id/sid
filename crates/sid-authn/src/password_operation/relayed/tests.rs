@@ -59,7 +59,11 @@ impl EventBus for Feed {
         self.published.lock().unwrap().push(event.clone());
         Ok(())
     }
-    async fn subscribe(&self, _: EventFilter) -> EventBusResult<mpsc::Receiver<Event>> {
+    async fn subscribe(
+        &self,
+        _: EventFilter,
+        _: sid_plugin::event_bus::SubscriptionBudget,
+    ) -> EventBusResult<mpsc::Receiver<sid_plugin::event_bus::Observed>> {
         Err(EventBusError::NotConnected)
     }
     async fn consume(&self, consumer: DurableConsumer) -> EventBusResult<mpsc::Receiver<Delivery>> {

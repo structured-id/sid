@@ -1,5 +1,4 @@
 use super::*;
-use prost::Message;
 use sid_authn::jwt::JwtService;
 use sid_core::models::event::event_types;
 use sid_core::models::{Profile, Session};
@@ -338,9 +337,17 @@ fn reason(status: &tonic::Status) -> Option<String> {
     sid_infra::grpc_error::extract_error_info(status).map(|(reason, _, _)| reason)
 }
 
-/// A bus whose history is `count` events.
+/// A bus whose history is `count` events, its window read whole unless
+/// `cut` (the read ends early, as a lost connection ends it).
 struct HistoryBus {
     count: usize,
+    cut: bool,
+}
+
+impl HistoryBus {
+    fn whole(count: usize) -> Arc<Self> {
+        Arc::new(Self { count, cut: false })
+    }
 }
 
 #[tonic::async_trait]
@@ -351,7 +358,8 @@ impl EventBus for HistoryBus {
     async fn subscribe(
         &self,
         _: EventFilter,
-    ) -> sid_plugin::event_bus::EventBusResult<mpsc::Receiver<Event>> {
+        _: SubscriptionBudget,
+    ) -> sid_plugin::event_bus::EventBusResult<mpsc::Receiver<Observed>> {
         let (_tx, rx) = mpsc::channel(1);
         Ok(rx)
     }
@@ -360,21 +368,26 @@ impl EventBus for HistoryBus {
         _: jiff::Timestamp,
         _: Option<jiff::Timestamp>,
         _: EventFilter,
-    ) -> sid_plugin::event_bus::EventBusResult<mpsc::Receiver<Event>> {
-        let (tx, rx) = mpsc::channel(16);
-        let count = self.count;
+        budget: SubscriptionBudget,
+    ) -> sid_plugin::event_bus::EventBusResult<sid_plugin::event_bus::Replayed> {
+        let (tx, events) = mpsc::channel(16);
+        let (done, complete) = tokio::sync::oneshot::channel();
+        let (count, cut) = (self.count, self.cut);
         tokio::spawn(async move {
             for _ in 0..count {
-                if tx
-                    .send(Event::new("history", event_types::USER_CREATED))
-                    .await
-                    .is_err()
-                {
-                    break;
+                let event = Event::new("history", event_types::USER_CREATED);
+                let charge = budget
+                    .charge(sid_plugin::event_bus::event_size(&event))
+                    .await;
+                if tx.send(Observed { event, charge }).await.is_err() {
+                    return;
                 }
             }
+            if !cut && done.send(()).is_err() {
+                tracing::debug!("the replay's reader left");
+            }
         });
-        Ok(rx)
+        Ok(sid_plugin::event_bus::Replayed { events, complete })
     }
     async fn health_check(&self) -> sid_plugin::event_bus::EventBusResult<()> {
         Ok(())
@@ -396,10 +409,7 @@ fn replay_from_epoch() -> ReplayRequest {
 /// `RESOURCE_EXHAUSTED` after the bound, never as a silently complete stream.
 #[tokio::test]
 async fn test_replay_window_is_bounded() {
-    let svc = service(Arc::new(HistoryBus {
-        count: MAX_REPLAY_EVENTS + 1,
-    }))
-    .await;
+    let svc = service(HistoryBus::whole(MAX_REPLAY_EVENTS + 1)).await;
     let mut stream = svc
         .replay(admin(replay_from_epoch()))
         .await
@@ -423,7 +433,7 @@ async fn test_replay_window_is_bounded() {
 /// A window within the bound is delivered whole.
 #[tokio::test]
 async fn test_replay_small_window_is_whole() {
-    let svc = service(Arc::new(HistoryBus { count: 3 })).await;
+    let svc = service(HistoryBus::whole(3)).await;
     let events: Vec<_> = svc
         .replay(admin(replay_from_epoch()))
         .await
@@ -435,11 +445,33 @@ async fn test_replay_small_window_is_whole() {
     assert!(events.iter().all(Result::is_ok));
 }
 
+/// A replay whose history read ends before its window does not end as
+/// complete: after the events it did read, it ends UNAVAILABLE.
+/// Bug prevented: a history read that failed midway ended the replay like a
+/// whole window, so a client took a partial history for all of it.
+#[tokio::test]
+async fn test_a_replay_read_short_is_not_complete() {
+    let svc = service(Arc::new(HistoryBus {
+        count: 3,
+        cut: true,
+    }))
+    .await;
+    let mut stream = svc
+        .replay(admin(replay_from_epoch()))
+        .await
+        .unwrap()
+        .into_inner();
+    let (events, end) = drain(&mut stream).await;
+    assert_eq!(events, 3);
+    let end = end.expect("a status, not a complete window");
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+}
+
 /// A timestamp the protobuf cannot mean, or a window ending before it
 /// starts, is refused; `from` used to become "now" when unreadable.
 #[tokio::test]
 async fn test_replay_invalid_window_is_refused() {
-    let svc = service(Arc::new(HistoryBus { count: 1 })).await;
+    let svc = service(HistoryBus::whole(1)).await;
     let bad_from = ReplayRequest {
         from: Some(prost_types::Timestamp {
             seconds: 0,
@@ -792,128 +824,164 @@ async fn test_a_reader_that_falls_behind_sees_the_interruption() {
     );
 }
 
-/// What a stream holds for a reader that does not read is bounded in bytes,
-/// whatever the events' size: past the bound the stream ends with
-/// RESOURCE_EXHAUSTED instead of buffering more.
-/// Bug prevented: a bound counted in events only, so large events let one
-/// idle reader pin megabytes of the server's memory.
-#[tokio::test]
-async fn test_a_stream_holds_a_bounded_number_of_bytes() {
-    let bus = Arc::new(InProcessEventBus::new());
-    let svc = service(bus.clone()).await;
-    let mut stream = svc
-        .subscribe(admin(SubscribeRequest {
-            event_types: vec!["sid.user.*".to_string()],
-            filters: Default::default(),
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    let large = "x".repeat(64 * 1024);
-    let per_event = event_to_proto(
-        &Event::new("test", event_types::USER_CREATED).with_data(serde_json::json!(large)),
-    )
+/// The bytes `stream` holds now, from the bus to its reader.
+fn held(stream: &EventStream) -> usize {
+    stream
+        .budget
+        .as_ref()
+        .expect("a stream of the service")
+        .held()
+}
+
+/// A subscription of [`ADMIN`] to user events.
+async fn admin_stream(svc: &Fixture) -> EventStream {
+    svc.subscribe(admin(SubscribeRequest {
+        event_types: vec!["sid.user.*".to_string()],
+        filters: Default::default(),
+    }))
+    .await
     .unwrap()
-    .encoded_len();
-    for _ in 0..64 {
-        bus.publish(
-            Event::new("test", event_types::USER_CREATED).with_data(serde_json::json!(large)),
-        )
-        .await
-        .unwrap();
-        tokio::task::yield_now().await;
-    }
-    // Wait until the forwarder has taken all it will.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let (events, end) = drain(&mut stream).await;
-    assert!(
-        events * per_event <= MAX_STREAM_BYTES + per_event,
-        "{events} events of {per_event} bytes held"
-    );
-    let end = end.expect("the stream ends with a status");
-    assert_eq!(end.code(), tonic::Code::ResourceExhausted, "{end:?}");
+    .into_inner()
 }
 
-/// The size a stream counts before encoding an event is exactly the size
-/// of its encoding, for events without data, with small and with large data.
-/// Bug prevented: a size estimate that differed from the encoding, letting
-/// the byte bound admit more than it accounts for.
-#[test]
-fn test_an_event_is_sized_as_it_encodes() {
-    for data in [
-        serde_json::Value::Null,
-        serde_json::json!({"profile_id": "p", "n": 1}),
-        serde_json::json!("y".repeat(300 * 1024)),
-    ] {
-        let plain = Event::new("test", event_types::USER_CREATED).with_data(data);
-        let full = plain
-            .clone()
-            .with_subject("subject")
-            .with_sequence(u64::MAX);
-        for event in [plain, full] {
-            assert_eq!(
-                encoded_size(&event).unwrap(),
-                event_to_proto(&event).unwrap().encoded_len()
-            );
+/// A series of events published before the stream's first event is even
+/// taken from the bus, and while its reader stays stopped, holds at most the
+/// stream's budget at every point, in the bus queue and in the stream
+/// together, whatever the events' size. Once the series exceeds it, the
+/// stream ends UNAVAILABLE after the events it held.
+/// Bug prevented: a budget counted only after the forwarder took an event,
+/// so a burst before it ran queued up to 1024 copies of any size in the bus.
+#[tokio::test(flavor = "current_thread")]
+async fn test_a_series_before_the_first_read_stays_within_the_budget() {
+    for (bytes, count) in [(1024, 2048), (64 * 1024, 64), (300 * 1024, 16)] {
+        let bus = Arc::new(InProcessEventBus::new());
+        let svc = service(bus.clone()).await;
+        let mut stream = admin_stream(&svc).await;
+        let mut peak = 0;
+        // No yield between publishes: the forwarder takes nothing meanwhile.
+        for _ in 0..count {
+            bus.publish(
+                Event::new("test", event_types::USER_CREATED)
+                    .with_data(serde_json::json!("x".repeat(bytes))),
+            )
+            .await
+            .unwrap();
+            peak = peak.max(held(&stream));
         }
+        assert!(peak > 0, "{bytes}-byte events were held");
+        assert!(
+            peak <= MAX_STREAM_BYTES,
+            "{peak} bytes held for {bytes}-byte events"
+        );
+        // The forwarder runs; the reader still reads nothing.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(held(&stream) <= MAX_STREAM_BYTES);
+        let (events, end) = drain(&mut stream).await;
+        assert!(events < count, "{bytes}-byte events: none was dropped");
+        let end = end.expect("a status, not a completed stream");
+        assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+        assert_eq!(held(&stream), 0, "every byte given back");
     }
 }
 
-/// Publish `count` events carrying `bytes` of data each to a reader that
-/// does not read, and the bytes its stream then holds (with the service, kept
-/// while the stream is read).
-async fn held_by_a_stopped_reader(bytes: usize, count: usize) -> (Fixture, EventStream, usize) {
+/// An event larger than the whole budget passes alone into an empty stream
+/// and reaches its reader whole; the next one, which does not fit beside
+/// it, ends the stream after it.
+/// Bug prevented: a budget that made an admissible large event impossible
+/// to receive at all.
+#[tokio::test]
+async fn test_an_event_larger_than_the_budget_passes_alone() {
     let bus = Arc::new(InProcessEventBus::new());
     let svc = service(bus.clone()).await;
-    let stream = svc
-        .subscribe(admin(SubscribeRequest {
-            event_types: vec!["sid.user.*".to_string()],
-            filters: Default::default(),
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    for _ in 0..count {
+    let mut stream = admin_stream(&svc).await;
+    let oversized = 2 * MAX_STREAM_BYTES;
+    for _ in 0..3 {
         bus.publish(
             Event::new("test", event_types::USER_CREATED)
-                .with_data(serde_json::json!("x".repeat(bytes))),
+                .with_data(serde_json::json!("x".repeat(oversized))),
         )
         .await
         .unwrap();
-        tokio::task::yield_now().await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let held = stream.held.load(Ordering::Acquire);
-    (svc, stream, held)
-}
-
-/// While its reader is stopped, a stream holds at most the bound, whatever
-/// the events' size; an event larger than the bound is held alone, only by
-/// a stream that held nothing else, and reaches the reader whole.
-/// Bug prevented: a peak measured by counting what a reader drains after it
-/// resumes, which says nothing about what the server held meanwhile.
-#[tokio::test]
-async fn test_a_stopped_reader_holds_at_most_the_bound() {
-    for (bytes, count) in [(1024, 2048), (64 * 1024, 64), (300 * 1024, 16)] {
-        let (_svc, _stream, held) = held_by_a_stopped_reader(bytes, count).await;
-        assert!(held > 0, "{bytes}-byte events were held");
-        assert!(
-            held <= MAX_STREAM_BYTES,
-            "{held} bytes held for {bytes}-byte events"
-        );
-    }
-
-    let oversized = 2 * MAX_STREAM_BYTES;
-    let (_svc, mut stream, held) = held_by_a_stopped_reader(oversized, 3).await;
     let first = stream.next().await.unwrap().expect("delivered whole");
     assert_eq!(first.data.len(), oversized + 2);
-    assert_eq!(held, first.encoded_len(), "only the first was held");
     let end = stream
         .next()
         .await
         .unwrap()
-        .expect_err("the next did not fit");
-    assert_eq!(end.code(), tonic::Code::ResourceExhausted, "{end:?}");
+        .expect_err("the next did not fit beside it");
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+}
+
+/// A server stopping while a stream's buffer is full and its reader reads
+/// nothing lets go of the subscription and the stream's slot at once: no
+/// later event is taken for it, the caller's stream count drops, and the
+/// reader, when it reads, is told UNAVAILABLE before any buffered event.
+/// Bug prevented: a stopping stream waited for room in its own full buffer
+/// to report the stop, holding its subscription and slot until the reader
+/// read or left.
+#[tokio::test]
+async fn test_a_stopping_server_lets_go_of_a_full_stream() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone()).await;
+    let mut stream = admin_stream(&svc).await;
+    for _ in 0..(STREAM_BUFFER + 32) {
+        bus.publish(Event::new("test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let before = held(&stream);
+    assert!(before > 0);
+
+    svc.stopper.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while svc.per_caller.get(&*ADMIN).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the stream's slot is let go without its reader");
+    // The subscription is gone: what is published now is charged to nobody.
+    bus.publish(Event::new("test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+    assert!(held(&stream) <= before, "a stopped stream took an event");
+
+    let first = stream.next().await.expect("the stream answers");
+    let end = first.expect_err("the stop, before any buffered event");
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert!(stream.next().await.is_none());
+}
+
+/// A replay stopped with its buffer full and its reader idle lets go of
+/// its slot, and its reader sees UNAVAILABLE, never the end of a window.
+/// Bug prevented: an unfinished replay that ended like a complete window.
+#[tokio::test]
+async fn test_a_stopping_server_ends_a_full_replay_unfinished() {
+    let svc = service(HistoryBus::whole(MAX_REPLAY_EVENTS)).await;
+    let mut stream = svc
+        .replay(admin(replay_from_epoch()))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    svc.stopper.stop();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while svc.per_caller.get(&*ADMIN).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the replay's slot is let go without its reader");
+    let end = stream
+        .next()
+        .await
+        .expect("the replay answers")
+        .expect_err("the stop, not an event or a complete window");
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]

@@ -617,10 +617,13 @@ async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
     let bus: Arc<dyn sid_plugin::event_bus::EventBus> =
         Arc::new(sid_plugin::event_bus::InProcessEventBus::new());
     let mut published = bus
-        .subscribe(sid_core::models::event::EventFilter {
-            event_types: vec![event_types::NOTIFY_DLQ.to_string()],
-            attributes: Default::default(),
-        })
+        .subscribe(
+            sid_core::models::event::EventFilter {
+                event_types: vec![event_types::NOTIFY_DLQ.to_string()],
+                attributes: Default::default(),
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 

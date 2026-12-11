@@ -18,6 +18,140 @@ use tokio::sync::mpsc;
 /// subscriber is dropped as lagging (in-process).
 pub const SUBSCRIPTION_CAPACITY: usize = 1024;
 
+/// Bytes an event counts against a [`SubscriptionBudget`]: the length of its
+/// JSON form, the form NATS carries it in. Counted without building it.
+pub fn event_size(event: &Event) -> usize {
+    struct Counted(usize);
+    impl std::io::Write for Counted {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counted = Counted(0);
+    // An `Event` (strings, a timestamp and a JSON value) always serializes.
+    serde_json::to_writer(&mut counted, event).expect("an event serializes");
+    counted.0
+}
+
+/// The bytes one observer's events may occupy on their way to it: in the
+/// subscription's queue, in the observer's own buffers, until it takes
+/// each. One budget covers the whole path, so moving an event along it
+/// never waits for room the event itself holds. An event larger than the
+/// whole budget is still admitted alone, into an empty budget.
+#[derive(Debug, Clone)]
+pub struct SubscriptionBudget(std::sync::Arc<BudgetState>);
+
+#[derive(Debug)]
+struct BudgetState {
+    held: std::sync::atomic::AtomicUsize,
+    limit: usize,
+    freed: tokio::sync::Notify,
+}
+
+impl SubscriptionBudget {
+    /// A budget of `limit` bytes.
+    pub fn new(limit: usize) -> Self {
+        Self(std::sync::Arc::new(BudgetState {
+            held: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+            freed: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// Charge `size` bytes if they fit, or if nothing is held.
+    pub fn try_charge(&self, size: usize) -> Option<Charge> {
+        use std::sync::atomic::Ordering;
+        let state = &self.0;
+        state
+            .held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                let fits = held
+                    .checked_add(size)
+                    .is_some_and(|total| total <= state.limit);
+                (held == 0 || fits).then(|| held + size)
+            })
+            .ok()
+            .map(|_| Charge {
+                budget: self.clone(),
+                size,
+            })
+    }
+
+    /// Charge `size` bytes, waiting until they fit (see [`Self::try_charge`]).
+    pub async fn charge(&self, size: usize) -> Charge {
+        loop {
+            let freed = self.0.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the attempt: a release between the attempt
+            // and the wait is not missed.
+            freed.as_mut().enable();
+            if let Some(charge) = self.try_charge(size) {
+                return charge;
+            }
+            freed.await;
+        }
+    }
+
+    /// The bytes now held.
+    pub fn held(&self) -> usize {
+        self.0.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Bytes of a [`SubscriptionBudget`] one event holds, released when the
+/// event is dropped wherever along the path that happens.
+#[derive(Debug)]
+pub struct Charge {
+    budget: SubscriptionBudget,
+    size: usize,
+}
+
+impl Charge {
+    /// The bytes charged.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let state = &self.budget.0;
+        state
+            .held
+            .fetch_sub(self.size, std::sync::atomic::Ordering::AcqRel);
+        state.freed.notify_waiters();
+    }
+}
+
+/// An event on its way to one observer, holding its share of the
+/// observer's [`SubscriptionBudget`] until it is dropped.
+#[derive(Debug)]
+pub struct Observed {
+    pub event: Event,
+    pub charge: Charge,
+}
+
+/// A replay's events, and whether its window was read whole: `complete`
+/// resolves `Ok` only after the last event of the window was sent; an error
+/// means the history read ended early.
+#[derive(Debug)]
+pub struct Replayed {
+    pub events: mpsc::Receiver<Observed>,
+    pub complete: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl std::ops::Deref for Observed {
+    type Target = Event;
+
+    fn deref(&self) -> &Event {
+        &self.event
+    }
+}
+
 /// Errors from event bus operations.
 #[derive(Debug, Error)]
 pub enum EventBusError {
@@ -198,11 +332,24 @@ pub trait EventBus: Send + Sync {
     }
 
     /// Subscribe to events matching the filter. The receiver holds at most
-    /// [`SUBSCRIPTION_CAPACITY`] undelivered events.
-    async fn subscribe(&self, filter: EventFilter) -> EventBusResult<mpsc::Receiver<Event>>;
+    /// [`SUBSCRIPTION_CAPACITY`] undelivered events, each charged to
+    /// `budget` before it is buffered (sized by [`event_size`], before a
+    /// copy or a decoding exists). An event the budget cannot take ends the
+    /// subscription where the producer cannot wait (in-process), or holds
+    /// the producer back where history keeps it (NATS).
+    async fn subscribe(
+        &self,
+        filter: EventFilter,
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<mpsc::Receiver<Observed>>;
 
     /// Replay historical events from `from` (inclusive) to `to` (exclusive,
-    /// or now if None), filtered by event type patterns in `filter`.
+    /// or now if None), filtered by event type patterns in `filter`, each
+    /// charged to `budget` before it is buffered; reading the history waits
+    /// for room, so a window larger than the budget is read in parts. The
+    /// receiver ends once the window is complete; a history read that fails
+    /// first sends nothing more and drops `complete` unsent, so the replay
+    /// is never taken for whole.
     ///
     /// A bus without history refuses with [`EventBusError::ReplayUnsupported`]
     /// rather than answering an empty history.
@@ -211,8 +358,9 @@ pub trait EventBus: Send + Sync {
         from: jiff::Timestamp,
         to: Option<jiff::Timestamp>,
         filter: EventFilter,
-    ) -> EventBusResult<mpsc::Receiver<Event>> {
-        let _ = (from, to, filter);
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<Replayed> {
+        let _ = (from, to, filter, budget);
         Err(EventBusError::ReplayUnsupported)
     }
 
@@ -237,10 +385,19 @@ pub trait EventBus: Send + Sync {
 /// In-process event bus for single-binary CE deployments and testing.
 ///
 /// Events are dispatched synchronously to all matching subscribers. A
-/// subscriber whose buffer is full is dropped (its receiver ends) instead of
-/// slowing every publisher; it can subscribe again. No durability, no replay.
+/// subscriber whose buffer or budget is full is dropped (its receiver ends)
+/// instead of slowing every publisher; it can subscribe again. No
+/// durability, no replay.
 pub struct InProcessEventBus {
-    subscribers: std::sync::Mutex<Vec<(EventFilter, mpsc::Sender<Event>)>>,
+    subscribers: std::sync::Mutex<Vec<Subscriber>>,
+}
+
+/// One in-process subscription: what it takes, where it goes, what it may
+/// hold.
+struct Subscriber {
+    filter: EventFilter,
+    sender: mpsc::Sender<Observed>,
+    budget: SubscriptionBudget,
 }
 
 impl InProcessEventBus {
@@ -264,28 +421,50 @@ impl EventBus for InProcessEventBus {
             .subscribers
             .lock()
             .map_err(|_| EventBusError::Other("subscriber list poisoned".into()))?;
-        subs.retain(|(filter, sender)| {
-            if !filter.matches(&event) {
-                return !sender.is_closed();
+        // Sized once, before any subscriber's copy exists.
+        let mut size = None;
+        subs.retain(|sub| {
+            if !sub.filter.matches(&event) {
+                return !sub.sender.is_closed();
             }
-            match sender.try_send(event.clone()) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => {
+            // Room in the queue first, then in the budget, then the copy:
+            // a subscriber that cannot take the event costs no copy of it.
+            let Ok(slot) = sub.sender.try_reserve() else {
+                if !sub.sender.is_closed() {
                     tracing::warn!("in-process event subscriber lagging; dropped");
-                    false
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            }
+                return false;
+            };
+            let Some(charge) = sub
+                .budget
+                .try_charge(*size.get_or_insert_with(|| event_size(&event)))
+            else {
+                tracing::warn!("in-process event subscriber over its byte budget; dropped");
+                return false;
+            };
+            slot.send(Observed {
+                event: event.clone(),
+                charge,
+            });
+            true
         });
         Ok(())
     }
 
-    async fn subscribe(&self, filter: EventFilter) -> EventBusResult<mpsc::Receiver<Event>> {
-        let (tx, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
+    async fn subscribe(
+        &self,
+        filter: EventFilter,
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<mpsc::Receiver<Observed>> {
+        let (sender, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
         self.subscribers
             .lock()
             .map_err(|_| EventBusError::Other("subscriber list poisoned".into()))?
-            .push((filter, tx));
+            .push(Subscriber {
+                filter,
+                sender,
+                budget,
+            });
         Ok(rx)
     }
 

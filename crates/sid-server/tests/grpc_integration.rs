@@ -6752,12 +6752,15 @@ async fn test_password_reset_event_carries_no_secret() {
     account_with_email(&svc, email, sid_core::models::ProfileType::Personal).await;
     let mut events = svc
         .event_bus
-        .subscribe(sid_core::models::event::EventFilter {
-            event_types: vec![
-                sid_core::models::event::event_types::PASSWORD_RESET_REQUESTED.to_string(),
-            ],
-            attributes: Default::default(),
-        })
+        .subscribe(
+            sid_core::models::event::EventFilter {
+                event_types: vec![
+                    sid_core::models::event::event_types::PASSWORD_RESET_REQUESTED.to_string(),
+                ],
+                attributes: Default::default(),
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11342,10 +11345,13 @@ async fn test_event_user_created_on_create_profile() {
     let svc = TestServices::new(MockStorage::new());
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::USER_CREATED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::USER_CREATED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11395,10 +11401,13 @@ async fn test_event_profile_claim_changed_on_update() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::PROFILE_CLAIM_CHANGED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::PROFILE_CLAIM_CHANGED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11440,10 +11449,13 @@ async fn test_event_user_deleted_on_delete_profile() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::USER_DELETED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::USER_DELETED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11524,10 +11536,13 @@ async fn test_event_user_deactivated_on_admin_suspend() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::USER_DEACTIVATED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::USER_DEACTIVATED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11566,10 +11581,13 @@ async fn test_event_user_unlocked_on_admin_reactivate() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::USER_UNLOCKED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::USER_UNLOCKED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11615,10 +11633,13 @@ async fn test_event_session_revoked_on_revoke() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::SESSION_REVOKED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::SESSION_REVOKED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11671,10 +11692,13 @@ async fn test_event_session_revoked_on_admin_revoke_all() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::SESSION_REVOKED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::SESSION_REVOKED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11750,10 +11774,13 @@ async fn test_event_mfa_disabled_on_credential_delete() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::MFA_DISABLED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::MFA_DISABLED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11801,10 +11828,13 @@ async fn test_event_consent_granted_on_update_claim() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::CONSENT_GRANTED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::CONSENT_GRANTED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -11849,10 +11879,13 @@ async fn test_event_consent_revoked_on_disconnect_site() {
 
     let mut rx = svc
         .event_bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::CONSENT_REVOKED.to_string()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::CONSENT_REVOKED.to_string()],
+                ..Default::default()
+            },
+            common::budget(),
+        )
         .await
         .unwrap();
 
@@ -13111,7 +13144,11 @@ async fn test_add_principal_no_event_when_sole_claimant() {
         event_types: vec![sid_core::models::event::event_types::PRINCIPAL_CONTESTED.to_string()],
         ..Default::default()
     };
-    let mut rx = svc.event_bus.subscribe(filter).await.unwrap();
+    let mut rx = svc
+        .event_bus
+        .subscribe(filter, common::budget())
+        .await
+        .unwrap();
 
     // Add email to profile A — only one binding, not contested.
     let req = admin_request(
@@ -13150,7 +13187,11 @@ async fn test_add_principal_emits_contested_event_for_existing_holders() {
         event_types: vec![sid_core::models::event::event_types::PRINCIPAL_CONTESTED.to_string()],
         ..Default::default()
     };
-    let mut rx = svc.event_bus.subscribe(filter).await.unwrap();
+    let mut rx = svc
+        .event_bus
+        .subscribe(filter, common::budget())
+        .await
+        .unwrap();
 
     // Profile A binds the email first — sole claimant, no event.
     svc.identity
@@ -13197,6 +13238,7 @@ async fn test_add_principal_emits_contested_event_for_existing_holders() {
     // Event subject should be profile A (the existing holder being notified).
     let subject = event
         .subject
+        .as_deref()
         .expect("PRINCIPAL_CONTESTED must have a subject");
     assert!(
         subject.contains(&profile_a.id.to_string()),
@@ -13238,7 +13280,11 @@ async fn test_add_principal_notifies_all_existing_holders_when_third_profile_joi
         event_types: vec![sid_core::models::event::event_types::PRINCIPAL_CONTESTED.to_string()],
         ..Default::default()
     };
-    let mut rx = svc.event_bus.subscribe(filter).await.unwrap();
+    let mut rx = svc
+        .event_bus
+        .subscribe(filter, common::budget())
+        .await
+        .unwrap();
 
     // Profile A binds first — sole claimant, no event.
     svc.identity

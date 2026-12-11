@@ -7,7 +7,6 @@
 //! stream serves administrators only.
 
 use dashmap::DashMap;
-use prost::Message;
 use sid_authn::caller::{Caller, TokenKind, TokenSource};
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
@@ -20,11 +19,10 @@ use sid_infra::grpc_error::refuse::{
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus, OrStatus};
 use sid_plugin::StorageBackend;
-use sid_plugin::event_bus::{EventBus, EventBusError};
+use sid_plugin::event_bus::{Charge, EventBus, EventBusError, Observed, SubscriptionBudget};
 use sid_proto::sid::v1::events::event_stream_service_server::EventStreamService;
 use sid_proto::sid::v1::events::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -33,12 +31,12 @@ use tracing::{info, instrument};
 /// Events buffered per stream before the forwarder waits for the client.
 const STREAM_BUFFER: usize = 256;
 
-/// Encoded bytes of events the stream's own buffer holds for its reader; a
-/// reader that falls further behind loses the stream, told so. One event
-/// larger than this still goes to a reader whose buffer is empty, so the
-/// buffer holds at most this plus one event. Before it, the bus queue holds
-/// up to `SUBSCRIPTION_CAPACITY` events of the subscription, counted in
-/// events, and the event being encoded.
+/// The byte budget of one stream's events (their JSON size), from the bus
+/// subscription through the stream's buffer until the reader takes each:
+/// a reader that falls further behind loses an in-process subscription,
+/// told so, and holds a NATS one back. One event larger than this still
+/// passes alone. It bounds what queues for a slow reader, not every byte
+/// a stream's processing touches (the event being decoded or encoded).
 const MAX_STREAM_BYTES: usize = 1024 * 1024;
 
 /// Open streams this instance serves at once, across all callers.
@@ -255,70 +253,34 @@ fn event_to_proto(event: &Event) -> Result<CloudEvent, serde_json::Error> {
     })
 }
 
-/// Bytes a serializer writes, counted without keeping them.
-struct Counted(usize);
-
-impl std::io::Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+/// How a stream ends, decided by its forwarder and read by its reader: a
+/// status that preempts the events still buffered (the stream's authority
+/// ended, the server stops), or one that follows them (the subscription or
+/// the replay ended short). Neither: the stream completed.
+#[derive(Debug, Default)]
+struct Ends {
+    preempting: std::sync::OnceLock<Status>,
+    following: std::sync::OnceLock<Status>,
 }
 
-/// The encoded length of a length-delimited proto3 field numbered `tag`
-/// holding `len` bytes; an empty string or `bytes` field is not encoded.
-fn delimited_len(tag: u32, len: usize) -> usize {
-    use prost::encoding::{encoded_len_varint, key_len};
-    if len == 0 {
-        0
-    } else {
-        key_len(tag) + encoded_len_varint(len as u64) + len
-    }
-}
-
-/// The encoded size of `event` as [`event_to_proto`] would produce it,
-/// computed from the event in place: nothing of it is copied or serialized
-/// into memory. Field numbers are those of `CloudEvent` in
-/// `sid/v1/events/event_stream.proto`.
-fn encoded_size(event: &Event) -> Result<usize, serde_json::Error> {
-    use prost::encoding::{encoded_len_varint, key_len};
-    let data = if event.data.is_null() {
-        0
-    } else {
-        let mut counted = Counted(0);
-        serde_json::to_writer(&mut counted, &event.data)?;
-        counted.0
-    };
-    // `time` is always set, so its message field is encoded even when empty.
-    let time = sid_proto::time::to_proto(event.time).encoded_len();
-    let sequence = if event.sequence == 0 {
-        0
-    } else {
-        key_len(9) + encoded_len_varint(event.sequence)
-    };
-    Ok(delimited_len(1, event.id.len())
-        + delimited_len(2, event.source.len())
-        + delimited_len(3, event.specversion.len())
-        + delimited_len(4, event.event_type.len())
-        + delimited_len(5, event.subject.as_deref().map_or(0, str::len))
-        + key_len(6)
-        + encoded_len_varint(time as u64)
-        + time
-        + delimited_len(7, event.datacontenttype.len())
-        + delimited_len(8, data)
-        + sequence)
-}
-
-/// A stream's events on their way to its reader: what it holds is counted in
-/// encoded bytes until the reader takes each event.
+/// A stream's events on their way to its reader. Each holds its share of
+/// the stream's byte budget until the reader takes it.
 #[derive(Debug)]
 pub struct EventStream {
-    inner: ReceiverStream<Result<CloudEvent, Status>>,
-    held: Arc<AtomicUsize>,
+    inner: ReceiverStream<(CloudEvent, Charge)>,
+    ends: Arc<Ends>,
+    done: bool,
+    /// The stream's byte budget, which tests watch.
+    #[cfg(test)]
+    budget: Option<SubscriptionBudget>,
+}
+
+#[cfg(test)]
+impl EventStream {
+    fn watching(mut self, budget: SubscriptionBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
 }
 
 impl tokio_stream::Stream for EventStream {
@@ -328,139 +290,153 @@ impl tokio_stream::Stream for EventStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let polled = std::pin::Pin::new(&mut self.inner).poll_next(cx);
-        if let std::task::Poll::Ready(Some(Ok(event))) = &polled {
-            self.held.fetch_sub(event.encoded_len(), Ordering::AcqRel);
+        use std::task::Poll;
+        if self.done {
+            return Poll::Ready(None);
         }
-        polled
+        // Set before the forwarder lets go of the channel, so a reader woken
+        // by that sees it before any event still buffered.
+        if let Some(status) = self.ends.preempting.get().cloned() {
+            self.done = true;
+            return Poll::Ready(Some(Err(status)));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            // The event's bytes go back to the budget as the reader takes it.
+            Poll::Ready(Some((event, _charge))) => Poll::Ready(Some(Ok(event))),
+            Poll::Ready(None) => {
+                self.done = true;
+                let ends = &self.ends;
+                let end = ends.preempting.get().or(ends.following.get()).cloned();
+                Poll::Ready(end.map(Err))
+            }
+        }
     }
 }
 
-/// RESOURCE_EXHAUSTED: the reader fell further behind than the stream holds
-/// for it; it subscribes again (and replays what it missed where history
-/// is kept).
-fn reader_behind() -> Status {
-    ApiError::new(
-        ErrorReason::QuotaExceeded,
-        "the reader fell behind what the event stream holds; subscribe again",
-    )
-    .with_quota_violation(
-        "event_stream_bytes",
-        format!("at most {MAX_STREAM_BYTES} bytes held per stream"),
-    )
-    .with_metadata("limit", MAX_STREAM_BYTES.to_string())
-    .into()
+/// The status a stream ends with when its server stops: its client opens
+/// it again on a running server.
+fn server_stopping() -> Status {
+    dependency_unavailable("this server", "it is stopping")
 }
 
-/// Forward bus events into a gRPC stream bounded in events and bytes until
-/// the client disconnects, an event cannot be encoded, or `limit` events
-/// were sent. A live subscription never ends as complete: the bus ending it
-/// (a subscriber that fell behind is dropped), the reader falling behind or
-/// the server stopping ends it with a status.
+/// Forward a bus subscription (or replay) into a gRPC stream until the
+/// client leaves, the subscription ends, or `limit` events were sent. The
+/// events' bytes are charged once, by the bus, to the budget the stream and
+/// the subscription share; moving an event here never waits for room it
+/// holds itself. Only a replay the bus reports `complete` ends as complete;
+/// every other end carries a status, and an end that withdraws the stream's
+/// authority (its session, credential or role) or the server stopping
+/// preempts what is still buffered: the subscription and the stream's slot
+/// are let go at once, whether or not the client reads.
 fn forward(
-    mut event_rx: mpsc::Receiver<Event>,
+    mut events: mpsc::Receiver<Observed>,
+    complete: Option<tokio::sync::oneshot::Receiver<()>>,
     slot: StreamSlot,
     limit: Option<usize>,
     stopped: sid_serve::Stopped,
 ) -> EventStream {
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
-    let held = Arc::new(AtomicUsize::new(0));
-    let holding = held.clone();
+    let ends = Arc::new(Ends::default());
+    let ending = ends.clone();
     tokio::spawn(async move {
+        // Written once: the loop breaks after each write.
+        let preempt = |status: Status| {
+            ending.preempting.set(status).expect("a stream ends once");
+        };
+        let follow = |status: Status| {
+            ending.following.set(status).expect("a stream ends once");
+        };
+        let mut complete = complete;
         let mut sent = 0usize;
         let stop = stopped.wait();
         tokio::pin!(stop);
         loop {
-            // A client that leaves frees its stream at once, not on the next event.
-            let event = tokio::select! {
-                // The stream ends within the server's drain, told so: its
-                // client opens it again on a running server.
+            let observed = tokio::select! {
+                biased;
                 () = &mut stop => {
-                    let stopping = dependency_unavailable("this server", "it is stopping");
-                    if tx.send(Err(stopping)).await.is_err() {
-                        info!("event stream client left before the stop was reported");
-                    }
+                    preempt(server_stopping());
                     break;
                 }
-                event = event_rx.recv() => match event {
-                    Some(event) => event,
+                // A client that leaves frees its stream at once, not on the
+                // next event.
+                () = tx.closed() => break,
+                observed = events.recv() => match observed {
+                    Some(observed) => observed,
                     None => {
-                        // A replay's history is complete; a subscription was
-                        // cut short by the bus.
-                        if limit.is_none() {
-                            let cut = dependency_unavailable("event bus", "the subscription ended");
-                            if tx.send(Err(cut)).await.is_err() {
-                                info!("event stream client left before its interruption was reported");
-                            }
+                        // The bus sends `complete` before it lets go of the
+                        // events, so it has settled by now.
+                        let whole = match complete.take() {
+                            Some(complete) => complete.await.is_ok(),
+                            None => false,
+                        };
+                        if !whole {
+                            follow(match limit {
+                                None => dependency_unavailable("event bus", "the subscription ended"),
+                                Some(_) => dependency_unavailable(
+                                    "event history",
+                                    "the history read ended before the window",
+                                ),
+                            });
                         }
                         break;
                     }
                 },
-                () = tx.closed() => break,
             };
             if limit.is_some_and(|max| sent >= max) {
                 // The client is told the window was cut short, never shown
                 // a partial history as complete.
-                let cut: Status = ApiError::new(
-                    ErrorReason::QuotaExceeded,
-                    "the replay window holds more events than one replay delivers; narrow it with `to`",
-                )
-                .with_quota_violation(
-                    "replay_events",
-                    format!("at most {MAX_REPLAY_EVENTS} events per replay"),
-                )
-                .with_metadata("limit", MAX_REPLAY_EVENTS.to_string())
-                .into();
-                if tx.send(Err(cut)).await.is_err() {
-                    info!("replay client left before the window was cut");
-                }
+                follow(
+                    ApiError::new(
+                        ErrorReason::QuotaExceeded,
+                        "the replay window holds more events than one replay delivers; narrow it with `to`",
+                    )
+                    .with_quota_violation(
+                        "replay_events",
+                        format!("at most {MAX_REPLAY_EVENTS} events per replay"),
+                    )
+                    .with_metadata("limit", MAX_REPLAY_EVENTS.to_string())
+                    .into(),
+                );
                 break;
             }
             // The admission of the stream is no grant beyond its session: a
             // revocation known here withholds this event and every later one.
             if let Err(refused) = slot.admits().await {
-                if tx.send(Err(refused)).await.is_err() {
-                    info!("event stream client left before its session's end was reported");
-                }
+                preempt(refused);
                 break;
             }
-            // Sized before it is encoded: an event the bound refuses is never
-            // serialized into the stream's memory.
-            let encoded = encoded_size(&event).and_then(|size| {
-                // One event larger than the bound still goes to a reader that
-                // holds nothing; otherwise the bound ends the stream.
-                let holding_now = holding.load(Ordering::Acquire);
-                if holding_now > 0 && holding_now + size > MAX_STREAM_BYTES {
-                    return Ok(None);
-                }
-                event_to_proto(&event).map(|item| Some((item, size)))
-            });
-            let (item, size) = match encoded {
-                Ok(Some(admitted)) => admitted,
-                Ok(None) => {
-                    if tx.send(Err(reader_behind())).await.is_err() {
-                        info!("event stream client left before falling behind was reported");
-                    }
-                    break;
-                }
+            let Observed { event, charge } = observed;
+            let item = match event_to_proto(&event) {
+                Ok(item) => item,
                 Err(e) => {
-                    if tx.send(Err(internal("encode event", e))).await.is_err() {
-                        info!("event stream client left before the encoding failure was reported");
-                    }
+                    follow(internal("encode event", e));
                     break;
                 }
             };
-            debug_assert_eq!(item.encoded_len(), size);
-            holding.fetch_add(size, Ordering::AcqRel);
-            if tx.send(Ok(item)).await.is_err() {
-                break;
-            }
+            drop(event);
+            let permit = tokio::select! {
+                biased;
+                () = &mut stop => {
+                    preempt(server_stopping());
+                    break;
+                }
+                permit = tx.reserve() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
+            };
+            permit.send((item, charge));
             sent += 1;
         }
+        tracing::debug!(sent, "event stream forwarder ended");
     });
     EventStream {
         inner: ReceiverStream::new(rx),
-        held,
+        ends,
+        done: false,
+        #[cfg(test)]
+        budget: None,
     }
 }
 
@@ -489,18 +465,17 @@ impl EventStreamService for EventStreamServiceImpl {
 
         info!("New event stream subscription: {:?}", filter.event_types);
 
-        let event_rx = self
+        let budget = SubscriptionBudget::new(MAX_STREAM_BYTES);
+        let events = self
             .event_bus
-            .subscribe(filter)
+            .subscribe(filter, budget.clone())
             .await
             .map_err(|e| dependency_unavailable("event bus", e))?;
 
-        Ok(Response::new(forward(
-            event_rx,
-            slot,
-            None,
-            self.stopped.clone(),
-        )))
+        let stream = forward(events, None, slot, None, self.stopped.clone());
+        #[cfg(test)]
+        let stream = stream.watching(budget);
+        Ok(Response::new(stream))
     }
 
     type ReplayStream = EventStream;
@@ -531,9 +506,10 @@ impl EventStreamService for EventStreamServiceImpl {
             "Replay request"
         );
 
-        let event_rx = self
+        let budget = SubscriptionBudget::new(MAX_STREAM_BYTES);
+        let replayed = self
             .event_bus
-            .replay(from, to, filter)
+            .replay(from, to, filter, budget.clone())
             .await
             .map_err(|e| match e {
                 // A deployment without a persistent event bus keeps no history.
@@ -544,12 +520,16 @@ impl EventStreamService for EventStreamServiceImpl {
                 other => dependency_unavailable("event bus", other),
             })?;
 
-        Ok(Response::new(forward(
-            event_rx,
+        let stream = forward(
+            replayed.events,
+            Some(replayed.complete),
             slot,
             Some(MAX_REPLAY_EVENTS),
             self.stopped.clone(),
-        )))
+        );
+        #[cfg(test)]
+        let stream = stream.watching(budget);
+        Ok(Response::new(stream))
     }
 }
 

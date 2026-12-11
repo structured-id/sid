@@ -15,8 +15,8 @@ use sid_core::models::event::{
     Event, EventFamily, EventFilter, EventRoute, WorkRecipient, event_route,
 };
 use sid_plugin::event_bus::{
-    Delivery, DurableConsumer, EventBus, EventBusError, EventBusResult, Hold,
-    SUBSCRIPTION_CAPACITY, Settlement,
+    Delivery, DurableConsumer, EventBus, EventBusError, EventBusResult, Hold, Observed, Replayed,
+    SUBSCRIPTION_CAPACITY, Settlement, SubscriptionBudget,
 };
 use tokio::sync::mpsc;
 
@@ -281,7 +281,11 @@ impl EventBus for NatsEventBus {
             .await
     }
 
-    async fn subscribe(&self, filter: EventFilter) -> EventBusResult<mpsc::Receiver<Event>> {
+    async fn subscribe(
+        &self,
+        filter: EventFilter,
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<mpsc::Receiver<Observed>> {
         let subjects = self
             .topology
             .history_filters(&filter.event_types)
@@ -292,7 +296,7 @@ impl EventBus for NatsEventBus {
             .read_history(subjects, jetstream::consumer::DeliverPolicy::New)
             .await?;
         let (tx, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
-        tokio::spawn(forward_history(messages, tx, None));
+        tokio::spawn(forward_history(messages, tx, budget, None, None));
         Ok(rx)
     }
 
@@ -442,7 +446,8 @@ impl EventBus for NatsEventBus {
         from: jiff::Timestamp,
         to: Option<jiff::Timestamp>,
         filter: EventFilter,
-    ) -> EventBusResult<mpsc::Receiver<Event>> {
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<Replayed> {
         let subjects = self
             .topology
             .history_filters(&filter.event_types)
@@ -457,9 +462,10 @@ impl EventBus for NatsEventBus {
                 jetstream::consumer::DeliverPolicy::ByStartTime { start_time },
             )
             .await?;
-        let (tx, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
-        tokio::spawn(forward_history(messages, tx, to));
-        Ok(rx)
+        let (tx, events) = mpsc::channel(SUBSCRIPTION_CAPACITY);
+        let (done, complete) = tokio::sync::oneshot::channel();
+        tokio::spawn(forward_history(messages, tx, budget, to, Some(done)));
+        Ok(Replayed { events, complete })
     }
 
     async fn health_check(&self) -> EventBusResult<()> {
@@ -474,12 +480,16 @@ impl EventBus for NatsEventBus {
 }
 
 /// Forward history `messages` into `tx` until the stream ends or fails, the
-/// reader goes away, or an event at or after `cutoff` arrives. While `tx` is
-/// full nothing more is read, which is what holds the server back.
+/// reader goes away, or an event at or after `cutoff` arrives; only that
+/// last case completes the window (`complete` is sent). Each message waits
+/// for room in `tx` and in `budget` (its JSON length) before it is decoded:
+/// while there is none nothing more is read, which holds the server back.
 async fn forward_history(
     mut messages: jetstream::consumer::pull::Ordered,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<Observed>,
+    budget: SubscriptionBudget,
     cutoff: Option<jiff::Timestamp>,
+    complete: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     use futures::StreamExt;
     while let Some(read) = messages.next().await {
@@ -487,18 +497,25 @@ async fn forward_history(
             Ok(msg) => msg,
             Err(e) => {
                 tracing::warn!("history read ended: {e}");
-                break;
+                return;
             }
         };
+        let Ok(slot) = tx.reserve().await else {
+            return;
+        };
+        let charge = budget.charge(msg.payload.len()).await;
         match serde_json::from_slice::<Event>(&msg.payload) {
-            Ok(event) if cutoff.is_some_and(|cutoff| event.time >= cutoff) => break,
+            Ok(event) if cutoff.is_some_and(|cutoff| event.time >= cutoff) => {
+                if let Some(complete) = complete
+                    && complete.send(()).is_err()
+                {
+                    tracing::debug!("replay reader left before its window completed");
+                }
+                return;
+            }
             Ok(event) => match event.validate() {
                 Err(e) => tracing::warn!("invalid CloudEvents envelope, skipping: {e}"),
-                Ok(()) => {
-                    if tx.send(event).await.is_err() {
-                        break;
-                    }
-                }
+                Ok(()) => slot.send(Observed { event, charge }),
             },
             Err(e) => tracing::warn!("failed to deserialize NATS event: {e}"),
         }
