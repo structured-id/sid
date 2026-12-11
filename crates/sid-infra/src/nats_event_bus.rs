@@ -236,6 +236,7 @@ impl NatsEventBus {
         // Counted when the reader opened, so it also counts anything of its
         // subjects published since `state`: none means the window is empty.
         let empty = consumer.cached_info().num_pending == 0;
+        let before_from = consumer.cached_info().delivered.stream_sequence;
         let messages = consumer
             .messages()
             .await
@@ -245,10 +246,9 @@ impl NatsEventBus {
             Window {
                 empty,
                 end: state.last_sequence,
-                // Nothing of the window has been read: a loss is any position
-                // the stream gave up since it opened (an empty stream reports
-                // its first position as 0, read up to 0).
-                read_up_to: state.first_sequence.saturating_sub(1),
+                // Nothing of the window has been read: a loss is a position
+                // of it the stream gave up, not history before `from`.
+                read_up_to: window_start(state.first_sequence, before_from),
                 read_published: None,
                 checked: None,
                 stream,
@@ -277,6 +277,15 @@ async fn open_ordered(
         })
         .await
         .map_err(|e| EventBusError::SubscribeFailed(format!("create consumer: {e}")))
+}
+
+/// The last position before a replay's window, which no expiry of the
+/// window can precede: the later of the position before `from` (as the
+/// replay's consumer reports it on opening, `before_from`) and the
+/// position before the stream's first kept message then (`first_kept`; an
+/// empty stream reports 0).
+fn window_start(first_kept: u64, before_from: u64) -> u64 {
+    first_kept.saturating_sub(1).max(before_from)
 }
 
 /// The positions `stream` holds now.
@@ -601,9 +610,17 @@ impl Window {
         at.elapsed() < margin
     }
 
-    /// Whether the stream gave up a position of the window not yet read;
-    /// an answer that finds nothing lost is remembered for
-    /// [`Self::surely_kept`].
+    /// Whether the window can no longer be established whole: the stream
+    /// gave up a position after the last one read for it. An answer that
+    /// finds none is remembered for [`Self::surely_kept`].
+    ///
+    /// The stream keeps no record of what it gave up, its subjects included.
+    /// Positions given up after the last one read may have been other
+    /// subjects only, the window intact; that is then not known, so the
+    /// replay is interrupted, not declared to have lost an event. Since the
+    /// history gives up messages oldest first, this happens once the last
+    /// message read for the window has itself expired; history before
+    /// `from` is outside the window (see [`window_start`]).
     async fn lost(&mut self) -> bool {
         let at = tokio::time::Instant::now();
         match stream_state(&self.stream).await {
@@ -651,7 +668,9 @@ async fn forward_history(
             (Some(read), _) => read,
             (None, Some(window)) => {
                 if window.lost().await {
-                    tracing::warn!("replay window lost messages to the history's limits");
+                    tracing::warn!(
+                        "the history gave up positions of the replay window; it cannot be read whole"
+                    );
                     return;
                 }
                 continue;
@@ -680,7 +699,9 @@ async fn forward_history(
                 // After the window: it is whole only if nothing of it was
                 // lost; never handed out in a lost message's place.
                 if open.lost().await {
-                    tracing::warn!("replay window lost messages to the history's limits");
+                    tracing::warn!(
+                        "the history gave up positions of the replay window; it cannot be read whole"
+                    );
                     return;
                 }
                 if let Some(whole) = window.take() {
@@ -692,7 +713,9 @@ async fn forward_history(
             // the window the stream gave up: moving past them is safe only
             // once it is known they were not given up.
             if position > open.read_up_to + 1 && !open.surely_kept() && open.lost().await {
-                tracing::warn!("replay window lost messages to the history's limits");
+                tracing::warn!(
+                    "the history gave up positions of the replay window; it cannot be read whole"
+                );
                 return;
             }
             open.read_up_to = position;
@@ -729,7 +752,9 @@ async fn forward_history(
             // Nothing follows on a quiet history: whole unless the stream
             // gave up positions of it before they were read.
             if whole.lost().await {
-                tracing::warn!("replay window lost messages to the history's limits");
+                tracing::warn!(
+                    "the history gave up positions of the replay window; it cannot be read whole"
+                );
                 return;
             }
             whole.complete();

@@ -1019,6 +1019,109 @@ async fn test_a_replay_that_loses_the_older_part_of_its_window_is_interrupted() 
     drop_topology(&t).await;
 }
 
+/// A consumer opened from a start time reports, before it delivers
+/// anything, the stream position just before the first message at or after
+/// that time: the position a replay's window begins after. Its first
+/// delivery is that message.
+/// Bug prevented: a window bounded from the stream's first position, so
+/// that history before `from` expiring read as a loss of the window.
+#[tokio::test]
+async fn test_a_consumer_from_a_time_starts_after_the_history_before_it() {
+    let t = topology();
+    let bus = owner(&t).await;
+    for _ in 0..5 {
+        bus.publish(Event::new("sid-test", event_types::SESSION_CREATED))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let from = jiff::Timestamp::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+
+    let js = jetstream().await;
+    let stream = js.get_stream(t.history_stream()).await.unwrap();
+    let start_time = time::OffsetDateTime::from_unix_timestamp_nanos(from.as_nanosecond()).unwrap();
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::OrderedConfig {
+            filter_subjects: t.history_filters(&[]).unwrap(),
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::ByStartTime {
+                start_time,
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let before = consumer.cached_info().delivered.stream_sequence;
+    let mut messages = consumer.messages().await.unwrap();
+    let first = futures::StreamExt::next(&mut messages)
+        .await
+        .unwrap()
+        .unwrap();
+    let position = first.info().unwrap().stream_sequence;
+    assert_eq!(before, 5, "the history before `from`");
+    assert_eq!(position, before + 1, "the first message at or after `from`");
+    drop_topology(&t).await;
+}
+
+/// Events before a replay's `from`, and events of other types, expiring
+/// while its window is read are no loss of the window: it completes.
+/// Bug prevented: any position the stream gave up after the replay opened
+/// counted as a lost window message, so history outside the window ended
+/// the replay as interrupted.
+#[tokio::test]
+async fn test_history_outside_the_window_expiring_is_no_loss() {
+    use futures::future::join_all;
+    let mut t = topology();
+    t.history_max_age = Duration::from_secs(3);
+    let bus = owner(&t).await;
+    // Before `from`: expires while the window is read.
+    join_all((0..200).map(|_| bus.publish(Event::new("sid-test", event_types::SESSION_CREATED))))
+        .await
+        .into_iter()
+        .for_each(|r| r.unwrap());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let from = jiff::Timestamp::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..3 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let replayed = bus
+        .replay(
+            from,
+            None,
+            EventFilter {
+                event_types: vec![event_types::USER_CREATED.to_string()],
+                ..Default::default()
+            },
+            SubscriptionBudget::new(1),
+        )
+        .await
+        .unwrap();
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    // Held back until what came before `from` expired; the window is
+    // younger and kept.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut read = 0;
+    while tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .expect("the replay ends")
+        .is_some()
+    {
+        read += 1;
+    }
+    assert_eq!(read, 3);
+    tokio::time::timeout(Duration::from_secs(1), complete)
+        .await
+        .unwrap()
+        .expect("expiry outside the window is no loss");
+    drop_topology(&t).await;
+}
+
 /// A replay of one event type opens and completes while the same history is
 /// written with another type without pause: the other type's publications
 /// neither keep its window from opening nor enter it.
