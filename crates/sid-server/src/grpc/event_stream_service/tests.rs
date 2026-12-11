@@ -1,4 +1,5 @@
 use super::*;
+use prost::Message;
 use sid_authn::jwt::JwtService;
 use sid_core::models::event::event_types;
 use sid_core::models::{Profile, Session};
@@ -442,7 +443,7 @@ async fn test_a_revoked_session_receives_no_later_event() {
         .unwrap()
         .into_inner();
     async fn next(
-        stream: &mut ReceiverStream<Result<CloudEvent, Status>>,
+        stream: &mut EventStream,
     ) -> Result<Option<Result<CloudEvent, Status>>, tokio::time::error::Elapsed> {
         tokio::time::timeout(std::time::Duration::from_secs(1), stream.next()).await
     }
@@ -476,6 +477,102 @@ async fn test_a_revoked_session_receives_no_later_event() {
         .await
         .expect_err("a revoked session replays");
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
+}
+
+/// The last item of `stream` once it ends, every earlier one being an
+/// event; with how many events came before it.
+async fn drain(stream: &mut EventStream) -> (usize, Option<Status>) {
+    let mut events = 0;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream ends")
+        {
+            Some(Ok(_)) => events += 1,
+            Some(Err(status)) => return (events, Some(status)),
+            None => return (events, None),
+        }
+    }
+}
+
+/// A reader that does not keep up loses its subscription, and the stream
+/// says so: it ends with a refusal after the events it could hold, never as
+/// a stream that simply completed.
+/// Bug prevented: a lagging subscriber dropped by the bus saw its stream end
+/// with OK, indistinguishable from a deliberate end, so events were lost
+/// silently.
+#[tokio::test]
+async fn test_a_reader_that_falls_behind_sees_the_interruption() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone());
+    let mut stream = svc
+        .subscribe(admin(SubscribeRequest {
+            event_types: vec!["sid.user.*".to_string()],
+            filters: Default::default(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let published = sid_plugin::event_bus::SUBSCRIPTION_CAPACITY + STREAM_BUFFER + 64;
+    for _ in 0..published {
+        bus.publish(Event::new("test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+        // Let the forwarder move what it can, as a running server would.
+        tokio::task::yield_now().await;
+    }
+    let (events, end) = drain(&mut stream).await;
+    assert!(events < published, "nothing was lost: {events}");
+    let end = end.expect("the stream ends with a status, not as complete");
+    assert!(
+        matches!(
+            end.code(),
+            tonic::Code::Unavailable | tonic::Code::ResourceExhausted
+        ),
+        "{end:?}"
+    );
+}
+
+/// What a stream holds for a reader that does not read is bounded in bytes,
+/// whatever the events' size: past the bound the stream ends with
+/// RESOURCE_EXHAUSTED instead of buffering more.
+/// Bug prevented: a bound counted in events only, so large events let one
+/// idle reader pin megabytes of the server's memory.
+#[tokio::test]
+async fn test_a_stream_holds_a_bounded_number_of_bytes() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone());
+    let mut stream = svc
+        .subscribe(admin(SubscribeRequest {
+            event_types: vec!["sid.user.*".to_string()],
+            filters: Default::default(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let large = "x".repeat(64 * 1024);
+    let per_event = event_to_proto(
+        &Event::new("test", event_types::USER_CREATED).with_data(serde_json::json!(large)),
+    )
+    .unwrap()
+    .encoded_len();
+    for _ in 0..64 {
+        bus.publish(
+            Event::new("test", event_types::USER_CREATED).with_data(serde_json::json!(large)),
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+    }
+    // Wait until the forwarder has taken all it will.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (events, end) = drain(&mut stream).await;
+    assert!(
+        events * per_event <= MAX_STREAM_BYTES + per_event,
+        "{events} events of {per_event} bytes held"
+    );
+    let end = end.expect("the stream ends with a status");
+    assert_eq!(end.code(), tonic::Code::ResourceExhausted, "{end:?}");
 }
 
 #[tokio::test]

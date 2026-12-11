@@ -7,6 +7,7 @@
 //! stream serves administrators only.
 
 use dashmap::DashMap;
+use prost::Message;
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::ProfileId;
@@ -20,6 +21,7 @@ use sid_plugin::event_bus::{EventBus, EventBusError};
 use sid_proto::sid::v1::events::event_stream_service_server::EventStreamService;
 use sid_proto::sid::v1::events::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -27,6 +29,10 @@ use tracing::{info, instrument};
 
 /// Events buffered per stream before the forwarder waits for the client.
 const STREAM_BUFFER: usize = 256;
+
+/// Encoded bytes of events one stream holds for its reader at most; a reader
+/// that falls further behind loses the stream, told so.
+const MAX_STREAM_BYTES: usize = 1024 * 1024;
 
 /// Open streams this instance serves at once, across all callers.
 const MAX_STREAMS: usize = 64;
@@ -161,14 +167,58 @@ fn event_to_proto(event: &Event) -> Result<CloudEvent, serde_json::Error> {
     })
 }
 
-/// Forward bus events into a bounded gRPC stream until the client
-/// disconnects, an event cannot be encoded, or `limit` events were sent.
+/// A stream's events on their way to its reader: what it holds is counted in
+/// encoded bytes until the reader takes each event.
+#[derive(Debug)]
+pub struct EventStream {
+    inner: ReceiverStream<Result<CloudEvent, Status>>,
+    held: Arc<AtomicUsize>,
+}
+
+impl tokio_stream::Stream for EventStream {
+    type Item = Result<CloudEvent, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        if let std::task::Poll::Ready(Some(Ok(event))) = &polled {
+            self.held.fetch_sub(event.encoded_len(), Ordering::AcqRel);
+        }
+        polled
+    }
+}
+
+/// RESOURCE_EXHAUSTED: the reader fell further behind than the stream holds
+/// for it; it subscribes again (and replays what it missed where history
+/// is kept).
+fn reader_behind() -> Status {
+    ApiError::new(
+        ErrorReason::QuotaExceeded,
+        "the reader fell behind what the event stream holds; subscribe again",
+    )
+    .with_quota_violation(
+        "event_stream_bytes",
+        format!("at most {MAX_STREAM_BYTES} bytes held per stream"),
+    )
+    .with_metadata("limit", MAX_STREAM_BYTES.to_string())
+    .into()
+}
+
+/// Forward bus events into a gRPC stream bounded in events and bytes until
+/// the client disconnects, an event cannot be encoded, or `limit` events
+/// were sent. A live subscription never ends as complete: the bus ending it
+/// (a subscriber that fell behind is dropped) or the reader falling behind
+/// ends it with a status.
 fn forward(
     mut event_rx: mpsc::Receiver<Event>,
     slot: StreamSlot,
     limit: Option<usize>,
-) -> ReceiverStream<Result<CloudEvent, Status>> {
+) -> EventStream {
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+    let held = Arc::new(AtomicUsize::new(0));
+    let holding = held.clone();
     tokio::spawn(async move {
         let mut sent = 0usize;
         loop {
@@ -176,7 +226,17 @@ fn forward(
             let event = tokio::select! {
                 event = event_rx.recv() => match event {
                     Some(event) => event,
-                    None => break,
+                    None => {
+                        // A replay's history is complete; a subscription was
+                        // cut short by the bus.
+                        if limit.is_none() {
+                            let cut = dependency_unavailable("event bus", "the subscription ended");
+                            if tx.send(Err(cut)).await.is_err() {
+                                info!("event stream client left before its interruption was reported");
+                            }
+                        }
+                        break;
+                    }
                 },
                 () = tx.closed() => break,
             };
@@ -206,15 +266,36 @@ fn forward(
                 }
                 break;
             }
-            let item = event_to_proto(&event).map_err(|e| internal("encode event", e));
-            let failed = item.is_err();
-            if tx.send(item).await.is_err() || failed {
+            let item = match event_to_proto(&event) {
+                Ok(item) => item,
+                Err(e) => {
+                    if tx.send(Err(internal("encode event", e))).await.is_err() {
+                        info!("event stream client left before the encoding failure was reported");
+                    }
+                    break;
+                }
+            };
+            // One event larger than the bound still goes to a reader that
+            // holds nothing; otherwise the bound ends the stream.
+            let size = item.encoded_len();
+            let holding_now = holding.load(Ordering::Acquire);
+            if holding_now > 0 && holding_now + size > MAX_STREAM_BYTES {
+                if tx.send(Err(reader_behind())).await.is_err() {
+                    info!("event stream client left before falling behind was reported");
+                }
+                break;
+            }
+            holding.fetch_add(size, Ordering::AcqRel);
+            if tx.send(Ok(item)).await.is_err() {
                 break;
             }
             sent += 1;
         }
     });
-    ReceiverStream::new(rx)
+    EventStream {
+        inner: ReceiverStream::new(rx),
+        held,
+    }
 }
 
 /// A request timestamp as a UTC time, or `InvalidArgument` naming the field.
@@ -225,7 +306,7 @@ fn timestamp(field: &'static str, ts: prost_types::Timestamp) -> Result<jiff::Ti
 
 #[tonic::async_trait]
 impl EventStreamService for EventStreamServiceImpl {
-    type SubscribeStream = ReceiverStream<Result<CloudEvent, Status>>;
+    type SubscribeStream = EventStream;
 
     #[instrument(skip_all, fields(method = "subscribe"))]
     async fn subscribe(
@@ -251,7 +332,7 @@ impl EventStreamService for EventStreamServiceImpl {
         Ok(Response::new(forward(event_rx, slot, None)))
     }
 
-    type ReplayStream = ReceiverStream<Result<CloudEvent, Status>>;
+    type ReplayStream = EventStream;
 
     #[instrument(skip_all, fields(method = "replay"))]
     async fn replay(
