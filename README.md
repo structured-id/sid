@@ -35,7 +35,7 @@ client library; it does not embed anything. Two images are published:
 | Image | Storage |
 |---|---|
 | `ghcr.io/structured-id/sid:embedded` | SQLite on its own volume; nothing else to run |
-| `ghcr.io/structured-id/sid:latest` | Your PostgreSQL server |
+| `ghcr.io/structured-id/sid:latest` | Your PostgreSQL server, or a CoordiNode server |
 
 Both run as a separate process; `embedded` names the image that carries its
 own database, not a library.
@@ -90,12 +90,19 @@ another account and a request with no session are refused.
   console are shown can change without changing it.
 - **Data with SQLite.** The volume at `/var/lib/sid` holds the
   installation's database and its keys. Back them up together.
-- **Data with PostgreSQL.** The `latest` image takes `SID_DATABASE_URL` and
-  keeps the installation's keys on the same volume. A restore needs both a
-  backup of the database and those keys; neither restores the installation
-  alone ([sid-migrate](crates/sid-migrate/README.md) describes the archive
-  and the keys). The image does not fall back to SQLite when the database
-  cannot be reached.
+- **Data with PostgreSQL.** The `latest` image uses PostgreSQL unless told
+  otherwise: it takes `SID_DATABASE_URL` and keeps the installation's keys on
+  the same volume. A restore needs both a backup of the database and those
+  keys; neither restores the installation alone
+  ([sid-migrate](crates/sid-migrate/README.md) describes the archive and the
+  keys). The image does not fall back to SQLite when the database cannot be
+  reached.
+- **Data with CoordiNode.** The `latest` image keeps the installation's
+  records on a CoordiNode server when `SID_STORAGE_BACKEND=coordinode`, in the
+  namespace `SID_STORAGE_COORDINODE_NAMESPACE` names at
+  `SID_STORAGE_COORDINODE_ENDPOINT`. Create that namespace before the first
+  start: the installation uses it and never creates one. The keys stay on the
+  volume, as with PostgreSQL.
 - **Who may register.** Decide it before the address is public (console,
   enrollment settings).
 - **Where the console is.** The console's address is an installation setting
@@ -105,7 +112,10 @@ another account and a request with no session are refused.
 | Variable | Default in the images | Meaning |
 |---|---|---|
 | `SID_ISSUER` | none, required | The installation's issuer |
-| `SID_DATABASE_URL` | none, required by the `latest` image | PostgreSQL connection string |
+| `SID_STORAGE_BACKEND` | `postgresql` in the `latest` image | `postgresql` or `coordinode` |
+| `SID_DATABASE_URL` | none, required with PostgreSQL | PostgreSQL connection string |
+| `SID_STORAGE_COORDINODE_ENDPOINT` | none, required with CoordiNode | The CoordiNode server's gRPC address |
+| `SID_STORAGE_COORDINODE_NAMESPACE` | none, required with CoordiNode | The namespace the operator created for the installation |
 | `SID_DATABASE_MAX_CONNECTIONS` | `20` | Most connections one process opens to PostgreSQL; each replica opens its own |
 | `SID_BIND` | `0.0.0.0:8080` | HTTP address: sign-in, the account pages, the console, SCIM |
 | `SID_GRPC_BIND` | `0.0.0.0:50051` | gRPC address of the API |
