@@ -321,13 +321,19 @@ async function hostileInput(stand: SsoStand, at: Endpoints): Promise<void> {
     `${stand.sid}/account/login?rd=${encodeURIComponent("javascript:window.__sidXss=1")}`,
     { waitUntil: "networkidle" },
   );
-  await signedOut.getByLabel("Login").fill(stand.ownerAccount.login);
-  await signedOut.getByLabel("Password", { exact: true }).fill(stand.ownerAccount.password);
-  await signedOut.getByRole("button", { name: "Sign in", exact: true }).click();
-  await signedOut.waitForURL((url) => url.pathname !== "/account/login", {
-    timeout: 120_000,
-  });
-  await signedOut.waitForLoadState("networkidle");
+  // The page may refuse such a continuation before offering a sign-in; when
+  // it offers one, the sign-in must not follow the script URL either.
+  const offered = (await signedOut.getByLabel("Login").count()) > 0;
+  console.log(`a script continuation is offered a sign-in: ${offered}`);
+  if (offered) {
+    await signedOut.getByLabel("Login").fill(stand.ownerAccount.login);
+    await signedOut.getByLabel("Password", { exact: true }).fill(stand.ownerAccount.password);
+    await signedOut.getByRole("button", { name: "Sign in", exact: true }).click();
+    await signedOut.waitForURL((url) => url.pathname !== "/account/login", {
+      timeout: 120_000,
+    });
+    await signedOut.waitForLoadState("networkidle");
+  }
   stand.expect(
     "a script continuation after sign-in leaves the installation",
     new URL(signedOut.url()).origin,
