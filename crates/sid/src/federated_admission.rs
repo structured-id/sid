@@ -132,6 +132,9 @@ pub struct Resolved {
     /// session commits only while no settings write moved them on. None for
     /// the organization's own Profile, which the settings do not decide.
     pub admission: Option<ActorFence>,
+    /// The subject resolved one of the organization's own Profiles by its
+    /// confirmed assignment, not an admitted outside identity.
+    pub own_profile: bool,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -176,6 +179,7 @@ pub async fn resolve(
                     profile,
                     assignment,
                     admission: None,
+                    own_profile: true,
                 });
             }
         }
@@ -194,6 +198,7 @@ pub async fn resolve(
         profile: admitted.record.profile,
         assignment: admitted.record.assignment,
         admission: admitted.fence,
+        own_profile: false,
     })
 }
 

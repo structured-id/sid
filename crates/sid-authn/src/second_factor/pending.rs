@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
-    ActorFence, BrowserSecretHash, Credential, CredentialFence, OperationKey, RevocationReason,
-    Session, SessionEnd, SessionId,
+    ActorFence, BrowserSecretHash, Credential, CredentialFence, OperationKey,
+    PrincipalAssignmentFence, RevocationReason, Session, SessionEnd, SessionId, SignInProof,
 };
 use sid_keys::KeyManager;
 use sid_plugin::{CredentialStore, GrantStore, OperationResultStore};
@@ -61,33 +61,53 @@ pub enum PendingError {
     Store(#[from] sid_core::Error),
 }
 
-/// The credential a pending context's first factor proved: its id and the
-/// SHA-256 of the data it held then.
+/// What a pending context's first factor proved: a credential (its id and
+/// the SHA-256 of the data it held then), or the principal assignment a
+/// trusted issuer's evidence resolved the account by, with the continuation
+/// that admitted sign-in was returning to. Only this form is read: a
+/// context kept in another lives at most one sign-in's lifetime, and the
+/// sign-in it belongs to starts again.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct FirstFactorProof {
-    credential: uuid::Uuid,
-    digest: [u8; 32],
+enum FirstFactorProof {
+    Credential {
+        credential: uuid::Uuid,
+        digest: [u8; 32],
+    },
+    Assignment {
+        assignment: PrincipalAssignmentFence,
+        continuation: String,
+    },
 }
 
-impl FirstFactorProof {
-    fn of(fence: &CredentialFence) -> Self {
-        use sha2::Digest;
-        Self {
-            credential: fence.id.0,
-            digest: sha2::Sha256::digest(fence.data.expose()).into(),
+/// Whether `credential` is the one `(id, digest)` names, holding the same
+/// data.
+fn proves<O>((id, digest): (uuid::Uuid, [u8; 32]), credential: &Credential<O>) -> bool {
+    use sha2::Digest;
+    let held: [u8; 32] = sha2::Sha256::digest(credential.data.expose()).into();
+    credential.id.0 == id && held == digest
+}
+
+/// What a pending context's first factor proved, as its completion commits
+/// under it: the credential as it holds now, or the assignment, which the
+/// commit checks still holds.
+#[derive(Debug, Clone)]
+pub enum FirstFactorFence {
+    Credential(CredentialFence),
+    Assignment(PrincipalAssignmentFence),
+}
+
+impl FirstFactorFence {
+    /// The proof the completion's session commits under.
+    pub fn proof(&self) -> SignInProof<'_> {
+        match self {
+            Self::Credential(fence) => SignInProof::Credential(fence),
+            Self::Assignment(assignment) => SignInProof::Assignment(*assignment),
         }
     }
-
-    /// Whether `credential` is the one proved, holding the same data.
-    fn proves<O>(&self, credential: &Credential<O>) -> bool {
-        use sha2::Digest;
-        let digest: [u8; 32] = sha2::Sha256::digest(credential.data.expose()).into();
-        credential.id.0 == self.credential && digest == self.digest
-    }
 }
 
-/// The credential each pending context's first factor proved, keyed by the
-/// context: its completion commits only while that credential is unchanged.
+/// What each pending context's first factor proved, keyed by the context:
+/// its completion commits only while that proof still holds.
 pub struct FirstFactorProofs(ChallengeStore<Option<FirstFactorProof>>);
 
 impl FirstFactorProofs {
@@ -104,52 +124,96 @@ impl FirstFactorProofs {
         ))
     }
 
-    /// Keep what `pending`'s first factor proved for as long as the context
-    /// lives; `false` when it could not be kept, and the context must not be
-    /// delivered (a completion that finds none completes nothing).
+    /// Keep the credential `pending`'s first factor proved (none for a
+    /// first factor that proved no credential of the account) for as long as
+    /// the context lives; `false` when it could not be kept, and the context
+    /// must not be delivered (a completion that finds none completes
+    /// nothing).
     pub async fn keep<O>(
         &self,
         pending: &Session<O>,
         proved_by: Option<&CredentialFence>,
     ) -> Result<bool, PendingError> {
+        use sha2::Digest;
+        let proof = proved_by.map(|fence| FirstFactorProof::Credential {
+            credential: fence.id.0,
+            digest: sha2::Sha256::digest(fence.data.expose()).into(),
+        });
+        self.insert(pending, &proof).await
+    }
+
+    /// Keep `assignment`, which an admitted sign-in returning to
+    /// `continuation` resolved `pending`'s account by, as
+    /// [`Self::keep`] keeps a credential.
+    pub async fn keep_admitted<O>(
+        &self,
+        pending: &Session<O>,
+        assignment: PrincipalAssignmentFence,
+        continuation: &str,
+    ) -> Result<bool, PendingError> {
+        let proof = Some(FirstFactorProof::Assignment {
+            assignment,
+            continuation: continuation.to_owned(),
+        });
+        self.insert(pending, &proof).await
+    }
+
+    async fn insert<O>(
+        &self,
+        pending: &Session<O>,
+        proof: &Option<FirstFactorProof>,
+    ) -> Result<bool, PendingError> {
         Ok(self
             .0
-            .insert_until(
-                &pending.id.to_string(),
-                &proved_by.map(FirstFactorProof::of),
-                pending.expires_at,
-            )
+            .insert_until(&pending.id.to_string(), proof, pending.expires_at)
             .await?)
     }
 
-    /// The credential `pending`'s first factor proved, while it still holds
-    /// in `credentials`: it commits with what the context completes, as in a
-    /// sign-in that needs no second factor. One replaced or revoked since
+    /// The continuation `pending`'s admitted sign-in was returning to;
+    /// `None` for a context its own first factor started, or one ended.
+    pub async fn admitted_continuation<O>(
+        &self,
+        pending: &Session<O>,
+    ) -> Result<Option<String>, PendingError> {
+        Ok(match self.0.read(&pending.id.to_string()).await? {
+            Some(Some(FirstFactorProof::Assignment { continuation, .. })) => Some(continuation),
+            _ => None,
+        })
+    }
+
+    /// What `pending`'s first factor proved: the credential, while it still
+    /// holds in `credentials`, or the assignment, which the commit checks.
+    /// It commits with what the context completes, as in a sign-in that
+    /// needs no second factor. A credential replaced or revoked since
     /// completes nothing (`Fenced`), and a context whose proof is gone has
     /// ended.
     pub async fn fence<O: Copy + Send + Sync>(
         &self,
         credentials: &dyn CredentialStore<Owner = O>,
         pending: &Session<O>,
-    ) -> Result<Option<CredentialFence>, PendingError> {
+    ) -> Result<Option<FirstFactorFence>, PendingError> {
         let proof = self
             .0
             .read(&pending.id.to_string())
             .await?
             .ok_or(PendingError::SessionEnded)?;
-        let Some(proof) = proof else {
-            return Ok(None);
+        let (id, digest) = match proof {
+            None => return Ok(None),
+            Some(FirstFactorProof::Assignment { assignment, .. }) => {
+                return Ok(Some(FirstFactorFence::Assignment(assignment)));
+            }
+            Some(FirstFactorProof::Credential { credential, digest }) => (credential, digest),
         };
         let credential = credentials
             .get_credentials_by_profile(pending.profile_id, None)
             .await?
             .into_iter()
-            .find(|c| c.status.is_active() && proof.proves(c))
+            .find(|c| c.status.is_active() && proves((id, digest), c))
             .ok_or(PendingError::Fenced)?;
-        Ok(Some(CredentialFence {
+        Ok(Some(FirstFactorFence::Credential(CredentialFence {
             id: credential.id,
             data: credential.data,
-        }))
+        })))
     }
 }
 
@@ -236,7 +300,7 @@ pub struct Completion<'a, O> {
     pub session: Session<O>,
     pub client: CeremonyClient,
     pub native_key: Option<&'a str>,
-    pub proved_by: Option<CredentialFence>,
+    pub proved_by: Option<FirstFactorFence>,
     pub policy: Option<ActorFence>,
     pub spend: Option<FactorSpend>,
     pub retained: Option<RetainedCompletion>,
@@ -311,31 +375,95 @@ pub trait PendingSignInHost: Send + Sync {
     async fn record_completed(&self, owner: Self::Owner, ip_address: Option<std::net::IpAddr>);
 }
 
+/// The verified factor that completes a pending context: the methods it
+/// records (RFC 8176), one for a code, a passkey's key method with `pop`
+/// and, user-verified, `mfa`; and the level it reaches, at least the
+/// multi-factor level. A higher level (a user-verifying passkey reaches
+/// Elevated) holds as a step-up's time-bound elevation does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletingFactor<'a> {
+    pub methods: Vec<&'a str>,
+    pub level: AuthLevel,
+}
+
+impl<'a> From<&'a str> for CompletingFactor<'a> {
+    fn from(method: &'a str) -> Self {
+        Self {
+            methods: vec![method],
+            level: AuthLevel::Standard,
+        }
+    }
+}
+
+impl CompletingFactor<'_> {
+    /// `pending`'s authentication as this factor completes it.
+    pub fn completes<O: Clone>(&self, pending: &Session<O>) -> Session<O> {
+        let mut completed = pending.clone();
+        completed.assurance_level = completed.assurance_level.max(AuthLevel::Standard);
+        // A level above the multi-factor one holds for a step-up's window
+        // only; an elevation held already at a higher level is kept.
+        if self.level >= AuthLevel::Elevated {
+            let now = Timestamp::now();
+            let held = completed
+                .elevation
+                .filter(|e| e.until > now)
+                .map(|e| e.level);
+            if held.is_none_or(|held| self.level >= held) {
+                completed.elevation = Some(sid_core::models::session::Elevation {
+                    level: self.level,
+                    until: now
+                        + jiff::SignedDuration::from_mins(
+                            sid_core::models::session::ELEVATION_TTL_MINUTES,
+                        ),
+                });
+            }
+        }
+        for method in &self.methods {
+            if !completed.amr.iter().any(|m| m == method) {
+                completed.amr.push((*method).to_string());
+            }
+        }
+        completed
+    }
+
+    /// Whether `requirements` admit `pending` completed by this factor at
+    /// `now`, by the same decision as [`LoginRequirements::decide`].
+    pub fn meets<O: Clone>(
+        &self,
+        requirements: &LoginRequirements,
+        pending: &Session<O>,
+        now: Timestamp,
+    ) -> bool {
+        matches!(
+            requirements.decide(&self.completes(pending), now),
+            LoginDecision::Allow { .. }
+        )
+    }
+}
+
 /// The requirements in force now for `pending`'s account when `pending`
-/// completed by the second factor `method` would meet them; the step-up they
+/// completed by the second factor `factor` would meet them; the step-up they
 /// ask otherwise. A factor spent on the completion is checked here before it
 /// is spent.
 pub async fn second_factor_requirements<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
-    method: &str,
+    factor: &CompletingFactor<'_>,
 ) -> Result<LoginRequirements, H::Error> {
     let now = Timestamp::now();
     let requirements = host.requirements(pending.profile_id).await?;
-    if !requirements.met_with(pending, AuthLevel::Standard, method, now) {
-        let mut completed = pending.clone();
-        completed.assurance_level = completed.assurance_level.max(AuthLevel::Standard);
-        completed.amr.push(method.to_string());
+    if !factor.meets(&requirements, pending, now) {
+        let completed = factor.completes(pending);
         return Err(PendingError::StepUp(requirements.unmet(&completed, now)).into());
     }
     Ok(requirements)
 }
 
-/// The credential `pending`'s first factor proved, while it still holds.
+/// What `pending`'s first factor proved, while it still holds.
 pub async fn first_factor_fence<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
-) -> Result<Option<CredentialFence>, H::Error> {
+) -> Result<Option<FirstFactorFence>, H::Error> {
     Ok(host.proofs().fence(host.credentials(), pending).await?)
 }
 
@@ -369,7 +497,7 @@ fn sealing_context(issuer: &str, completed: &CompletedContext) -> Result<String,
     ))
 }
 
-/// Complete `pending` with the verified second factor `method` (RFC 8176):
+/// Complete `pending` with the verified second factor `factor` (RFC 8176):
 /// the requirements in force now are met by the completed authentication,
 /// the first factor's credential still holds, the pending context ends
 /// exactly once and the account gets its session with a new credential,
@@ -380,11 +508,12 @@ fn sealing_context(issuer: &str, completed: &CompletedContext) -> Result<String,
 pub async fn complete_second_factor<H: PendingSignInHost>(
     host: &H,
     pending: Session<H::Owner>,
-    method: &str,
+    factor: impl Into<CompletingFactor<'_>>,
     client: CeremonyClient,
     native_key: Option<&str>,
     spend: Option<FactorSpend>,
 ) -> Result<SignedIn, H::Error> {
+    let factor = factor.into();
     let owner = pending.profile_id;
     if !host.can_sign_in(owner).await? {
         return Err(PendingError::AuthenticationFailed.into());
@@ -396,7 +525,7 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     let mut spend = spend;
     let mut decided_again = false;
     loop {
-        let requirements = second_factor_requirements(host, &pending, method).await?;
+        let requirements = second_factor_requirements(host, &pending, &factor).await?;
         // The last attempt spends the factor itself; an earlier one a copy.
         let attempt_spend = if decided_again {
             spend.take()
@@ -406,7 +535,7 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
         match commit_completion(
             host,
             &pending,
-            method,
+            &factor,
             client,
             native_key,
             &requirements,
@@ -439,13 +568,13 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     }
 }
 
-/// Commit `pending` completed by `method` under `requirements` with `spend`;
+/// Commit `pending` completed by `factor` under `requirements` with `spend`;
 /// `None` when a fence stopped the commit.
 #[allow(clippy::too_many_arguments)]
 async fn commit_completion<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
-    method: &str,
+    factor: &CompletingFactor<'_>,
     client: CeremonyClient,
     native_key: Option<&str>,
     requirements: &LoginRequirements,
@@ -458,11 +587,10 @@ async fn commit_completion<H: PendingSignInHost>(
     let mut session = host.new_session(owner, pending.ip_address);
     session.device_id = pending.device_id;
     session.user_agent = pending.user_agent.clone();
-    session.assurance_level = pending.assurance_level.max(AuthLevel::Standard);
-    session.amr = pending.amr.clone();
-    if !session.amr.iter().any(|m| m == method) {
-        session.amr.push(method.to_string());
-    }
+    let completed_by = factor.completes(pending);
+    session.assurance_level = completed_by.assurance_level;
+    session.elevation = completed_by.elevation;
+    session.amr = completed_by.amr;
     // The authentication began with the first factor.
     session.authenticated_at = pending.authenticated_at;
     let retained = match completed {

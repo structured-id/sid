@@ -234,6 +234,7 @@ async fn a_browser_only_host_signs_browsers_in_without_a_token_signer() {
             CeremonyClient::Browser,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -668,7 +669,7 @@ async fn pending_context_keeps_first_factor_proof() {
         .expect("the pending context is stored");
     assert!(pending.awaits_second_factor());
     let kept = sign_in.first_factor_fence(&pending).await.unwrap().unwrap();
-    assert_eq!(kept.id, credential.id);
+    assert!(matches!(kept, FirstFactorFence::Credential(f) if f.id == credential.id));
     storage
         .replace_credential_data(
             credential.id,
