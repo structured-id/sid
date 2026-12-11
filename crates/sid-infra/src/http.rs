@@ -64,8 +64,17 @@ pub fn embedded_transcoder_with_sets(
         pool.decode_file_descriptor_set(*set)?;
     }
     // JSON text is YAML (YAML 1.2 §1.3), so the transcoder reads the
-    // configuration as it reads its own file.
-    Ok(ProxyServer::from_yaml_str(&serde_json::to_string(&config)?)?.with_descriptors(pool))
+    // configuration as it reads its own file. Message-bound routes take only
+    // JSON, whatever the configuration says: a cross-site HTML form sends its
+    // simple content types without a preflight (Fetch standard, CORS-
+    // safelisted request headers), and cookie-authenticated calls must not
+    // receive them. Raw HttpBody routes, the OAuth form endpoints among
+    // them, keep any body.
+    Ok(
+        ProxyServer::from_yaml_str(&serde_json::to_string(&config)?)?
+            .with_descriptors(pool)
+            .with_json_bodies_only(true),
+    )
 }
 
 /// Serve `proxy` on its listen address in front of `upstream`, the service's
