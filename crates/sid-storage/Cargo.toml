@@ -120,3 +120,6 @@ pasta_curves = { workspace = true }
 group = { workspace = true }
 # The restore scenario names another database on the configured server.
 url = { workspace = true }
+# A CoordiNode server's refusal, built as it arrives, for the commit decision.
+tonic = { workspace = true }
+tonic-types = { workspace = true }

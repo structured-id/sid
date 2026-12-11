@@ -2,7 +2,83 @@ use std::collections::BTreeMap;
 
 use coordinode_core::graph::types::Value;
 
-use super::{Outstanding, RETIRE_EVERY, from_wire, to_wire};
+use coordinode_client::{ClientError, OperationOutcome, OperationRef};
+
+use super::{Committed, Outstanding, RETIRE_EVERY, decide, from_wire, to_wire};
+
+fn operation() -> OperationRef {
+    OperationRef::from_bytes(&[3; 48]).expect("a 48-byte reference")
+}
+
+/// The server's refusal naming `reason` in its ErrorInfo.
+fn refused(reason: &str) -> ClientError {
+    use tonic_types::{ErrorDetails, StatusExt};
+    ClientError::from(tonic::Status::with_error_details(
+        tonic::Code::Unavailable,
+        "refused",
+        ErrorDetails::with_error_info(reason, "coordinode", std::collections::HashMap::new()),
+    ))
+}
+
+/// A commit whose answer the client lost and the operation resolved as
+/// committed is reported committed, from the resolution alone.
+/// Bug prevented: running a change again after a lost commit answer and
+/// applying it twice.
+#[test]
+fn a_lost_answer_resolved_committed_is_committed_once() {
+    let lost = ClientError::OutcomeUnknown {
+        operation: operation(),
+        cause: Box::new(ClientError::InvalidArgument("connection reset".into())),
+    };
+    let mut resolved = 0;
+    let decided = decide(&operation(), Err(lost), || {
+        resolved += 1;
+        Ok(OperationOutcome::Committed { commit_ts: 9 })
+    });
+    assert!(matches!(decided, Ok(Committed::Yes)));
+    assert_eq!(resolved, 1);
+}
+
+/// A lost answer whose operation the resolution excluded runs again: it is
+/// proven never to apply.
+#[test]
+fn a_lost_answer_resolved_aborted_runs_again() {
+    let lost = ClientError::OutcomeUnknown {
+        operation: operation(),
+        cause: Box::new(ClientError::InvalidArgument("timeout".into())),
+    };
+    let decided = decide(&operation(), Err(lost), || Ok(OperationOutcome::Aborted));
+    assert!(matches!(decided, Ok(Committed::Contended)));
+}
+
+/// The server answering that the transaction's outcome is unknown is
+/// resolved through the operation as a lost answer is.
+/// Bug prevented: such an answer reported as a storage failure, after which
+/// the caller's retry, under a new operation, applies a committed change a
+/// second time.
+#[test]
+fn a_server_reported_unknown_outcome_is_resolved() {
+    let mut resolved = 0;
+    let decided = decide(
+        &operation(),
+        Err(refused("TRANSACTION_OUTCOME_UNKNOWN")),
+        || {
+            resolved += 1;
+            Ok(OperationOutcome::Committed { commit_ts: 4 })
+        },
+    );
+    assert!(matches!(decided, Ok(Committed::Yes)), "{:?}", decided.err());
+    assert_eq!(resolved, 1);
+}
+
+/// A conflict refusal runs the change again without resolving anything.
+#[test]
+fn a_conflict_runs_again_unresolved() {
+    let decided = decide(&operation(), Err(refused("TRANSACTION_CONFLICT")), || {
+        panic!("a conflict is not resolved")
+    });
+    assert!(matches!(decided, Ok(Committed::Contended)));
+}
 
 /// Settle `count` numbers that were never open, as earlier commits.
 fn settle_round(outstanding: &mut Outstanding, count: u64, next: u64) -> Option<u64> {

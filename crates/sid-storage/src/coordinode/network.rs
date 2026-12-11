@@ -255,33 +255,15 @@ impl OpenTransaction<'_> {
             .take()
             .ok_or_else(|| SidError::Internal("transaction already ended".into()))?;
         let operation = self.server.allocate()?;
-        let answer = self.server.block_on(tx.commit(CommitOptions {
-            operation: Some(operation),
-            expect: Vec::new(),
-            overlap_wait,
-        }));
-        let committed = match answer {
-            Ok(_) => Ok(Committed::Yes),
-            Err(ClientError::OutcomeUnknown { .. }) => match self.server.resolve(&operation)? {
-                OperationOutcome::Committed { .. } => Ok(Committed::Yes),
-                // Excluded: it never applies, and the change runs again.
-                OperationOutcome::Aborted => Ok(Committed::Contended),
-                outcome => Err(SidError::Storage(format!(
-                    "CoordiNode operation {operation} resolved as {outcome:?}"
-                ))),
-            },
-            Err(ClientError::OperationSettled { outcome, .. }) => match outcome {
-                OperationOutcome::Committed { .. } => Ok(Committed::Yes),
-                outcome => Err(SidError::Storage(format!(
-                    "CoordiNode operation {operation} settled as {outcome:?}"
-                ))),
-            },
-            Err(e) => match refusal(e) {
-                Refusal::Contended => Ok(Committed::Contended),
-                Refusal::Unique { .. } => Ok(Committed::Unique),
-                Refusal::Failed(e) => Err(e),
-            },
-        };
+        let answer = self
+            .server
+            .block_on(tx.commit(CommitOptions {
+                operation: Some(operation),
+                expect: Vec::new(),
+                overlap_wait,
+            }))
+            .map(drop);
+        let committed = decide(&operation, answer, || self.server.resolve(&operation));
         self.server.settle(&operation);
         committed
     }
@@ -292,6 +274,44 @@ impl OpenTransaction<'_> {
             Some(tx) => self.server.block_on(tx.rollback()).map_err(client_error),
             None => Ok(()),
         }
+    }
+}
+
+/// What the commit of `operation` established from its `answer`. An answer
+/// whose outcome is unknown, whether the client lost it or the server
+/// reported it, is settled through `resolve` and never by running the change
+/// again: the commit may have applied, and a new run would apply it twice.
+fn decide(
+    operation: &OperationRef,
+    answer: Result<(), ClientError>,
+    resolve: impl FnOnce() -> SidResult<OperationOutcome>,
+) -> SidResult<Committed> {
+    let e = match answer {
+        Ok(()) => return Ok(Committed::Yes),
+        Err(e) => e,
+    };
+    if let ClientError::OperationSettled { outcome, .. } = &e {
+        return match outcome {
+            OperationOutcome::Committed { .. } => Ok(Committed::Yes),
+            outcome => Err(SidError::Storage(format!(
+                "CoordiNode operation {operation} settled as {outcome:?}"
+            ))),
+        };
+    }
+    if e.outcome_unknown() {
+        return match resolve()? {
+            OperationOutcome::Committed { .. } => Ok(Committed::Yes),
+            // Excluded: it never applies, and the change runs again.
+            OperationOutcome::Aborted => Ok(Committed::Contended),
+            outcome => Err(SidError::Storage(format!(
+                "CoordiNode operation {operation} resolved as {outcome:?}"
+            ))),
+        };
+    }
+    match refusal(e) {
+        Refusal::Contended => Ok(Committed::Contended),
+        Refusal::Unique { .. } => Ok(Committed::Unique),
+        Refusal::Failed(e) => Err(e),
     }
 }
 
