@@ -956,6 +956,69 @@ async fn test_a_replay_that_loses_part_of_its_window_is_interrupted() {
     }
 }
 
+/// A replay that loses only the older part of its window, then reads the
+/// rest of it through its end, is interrupted rather than completed: what
+/// survived is no whole window.
+/// Bug prevented: reading the surviving messages moved the replay past the
+/// lost positions, after which it took its window for whole.
+#[tokio::test]
+async fn test_a_replay_that_loses_the_older_part_of_its_window_is_interrupted() {
+    use futures::future::join_all;
+    let mut t = topology();
+    t.history_max_age = Duration::from_secs(3);
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    let publish = |count: usize| {
+        let bus = &bus;
+        async move {
+            for chunk in (0..count).collect::<Vec<_>>().chunks(200) {
+                join_all(
+                    chunk
+                        .iter()
+                        .map(|_| bus.publish(Event::new("sid-test", event_types::USER_CREATED))),
+                )
+                .await
+                .into_iter()
+                .for_each(|r| r.unwrap());
+            }
+        }
+    };
+    // Older: expires first, beyond what one pull takes.
+    publish(1_500).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Newer: still kept when the older part is gone.
+    publish(50).await;
+    let replayed = bus
+        .replay(
+            start,
+            None,
+            EventFilter::default(),
+            SubscriptionBudget::new(1),
+        )
+        .await
+        .unwrap();
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    // Held back past the older part's age, not the newer's.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut read = 0;
+    while tokio::time::timeout(Duration::from_secs(30), events.recv())
+        .await
+        .expect("the replay ends")
+        .is_some()
+    {
+        read += 1;
+    }
+    assert!(read < 1_550, "nothing expired");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), complete)
+            .await
+            .unwrap()
+            .is_err(),
+        "a window that lost its older part was reported complete"
+    );
+    drop_topology(&t).await;
+}
+
 /// A replay of one event type opens and completes while the same history is
 /// written with another type without pause: the other type's publications
 /// neither keep its window from opening nor enter it.

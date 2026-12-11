@@ -249,6 +249,8 @@ impl NatsEventBus {
                 // the stream gave up since it opened (an empty stream reports
                 // its first position as 0, read up to 0).
                 read_up_to: state.first_sequence.saturating_sub(1),
+                read_published: None,
+                max_age: self.topology.history_max_age,
                 stream,
                 cutoff,
                 done,
@@ -260,6 +262,10 @@ impl NatsEventBus {
 /// How long a replay waits for its window's next message before it asks
 /// the stream whether that message is still there.
 const WINDOW_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How far the NATS server's clock, which stamps a message's publication,
+/// may be taken to differ from this process's.
+const CLOCK_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// An ordered consumer of `stream` on `subjects` from `deliver`.
 async fn open_ordered(
@@ -559,8 +565,12 @@ struct Window {
     /// Nothing of its subjects was there to read when it opened.
     empty: bool,
     end: u64,
-    /// The last stream position read for the window.
+    /// The last stream position read for the window, and when it was
+    /// published (none yet read).
     read_up_to: u64,
+    read_published: Option<time::OffsetDateTime>,
+    /// The history's age limit, its only retention limit.
+    max_age: std::time::Duration,
     stream: jetstream::stream::Stream,
     cutoff: Option<jiff::Timestamp>,
     done: tokio::sync::oneshot::Sender<()>,
@@ -571,6 +581,19 @@ impl Window {
         if self.done.send(()).is_err() {
             tracing::debug!("replay reader left as its window completed");
         }
+    }
+
+    /// Whether no position after the last one read can have expired yet:
+    /// those were published no earlier than it, and it is still younger
+    /// than the age limit (less the allowance for the server's clock).
+    fn surely_kept(&self) -> bool {
+        let Some(published) = self.read_published else {
+            return false;
+        };
+        let Some(young) = self.max_age.checked_sub(CLOCK_ALLOWANCE) else {
+            return false;
+        };
+        time::OffsetDateTime::now_utc() < published + young
     }
 
     /// Whether the stream gave up a position of the window not yet read.
@@ -634,8 +657,8 @@ async fn forward_history(
         // The window's last message: nothing of its subjects follows it.
         let mut last = false;
         if let Some(open) = window.as_mut() {
-            let (position, pending) = match msg.info() {
-                Ok(info) => (info.stream_sequence, info.pending),
+            let (position, pending, published) = match msg.info() {
+                Ok(info) => (info.stream_sequence, info.pending, info.published),
                 Err(e) => {
                     tracing::warn!("history message without its position: {e}");
                     return;
@@ -653,7 +676,15 @@ async fn forward_history(
                 }
                 return;
             }
+            // Positions skipped here may be other subjects, or messages of
+            // the window the stream gave up: moving past them is safe only
+            // once it is known they were not given up.
+            if position > open.read_up_to + 1 && !open.surely_kept() && open.lost().await {
+                tracing::warn!("replay window lost messages to the history's limits");
+                return;
+            }
             open.read_up_to = position;
+            open.read_published = Some(published);
             last = pending == 0;
         }
         // `reserve` itself fails once the reader is gone.
