@@ -171,6 +171,57 @@ fn event_to_proto(event: &Event) -> Result<CloudEvent, serde_json::Error> {
     })
 }
 
+/// Bytes a serializer writes, counted without keeping them.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `CloudEvent.data` field number in `sid/v1/events/event_stream.proto`.
+const DATA_FIELD: u32 = 8;
+
+/// The encoded size of `event` as [`event_to_proto`] would produce it,
+/// computed before its data is serialized into memory.
+fn encoded_size(event: &Event) -> Result<usize, serde_json::Error> {
+    let data = if event.data.is_null() {
+        0
+    } else {
+        let mut counted = Counted(0);
+        serde_json::to_writer(&mut counted, &event.data)?;
+        counted.0
+    };
+    let envelope = CloudEvent {
+        id: event.id.clone(),
+        source: event.source.clone(),
+        spec_version: event.specversion.clone(),
+        r#type: event.event_type.clone(),
+        subject: event.subject.clone().unwrap_or_default(),
+        time: Some(sid_proto::time::to_proto(event.time)),
+        datacontenttype: event.datacontenttype.clone(),
+        data: Vec::new(),
+        sequence: event.sequence,
+    }
+    .encoded_len();
+    // An empty `bytes` field is not encoded; a present one adds its key,
+    // length prefix and content.
+    let field = if data == 0 {
+        0
+    } else {
+        prost::encoding::key_len(DATA_FIELD)
+            + prost::encoding::encoded_len_varint(data as u64)
+            + data
+    };
+    Ok(envelope + field)
+}
+
 /// A stream's events on their way to its reader: what it holds is counted in
 /// encoded bytes until the reader takes each event.
 #[derive(Debug)]
@@ -270,8 +321,25 @@ fn forward(
                 }
                 break;
             }
-            let item = match event_to_proto(&event) {
-                Ok(item) => item,
+            // Sized before it is encoded: an event the bound refuses is never
+            // serialized into the stream's memory.
+            let encoded = encoded_size(&event).and_then(|size| {
+                // One event larger than the bound still goes to a reader that
+                // holds nothing; otherwise the bound ends the stream.
+                let holding_now = holding.load(Ordering::Acquire);
+                if holding_now > 0 && holding_now + size > MAX_STREAM_BYTES {
+                    return Ok(None);
+                }
+                event_to_proto(&event).map(|item| Some((item, size)))
+            });
+            let (item, size) = match encoded {
+                Ok(Some(admitted)) => admitted,
+                Ok(None) => {
+                    if tx.send(Err(reader_behind())).await.is_err() {
+                        info!("event stream client left before falling behind was reported");
+                    }
+                    break;
+                }
                 Err(e) => {
                     if tx.send(Err(internal("encode event", e))).await.is_err() {
                         info!("event stream client left before the encoding failure was reported");
@@ -279,16 +347,7 @@ fn forward(
                     break;
                 }
             };
-            // One event larger than the bound still goes to a reader that
-            // holds nothing; otherwise the bound ends the stream.
-            let size = item.encoded_len();
-            let holding_now = holding.load(Ordering::Acquire);
-            if holding_now > 0 && holding_now + size > MAX_STREAM_BYTES {
-                if tx.send(Err(reader_behind())).await.is_err() {
-                    info!("event stream client left before falling behind was reported");
-                }
-                break;
-            }
+            debug_assert_eq!(item.encoded_len(), size);
             holding.fetch_add(size, Ordering::AcqRel);
             if tx.send(Ok(item)).await.is_err() {
                 break;

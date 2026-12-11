@@ -575,6 +575,83 @@ async fn test_a_stream_holds_a_bounded_number_of_bytes() {
     assert_eq!(end.code(), tonic::Code::ResourceExhausted, "{end:?}");
 }
 
+/// The size a stream counts before encoding an event is exactly the size
+/// of its encoding, for events without data, with small and with large data.
+/// Bug prevented: a size estimate that differed from the encoding, letting
+/// the byte bound admit more than it accounts for.
+#[test]
+fn test_an_event_is_sized_as_it_encodes() {
+    for data in [
+        serde_json::Value::Null,
+        serde_json::json!({"profile_id": "p", "n": 1}),
+        serde_json::json!("y".repeat(300 * 1024)),
+    ] {
+        let event = Event::new("test", event_types::USER_CREATED)
+            .with_subject("subject")
+            .with_data(data);
+        assert_eq!(
+            encoded_size(&event).unwrap(),
+            event_to_proto(&event).unwrap().encoded_len()
+        );
+    }
+}
+
+/// Publish `count` events carrying `bytes` of data each to a reader that
+/// does not read, and the bytes its stream then holds.
+async fn held_by_a_stopped_reader(bytes: usize, count: usize) -> (EventStream, usize) {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone());
+    let stream = svc
+        .subscribe(admin(SubscribeRequest {
+            event_types: vec!["sid.user.*".to_string()],
+            filters: Default::default(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    for _ in 0..count {
+        bus.publish(
+            Event::new("test", event_types::USER_CREATED)
+                .with_data(serde_json::json!("x".repeat(bytes))),
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let held = stream.held.load(Ordering::Acquire);
+    (stream, held)
+}
+
+/// While its reader is stopped, a stream holds at most the bound, whatever
+/// the events' size; an event larger than the bound is held alone, only by
+/// a stream that held nothing else, and reaches the reader whole.
+/// Bug prevented: a peak measured by counting what a reader drains after it
+/// resumes, which says nothing about what the server held meanwhile.
+#[tokio::test]
+async fn test_a_stopped_reader_holds_at_most_the_bound() {
+    for (bytes, count) in [(1024, 2048), (64 * 1024, 64), (300 * 1024, 16)] {
+        let (_stream, held) = held_by_a_stopped_reader(bytes, count).await;
+        assert!(held > 0, "{bytes}-byte events were held");
+        assert!(
+            held <= MAX_STREAM_BYTES,
+            "{held} bytes held for {bytes}-byte events"
+        );
+    }
+
+    let oversized = 2 * MAX_STREAM_BYTES;
+    let (mut stream, held) = held_by_a_stopped_reader(oversized, 3).await;
+    let first = stream.next().await.unwrap().expect("delivered whole");
+    assert_eq!(first.data.len(), oversized + 2);
+    assert_eq!(held, first.encoded_len(), "only the first was held");
+    let end = stream
+        .next()
+        .await
+        .unwrap()
+        .expect_err("the next did not fit");
+    assert_eq!(end.code(), tonic::Code::ResourceExhausted, "{end:?}");
+}
+
 #[tokio::test]
 async fn test_replay_requires_from_timestamp() {
     let svc = service(Arc::new(InProcessEventBus::new()));
