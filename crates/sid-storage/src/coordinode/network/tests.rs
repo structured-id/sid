@@ -399,6 +399,169 @@ async fn a_commit_whose_answer_is_lost_applies_once() {
     catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
+/// A provisioned namespace and SID's store on it through the network client.
+async fn network_store() -> (String, super::super::Store) {
+    let namespace = format!("sid_{}", uuid::Uuid::now_v7().simple());
+    catalog(format!("CREATE NAMESPACE {namespace}")).await;
+    let server = super::Server::connect(&format!("http://{}", test_server()), &namespace)
+        .await
+        .expect("SID's connection to the test server");
+    (
+        namespace,
+        super::super::Store::Network(std::sync::Arc::new(server)),
+    )
+}
+
+/// Run `query` in a transaction of its own on `store` and commit it.
+fn write(store: &super::super::Store, query: &str) {
+    super::super::in_transaction(store, None, |tx| {
+        tx.run(query, super::super::Params::default())?;
+        Ok(super::super::Decision::Commit(()))
+    })
+    .unwrap();
+}
+
+/// What a decision on probe 1 sees when, between its read and its hold of the
+/// node, another session `meanwhile` commits through its own connection;
+/// with how many runs it took.
+fn decide_on_probe(
+    store: &super::super::Store,
+    other: &super::super::Store,
+    meanwhile: &str,
+) -> (Option<String>, u32) {
+    use super::super::{Decision, Params, get_text, hold_first, in_transaction};
+    let attempts = std::cell::Cell::new(0);
+    let seen = in_transaction(store, None, |tx| {
+        attempts.set(attempts.get() + 1);
+        let rows = tx.run(
+            "MATCH (p:SidProbe) WHERE p.k = 1 RETURN p.v AS v, id(p) AS node",
+            Params::default(),
+        )?;
+        if rows.is_empty() {
+            return Ok(Decision::Abandon(None));
+        }
+        let v = get_text(&rows[0], "v")?;
+        if attempts.get() == 1 {
+            write(other, meanwhile);
+        }
+        if !hold_first(tx, &rows)? {
+            return Ok(Decision::Abandon(None));
+        }
+        Ok(Decision::Commit(Some(v)))
+    })
+    .unwrap();
+    (seen, attempts.get())
+}
+
+/// Over the network, a decision built on a node another session changed
+/// after the transaction's snapshot runs again on the current node; one
+/// built on a node another session deleted meanwhile applies nothing; and a
+/// change to another node does not disturb it. Bug prevented: a stale
+/// decision committed over a newer version of the node it read, or over a
+/// node that no longer exists. Needs CoordiNode's read-for-update in the
+/// network client; until then the hold is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale() {
+    let (namespace, store) = network_store().await;
+    let (_, other) = {
+        let server = super::Server::connect(&format!("http://{}", test_server()), &namespace)
+            .await
+            .expect("another session's connection");
+        (
+            (),
+            super::super::Store::Network(std::sync::Arc::new(server)),
+        )
+    };
+    let outcomes = tokio::task::spawn_blocking(move || {
+        write(&store, "CREATE (p:SidProbe {k: 1, v: 'old'})");
+        write(&store, "CREATE (p:SidProbe {k: 2, v: 'other'})");
+        let changed = decide_on_probe(
+            &store,
+            &other,
+            "MATCH (p:SidProbe) WHERE p.k = 1 SET p.v = 'new'",
+        );
+        let unrelated = decide_on_probe(
+            &store,
+            &other,
+            "MATCH (p:SidProbe) WHERE p.k = 2 SET p.v = 'elsewhere'",
+        );
+        let deleted = decide_on_probe(
+            &store,
+            &other,
+            "MATCH (p:SidProbe) WHERE p.k = 1 DETACH DELETE p",
+        );
+        (changed, unrelated, deleted)
+    })
+    .await
+    .unwrap();
+    let (changed, unrelated, deleted) = outcomes;
+    assert_eq!(changed, (Some("new".into()), 2), "changed meanwhile");
+    assert_eq!(unrelated, (Some("new".into()), 1), "another node changed");
+    assert_eq!(deleted.0, None, "deleted meanwhile: nothing decided");
+    catalog(format!("DROP NAMESPACE {namespace}")).await;
+}
+
+/// A document written through the network client, committed and read back
+/// by a new connection, is a document, while the same bytes written as a
+/// binary value come back binary: the two kinds never collapse into one.
+/// Bug prevented: a free-form record stored as bytes (or bytes as a
+/// document), so a later reader decodes the wrong kind. Needs CoordiNode's
+/// typed document value in the network client; until then the write is
+/// refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
+    use super::super::{Decision, Params, document, in_transaction};
+    let (namespace, store) = network_store().await;
+    let value = serde_json::json!({"n": 5, "s": "t", "a": [true, null]});
+    let as_document = document(&value, "doc").unwrap();
+    let Value::Document(ref inner) = as_document else {
+        panic!("a document value: {as_document:?}");
+    };
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, inner).unwrap();
+    let written = {
+        let (doc, bin) = (as_document.clone(), Value::Binary(bytes.clone()));
+        tokio::task::spawn_blocking(move || {
+            in_transaction(&store, None, |tx| {
+                let mut params = Params::default();
+                params.0.insert("doc".into(), doc.clone());
+                params.0.insert("bin".into(), bin.clone());
+                tx.run("CREATE (p:SidKinds {doc: $doc, bin: $bin})", params)?;
+                Ok(Decision::Commit(()))
+            })
+        })
+        .await
+        .unwrap()
+    };
+    assert!(written.is_ok(), "the write: {written:?}");
+    // A new connection reads what the server committed.
+    let (_, reread) = {
+        let server = super::Server::connect(&format!("http://{}", test_server()), &namespace)
+            .await
+            .expect("a new connection");
+        (
+            (),
+            super::super::Store::Network(std::sync::Arc::new(server)),
+        )
+    };
+    let row = tokio::task::spawn_blocking(move || {
+        in_transaction(&reread, None, |tx| {
+            let rows = tx.run(
+                "MATCH (p:SidKinds) RETURN p.doc AS doc, p.bin AS bin",
+                Params::default(),
+            )?;
+            Ok(Decision::Abandon(rows.into_iter().next()))
+        })
+        .unwrap()
+        .expect("the written node")
+    })
+    .await
+    .unwrap();
+    assert_eq!(row.get("doc"), Some(&as_document));
+    assert_eq!(row.get("bin"), Some(&Value::Binary(bytes)));
+    catalog(format!("DROP NAMESPACE {namespace}")).await;
+}
+
 /// Settle `count` numbers that were never open, as earlier commits; true
 /// when the last one closed a round.
 fn settle_round(outstanding: &mut Outstanding, count: u64) -> bool {
