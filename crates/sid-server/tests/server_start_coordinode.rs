@@ -11,8 +11,18 @@ fn endpoint() -> String {
     std::env::var("SID_TEST_COORDINODE_URL").unwrap_or_else(|_| "http://localhost:7099".into())
 }
 
-/// Run the catalog statement `statement` from the operator's session.
+/// Run the catalog statement `statement` from the operator's session, one at
+/// a time across the run's test processes, as an operator prepares the
+/// installation's namespace before the server starts.
 async fn catalog(statement: String) {
+    let _turn = tokio::task::spawn_blocking(|| {
+        let path = std::env::temp_dir().join("sid-coordinode-operator.lock");
+        let file = std::fs::File::create(path).expect("the operator's lock file");
+        file.lock().expect("the operator's turn");
+        file
+    })
+    .await
+    .unwrap();
     let mut client = coordinode_client::CoordinodeClient::builder(endpoint())
         .namespace("default")
         .build()
@@ -113,8 +123,8 @@ fn the_server_serves_from_a_coordinode_server() {
         assert!(!keys["keys"].as_array().unwrap().is_empty());
 
         stop.send(()).unwrap();
+        // The namespace is left with the run's fresh test server.
         serving.await.unwrap().unwrap();
-        catalog(format!("DROP NAMESPACE {namespace}")).await;
     });
     runtime.shutdown_background();
 }

@@ -16,7 +16,20 @@ fn endpoint() -> String {
 /// Run the catalog statement `statement` on the test server, as its
 /// operator provisions or removes a namespace: SID works in a namespace it
 /// is given and never creates one.
+///
+/// The operator's provisioning is one step at a time across the test
+/// processes of a run: namespaces are handed to SID ready, as an operator
+/// prepares them, and SID's own work in them stays concurrent. A conflict
+/// still fails the scenario; nothing is retried or reused.
 async fn catalog(statement: String) {
+    let turn = tokio::task::spawn_blocking(|| {
+        let path = std::env::temp_dir().join("sid-coordinode-operator.lock");
+        let file = std::fs::File::create(path).expect("the operator's lock file");
+        file.lock().expect("the operator's turn");
+        file
+    })
+    .await
+    .unwrap();
     // A catalog statement runs in any session; a fresh server holds the
     // `default` namespace, the one the operator's session works in.
     let mut client = coordinode_client::CoordinodeClient::builder(endpoint())
@@ -28,40 +41,31 @@ async fn catalog(statement: String) {
         .execute_cypher(statement.as_str())
         .await
         .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    drop(turn);
 }
 
-/// A namespace no other scenario or run uses, provisioned on the server.
+/// A namespace no other scenario or run uses, provisioned on the server
+/// before SID works in it. Namespaces are never dropped: the run's server
+/// is a fresh one (docker-compose.test.yml, recreated per run) and is
+/// discarded with them.
 async fn provisioned() -> String {
     let namespace = format!("sid_{}", uuid::Uuid::now_v7().simple());
     catalog(format!("CREATE NAMESPACE {namespace}")).await;
     namespace
 }
 
-/// The scenario's namespace: nextest runs each test in a process of its
-/// own, so a process holds one.
-static SCENARIO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 /// A fresh store for one scenario of the contract, in a namespace of its
 /// own. An unreachable server or a refused schema fails the scenario.
 async fn setup() -> CoordinodeBackend {
     let namespace = provisioned().await;
-    let backend = CoordinodeBackend::connect(&endpoint(), &namespace)
+    CoordinodeBackend::connect(&endpoint(), &namespace)
         .await
-        .expect("SID's storage on the test CoordiNode server");
-    SCENARIO
-        .set(namespace)
-        .expect("one scenario per test process");
-    backend
+        .expect("SID's storage on the test CoordiNode server")
 }
 
-/// Remove the scenario's namespace once its store is dropped, then report
-/// its outcome.
+/// Report the scenario's outcome once its store is dropped.
 async fn finish(backend: CoordinodeBackend, outcome: Result<(), tokio::task::JoinError>) {
     drop(backend);
-    // The scenario provisioned it, so it exists and is dropped by name.
-    if let Some(namespace) = SCENARIO.get() {
-        catalog(format!("DROP NAMESPACE {namespace}")).await;
-    }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic.into_panic());
     }
@@ -85,13 +89,30 @@ async fn storage_opens_again_in_a_namespace_that_holds_it() {
         .await
         .expect("the second opening over the published schema");
     drop((first, second));
-    catalog(format!("DROP NAMESPACE {namespace}")).await;
+}
+
+/// Two replicas open SID's storage at the same moment in one ready, empty
+/// namespace: both publish the same schema concurrently and both succeed,
+/// on one set of constraints in force.
+/// Bug prevented: replicas of one installation starting together refused
+/// by each other's schema publication.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_open_one_namespace_together() {
+    let namespace = provisioned().await;
+    let open = || {
+        let namespace = namespace.clone();
+        tokio::spawn(async move { CoordinodeBackend::connect(&endpoint(), &namespace).await })
+    };
+    let (first, second) = tokio::join!(open(), open());
+    let first = first.unwrap().expect("the first replica opens");
+    let second = second.unwrap().expect("the second replica opens");
+    drop((first, second));
 }
 
 /// Stores in several namespaces of one server open at the same moment, each
 /// publishing SID's schema: every opening succeeds, none refused by the
-/// others' catalog statements. The namespaces are removed only after every
-/// opening ended and its connection was released.
+/// others' catalog statements. The namespaces are all provisioned before
+/// any opening starts.
 /// Bug prevented: replicas or installations starting together on one server
 /// failed their start on a concurrent catalog change.
 #[tokio::test(flavor = "multi_thread")]
@@ -117,9 +138,6 @@ async fn stores_in_several_namespaces_open_together() {
         }
     }
     drop(opened);
-    for namespace in &namespaces {
-        catalog(format!("DROP NAMESPACE {namespace}")).await;
-    }
     assert!(refused.is_empty(), "openings refused: {refused:#?}");
 }
 
@@ -144,5 +162,4 @@ async fn an_unprovisioned_namespace_is_refused() {
         .await
         .expect("the same name opens once provisioned");
     drop(opened);
-    catalog(format!("DROP NAMESPACE {absent}")).await;
 }

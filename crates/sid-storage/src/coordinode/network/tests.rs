@@ -457,7 +457,6 @@ async fn a_commit_whose_answer_is_lost_applies_once() {
     );
     assert_eq!(count, Some(Value::Int(1)), "the change applied once");
     drop(server);
-    catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
 /// A provisioned namespace and SID's store on it through the network client.
@@ -627,7 +626,6 @@ async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale(
         ("old".to_owned(), vec![("old".to_owned(), 1)], 1),
         "another node changed: the decision goes through on the first run"
     );
-    catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
 /// A document written through the network client, committed and read back
@@ -712,7 +710,6 @@ async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
             "{case}"
         );
     }
-    catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
 /// Settle `count` numbers that were never open, as earlier commits; true
