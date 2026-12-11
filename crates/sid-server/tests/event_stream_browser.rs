@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The event stream as an administrator's browser page subscribes to it:
+//! gRPC-Web on the server's HTTP port, under the public API path, with the
+//! installation's session cookie, as the server starts from its settings.
+//! The test sets process settings, so it is the only test of its binary.
+#![cfg(all(feature = "http", feature = "storage-pg"))]
+
+mod common;
+
+use prost::Message;
+use sid_authn::browser_session::{BrowserCsrf, BrowserSecret};
+use sid_core::models::event::{Event, event_types};
+use sid_core::models::{AuditEntry, Profile, ProfileStatus, Session};
+use sid_proto::sid::v1::events::{CloudEvent, SubscribeRequest};
+
+const ISSUER: &str = "https://sid.example.com";
+
+/// An address nothing listens on: bound once, then released.
+fn free_address() -> std::net::SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// One gRPC-Web frame of a response body (gRPC-Web protocol: a flag byte,
+/// a 4-byte length, the payload; flag 0x80 marks the trailers).
+enum Frame {
+    Message(CloudEvent),
+    Trailers(String),
+}
+
+/// Reads frames off a response body as its chunks arrive.
+struct Frames {
+    body: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl Frames {
+    /// The next frame, or None once the body ended.
+    async fn next(&mut self) -> Option<Frame> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let len = u32::from_be_bytes(self.buffer[1..5].try_into().unwrap()) as usize;
+                if self.buffer.len() >= 5 + len {
+                    let flag = self.buffer[0];
+                    let payload = self.buffer[5..5 + len].to_vec();
+                    self.buffer.drain(..5 + len);
+                    return Some(if flag & 0x80 == 0 {
+                        Frame::Message(CloudEvent::decode(payload.as_slice()).unwrap())
+                    } else {
+                        Frame::Trailers(String::from_utf8(payload).unwrap())
+                    });
+                }
+            }
+            match self.body.chunk().await.unwrap() {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => return None,
+            }
+        }
+    }
+
+    /// The next frame within five seconds.
+    async fn soon(&mut self) -> Option<Frame> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.next())
+            .await
+            .expect("the stream answers within its bound")
+    }
+}
+
+/// A browser session of `profile` stored in `storage`; its cookie secret.
+async fn browser_session(
+    storage: &dyn sid_plugin::StorageBackend,
+    profile: &Profile,
+) -> (Session, BrowserSecret) {
+    let secret = BrowserSecret::generate();
+    let mut session = Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    session.browser_secret_hash = Some(secret.hash());
+    session.browser_csrf = Some(BrowserCsrf::generate());
+    storage
+        .create_session(&session, AuditEntry::system("test", "session").into())
+        .await
+        .unwrap();
+    (session, secret)
+}
+
+/// An administrator's page subscribes to the event stream over gRPC-Web with
+/// its session cookie and receives each event as it is published, frame by
+/// frame before the stream ends (no whole-response buffering). Once its
+/// session is revoked at the server, the next event is withheld and the
+/// stream ends with the refusal. A stream still open when the server stops
+/// ends within the drain bound.
+/// Bugs prevented: a browser subscription that delivers only when the
+/// response completes; a revoked session that keeps receiving events; a
+/// stopping server held open by a live subscription.
+#[test]
+fn a_browser_page_follows_the_event_stream() {
+    let data = tempfile::tempdir().unwrap();
+    let http = free_address();
+    let settings = [
+        (
+            "SID_DATABASE_URL",
+            std::env::var("SID_TEST_DATABASE_URL")
+                .unwrap_or_else(|_| "postgres://sid:sid_dev@localhost:54399/sid".into()),
+        ),
+        (
+            "SID_STORAGE_POSTGRESQL_SCHEMA",
+            format!("event_stream_{}", uuid::Uuid::new_v4().simple()),
+        ),
+        ("SID_DATA_DIR", data.path().to_str().unwrap().to_owned()),
+        ("SID_ISSUER", ISSUER.to_owned()),
+        ("SID_BIND", http.to_string()),
+        ("SID_NATS_URL", "in-process".to_owned()),
+        ("SID_KEK_SOURCE", "env".to_owned()),
+        ("SID_CLUSTER_KEK", "07".repeat(32)),
+        ("SID_CLUSTER_KEK_VERSION", "1".to_owned()),
+    ];
+    for (name, value) in settings {
+        // SAFETY: the test's only thread so far; the runtime starts below.
+        unsafe { std::env::set_var(name, value) };
+    }
+    sid_crypto::tls::aws_lc::provider()
+        .install_default()
+        .expect("no TLS provider is installed yet");
+    sid_crypto::jwt::install_jwt_provider().unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = sid_server::init::init_ce_with(Default::default())
+            .await
+            .unwrap();
+        let mut admin = Profile::new(Some("stream-admin"));
+        admin.status = ProfileStatus::Active;
+        c.storage
+            .create_profile(&admin, AuditEntry::system("test", "profile").into())
+            .await
+            .unwrap();
+        common::assign_administrator(c.storage.as_ref(), admin.id).await;
+        let (revoked, revoked_secret) = browser_session(c.storage.as_ref(), &admin).await;
+        let (_, kept_secret) = browser_session(c.storage.as_ref(), &admin).await;
+        let cookie_name = c.auth_svc.browser_cookie().name().to_owned();
+        let (bus, revocation) = (c.event_bus.clone(), c.revocation_cache.clone());
+
+        let services = sid_server::serve::CeServices::new(&c, Default::default())
+            .await
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(sid_server::serve::serve_on(grpc, c, services, async {
+            stopped.await.ok();
+        }));
+
+        let client = reqwest::Client::new();
+        let subscribe = |secret: &BrowserSecret| {
+            let payload = SubscribeRequest {
+                event_types: vec!["sid.user.*".to_owned()],
+                filters: Default::default(),
+            }
+            .encode_to_vec();
+            let mut framed = vec![0u8];
+            framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&payload);
+            client
+                .post(format!(
+                    "http://{http}/api/sid.v1.events.EventStreamService/Subscribe"
+                ))
+                .header("content-type", "application/grpc-web+proto")
+                .header("x-grpc-web", "1")
+                .header("origin", ISSUER)
+                .header(
+                    "cookie",
+                    format!("{cookie_name}={}", secret.encode().as_str()),
+                )
+                .body(framed)
+                .send()
+        };
+        let open = |response: reqwest::Response| {
+            assert_eq!(response.status(), 200);
+            Frames {
+                body: response,
+                buffer: Vec::new(),
+            }
+        };
+        // The listener may still be starting.
+        let mut tries = 0;
+        let first = loop {
+            match subscribe(&revoked_secret).await {
+                Ok(response) => break response,
+                Err(e) if e.is_connect() && tries < 100 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("subscribe: {e}"),
+            }
+        };
+        let mut stream = open(first);
+        let mut kept = open(subscribe(&kept_secret).await.unwrap());
+        // Both subscriptions are registered on the bus before the first event.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let publish = |subject: &'static str| {
+            let bus = bus.clone();
+            async move {
+                bus.publish(
+                    Event::new("test", event_types::USER_CREATED)
+                        .with_subject(format!("profile/{subject}")),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // Each event arrives while the stream is open, before the next one
+        // is even published.
+        for subject in ["one", "two"] {
+            publish(subject).await;
+            match stream.soon().await {
+                Some(Frame::Message(event)) => {
+                    assert_eq!(event.subject, format!("profile/{subject}"))
+                }
+                Some(Frame::Trailers(t)) => panic!("the stream ended early: {t}"),
+                None => panic!("the stream ended early"),
+            }
+        }
+
+        revocation
+            .revoke_session(revoked.id.to_string())
+            .await
+            .unwrap();
+        publish("after").await;
+        match stream.soon().await {
+            Some(Frame::Message(event)) => {
+                panic!("an event after the revocation: {}", event.subject)
+            }
+            Some(Frame::Trailers(trailers)) => {
+                assert!(trailers.contains("grpc-status:16"), "{trailers}")
+            }
+            None => {}
+        }
+        // The other session's stream still follows the bus.
+        let mut kept_saw = Vec::new();
+        while kept_saw.len() < 3 {
+            match kept.soon().await {
+                Some(Frame::Message(event)) => kept_saw.push(event.subject),
+                other => panic!(
+                    "the kept stream ended: {:?}",
+                    other.map(|f| match f {
+                        Frame::Trailers(t) => t,
+                        Frame::Message(_) => unreachable!(),
+                    })
+                ),
+            }
+        }
+        assert_eq!(
+            kept_saw,
+            ["profile/one", "profile/two", "profile/after"],
+            "the kept session's stream"
+        );
+
+        // Stopping the server ends the stream still open within the drain
+        // bound: its trailers, or the connection's end once the bound passed
+        // (an interruption the page sees, never a silent continuation).
+        stop.send(()).unwrap();
+        // The server's drain interval (25 s) and some slack.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            // Its end or its interruption, whichever comes.
+            while let Ok(Some(_)) = kept.body.chunk().await {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the open stream outlived the drain bound");
+        serving.await.unwrap().unwrap();
+    });
+    runtime.shutdown_background();
+}
