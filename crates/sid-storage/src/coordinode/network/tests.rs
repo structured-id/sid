@@ -426,14 +426,14 @@ fn write(store: &super::super::Store, query: &str) {
 /// commits through its own connection. Each run records the A value it
 /// decided from on B and leaves a trace of its own: a stale run that
 /// committed would show its value and its trace, which a later successful
-/// run cannot erase. Returns B's value and the A values of the committed
-/// traces, in order.
+/// run cannot erase. Returns B's value, the committed traces as the A value
+/// and the run that committed each, in order, and how many runs it took.
 fn decide_on_probe(
     store: &super::super::Store,
     other: &super::super::Store,
     k: i64,
     meanwhile: &str,
-) -> (String, Vec<String>) {
+) -> (String, Vec<(String, i64)>, u32) {
     use super::super::{Decision, Params, get_text, hold_first, in_transaction};
     let attempts = std::cell::Cell::new(0);
     in_transaction(store, None, |tx| {
@@ -467,24 +467,33 @@ fn decide_on_probe(
         Ok(Decision::Commit(()))
     })
     .unwrap();
-    in_transaction(store, None, |tx| {
+    let (b, traces) = in_transaction(store, None, |tx| {
         let b = tx.run(
             &format!("MATCH (b:SidDecision) WHERE b.k = {k} RETURN b.v AS v"),
             Params::default(),
         )?;
         let traces = tx.run(
-            &format!("MATCH (t:SidDecisionTrace) WHERE t.k = {k} RETURN t.v AS v ORDER BY t.run"),
+            &format!(
+                "MATCH (t:SidDecisionTrace) WHERE t.k = {k}
+                 RETURN t.v AS v, t.run AS run ORDER BY t.run"
+            ),
             Params::default(),
         )?;
         Ok(Decision::Abandon((
             get_text(&b[0], "v")?,
             traces
                 .iter()
-                .map(|row| get_text(row, "v"))
+                .map(|row| {
+                    let Some(Value::Int(run)) = row.get("run") else {
+                        panic!("a trace's run: {row:?}");
+                    };
+                    get_text(row, "v").map(|v| (v, *run))
+                })
                 .collect::<sid_core::Result<Vec<_>>>()?,
         )))
     })
-    .unwrap()
+    .unwrap();
+    (b, traces, attempts.get())
 }
 
 /// Over the network, a decision on node A written into a dependent record B
@@ -542,18 +551,20 @@ async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale(
     let (changed, deleted, unrelated) = outcomes;
     assert_eq!(
         changed,
-        ("new".to_owned(), vec!["new".to_owned()]),
-        "A changed meanwhile: only the decision on the new version stays"
+        ("new".to_owned(), vec![("new".to_owned(), 2)], 2),
+        "A changed meanwhile: only the second run's decision on the new version stays"
     );
     assert_eq!(
-        deleted,
-        ("none".to_owned(), vec![]),
+        (deleted.0.as_str(), deleted.1.as_slice()),
+        ("none", &[][..]),
         "A deleted meanwhile: B unchanged, nothing decided"
     );
+    // The original transaction itself goes through: a refusal on an
+    // unrelated change, run again without one, would leave the same B.
     assert_eq!(
         unrelated,
-        ("old".to_owned(), vec!["old".to_owned()]),
-        "another node changed: the decision goes through"
+        ("old".to_owned(), vec![("old".to_owned(), 1)], 1),
+        "another node changed: the decision goes through on the first run"
     );
     catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
