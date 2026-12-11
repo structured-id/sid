@@ -197,28 +197,32 @@ impl NatsEventBus {
     /// again, however long the reader takes. It is pulled a batch at a time,
     /// the next batch only once the reader took the last, so a reader that
     /// is behind holds the server back; a consumer the server dropped meanwhile
-    /// is recreated from the last event read.
+    /// is recreated from the last event read. With it, how many of its
+    /// messages the history held when it was opened.
     async fn read_history(
         &self,
         subjects: Vec<String>,
         deliver: jetstream::consumer::DeliverPolicy,
-    ) -> EventBusResult<jetstream::consumer::pull::Ordered> {
+    ) -> EventBusResult<(jetstream::consumer::pull::Ordered, u64)> {
         let stream = self
             .jetstream
             .get_stream(self.topology.history_stream())
             .await
             .map_err(|e| EventBusError::SubscribeFailed(format!("get stream: {e}")))?;
-        stream
+        let consumer = stream
             .create_consumer(jetstream::consumer::pull::OrderedConfig {
                 filter_subjects: subjects,
                 deliver_policy: deliver,
                 ..Default::default()
             })
             .await
-            .map_err(|e| EventBusError::SubscribeFailed(format!("create consumer: {e}")))?
+            .map_err(|e| EventBusError::SubscribeFailed(format!("create consumer: {e}")))?;
+        let held = consumer.cached_info().num_pending;
+        let messages = consumer
             .messages()
             .await
-            .map_err(|e| EventBusError::SubscribeFailed(format!("messages stream: {e}")))
+            .map_err(|e| EventBusError::SubscribeFailed(format!("messages stream: {e}")))?;
+        Ok((messages, held))
     }
 }
 
@@ -292,11 +296,11 @@ impl EventBus for NatsEventBus {
             .map_err(EventBusError::SubscribeFailed)?;
         // An observer: sees what is published while it exists and keeps
         // nothing for it.
-        let messages = self
+        let (messages, _) = self
             .read_history(subjects, jetstream::consumer::DeliverPolicy::New)
             .await?;
         let (tx, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
-        tokio::spawn(forward_history(messages, tx, budget, None, None));
+        tokio::spawn(forward_history(messages, tx, budget, None));
         Ok(rx)
     }
 
@@ -456,7 +460,9 @@ impl EventBus for NatsEventBus {
         // On the history only: replay reads facts and never hands anyone work.
         let start_time = time::OffsetDateTime::from_unix_timestamp_nanos(from.as_nanosecond())
             .map_err(|e| EventBusError::InvalidReplayWindow(format!("start {from}: {e}")))?;
-        let messages = self
+        // The window is the history as it stands at this request (`to` may
+        // end it earlier): the messages the consumer found when it opened.
+        let (messages, held) = self
             .read_history(
                 subjects,
                 jetstream::consumer::DeliverPolicy::ByStartTime { start_time },
@@ -464,7 +470,12 @@ impl EventBus for NatsEventBus {
             .await?;
         let (tx, events) = mpsc::channel(SUBSCRIPTION_CAPACITY);
         let (done, complete) = tokio::sync::oneshot::channel();
-        tokio::spawn(forward_history(messages, tx, budget, to, Some(done)));
+        let window = Window {
+            held,
+            cutoff: to,
+            done,
+        };
+        tokio::spawn(forward_history(messages, tx, budget, Some(window)));
         Ok(Replayed { events, complete })
     }
 
@@ -479,37 +490,76 @@ impl EventBus for NatsEventBus {
     }
 }
 
+/// A replay's window: the `held` messages the history had when it was
+/// opened, ending earlier at the first event at or after `cutoff`; `done`
+/// reports it read whole.
+struct Window {
+    held: u64,
+    cutoff: Option<jiff::Timestamp>,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Window {
+    fn complete(self) {
+        if self.done.send(()).is_err() {
+            tracing::debug!("replay reader left as its window completed");
+        }
+    }
+}
+
 /// Forward history `messages` into `tx` until the stream ends or fails, the
-/// reader goes away, or an event at or after `cutoff` arrives; only that
-/// last case completes the window (`complete` is sent). Each message waits
-/// for room in `tx` and in `budget` (its JSON length) before it is decoded:
-/// while there is none nothing more is read, which holds the server back.
+/// reader goes away, or a replay's `window` is read (then it is reported
+/// complete, the only end that is). Each message waits for room in `tx` and
+/// in `budget` (its JSON length) before it is decoded: while there is none
+/// nothing more is read, which holds the server back. Every wait also ends
+/// when the reader goes away, so a quiet history or a full budget does not
+/// keep this reader, and its consumer, alive.
 async fn forward_history(
     mut messages: jetstream::consumer::pull::Ordered,
     tx: mpsc::Sender<Observed>,
     budget: SubscriptionBudget,
-    cutoff: Option<jiff::Timestamp>,
-    complete: Option<tokio::sync::oneshot::Sender<()>>,
+    mut window: Option<Window>,
 ) {
     use futures::StreamExt;
-    while let Some(read) = messages.next().await {
+    loop {
+        if window.as_ref().is_some_and(|w| w.held == 0) {
+            if let Some(window) = window.take() {
+                window.complete();
+            }
+            return;
+        }
+        let read = tokio::select! {
+            () = tx.closed() => return,
+            read = messages.next() => read,
+        };
         let msg = match read {
-            Ok(msg) => msg,
-            Err(e) => {
+            Some(Ok(msg)) => msg,
+            Some(Err(e)) => {
                 tracing::warn!("history read ended: {e}");
                 return;
             }
+            None => return,
         };
+        if let Some(window) = window.as_mut() {
+            window.held -= 1;
+        }
+        // `reserve` itself fails once the reader is gone.
         let Ok(slot) = tx.reserve().await else {
             return;
         };
-        let charge = budget.charge(msg.payload.len()).await;
+        let charge = tokio::select! {
+            () = tx.closed() => return,
+            charge = budget.charge(msg.payload.len()) => charge,
+        };
         match serde_json::from_slice::<Event>(&msg.payload) {
-            Ok(event) if cutoff.is_some_and(|cutoff| event.time >= cutoff) => {
-                if let Some(complete) = complete
-                    && complete.send(()).is_err()
-                {
-                    tracing::debug!("replay reader left before its window completed");
+            Ok(event)
+                if window
+                    .as_ref()
+                    .and_then(|w| w.cutoff)
+                    .is_some_and(|cutoff| event.time >= cutoff) =>
+            {
+                if let Some(window) = window.take() {
+                    window.complete();
                 }
                 return;
             }

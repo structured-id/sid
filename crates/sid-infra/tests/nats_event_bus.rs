@@ -816,6 +816,131 @@ async fn test_replay_reads_a_window_larger_than_the_budget_in_parts() {
     drop_topology(&t).await;
 }
 
+/// A replay without `to` reads the history up to its request: it completes
+/// after the events already published, without a later publication to mark
+/// the end, and an event published after it opened is not part of it.
+/// Bug prevented: a window without `to` never completed, and a window on a
+/// quiet history waited for a publication after it to end.
+#[tokio::test]
+async fn test_replay_without_to_completes_at_its_request() {
+    let t = topology();
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    for _ in 0..3 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let replayed = bus
+        .replay(start, None, EventFilter::default(), budget())
+        .await
+        .unwrap();
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    let after = Event::new("sid-test", event_types::USER_CREATED);
+    bus.publish(after.clone()).await.unwrap();
+
+    let mut read = Vec::new();
+    while let Some(observed) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the window ends without a later publication")
+    {
+        read.push(observed.event.id.clone());
+    }
+    assert_eq!(read.len(), 3, "the events published before the request");
+    assert!(!read.contains(&after.id), "an event after the request");
+    tokio::time::timeout(Duration::from_secs(1), complete)
+        .await
+        .unwrap()
+        .expect("the window is complete");
+    drop_topology(&t).await;
+}
+
+/// A window ending in the past on a quiet history, and an empty window,
+/// complete with what they hold, with no publication after them.
+/// Bug prevented: a finite window completed only when an event at or after
+/// its end arrived, so a quiet history left it open.
+#[tokio::test]
+async fn test_a_finite_window_on_a_quiet_history_completes() {
+    let t = topology();
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+    let end = jiff::Timestamp::now();
+    for (from, expected) in [(start, 1), (end, 0)] {
+        let replayed = bus
+            .replay(from, Some(end), EventFilter::default(), budget())
+            .await
+            .unwrap();
+        let (mut events, complete) = (replayed.events, replayed.complete);
+        let mut read = 0;
+        while tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the window ends on a quiet history")
+            .is_some()
+        {
+            read += 1;
+        }
+        assert_eq!(read, expected);
+        tokio::time::timeout(Duration::from_secs(1), complete)
+            .await
+            .unwrap()
+            .expect("the window is complete");
+    }
+    drop_topology(&t).await;
+}
+
+/// The history reader of a subscription whose receiver is dropped stops by
+/// itself, on a quiet history and while its budget is full: its consumer is
+/// gone once the server's inactivity threshold passes.
+/// Bug prevented: a reader waiting for the next message or for room in the
+/// budget never noticed its receiver was gone, and kept its consumer alive.
+#[tokio::test]
+async fn test_a_dropped_subscription_lets_go_of_its_consumer() {
+    let t = topology();
+    let bus = owner(&t).await;
+    // Quiet: nothing is published.
+    let quiet = bus
+        .subscribe(EventFilter::default(), budget())
+        .await
+        .unwrap();
+    // Full: the budget is held by an event nobody reads.
+    let full_budget = SubscriptionBudget::new(1);
+    let mut full = bus
+        .subscribe(EventFilter::default(), full_budget.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..2 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let held = tokio::time::timeout(Duration::from_secs(5), full.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop((quiet, full));
+
+    let js = jetstream().await;
+    let stream = js.get_stream(t.history_stream()).await.unwrap();
+    let gone = tokio::time::timeout(Duration::from_secs(50), async {
+        loop {
+            let mut names = stream.consumer_names();
+            if futures::StreamExt::next(&mut names).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await;
+    drop(held);
+    assert!(gone.is_ok(), "a dropped subscription kept its consumer");
+    drop_topology(&t).await;
+}
+
 /// Only the owner creates the streams; a process that verifies is not ready
 /// while they are missing or differ, and works once they are as defined.
 #[tokio::test]
