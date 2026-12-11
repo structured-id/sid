@@ -207,3 +207,5 @@ axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 # A test reads the permission question that reached sid-authz.
 http-body-util = "0.1"
+# The CoordiNode start test provisions its namespace as an operator does.
+coordinode-client = "0.13"

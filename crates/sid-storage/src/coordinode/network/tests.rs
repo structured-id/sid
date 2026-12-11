@@ -216,6 +216,160 @@ fn a_catalog_conflict_past_the_deadline_is_returned() {
     );
 }
 
+/// A TCP relay to the test CoordiNode server whose open connections can be
+/// cut on the server's side: from then on nothing the server sends reaches
+/// the client, what the client sends still reaches the server, and the
+/// connection closes shortly after. Connections opened later relay again.
+struct Relay {
+    address: std::net::SocketAddr,
+    cut: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    /// Bytes of server answers dropped since the cut.
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Relay {
+    async fn start(upstream: String) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (cut, _) = tokio::sync::watch::channel(0u64);
+        let cut = Arc::new(cut);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (cuts, drops) = (cut.clone(), dropped.clone());
+        tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+                // A connection is cut by the first cut after it opened.
+                let generation = *cuts.borrow();
+                let mut watch = cuts.subscribe();
+                let drops = drops.clone();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let upward = tokio::spawn(async move {
+                    tokio::io::copy(&mut client_read, &mut server_write)
+                        .await
+                        .ok();
+                });
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    let mut cut_at: Option<tokio::time::Instant> = None;
+                    loop {
+                        if cut_at.is_none() && *watch.borrow() > generation {
+                            cut_at = Some(tokio::time::Instant::now());
+                        }
+                        if cut_at.is_some_and(|at| at.elapsed() > Duration::from_millis(500)) {
+                            break;
+                        }
+                        tokio::select! {
+                            read = server_read.read(&mut buffer) => match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) if cut_at.is_some() => {
+                                    drops.fetch_add(n as u64, Ordering::SeqCst);
+                                }
+                                Ok(n) => {
+                                    if client_write.write_all(&buffer[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            },
+                            _ = watch.changed() => {}
+                            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                    }
+                    upward.abort();
+                    client_write.shutdown().await.ok();
+                });
+            }
+        });
+        Self {
+            address,
+            cut,
+            dropped,
+        }
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The test server (docker-compose.test.yml), without its scheme.
+fn test_server() -> String {
+    std::env::var("SID_TEST_COORDINODE_URL")
+        .unwrap_or_else(|_| "http://localhost:7099".into())
+        .trim_start_matches("http://")
+        .to_owned()
+}
+
+/// Run a catalog statement from the operator's session.
+async fn catalog(statement: String) {
+    let mut client =
+        coordinode_client::CoordinodeClient::builder(format!("http://{}", test_server()))
+            .namespace("default")
+            .build()
+            .await
+            .expect("the test CoordiNode server");
+    client
+        .execute_cypher(statement.as_str())
+        .await
+        .unwrap_or_else(|e| panic!("{statement}: {e}"));
+}
+
+/// A commit whose answer is lost on the network is resolved through its
+/// operation reference: the change is reported committed and applied once,
+/// not run a second time. The relay drops the server's answer to the commit
+/// and closes the connection; resolution reaches the server on a new one.
+/// Bug prevented: a lost commit answer read as a failure, or the change run
+/// again and applied twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_answer_is_lost_applies_once() {
+    use std::collections::HashMap;
+    let namespace = format!("sid_{}", uuid::Uuid::now_v7().simple());
+    catalog(format!("CREATE NAMESPACE {namespace}")).await;
+    let relay = Relay::start(test_server()).await;
+    let server = super::Server::connect(&format!("http://{}", relay.address), &namespace)
+        .await
+        .expect("SID's connection through the relay");
+    let server = std::sync::Arc::new(server);
+    let (committed, count) = tokio::task::spawn_blocking({
+        let server = server.clone();
+        let relay_cut = relay.cut.clone();
+        move || {
+            let tx = server.begin().expect("a transaction");
+            assert!(
+                tx.run("CREATE (:SidLostAnswer {n: 1})", HashMap::new())
+                    .is_ok(),
+                "the change's statement"
+            );
+            relay_cut.send_modify(|generation| *generation += 1);
+            let committed = tx.commit(None);
+            let read = server.begin().expect("a reading transaction");
+            let rows = read
+                .run(
+                    "MATCH (n:SidLostAnswer) RETURN count(n) AS count",
+                    HashMap::new(),
+                )
+                .unwrap_or_else(|_| panic!("the count"));
+            read.rollback().unwrap();
+            (committed, rows[0].get("count").cloned())
+        }
+    })
+    .await
+    .unwrap();
+    assert!(relay.dropped() > 0, "the commit's answer was not dropped");
+    assert!(
+        matches!(committed, Ok(Committed::Yes)),
+        "the lost answer is resolved as committed: {:?}",
+        committed.err()
+    );
+    assert_eq!(count, Some(Value::Int(1)), "the change applied once");
+    drop(server);
+    catalog(format!("DROP NAMESPACE {namespace}")).await;
+}
+
 /// Settle `count` numbers that were never open, as earlier commits; true
 /// when the last one closed a round.
 fn settle_round(outstanding: &mut Outstanding, count: u64) -> bool {
