@@ -85,8 +85,10 @@ impl sid_infra::authn::access::AdmittedOrigins for ConsolePage {
 }
 
 /// The origins of the installation's own pages, as its settings place them
-/// now: the public URL's and the console's.
-struct InstallationPages(std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
+/// now: the public URL's and the console's. An origin matches only whole
+/// (scheme, host and port, RFC 6454 §4): a sibling host of the same site is
+/// another origin.
+pub struct InstallationPages(pub std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
 
 #[async_trait::async_trait]
 impl sid_infra::authn::access::AdmittedOrigins for InstallationPages {
