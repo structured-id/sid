@@ -216,6 +216,75 @@ async fn the_session_is_read_only_from_an_admitted_page() {
     }
 }
 
+// A request a plain HTML form can send (its three encodings, with a body or
+// empty, as a form without fields sends it) does not reach a
+// cookie-authenticated call, even with the page's Origin and CSRF token:
+// only the typed JSON the annotation accepts does, and a request with no
+// body and no type still reads the session. The session stays until the
+// typed call ends it. Bug prevented: a forged form submission reaching a
+// call whose request message is empty (browser request protection: simple
+// form content types are refused where only typed JSON/protobuf is
+// supported).
+#[tokio::test]
+async fn a_form_body_does_not_reach_a_session_call() {
+    let svc = TestServices::new(MockStorage::new());
+    let (session, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let addr = served_over_http(&svc).await;
+    let http = common::crypto::with_tls(sid_plugin::client_builder)
+        .build()
+        .unwrap();
+    let cookie = format!(
+        "{}={}",
+        svc.auth.browser_cookie().name(),
+        secret.encode().as_str()
+    );
+    let end = |content_type: &'static str, body: &'static str| {
+        http.post(format!("http://{addr}/v1/auth/browser-session/end"))
+            .header("cookie", &cookie)
+            .header("origin", PAGE)
+            .header("x-csrf-token", &csrf)
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+    };
+
+    for content_type in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+    ] {
+        for body in ["{}", ""] {
+            let refused = end(content_type, body).await.unwrap();
+            assert!(
+                refused.status().is_client_error(),
+                "{content_type} {body:?}: {}",
+                refused.status()
+            );
+            assert!(
+                refused.headers().get("set-cookie").is_none(),
+                "{content_type} {body:?}"
+            );
+            assert!(
+                svc.storage.get_session(session.id).await.unwrap().is_some(),
+                "{content_type} {body:?} ended the session"
+            );
+        }
+    }
+
+    let read = http
+        .post(format!("http://{addr}/v1/auth/browser-session"))
+        .header("cookie", &cookie)
+        .header("origin", PAGE)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200, "an untyped empty read");
+
+    let ended = end("application/json", "{}").await.unwrap();
+    assert_eq!(ended.status(), 200);
+    assert!(svc.storage.get_session(session.id).await.unwrap().is_none());
+}
+
 // Signing out ends the session the cookie names and clears the cookie; the
 // next read finds no session. Without the session's CSRF token the call is
 // refused and the session stays. Bug prevented: a console whose Sign out
