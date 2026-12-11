@@ -1877,6 +1877,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         revision: u64,
         decision: &sid_core::models::AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        reviewed: Option<&sid_core::models::ConsentRecord>,
         now: jiff::Timestamp,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::DecisionOutcome> {
@@ -1933,6 +1934,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                 .values()
                 .find(|c| c.profile_id == decided.profile_id && c.client_id == decided.client_id)
                 .cloned();
+            // As the stores: only over the consent the review was built on.
+            let unchanged = match (reviewed, held_consent.as_ref()) {
+                (None, None) => true,
+                (Some(reviewed), Some(current)) => current.same_state(reviewed),
+                _ => false,
+            };
+            if !unchanged {
+                return Ok(DecisionOutcome::Stale);
+            }
             let consent = decided.approved_consent(held_consent, choices);
             inner.consents.insert(consent.id.0, consent);
         }

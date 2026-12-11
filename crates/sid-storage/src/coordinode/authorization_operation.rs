@@ -224,11 +224,13 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         revision: u64,
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        reviewed: Option<&sid_core::models::ConsentRecord>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
         let decision = decision.clone();
         let shown = shown.to_vec();
+        let reviewed = reviewed.cloned();
         self.transaction(move |tx| {
             let Some(held) = stored(tx, id)? else {
                 return Ok(Decision::Abandon(DecisionOutcome::NotFound));
@@ -270,6 +272,25 @@ impl AuthorizationOperationStore for CoordinodeBackend {
             {
                 return Ok(Decision::Abandon(DecisionOutcome::Stale));
             }
+            // An approval grants only over the consent its review was built
+            // on: a disconnect or revocation committed since is never undone
+            // by an older decision. Writing the consent below makes a
+            // concurrent change of it conflict, and the run again sees it.
+            let current = match decision {
+                AuthorizationDecision::Approve { .. } => {
+                    let current = consent_of_pair(tx, decided.profile_id, &decided.client_id)?;
+                    let unchanged = match (reviewed.as_ref(), current.as_ref()) {
+                        (None, None) => true,
+                        (Some(reviewed), Some(current)) => current.same_state(reviewed),
+                        _ => false,
+                    };
+                    if !unchanged {
+                        return Ok(Decision::Abandon(DecisionOutcome::Stale));
+                    }
+                    current
+                }
+                AuthorizationDecision::Deny => None,
+            };
             tx.run(
                 "MATCH (o:SidAuthorizationOperation) WHERE o.id = $id
                  SET o.status = $status, o.revision = $revision, o.decision = $decision,
@@ -282,8 +303,7 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     .with("decided_at", opt_time(decided.decided_at)),
             )?;
             if let AuthorizationDecision::Approve { choices } = &decision {
-                let consent = consent_of_pair(tx, decided.profile_id, &decided.client_id)?;
-                store_consent(tx, &decided.approved_consent(consent, choices))?;
+                store_consent(tx, &decided.approved_consent(current, choices))?;
             }
             finalize(tx, &chain(id), ctx.clone())?;
             Ok(Decision::Commit(DecisionOutcome::Recorded(decided)))

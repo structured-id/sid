@@ -2252,6 +2252,11 @@ async fn decide(
             )
         })
         .unwrap_or_default();
+    // ... and the consent it was built on.
+    let held = storage
+        .get_consent_by_client(pending.profile_id, &pending.client_id)
+        .await
+        .unwrap();
     let outcome = storage
         .decide_authorization_operation(
             operation,
@@ -2259,6 +2264,7 @@ async fn decide(
             0,
             &decision,
             &pending.shown(&values),
+            held.as_ref(),
             jiff::Timestamp::now(),
             sid_core::models::AuditEntry::system("test", "consent").into(),
         )
@@ -3952,6 +3958,97 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         .user
         .svc
         .storage
+        .authorization_operation(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.status,
+        sid_core::models::AuthorizationStatus::AwaitingConsent
+    );
+}
+
+/// An approval reviewed over the holder's consent and submitted after the
+/// holder disconnected the site is refused, and the disconnected consent
+/// does not reappear: the review's CSRF value binds the consent it was built
+/// on, and the store commits an approval only over that consent
+/// (consent-flow.md, decision, persistence and continuation: a delayed
+/// submission never undoes a later change). Bug prevented: the delayed
+/// approval recreated the deleted consent and granted it anew.
+#[tokio::test]
+async fn a_delayed_approval_never_restores_a_disconnected_consent() {
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
+    use sid_proto::sid::v1::authn::{ConsentDecision, GetConsentRequest, SubmitConsentRequest};
+    let browser = browser_reviewing(LOGIN_URL).await;
+    let got = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let (operation, _) = consent_redirect(&browser, &got);
+    let storage = &browser.user.svc.storage;
+    let pending = storage
+        .authorization_operation(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    // The holder's consent the review is built on.
+    let mut consent =
+        sid_core::models::ConsentRecord::new(pending.profile_id, pending.client_id.clone());
+    consent.grant_scopes(pending.resource_id, &pending.scopes);
+    consent.as_requested().unwrap().grant();
+    storage
+        .create_consent(
+            &consent,
+            sid_core::models::AuditEntry::system("test", "consent").into(),
+        )
+        .await
+        .unwrap();
+    let service = consent_service(&browser);
+    let review = service
+        .get_consent(from_sign_in_page(
+            &browser,
+            GetConsentRequest {
+                operation_id: Some(wire(operation)),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // The holder disconnects the site before the approval arrives.
+    assert!(
+        storage
+            .delete_consent(
+                consent.id,
+                sid_core::models::AuditEntry::system("test", "disconnect").into(),
+            )
+            .await
+            .unwrap()
+    );
+    let refused = service
+        .submit_consent(from_sign_in_page(
+            &browser,
+            SubmitConsentRequest {
+                operation_id: Some(wire(operation)),
+                revision: 0,
+                csrf_token: review.csrf_token.clone(),
+                decision: ConsentDecision::Approve as i32,
+                choices: vec![],
+            },
+        ))
+        .await;
+    assert!(refused.is_err(), "a delayed approval was recorded");
+    assert!(
+        storage
+            .get_consent_by_client(pending.profile_id, &pending.client_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the disconnected consent reappeared"
+    );
+    let held = storage
         .authorization_operation(operation)
         .await
         .unwrap()

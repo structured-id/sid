@@ -178,6 +178,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             0,
             &approve(),
             &reviewed(),
+            None,
             now,
             test_audit(),
         )
@@ -233,6 +234,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             0,
             &approve(),
             &reviewed(),
+            None,
             now,
             test_audit(),
         )
@@ -259,6 +261,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
                     revision,
                     &decision,
                     &reviewed(),
+                    None,
                     now,
                     test_audit()
                 )
@@ -303,6 +306,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 now,
                 test_audit(),
             )
@@ -332,6 +336,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
             0,
             &approve(),
             &reviewed(),
+            None,
             now,
             test_audit(),
         )
@@ -355,6 +360,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 now,
                 test_audit(),
             )
@@ -383,6 +389,11 @@ pub async fn test_reapproval_after_revocation_grants_only_the_approval(
         .create_consent(&revoked, test_audit())
         .await
         .unwrap();
+    // The review was built on the revoked consent as stored.
+    let held = backend
+        .get_consent_by_client(operation.profile_id, &operation.client_id)
+        .await
+        .unwrap();
 
     let recorded = backend
         .decide_authorization_operation(
@@ -391,6 +402,7 @@ pub async fn test_reapproval_after_revocation_grants_only_the_approval(
             0,
             &approve(),
             &reviewed(),
+            held.as_ref(),
             Timestamp::now(),
             test_audit(),
         )
@@ -430,6 +442,7 @@ pub async fn test_denial_grants_nothing(backend: &dyn StorageBackend) {
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -481,6 +494,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -509,6 +523,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -528,6 +543,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             0,
             &approve(),
             &reviewed(),
+            None,
             now,
             test_audit(),
         )
@@ -546,6 +562,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 now,
                 test_audit(),
             )
@@ -553,6 +570,135 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             .unwrap(),
         DecisionOutcome::Replayed(_)
     ));
+}
+
+/// An existing consent of the operation's Profile to its client, granting
+/// the operation's scopes and an active email claim, as stored.
+async fn existing_consent(
+    backend: &dyn StorageBackend,
+    operation: &AuthorizationOperation,
+) -> ConsentRecord {
+    let mut consent = ConsentRecord::new(operation.profile_id, operation.client_id.clone());
+    consent.grant_scopes(operation.resource_id, &operation.scopes);
+    consent.grant_claim("email", ClaimType::Data, ConsentMode::Static);
+    consent.as_requested().unwrap().grant();
+    backend
+        .create_consent(&consent, test_audit())
+        .await
+        .unwrap();
+    backend
+        .get_consent_by_client(operation.profile_id, &operation.client_id)
+        .await
+        .unwrap()
+        .expect("the stored consent")
+}
+
+/// A delayed approval never undoes a disconnect committed after its review:
+/// the review was built on the holder's consent, the holder disconnected the
+/// site, and the approval reaching the store afterwards is stale and writes
+/// nothing, so no consent reappears. A new review after the disconnect,
+/// built on no consent, may grant again. Bug prevented: the approval
+/// recreated the deleted consent and granted it anew.
+pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn StorageBackend) {
+    let (operation, session) = awaiting(backend).await;
+    let held = existing_consent(backend, &operation).await;
+    assert!(backend.delete_consent(held.id, test_audit()).await.unwrap());
+    assert_eq!(
+        backend
+            .decide_authorization_operation(
+                operation.id,
+                session.id,
+                0,
+                &approve(),
+                &reviewed(),
+                Some(&held),
+                Timestamp::now(),
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        DecisionOutcome::Stale
+    );
+    assert!(
+        backend
+            .get_consent_by_client(operation.profile_id, &operation.client_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the disconnected consent reappeared"
+    );
+    let stored = backend
+        .authorization_operation(operation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);
+
+    let fresh = backend
+        .decide_authorization_operation(
+            operation.id,
+            session.id,
+            0,
+            &approve(),
+            &reviewed(),
+            None,
+            Timestamp::now(),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(fresh, DecisionOutcome::Recorded(_)), "{fresh:?}");
+    assert!(
+        backend
+            .get_consent_by_client(operation.profile_id, &operation.client_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// A delayed approval never undoes a claim revocation committed after its
+/// review: the holder revoked the email disclosure, and the approval built
+/// on the earlier consent is stale and leaves the revocation in force.
+pub async fn test_delayed_approval_after_a_claim_revocation_is_stale(backend: &dyn StorageBackend) {
+    let (operation, session) = awaiting(backend).await;
+    let held = existing_consent(backend, &operation).await;
+    backend
+        .change_claim_grant(
+            held.id,
+            "email",
+            sid_core::models::consent::ClaimDecision::Revoke,
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let revoked = backend
+        .get_consent_by_client(operation.profile_id, &operation.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backend
+            .decide_authorization_operation(
+                operation.id,
+                session.id,
+                0,
+                &approve(),
+                &reviewed(),
+                Some(&held),
+                Timestamp::now(),
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        DecisionOutcome::Stale
+    );
+    let after = backend
+        .get_consent_by_client(operation.profile_id, &operation.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.same_state(&revoked), "the revocation was undone");
 }
 
 /// Another session, or an expired operation, takes no decision.
@@ -570,6 +716,7 @@ pub async fn test_decision_needs_its_session_and_lifetime(backend: &dyn StorageB
                     0,
                     &approve(),
                     &reviewed(),
+                    None,
                     at,
                     test_audit()
                 )
@@ -586,6 +733,7 @@ pub async fn test_decision_needs_its_session_and_lifetime(backend: &dyn StorageB
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 Timestamp::now(),
                 test_audit()
             )
@@ -615,6 +763,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &approval,
             &shown,
+            None,
             now,
             test_audit()
         ),
@@ -624,6 +773,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             now,
             test_audit()
         ),
@@ -649,6 +799,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &approval,
             &shown,
+            None,
             now,
             test_audit()
         ),
@@ -658,6 +809,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &approval,
             &shown,
+            None,
             now,
             test_audit()
         ),
@@ -706,6 +858,7 @@ pub async fn test_completion_issues_one_code(backend: &dyn StorageBackend) {
             0,
             &approve(),
             &reviewed(),
+            None,
             now,
             test_audit(),
         )
@@ -756,6 +909,7 @@ pub async fn test_completion_issues_one_code(backend: &dyn StorageBackend) {
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 now,
                 test_audit()
             )
@@ -776,6 +930,7 @@ pub async fn test_denial_and_expiry_at_completion(backend: &dyn StorageBackend) 
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             now,
             test_audit(),
         )
@@ -797,6 +952,7 @@ pub async fn test_denial_and_expiry_at_completion(backend: &dyn StorageBackend) 
             0,
             &approve(),
             &reviewed(),
+            None,
             now,
             test_audit(),
         )
