@@ -762,9 +762,48 @@ struct OpenedStore {
     sqlite_file: Option<std::path::PathBuf>,
 }
 
-/// The PostgreSQL database the storage settings name, migrated.
+/// The store `SID_STORAGE_BACKEND` selects: PostgreSQL (`postgresql`, the
+/// default) or a separately running CoordiNode server (`coordinode`).
 #[cfg(feature = "storage-pg")]
 async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
+    match settings.get("SID_STORAGE_BACKEND")?.as_deref() {
+        None | Some("postgresql") => open_postgres(settings).await,
+        #[cfg(feature = "storage-coordinode")]
+        Some("coordinode") => open_coordinode(settings).await,
+        Some(other) => {
+            anyhow::bail!("SID_STORAGE_BACKEND {other:?} is not a store this server opens")
+        }
+    }
+}
+
+/// The CoordiNode server and namespace the storage settings name, its
+/// schema in force.
+#[cfg(all(feature = "storage-pg", feature = "storage-coordinode"))]
+async fn open_coordinode(settings: &Settings) -> anyhow::Result<OpenedStore> {
+    let endpoint = settings
+        .get("SID_STORAGE_COORDINODE_ENDPOINT")?
+        .context("SID_STORAGE_COORDINODE_ENDPOINT must be set")?;
+    // No default: the namespace holds the installation's records, so a
+    // guessed one would serve another installation's or an empty store.
+    let namespace = settings
+        .get("SID_STORAGE_COORDINODE_NAMESPACE")?
+        .filter(|namespace| !namespace.is_empty())
+        .context("SID_STORAGE_COORDINODE_NAMESPACE must be set")?;
+    let backend = sid_storage::coordinode::CoordinodeBackend::connect(&endpoint, &namespace)
+        .await
+        .context("connect to the CoordiNode server")?;
+    info!("Storage: CoordiNode at {endpoint}, namespace '{namespace}'");
+    Ok(OpenedStore {
+        audit_log: Arc::new(backend.clone()),
+        local_history_keys: LocalHistoryKeys::Coordinode(backend.history_keys()),
+        storage: Arc::new(backend),
+        sqlite_file: None,
+    })
+}
+
+/// The PostgreSQL database the storage settings name, migrated.
+#[cfg(feature = "storage-pg")]
+async fn open_postgres(settings: &Settings) -> anyhow::Result<OpenedStore> {
     let database_url = settings
         .get("SID_DATABASE_URL")?
         .context("SID_DATABASE_URL must be set")?;
@@ -2073,6 +2112,10 @@ pub(crate) enum LocalHistoryKeys {
     HostPostgres(sid_storage::PgHistoryKeyStore),
     #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
     Sqlite(sid_storage::sqlite::SqliteHistoryKeyStore),
+    /// On the CoordiNode server: its schema was declared when the store was
+    /// opened.
+    #[cfg(all(feature = "storage-pg", feature = "storage-coordinode"))]
+    Coordinode(sid_storage::coordinode::CoordinodeHistoryKeyStore),
 }
 
 impl LocalHistoryKeys {
@@ -2091,6 +2134,8 @@ impl LocalHistoryKeys {
             Self::HostPostgres(store) => Arc::new(store),
             #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
             Self::Sqlite(store) => Arc::new(store),
+            #[cfg(all(feature = "storage-pg", feature = "storage-coordinode"))]
+            Self::Coordinode(store) => Arc::new(store),
         })
     }
 }

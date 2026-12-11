@@ -3,10 +3,13 @@
 //! by every policy write of the host and held by every session or code
 //! decided under a policy, so a policy write committed meanwhile refuses it.
 
+#[cfg(feature = "storage-coordinode")]
 use coordinode_embed::TransactionId;
 use sid_core::{Error as SidError, Result as SidResult};
 
-use super::{CoordinodeBackend, Params, Statements, get_int, hold_first, storage};
+#[cfg(feature = "storage-coordinode")]
+use super::storage;
+use super::{CoordinodeBackend, Params, Statements, get_int, hold_first};
 
 /// Fail with `Fenced` unless the login-policy epoch is still `epoch`; the
 /// epoch is held for the commit.
@@ -111,10 +114,11 @@ impl CoordinodeBackend {
     /// policy write on this database, and return the new epoch: decisions
     /// taken under the earlier one no longer commit. The first write starts
     /// it at 1. Blocks the calling thread, as the host's own statements do.
+    #[cfg(feature = "storage-coordinode")]
     pub fn advance_login_policy_epoch_in(&self, tx: TransactionId) -> SidResult<i64> {
+        let db = self.embedded()?;
         let run = |query: &str| {
-            self.db
-                .execute_in_transaction(tx, query, Some(Params::default().0))
+            db.execute_in_transaction(tx, query, Some(Params::default().0))
                 .map_err(storage)
         };
         let advanced = run(

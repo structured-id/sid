@@ -1047,3 +1047,64 @@ fn ip_providers_follow_the_installation_settings() {
         ["tor", "cloud", "firehol", "self_learned", "allowlist"]
     );
 }
+
+/// The refusal `open_store` gives for `settings`; a store it opened is a
+/// failure of the test.
+async fn store_refusal(settings: &[(&str, &str)]) -> String {
+    let settings = Settings::of(
+        settings
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+    );
+    match open_store(&settings).await {
+        Ok(_) => panic!("a store was opened"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// A store name the server does not open stops the start, naming it, rather
+/// than falling back to PostgreSQL. Bug prevented: a misspelt
+/// `SID_STORAGE_BACKEND` served the installation from another store.
+#[tokio::test]
+async fn an_unknown_store_is_refused() {
+    let refused = store_refusal(&[("SID_STORAGE_BACKEND", "coordinod")]).await;
+    assert!(refused.contains("\"coordinod\""), "{refused}");
+}
+
+/// A CoordiNode store needs its server's address: none is assumed.
+#[cfg(feature = "storage-coordinode")]
+#[tokio::test]
+async fn a_coordinode_store_needs_its_endpoint() {
+    let refused = store_refusal(&[
+        ("SID_STORAGE_BACKEND", "coordinode"),
+        ("SID_STORAGE_COORDINODE_NAMESPACE", "sid"),
+    ])
+    .await;
+    assert!(
+        refused.contains("SID_STORAGE_COORDINODE_ENDPOINT"),
+        "{refused}"
+    );
+}
+
+/// A CoordiNode store needs its namespace, empty counting as none: a
+/// default would serve another installation's records or an empty store.
+/// Refused before any connection is attempted.
+#[cfg(feature = "storage-coordinode")]
+#[tokio::test]
+async fn a_coordinode_store_needs_its_namespace() {
+    for namespace in [None, Some("")] {
+        let mut settings = vec![
+            ("SID_STORAGE_BACKEND", "coordinode"),
+            ("SID_STORAGE_COORDINODE_ENDPOINT", "http://127.0.0.1:1"),
+        ];
+        if let Some(namespace) = namespace {
+            settings.push(("SID_STORAGE_COORDINODE_NAMESPACE", namespace));
+        }
+        let refused = store_refusal(&settings).await;
+        assert!(
+            refused.contains("SID_STORAGE_COORDINODE_NAMESPACE"),
+            "{refused}"
+        );
+    }
+}

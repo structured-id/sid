@@ -11,10 +11,16 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "storage-coordinode")]
 use coordinode_core::schema::definition::ConstraintKind;
+#[cfg(feature = "storage-coordinode")]
 use coordinode_embed::{Database, DatabaseError, PackageConstraint, Readiness, SchemaPackage};
-use sid_core::{Error as SidError, Result as SidResult};
+#[cfg(feature = "storage-coordinode")]
+use sid_core::Error as SidError;
+use sid_core::Result as SidResult;
 
+use super::Store;
+#[cfg(feature = "storage-coordinode")]
 use super::storage;
 
 /// How long opening waits for the constraints to come in force over the
@@ -361,7 +367,21 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX sid_history_key_use_owner ON :SidHistoryKeyUse(owner_domain)",
 ];
 
+/// Declare SID's schema in `store` and wait until its constraints hold over
+/// the stored data. A constraint the store refuses, or one not in force
+/// within the wait, refuses the opening: SID never serves without the
+/// uniqueness its writers rely on.
+pub(super) fn declare(store: &Store) -> SidResult<()> {
+    match store {
+        #[cfg(feature = "storage-coordinode")]
+        Store::Embedded(db) => declare_embedded(db),
+        #[cfg(feature = "storage-coordinode-network")]
+        Store::Network(server) => server.declare_schema(UNIQUE, INDEXES, SCHEMA_WAIT),
+    }
+}
+
 /// The package of SID's uniqueness constraints.
+#[cfg(feature = "storage-coordinode")]
 fn package() -> SchemaPackage {
     SchemaPackage {
         constraints: UNIQUE
@@ -379,11 +399,9 @@ fn package() -> SchemaPackage {
     }
 }
 
-/// Declare SID's schema in `db` and wait until its constraints hold over
-/// the stored data. A constraint the store refuses, or one not in force
-/// within the wait, refuses the opening: SID never serves without the
-/// uniqueness its writers rely on.
-pub(super) fn declare(db: &Database) -> SidResult<()> {
+/// [`declare`] in the host's own database.
+#[cfg(feature = "storage-coordinode")]
+fn declare_embedded(db: &Database) -> SidResult<()> {
     let publication = db.publish_schema(package()).map_err(storage)?;
     for statement in INDEXES {
         match db.execute_cypher_shared(statement, None, None, None, None) {

@@ -103,7 +103,7 @@ axum = { workspace = true, optional = true }
 http-body-util = { version = "0.1", optional = true }
 
 [features]
-default = ["telemetry", "storage-pg", "scim", "http", "ui"]
+default = ["telemetry", "storage-pg", "storage-coordinode", "scim", "http", "ui"]
 
 # Serve the annotated RPCs over HTTP (OIDC endpoints, RFC protocol forms)
 # through structured-proxy embedded as a library, at SID_BIND or per
@@ -117,6 +117,10 @@ ui = ["http", "dep:sid-ui-host", "dep:axum", "dep:http-body-util"]
 
 # PostgreSQL storage backend (default for a full deployment).
 storage-pg = ["sid-storage/storage-pg"]
+
+# Records on a separately running CoordiNode server, selected with
+# SID_STORAGE_BACKEND=coordinode; links CoordiNode's network client only.
+storage-coordinode = ["sid-storage/storage-coordinode-network"]
 
 # OpenTelemetry metrics + Prometheus /metrics endpoint.
 # Disable for embedded/IoT: cargo build --no-default-features --features embedded-dev

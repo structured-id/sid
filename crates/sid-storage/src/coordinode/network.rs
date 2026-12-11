@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The placement on a separately running CoordiNode server, through
+//! CoordiNode's network client. A change runs as an interactive transaction
+//! on the client's session; its commit carries an operation reference of
+//! this process's issuer, so a commit whose answer was lost is resolved by
+//! that reference instead of being run again.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
+
+use coordinode_client::{
+    BeginOptions, ClientError, CommitOptions, CoordinodeClient, Issuer, OperationOutcome,
+    OperationRef, Reason, Transaction, Value as Wire,
+};
+use coordinode_core::graph::types::Value;
+use parking_lot::Mutex;
+use sid_core::{Error as SidError, Result as SidResult};
+use tokio::runtime::Handle;
+
+use super::Row;
+
+/// How many settled commits pass before the outcomes the server keeps for
+/// them are released: each answered commit no longer needs its outcome, and
+/// releasing them in rounds costs one call per round instead of per commit.
+const RETIRE_EVERY: u64 = 256;
+
+/// A connected CoordiNode server and this process's issuer on it.
+pub(crate) struct Server {
+    /// Taken only to open a transaction or resolve an operation: the
+    /// transactions themselves run on the client's shared session.
+    client: Mutex<CoordinodeClient>,
+    issuer: Issuer,
+    /// The commits whose outcome is not settled yet, by sequence, and how
+    /// many settled since the last release.
+    outstanding: Mutex<Outstanding>,
+    /// The runtime the client's session runs on: a statement blocks a
+    /// blocking-pool thread on it, as the embedded engine's calls do.
+    runtime: Handle,
+}
+
+#[derive(Default)]
+struct Outstanding {
+    open: BTreeSet<u64>,
+    settled: u64,
+}
+
+impl Server {
+    /// Connect to `endpoint` in `namespace` and enroll this process as a new
+    /// issuer incarnation. A process holds no operation of an earlier one:
+    /// each change resolves its own commit before it returns.
+    pub(crate) async fn connect(endpoint: &str, namespace: &str) -> SidResult<Self> {
+        let mut client = CoordinodeClient::builder(endpoint)
+            .namespace(namespace)
+            .build()
+            .await
+            .map_err(|e| SidError::Unavailable(format!("CoordiNode server {endpoint}: {e}")))?;
+        let issuer = client
+            .enroll_issuer(*uuid::Uuid::new_v4().as_bytes(), None)
+            .await
+            .map_err(client_error)?;
+        Ok(Self {
+            client: Mutex::new(client),
+            issuer,
+            outstanding: Mutex::default(),
+            runtime: Handle::current(),
+        })
+    }
+
+    /// Run `future` to its end on the client's runtime. Called only on a
+    /// blocking-pool thread, never on the runtime's own workers.
+    pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Open a transaction.
+    pub(crate) fn begin(&self) -> SidResult<OpenTransaction<'_>> {
+        let tx = {
+            let mut client = self.client.lock();
+            self.block_on(client.begin_with(BeginOptions::default()))
+        }
+        .map_err(client_error)?;
+        Ok(OpenTransaction {
+            server: self,
+            tx: RefCell::new(Some(tx)),
+        })
+    }
+
+    fn allocate(&self) -> SidResult<OperationRef> {
+        let operation = self.issuer.allocate().map_err(client_error)?;
+        self.outstanding.lock().open.insert(operation.sequence());
+        Ok(operation)
+    }
+
+    /// Mark `operation` settled, and release the settled outcomes once a
+    /// round of them passed. A release that fails is tried again next round:
+    /// it frees server memory and decides nothing.
+    fn settle(&self, operation: &OperationRef) {
+        let below = {
+            let mut outstanding = self.outstanding.lock();
+            outstanding.open.remove(&operation.sequence());
+            outstanding.settled += 1;
+            if outstanding.settled < RETIRE_EVERY {
+                return;
+            }
+            outstanding.settled = 0;
+            outstanding
+                .open
+                .first()
+                .copied()
+                .unwrap_or(self.issuer.state().next_sequence)
+        };
+        let state = self.issuer.state();
+        let retired = {
+            let mut client = self.client.lock();
+            self.block_on(client.retire_operations(&state, below))
+        };
+        if let Err(e) = retired {
+            tracing::warn!(error = %e, "releasing settled CoordiNode operation outcomes");
+        }
+    }
+
+    /// Publish SID's uniqueness constraints (name, label, property) and
+    /// create its lookups, then refuse unless every constraint is in force
+    /// over the stored data within `wait`, as the embedded placement does.
+    pub(crate) fn declare_schema(
+        &self,
+        unique: &[(&str, &str, &str)],
+        indexes: &[&str],
+        wait: Duration,
+    ) -> SidResult<()> {
+        use coordinode_client::schema::{self, SchemaPackage};
+        let mut client = self.client.lock();
+        let publication = self
+            .block_on(
+                client.publish_schema(SchemaPackage {
+                    constraints: unique
+                        .iter()
+                        .map(|(name, label, property)| schema::unique(*name, *label, [*property]))
+                        .collect(),
+                    ready_wait: Some(wait),
+                    ..SchemaPackage::default()
+                }),
+            )
+            .map_err(client_error)?;
+        for statement in indexes {
+            match self.block_on(client.execute_cypher(*statement)) {
+                Ok(_) => {}
+                Err(e) if matches!(e.reason(), Some(Reason::CatalogObjectExists)) => {}
+                Err(e) => return Err(client_error(e)),
+            }
+        }
+        if let Some(failed) = publication.failed().next() {
+            return Err(SidError::Storage(format!(
+                "the store cannot hold the constraint {}: {}",
+                failed.name, failed.failure
+            )));
+        }
+        if let Some(pending) = publication.pending().next() {
+            return Err(SidError::Unavailable(format!(
+                "the constraint {} is not yet in force over the stored records",
+                pending.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// How `operation` stands, final: an operation nothing is recorded of is
+    /// excluded first, so it can never commit later.
+    fn resolve(&self, operation: &OperationRef) -> SidResult<OperationOutcome> {
+        let mut client = self.client.lock();
+        self.block_on(client.resolve_operation(operation, true))
+            .map_err(client_error)
+    }
+}
+
+/// One open transaction on the server.
+pub(crate) struct OpenTransaction<'a> {
+    server: &'a Server,
+    /// Taken by the commit or the rollback.
+    tx: RefCell<Option<Transaction>>,
+}
+
+/// How a statement or a commit was refused.
+pub(crate) enum Refusal {
+    /// For a concurrent transaction: nothing applied, and the whole
+    /// transaction runs again.
+    Contended,
+    /// A unique value already held; `index` names its constraint.
+    Unique { index: String },
+    /// Anything else.
+    Failed(SidError),
+}
+
+/// What a commit established.
+pub(crate) enum Committed {
+    Yes,
+    /// Refused for a concurrent transaction, or proven never applied: the
+    /// change runs again.
+    Contended,
+    /// A unique value taken by a commit after the transaction began: as
+    /// [`Committed::Contended`].
+    Unique,
+}
+
+impl OpenTransaction<'_> {
+    pub(crate) fn run(
+        &self,
+        query: &str,
+        params: HashMap<String, Value>,
+    ) -> Result<Vec<Row>, Refusal> {
+        let params = params
+            .into_iter()
+            .map(|(name, value)| to_wire(value).map(|value| (name, value)))
+            .collect::<SidResult<HashMap<_, _>>>()
+            .map_err(Refusal::Failed)?;
+        let mut slot = self.tx.borrow_mut();
+        let tx = slot.as_mut().ok_or_else(|| {
+            Refusal::Failed(SidError::Internal("transaction already ended".into()))
+        })?;
+        let rows = self
+            .server
+            .block_on(tx.execute_with_params(query.to_owned(), params))
+            .map_err(refusal)?;
+        rows.into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(name, value)| from_wire(value).map(|value| (name, value)))
+                    .collect::<SidResult<BTreeMap<_, _>>>()
+            })
+            .collect::<SidResult<Vec<_>>>()
+            .map_err(Refusal::Failed)
+    }
+
+    /// Commit under a new operation reference; a lost answer is resolved
+    /// through it, never by running the change again unresolved.
+    pub(crate) fn commit(self, overlap_wait: Option<Duration>) -> SidResult<Committed> {
+        let tx = self
+            .tx
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| SidError::Internal("transaction already ended".into()))?;
+        let operation = self.server.allocate()?;
+        let answer = self.server.block_on(tx.commit(CommitOptions {
+            operation: Some(operation),
+            expect: Vec::new(),
+            overlap_wait,
+        }));
+        let committed = match answer {
+            Ok(_) => Ok(Committed::Yes),
+            Err(ClientError::OutcomeUnknown { .. }) => match self.server.resolve(&operation)? {
+                OperationOutcome::Committed { .. } => Ok(Committed::Yes),
+                // Excluded: it never applies, and the change runs again.
+                OperationOutcome::Aborted => Ok(Committed::Contended),
+                outcome => Err(SidError::Storage(format!(
+                    "CoordiNode operation {operation} resolved as {outcome:?}"
+                ))),
+            },
+            Err(ClientError::OperationSettled { outcome, .. }) => match outcome {
+                OperationOutcome::Committed { .. } => Ok(Committed::Yes),
+                outcome => Err(SidError::Storage(format!(
+                    "CoordiNode operation {operation} settled as {outcome:?}"
+                ))),
+            },
+            Err(e) => match refusal(e) {
+                Refusal::Contended => Ok(Committed::Contended),
+                Refusal::Unique { .. } => Ok(Committed::Unique),
+                Refusal::Failed(e) => Err(e),
+            },
+        };
+        self.server.settle(&operation);
+        committed
+    }
+
+    /// End it, applying nothing.
+    pub(crate) fn rollback(self) -> SidResult<()> {
+        match self.tx.borrow_mut().take() {
+            Some(tx) => self.server.block_on(tx.rollback()).map_err(client_error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The refusal `e` is, as the change's retry loop reads it.
+fn refusal(e: ClientError) -> Refusal {
+    match e.reason() {
+        Some(Reason::TransactionConflict | Reason::RevisionMismatch | Reason::InvariantRefused) => {
+            Refusal::Contended
+        }
+        Some(Reason::DuplicateKey) => Refusal::Unique {
+            index: e
+                .server()
+                .and_then(|server| server.index())
+                .unwrap_or("a unique key")
+                .to_owned(),
+        },
+        _ => Refusal::Failed(client_error(e)),
+    }
+}
+
+fn client_error(e: ClientError) -> SidError {
+    SidError::Storage(format!("CoordiNode: {e}"))
+}
+
+/// `value` as the client sends it. A document has no typed form in this
+/// client yet: sending it as bytes or a map would store another type, so it
+/// is refused rather than approximated.
+fn to_wire(value: Value) -> SidResult<Wire> {
+    Ok(match value {
+        Value::Null => Wire::Null,
+        Value::Bool(b) => Wire::Bool(b),
+        Value::Int(i) => Wire::Int(i),
+        Value::Float(f) => Wire::Float(f),
+        Value::String(s) => Wire::String(s),
+        Value::Timestamp(t) => Wire::Timestamp(t),
+        Value::Binary(b) => Wire::Bytes(b),
+        Value::Vector(v) => Wire::Vector(v),
+        Value::MultiVector(v) => Wire::MultiVector(v),
+        Value::Array(items) => {
+            Wire::List(items.into_iter().map(to_wire).collect::<SidResult<_>>()?)
+        }
+        Value::Map(map) => Wire::Map(
+            map.into_iter()
+                .map(|(k, v)| to_wire(v).map(|v| (k, v)))
+                .collect::<SidResult<_>>()?,
+        ),
+        Value::Document(_) => {
+            return Err(SidError::Unavailable(
+                "this CoordiNode client carries no typed document value".into(),
+            ));
+        }
+        other => {
+            return Err(SidError::Internal(format!(
+                "no network form for a {other:?} parameter"
+            )));
+        }
+    })
+}
+
+/// A value the client returned, as the adapter reads it.
+fn from_wire(value: Wire) -> SidResult<Value> {
+    Ok(match value {
+        Wire::Null => Value::Null,
+        Wire::Bool(b) => Value::Bool(b),
+        Wire::Int(i) => Value::Int(i),
+        Wire::Float(f) => Value::Float(f),
+        Wire::String(s) => Value::String(s),
+        Wire::Timestamp(t) => Value::Timestamp(t),
+        Wire::Bytes(b) => Value::Binary(b),
+        Wire::Vector(v) => Value::Vector(v),
+        Wire::MultiVector(v) => Value::MultiVector(v),
+        Wire::List(items) => {
+            Value::Array(items.into_iter().map(from_wire).collect::<SidResult<_>>()?)
+        }
+        Wire::Map(map) => Value::Map(
+            map.into_iter()
+                .map(|(k, v)| from_wire(v).map(|v| (k, v)))
+                .collect::<SidResult<_>>()?,
+        ),
+        Wire::Path(_) => {
+            return Err(SidError::Storage("a path value in a row SID reads".into()));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

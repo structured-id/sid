@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! SID's records in a host's CoordiNode database, through the database handle
-//! the host already holds. Every change runs in one interactive transaction:
+//! SID's records in CoordiNode, in either placement: the host's own database,
+//! through the handle it already holds, or a separately running server,
+//! through CoordiNode's network client. Both run under the same contract.
+//! Every change runs in one interactive transaction:
 //! CoordiNode refuses a commit whose write set another transaction changed
 //! since it began, or whose pinned reads ([`Statements::hold`]) changed, and
 //! the whole transaction is run again from the start. A plain read is not
@@ -9,12 +11,19 @@
 //! every child creation claims its parent ([`Statements::claim`]) and the
 //! parent's deletion, which writes the parent, conflicts with it.
 
+#[cfg(not(any(feature = "storage-coordinode", feature = "storage-coordinode-network")))]
+compile_error!(
+    "the CoordiNode adapter needs a placement: storage-coordinode or storage-coordinode-network"
+);
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(feature = "storage-coordinode")]
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
+#[cfg(feature = "storage-coordinode")]
 use coordinode_embed::{Database, DatabaseError, TransactionId};
 use jiff::Timestamp;
 use sid_core::models::MutationContext;
@@ -44,6 +53,8 @@ mod lifecycle;
 mod login_policy;
 mod machine;
 mod maintenance;
+#[cfg(feature = "storage-coordinode-network")]
+mod network;
 mod operation;
 mod platform_ca;
 mod principal;
@@ -60,7 +71,7 @@ mod site_enrollment;
 mod web_settings;
 mod work;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-coordinode"))]
 mod tests;
 
 /// How long one change keeps running again after conflicts before it is
@@ -94,10 +105,21 @@ fn retry_pause(attempt: u32) -> std::time::Duration {
 /// keeps a stuck store from pinning the caller's thread.
 const SETTING_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// SID's storage over the host's CoordiNode database.
+/// SID's storage in CoordiNode.
 #[derive(Clone)]
 pub struct CoordinodeBackend {
-    db: Arc<Database>,
+    store: Store,
+}
+
+/// Where SID's records are served from.
+#[derive(Clone)]
+enum Store {
+    /// The host's own database.
+    #[cfg(feature = "storage-coordinode")]
+    Embedded(Arc<Database>),
+    /// A separately running server.
+    #[cfg(feature = "storage-coordinode-network")]
+    Network(Arc<network::Server>),
 }
 
 impl CoordinodeBackend {
@@ -105,8 +127,21 @@ impl CoordinodeBackend {
     /// SID's records need, a part declared before kept as it is, and returns
     /// only once its constraints hold: a store that cannot hold them is
     /// refused before anything is served.
+    #[cfg(feature = "storage-coordinode")]
     pub async fn new(db: Arc<Database>) -> SidResult<Self> {
-        let backend = Self { db };
+        Self::open(Store::Embedded(db)).await
+    }
+
+    /// SID's storage on the CoordiNode server at `endpoint`, in its
+    /// namespace `namespace`, with the same schema check as [`Self::new`].
+    #[cfg(feature = "storage-coordinode-network")]
+    pub async fn connect(endpoint: &str, namespace: &str) -> SidResult<Self> {
+        let server = network::Server::connect(endpoint, namespace).await?;
+        Self::open(Store::Network(Arc::new(server))).await
+    }
+
+    async fn open(store: Store) -> SidResult<Self> {
+        let backend = Self { store };
         backend.blocking(schema::declare).await?;
         backend.transaction(operation::init_state).await?;
         backend.transaction(maintenance::init_state).await?;
@@ -117,15 +152,29 @@ impl CoordinodeBackend {
         Ok(backend)
     }
 
-    /// Run `f` on the database off the async runtime: CoordiNode's API
-    /// blocks the calling thread.
+    /// The host's own database this storage is in; refused for a server
+    /// placement, which shares no transaction with the host.
+    #[cfg(feature = "storage-coordinode")]
+    fn embedded(&self) -> SidResult<&Database> {
+        match &self.store {
+            Store::Embedded(db) => Ok(db),
+            #[cfg(feature = "storage-coordinode-network")]
+            Store::Network(_) => Err(SidError::InvalidState(
+                "a host transaction needs the embedded placement".into(),
+            )),
+        }
+    }
+
+    /// Run `f` on the store off the async runtime: CoordiNode's embedded
+    /// API blocks the calling thread, and a server statement blocks on its
+    /// answer the same way.
     async fn blocking<T, F>(&self, f: F) -> SidResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Database) -> SidResult<T> + Send + 'static,
+        F: FnOnce(&Store) -> SidResult<T> + Send + 'static,
     {
-        let db = self.db.clone();
-        tokio::task::spawn_blocking(move || f(&db))
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || f(&store))
             .await
             .map_err(|e| SidError::Internal(format!("CoordiNode call: {e}")))?
     }
@@ -137,7 +186,7 @@ impl CoordinodeBackend {
         T: Send + 'static,
         F: FnMut(&Statements<'_>) -> SidResult<Decision<T>> + Send + 'static,
     {
-        self.blocking(move |db| in_transaction(db, None, change))
+        self.blocking(move |store| in_transaction(store, None, change))
             .await
     }
 
@@ -151,7 +200,7 @@ impl CoordinodeBackend {
         T: Send + 'static,
         F: FnMut(&Statements<'_>) -> SidResult<Decision<T>> + Send + 'static,
     {
-        self.blocking(move |db| in_transaction(db, Some(SETTING_TURN_WAIT), change))
+        self.blocking(move |store| in_transaction(store, Some(SETTING_TURN_WAIT), change))
             .await
     }
 
@@ -239,11 +288,7 @@ pub(super) enum Decision<T> {
 
 /// The statements of one open transaction.
 pub(super) struct Statements<'a> {
-    db: &'a Database,
-    id: TransactionId,
-    /// A time drawn before the transaction began: every commit at or before
-    /// it is in the transaction's snapshot, or not yet in the store at all.
-    snapshot_floor: u64,
+    tx: Tx<'a>,
     /// Set when a statement was refused for a concurrent transaction: the
     /// whole transaction runs again rather than failing.
     contended: Cell<bool>,
@@ -252,6 +297,92 @@ pub(super) struct Statements<'a> {
     /// already admitted instead of being refused at once, and after a
     /// conflict its runs again queue behind the chain's other writers.
     turn: Cell<Option<usize>>,
+}
+
+/// One open transaction in its placement.
+enum Tx<'a> {
+    #[cfg(feature = "storage-coordinode")]
+    Embedded {
+        db: &'a Database,
+        id: TransactionId,
+        /// A time drawn before the transaction began: every commit at or
+        /// before it is in the transaction's snapshot, or not yet in the
+        /// store at all.
+        snapshot_floor: u64,
+    },
+    #[cfg(feature = "storage-coordinode-network")]
+    Network(network::OpenTransaction<'a>),
+}
+
+impl<'a> Statements<'a> {
+    /// Begin a transaction in `store`.
+    fn begin(store: &'a Store) -> SidResult<Self> {
+        let tx = match store {
+            #[cfg(feature = "storage-coordinode")]
+            Store::Embedded(db) => Self::embedded(db)?,
+            #[cfg(feature = "storage-coordinode-network")]
+            Store::Network(server) => Tx::Network(server.begin()?),
+        };
+        Ok(Self {
+            tx,
+            contended: Cell::new(false),
+            turn: Cell::new(None),
+        })
+    }
+
+    #[cfg(feature = "storage-coordinode")]
+    fn embedded(db: &'a Database) -> SidResult<Tx<'a>> {
+        let snapshot_floor = db.read_ts().as_raw();
+        let id = db.begin_transaction().map_err(storage)?;
+        Ok(Tx::Embedded {
+            db,
+            id,
+            snapshot_floor,
+        })
+    }
+
+    /// Commit what the transaction wrote: `true` once it landed, `false`
+    /// when it was refused for a concurrent transaction (a unique value
+    /// taken after the snapshot included) and applied nothing, so the change
+    /// runs again. A commit of the chain's head waits its turn behind the
+    /// commits already admitted.
+    fn commit(self, overlap_wait: Option<std::time::Duration>) -> SidResult<bool> {
+        let overlap_wait = overlap_wait.or(self.turn.get().is_some().then_some(SETTING_TURN_WAIT));
+        match self.tx {
+            #[cfg(feature = "storage-coordinode")]
+            Tx::Embedded { db, id, .. } => {
+                let options = coordinode_embed::db::CommitOptions {
+                    overlap_wait,
+                    ..Default::default()
+                };
+                match db.commit_transaction_with(id, &options) {
+                    Ok(_) => Ok(true),
+                    // A statement already refuses a value its snapshot shows
+                    // held, so a unique value refused at commit was taken by
+                    // a commit after the snapshot. The commit applied
+                    // nothing; the run again decides on what that commit left.
+                    Err(e)
+                        if contention(&e) || matches!(e, DatabaseError::UniqueViolation { .. }) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(storage(e)),
+                }
+            }
+            #[cfg(feature = "storage-coordinode-network")]
+            Tx::Network(tx) => Ok(matches!(tx.commit(overlap_wait)?, network::Committed::Yes)),
+        }
+    }
+
+    /// End the transaction, applying nothing.
+    fn rollback(self) -> SidResult<()> {
+        match self.tx {
+            #[cfg(feature = "storage-coordinode")]
+            Tx::Embedded { db, id, .. } => db.rollback_transaction(id).map_err(storage),
+            #[cfg(feature = "storage-coordinode-network")]
+            Tx::Network(tx) => tx.rollback(),
+        }
+    }
 }
 
 /// The turns of contending writers of one audit chain in this process, one
@@ -279,14 +410,7 @@ impl Statements<'_> {
     }
 
     pub(super) fn run(&self, query: &str, params: Params) -> SidResult<Vec<Row>> {
-        self.db
-            .execute_in_transaction(self.id, query, Some(params.0))
-            .map_err(|e| {
-                if contention(&e) {
-                    self.contended.set(true);
-                }
-                storage(e)
-            })
+        self.execute(query, params, false)
     }
 
     /// Run a statement creating a uniquely keyed record this transaction
@@ -294,38 +418,82 @@ impl Statements<'_> {
     /// commit created it after the snapshot was taken: the transaction runs
     /// again and then finds it, instead of failing.
     pub(super) fn create_absent(&self, query: &str, params: Params) -> SidResult<Vec<Row>> {
-        self.db
-            .execute_in_transaction(self.id, query, Some(params.0))
-            .map_err(|e| {
-                if contention(&e) || matches!(e, DatabaseError::UniqueViolation { .. }) {
+        self.execute(query, params, true)
+    }
+
+    /// Run a statement; `absent` reads a unique-key collision as a record
+    /// created after the snapshot, so the transaction runs again.
+    fn execute(&self, query: &str, params: Params, absent: bool) -> SidResult<Vec<Row>> {
+        match &self.tx {
+            #[cfg(feature = "storage-coordinode")]
+            Tx::Embedded { db, id, .. } => db
+                .execute_in_transaction(*id, query, Some(params.0))
+                .map_err(|e| {
+                    if contention(&e)
+                        || (absent && matches!(e, DatabaseError::UniqueViolation { .. }))
+                    {
+                        self.contended.set(true);
+                    }
+                    storage(e)
+                }),
+            #[cfg(feature = "storage-coordinode-network")]
+            Tx::Network(tx) => tx.run(query, params.0).map_err(|refusal| match refusal {
+                network::Refusal::Contended => {
                     self.contended.set(true);
+                    SidError::Storage("CoordiNode: refused for a concurrent transaction".into())
                 }
-                storage(e)
-            })
+                network::Refusal::Unique { index } => {
+                    if absent {
+                        self.contended.set(true);
+                    }
+                    SidError::Conflict(format!("{index} already exists"))
+                }
+                network::Refusal::Failed(e) => e,
+            }),
+        }
     }
 
     /// Commit only while the node `node` (its `id(n)`) stays as it is now:
     /// a decision built on it is refused, and run again, when another commit
     /// changed or deleted it meanwhile. `false` when it is gone already.
     pub(super) fn hold(&self, node: i64) -> SidResult<bool> {
-        let node = NodeId::from_raw(
-            u64::try_from(node).map_err(|_| SidError::Storage(format!("bad node id {node}")))?,
-        );
-        let Some(version) = self.db.node_version(node).map_err(storage)? else {
-            return Ok(false);
-        };
-        // A version written after the snapshot is not the one the decision
-        // read: holding it would commit that decision over the newer node.
-        if version > self.snapshot_floor {
-            self.contended.set(true);
-            return Err(SidError::Storage(
-                "a held node changed since the transaction began".into(),
-            ));
+        match &self.tx {
+            #[cfg(feature = "storage-coordinode")]
+            Tx::Embedded {
+                db,
+                id,
+                snapshot_floor,
+            } => {
+                let node = NodeId::from_raw(
+                    u64::try_from(node)
+                        .map_err(|_| SidError::Storage(format!("bad node id {node}")))?,
+                );
+                let Some(version) = db.node_version(node).map_err(storage)? else {
+                    return Ok(false);
+                };
+                // A version written after the snapshot is not the one the
+                // decision read: holding it would commit that decision over
+                // the newer node.
+                if version > *snapshot_floor {
+                    self.contended.set(true);
+                    return Err(SidError::Storage(
+                        "a held node changed since the transaction began".into(),
+                    ));
+                }
+                db.expect_node_version(*id, node, Some(version))
+                    .map_err(storage)?;
+                Ok(true)
+            }
+            // The version must come from the transaction's own snapshot and
+            // be checked at its commit: the client reaches neither yet, and
+            // a version read outside the transaction would commit a decision
+            // over a newer node. Refused until the server's read-for-update
+            // of a node is available to it.
+            #[cfg(feature = "storage-coordinode-network")]
+            Tx::Network(_) => Err(SidError::Unavailable(format!(
+                "holding node {node} needs CoordiNode's read-for-update, which this client lacks"
+            ))),
         }
-        self.db
-            .expect_node_version(self.id, node, Some(version))
-            .map_err(storage)?;
-        Ok(true)
     }
 
     /// Hold the parent node `node` for a child this transaction creates, and
@@ -346,6 +514,7 @@ impl Statements<'_> {
 }
 
 /// Why a write in a [`HostTransaction`] or its commit did not report success.
+#[cfg(feature = "storage-coordinode")]
 #[derive(Debug)]
 pub enum HostWriteError {
     /// Refused for a concurrent transaction: nothing applied, and the host
@@ -369,20 +538,26 @@ pub enum HostWriteError {
 /// and transaction give the host's process no access it lacks anyway: this
 /// type is how SID's records are written correctly, not an access boundary.
 /// CoordiNode's API blocks the calling thread: call it off an async runtime.
+#[cfg(feature = "storage-coordinode")]
 pub struct HostTransaction<'a> {
+    id: TransactionId,
     statements: Statements<'a>,
 }
 
+#[cfg(feature = "storage-coordinode")]
 impl<'a> HostTransaction<'a> {
     /// Begin one on `db`, a database a [`CoordinodeBackend`] serves.
     pub fn begin(db: &'a Database) -> SidResult<Self> {
         let snapshot_floor = db.read_ts().as_raw();
         let id = db.begin_transaction().map_err(storage)?;
         Ok(Self {
+            id,
             statements: Statements {
-                db,
-                id,
-                snapshot_floor,
+                tx: Tx::Embedded {
+                    db,
+                    id,
+                    snapshot_floor,
+                },
                 contended: Cell::new(false),
                 turn: Cell::new(None),
             },
@@ -391,7 +566,7 @@ impl<'a> HostTransaction<'a> {
 
     /// The transaction the host runs its own statements in.
     pub fn id(&self) -> TransactionId {
-        self.statements.id
+        self.id
     }
 
     /// Write `registration`, already verified, with everything a
@@ -415,32 +590,22 @@ impl<'a> HostTransaction<'a> {
 
     /// Commit the host's writes and SID's together.
     pub fn commit(self) -> Result<(), HostWriteError> {
-        let Statements { db, id, turn, .. } = self.statements;
         // As `in_transaction`: an audit append commits in turn behind the
-        // commits already admitted. A host's conflict is reported to the
-        // host, which runs its claim again; it takes no chain turn here.
-        let options = coordinode_embed::db::CommitOptions {
-            overlap_wait: turn.get().is_some().then_some(SETTING_TURN_WAIT),
-            ..Default::default()
-        };
-        match db.commit_transaction_with(id, &options) {
-            Ok(_) => Ok(()),
-            // As `in_transaction`: a refusal for a concurrent transaction, or
-            // a unique value taken by a commit after the snapshot, applied
-            // nothing.
-            Err(e) if contention(&e) || matches!(e, DatabaseError::UniqueViolation { .. }) => {
-                Err(HostWriteError::Contended)
-            }
-            // Any other failure of the commit itself leaves its outcome
-            // unestablished.
-            Err(e) => Err(HostWriteError::Unknown(storage(e))),
+        // commits already admitted, and a refusal for a concurrent
+        // transaction (a unique value taken after the snapshot included)
+        // applied nothing. A host's conflict is reported to the host, which
+        // runs its claim again; it takes no chain turn here. Any other
+        // failure of the commit itself leaves its outcome unestablished.
+        match self.statements.commit(None) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(HostWriteError::Contended),
+            Err(e) => Err(HostWriteError::Unknown(e)),
         }
     }
 
     /// End it, applying nothing.
     pub fn rollback(self) -> SidResult<()> {
-        let Statements { db, id, .. } = self.statements;
-        db.rollback_transaction(id).map_err(storage)
+        self.statements.rollback()
     }
 
     fn refusal(&self, e: SidError) -> HostWriteError {
@@ -467,7 +632,7 @@ impl Params {
 }
 
 fn in_transaction<T, F>(
-    db: &Database,
+    store: &Store,
     overlap_wait: Option<std::time::Duration>,
     mut change: F,
 ) -> SidResult<T>
@@ -497,22 +662,19 @@ where
             // when that one ends: give it the time, longer each round.
             std::thread::sleep(retry_pause(attempt));
         }
-        let snapshot_floor = db.read_ts().as_raw();
-        let id = db.begin_transaction().map_err(storage)?;
-        let statements = Statements {
-            db,
-            id,
-            snapshot_floor,
-            contended: Cell::new(false),
-            turn: Cell::new(None),
-        };
+        let statements = Statements::begin(store)?;
         let decided = match change(&statements) {
             Ok(decided) => decided,
             Err(e) => {
-                // A failed statement already ended the transaction.
-                db.rollback_transaction(id).ok();
-                if statements.contended.get() {
-                    conflicted_turn = statements.turn.get();
+                let contended = statements.contended.get();
+                let turn = statements.turn.get();
+                // A failed statement already ended the transaction on the
+                // store: its rollback has nothing left to apply.
+                if let Err(ended) = statements.rollback() {
+                    tracing::debug!(error = %ended, "rollback after a failed CoordiNode statement");
+                }
+                if contended {
+                    conflicted_turn = turn;
                     continue;
                 }
                 return Err(e);
@@ -520,35 +682,16 @@ where
         };
         match decided {
             Decision::Abandon(answer) => {
-                db.rollback_transaction(id).map_err(storage)?;
+                statements.rollback()?;
                 return Ok(answer);
             }
-            Decision::Commit(answer) => match db.commit_transaction_with(
-                id,
-                &coordinode_embed::db::CommitOptions {
-                    overlap_wait: overlap_wait.or(statements
-                        .turn
-                        .get()
-                        .is_some()
-                        .then_some(SETTING_TURN_WAIT)),
-                    ..Default::default()
-                },
-            ) {
-                Ok(_) => return Ok(answer),
-                Err(e) if contention(&e) => {
-                    conflicted_turn = statements.turn.get();
-                    continue;
+            Decision::Commit(answer) => {
+                let turn = statements.turn.get();
+                if statements.commit(overlap_wait)? {
+                    return Ok(answer);
                 }
-                // A statement already refuses a value its snapshot shows
-                // held, so a unique value refused at commit was taken by a
-                // commit after the snapshot. The commit applied nothing; the
-                // run again decides on what that commit left.
-                Err(DatabaseError::UniqueViolation { .. }) => {
-                    conflicted_turn = statements.turn.get();
-                    continue;
-                }
-                Err(e) => return Err(storage(e)),
-            },
+                conflicted_turn = turn;
+            }
         }
     }
     Err(SidError::Storage(format!(
@@ -558,6 +701,7 @@ where
 
 /// A refusal caused by a concurrent transaction, which nothing applied and
 /// a run again resolves on what that transaction left.
+#[cfg(feature = "storage-coordinode")]
 fn contention(e: &DatabaseError) -> bool {
     matches!(
         e,
@@ -567,6 +711,7 @@ fn contention(e: &DatabaseError) -> bool {
     )
 }
 
+#[cfg(feature = "storage-coordinode")]
 fn storage(e: DatabaseError) -> SidError {
     match e {
         // A unique key already held: the record exists. The index names it;

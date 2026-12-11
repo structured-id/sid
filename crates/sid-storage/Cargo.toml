@@ -33,9 +33,17 @@ storage-pg = ["dep:sqlx", "sqlx?/postgres", "sid-ids/sqlx-postgres", "dep:jiff-s
 # SQLite backend (embedded-dev mode)
 storage-sqlite = ["dep:sqlx", "sqlx?/sqlite", "sid-ids/sqlx-sqlite", "dep:libsqlite3-sys"]
 
-# SID's records in a host's CoordiNode database, for a server host that
-# embeds the engine over its own CoordiNode store. No SQL driver.
-storage-coordinode = ["dep:coordinode-embed", "dep:coordinode-core", "dep:rmpv", "dep:rmp-serde", "dep:parking_lot"]
+# SID's records in CoordiNode, whichever placement serves them: the adapter
+# both placements share. No SQL driver.
+coordinode = ["dep:coordinode-core", "dep:rmpv", "dep:rmp-serde", "dep:parking_lot"]
+
+# The placement in a host's own CoordiNode database: a server host that
+# embeds the engine passes the database handle it already opened.
+storage-coordinode = ["coordinode", "dep:coordinode-embed"]
+
+# The placement on a separately running CoordiNode server, reached through
+# CoordiNode's network client; links no database engine.
+storage-coordinode-network = ["coordinode", "dep:coordinode-client", "tokio/rt"]
 
 [dependencies]
 sid-ids = { workspace = true, features = ["std", "serde"] }
@@ -54,6 +62,8 @@ libsqlite3-sys = { version = "0.40", optional = true }
 # The host's CoordiNode database and its value type.
 coordinode-embed = { version = "0.13", optional = true }
 coordinode-core = { version = "0.13", optional = true }
+# A separately running CoordiNode server's network client.
+coordinode-client = { version = "0.13", optional = true }
 # The turns contending writers of one audit chain take after a conflict, on
 # the blocking threads CoordiNode's calls run on.
 parking_lot = { workspace = true, optional = true }
