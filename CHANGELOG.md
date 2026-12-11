@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.83](https://github.com/structured-id/sid/compare/v0.2.82...v0.2.83) - 2026-12-11
+
+### Fixed
+
+- *(authn)* read the browser session context with post ([#1070](https://github.com/structured-id/sid/pull/1070))
+
+### Other
+
+- watch the console page and open a magic link once across replicas ([#1075](https://github.com/structured-id/sid/pull/1075))
+- *(authn)* cover switched subject, hostile names and both UI compositions ([#1073](https://github.com/structured-id/sid/pull/1073))
+
 ## [0.2.82](https://github.com/structured-id/sid/compare/v0.2.81...v0.2.82) - 2026-12-11
 
 ### Other
