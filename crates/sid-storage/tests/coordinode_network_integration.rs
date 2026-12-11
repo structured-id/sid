@@ -87,14 +87,26 @@ async fn storage_opens_again_in_a_namespace_that_holds_it() {
     catalog(format!("DROP NAMESPACE IF EXISTS {namespace}")).await;
 }
 
-/// Opening in a namespace the server does not hold is refused, not created:
-/// the operator provisions SID's namespace.
+/// Opening in a namespace the server does not hold is refused for that
+/// reason, not created: the operator provisions SID's namespace. The same
+/// name opens once provisioned, so the refusal is not an unreachable server
+/// or a refused schema.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unprovisioned_namespace_is_refused() {
     let absent = format!("sid_{}", uuid::Uuid::now_v7().simple());
+    let refused = CoordinodeBackend::connect(&endpoint(), &absent)
+        .await
+        .err()
+        .expect("an unprovisioned namespace is refused");
+    // The server's reason, as the client names it in the storage error.
     assert!(
-        CoordinodeBackend::connect(&endpoint(), &absent)
-            .await
-            .is_err()
+        matches!(&refused, sid_core::Error::Storage(text) if text.contains("UNKNOWN_NAMESPACE")),
+        "{refused:?}"
     );
+    catalog(format!("CREATE NAMESPACE {absent}")).await;
+    let opened = CoordinodeBackend::connect(&endpoint(), &absent)
+        .await
+        .expect("the same name opens once provisioned");
+    drop(opened);
+    catalog(format!("DROP NAMESPACE IF EXISTS {absent}")).await;
 }
