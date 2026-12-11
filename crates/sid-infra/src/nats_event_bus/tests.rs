@@ -1,5 +1,20 @@
 use super::*;
 
+/// A replay's window begins after `from`'s position, or after what the
+/// history had already given up when it opened, whichever is later: history
+/// before `from` that expires is outside the window.
+/// Bug prevented: a window bounded from the stream's first position took
+/// the expiry of history before `from` for a loss of its own messages.
+#[test]
+fn a_window_begins_after_from_or_after_what_was_already_gone() {
+    // `from` within the kept history: the window starts after it.
+    assert_eq!(window_start(3, 10), 10);
+    // `from` before the kept history: after what was gone at the opening.
+    assert_eq!(window_start(12, 10), 11);
+    // An empty stream reports its first position as 0.
+    assert_eq!(window_start(0, 0), 0);
+}
+
 /// A hold that ran out stays out: the event may already be another
 /// replica's, and a late renewal the server accepts must not hand it back.
 #[test]

@@ -15,8 +15,8 @@ use sid_core::models::event::{
     Event, EventFamily, EventFilter, EventRoute, WorkRecipient, event_route,
 };
 use sid_plugin::event_bus::{
-    Delivery, DurableConsumer, EventBus, EventBusError, EventBusResult, Hold,
-    SUBSCRIPTION_CAPACITY, Settlement,
+    Delivery, DurableConsumer, EventBus, EventBusError, EventBusResult, Hold, Observed, Replayed,
+    SUBSCRIPTION_CAPACITY, Settlement, SubscriptionBudget,
 };
 use tokio::sync::mpsc;
 
@@ -203,23 +203,100 @@ impl NatsEventBus {
         subjects: Vec<String>,
         deliver: jetstream::consumer::DeliverPolicy,
     ) -> EventBusResult<jetstream::consumer::pull::Ordered> {
-        let stream = self
-            .jetstream
-            .get_stream(self.topology.history_stream())
-            .await
-            .map_err(|e| EventBusError::SubscribeFailed(format!("get stream: {e}")))?;
-        stream
-            .create_consumer(jetstream::consumer::pull::OrderedConfig {
-                filter_subjects: subjects,
-                deliver_policy: deliver,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| EventBusError::SubscribeFailed(format!("create consumer: {e}")))?
+        let stream = self.history().await?;
+        let consumer = open_ordered(&stream, subjects, deliver).await?;
+        consumer
             .messages()
             .await
             .map_err(|e| EventBusError::SubscribeFailed(format!("messages stream: {e}")))
     }
+
+    /// The history stream.
+    async fn history(&self) -> EventBusResult<jetstream::stream::Stream> {
+        self.jetstream
+            .get_stream(self.topology.history_stream())
+            .await
+            .map_err(|e| EventBusError::SubscribeFailed(format!("get stream: {e}")))
+    }
+
+    /// The history on `subjects` from `deliver` as it stands now: read as
+    /// [`Self::read_history`] reads it, with its window ending at the stream's
+    /// last position before the reader opened. Anything published later,
+    /// while publishers keep writing, lies after that end.
+    async fn read_window(
+        &self,
+        subjects: Vec<String>,
+        deliver: jetstream::consumer::DeliverPolicy,
+        cutoff: Option<jiff::Timestamp>,
+        done: tokio::sync::oneshot::Sender<()>,
+    ) -> EventBusResult<(jetstream::consumer::pull::Ordered, Window)> {
+        let stream = self.history().await?;
+        let state = stream_state(&stream).await?;
+        let consumer = open_ordered(&stream, subjects, deliver).await?;
+        // Counted when the reader opened, so it also counts anything of its
+        // subjects published since `state`: none means the window is empty.
+        let empty = consumer.cached_info().num_pending == 0;
+        let before_from = consumer.cached_info().delivered.stream_sequence;
+        let messages = consumer
+            .messages()
+            .await
+            .map_err(|e| EventBusError::SubscribeFailed(format!("messages stream: {e}")))?;
+        Ok((
+            messages,
+            Window {
+                empty,
+                end: state.last_sequence,
+                // Nothing of the window has been read: a loss is a position
+                // of it the stream gave up, not history before `from`.
+                read_up_to: window_start(state.first_sequence, before_from),
+                read_published: None,
+                checked: None,
+                stream,
+                cutoff,
+                done,
+            },
+        ))
+    }
+}
+
+/// How long a replay waits for its window's next message before it asks
+/// the stream whether that message is still there.
+const WINDOW_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An ordered consumer of `stream` on `subjects` from `deliver`.
+async fn open_ordered(
+    stream: &jetstream::stream::Stream,
+    subjects: Vec<String>,
+    deliver: jetstream::consumer::DeliverPolicy,
+) -> EventBusResult<jetstream::consumer::Consumer<jetstream::consumer::pull::OrderedConfig>> {
+    stream
+        .create_consumer(jetstream::consumer::pull::OrderedConfig {
+            filter_subjects: subjects,
+            deliver_policy: deliver,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| EventBusError::SubscribeFailed(format!("create consumer: {e}")))
+}
+
+/// The last position before a replay's window, which no expiry of the
+/// window can precede: the later of the position before `from` (as the
+/// replay's consumer reports it on opening, `before_from`) and the
+/// position before the stream's first kept message then (`first_kept`; an
+/// empty stream reports 0).
+fn window_start(first_kept: u64, before_from: u64) -> u64 {
+    first_kept.saturating_sub(1).max(before_from)
+}
+
+/// The positions `stream` holds now.
+async fn stream_state(
+    stream: &jetstream::stream::Stream,
+) -> EventBusResult<jetstream::stream::State> {
+    stream
+        .get_info()
+        .await
+        .map(|info| info.state)
+        .map_err(|e| EventBusError::SubscribeFailed(format!("stream info: {e}")))
 }
 
 /// Refuses `event` unless its route is one `accepts` for `family`.
@@ -281,7 +358,11 @@ impl EventBus for NatsEventBus {
             .await
     }
 
-    async fn subscribe(&self, filter: EventFilter) -> EventBusResult<mpsc::Receiver<Event>> {
+    async fn subscribe(
+        &self,
+        filter: EventFilter,
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<mpsc::Receiver<Observed>> {
         let subjects = self
             .topology
             .history_filters(&filter.event_types)
@@ -292,7 +373,7 @@ impl EventBus for NatsEventBus {
             .read_history(subjects, jetstream::consumer::DeliverPolicy::New)
             .await?;
         let (tx, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
-        tokio::spawn(forward_history(messages, tx, None));
+        tokio::spawn(forward_history(messages, tx, budget, None));
         Ok(rx)
     }
 
@@ -442,7 +523,8 @@ impl EventBus for NatsEventBus {
         from: jiff::Timestamp,
         to: Option<jiff::Timestamp>,
         filter: EventFilter,
-    ) -> EventBusResult<mpsc::Receiver<Event>> {
+        budget: SubscriptionBudget,
+    ) -> EventBusResult<Replayed> {
         let subjects = self
             .topology
             .history_filters(&filter.event_types)
@@ -451,15 +533,20 @@ impl EventBus for NatsEventBus {
         // On the history only: replay reads facts and never hands anyone work.
         let start_time = time::OffsetDateTime::from_unix_timestamp_nanos(from.as_nanosecond())
             .map_err(|e| EventBusError::InvalidReplayWindow(format!("start {from}: {e}")))?;
-        let messages = self
-            .read_history(
+        // The window is the history as it stands at this request (`to` may
+        // end it earlier).
+        let (done, complete) = tokio::sync::oneshot::channel();
+        let (messages, window) = self
+            .read_window(
                 subjects,
                 jetstream::consumer::DeliverPolicy::ByStartTime { start_time },
+                to,
+                done,
             )
             .await?;
-        let (tx, rx) = mpsc::channel(SUBSCRIPTION_CAPACITY);
-        tokio::spawn(forward_history(messages, tx, to));
-        Ok(rx)
+        let (tx, events) = mpsc::channel(SUBSCRIPTION_CAPACITY);
+        tokio::spawn(forward_history(messages, tx, budget, Some(window)));
+        Ok(Replayed { events, complete })
     }
 
     async fn health_check(&self) -> EventBusResult<()> {
@@ -473,34 +560,205 @@ impl EventBus for NatsEventBus {
     }
 }
 
+/// A replay's window: the messages of its subjects at stream positions up
+/// to `end`, the stream's last when it was opened, ending earlier at the
+/// first event at or after `cutoff`; `done` reports it read whole. A
+/// message of the window the stream gave up before it was read (its age
+/// limit) is a loss: the replay ends unreported, never with a message from
+/// after `end` in its place.
+struct Window {
+    /// Nothing of its subjects was there to read when it opened.
+    empty: bool,
+    end: u64,
+    /// The last stream position read for the window, and when it was
+    /// published (none yet read).
+    read_up_to: u64,
+    read_published: Option<time::OffsetDateTime>,
+    /// The last check that found nothing lost: when it was made (this
+    /// process's monotonic clock) and the publication time of the stream's
+    /// first message then (the broker's clock).
+    checked: Option<(tokio::time::Instant, time::OffsetDateTime)>,
+    stream: jetstream::stream::Stream,
+    cutoff: Option<jiff::Timestamp>,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Window {
+    fn complete(self) {
+        if self.done.send(()).is_err() {
+            tracing::debug!("replay reader left as its window completed");
+        }
+    }
+
+    /// Whether no position after the last one read can have expired yet,
+    /// from the broker's own data. The history's only retention limit is
+    /// age, so a message expires `max_age` after its publication by the
+    /// broker's clock. At the last check the stream's first message,
+    /// published at `first`, was still kept: the broker's time then was
+    /// before `first + max_age`. The positions after the last one read were
+    /// published no earlier than it, at `last`, and expire no earlier than
+    /// `last + max_age`. So none can have expired while less than
+    /// `last - first` has passed since that check, measured here. No
+    /// agreement between this process's clock and the broker's is assumed.
+    fn surely_kept(&self) -> bool {
+        let (Some((at, first)), Some(last)) = (self.checked, self.read_published) else {
+            return false;
+        };
+        let Ok(margin) = std::time::Duration::try_from(last - first) else {
+            return false;
+        };
+        at.elapsed() < margin
+    }
+
+    /// Whether the window can no longer be established whole: the stream
+    /// gave up a position after the last one read for it. An answer that
+    /// finds none is remembered for [`Self::surely_kept`].
+    ///
+    /// The stream keeps no record of what it gave up, its subjects included.
+    /// Positions given up after the last one read may have been other
+    /// subjects only, the window intact; that is then not known, so the
+    /// replay is interrupted, not declared to have lost an event. Since the
+    /// history gives up messages oldest first, this happens once the last
+    /// message read for the window has itself expired; history before
+    /// `from` is outside the window (see [`window_start`]).
+    async fn lost(&mut self) -> bool {
+        let at = tokio::time::Instant::now();
+        match stream_state(&self.stream).await {
+            Ok(state) if state.first_sequence > self.read_up_to + 1 => true,
+            Ok(state) => {
+                self.checked = Some((at, state.first_timestamp));
+                false
+            }
+            Err(e) => {
+                tracing::warn!("the replay cannot see its history: {e}");
+                true
+            }
+        }
+    }
+}
+
 /// Forward history `messages` into `tx` until the stream ends or fails, the
-/// reader goes away, or an event at or after `cutoff` arrives. While `tx` is
-/// full nothing more is read, which is what holds the server back.
+/// reader goes away, or a replay's `window` is read (then it is reported
+/// complete, the only end that is). Each message waits for room in `tx` and
+/// in `budget` (its JSON length) before it is decoded: while there is none
+/// nothing more is read, which holds the server back. Every wait also ends
+/// when the reader goes away, so a quiet history or a full budget does not
+/// keep this reader, and its consumer, alive.
 async fn forward_history(
     mut messages: jetstream::consumer::pull::Ordered,
-    tx: mpsc::Sender<Event>,
-    cutoff: Option<jiff::Timestamp>,
+    tx: mpsc::Sender<Observed>,
+    budget: SubscriptionBudget,
+    mut window: Option<Window>,
 ) {
     use futures::StreamExt;
-    while let Some(read) = messages.next().await {
-        let msg = match read {
-            Ok(msg) => msg,
-            Err(e) => {
-                tracing::warn!("history read ended: {e}");
-                break;
+    if window.as_ref().is_some_and(|w| w.empty) {
+        if let Some(window) = window.take() {
+            window.complete();
+        }
+        return;
+    }
+    loop {
+        let read = tokio::select! {
+            () = tx.closed() => return,
+            read = messages.next() => Some(read),
+            // A window's message that does not come may be gone.
+            () = tokio::time::sleep(WINDOW_IDLE), if window.is_some() => None,
+        };
+        let read = match (read, window.as_mut()) {
+            (Some(read), _) => read,
+            (None, Some(window)) => {
+                if window.lost().await {
+                    tracing::warn!(
+                        "the history gave up positions of the replay window; it cannot be read whole"
+                    );
+                    return;
+                }
+                continue;
             }
+            (None, None) => continue,
+        };
+        let msg = match read {
+            Some(Ok(msg)) => msg,
+            Some(Err(e)) => {
+                tracing::warn!("history read ended: {e}");
+                return;
+            }
+            None => return,
+        };
+        // The window's last message: nothing of its subjects follows it.
+        let mut last = false;
+        if let Some(open) = window.as_mut() {
+            let (position, pending, published) = match msg.info() {
+                Ok(info) => (info.stream_sequence, info.pending, info.published),
+                Err(e) => {
+                    tracing::warn!("history message without its position: {e}");
+                    return;
+                }
+            };
+            if position > open.end {
+                // After the window: it is whole only if nothing of it was
+                // lost; never handed out in a lost message's place.
+                if open.lost().await {
+                    tracing::warn!(
+                        "the history gave up positions of the replay window; it cannot be read whole"
+                    );
+                    return;
+                }
+                if let Some(whole) = window.take() {
+                    whole.complete();
+                }
+                return;
+            }
+            // Positions skipped here may be other subjects, or messages of
+            // the window the stream gave up: moving past them is safe only
+            // once it is known they were not given up.
+            if position > open.read_up_to + 1 && !open.surely_kept() && open.lost().await {
+                tracing::warn!(
+                    "the history gave up positions of the replay window; it cannot be read whole"
+                );
+                return;
+            }
+            open.read_up_to = position;
+            open.read_published = Some(published);
+            last = pending == 0;
+        }
+        // `reserve` itself fails once the reader is gone.
+        let Ok(slot) = tx.reserve().await else {
+            return;
+        };
+        let charge = tokio::select! {
+            () = tx.closed() => return,
+            charge = budget.charge(msg.payload.len()) => charge,
         };
         match serde_json::from_slice::<Event>(&msg.payload) {
-            Ok(event) if cutoff.is_some_and(|cutoff| event.time >= cutoff) => break,
+            Ok(event)
+                if window
+                    .as_ref()
+                    .and_then(|w| w.cutoff)
+                    .is_some_and(|cutoff| event.time >= cutoff) =>
+            {
+                if let Some(window) = window.take() {
+                    window.complete();
+                }
+                return;
+            }
             Ok(event) => match event.validate() {
                 Err(e) => tracing::warn!("invalid CloudEvents envelope, skipping: {e}"),
-                Ok(()) => {
-                    if tx.send(event).await.is_err() {
-                        break;
-                    }
-                }
+                Ok(()) => slot.send(Observed { event, charge }),
             },
             Err(e) => tracing::warn!("failed to deserialize NATS event: {e}"),
+        }
+        if last && let Some(mut whole) = window.take() {
+            // Nothing follows on a quiet history: whole unless the stream
+            // gave up positions of it before they were read.
+            if whole.lost().await {
+                tracing::warn!(
+                    "the history gave up positions of the replay window; it cannot be read whole"
+                );
+                return;
+            }
+            whole.complete();
+            return;
         }
     }
 }
