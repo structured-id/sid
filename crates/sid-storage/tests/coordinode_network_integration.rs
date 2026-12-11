@@ -58,8 +58,7 @@ async fn setup() -> CoordinodeBackend {
 /// its outcome.
 async fn finish(backend: CoordinodeBackend, outcome: Result<(), tokio::task::JoinError>) {
     drop(backend);
-    // The scenario provisioned it, so it exists: the server's statement has
-    // no IF EXISTS form.
+    // The scenario provisioned it, so it exists and is dropped by name.
     if let Some(namespace) = SCENARIO.get() {
         catalog(format!("DROP NAMESPACE {namespace}")).await;
     }
