@@ -797,6 +797,82 @@ async fn a_checker_names_a_user_by_the_targets_subject() {
     );
 }
 
+/// An incoming user's local record is named by the subject its trusted
+/// issuer gave it, the one this installation's applications receive: the
+/// grant held by that record decides. The record's own row id is no subject
+/// this hop issues and is denied like a subject naming nobody.
+/// Bug prevented: a named question about an incoming user answered by the
+/// internal id of its local record, or that user's grant unreachable by the
+/// subject its applications actually see.
+#[tokio::test]
+async fn a_checker_names_an_incoming_user_by_its_received_subject() {
+    let a = asking().await;
+    a.grant(sid_core::models::Role::permission_checker(), &a.orders)
+        .await;
+    let audit = || sid_core::models::AuditEntry::system("test", "incoming").into();
+    // A record admitted for the subject its trusted issuer named.
+    let received = uuid::Uuid::now_v7();
+    let mut record = sid_core::models::Profile::new(None::<&str>);
+    record.profile_type = sid_core::models::ProfileType::Federated;
+    let principal = sid_core::models::Principal::new_federated_subject(
+        record.id,
+        "https://central.sid.example.com/i/central",
+        &received.to_string(),
+    );
+    a.svc
+        .storage
+        .register_profile(
+            &sid_core::models::NewRegistration {
+                profile: record.clone(),
+                principal,
+                email: None,
+                phone: None,
+                credential: None,
+                source: None,
+                target: sid_core::models::RegistrationTarget::NewProfile,
+                history: None,
+                enrollment: None,
+                source_recording: sid_core::models::SourceRecording::AsGiven,
+                webauthn_user_handle: None,
+            },
+            audit(),
+        )
+        .await
+        .unwrap();
+    let mut reader =
+        sid_core::models::Role::new(ProjectId::SYSTEM, "incoming-reader", "Incoming reader");
+    reader.permissions = vec!["orders.read".into()];
+    a.svc.storage.create_role(&reader, audit()).await.unwrap();
+    a.svc
+        .storage
+        .create_role_assignment(
+            &sid_core::models::RoleAssignment::new(
+                sid_core::models::RoleAssignmentPrincipal::Profile(record.id),
+                reader.id,
+            )
+            .on_resource(a.orders.id),
+            audit(),
+        )
+        .await
+        .unwrap();
+    let token = a.token().await;
+    let issuer = a.svc.issuer.canonical_url.clone();
+    let ask = |subject: String| {
+        a.authz.check_permission(bearing(
+            &token,
+            about_profile("orders.read", &a.orders, &issuer, &subject),
+        ))
+    };
+    let by_subject = ask(received.to_string()).await.unwrap().into_inner();
+    assert_eq!(outcome(&by_subject), PermissionOutcome::Allowed);
+    let by_record = ask(record.id.to_string()).await.unwrap().into_inner();
+    assert_eq!(
+        outcome(&by_record),
+        PermissionOutcome::Denied,
+        "the record's own id names no subject"
+    );
+}
+
 /// A subject of another issuer, or one the target's hop never issues, is
 /// no subject of this target and is refused, never evaluated.
 #[tokio::test]

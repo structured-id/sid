@@ -320,6 +320,7 @@ macro_rules! __storage_conformance {
                 test_local_profile_keeps_its_id_when_unlinked
                 test_held_subject_refuses_a_second_owner
                 test_racing_writers_of_one_subject_converge
+                test_racing_local_and_received_subject_converge
                 test_imported_assignment_keeps_one_owner
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],operation:
