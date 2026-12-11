@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.86](https://github.com/structured-id/sid/compare/v0.2.85...v0.2.86) - 2026-12-11
+
+### Fixed
+
+- *(events)* end event streams with their authority, budget and server ([#1083](https://github.com/structured-id/sid/pull/1083))
+
 ## [0.2.85](https://github.com/structured-id/sid/compare/v0.2.84...v0.2.85) - 2026-12-11
 
 ### Other
