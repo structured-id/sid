@@ -3,7 +3,8 @@
 // application in the console, connect it, then sign in as two accounts and
 // read a note as its owner, as the other account and with no session. On the
 // same stand it then walks the installation's consent page beyond the
-// recipe's own path (./consent.ts).
+// recipe's own path (./consent.ts) and its browser session at the
+// authorization endpoint (./sso.ts).
 //
 // Run from this directory: `npm ci`, `npx playwright install chromium`,
 // `node walk.ts`. It starts the parent directory's Compose file as a project
@@ -20,6 +21,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright";
 import { consentScenarios } from "./consent.ts";
+import { ssoScenarios } from "./sso.ts";
 
 const recipe = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const envFile = resolve(recipe, ".env");
@@ -260,6 +262,19 @@ try {
     account,
     register,
     applicationLog: () => compose("logs", "app"),
+  });
+
+  // The installation's browser session at its authorization endpoint.
+  await ssoScenarios({
+    browser,
+    sid: SID,
+    app: APP,
+    clientId: client.clientId,
+    owner: first,
+    ownerAccount: owner,
+    expect,
+    account,
+    register,
   });
 } catch (caught) {
   failure = caught;

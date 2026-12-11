@@ -1,0 +1,224 @@
+// The installation's browser session at its authorization endpoint, in a real
+// browser, on the stand walk.ts starts: a silent request answers from an
+// existing session or says which interaction it needs, a request for a fresh
+// sign-in asks for the password again and then completes the same request,
+// and requests the installation must refuse never reach the application.
+// The authorization requests are built here from the application's
+// registration; their answers are read from the callback address the browser
+// reaches, before the application handles them.
+import { createHash, randomBytes } from "node:crypto";
+import type { Browser, Page } from "playwright";
+
+export interface SsoStand {
+  browser: Browser;
+  /** The installation's issuer. */
+  sid: string;
+  /** The application's public address; its callback is `${app}/callback`. */
+  app: string;
+  clientId: string;
+  /** A browser with a session at the installation and the application allowed. */
+  owner: Page;
+  ownerAccount: { login: string; password: string };
+  expect(what: string, got: unknown, wanted: unknown): void;
+  account(name: string): { login: string; password: string };
+  register(page: Page, who: { login: string; password: string }): Promise<void>;
+}
+
+interface Endpoints {
+  authorization: string;
+  endSession: string;
+}
+
+async function endpoints(sid: string): Promise<Endpoints> {
+  const metadata = (await (
+    await fetch(`${sid}/.well-known/openid-configuration`)
+  ).json()) as { authorization_endpoint: string; end_session_endpoint: string };
+  return {
+    authorization: metadata.authorization_endpoint,
+    endSession: metadata.end_session_endpoint,
+  };
+}
+
+/** An authorization request of the application, with its own state. */
+function request(
+  stand: SsoStand,
+  at: Endpoints,
+  extra: Record<string, string> = {},
+): { url: string; state: string } {
+  const state = randomBytes(16).toString("base64url");
+  const verifier = randomBytes(32).toString("base64url");
+  const url = new URL(at.authorization);
+  const params = {
+    response_type: "code",
+    client_id: stand.clientId,
+    redirect_uri: `${stand.app}/callback`,
+    scope: "openid",
+    state,
+    nonce: randomBytes(16).toString("base64url"),
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    code_challenge_method: "S256",
+    ...extra,
+  };
+  for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+  return { url: url.toString(), state };
+}
+
+/** Opens `url` in `page` and returns the callback address it reaches. */
+async function answer(stand: SsoStand, page: Page, url: string): Promise<URL> {
+  const reached = page.waitForURL(
+    (address) => address.href.startsWith(`${stand.app}/callback`),
+    { timeout: 60_000 },
+  );
+  await page.goto(url);
+  await reached;
+  return new URL(page.url());
+}
+
+async function silentFromTheSession(stand: SsoStand, at: Endpoints): Promise<void> {
+  const silent = request(stand, at, { prompt: "none" });
+  const got = await answer(stand, stand.owner, silent.url);
+  stand.expect("a silent request with a session is refused", got.searchParams.get("error"), null);
+  stand.expect("a silent request with a session gets a code", got.searchParams.has("code"), true);
+  stand.expect("its state", got.searchParams.get("state"), silent.state);
+}
+
+async function silentWithoutASession(stand: SsoStand, at: Endpoints): Promise<void> {
+  const page = await (await stand.browser.newContext()).newPage();
+  const silent = request(stand, at, { prompt: "none" });
+  const got = await answer(stand, page, silent.url);
+  stand.expect("a silent request with no session", got.searchParams.get("error"), "login_required");
+  stand.expect("a code with no session", got.searchParams.has("code"), false);
+  stand.expect("its state", got.searchParams.get("state"), silent.state);
+  await page.context().close();
+}
+
+async function silentWithoutConsent(stand: SsoStand, at: Endpoints): Promise<void> {
+  const page = await (await stand.browser.newContext()).newPage();
+  await stand.register(page, stand.account("silent"));
+  const silent = request(stand, at, { prompt: "none" });
+  const got = await answer(stand, page, silent.url);
+  stand.expect(
+    "a silent request of an account that decided nothing",
+    got.searchParams.get("error"),
+    "consent_required",
+  );
+  stand.expect("a code without consent", got.searchParams.has("code"), false);
+  await page.context().close();
+}
+
+/**
+ * `prompt=login` with a live session: the sign-in page asks for the password,
+ * and the same request then completes with no second decision.
+ */
+async function freshSignIn(stand: SsoStand, at: Endpoints): Promise<void> {
+  const page = stand.owner;
+  const fresh = request(stand, at, { prompt: "login" });
+  await page.goto(fresh.url, { waitUntil: "networkidle" });
+  await page.waitForURL((url) => url.pathname === "/account/login", { timeout: 30_000 });
+  stand.expect("prompt=login shows the sign-in page", new URL(page.url()).pathname, "/account/login");
+  const reached = page.waitForURL(
+    (address) => address.href.startsWith(`${stand.app}/callback`),
+    { timeout: 120_000 },
+  );
+  await page.getByLabel("Login").fill(stand.ownerAccount.login);
+  await page.getByLabel("Password", { exact: true }).fill(stand.ownerAccount.password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await reached;
+  const got = new URL(page.url());
+  stand.expect("the request completes after the fresh sign-in", got.searchParams.has("code"), true);
+  stand.expect("the completed request's state", got.searchParams.get("state"), fresh.state);
+}
+
+/** The session cookie is out of the page's reach and no token is kept in it. */
+async function nothingForScripts(stand: SsoStand): Promise<void> {
+  const page = stand.owner;
+  await page.goto(`${stand.sid}/account/`, { waitUntil: "networkidle" });
+  const session = (await page.context().cookies(stand.sid)).filter((cookie) =>
+    cookie.name.includes("sid_session"),
+  );
+  stand.expect("the installation's session cookies", session.length > 0, true);
+  for (const cookie of session) {
+    stand.expect(`${cookie.name} is HttpOnly`, cookie.httpOnly, true);
+    stand.expect(`${cookie.name} SameSite`, cookie.sameSite, "Lax");
+    stand.expect(`${cookie.name} has a domain`, cookie.domain.startsWith("."), false);
+  }
+  const visible = await page.evaluate(() => ({
+    cookies: document.cookie,
+    stored: [localStorage, sessionStorage].flatMap((store) =>
+      Object.keys(store).map((key) => store.getItem(key) ?? ""),
+    ),
+  }));
+  stand.expect("a session cookie readable by the page", visible.cookies.includes("sid_session"), false);
+  stand.expect(
+    "a token kept in the page's storage",
+    visible.stored.some((value) => /eyJ[A-Za-z0-9_-]{8,}\./.test(value)),
+    false,
+  );
+}
+
+/** The sign-in page is not framable and runs under a content policy. */
+async function pageProtection(stand: SsoStand): Promise<void> {
+  const response = await fetch(`${stand.sid}/account/login`);
+  const policy = response.headers.get("content-security-policy") ?? "";
+  stand.expect("the sign-in page has a content security policy", policy.length > 0, true);
+  const framing =
+    /frame-ancestors\s+'none'/.test(policy) ||
+    (response.headers.get("x-frame-options") ?? "").toUpperCase() === "DENY";
+  stand.expect("the sign-in page refuses framing", framing, true);
+}
+
+/** Requests the installation refuses stay on its pages. */
+async function refusals(stand: SsoStand, at: Endpoints): Promise<void> {
+  const page = stand.owner;
+  const foreign = request(stand, at, { redirect_uri: "https://evil.example.com/callback" });
+  await page.goto(foreign.url, { waitUntil: "networkidle" });
+  stand.expect(
+    "an unregistered redirect URI stays at the installation",
+    new URL(page.url()).origin === new URL(stand.sid).origin,
+    true,
+  );
+
+  const forged = new URL(at.authorization);
+  forged.searchParams.set("client_id", stand.clientId);
+  forged.searchParams.set("request_uri", `urn:ietf:params:oauth:request_uri:${randomBytes(16).toString("base64url")}`);
+  await page.goto(forged.toString(), { waitUntil: "networkidle" });
+  stand.expect(
+    "a forged continuation reaches the application",
+    page.url().startsWith(`${stand.app}/callback`),
+    false,
+  );
+}
+
+/**
+ * An end-session request with no ID token hint asks the browser to confirm
+ * and ends nothing by itself.
+ */
+async function unsolicitedLogout(stand: SsoStand, at: Endpoints): Promise<void> {
+  const page = stand.owner;
+  await page.goto(at.endSession, { waitUntil: "networkidle" });
+  stand.expect(
+    "an unsolicited end-session stays at the installation",
+    new URL(page.url()).origin === new URL(stand.sid).origin,
+    true,
+  );
+  const silent = request(stand, at, { prompt: "none" });
+  const got = await answer(stand, page, silent.url);
+  stand.expect(
+    "the session after an unconfirmed end-session",
+    got.searchParams.has("code"),
+    true,
+  );
+}
+
+/** Every browser-session scenario, in an order that keeps the owner signed in. */
+export async function ssoScenarios(stand: SsoStand): Promise<void> {
+  const at = await endpoints(stand.sid);
+  await silentFromTheSession(stand, at);
+  await silentWithoutASession(stand, at);
+  await silentWithoutConsent(stand, at);
+  await nothingForScripts(stand);
+  await pageProtection(stand);
+  await refusals(stand, at);
+  await unsolicitedLogout(stand, at);
+  await freshSignIn(stand, at);
+}
