@@ -4053,10 +4053,8 @@ async fn a_delayed_approval_never_restores_a_disconnected_consent() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        held.status,
-        sid_core::models::AuthorizationStatus::AwaitingConsent
-    );
+    // The disconnect superseded the request awaiting a decision.
+    assert_eq!(held.status, sid_core::models::AuthorizationStatus::Expired);
 }
 
 /// A client requiring an attestation this installation cannot deliver: the

@@ -595,10 +595,11 @@ async fn existing_consent(
 
 /// A delayed approval never undoes a disconnect committed after its review:
 /// the review was built on the holder's consent, the holder disconnected the
-/// site, and the approval reaching the store afterwards is stale and writes
-/// nothing, so no consent reappears. A new review after the disconnect,
-/// built on no consent, may grant again. Bug prevented: the approval
-/// recreated the deleted consent and granted it anew.
+/// site, which supersedes the request still awaiting a decision, and the
+/// approval reaching the store afterwards writes nothing, so no consent
+/// reappears. A new request after the disconnect, built on no consent, may
+/// be approved afresh. Bug prevented: the approval recreated the deleted
+/// consent and granted it anew.
 pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn StorageBackend) {
     let (operation, session) = awaiting(backend).await;
     let held = existing_consent(backend, &operation).await;
@@ -617,7 +618,7 @@ pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn Sto
             )
             .await
             .unwrap(),
-        DecisionOutcome::Stale
+        DecisionOutcome::NotFound
     );
     assert!(
         backend
@@ -632,11 +633,12 @@ pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn Sto
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);
+    assert_eq!(stored.status, AuthorizationStatus::Expired);
 
+    let fresh_request = beside(backend, &operation).await;
     let fresh = backend
         .decide_authorization_operation(
-            operation.id,
+            fresh_request.id,
             session.id,
             0,
             &approve(),
@@ -699,6 +701,113 @@ pub async fn test_delayed_approval_after_a_claim_revocation_is_stale(backend: &d
         .unwrap()
         .unwrap();
     assert!(after.same_state(&revoked), "the revocation was undone");
+}
+
+/// Another stored operation of the same Profile, session and client as
+/// `operation`, awaiting consent: an independent request reviewed beside it.
+async fn beside(
+    backend: &dyn StorageBackend,
+    operation: &AuthorizationOperation,
+) -> AuthorizationOperation {
+    let other = AuthorizationOperation {
+        id: AuthorizationOperationId::generate(),
+        ..operation.clone()
+    };
+    backend
+        .create_authorization_operation(&other, test_audit())
+        .await
+        .unwrap();
+    other
+}
+
+/// A delayed approval never restores access the holder ended, even when the
+/// consent it was reviewed over (none) reads the same again: two requests are
+/// reviewed before any consent, the second is approved and creates one, the
+/// holder disconnects, and the first approval arriving afterwards records
+/// nothing. The disconnect supersedes the requests still awaiting a decision,
+/// so absence before and after it is never taken for the same state. The
+/// decided second request keeps its outcome, and a new request after the
+/// disconnect can be approved afresh. Bug prevented: the late approval
+/// recreated the consent the holder had just disconnected.
+pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
+    backend: &dyn StorageBackend,
+) {
+    let (first, session) = awaiting(backend).await;
+    let second = beside(backend, &first).await;
+    let now = Timestamp::now();
+    let granted = backend
+        .decide_authorization_operation(
+            second.id,
+            session.id,
+            0,
+            &approve(),
+            &reviewed(),
+            None,
+            now,
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(granted, DecisionOutcome::Recorded(_)),
+        "{granted:?}"
+    );
+    let consent = backend
+        .get_consent_by_client(first.profile_id, &first.client_id)
+        .await
+        .unwrap()
+        .expect("the second request's consent");
+    assert!(
+        backend
+            .delete_consent(consent.id, test_audit())
+            .await
+            .unwrap()
+    );
+
+    let late = backend
+        .decide_authorization_operation(
+            first.id,
+            session.id,
+            0,
+            &approve(),
+            &reviewed(),
+            None,
+            Timestamp::now(),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(late, DecisionOutcome::NotFound);
+    assert!(
+        backend
+            .get_consent_by_client(first.profile_id, &first.client_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the disconnected consent reappeared"
+    );
+    let decided = backend
+        .authorization_operation(second.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.status, AuthorizationStatus::Approved);
+
+    let fresh = beside(backend, &first).await;
+    let again = backend
+        .decide_authorization_operation(
+            fresh.id,
+            session.id,
+            0,
+            &approve(),
+            &reviewed(),
+            None,
+            Timestamp::now(),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(again, DecisionOutcome::Recorded(_)), "{again:?}");
 }
 
 /// Another session, or an expired operation, takes no decision.

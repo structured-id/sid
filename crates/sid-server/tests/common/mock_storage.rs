@@ -3915,7 +3915,18 @@ impl StorageBackend for MockStorage {
             return Ok(false);
         }
         inner.owe(&ctx)?;
-        inner.consents.remove(&id.0);
+        if let Some(consent) = inner.consents.remove(&id.0) {
+            // As the stores: the disconnect supersedes the pair's requests
+            // still awaiting a decision.
+            for op in inner.authorization_operations.values_mut() {
+                if op.profile_id == consent.profile_id
+                    && op.client_id == consent.client_id
+                    && op.status == sid_core::models::AuthorizationStatus::AwaitingConsent
+                {
+                    op.status = sid_core::models::AuthorizationStatus::Expired;
+                }
+            }
+        }
         Ok(true)
     }
 
