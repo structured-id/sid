@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.85](https://github.com/structured-id/sid/compare/v0.2.84...v0.2.85) - 2026-12-11
+
+### Other
+
+- one owner per issued subject and named checks for incoming users ([#1080](https://github.com/structured-id/sid/pull/1080))
+
 ## [0.2.84](https://github.com/structured-id/sid/compare/v0.2.83...v0.2.84) - 2026-12-11
 
 ### Fixed
