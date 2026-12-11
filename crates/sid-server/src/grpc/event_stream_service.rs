@@ -15,7 +15,7 @@ use sid_infra::authn::caller::authenticate;
 use sid_infra::grpc_error::refuse::{
     dependency_unavailable, internal, invalid_field, missing_field, not_configured,
 };
-use sid_infra::grpc_error::{ApiError, ErrorReason, OrStatus};
+use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus, OrStatus};
 use sid_plugin::event_bus::{EventBus, EventBusError};
 use sid_proto::sid::v1::events::event_stream_service_server::EventStreamService;
 use sid_proto::sid::v1::events::*;
@@ -46,11 +46,29 @@ pub struct EventStreamServiceImpl {
     per_caller: Arc<DashMap<ProfileId, usize>>,
 }
 
-/// One open stream's share of the limits, released when the stream ends.
+/// One open stream's share of the limits, released when the stream ends,
+/// and the session it was admitted under.
 struct StreamSlot {
     _permit: OwnedSemaphorePermit,
     caller: ProfileId,
     per_caller: Arc<DashMap<ProfileId, usize>>,
+    /// The session whose revocation, once known here, ends the stream.
+    session_id: String,
+    revocation: Arc<RevocationCache>,
+}
+
+impl StreamSlot {
+    /// Whether the stream may still hand out an event: false once this
+    /// server knows the session revoked. An answer the revocation record
+    /// cannot give refuses too (the token would be refused on a new call).
+    async fn admits(&self) -> Result<(), Status> {
+        // Session scope: every token of the session is revoked with it.
+        match self.revocation.is_revoked("", &self.session_id).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(sid_authn::caller::CallerError::Unauthenticated.into_status()),
+            Err(e) => Err(dependency_unavailable("revocation record", e)),
+        }
+    }
 }
 
 impl Drop for StreamSlot {
@@ -101,6 +119,8 @@ impl EventStreamServiceImpl {
             _permit: permit,
             caller: caller.profile_id,
             per_caller: self.per_caller.clone(),
+            session_id: caller.session_id,
+            revocation: self.revocation.clone(),
         })
     }
 }
@@ -150,7 +170,6 @@ fn forward(
 ) -> ReceiverStream<Result<CloudEvent, Status>> {
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
     tokio::spawn(async move {
-        let _slot = slot;
         let mut sent = 0usize;
         loop {
             // A client that leaves frees its stream at once, not on the next event.
@@ -176,6 +195,14 @@ fn forward(
                 .into();
                 if tx.send(Err(cut)).await.is_err() {
                     info!("replay client left before the window was cut");
+                }
+                break;
+            }
+            // The admission of the stream is no grant beyond its session: a
+            // revocation known here withholds this event and every later one.
+            if let Err(refused) = slot.admits().await {
+                if tx.send(Err(refused)).await.is_err() {
+                    info!("event stream client left before its session's end was reported");
                 }
                 break;
             }

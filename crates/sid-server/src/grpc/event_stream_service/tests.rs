@@ -404,6 +404,80 @@ async fn test_streams_per_caller_are_bounded() {
     open().await.expect("a freed place is reusable");
 }
 
+/// Once the administrator's session is revoked at this server, the stream
+/// opened under it delivers no event created afterwards: it ends with the
+/// refusal instead, while the event published before the revocation was
+/// delivered. A new Subscribe or Replay under the same token is refused.
+/// Bug prevented: a stream admitted once kept handing every later protected
+/// event to a session that had been revoked.
+#[tokio::test]
+async fn test_a_revoked_session_receives_no_later_event() {
+    let bus = Arc::new(InProcessEventBus::new());
+    let svc = service(bus.clone());
+    let mut profile = Profile::new(Some("revoked-admin"));
+    profile.roles = vec!["admin".to_string()];
+    let session = Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    let token = test_jwt()
+        .issue_access_token(
+            &profile.id.to_string(),
+            Some(&profile.id.to_string()),
+            &profile.roles,
+            &session,
+            &["openid".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+    let subscribe = || SubscribeRequest {
+        event_types: vec!["sid.user.*".to_string()],
+        filters: Default::default(),
+    };
+    let mut stream = svc
+        .subscribe(with_token(subscribe(), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    async fn next(
+        stream: &mut ReceiverStream<Result<CloudEvent, Status>>,
+    ) -> Result<Option<Result<CloudEvent, Status>>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(std::time::Duration::from_secs(1), stream.next()).await
+    }
+
+    bus.publish(Event::new("test", event_types::USER_CREATED).with_subject("profile/before"))
+        .await
+        .unwrap();
+    let before = next(&mut stream).await.unwrap().unwrap().unwrap();
+    assert_eq!(before.subject, "profile/before");
+
+    svc.revocation
+        .revoke_session(session.id.to_string())
+        .await
+        .unwrap();
+    bus.publish(Event::new("test", event_types::USER_CREATED).with_subject("profile/after"))
+        .await
+        .unwrap();
+    match next(&mut stream).await.expect("the stream answers") {
+        Some(Ok(event)) => panic!("an event after the revocation: {}", event.subject),
+        Some(Err(status)) => assert_eq!(status.code(), tonic::Code::Unauthenticated),
+        None => {}
+    }
+
+    let err = svc
+        .subscribe(with_token(subscribe(), &token))
+        .await
+        .expect_err("a revoked session subscribes again");
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    let err = svc
+        .replay(with_token(replay_from_epoch(), &token))
+        .await
+        .expect_err("a revoked session replays");
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+}
+
 #[tokio::test]
 async fn test_replay_requires_from_timestamp() {
     let svc = service(Arc::new(InProcessEventBus::new()));
