@@ -204,7 +204,10 @@ impl Server {
         use coordinode_client::schema::{self, SchemaPackage};
         let deadline = std::time::Instant::now() + wait;
         let mut client = self.client.lock();
-        let publication = retry_catalog(
+        // A failed constraint stops the opening here, before the lookups: the
+        // publication stands and is not repeated, and SID never serves
+        // without the uniqueness its writers rely on.
+        let publication = published(retry_catalog(
             || {
                 self.block_on(
                     client.publish_schema(SchemaPackage {
@@ -220,8 +223,7 @@ impl Server {
                 )
             },
             deadline,
-        )
-        .map_err(client_error)?;
+        ))?;
         for statement in indexes {
             match retry_catalog(
                 || self.block_on(client.execute_cypher(*statement)),
@@ -231,12 +233,6 @@ impl Server {
                 Err(e) if matches!(e.reason(), Some(Reason::CatalogObjectExists)) => {}
                 Err(e) => return Err(client_error(e)),
             }
-        }
-        if let Some(failed) = publication.failed().next() {
-            return Err(SidError::Storage(format!(
-                "the store cannot hold the constraint {}: {}",
-                failed.name, failed.failure
-            )));
         }
         if let Some(pending) = publication.pending().next() {
             return Err(SidError::Unavailable(format!(
@@ -413,6 +409,30 @@ fn decide(
                 std::thread::sleep(super::retry_pause(attempt));
             }
         }
+    }
+}
+
+/// The publication of SID's schema as the opening reads it: the client
+/// reports a constraint its background work could not put in force as
+/// `SchemaFailed`, carrying the publication; the opening is refused naming
+/// that constraint and its failure, the way the embedded placement does.
+fn published(
+    answer: Result<coordinode_client::schema::Publication, ClientError>,
+) -> SidResult<coordinode_client::schema::Publication> {
+    match answer {
+        Ok(publication) => Ok(publication),
+        Err(ClientError::SchemaFailed { publication }) => {
+            let Some(failed) = publication.failed().next() else {
+                return Err(SidError::Storage(
+                    "CoordiNode reported a failed schema publication naming no object".into(),
+                ));
+            };
+            Err(SidError::Storage(format!(
+                "the store cannot hold the constraint {}: {}",
+                failed.name, failed.failure
+            )))
+        }
+        Err(e) => Err(client_error(e)),
     }
 }
 

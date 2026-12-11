@@ -176,6 +176,57 @@ fn a_catalog_conflict_runs_the_statement_again() {
     assert_eq!(runs, 3);
 }
 
+/// A publication whose background work failed to put a constraint in force
+/// is refused naming that constraint and why: the operator learns which
+/// uniqueness the store cannot hold. A publication with nothing failed
+/// stands.
+/// Bug prevented: the client's SchemaFailed error turned into a bare
+/// storage error, losing the constraint's name and the failure.
+#[test]
+fn a_failed_constraint_is_named_with_its_failure() {
+    use coordinode_client::schema::{Publication, PublishedObject};
+    let object = |name: &str, readiness, failure: &str| PublishedObject {
+        kind: Default::default(),
+        name: name.to_owned(),
+        disposition: Default::default(),
+        revision: 1,
+        constraint_state: Default::default(),
+        operation: None,
+        readiness,
+        failure: failure.to_owned(),
+    };
+    let publication = Publication {
+        committed: true,
+        objects: vec![
+            object(
+                "sid_profile_id",
+                coordinode_client::schema::SchemaReadinessState::Ready,
+                "",
+            ),
+            object(
+                "sid_email_address",
+                coordinode_client::schema::SchemaReadinessState::Failed,
+                "duplicate values in the stored records",
+            ),
+        ],
+        receipt: 0u64.into(),
+    };
+    let refused = super::published(Err(ClientError::SchemaFailed {
+        publication: Box::new(publication.clone()),
+    }))
+    .expect_err("a failed constraint refuses the opening");
+    let text = refused.to_string();
+    assert!(
+        matches!(refused, sid_core::Error::Storage(_))
+            && text.contains("sid_email_address")
+            && text.contains("duplicate values in the stored records"),
+        "{text}"
+    );
+    let mut fine = publication;
+    fine.objects.pop();
+    assert!(super::published(Ok(fine)).is_ok());
+}
+
 /// Any other refusal of a catalog statement is returned at once, unrepeated.
 #[test]
 fn another_catalog_refusal_is_not_repeated() {
@@ -331,8 +382,18 @@ fn test_server() -> String {
         .to_owned()
 }
 
-/// Run a catalog statement from the operator's session.
+/// Run a catalog statement from the operator's session, one at a time across
+/// the run's test processes: namespaces are handed over ready, as an
+/// operator prepares them; SID's work in them stays concurrent.
 async fn catalog(statement: String) {
+    let _turn = tokio::task::spawn_blocking(|| {
+        let path = std::env::temp_dir().join("sid-coordinode-operator.lock");
+        let file = std::fs::File::create(path).expect("the operator's lock file");
+        file.lock().expect("the operator's turn");
+        file
+    })
+    .await
+    .unwrap();
     let mut client =
         coordinode_client::CoordinodeClient::builder(format!("http://{}", test_server()))
             .namespace("default")
