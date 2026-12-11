@@ -30,8 +30,12 @@ use tracing::{info, instrument};
 /// Events buffered per stream before the forwarder waits for the client.
 const STREAM_BUFFER: usize = 256;
 
-/// Encoded bytes of events one stream holds for its reader at most; a reader
-/// that falls further behind loses the stream, told so.
+/// Encoded bytes of events the stream's own buffer holds for its reader; a
+/// reader that falls further behind loses the stream, told so. One event
+/// larger than this still goes to a reader whose buffer is empty, so the
+/// buffer holds at most this plus one event. Before it, the bus queue holds
+/// up to `SUBSCRIPTION_CAPACITY` events of the subscription, counted in
+/// events, and the event being encoded.
 const MAX_STREAM_BYTES: usize = 1024 * 1024;
 
 /// Open streams this instance serves at once, across all callers.
