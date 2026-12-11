@@ -31,8 +31,23 @@ const APP = "http://localhost:3000";
 /** The walk's own Compose project: never the one a reader's `docker compose up` made. */
 const PROJECT = "compose-web-app-walk";
 
+/**
+ * Which UI composition the walk runs: `embedded`, the recipe as written, or
+ * `installed`, the packaged server with its installed bundles and PostgreSQL
+ * (./compose.installed.yaml merged over the recipe's file).
+ */
+const COMPOSITION = process.env.SID_COMPOSITION ?? "embedded";
+const FILES =
+  COMPOSITION === "installed"
+    ? ["-f", "compose.yaml", "-f", "check/compose.installed.yaml"]
+    : COMPOSITION === "embedded"
+      ? ["-f", "compose.yaml"]
+      : (() => {
+          throw new Error(`unknown SID_COMPOSITION ${COMPOSITION}`);
+        })();
+
 const compose = (...args: string[]) =>
-  execFileSync("docker", ["compose", "--project-name", PROJECT, ...args], {
+  execFileSync("docker", ["compose", "--project-name", PROJECT, ...FILES, ...args], {
     cwd: recipe,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],
@@ -180,6 +195,7 @@ try {
     ["inspect", "--format", "{{.Image}} {{index .Config.Image}}", container],
     { encoding: "utf8" },
   ).trim();
+  console.log(`UI composition: ${COMPOSITION}`);
   console.log(`installation image: ${image}`);
   const lock = JSON.parse(
     readFileSync(resolve(recipe, "package-lock.json"), "utf8"),
