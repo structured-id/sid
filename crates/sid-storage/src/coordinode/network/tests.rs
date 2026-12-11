@@ -2,7 +2,38 @@ use std::collections::BTreeMap;
 
 use coordinode_core::graph::types::Value;
 
-use super::{from_wire, to_wire};
+use super::{Outstanding, RETIRE_EVERY, from_wire, to_wire};
+
+/// Settle `count` numbers that were never open, as earlier commits.
+fn settle_round(outstanding: &mut Outstanding, count: u64, next: u64) -> Option<u64> {
+    let mut bound = None;
+    for n in 0..count {
+        bound = outstanding.settle(1_000_000 + n, || next);
+    }
+    bound
+}
+
+/// A number handed out and not settled holds the release bound at itself,
+/// even when it is the only one open and the issuer is already past it.
+/// Bug prevented: a release bound taken from the issuer's next number while
+/// an allocated commit was not yet open, releasing that commit's outcome
+/// before it was committed (its lost answer could then not be resolved).
+#[test]
+fn an_open_number_holds_the_release_bound() {
+    let mut outstanding = Outstanding::default();
+    outstanding.open.insert(41);
+    assert_eq!(settle_round(&mut outstanding, RETIRE_EVERY, 42), Some(41));
+}
+
+/// With nothing open the bound is the issuer's next number, and a round
+/// releases only once every `RETIRE_EVERY` settlements.
+#[test]
+fn with_nothing_open_a_round_releases_below_the_next_number() {
+    let mut outstanding = Outstanding::default();
+    assert_eq!(settle_round(&mut outstanding, RETIRE_EVERY - 1, 7), None);
+    assert_eq!(outstanding.settle(9, || 7), Some(7));
+    assert_eq!(outstanding.settle(10, || 7), None);
+}
 
 /// Every value SID sends reaches the server and comes back as the same
 /// value: a statement parameter and a row field use one mapping.

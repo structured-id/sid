@@ -45,6 +45,22 @@ struct Outstanding {
     settled: u64,
 }
 
+impl Outstanding {
+    /// Settle `sequence`; once a round of settlements passed, the bound
+    /// below which every outcome may be released: the lowest number still
+    /// open, else `next`, the issuer's next number. Every number handed out
+    /// is open until settled, so the bound never passes one in flight.
+    fn settle(&mut self, sequence: u64, next: impl FnOnce() -> u64) -> Option<u64> {
+        self.open.remove(&sequence);
+        self.settled += 1;
+        if self.settled < RETIRE_EVERY {
+            return None;
+        }
+        self.settled = 0;
+        Some(self.open.first().copied().unwrap_or_else(next))
+    }
+}
+
 impl Server {
     /// Connect to `endpoint` in `namespace` and enroll this process as a new
     /// issuer incarnation. A process holds no operation of an earlier one:
@@ -86,9 +102,14 @@ impl Server {
         })
     }
 
+    /// The next operation reference, open from the moment its number exists:
+    /// the number is taken and recorded open under the lock a release bound
+    /// is read under, so a concurrent settlement never sees the issuer past
+    /// a number that is not open yet and releases it before its commit.
     fn allocate(&self) -> SidResult<OperationRef> {
+        let mut outstanding = self.outstanding.lock();
         let operation = self.issuer.allocate().map_err(client_error)?;
-        self.outstanding.lock().open.insert(operation.sequence());
+        outstanding.open.insert(operation.sequence());
         Ok(operation)
     }
 
@@ -96,19 +117,12 @@ impl Server {
     /// round of them passed. A release that fails is tried again next round:
     /// it frees server memory and decides nothing.
     fn settle(&self, operation: &OperationRef) {
-        let below = {
-            let mut outstanding = self.outstanding.lock();
-            outstanding.open.remove(&operation.sequence());
-            outstanding.settled += 1;
-            if outstanding.settled < RETIRE_EVERY {
-                return;
-            }
-            outstanding.settled = 0;
-            outstanding
-                .open
-                .first()
-                .copied()
-                .unwrap_or(self.issuer.state().next_sequence)
+        let Some(below) = self
+            .outstanding
+            .lock()
+            .settle(operation.sequence(), || self.issuer.state().next_sequence)
+        else {
+            return;
         };
         let state = self.issuer.state();
         let retired = {
