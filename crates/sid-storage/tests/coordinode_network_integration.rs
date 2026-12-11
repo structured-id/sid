@@ -88,6 +88,41 @@ async fn storage_opens_again_in_a_namespace_that_holds_it() {
     catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
+/// Stores in several namespaces of one server open at the same moment, each
+/// publishing SID's schema: every opening succeeds, none refused by the
+/// others' catalog statements. The namespaces are removed only after every
+/// opening ended and its connection was released.
+/// Bug prevented: replicas or installations starting together on one server
+/// failed their start on a concurrent catalog change.
+#[tokio::test(flavor = "multi_thread")]
+async fn stores_in_several_namespaces_open_together() {
+    const STORES: usize = 6;
+    let mut namespaces = Vec::with_capacity(STORES);
+    for _ in 0..STORES {
+        namespaces.push(provisioned().await);
+    }
+    let openings = namespaces.iter().map(|namespace| {
+        let namespace = namespace.clone();
+        tokio::spawn(async move { CoordinodeBackend::connect(&endpoint(), &namespace).await })
+    });
+    let mut refused = Vec::new();
+    let mut opened = Vec::new();
+    for (namespace, opening) in namespaces
+        .iter()
+        .zip(futures::future::join_all(openings).await)
+    {
+        match opening.expect("the opening task") {
+            Ok(backend) => opened.push(backend),
+            Err(e) => refused.push(format!("{namespace}: {e}")),
+        }
+    }
+    drop(opened);
+    for namespace in &namespaces {
+        catalog(format!("DROP NAMESPACE {namespace}")).await;
+    }
+    assert!(refused.is_empty(), "openings refused: {refused:#?}");
+}
+
 /// Opening in a namespace the server does not hold is refused for that
 /// reason, not created: the operator provisions SID's namespace. The same
 /// name opens once provisioned, so the refusal is not an unreachable server
