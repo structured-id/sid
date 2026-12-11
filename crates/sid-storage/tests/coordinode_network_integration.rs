@@ -17,7 +17,11 @@ fn endpoint() -> String {
 /// operator provisions or removes a namespace: SID works in a namespace it
 /// is given and never creates one.
 async fn catalog(statement: String) {
-    let mut client = coordinode_client::CoordinodeClient::connect(endpoint())
+    // A catalog statement runs in any session; a fresh server holds the
+    // `default` namespace, the one the operator's session works in.
+    let mut client = coordinode_client::CoordinodeClient::builder(endpoint())
+        .namespace("default")
+        .build()
         .await
         .expect("the test CoordiNode server");
     client
