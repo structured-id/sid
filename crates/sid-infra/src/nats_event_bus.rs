@@ -250,7 +250,7 @@ impl NatsEventBus {
                 // its first position as 0, read up to 0).
                 read_up_to: state.first_sequence.saturating_sub(1),
                 read_published: None,
-                max_age: self.topology.history_max_age,
+                checked: None,
                 stream,
                 cutoff,
                 done,
@@ -262,10 +262,6 @@ impl NatsEventBus {
 /// How long a replay waits for its window's next message before it asks
 /// the stream whether that message is still there.
 const WINDOW_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How far the NATS server's clock, which stamps a message's publication,
-/// may be taken to differ from this process's.
-const CLOCK_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// An ordered consumer of `stream` on `subjects` from `deliver`.
 async fn open_ordered(
@@ -569,8 +565,10 @@ struct Window {
     /// published (none yet read).
     read_up_to: u64,
     read_published: Option<time::OffsetDateTime>,
-    /// The history's age limit, its only retention limit.
-    max_age: std::time::Duration,
+    /// The last check that found nothing lost: when it was made (this
+    /// process's monotonic clock) and the publication time of the stream's
+    /// first message then (the broker's clock).
+    checked: Option<(tokio::time::Instant, time::OffsetDateTime)>,
     stream: jetstream::stream::Stream,
     cutoff: Option<jiff::Timestamp>,
     done: tokio::sync::oneshot::Sender<()>,
@@ -583,23 +581,37 @@ impl Window {
         }
     }
 
-    /// Whether no position after the last one read can have expired yet:
-    /// those were published no earlier than it, and it is still younger
-    /// than the age limit (less the allowance for the server's clock).
+    /// Whether no position after the last one read can have expired yet,
+    /// from the broker's own data. The history's only retention limit is
+    /// age, so a message expires `max_age` after its publication by the
+    /// broker's clock. At the last check the stream's first message,
+    /// published at `first`, was still kept: the broker's time then was
+    /// before `first + max_age`. The positions after the last one read were
+    /// published no earlier than it, at `last`, and expire no earlier than
+    /// `last + max_age`. So none can have expired while less than
+    /// `last - first` has passed since that check, measured here. No
+    /// agreement between this process's clock and the broker's is assumed.
     fn surely_kept(&self) -> bool {
-        let Some(published) = self.read_published else {
+        let (Some((at, first)), Some(last)) = (self.checked, self.read_published) else {
             return false;
         };
-        let Some(young) = self.max_age.checked_sub(CLOCK_ALLOWANCE) else {
+        let Ok(margin) = std::time::Duration::try_from(last - first) else {
             return false;
         };
-        time::OffsetDateTime::now_utc() < published + young
+        at.elapsed() < margin
     }
 
-    /// Whether the stream gave up a position of the window not yet read.
-    async fn lost(&self) -> bool {
+    /// Whether the stream gave up a position of the window not yet read;
+    /// an answer that finds nothing lost is remembered for
+    /// [`Self::surely_kept`].
+    async fn lost(&mut self) -> bool {
+        let at = tokio::time::Instant::now();
         match stream_state(&self.stream).await {
-            Ok(state) => state.first_sequence > self.read_up_to + 1,
+            Ok(state) if state.first_sequence > self.read_up_to + 1 => true,
+            Ok(state) => {
+                self.checked = Some((at, state.first_timestamp));
+                false
+            }
             Err(e) => {
                 tracing::warn!("the replay cannot see its history: {e}");
                 true
@@ -635,7 +647,7 @@ async fn forward_history(
             // A window's message that does not come may be gone.
             () = tokio::time::sleep(WINDOW_IDLE), if window.is_some() => None,
         };
-        let read = match (read, window.as_ref()) {
+        let read = match (read, window.as_mut()) {
             (Some(read), _) => read,
             (None, Some(window)) => {
                 if window.lost().await {
@@ -713,7 +725,7 @@ async fn forward_history(
             },
             Err(e) => tracing::warn!("failed to deserialize NATS event: {e}"),
         }
-        if last && let Some(whole) = window.take() {
+        if last && let Some(mut whole) = window.take() {
             // Nothing follows on a quiet history: whole unless the stream
             // gave up positions of it before they were read.
             if whole.lost().await {
