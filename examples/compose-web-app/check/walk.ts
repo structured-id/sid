@@ -88,11 +88,12 @@ async function register(
 /** README, "Register the application": the console's create wizard. */
 async function registerApplication(
   page: Page,
+  name = "Notes",
 ): Promise<{ clientId: string; clientSecret: string }> {
   await page.goto(`${SID}/admin/applications/create`, {
     waitUntil: "networkidle",
   });
-  await page.getByLabel("Application name").fill("Notes");
+  await page.getByLabel("Application name").fill(name);
   await page.getByText("Web App", { exact: true }).click();
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await page
@@ -275,6 +276,8 @@ try {
     expect,
     account,
     register,
+    registerApplication: async (name) =>
+      (await registerApplication(first, name)).clientId,
   });
 } catch (caught) {
   failure = caught;

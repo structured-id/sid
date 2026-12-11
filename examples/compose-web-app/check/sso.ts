@@ -22,6 +22,11 @@ export interface SsoStand {
   expect(what: string, got: unknown, wanted: unknown): void;
   account(name: string): { login: string; password: string };
   register(page: Page, who: { login: string; password: string }): Promise<void>;
+  /**
+   * Registers another application named `name`, with the same callback, in
+   * the administrator's console; its client id.
+   */
+  registerApplication(name: string): Promise<string>;
 }
 
 interface Endpoints {
@@ -259,6 +264,86 @@ async function pageProtection(stand: SsoStand): Promise<void> {
   stand.expect("the sign-in page refuses framing", framing, true);
 }
 
+/** Markup that would run or add an element if a page rendered it as HTML. */
+const HOSTILE = `<img src=x onerror="window.__sidXss=1">`;
+
+/** Whether `page` shows `HOSTILE` as text and nothing of it ran or rendered. */
+async function inert(stand: SsoStand, page: Page, where: string): Promise<void> {
+  const seen = await page.evaluate(
+    (text) => ({
+      ran: (window as unknown as { __sidXss?: number }).__sidXss === 1,
+      injected: document.querySelectorAll('img[src="x"]').length,
+      shown: document.body.innerText.includes(text),
+    }),
+    HOSTILE,
+  );
+  stand.expect(`${where}: the hostile name ran`, seen.ran, false);
+  stand.expect(`${where}: the hostile name added an element`, seen.injected, 0);
+  stand.expect(`${where}: the hostile name shown as text`, seen.shown, true);
+}
+
+/**
+ * An application whose registered name is markup: the sign-in and consent
+ * pages show the name as text and run none of it, and a continuation that is
+ * a script URL is not followed after sign-in.
+ */
+async function hostileInput(stand: SsoStand, at: Endpoints): Promise<void> {
+  const hostile = await stand.registerApplication(HOSTILE);
+  const forHostile = { ...stand, clientId: hostile };
+  const dialogs: string[] = [];
+
+  const signedOut = await (await stand.browser.newContext()).newPage();
+  signedOut.on("dialog", (dialog) => {
+    dialogs.push(dialog.message());
+    void dialog.dismiss();
+  });
+  await signedOut.goto(request(forHostile, at).url, { waitUntil: "networkidle" });
+  await signedOut.waitForURL((url) => url.pathname.startsWith("/account/login"), {
+    timeout: 60_000,
+  });
+  await signedOut.getByLabel("Password", { exact: true }).waitFor({ timeout: 60_000 });
+  await inert(stand, signedOut, "the sign-in page");
+
+  const signedIn = await (await stand.browser.newContext()).newPage();
+  signedIn.on("dialog", (dialog) => {
+    dialogs.push(dialog.message());
+    void dialog.dismiss();
+  });
+  await stand.register(signedIn, stand.account("hostile"));
+  await signedIn.goto(request(forHostile, at).url, { waitUntil: "networkidle" });
+  await signedIn
+    .getByRole("button", { name: "Allow", exact: true })
+    .waitFor({ timeout: 60_000 });
+  await inert(stand, signedIn, "the consent page");
+  await signedIn.context().close();
+
+  await signedOut.goto(
+    `${stand.sid}/account/login?rd=${encodeURIComponent("javascript:window.__sidXss=1")}`,
+    { waitUntil: "networkidle" },
+  );
+  await signedOut.getByLabel("Login").fill(stand.ownerAccount.login);
+  await signedOut.getByLabel("Password", { exact: true }).fill(stand.ownerAccount.password);
+  await signedOut.getByRole("button", { name: "Sign in", exact: true }).click();
+  await signedOut.waitForURL((url) => url.pathname !== "/account/login", {
+    timeout: 120_000,
+  });
+  await signedOut.waitForLoadState("networkidle");
+  stand.expect(
+    "a script continuation after sign-in leaves the installation",
+    new URL(signedOut.url()).origin,
+    new URL(stand.sid).origin,
+  );
+  stand.expect(
+    "a script continuation ran",
+    await signedOut.evaluate(
+      () => (window as unknown as { __sidXss?: number }).__sidXss === 1,
+    ),
+    false,
+  );
+  await signedOut.context().close();
+  stand.expect(`dialogs opened by hostile input (${dialogs.join(" | ")})`, dialogs.length, 0);
+}
+
 /** Requests the installation refuses stay on its pages. */
 async function refusals(stand: SsoStand, at: Endpoints): Promise<void> {
   const page = stand.owner;
@@ -310,6 +395,7 @@ export async function ssoScenarios(stand: SsoStand): Promise<void> {
   await silentWithoutConsent(stand, at);
   await nothingForScripts(stand);
   await pageProtection(stand);
+  await hostileInput(stand, at);
   await refusals(stand, at);
   await unsolicitedLogout(stand, at);
   await freshSignIn(stand, at);
