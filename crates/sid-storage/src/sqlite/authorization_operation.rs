@@ -291,6 +291,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         revision: u64,
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        reviewed: Option<&sid_core::models::ConsentRecord>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -341,6 +342,27 @@ impl AuthorizationOperationStore for SqliteBackend {
                 return Ok(DecisionOutcome::Stale);
             }
         }
+        // An approval grants only over the consent its review was built on:
+        // a disconnect or revocation committed since is never undone by an
+        // older decision. The write lock keeps it as read until the commit.
+        let current = match decision {
+            AuthorizationDecision::Approve { .. } => {
+                let current = held_consent(&mut tx, &decided).await?;
+                let unchanged = match (reviewed, current.as_ref()) {
+                    (None, None) => true,
+                    (Some(reviewed), Some(current)) => current.same_state(reviewed),
+                    _ => false,
+                };
+                if !unchanged {
+                    tx.rollback()
+                        .await
+                        .map_err(storage("roll back an approval over a changed consent"))?;
+                    return Ok(DecisionOutcome::Stale);
+                }
+                current
+            }
+            AuthorizationDecision::Deny => None,
+        };
         sqlx::query(
             "UPDATE authorization_operations
              SET status = ?, revision = ?, decision = ?, decided_at = ? WHERE id = ?",
@@ -354,8 +376,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         .await
         .map_err(storage("record an authorization decision"))?;
         if let AuthorizationDecision::Approve { choices } = decision {
-            let consent = held_consent(&mut tx, &decided).await?;
-            store_consent(&mut tx, &decided.approved_consent(consent, choices)).await?;
+            store_consent(&mut tx, &decided.approved_consent(current, choices)).await?;
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;
         Ok(DecisionOutcome::Recorded(decided))

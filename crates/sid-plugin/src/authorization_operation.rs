@@ -54,6 +54,16 @@ pub trait AuthorizationOperationStore: Send + Sync {
     /// client disabled after the review is [`DecisionOutcome::NotFound`] and
     /// grants nothing. A denial grants nothing and does not read the client.
     ///
+    /// An approval commits only while the holder's consent to the client,
+    /// read in the same commit and held until it ends, is still `held`, the
+    /// consent the review was built on ([`ConsentRecord::same_state`], or
+    /// still absent for `None`); otherwise it is [`DecisionOutcome::Stale`]
+    /// and nothing is written. A disconnect or a revoked claim committed
+    /// after the review is never undone by a delayed approval; a new review
+    /// reads the consent as it is now and may grant again.
+    ///
+    /// [`ConsentRecord::same_state`]: sid_core::models::ConsentRecord::same_state
+    ///
     /// The same decision repeated for the revision it was recorded at answers
     /// [`DecisionOutcome::Replayed`] and writes nothing, without reading the
     /// Profile again; another decision, or another revision, is
@@ -67,6 +77,7 @@ pub trait AuthorizationOperationStore: Send + Sync {
         revision: u64,
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        held: Option<&sid_core::models::ConsentRecord>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> Result<DecisionOutcome>;

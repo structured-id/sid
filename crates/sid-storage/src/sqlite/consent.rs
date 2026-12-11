@@ -410,6 +410,32 @@ impl SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<bool> {
         let mut tx = self.begin_write().await?;
+        let Some((profile_id, client_id)) = sqlx::query_as::<_, (uuid::Uuid, String)>(
+            "SELECT profile_id, client_id FROM consents WHERE id = ?",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        // The disconnect supersedes the pair's requests still awaiting a
+        // decision: an approval reviewed before it never restores access
+        // after it, even when the consent it was reviewed over (none) reads
+        // the same again (consent-flow.md, a delayed submission never undoes
+        // a later change).
+        sqlx::query(
+            "UPDATE authorization_operations SET status = ?
+             WHERE profile_id = ? AND client_id = ? AND status = ?",
+        )
+        .bind(sid_core::models::AuthorizationStatus::Expired.as_str())
+        .bind(profile_id)
+        .bind(&client_id)
+        .bind(sid_core::models::AuthorizationStatus::AwaitingConsent.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("supersede awaiting authorizations: {e}")))?;
         // Its claim grants go with it (ON DELETE CASCADE).
         let deleted = sqlx::query("DELETE FROM consents WHERE id = ?")
             .bind(id.0)
