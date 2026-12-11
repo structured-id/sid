@@ -220,10 +220,9 @@ impl NatsEventBus {
     }
 
     /// The history on `subjects` from `deliver` as it stands now: read as
-    /// [`Self::read_history`] reads it, with the window it holds (its last
-    /// stream position and how many of its messages there are). The two are
-    /// taken from one state of the stream: a publication between them is
-    /// retried rather than counted on one side only.
+    /// [`Self::read_history`] reads it, with its window ending at the stream's
+    /// last position before the reader opened. Anything published later,
+    /// while publishers keep writing, lies after that end.
     async fn read_window(
         &self,
         subjects: Vec<String>,
@@ -232,42 +231,31 @@ impl NatsEventBus {
         done: tokio::sync::oneshot::Sender<()>,
     ) -> EventBusResult<(jetstream::consumer::pull::Ordered, Window)> {
         let stream = self.history().await?;
-        for _ in 0..WINDOW_ATTEMPTS {
-            let before = stream_state(&stream).await?;
-            let consumer = open_ordered(&stream, subjects.clone(), deliver).await?;
-            let after = stream_state(&stream).await?;
-            if after.last_sequence != before.last_sequence {
-                continue;
-            }
-            let held = consumer.cached_info().num_pending;
-            let messages = consumer
-                .messages()
-                .await
-                .map_err(|e| EventBusError::SubscribeFailed(format!("messages stream: {e}")))?;
-            return Ok((
-                messages,
-                Window {
-                    held,
-                    end: before.last_sequence,
-                    // Nothing of the window has been read: a loss is any
-                    // position the stream gave up since it opened (an empty
-                    // stream reports its first position as 0, read up to 0).
-                    read_up_to: before.first_sequence.saturating_sub(1),
-                    stream,
-                    cutoff,
-                    done,
-                },
-            ));
-        }
-        Err(EventBusError::SubscribeFailed(
-            "the history kept moving while the replay window was taken".into(),
+        let state = stream_state(&stream).await?;
+        let consumer = open_ordered(&stream, subjects, deliver).await?;
+        // Counted when the reader opened, so it also counts anything of its
+        // subjects published since `state`: none means the window is empty.
+        let empty = consumer.cached_info().num_pending == 0;
+        let messages = consumer
+            .messages()
+            .await
+            .map_err(|e| EventBusError::SubscribeFailed(format!("messages stream: {e}")))?;
+        Ok((
+            messages,
+            Window {
+                empty,
+                end: state.last_sequence,
+                // Nothing of the window has been read: a loss is any position
+                // the stream gave up since it opened (an empty stream reports
+                // its first position as 0, read up to 0).
+                read_up_to: state.first_sequence.saturating_sub(1),
+                stream,
+                cutoff,
+                done,
+            },
         ))
     }
 }
-
-/// Attempts at taking a replay window from one state of a stream that is
-/// being published to.
-const WINDOW_ATTEMPTS: usize = 8;
 
 /// How long a replay waits for its window's next message before it asks
 /// the stream whether that message is still there.
@@ -561,14 +549,15 @@ impl EventBus for NatsEventBus {
     }
 }
 
-/// A replay's window: the `held` messages of its subjects the history had
-/// at stream positions up to `end` when it was opened, ending earlier at
-/// the first event at or after `cutoff`; `done` reports it read whole. A
+/// A replay's window: the messages of its subjects at stream positions up
+/// to `end`, the stream's last when it was opened, ending earlier at the
+/// first event at or after `cutoff`; `done` reports it read whole. A
 /// message of the window the stream gave up before it was read (its age
 /// limit) is a loss: the replay ends unreported, never with a message from
 /// after `end` in its place.
 struct Window {
-    held: u64,
+    /// Nothing of its subjects was there to read when it opened.
+    empty: bool,
     end: u64,
     /// The last stream position read for the window.
     read_up_to: u64,
@@ -610,13 +599,13 @@ async fn forward_history(
     mut window: Option<Window>,
 ) {
     use futures::StreamExt;
-    loop {
-        if window.as_ref().is_some_and(|w| w.held == 0) {
-            if let Some(window) = window.take() {
-                window.complete();
-            }
-            return;
+    if window.as_ref().is_some_and(|w| w.empty) {
+        if let Some(window) = window.take() {
+            window.complete();
         }
+        return;
+    }
+    loop {
         let read = tokio::select! {
             () = tx.closed() => return,
             read = messages.next() => Some(read),
@@ -642,9 +631,11 @@ async fn forward_history(
             }
             None => return,
         };
+        // The window's last message: nothing of its subjects follows it.
+        let mut last = false;
         if let Some(open) = window.as_mut() {
-            let position = match msg.info() {
-                Ok(info) => info.stream_sequence,
+            let (position, pending) = match msg.info() {
+                Ok(info) => (info.stream_sequence, info.pending),
                 Err(e) => {
                     tracing::warn!("history message without its position: {e}");
                     return;
@@ -653,7 +644,7 @@ async fn forward_history(
             if position > open.end {
                 // After the window: it is whole only if nothing of it was
                 // lost; never handed out in a lost message's place.
-                if open.held != 0 || open.lost().await {
+                if open.lost().await {
                     tracing::warn!("replay window lost messages to the history's limits");
                     return;
                 }
@@ -662,8 +653,8 @@ async fn forward_history(
                 }
                 return;
             }
-            open.held -= 1;
             open.read_up_to = position;
+            last = pending == 0;
         }
         // `reserve` itself fails once the reader is gone.
         let Ok(slot) = tx.reserve().await else {
@@ -690,6 +681,16 @@ async fn forward_history(
                 Ok(()) => slot.send(Observed { event, charge }),
             },
             Err(e) => tracing::warn!("failed to deserialize NATS event: {e}"),
+        }
+        if last && let Some(whole) = window.take() {
+            // Nothing follows on a quiet history: whole unless the stream
+            // gave up positions of it before they were read.
+            if whole.lost().await {
+                tracing::warn!("replay window lost messages to the history's limits");
+                return;
+            }
+            whole.complete();
+            return;
         }
     }
 }

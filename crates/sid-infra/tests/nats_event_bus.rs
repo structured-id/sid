@@ -956,6 +956,58 @@ async fn test_a_replay_that_loses_part_of_its_window_is_interrupted() {
     }
 }
 
+/// A replay of one event type opens and completes while the same history is
+/// written with another type without pause: the other type's publications
+/// neither keep its window from opening nor enter it.
+/// Bug prevented: a window taken only from a still stream could not open
+/// while publishers kept writing other events to it.
+#[tokio::test]
+async fn test_a_replay_opens_while_other_events_are_published() {
+    let t = topology();
+    let bus = std::sync::Arc::new(owner(&t).await);
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    for _ in 0..3 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (bus, stop) = (bus.clone(), stop.clone());
+        async move {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                bus.publish(Event::new("sid-test", event_types::SESSION_CREATED))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let filter = EventFilter {
+        event_types: vec![event_types::USER_CREATED.to_string()],
+        ..Default::default()
+    };
+    let replayed = bus.replay(start, None, filter, budget()).await;
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    writer.await.unwrap();
+    let replayed = replayed.expect("the window opens while others write");
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    let mut read = 0;
+    while let Some(observed) = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .expect("the window ends")
+    {
+        assert_eq!(observed.event.event_type, event_types::USER_CREATED);
+        read += 1;
+    }
+    assert_eq!(read, 3);
+    tokio::time::timeout(Duration::from_secs(1), complete)
+        .await
+        .unwrap()
+        .expect("the window is complete");
+    drop_topology(&t).await;
+}
+
 /// The history reader of a subscription whose receiver is dropped stops by
 /// itself, on a quiet history and while its budget is full: its consumer is
 /// gone once the server's inactivity threshold passes.
