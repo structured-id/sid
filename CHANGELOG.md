@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.82](https://github.com/structured-id/sid/compare/v0.2.81...v0.2.82) - 2026-12-11
+
+### Other
+
+- *(image)* build the account ui from ui-profile-v0.8.0 ([#1065](https://github.com/structured-id/sid/pull/1065))
+
 ## [0.2.81](https://github.com/structured-id/sid/compare/v0.2.80...v0.2.81) - 2026-12-11
 
 ### Fixed
