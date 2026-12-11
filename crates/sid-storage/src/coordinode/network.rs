@@ -42,23 +42,53 @@ pub(crate) struct Server {
 #[derive(Default)]
 struct Outstanding {
     open: BTreeSet<u64>,
+    /// Commits whose outcome is unknown and could not be resolved yet: they
+    /// stay open, so their outcome is kept, and are resolved again at the
+    /// next round.
+    unresolved: BTreeMap<u64, OperationRef>,
     settled: u64,
 }
 
 impl Outstanding {
-    /// Settle `sequence`; once a round of settlements passed, the bound
-    /// below which every outcome may be released: the lowest number still
-    /// open, else `next`, the issuer's next number. Every number handed out
-    /// is open until settled, so the bound never passes one in flight.
-    fn settle(&mut self, sequence: u64, next: impl FnOnce() -> u64) -> Option<u64> {
+    /// Settle `sequence`; true once a round of settlements passed.
+    fn settle(&mut self, sequence: u64) -> bool {
         self.open.remove(&sequence);
         self.settled += 1;
         if self.settled < RETIRE_EVERY {
-            return None;
+            return false;
         }
         self.settled = 0;
-        Some(self.open.first().copied().unwrap_or_else(next))
+        true
     }
+
+    /// Keep `operation` open until a later resolution settles it.
+    fn defer(&mut self, operation: OperationRef) {
+        self.unresolved.insert(operation.sequence(), operation);
+    }
+
+    /// A deferred operation's outcome is now known.
+    fn resolved(&mut self, sequence: u64) {
+        self.unresolved.remove(&sequence);
+        self.open.remove(&sequence);
+    }
+
+    /// The bound below which every outcome may be released: the lowest
+    /// number still open, else `next`, the issuer's next number. Every number
+    /// handed out is open until settled, so the bound never passes one in
+    /// flight or one whose outcome is still to be resolved.
+    fn bound(&self, next: u64) -> u64 {
+        self.open.first().copied().unwrap_or(next)
+    }
+}
+
+/// How the commit of an operation ended for the change.
+enum Resolution {
+    /// Its outcome is known: the operation is settled.
+    Settled(SidResult<Committed>),
+    /// Its outcome is unknown and resolving it failed within the wait: the
+    /// change is not run again, and the operation stays open to be resolved
+    /// later by the same reference.
+    Pending(SidError),
 }
 
 impl Server {
@@ -117,20 +147,48 @@ impl Server {
     /// round of them passed. A release that fails is tried again next round:
     /// it frees server memory and decides nothing.
     fn settle(&self, operation: &OperationRef) {
-        let Some(below) = self
-            .outstanding
-            .lock()
-            .settle(operation.sequence(), || self.issuer.state().next_sequence)
-        else {
+        if !self.outstanding.lock().settle(operation.sequence()) {
             return;
-        };
+        }
+        self.resolve_deferred();
         let state = self.issuer.state();
+        let below = self.outstanding.lock().bound(state.next_sequence);
         let retired = {
             let mut client = self.client.lock();
             self.block_on(client.retire_operations(&state, below))
         };
         if let Err(e) = retired {
             tracing::warn!(error = %e, "releasing settled CoordiNode operation outcomes");
+        }
+    }
+
+    /// Keep `operation`, whose outcome could not be resolved, open until a
+    /// later round resolves it.
+    fn defer(&self, operation: OperationRef) {
+        self.outstanding.lock().defer(operation);
+    }
+
+    /// Resolve again each deferred operation; one now resolved is settled.
+    /// The change it carried already returned its failure and is not run
+    /// again, whatever the outcome.
+    fn resolve_deferred(&self) {
+        let deferred: Vec<OperationRef> = self
+            .outstanding
+            .lock()
+            .unresolved
+            .values()
+            .copied()
+            .collect();
+        for operation in deferred {
+            match self.resolve(&operation) {
+                Ok(outcome) => {
+                    tracing::info!(%operation, ?outcome, "resolved a CoordiNode commit later");
+                    self.outstanding.lock().resolved(operation.sequence());
+                }
+                Err(e) => {
+                    tracing::warn!(%operation, error = %e, "resolving a CoordiNode commit");
+                }
+            }
         }
     }
 
@@ -263,9 +321,21 @@ impl OpenTransaction<'_> {
                 overlap_wait,
             }))
             .map(drop);
-        let committed = decide(&operation, answer, || self.server.resolve(&operation));
-        self.server.settle(&operation);
-        committed
+        match decide(
+            &operation,
+            answer,
+            || self.server.resolve(&operation),
+            super::CONFLICT_WAIT,
+        ) {
+            Resolution::Settled(committed) => {
+                self.server.settle(&operation);
+                committed
+            }
+            Resolution::Pending(e) => {
+                self.server.defer(operation);
+                Err(e)
+            }
+        }
     }
 
     /// End it, applying nothing.
@@ -277,41 +347,62 @@ impl OpenTransaction<'_> {
     }
 }
 
-/// What the commit of `operation` established from its `answer`. An answer
-/// whose outcome is unknown, whether the client lost it or the server
-/// reported it, is settled through `resolve` and never by running the change
+/// What the commit of `operation` established from its `answer`. An unknown
+/// outcome is resolved through `resolve` by the same reference, again after a
+/// failed resolution until `wait` passes, and never by running the change
 /// again: the commit may have applied, and a new run would apply it twice.
 fn decide(
     operation: &OperationRef,
     answer: Result<(), ClientError>,
-    resolve: impl FnOnce() -> SidResult<OperationOutcome>,
-) -> SidResult<Committed> {
+    mut resolve: impl FnMut() -> SidResult<OperationOutcome>,
+    wait: Duration,
+) -> Resolution {
     let e = match answer {
-        Ok(()) => return Ok(Committed::Yes),
+        Ok(()) => return Resolution::Settled(Ok(Committed::Yes)),
         Err(e) => e,
     };
     if let ClientError::OperationSettled { outcome, .. } = &e {
-        return match outcome {
+        return Resolution::Settled(match outcome {
             OperationOutcome::Committed { .. } => Ok(Committed::Yes),
             outcome => Err(SidError::Storage(format!(
                 "CoordiNode operation {operation} settled as {outcome:?}"
             ))),
-        };
+        });
     }
-    if e.outcome_unknown() {
-        return match resolve()? {
-            OperationOutcome::Committed { .. } => Ok(Committed::Yes),
-            // Excluded: it never applies, and the change runs again.
-            OperationOutcome::Aborted => Ok(Committed::Contended),
-            outcome => Err(SidError::Storage(format!(
-                "CoordiNode operation {operation} resolved as {outcome:?}"
-            ))),
-        };
+    // The client reports a lost answer, and a server's own unknown outcome
+    // for a commit carrying a reference, as OutcomeUnknown; the predicate
+    // covers both forms of a refusal.
+    if !e.outcome_unknown() {
+        return Resolution::Settled(match refusal(e) {
+            Refusal::Contended => Ok(Committed::Contended),
+            Refusal::Unique { .. } => Ok(Committed::Unique),
+            Refusal::Failed(e) => Err(e),
+        });
     }
-    match refusal(e) {
-        Refusal::Contended => Ok(Committed::Contended),
-        Refusal::Unique { .. } => Ok(Committed::Unique),
-        Refusal::Failed(e) => Err(e),
+    let start = std::time::Instant::now();
+    let mut attempt = 0;
+    loop {
+        match resolve() {
+            Ok(outcome) => {
+                return Resolution::Settled(match outcome {
+                    OperationOutcome::Committed { .. } => Ok(Committed::Yes),
+                    // Excluded: it never applies, and the change runs again.
+                    OperationOutcome::Aborted => Ok(Committed::Contended),
+                    outcome => Err(SidError::Storage(format!(
+                        "CoordiNode operation {operation} resolved as {outcome:?}"
+                    ))),
+                });
+            }
+            Err(e) if start.elapsed() >= wait => {
+                return Resolution::Pending(SidError::Unavailable(format!(
+                    "the outcome of CoordiNode operation {operation} is not resolved yet: {e}"
+                )));
+            }
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(super::retry_pause(attempt));
+            }
+        }
     }
 }
 

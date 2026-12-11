@@ -1,13 +1,28 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use coordinode_core::graph::types::Value;
 
 use coordinode_client::{ClientError, OperationOutcome, OperationRef};
 
-use super::{Committed, Outstanding, RETIRE_EVERY, decide, from_wire, to_wire};
+use super::{Committed, Outstanding, RETIRE_EVERY, Resolution, decide, from_wire, to_wire};
 
 fn operation() -> OperationRef {
-    OperationRef::from_bytes(&[3; 48]).expect("a 48-byte reference")
+    operation_numbered(3)
+}
+
+fn operation_numbered(sequence: u64) -> OperationRef {
+    let mut bytes = [3u8; 48];
+    bytes[24..32].copy_from_slice(&sequence.to_be_bytes());
+    OperationRef::from_bytes(&bytes).expect("a 48-byte reference")
+}
+
+/// A commit answer the client lost.
+fn lost() -> ClientError {
+    ClientError::OutcomeUnknown {
+        operation: operation(),
+        cause: Box::new(ClientError::InvalidArgument("connection reset".into())),
+    }
 }
 
 /// The server's refusal naming `reason` in its ErrorInfo.
@@ -20,22 +35,32 @@ fn refused(reason: &str) -> ClientError {
     ))
 }
 
+const WAIT: Duration = Duration::from_secs(5);
+
+fn settled(resolution: Resolution) -> sid_core::Result<Committed> {
+    match resolution {
+        Resolution::Settled(committed) => committed,
+        Resolution::Pending(e) => panic!("still pending: {e:?}"),
+    }
+}
+
 /// A commit whose answer the client lost and the operation resolved as
 /// committed is reported committed, from the resolution alone.
 /// Bug prevented: running a change again after a lost commit answer and
 /// applying it twice.
 #[test]
 fn a_lost_answer_resolved_committed_is_committed_once() {
-    let lost = ClientError::OutcomeUnknown {
-        operation: operation(),
-        cause: Box::new(ClientError::InvalidArgument("connection reset".into())),
-    };
     let mut resolved = 0;
-    let decided = decide(&operation(), Err(lost), || {
-        resolved += 1;
-        Ok(OperationOutcome::Committed { commit_ts: 9 })
-    });
-    assert!(matches!(decided, Ok(Committed::Yes)));
+    let decided = decide(
+        &operation(),
+        Err(lost()),
+        || {
+            resolved += 1;
+            Ok(OperationOutcome::Committed { commit_ts: 9 })
+        },
+        WAIT,
+    );
+    assert!(matches!(settled(decided), Ok(Committed::Yes)));
     assert_eq!(resolved, 1);
 }
 
@@ -43,19 +68,61 @@ fn a_lost_answer_resolved_committed_is_committed_once() {
 /// proven never to apply.
 #[test]
 fn a_lost_answer_resolved_aborted_runs_again() {
-    let lost = ClientError::OutcomeUnknown {
-        operation: operation(),
-        cause: Box::new(ClientError::InvalidArgument("timeout".into())),
-    };
-    let decided = decide(&operation(), Err(lost), || Ok(OperationOutcome::Aborted));
-    assert!(matches!(decided, Ok(Committed::Contended)));
+    let decided = decide(
+        &operation(),
+        Err(lost()),
+        || Ok(OperationOutcome::Aborted),
+        WAIT,
+    );
+    assert!(matches!(settled(decided), Ok(Committed::Contended)));
 }
 
-/// The server answering that the transaction's outcome is unknown is
-/// resolved through the operation as a lost answer is.
-/// Bug prevented: such an answer reported as a storage failure, after which
-/// the caller's retry, under a new operation, applies a committed change a
-/// second time.
+/// A lost answer whose first resolution fails is resolved again by the
+/// same reference, and its committed outcome settles it once: the change
+/// is not run a second time.
+/// Bug prevented: a failed resolution ending the commit as a failure and
+/// settling the operation, after which its outcome could be released and
+/// never established by that reference again.
+#[test]
+fn a_failed_resolution_is_retried_by_the_same_reference() {
+    let mut resolved = 0;
+    let decided = decide(
+        &operation(),
+        Err(lost()),
+        || {
+            resolved += 1;
+            if resolved == 1 {
+                Err(sid_core::Error::Unavailable("resolve timed out".into()))
+            } else {
+                Ok(OperationOutcome::Committed { commit_ts: 5 })
+            }
+        },
+        WAIT,
+    );
+    assert!(matches!(settled(decided), Ok(Committed::Yes)));
+    assert_eq!(resolved, 2);
+}
+
+/// A resolution that keeps failing past the wait leaves the operation
+/// pending: the change is reported failed, not run again and not settled.
+#[test]
+fn a_resolution_failing_past_the_wait_stays_pending() {
+    let decided = decide(
+        &operation(),
+        Err(lost()),
+        || Err(sid_core::Error::Unavailable("server away".into())),
+        Duration::ZERO,
+    );
+    assert!(matches!(
+        decided,
+        Resolution::Pending(sid_core::Error::Unavailable(_))
+    ));
+}
+
+/// A server refusal carrying an unknown outcome is resolved through the
+/// operation as a lost answer is. The client already reports this case as
+/// OutcomeUnknown for a commit with a reference; the decision also holds
+/// for the refusal form.
 #[test]
 fn a_server_reported_unknown_outcome_is_resolved() {
     let mut resolved = 0;
@@ -66,27 +133,32 @@ fn a_server_reported_unknown_outcome_is_resolved() {
             resolved += 1;
             Ok(OperationOutcome::Committed { commit_ts: 4 })
         },
+        WAIT,
     );
-    assert!(matches!(decided, Ok(Committed::Yes)), "{:?}", decided.err());
+    assert!(matches!(settled(decided), Ok(Committed::Yes)));
     assert_eq!(resolved, 1);
 }
 
 /// A conflict refusal runs the change again without resolving anything.
 #[test]
 fn a_conflict_runs_again_unresolved() {
-    let decided = decide(&operation(), Err(refused("TRANSACTION_CONFLICT")), || {
-        panic!("a conflict is not resolved")
-    });
-    assert!(matches!(decided, Ok(Committed::Contended)));
+    let decided = decide(
+        &operation(),
+        Err(refused("TRANSACTION_CONFLICT")),
+        || panic!("a conflict is not resolved"),
+        WAIT,
+    );
+    assert!(matches!(settled(decided), Ok(Committed::Contended)));
 }
 
-/// Settle `count` numbers that were never open, as earlier commits.
-fn settle_round(outstanding: &mut Outstanding, count: u64, next: u64) -> Option<u64> {
-    let mut bound = None;
+/// Settle `count` numbers that were never open, as earlier commits; true
+/// when the last one closed a round.
+fn settle_round(outstanding: &mut Outstanding, count: u64) -> bool {
+    let mut due = false;
     for n in 0..count {
-        bound = outstanding.settle(1_000_000 + n, || next);
+        due = outstanding.settle(1_000_000 + n);
     }
-    bound
+    due
 }
 
 /// A number handed out and not settled holds the release bound at itself,
@@ -98,17 +170,40 @@ fn settle_round(outstanding: &mut Outstanding, count: u64, next: u64) -> Option<
 fn an_open_number_holds_the_release_bound() {
     let mut outstanding = Outstanding::default();
     outstanding.open.insert(41);
-    assert_eq!(settle_round(&mut outstanding, RETIRE_EVERY, 42), Some(41));
+    assert!(settle_round(&mut outstanding, RETIRE_EVERY));
+    assert_eq!(outstanding.bound(42), 41);
 }
 
 /// With nothing open the bound is the issuer's next number, and a round
-/// releases only once every `RETIRE_EVERY` settlements.
+/// closes only once every `RETIRE_EVERY` settlements.
 #[test]
 fn with_nothing_open_a_round_releases_below_the_next_number() {
     let mut outstanding = Outstanding::default();
-    assert_eq!(settle_round(&mut outstanding, RETIRE_EVERY - 1, 7), None);
-    assert_eq!(outstanding.settle(9, || 7), Some(7));
-    assert_eq!(outstanding.settle(10, || 7), None);
+    assert!(!settle_round(&mut outstanding, RETIRE_EVERY - 1));
+    assert!(outstanding.settle(9));
+    assert!(!outstanding.settle(10));
+    assert_eq!(outstanding.bound(7), 7);
+}
+
+/// A deferred operation stays open and holds the bound until its later
+/// resolution settles it; then the bound moves past it.
+/// Bug prevented: an unresolved commit's outcome released before it was
+/// established, or a deferred number left open for ever.
+#[test]
+fn a_deferred_operation_holds_the_bound_until_resolved() {
+    let mut outstanding = Outstanding::default();
+    let deferred = operation_numbered(5);
+    outstanding.open.insert(5);
+    outstanding.defer(deferred);
+    assert!(settle_round(&mut outstanding, RETIRE_EVERY));
+    assert_eq!(outstanding.bound(9), 5);
+    assert_eq!(
+        outstanding.unresolved.values().copied().collect::<Vec<_>>(),
+        vec![deferred]
+    );
+    outstanding.resolved(5);
+    assert!(outstanding.unresolved.is_empty());
+    assert_eq!(outstanding.bound(9), 9);
 }
 
 /// Every value SID sends reaches the server and comes back as the same
