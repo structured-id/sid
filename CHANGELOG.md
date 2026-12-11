@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.81](https://github.com/structured-id/sid/compare/v0.2.80...v0.2.81) - 2026-12-11
+
+### Fixed
+
+- *(consent)* a delayed approval never undoes a later disconnect ([#1061](https://github.com/structured-id/sid/pull/1061))
+- *(consent)* refuse an approval for a disabled client at commit ([#1058](https://github.com/structured-id/sid/pull/1058))
+
 ## [0.2.80](https://github.com/structured-id/sid/compare/v0.2.79...v0.2.80) - 2026-12-10
 
 ### Fixed
