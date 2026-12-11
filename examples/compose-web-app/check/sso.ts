@@ -169,7 +169,25 @@ async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
 
   // A passkey added from the account's own page.
   await page.goto(`${stand.sid}/account/security`, { waitUntil: "networkidle" });
-  await page.locator('[data-test="add-passkey"]').click();
+  const add = page.locator('[data-test="add-passkey"]');
+  // The account pages are an application of the installation: a new account
+  // allows it once, as any other.
+  const allowAccount = page.getByRole("button", { name: "Allow", exact: true });
+  if (await Promise.race([
+    allowAccount.waitFor({ timeout: 30_000 }).then(() => true, () => false),
+    add.waitFor({ timeout: 30_000 }).then(() => false, () => false),
+  ])) {
+    // The email it asks for is a choice the account makes before allowing.
+    const share = page.getByText("Share once", { exact: true });
+    if (await share.isVisible()) await share.click();
+    await allowAccount.click();
+  }
+  if (!(await add.waitFor({ timeout: 30_000 }).then(() => true, () => false))) {
+    throw new Error(
+      `no passkey button at ${page.url()}: ${(await page.locator("body").innerText()).slice(0, 600)}`,
+    );
+  }
+  await add.click();
   await page.getByText("Passkey added").waitFor({ timeout: 60_000 });
 
   // The next request asks for the passkey and completes itself.
