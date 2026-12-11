@@ -427,6 +427,50 @@ async fn cors_admits_the_console_on_a_sibling_host() {
     assert!(!cors.admits("null"));
 }
 
+// The browser session is admitted only from the installation's own pages,
+// matched as whole origins: the public URL's and, once placed on its own
+// host, the console's. A sibling host of the same site, another scheme or
+// port, and `null` are other origins. Bug prevented: a page on a sibling
+// subdomain (same site, so its requests carry SameSite cookies) acting with
+// the installation's browser session.
+#[tokio::test]
+async fn the_browser_session_admits_only_the_installations_own_origins() {
+    use sid_infra::authn::access::AdmittedOrigins as _;
+    let storage = Arc::new(MockStorage::new());
+    let web = common::test_web_settings(storage.clone());
+    let svc = RealmServiceImpl::new(
+        storage.clone(),
+        test_jwt().shared_verifier(),
+        test_revocation(),
+        test_key_manager(),
+        web.clone(),
+    );
+    let pages = sid_server::serve::InstallationPages(web.clone());
+    assert!(pages.admits("https://sid.example.com").await);
+
+    svc.update_installation_addresses(from(
+        addresses(Some("https://admin.example.com/")),
+        &admin_token(),
+        None,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(sid::web_settings::RECENT_FOR + std::time::Duration::from_millis(50)).await;
+    assert!(pages.admits("https://sid.example.com").await);
+    assert!(pages.admits("https://admin.example.com").await);
+    for other in [
+        "https://other.sid.example.com",
+        "https://example.com",
+        "http://sid.example.com",
+        "https://sid.example.com:8443",
+        "https://sid.example.com.evil.example.net",
+        "null",
+        "",
+    ] {
+        assert!(!pages.admits(other).await, "{other}");
+    }
+}
+
 // A change whose answer was lost is repeated under its key: it answers what
 // it answered first and does not undo a later change.
 #[tokio::test]

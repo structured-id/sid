@@ -748,6 +748,12 @@ pub async fn fresh_token(svc: &TestServices, profile: &Profile) -> String {
     stored_session_token(svc, profile, session).await
 }
 
+/// A byte budget for a test's bus subscription that no test event comes near.
+#[allow(dead_code)]
+pub fn budget() -> sid_plugin::event_bus::SubscriptionBudget {
+    sid_plugin::event_bus::SubscriptionBudget::new(64 << 20)
+}
+
 /// Issue a bearer token for an admin profile.
 pub fn issue_admin_token(jwt: &JwtService, profile_id: ProfileId) -> String {
     let mut admin_profile = Profile::new(Some("admin"));

@@ -178,10 +178,13 @@ async fn store_decided(tx: &mut Tx<'_>, decided: &AuthorizationOperation) -> Sid
 /// The consent of the operation's Profile to its client, its row locked for
 /// the rest of `tx`. A pair without a consent gets an empty requested one
 /// first, so two approvals of it serialize on the same row.
+/// The consent of `operation`'s Profile to its client, locked for this
+/// transaction: the stored one, or a new empty one inserted when there was
+/// none. The flag says whether it was stored before.
 async fn locked_consent(
     tx: &mut Tx<'_>,
     operation: &AuthorizationOperation,
-) -> SidResult<ConsentRecord> {
+) -> SidResult<(ConsentRecord, bool)> {
     let fresh = ConsentRecord::new(operation.profile_id, operation.client_id.clone());
     sqlx::query(
         "INSERT INTO consents (id, profile_id, client_id, status, consented_at, updated_at)
@@ -234,7 +237,8 @@ async fn locked_consent(
         },
     )
     .collect();
-    row.into_consent_record(grants, scope_grants)
+    let existed = row.id != fresh.id.0;
+    Ok((row.into_consent_record(grants, scope_grants)?, existed))
 }
 
 /// Write `consent` over its locked row: its state, and its claim and scope
@@ -371,6 +375,7 @@ impl AuthorizationOperationStore for PostgresBackend {
         revision: u64,
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        held: Option<&ConsentRecord>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -391,6 +396,25 @@ impl AuthorizationOperationStore for PostgresBackend {
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
+        // An approval grants a reusable consent: its client must still be
+        // active at this commit. The row is held against a concurrent
+        // disable, which updates it, so either the disable commits first and
+        // nothing is granted, or it waits for this approval.
+        if matches!(decision, AuthorizationDecision::Approve { .. }) {
+            let active: Option<bool> = sqlx::query_scalar(
+                "SELECT active FROM oauth2_clients WHERE client_id = $1 FOR SHARE",
+            )
+            .bind(&decided.client_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage("read the operation's client"))?;
+            if active != Some(true) {
+                tx.rollback()
+                    .await
+                    .map_err(storage("roll back an approval for an inactive client"))?;
+                return Ok(DecisionOutcome::NotFound);
+            }
+        }
         if matches!(decision, AuthorizationDecision::Approve { .. })
             && decided.shown(&shared_values(&mut tx, decided.profile_id).await?) != shown
         {
@@ -399,10 +423,30 @@ impl AuthorizationOperationStore for PostgresBackend {
                 .map_err(storage("roll back a stale authorization decision"))?;
             return Ok(DecisionOutcome::Stale);
         }
+        // An approval grants only over the consent its review was built on,
+        // locked here against a concurrent disconnect or revocation: a later
+        // change of the holder's is never undone by an older decision.
+        let current = match decision {
+            AuthorizationDecision::Approve { .. } => {
+                let (current, existed) = locked_consent(&mut tx, &decided).await?;
+                let unchanged = match (held, existed) {
+                    (None, false) => true,
+                    (Some(held), true) => current.same_state(held),
+                    _ => false,
+                };
+                if !unchanged {
+                    tx.rollback()
+                        .await
+                        .map_err(storage("roll back an approval over a changed consent"))?;
+                    return Ok(DecisionOutcome::Stale);
+                }
+                Some(current)
+            }
+            AuthorizationDecision::Deny => None,
+        };
         store_decided(&mut tx, &decided).await?;
-        if let AuthorizationDecision::Approve { choices } = decision {
-            let held = locked_consent(&mut tx, &decided).await?;
-            let consent = decided.approved_consent(Some(held), choices);
+        if let (AuthorizationDecision::Approve { choices }, Some(current)) = (decision, current) {
+            let consent = decided.approved_consent(Some(current), choices);
             store_consent(&mut tx, &consent).await?;
         }
         Self::audit_in_tx(&mut tx, &chain(id), ctx).await?;

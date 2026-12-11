@@ -1,0 +1,24 @@
+# The walk's second composition: the packaged server (`latest`) with its
+# installed account and console bundles and a PostgreSQL server, instead of
+# the recipe's single-container `embedded` image. Merged over ../compose.yaml
+# by walk.ts when SID_COMPOSITION=installed; not part of the recipe.
+services:
+  sid:
+    image: ghcr.io/structured-id/sid:latest
+    environment:
+      SID_DATABASE_URL: postgres://sid:walk@postgres:5432/sid
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: docker.io/library/postgres:18
+    environment:
+      POSTGRES_USER: sid
+      POSTGRES_PASSWORD: walk
+      POSTGRES_DB: sid
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sid", "-d", "sid"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

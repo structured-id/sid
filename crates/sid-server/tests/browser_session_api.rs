@@ -29,8 +29,12 @@ impl sid_infra::authn::access::AdmittedOrigins for OwnPages {
 }
 
 /// The auth service behind the guard as the server runs it, with browser
-/// sessions admitted from the installation's own pages, and a client of it.
-async fn served(svc: &TestServices) -> AuthServiceClient<tonic::transport::Channel> {
+/// sessions admitted from the installation's own pages.
+fn guarded(
+    svc: &TestServices,
+) -> sid_infra::authn::access::Guarded<
+    AuthServiceServer<sid_server::grpc::auth_service::AuthServiceImpl>,
+> {
     use sid_infra::authn::access::{Access, AccessRules, BrowserSessions};
     let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
     let access = Arc::new(
@@ -46,19 +50,94 @@ async fn served(svc: &TestServices) -> AuthServiceClient<tonic::transport::Chann
             origins: Arc::new(OwnPages),
         }),
     );
-    let guarded = access
+    access
         .guard(AuthServiceServer::from_arc(svc.auth.clone()))
-        .unwrap();
+        .unwrap()
+}
+
+/// A gRPC client of the guarded auth service.
+async fn served(svc: &TestServices) -> AuthServiceClient<tonic::transport::Channel> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(guarded)
+            .add_service(guarded(svc))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
     AuthServiceClient::connect(format!("http://{addr}"))
         .await
         .unwrap()
+}
+
+/// The guarded auth service behind the server's HTTP transcoder, as a page
+/// and any other site reach its annotated routes; the address it listens on.
+async fn served_over_http(svc: &TestServices) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy = sid_server::serve::http_transcoder(Some("127.0.0.1:0"), None, None)
+        .unwrap()
+        .expect("a bind address gives a transcoder");
+    let routes = tonic::service::Routes::new(guarded(svc));
+    tokio::spawn(async move {
+        sid_infra::http::serve_on(
+            &proxy,
+            routes,
+            listener,
+            std::future::pending(),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+    });
+    addr
+}
+
+// The session context is read with a POST from the admitted page; a GET of
+// the same path, as a navigation or prefetch sends it with the cookie, reads
+// nothing. Bug prevented: a cookie-authenticated read reachable by
+// navigation, which leaves only the Origin check between it and any link
+// (typed browser calls, protected context reads included, use POST).
+#[tokio::test]
+async fn the_session_context_is_read_with_a_post_only() {
+    let svc = TestServices::new(MockStorage::new());
+    let (_, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let addr = served_over_http(&svc).await;
+    let http = common::crypto::with_tls(sid_plugin::client_builder)
+        .build()
+        .unwrap();
+    let cookie = format!(
+        "{}={}",
+        svc.auth.browser_cookie().name(),
+        secret.encode().as_str()
+    );
+    let url = format!("http://{addr}/v1/auth/browser-session");
+
+    let navigated = http
+        .get(&url)
+        .header("cookie", &cookie)
+        .header("origin", PAGE)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        navigated.status().is_client_error(),
+        "{}",
+        navigated.status()
+    );
+    assert!(!navigated.text().await.unwrap().contains(&csrf));
+
+    let read = http
+        .post(&url)
+        .header("cookie", &cookie)
+        .header("origin", PAGE)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200);
+    let body: serde_json::Value = read.json().await.unwrap();
+    assert_eq!(body["csrfToken"], csrf);
 }
 
 /// A signed-in browser: its stored session, cookie secret and CSRF token.
@@ -135,6 +214,75 @@ async fn the_session_is_read_only_from_an_admitted_page() {
             "{origin:?}: {refused:?}"
         );
     }
+}
+
+// A request a plain HTML form can send (its three encodings, with a body or
+// empty, as a form without fields sends it) does not reach a
+// cookie-authenticated call, even with the page's Origin and CSRF token:
+// only the typed JSON the annotation accepts does, and a request with no
+// body and no type still reads the session. The session stays until the
+// typed call ends it. Bug prevented: a forged form submission reaching a
+// call whose request message is empty (browser request protection: simple
+// form content types are refused where only typed JSON/protobuf is
+// supported).
+#[tokio::test]
+async fn a_form_body_does_not_reach_a_session_call() {
+    let svc = TestServices::new(MockStorage::new());
+    let (session, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let addr = served_over_http(&svc).await;
+    let http = common::crypto::with_tls(sid_plugin::client_builder)
+        .build()
+        .unwrap();
+    let cookie = format!(
+        "{}={}",
+        svc.auth.browser_cookie().name(),
+        secret.encode().as_str()
+    );
+    let end = |content_type: &'static str, body: &'static str| {
+        http.post(format!("http://{addr}/v1/auth/browser-session/end"))
+            .header("cookie", &cookie)
+            .header("origin", PAGE)
+            .header("x-csrf-token", &csrf)
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+    };
+
+    for content_type in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+    ] {
+        for body in ["{}", ""] {
+            let refused = end(content_type, body).await.unwrap();
+            assert!(
+                refused.status().is_client_error(),
+                "{content_type} {body:?}: {}",
+                refused.status()
+            );
+            assert!(
+                refused.headers().get("set-cookie").is_none(),
+                "{content_type} {body:?}"
+            );
+            assert!(
+                svc.storage.get_session(session.id).await.unwrap().is_some(),
+                "{content_type} {body:?} ended the session"
+            );
+        }
+    }
+
+    let read = http
+        .post(format!("http://{addr}/v1/auth/browser-session"))
+        .header("cookie", &cookie)
+        .header("origin", PAGE)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200, "an untyped empty read");
+
+    let ended = end("application/json", "{}").await.unwrap();
+    assert_eq!(ended.status(), 200);
+    assert!(svc.storage.get_session(session.id).await.unwrap().is_none());
 }
 
 // Signing out ends the session the cookie names and clears the cookie; the

@@ -291,6 +291,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         revision: u64,
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        reviewed: Option<&sid_core::models::ConsentRecord>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -308,8 +309,22 @@ impl AuthorizationOperationStore for SqliteBackend {
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         // Under the write lock of `BEGIN IMMEDIATE` no other writer commits,
-        // so the Profile read now stays as read until this decision commits.
+        // so the client and the Profile read now stay as read until this
+        // decision commits. An approval grants a reusable consent: its
+        // client must still be active.
         if matches!(decision, AuthorizationDecision::Approve { .. }) {
+            let active: Option<bool> =
+                sqlx::query_scalar("SELECT active FROM oauth2_clients WHERE client_id = ?")
+                    .bind(&decided.client_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(storage("read the operation's client"))?;
+            if active != Some(true) {
+                tx.rollback()
+                    .await
+                    .map_err(storage("roll back an approval for an inactive client"))?;
+                return Ok(DecisionOutcome::NotFound);
+            }
             let values = Self::profile_contacts_on(&mut tx, decided.profile_id)
                 .await?
                 .map(|found| {
@@ -327,6 +342,27 @@ impl AuthorizationOperationStore for SqliteBackend {
                 return Ok(DecisionOutcome::Stale);
             }
         }
+        // An approval grants only over the consent its review was built on:
+        // a disconnect or revocation committed since is never undone by an
+        // older decision. The write lock keeps it as read until the commit.
+        let current = match decision {
+            AuthorizationDecision::Approve { .. } => {
+                let current = held_consent(&mut tx, &decided).await?;
+                let unchanged = match (reviewed, current.as_ref()) {
+                    (None, None) => true,
+                    (Some(reviewed), Some(current)) => current.same_state(reviewed),
+                    _ => false,
+                };
+                if !unchanged {
+                    tx.rollback()
+                        .await
+                        .map_err(storage("roll back an approval over a changed consent"))?;
+                    return Ok(DecisionOutcome::Stale);
+                }
+                current
+            }
+            AuthorizationDecision::Deny => None,
+        };
         sqlx::query(
             "UPDATE authorization_operations
              SET status = ?, revision = ?, decision = ?, decided_at = ? WHERE id = ?",
@@ -340,8 +376,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         .await
         .map_err(storage("record an authorization decision"))?;
         if let AuthorizationDecision::Approve { choices } = decision {
-            let consent = held_consent(&mut tx, &decided).await?;
-            store_consent(&mut tx, &decided.approved_consent(consent, choices)).await?;
+            store_consent(&mut tx, &decided.approved_consent(current, choices)).await?;
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;
         Ok(DecisionOutcome::Recorded(decided))

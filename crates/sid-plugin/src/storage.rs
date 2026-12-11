@@ -586,7 +586,11 @@ pub trait StorageBackend:
     async fn list_consents_by_profile(&self, profile_id: ProfileId) -> Result<Vec<ConsentRecord>>;
 
     /// Delete a consent and its grants (disconnect). True when it existed;
-    /// `ctx` commits only then, so a repeated disconnect owes nothing.
+    /// `ctx` commits only then, so a repeated disconnect owes nothing. In
+    /// the same commit the Profile's authorization operations for the client
+    /// still awaiting a decision are superseded (`Expired`): an approval
+    /// reviewed before the disconnect never restores access after it. A
+    /// decided or completed operation keeps its outcome.
     async fn delete_consent(&self, id: ConsentId, ctx: MutationContext) -> Result<bool>;
 
     // === ANOMALY EVENT OPERATIONS ===

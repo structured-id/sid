@@ -3,7 +3,8 @@
 // application in the console, connect it, then sign in as two accounts and
 // read a note as its owner, as the other account and with no session. On the
 // same stand it then walks the installation's consent page beyond the
-// recipe's own path (./consent.ts).
+// recipe's own path (./consent.ts) and its browser session at the
+// authorization endpoint (./sso.ts).
 //
 // Run from this directory: `npm ci`, `npx playwright install chromium`,
 // `node walk.ts`. It starts the parent directory's Compose file as a project
@@ -20,6 +21,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright";
 import { consentScenarios } from "./consent.ts";
+import { ssoScenarios, watchPage } from "./sso.ts";
 
 const recipe = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const envFile = resolve(recipe, ".env");
@@ -29,8 +31,23 @@ const APP = "http://localhost:3000";
 /** The walk's own Compose project: never the one a reader's `docker compose up` made. */
 const PROJECT = "compose-web-app-walk";
 
+/**
+ * Which UI composition the walk runs: `embedded`, the recipe as written, or
+ * `installed`, the packaged server with its installed bundles and PostgreSQL
+ * (./compose.installed.yaml merged over the recipe's file).
+ */
+const COMPOSITION = process.env.SID_COMPOSITION ?? "embedded";
+const FILES =
+  COMPOSITION === "installed"
+    ? ["-f", "compose.yaml", "-f", "check/compose.installed.yaml"]
+    : COMPOSITION === "embedded"
+      ? ["-f", "compose.yaml"]
+      : (() => {
+          throw new Error(`unknown SID_COMPOSITION ${COMPOSITION}`);
+        })();
+
 const compose = (...args: string[]) =>
-  execFileSync("docker", ["compose", "--project-name", PROJECT, ...args], {
+  execFileSync("docker", ["compose", "--project-name", PROJECT, ...FILES, ...args], {
     cwd: recipe,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],
@@ -86,11 +103,12 @@ async function register(
 /** README, "Register the application": the console's create wizard. */
 async function registerApplication(
   page: Page,
+  name = "Notes",
 ): Promise<{ clientId: string; clientSecret: string }> {
   await page.goto(`${SID}/admin/applications/create`, {
     waitUntil: "networkidle",
   });
-  await page.getByLabel("Application name").fill("Notes");
+  await page.getByLabel("Application name").fill(name);
   await page.getByText("Web App", { exact: true }).click();
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await page
@@ -177,6 +195,7 @@ try {
     ["inspect", "--format", "{{.Image}} {{index .Config.Image}}", container],
     { encoding: "utf8" },
   ).trim();
+  console.log(`UI composition: ${COMPOSITION}`);
   console.log(`installation image: ${image}`);
   const lock = JSON.parse(
     readFileSync(resolve(recipe, "package-lock.json"), "utf8"),
@@ -206,6 +225,9 @@ try {
 
   // The administrator: claims the installation, registers the application.
   const first = await (await browser.newContext()).newPage();
+  // Watched from its first navigation (claim and registration prove the
+  // password policy) to the end of the walk.
+  const firstChecked = watchPage(first, SID, expect);
   await register(first, owner, claim);
   const client = await registerApplication(first);
   writeFileSync(
@@ -261,6 +283,24 @@ try {
     register,
     applicationLog: () => compose("logs", "app"),
   });
+
+  // The installation's browser session at its authorization endpoint.
+  await ssoScenarios({
+    browser,
+    sid: SID,
+    app: APP,
+    clientId: client.clientId,
+    owner: first,
+    ownerAccount: owner,
+    expect,
+    account,
+    register,
+    registerApplication: async (name) =>
+      (await registerApplication(first, name)).clientId,
+  });
+
+  // What the administrator's page saw over the whole walk.
+  await firstChecked();
 } catch (caught) {
   failure = caught;
 } finally {

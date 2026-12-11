@@ -66,7 +66,11 @@ impl EventBus for RecordingBus {
             .push((recipient.clone(), delivery, event.clone()));
         Ok(())
     }
-    async fn subscribe(&self, _: EventFilter) -> EventBusResult<mpsc::Receiver<Event>> {
+    async fn subscribe(
+        &self,
+        _: EventFilter,
+        _: sid_plugin::event_bus::SubscriptionBudget,
+    ) -> EventBusResult<mpsc::Receiver<sid_plugin::event_bus::Observed>> {
         Err(EventBusError::SubscribeFailed("not observed".into()))
     }
     async fn health_check(&self) -> EventBusResult<()> {

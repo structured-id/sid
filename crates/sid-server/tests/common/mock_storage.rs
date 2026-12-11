@@ -1877,6 +1877,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         revision: u64,
         decision: &sid_core::models::AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        reviewed: Option<&sid_core::models::ConsentRecord>,
         now: jiff::Timestamp,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::DecisionOutcome> {
@@ -1896,6 +1897,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         if matches!(decision, AuthorizationDecision::Approve { .. }) {
+            // As the stores: an approval grants nothing to a client gone or
+            // disabled since the review.
+            if !inner
+                .oauth2_clients
+                .get(&decided.client_id)
+                .is_some_and(|client| client.active)
+            {
+                return Ok(DecisionOutcome::NotFound);
+            }
             let owner = decided.profile_id;
             let values = inner
                 .profiles
@@ -1924,6 +1934,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                 .values()
                 .find(|c| c.profile_id == decided.profile_id && c.client_id == decided.client_id)
                 .cloned();
+            // As the stores: only over the consent the review was built on.
+            let unchanged = match (reviewed, held_consent.as_ref()) {
+                (None, None) => true,
+                (Some(reviewed), Some(current)) => current.same_state(reviewed),
+                _ => false,
+            };
+            if !unchanged {
+                return Ok(DecisionOutcome::Stale);
+            }
             let consent = decided.approved_consent(held_consent, choices);
             inner.consents.insert(consent.id.0, consent);
         }
@@ -3896,7 +3915,18 @@ impl StorageBackend for MockStorage {
             return Ok(false);
         }
         inner.owe(&ctx)?;
-        inner.consents.remove(&id.0);
+        if let Some(consent) = inner.consents.remove(&id.0) {
+            // As the stores: the disconnect supersedes the pair's requests
+            // still awaiting a decision.
+            for op in inner.authorization_operations.values_mut() {
+                if op.profile_id == consent.profile_id
+                    && op.client_id == consent.client_id
+                    && op.status == sid_core::models::AuthorizationStatus::AwaitingConsent
+                {
+                    op.status = sid_core::models::AuthorizationStatus::Expired;
+                }
+            }
+        }
         Ok(true)
     }
 

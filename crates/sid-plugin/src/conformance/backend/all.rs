@@ -152,6 +152,10 @@ macro_rules! __storage_conformance {
                 test_approval_of_changed_values_is_stale
                 test_reapproval_after_revocation_grants_only_the_approval
                 test_denial_grants_nothing
+                test_approval_for_a_disabled_client_grants_nothing
+                test_delayed_approval_after_a_disconnect_is_stale
+                test_delayed_approval_after_a_claim_revocation_is_stale
+                test_delayed_approval_after_a_grant_and_disconnect_is_refused
                 test_decision_needs_its_session_and_lifetime
                 test_concurrent_decisions_record_one
                 test_completion_issues_one_code
@@ -316,6 +320,7 @@ macro_rules! __storage_conformance {
                 test_local_profile_keeps_its_id_when_unlinked
                 test_held_subject_refuses_a_second_owner
                 test_racing_writers_of_one_subject_converge
+                test_racing_local_and_received_subject_converge
                 test_imported_assignment_keeps_one_owner
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],operation:

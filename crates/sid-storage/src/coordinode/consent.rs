@@ -734,6 +734,50 @@ impl CoordinodeBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.transaction(move |tx| {
+            // The disconnect supersedes the pair's requests still awaiting a
+            // decision: an approval reviewed before it never restores access
+            // after it, even when the consent it was reviewed over (none)
+            // reads the same again (consent-flow.md, a delayed submission
+            // never undoes a later change). Writing them makes a decision
+            // racing this commit conflict and run again.
+            let pair = tx.run(
+                "MATCH (c:SidConsent) WHERE c.id = $id
+                 RETURN c.profile_id AS profile_id, c.client_id AS client_id",
+                Params::default().with("id", uuid(&id.0)),
+            )?;
+            let Some(pair) = pair.first() else {
+                return Ok(Decision::Abandon(false));
+            };
+            let field = |name: &str| {
+                pair.get(name)
+                    .cloned()
+                    .ok_or_else(|| SidError::Storage(format!("consent without {name}")))
+            };
+            tx.run(
+                "MATCH (o:SidAuthorizationOperation)
+                 WHERE o.profile_id = $profile_id AND o.client_id = $client_id
+                   AND o.status = $awaiting
+                 SET o.status = $expired",
+                Params::default()
+                    .with("profile_id", field("profile_id")?)
+                    .with("client_id", field("client_id")?)
+                    .with(
+                        "awaiting",
+                        Value::String(
+                            sid_core::models::AuthorizationStatus::AwaitingConsent
+                                .as_str()
+                                .into(),
+                        ),
+                    )
+                    .with(
+                        "expired",
+                        Value::String(
+                            sid_core::models::AuthorizationStatus::Expired
+                                .as_str()
+                                .into(),
+                        ),
+                    ),
+            )?;
             let rows = tx.run(
                 "MATCH (c:SidConsent) WHERE c.id = $id DETACH DELETE c RETURN count(*) AS n",
                 Params::default().with("id", uuid(&id.0)),

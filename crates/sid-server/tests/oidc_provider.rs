@@ -2252,6 +2252,11 @@ async fn decide(
             )
         })
         .unwrap_or_default();
+    // ... and the consent it was built on.
+    let held = storage
+        .get_consent_by_client(pending.profile_id, &pending.client_id)
+        .await
+        .unwrap();
     let outcome = storage
         .decide_authorization_operation(
             operation,
@@ -2259,6 +2264,7 @@ async fn decide(
             0,
             &decision,
             &pending.shown(&values),
+            held.as_ref(),
             jiff::Timestamp::now(),
             sid_core::models::AuditEntry::system("test", "consent").into(),
         )
@@ -3962,6 +3968,95 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
     );
 }
 
+/// An approval reviewed over the holder's consent and submitted after the
+/// holder disconnected the site is refused, and the disconnected consent
+/// does not reappear: the review's CSRF value binds the consent it was built
+/// on, and the store commits an approval only over that consent
+/// (consent-flow.md, decision, persistence and continuation: a delayed
+/// submission never undoes a later change). Bug prevented: the delayed
+/// approval recreated the deleted consent and granted it anew.
+#[tokio::test]
+async fn a_delayed_approval_never_restores_a_disconnected_consent() {
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
+    use sid_proto::sid::v1::authn::{ConsentDecision, GetConsentRequest, SubmitConsentRequest};
+    let browser = browser_reviewing(LOGIN_URL).await;
+    let got = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let (operation, _) = consent_redirect(&browser, &got);
+    let storage = &browser.user.svc.storage;
+    let pending = storage
+        .authorization_operation(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    // The holder's consent the review is built on.
+    let mut consent =
+        sid_core::models::ConsentRecord::new(pending.profile_id, pending.client_id.clone());
+    consent.grant_scopes(pending.resource_id, &pending.scopes);
+    consent.as_requested().unwrap().grant();
+    storage
+        .create_consent(
+            &consent,
+            sid_core::models::AuditEntry::system("test", "consent").into(),
+        )
+        .await
+        .unwrap();
+    let service = consent_service(&browser);
+    let review = service
+        .get_consent(from_sign_in_page(
+            &browser,
+            GetConsentRequest {
+                operation_id: Some(wire(operation)),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // The holder disconnects the site before the approval arrives.
+    assert!(
+        storage
+            .delete_consent(
+                consent.id,
+                sid_core::models::AuditEntry::system("test", "disconnect").into(),
+            )
+            .await
+            .unwrap()
+    );
+    let refused = service
+        .submit_consent(from_sign_in_page(
+            &browser,
+            SubmitConsentRequest {
+                operation_id: Some(wire(operation)),
+                revision: 0,
+                csrf_token: review.csrf_token.clone(),
+                decision: ConsentDecision::Approve as i32,
+                choices: vec![],
+            },
+        ))
+        .await;
+    assert!(refused.is_err(), "a delayed approval was recorded");
+    assert!(
+        storage
+            .get_consent_by_client(pending.profile_id, &pending.client_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the disconnected consent reappeared"
+    );
+    let held = storage
+        .authorization_operation(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    // The disconnect superseded the request awaiting a decision.
+    assert_eq!(held.status, sid_core::models::AuthorizationStatus::Expired);
+}
+
 /// A client requiring an attestation this installation cannot deliver: the
 /// local Profile holds no verified passport, so the review shows the required
 /// `passport_verified` without a value, and an approval sharing it once is
@@ -4956,6 +5051,86 @@ async fn complete_with_passkey(
             Some(csrf),
         ))
         .await
+}
+
+/// A passkey challenge belongs to the pending sign-in that asked it: another
+/// pending sign-in presenting that challenge and an assertion over it, with
+/// its own cookie and CSRF token, is refused, gets no cookie and creates no
+/// session, and the challenge stays its owner's, which still completes with
+/// the same assertion. Bug prevented: an assertion obtained for one sign-in
+/// (another browser, another operation) completing a different one.
+#[tokio::test]
+async fn a_passkey_challenge_completes_only_its_own_sign_in() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{
+        CompleteStepUpRequest, RequestStepUpRequest, StepUpMethod, complete_step_up_request,
+        step_up_challenge,
+    };
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let (browser, owner, owner_rd, _) = own_return_owing_passkey(&mut key).await;
+    let (other, other_rd, _) =
+        own_return(&browser, "entry-other-return", StepUpMethod::Webauthn).await;
+    assert_ne!(owner, other);
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let owner_csrf = pending_offer(&browser, &owner, &owner_rd)
+        .await
+        .expect("the owner's offer")
+        .browser_csrf;
+    let other_csrf = pending_offer(&browser, &other, &other_rd)
+        .await
+        .expect("the other sign-in's offer")
+        .browser_csrf;
+
+    let challenge = svc
+        .auth
+        .request_step_up(page_call(
+            &browser,
+            RequestStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+            },
+            &owner,
+            Some(&owner_csrf),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(step_up_challenge::Challenge::WebauthnOptions(options)) = challenge.challenge else {
+        panic!("a passkey challenge");
+    };
+    let completion = CompleteStepUpRequest {
+        method: StepUpMethod::Webauthn as i32,
+        challenge_id: challenge.challenge_id,
+        proof: Some(complete_step_up_request::Proof::WebauthnAssertion(
+            key.assert(&options),
+        )),
+    };
+
+    let before = full_sessions(svc, profile).await;
+    let refused = svc
+        .auth
+        .complete_step_up(page_call(
+            &browser,
+            completion.clone(),
+            &other,
+            Some(&other_csrf),
+        ))
+        .await
+        .expect_err("another sign-in cannot use the challenge");
+    assert!(
+        refused.metadata().get("set-cookie").is_none(),
+        "{refused:?}"
+    );
+    assert_eq!(full_sessions(svc, profile).await, before, "no session");
+
+    let completed = svc
+        .auth
+        .complete_step_up(page_call(&browser, completion, &owner, Some(&owner_csrf)))
+        .await
+        .expect("the owner still completes with its challenge");
+    assert!(completed.metadata().get("set-cookie").is_some());
+    assert_eq!(full_sessions(svc, profile).await, before + 1);
 }
 
 /// Regression: an own Corporate return whose evidence lacks the factor the

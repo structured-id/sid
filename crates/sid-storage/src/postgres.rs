@@ -8364,6 +8364,33 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
+        let Some((profile_id, client_id)) = sqlx::query_as::<_, (uuid::Uuid, String)>(
+            "SELECT profile_id, client_id FROM consents WHERE id = $1",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        // The disconnect supersedes the pair's requests still awaiting a
+        // decision: an approval reviewed before it never restores access
+        // after it, even when the consent it was reviewed over (none) reads
+        // the same again (consent-flow.md, a delayed submission never undoes
+        // a later change). Operations first, then the consent: the order a
+        // decision locks them in.
+        sqlx::query(
+            "UPDATE authorization_operations SET status = $1
+             WHERE profile_id = $2 AND client_id = $3 AND status = $4",
+        )
+        .bind(sid_core::models::AuthorizationStatus::Expired.as_str())
+        .bind(profile_id)
+        .bind(&client_id)
+        .bind(sid_core::models::AuthorizationStatus::AwaitingConsent.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("supersede awaiting authorizations: {e}")))?;
         // claim_grants cascade-deleted via FK.
         let deleted = sqlx::query("DELETE FROM consents WHERE id = $1")
             .bind(id.0)

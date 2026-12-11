@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.86](https://github.com/structured-id/sid/compare/v0.2.85...v0.2.86) - 2026-12-11
+
+### Fixed
+
+- *(events)* end event streams with their authority, budget and server ([#1083](https://github.com/structured-id/sid/pull/1083))
+
+## [0.2.85](https://github.com/structured-id/sid/compare/v0.2.84...v0.2.85) - 2026-12-11
+
+### Other
+
+- one owner per issued subject and named checks for incoming users ([#1080](https://github.com/structured-id/sid/pull/1080))
+
+## [0.2.84](https://github.com/structured-id/sid/compare/v0.2.83...v0.2.84) - 2026-12-11
+
+### Fixed
+
+- *(infra)* refuse form bodies on message-bound HTTP routes ([#1077](https://github.com/structured-id/sid/pull/1077))
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.2.83](https://github.com/structured-id/sid/compare/v0.2.82...v0.2.83) - 2026-12-11
+
+### Fixed
+
+- *(authn)* read the browser session context with post ([#1070](https://github.com/structured-id/sid/pull/1070))
+
+### Other
+
+- watch the console page and open a magic link once across replicas ([#1075](https://github.com/structured-id/sid/pull/1075))
+- *(authn)* cover switched subject, hostile names and both UI compositions ([#1073](https://github.com/structured-id/sid/pull/1073))
+
+## [0.2.82](https://github.com/structured-id/sid/compare/v0.2.81...v0.2.82) - 2026-12-11
+
+### Other
+
+- *(image)* build the account ui from ui-profile-v0.8.0 ([#1065](https://github.com/structured-id/sid/pull/1065))
+
+## [0.2.81](https://github.com/structured-id/sid/compare/v0.2.80...v0.2.81) - 2026-12-11
+
+### Fixed
+
+- *(consent)* a delayed approval never undoes a later disconnect ([#1061](https://github.com/structured-id/sid/pull/1061))
+- *(consent)* refuse an approval for a disabled client at commit ([#1058](https://github.com/structured-id/sid/pull/1058))
+
+## [0.2.80](https://github.com/structured-id/sid/compare/v0.2.79...v0.2.80) - 2026-12-10
+
+### Fixed
+
+- *(sign-in)* complete an own return's missing factor at its issuer ([#1053](https://github.com/structured-id/sid/pull/1053))
+
 ## [0.2.79](https://github.com/structured-id/sid/compare/v0.2.78...v0.2.79) - 2026-12-10
 
 ### Added

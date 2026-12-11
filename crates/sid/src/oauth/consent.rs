@@ -13,8 +13,8 @@ use sid_core::Error as SidError;
 use sid_core::models::{
     AuditEntry, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
     AuthorizationStatus, BrowserCsrfToken, ClaimChoice, ClaimLevel, ClaimRequest, ClaimSharing,
-    ClaimSubscription, ClaimType, DecisionOutcome, DisclosedValue, MutationContext, OAuth2Client,
-    OidcIssuer, Session,
+    ClaimSubscription, ClaimType, ConsentRecord, DecisionOutcome, DisclosedValue, MutationContext,
+    OAuth2Client, OidcIssuer, Session,
 };
 use sid_proto::sid::v1::common;
 
@@ -197,15 +197,20 @@ fn csrf_context(id: AuthorizationOperationId, revision: u64) -> Vec<u8> {
     format!("authorization-operation:{id}:{revision}").into_bytes()
 }
 
-/// The context binding a review's CSRF value to the values it showed: the
+/// The context binding a review's CSRF value to what it was built on: the
 /// operation and revision, then each reviewed claim with its value, in the
-/// operation's order. A value changed after the review no longer matches.
+/// operation's order, then the holder's consent to the client as it stood
+/// (consent-flow.md, decision, persistence and continuation: a delayed
+/// submission never undoes a later change). A value changed, or a consent
+/// disconnected or revoked, after the review no longer matches.
 fn shown_context(
     id: AuthorizationOperationId,
     revision: u64,
     shown: &[(String, Option<DisclosedValue>)],
+    held: Option<&ConsentRecord>,
 ) -> Vec<u8> {
     let mut context = csrf_context(id, revision);
+    context.extend_from_slice(&held_context(held));
     for (name, value) in shown {
         context.push(0);
         context.extend_from_slice(name.as_bytes());
@@ -224,6 +229,31 @@ fn shown_context(
             }
         }
     }
+    context
+}
+
+/// The holder's consent as [`ConsentRecord::same_state`] compares it: none,
+/// or its identity, status, revocation and its claim and scope grants in a
+/// fixed order.
+fn held_context(held: Option<&ConsentRecord>) -> Vec<u8> {
+    let Some(consent) = held else {
+        return vec![0];
+    };
+    let mut grants: Vec<_> = consent.grants.iter().collect();
+    grants.sort_by(|a, b| a.claim_name.cmp(&b.claim_name));
+    let mut scopes: Vec<_> = consent.scope_grants.iter().collect();
+    scopes.sort_by_key(|g| g.resource_id);
+    let mut context = vec![1];
+    context.extend_from_slice(
+        &serde_json::to_vec(&(
+            consent.id,
+            &consent.status,
+            consent.revoked_at,
+            grants,
+            scopes,
+        ))
+        .expect("a stored consent serializes"),
+    );
     context
 }
 
@@ -409,10 +439,15 @@ impl OAuth {
             .and_then(|p| p.formatted_name().or(p.username.clone()))
             .unwrap_or_default();
         let shown = self.shown(&operation).await?;
+        let held = self
+            .storage
+            .get_consent_by_client(operation.profile_id, &operation.client_id)
+            .await?;
         // Two values: one authenticates this session, operation and
-        // revision; the other also binds what this review showed, so a value
-        // changed before the decision makes it stale rather than approve
-        // another disclosure.
+        // revision; the other also binds what this review showed and the
+        // consent it was built on, so a value changed, or a consent
+        // disconnected or revoked, before the decision makes it stale rather
+        // than approve another disclosure or restore an ended grant.
         let mut csrf = [0u8; 64];
         csrf[..32].copy_from_slice(&BrowserCsrf::bound(
             &token,
@@ -420,7 +455,7 @@ impl OAuth {
         ));
         csrf[32..].copy_from_slice(&BrowserCsrf::bound(
             &token,
-            &shown_context(operation.id, operation.revision, &shown),
+            &shown_context(operation.id, operation.revision, &shown, held.as_ref()),
         ));
         Ok(ConsentReview {
             csrf,
@@ -470,8 +505,8 @@ impl OAuth {
         {
             return Ok(self.view(issuer, operation, now));
         }
-        let (decision, shown) = match decision {
-            SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new()),
+        let (decision, shown, held) = match decision {
+            SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None),
             // Read against the claim requests pinned on the operation and the
             // values the review showed: a registration or a value changed
             // meanwhile never turns this approval into another disclosure.
@@ -479,15 +514,19 @@ impl OAuth {
             // a change landing after this check is caught there too.
             SubmittedDecision::Approve(choices) => {
                 let shown = self.shown(&operation).await?;
+                let held = self
+                    .storage
+                    .get_consent_by_client(operation.profile_id, &operation.client_id)
+                    .await?;
                 if !BrowserCsrf::bound_matches(
                     content,
                     &token,
-                    &shown_context(id, revision, &shown),
+                    &shown_context(id, revision, &shown, held.as_ref()),
                 ) {
                     return Err(ConsentError::Stale);
                 }
                 let choices = reviewed_choices(&operation.claim_requests, &shown, choices)?;
-                (AuthorizationDecision::Approve { choices }, shown)
+                (AuthorizationDecision::Approve { choices }, shown, held)
             }
         };
         let ctx = MutationContext::from(AuditEntry::user(
@@ -498,7 +537,16 @@ impl OAuth {
         .for_purpose(sid_core::models::MutationPurpose::SignIn);
         let decided = match self
             .storage
-            .decide_authorization_operation(id, session.id, revision, &decision, &shown, now, ctx)
+            .decide_authorization_operation(
+                id,
+                session.id,
+                revision,
+                &decision,
+                &shown,
+                held.as_ref(),
+                now,
+                ctx,
+            )
             .await?
         {
             DecisionOutcome::Recorded(op) | DecisionOutcome::Replayed(op) => op,

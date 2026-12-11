@@ -7,9 +7,16 @@
 use async_nats::jetstream::{self, stream};
 use sid_core::models::event::{Event, EventFilter, WorkRecipient, event_types};
 use sid_infra::{NatsEventBus, Topology, TopologyError, TopologyRole};
-use sid_plugin::event_bus::{Delivery, DurableConsumer, EventBus, EventBusError, Settlement};
+use sid_plugin::event_bus::{
+    Delivery, DurableConsumer, EventBus, EventBusError, Settlement, SubscriptionBudget,
+};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// A byte budget no test event comes near.
+fn budget() -> SubscriptionBudget {
+    SubscriptionBudget::new(64 << 20)
+}
 
 fn nats_url() -> String {
     std::env::var("SID_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4399".to_string())
@@ -644,9 +651,10 @@ async fn test_replay_reads_history_only() {
         .await
         .unwrap();
     let mut replayed = bus
-        .replay(start, None, EventFilter::default())
+        .replay(start, None, EventFilter::default(), budget())
         .await
-        .unwrap();
+        .unwrap()
+        .events;
     let first = tokio::time::timeout(Duration::from_secs(5), replayed.recv())
         .await
         .unwrap()
@@ -684,9 +692,10 @@ async fn test_replay_waits_for_a_slow_reader() {
         .for_each(|r| r.unwrap());
     }
     let mut replayed = bus
-        .replay(start, None, EventFilter::default())
+        .replay(start, None, EventFilter::default(), budget())
         .await
-        .unwrap();
+        .unwrap()
+        .events;
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let js = jetstream().await;
@@ -734,20 +743,484 @@ async fn test_a_stalled_replay_reader_gets_each_event_once() {
         .for_each(|r| r.unwrap());
     }
     let mut replayed = bus
-        .replay(start, None, EventFilter::default())
+        .replay(start, None, EventFilter::default(), budget())
         .await
-        .unwrap();
+        .unwrap()
+        .events;
     tokio::time::sleep(Duration::from_secs(40)).await;
 
     let mut seen = HashSet::new();
     let mut read = 0;
-    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(5), replayed.recv()).await
+    while let Ok(Some(observed)) =
+        tokio::time::timeout(Duration::from_secs(5), replayed.recv()).await
     {
         read += 1;
-        seen.insert(event.id);
+        seen.insert(observed.event.id);
     }
     assert_eq!(seen.len(), EVENTS, "a replayed event was lost");
     assert_eq!(read, EVENTS, "a replayed event arrived twice");
+    drop_topology(&t).await;
+}
+
+/// A window larger than the reader's byte budget is read in parts: while the
+/// reader holds the whole budget, the history waits, and every event of the
+/// window arrives once it reads, with the window reported complete at its
+/// end. The budget is never exceeded on the way.
+/// Bug prevented: a replay buffering a slow reader's window in events of any
+/// size, or ending a window it had not read whole as if it were complete.
+#[tokio::test]
+async fn test_replay_reads_a_window_larger_than_the_budget_in_parts() {
+    let t = topology();
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    const EVENTS: usize = 40;
+    let data = serde_json::Value::String("x".repeat(4096));
+    for _ in 0..EVENTS {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED).with_data(data.clone()))
+            .await
+            .unwrap();
+    }
+    // The window ends before anything published after it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let end = jiff::Timestamp::now();
+    bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+    let budget = SubscriptionBudget::new(5 * 4096);
+    let replayed = bus
+        .replay(start, Some(end), EventFilter::default(), budget.clone())
+        .await
+        .unwrap();
+    let (mut events, mut complete) = (replayed.events, replayed.complete);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        budget.held() <= 5 * 4096,
+        "{} bytes held by a reader that read nothing",
+        budget.held()
+    );
+    assert!(complete.try_recv().is_err(), "complete before it was read");
+
+    let mut read = 0;
+    while let Some(observed) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the window keeps coming while it is read")
+    {
+        assert!(budget.held() <= 5 * 4096 + observed.charge.size());
+        read += 1;
+    }
+    assert_eq!(read, EVENTS, "the window, whole");
+    tokio::time::timeout(Duration::from_secs(5), complete)
+        .await
+        .unwrap()
+        .expect("the window is reported complete");
+    drop_topology(&t).await;
+}
+
+/// A replay without `to` reads the history up to its request: it completes
+/// after the events already published, without a later publication to mark
+/// the end, and an event published after it opened is not part of it.
+/// Bug prevented: a window without `to` never completed, and a window on a
+/// quiet history waited for a publication after it to end.
+#[tokio::test]
+async fn test_replay_without_to_completes_at_its_request() {
+    let t = topology();
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    for _ in 0..3 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let replayed = bus
+        .replay(start, None, EventFilter::default(), budget())
+        .await
+        .unwrap();
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    let after = Event::new("sid-test", event_types::USER_CREATED);
+    bus.publish(after.clone()).await.unwrap();
+
+    let mut read = Vec::new();
+    while let Some(observed) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the window ends without a later publication")
+    {
+        read.push(observed.event.id.clone());
+    }
+    assert_eq!(read.len(), 3, "the events published before the request");
+    assert!(!read.contains(&after.id), "an event after the request");
+    tokio::time::timeout(Duration::from_secs(1), complete)
+        .await
+        .unwrap()
+        .expect("the window is complete");
+    drop_topology(&t).await;
+}
+
+/// A window ending in the past on a quiet history, and an empty window,
+/// complete with what they hold, with no publication after them.
+/// Bug prevented: a finite window completed only when an event at or after
+/// its end arrived, so a quiet history left it open.
+#[tokio::test]
+async fn test_a_finite_window_on_a_quiet_history_completes() {
+    let t = topology();
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+    let end = jiff::Timestamp::now();
+    for (from, expected) in [(start, 1), (end, 0)] {
+        let replayed = bus
+            .replay(from, Some(end), EventFilter::default(), budget())
+            .await
+            .unwrap();
+        let (mut events, complete) = (replayed.events, replayed.complete);
+        let mut read = 0;
+        while tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the window ends on a quiet history")
+            .is_some()
+        {
+            read += 1;
+        }
+        assert_eq!(read, expected);
+        tokio::time::timeout(Duration::from_secs(1), complete)
+            .await
+            .unwrap()
+            .expect("the window is complete");
+    }
+    drop_topology(&t).await;
+}
+
+/// A replay whose window loses messages to the history's age limit before
+/// they were read is interrupted, not completed: a later publication does
+/// not take a lost message's place, and on a quiet history the replay does
+/// not wait for one.
+/// Bug prevented: a window counted in messages took a later event for an
+/// expired one and declared itself complete, or waited forever for it.
+#[tokio::test]
+async fn test_a_replay_that_loses_part_of_its_window_is_interrupted() {
+    use futures::future::join_all;
+    for late in [true, false] {
+        let mut t = topology();
+        t.history_max_age = Duration::from_secs(3);
+        let bus = owner(&t).await;
+        let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+        const EVENTS: usize = 2_000;
+        for chunk in (0..EVENTS).collect::<Vec<_>>().chunks(200) {
+            join_all(
+                chunk
+                    .iter()
+                    .map(|_| bus.publish(Event::new("sid-test", event_types::USER_CREATED))),
+            )
+            .await
+            .into_iter()
+            .for_each(|r| r.unwrap());
+        }
+        // One event's room: the reader holds the history back after the
+        // first one, while the server expires what was not pulled.
+        let replayed = bus
+            .replay(
+                start,
+                None,
+                EventFilter::default(),
+                SubscriptionBudget::new(1),
+            )
+            .await
+            .unwrap();
+        let (mut events, complete) = (replayed.events, replayed.complete);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let after = Event::new("sid-test", event_types::USER_CREATED);
+        if late {
+            bus.publish(after.clone()).await.unwrap();
+        }
+
+        let mut read = 0;
+        let mut saw_late = false;
+        while let Some(observed) = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the replay waits for lost positions (late: {late})"))
+        {
+            saw_late |= observed.event.id == after.id;
+            read += 1;
+        }
+        assert!(read < EVENTS, "nothing expired (late: {late})");
+        assert!(!saw_late, "a later event took a lost one's place");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), complete)
+                .await
+                .unwrap()
+                .is_err(),
+            "a window that lost messages was reported complete (late: {late})"
+        );
+        drop_topology(&t).await;
+    }
+}
+
+/// A replay that loses only the older part of its window, then reads the
+/// rest of it through its end, is interrupted rather than completed: what
+/// survived is no whole window.
+/// Bug prevented: reading the surviving messages moved the replay past the
+/// lost positions, after which it took its window for whole.
+#[tokio::test]
+async fn test_a_replay_that_loses_the_older_part_of_its_window_is_interrupted() {
+    use futures::future::join_all;
+    let mut t = topology();
+    t.history_max_age = Duration::from_secs(3);
+    let bus = owner(&t).await;
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    let publish = |count: usize| {
+        let bus = &bus;
+        async move {
+            for chunk in (0..count).collect::<Vec<_>>().chunks(200) {
+                join_all(
+                    chunk
+                        .iter()
+                        .map(|_| bus.publish(Event::new("sid-test", event_types::USER_CREATED))),
+                )
+                .await
+                .into_iter()
+                .for_each(|r| r.unwrap());
+            }
+        }
+    };
+    // Older: expires first, beyond what one pull takes.
+    publish(1_500).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Newer: still kept when the older part is gone.
+    publish(50).await;
+    let replayed = bus
+        .replay(
+            start,
+            None,
+            EventFilter::default(),
+            SubscriptionBudget::new(1),
+        )
+        .await
+        .unwrap();
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    // Held back past the older part's age, not the newer's.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut read = 0;
+    while tokio::time::timeout(Duration::from_secs(30), events.recv())
+        .await
+        .expect("the replay ends")
+        .is_some()
+    {
+        read += 1;
+    }
+    assert!(read < 1_550, "nothing expired");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), complete)
+            .await
+            .unwrap()
+            .is_err(),
+        "a window that lost its older part was reported complete"
+    );
+    drop_topology(&t).await;
+}
+
+/// A consumer opened from a start time reports, before it delivers
+/// anything, the stream position just before the first message at or after
+/// that time: the position a replay's window begins after. Its first
+/// delivery is that message.
+/// Bug prevented: a window bounded from the stream's first position, so
+/// that history before `from` expiring read as a loss of the window.
+#[tokio::test]
+async fn test_a_consumer_from_a_time_starts_after_the_history_before_it() {
+    let t = topology();
+    let bus = owner(&t).await;
+    for _ in 0..5 {
+        bus.publish(Event::new("sid-test", event_types::SESSION_CREATED))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let from = jiff::Timestamp::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+        .await
+        .unwrap();
+
+    let js = jetstream().await;
+    let stream = js.get_stream(t.history_stream()).await.unwrap();
+    let start_time = time::OffsetDateTime::from_unix_timestamp_nanos(from.as_nanosecond()).unwrap();
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::OrderedConfig {
+            filter_subjects: t.history_filters(&[]).unwrap(),
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::ByStartTime {
+                start_time,
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let before = consumer.cached_info().delivered.stream_sequence;
+    let mut messages = consumer.messages().await.unwrap();
+    let first = futures::StreamExt::next(&mut messages)
+        .await
+        .unwrap()
+        .unwrap();
+    let position = first.info().unwrap().stream_sequence;
+    assert_eq!(before, 5, "the history before `from`");
+    assert_eq!(position, before + 1, "the first message at or after `from`");
+    drop_topology(&t).await;
+}
+
+/// Events before a replay's `from`, and events of other types, expiring
+/// while its window is read are no loss of the window: it completes.
+/// Bug prevented: any position the stream gave up after the replay opened
+/// counted as a lost window message, so history outside the window ended
+/// the replay as interrupted.
+#[tokio::test]
+async fn test_history_outside_the_window_expiring_is_no_loss() {
+    use futures::future::join_all;
+    let mut t = topology();
+    t.history_max_age = Duration::from_secs(3);
+    let bus = owner(&t).await;
+    // Before `from`: expires while the window is read.
+    join_all((0..200).map(|_| bus.publish(Event::new("sid-test", event_types::SESSION_CREATED))))
+        .await
+        .into_iter()
+        .for_each(|r| r.unwrap());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let from = jiff::Timestamp::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..3 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let replayed = bus
+        .replay(
+            from,
+            None,
+            EventFilter {
+                event_types: vec![event_types::USER_CREATED.to_string()],
+                ..Default::default()
+            },
+            SubscriptionBudget::new(1),
+        )
+        .await
+        .unwrap();
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    // Held back until what came before `from` expired; the window is
+    // younger and kept.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut read = 0;
+    while tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .expect("the replay ends")
+        .is_some()
+    {
+        read += 1;
+    }
+    assert_eq!(read, 3);
+    tokio::time::timeout(Duration::from_secs(1), complete)
+        .await
+        .unwrap()
+        .expect("expiry outside the window is no loss");
+    drop_topology(&t).await;
+}
+
+/// A replay of one event type opens and completes while the same history is
+/// written with another type without pause: the other type's publications
+/// neither keep its window from opening nor enter it.
+/// Bug prevented: a window taken only from a still stream could not open
+/// while publishers kept writing other events to it.
+#[tokio::test]
+async fn test_a_replay_opens_while_other_events_are_published() {
+    let t = topology();
+    let bus = std::sync::Arc::new(owner(&t).await);
+    let start = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    for _ in 0..3 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (bus, stop) = (bus.clone(), stop.clone());
+        async move {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                bus.publish(Event::new("sid-test", event_types::SESSION_CREATED))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let filter = EventFilter {
+        event_types: vec![event_types::USER_CREATED.to_string()],
+        ..Default::default()
+    };
+    let replayed = bus.replay(start, None, filter, budget()).await;
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    writer.await.unwrap();
+    let replayed = replayed.expect("the window opens while others write");
+    let (mut events, complete) = (replayed.events, replayed.complete);
+    let mut read = 0;
+    while let Some(observed) = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .expect("the window ends")
+    {
+        assert_eq!(observed.event.event_type, event_types::USER_CREATED);
+        read += 1;
+    }
+    assert_eq!(read, 3);
+    tokio::time::timeout(Duration::from_secs(1), complete)
+        .await
+        .unwrap()
+        .expect("the window is complete");
+    drop_topology(&t).await;
+}
+
+/// The history reader of a subscription whose receiver is dropped stops by
+/// itself, on a quiet history and while its budget is full: its consumer is
+/// gone once the server's inactivity threshold passes.
+/// Bug prevented: a reader waiting for the next message or for room in the
+/// budget never noticed its receiver was gone, and kept its consumer alive.
+#[tokio::test]
+async fn test_a_dropped_subscription_lets_go_of_its_consumer() {
+    let t = topology();
+    let bus = owner(&t).await;
+    // Quiet: nothing is published.
+    let quiet = bus
+        .subscribe(EventFilter::default(), budget())
+        .await
+        .unwrap();
+    // Full: the budget is held by an event nobody reads.
+    let full_budget = SubscriptionBudget::new(1);
+    let mut full = bus
+        .subscribe(EventFilter::default(), full_budget.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..2 {
+        bus.publish(Event::new("sid-test", event_types::USER_CREATED))
+            .await
+            .unwrap();
+    }
+    let held = tokio::time::timeout(Duration::from_secs(5), full.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop((quiet, full));
+
+    let js = jetstream().await;
+    let stream = js.get_stream(t.history_stream()).await.unwrap();
+    let gone = tokio::time::timeout(Duration::from_secs(50), async {
+        loop {
+            let mut names = stream.consumer_names();
+            if futures::StreamExt::next(&mut names).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await;
+    drop(held);
+    assert!(gone.is_ok(), "a dropped subscription kept its consumer");
     drop_topology(&t).await;
 }
 

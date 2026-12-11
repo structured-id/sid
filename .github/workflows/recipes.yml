@@ -21,7 +21,13 @@ concurrency:
 
 jobs:
   compose-web-app:
-    name: Compose web application
+    name: Compose web application (${{ matrix.composition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The recipe's single-container image, and the packaged server with
+        # its installed UI bundles and PostgreSQL.
+        composition: [embedded, installed]
     # After an image run: only a publication (a release tag) that succeeded.
     if: >-
       github.repository_owner == 'structured-id' &&
@@ -51,4 +57,6 @@ jobs:
           npx playwright install chromium
       - name: Walk the recipe
         working-directory: examples/compose-web-app/check
+        env:
+          SID_COMPOSITION: ${{ matrix.composition }}
         run: node walk.ts

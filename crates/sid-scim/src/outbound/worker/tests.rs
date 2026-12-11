@@ -1045,7 +1045,9 @@ impl EventBus for RecordingBus {
     async fn subscribe(
         &self,
         _: sid_core::models::EventFilter,
-    ) -> sid_plugin::event_bus::EventBusResult<mpsc::Receiver<Event>> {
+        _: sid_plugin::event_bus::SubscriptionBudget,
+    ) -> sid_plugin::event_bus::EventBusResult<mpsc::Receiver<sid_plugin::event_bus::Observed>>
+    {
         Ok(mpsc::channel(1).1)
     }
 

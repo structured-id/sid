@@ -260,6 +260,45 @@ pub async fn test_racing_writers_of_one_subject_converge(backend: &dyn StorageBa
     }
 }
 
+/// A local Profile created under an id and a federated record whose issuer
+/// named that same value, written at the same moment, converge on one
+/// owner: one of them commits and is issued under the value, the other is
+/// refused with `Conflict` and leaves no record.
+/// Bug prevented: a local account and an incoming one both committed under
+/// one subject, so the installation's applications saw one `sub` for two
+/// accounts.
+pub async fn test_racing_local_and_received_subject_converge(backend: &dyn StorageBackend) {
+    for _ in 0..4 {
+        let subject = Uuid::now_v7();
+        let mut held = create_test_profile("issued_race_local");
+        held.id = ProfileId::from_uuid(subject).unwrap();
+        let visitor = reference(&issuer(), subject);
+        let (local_outcome, received_outcome) = tokio::join!(
+            backend.create_profile(&held, test_audit()),
+            backend.register_profile(&visitor, test_audit()),
+        );
+        let committed: Vec<ProfileId> = [
+            (local_outcome, held.id),
+            (received_outcome, visitor.profile.id),
+        ]
+        .into_iter()
+        .filter_map(|(outcome, id)| match outcome {
+            Ok(()) => Some(id),
+            Err(sid_core::Error::Conflict(_)) => None,
+            Err(e) => panic!("a racing write failed otherwise: {e:?}"),
+        })
+        .collect();
+        assert_eq!(committed.len(), 1, "{committed:?}");
+        assert_eq!(owner(backend, subject).await, Some(committed[0]));
+        for loser in [held.id, visitor.profile.id]
+            .into_iter()
+            .filter(|id| *id != committed[0])
+        {
+            assert!(backend.get_profile(loser).await.unwrap().is_none());
+        }
+    }
+}
+
 /// The exported form of the assignment `issuer` names `subject` under,
 /// routing to `record`, as another store would hand it over.
 async fn moved_assignment(

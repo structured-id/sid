@@ -894,10 +894,13 @@ async fn test_runner_delivers_and_alerts_dead_letters() {
     });
     let bus = Arc::new(InProcessEventBus::new());
     let mut alerts = bus
-        .subscribe(EventFilter {
-            event_types: vec![event_types::NOTIFY_DLQ.into()],
-            ..Default::default()
-        })
+        .subscribe(
+            EventFilter {
+                event_types: vec![event_types::NOTIFY_DLQ.into()],
+                ..Default::default()
+            },
+            sid_plugin::event_bus::SubscriptionBudget::new(1 << 20),
+        )
         .await
         .unwrap();
     let handlers: Vec<Arc<dyn WorkHandler>> = vec![
