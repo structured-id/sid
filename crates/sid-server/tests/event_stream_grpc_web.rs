@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The event stream as an administrator's browser page subscribes to it:
-//! gRPC-Web on the server's HTTP port, under the public API path, with the
-//! installation's session cookie, as the server starts from its settings.
+//! The event stream's HTTP form as a gRPC-Web client reaches it: the
+//! server's HTTP port, under the public API path, presenting an
+//! installation session cookie and the installation's Origin, as the server
+//! starts from its settings. A check of the transport and access guard, not
+//! a browser run.
 //! The test sets process settings, so it is the only test of its binary.
 #![cfg(all(feature = "http", feature = "storage-pg"))]
 
@@ -88,17 +90,17 @@ async fn browser_session(
     (session, secret)
 }
 
-/// An administrator's page subscribes to the event stream over gRPC-Web with
-/// its session cookie and receives each event as it is published, frame by
-/// frame before the stream ends (no whole-response buffering). Once its
-/// session is revoked at the server, the next event is withheld and the
-/// stream ends with the refusal. A stream still open when the server stops
-/// ends within the drain bound.
-/// Bugs prevented: a browser subscription that delivers only when the
+/// A gRPC-Web client presenting an administrator's session cookie
+/// subscribes to the event stream and receives each event as it is
+/// published, frame by frame before the stream ends (no whole-response
+/// buffering). Once its session is revoked at the server, the next event is
+/// withheld and the stream ends with status 16. A stream still open when the
+/// server stops ends within the drain bound.
+/// Bugs prevented: a gRPC-Web subscription that delivers only when the
 /// response completes; a revoked session that keeps receiving events; a
 /// stopping server held open by a live subscription.
 #[test]
-fn a_browser_page_follows_the_event_stream() {
+fn a_grpc_web_client_follows_the_event_stream() {
     let data = tempfile::tempdir().unwrap();
     let http = free_address();
     let settings = [
@@ -241,7 +243,7 @@ fn a_browser_page_follows_the_event_stream() {
             Some(Frame::Trailers(trailers)) => {
                 assert!(trailers.contains("grpc-status:16"), "{trailers}")
             }
-            None => {}
+            None => panic!("the revoked stream ended without its status"),
         }
         // The other session's stream still follows the bus.
         let mut kept_saw = Vec::new();
