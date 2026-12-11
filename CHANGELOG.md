@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.84](https://github.com/structured-id/sid/compare/v0.2.83...v0.2.84) - 2026-12-11
+
+### Fixed
+
+- *(infra)* refuse form bodies on message-bound HTTP routes ([#1077](https://github.com/structured-id/sid/pull/1077))
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.2.83](https://github.com/structured-id/sid/compare/v0.2.82...v0.2.83) - 2026-12-11
 
 ### Fixed
