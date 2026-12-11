@@ -13,23 +13,50 @@ fn endpoint() -> String {
     std::env::var("SID_TEST_COORDINODE_URL").unwrap_or_else(|_| "http://localhost:7099".into())
 }
 
-/// A namespace no other scenario or run uses. The test server keeps its data
-/// in memory and is discarded with the run, so namespaces are not removed.
-fn namespace() -> String {
-    format!("sid_{}", uuid::Uuid::now_v7().simple())
-}
-
-/// A fresh store for one scenario of the contract. An unreachable server or
-/// a refused schema fails the scenario.
-async fn setup() -> CoordinodeBackend {
-    CoordinodeBackend::connect(&endpoint(), &namespace())
+/// Run the catalog statement `statement` on the test server, as its
+/// operator provisions or removes a namespace: SID works in a namespace it
+/// is given and never creates one.
+async fn catalog(statement: String) {
+    let mut client = coordinode_client::CoordinodeClient::connect(endpoint())
         .await
-        .expect("SID's storage on the test CoordiNode server")
+        .expect("the test CoordiNode server");
+    client
+        .execute_cypher(statement.as_str())
+        .await
+        .unwrap_or_else(|e| panic!("{statement}: {e}"));
 }
 
-/// Report the scenario's outcome once its store is dropped.
+/// A namespace no other scenario or run uses, provisioned on the server.
+async fn provisioned() -> String {
+    let namespace = format!("sid_{}", uuid::Uuid::now_v7().simple());
+    catalog(format!("CREATE NAMESPACE {namespace}")).await;
+    namespace
+}
+
+/// The scenario's namespace: nextest runs each test in a process of its
+/// own, so a process holds one.
+static SCENARIO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A fresh store for one scenario of the contract, in a namespace of its
+/// own. An unreachable server or a refused schema fails the scenario.
+async fn setup() -> CoordinodeBackend {
+    let namespace = provisioned().await;
+    let backend = CoordinodeBackend::connect(&endpoint(), &namespace)
+        .await
+        .expect("SID's storage on the test CoordiNode server");
+    SCENARIO
+        .set(namespace)
+        .expect("one scenario per test process");
+    backend
+}
+
+/// Remove the scenario's namespace once its store is dropped, then report
+/// its outcome.
 async fn finish(backend: CoordinodeBackend, outcome: Result<(), tokio::task::JoinError>) {
     drop(backend);
+    if let Some(namespace) = SCENARIO.get() {
+        catalog(format!("DROP NAMESPACE IF EXISTS {namespace}")).await;
+    }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic.into_panic());
     }
@@ -45,7 +72,7 @@ sid_plugin::storage_conformance!(setup, finish);
 /// the constraints were already published.
 #[tokio::test(flavor = "multi_thread")]
 async fn storage_opens_again_in_a_namespace_that_holds_it() {
-    let namespace = namespace();
+    let namespace = provisioned().await;
     let first = CoordinodeBackend::connect(&endpoint(), &namespace)
         .await
         .expect("the first opening");
@@ -53,4 +80,17 @@ async fn storage_opens_again_in_a_namespace_that_holds_it() {
         .await
         .expect("the second opening over the published schema");
     drop((first, second));
+    catalog(format!("DROP NAMESPACE IF EXISTS {namespace}")).await;
+}
+
+/// Opening in a namespace the server does not hold is refused, not created:
+/// the operator provisions SID's namespace.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unprovisioned_namespace_is_refused() {
+    let absent = format!("sid_{}", uuid::Uuid::now_v7().simple());
+    assert!(
+        CoordinodeBackend::connect(&endpoint(), &absent)
+            .await
+            .is_err()
+    );
 }
