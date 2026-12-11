@@ -762,14 +762,26 @@ struct OpenedStore {
     sqlite_file: Option<std::path::PathBuf>,
 }
 
-/// The store `SID_STORAGE_BACKEND` selects: PostgreSQL (`postgresql`, the
-/// default) or a separately running CoordiNode server (`coordinode`).
-#[cfg(feature = "storage-pg")]
+/// The store `SID_STORAGE_BACKEND` selects among those this build carries:
+/// PostgreSQL (`postgresql`), a separately running CoordiNode server
+/// (`coordinode`). Unset, it is PostgreSQL, or the SQLite file in an embedded
+/// build without PostgreSQL; a build carrying only CoordiNode has no default
+/// store, so the setting must name it.
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-coordinode",
+    feature = "embedded-dev"
+))]
 async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
     match settings.get("SID_STORAGE_BACKEND")?.as_deref() {
+        #[cfg(feature = "storage-pg")]
         None | Some("postgresql") => open_postgres(settings).await,
+        #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
+        None => open_sqlite(settings).await,
         #[cfg(feature = "storage-coordinode")]
         Some("coordinode") => open_coordinode(settings).await,
+        #[cfg(not(any(feature = "storage-pg", feature = "embedded-dev")))]
+        None => anyhow::bail!("SID_STORAGE_BACKEND must name the store this server opens"),
         Some(other) => {
             anyhow::bail!("SID_STORAGE_BACKEND {other:?} is not a store this server opens")
         }
@@ -778,7 +790,7 @@ async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
 
 /// The CoordiNode server and namespace the storage settings name, its
 /// schema in force.
-#[cfg(all(feature = "storage-pg", feature = "storage-coordinode"))]
+#[cfg(feature = "storage-coordinode")]
 async fn open_coordinode(settings: &Settings) -> anyhow::Result<OpenedStore> {
     let endpoint = settings
         .get("SID_STORAGE_COORDINODE_ENDPOINT")?
@@ -847,7 +859,7 @@ async fn open_postgres(settings: &Settings) -> anyhow::Result<OpenedStore> {
 
 /// The SQLite file the storage setting names, migrated.
 #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
-async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
+async fn open_sqlite(settings: &Settings) -> anyhow::Result<OpenedStore> {
     let sqlite_setting = settings
         .get("SID_STORAGE_SQLITE_PATH")?
         .unwrap_or_else(|| "/var/lib/sid/auth.db".to_string());
@@ -2114,7 +2126,7 @@ pub(crate) enum LocalHistoryKeys {
     Sqlite(sid_storage::sqlite::SqliteHistoryKeyStore),
     /// On the CoordiNode server: its schema was declared when the store was
     /// opened.
-    #[cfg(all(feature = "storage-pg", feature = "storage-coordinode"))]
+    #[cfg(feature = "storage-coordinode")]
     Coordinode(sid_storage::coordinode::CoordinodeHistoryKeyStore),
 }
 
@@ -2134,7 +2146,7 @@ impl LocalHistoryKeys {
             Self::HostPostgres(store) => Arc::new(store),
             #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
             Self::Sqlite(store) => Arc::new(store),
-            #[cfg(all(feature = "storage-pg", feature = "storage-coordinode"))]
+            #[cfg(feature = "storage-coordinode")]
             Self::Coordinode(store) => Arc::new(store),
         })
     }

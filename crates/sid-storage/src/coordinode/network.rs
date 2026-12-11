@@ -202,21 +202,31 @@ impl Server {
         wait: Duration,
     ) -> SidResult<()> {
         use coordinode_client::schema::{self, SchemaPackage};
+        let deadline = std::time::Instant::now() + wait;
         let mut client = self.client.lock();
-        let publication = self
-            .block_on(
-                client.publish_schema(SchemaPackage {
-                    constraints: unique
-                        .iter()
-                        .map(|(name, label, property)| schema::unique(*name, *label, [*property]))
-                        .collect(),
-                    ready_wait: Some(wait),
-                    ..SchemaPackage::default()
-                }),
-            )
-            .map_err(client_error)?;
+        let publication = retry_catalog(
+            || {
+                self.block_on(
+                    client.publish_schema(SchemaPackage {
+                        constraints: unique
+                            .iter()
+                            .map(|(name, label, property)| {
+                                schema::unique(*name, *label, [*property])
+                            })
+                            .collect(),
+                        ready_wait: Some(wait),
+                        ..SchemaPackage::default()
+                    }),
+                )
+            },
+            deadline,
+        )
+        .map_err(client_error)?;
         for statement in indexes {
-            match self.block_on(client.execute_cypher(*statement)) {
+            match retry_catalog(
+                || self.block_on(client.execute_cypher(*statement)),
+                deadline,
+            ) {
                 Ok(_) => {}
                 Err(e) if matches!(e.reason(), Some(Reason::CatalogObjectExists)) => {}
                 Err(e) => return Err(client_error(e)),
@@ -402,6 +412,29 @@ fn decide(
                 attempt += 1;
                 std::thread::sleep(super::retry_pause(attempt));
             }
+        }
+    }
+}
+
+/// Run the catalog statement `run` again while the server refuses it for a
+/// concurrent catalog change, until `deadline`. The refusal applied nothing
+/// and the server asks for the statement again; SID's schema statements are
+/// the same however often they run, so a repeat cannot apply one twice.
+fn retry_catalog<T>(
+    mut run: impl FnMut() -> Result<T, ClientError>,
+    deadline: std::time::Instant,
+) -> Result<T, ClientError> {
+    let mut attempt = 0;
+    loop {
+        match run() {
+            Err(e)
+                if matches!(e.reason(), Some(Reason::TransactionConflict))
+                    && std::time::Instant::now() < deadline =>
+            {
+                attempt += 1;
+                std::thread::sleep(super::retry_pause(attempt));
+            }
+            answer => return answer,
         }
     }
 }

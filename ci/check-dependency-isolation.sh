@@ -102,6 +102,7 @@ COMBOS=(
   "sid-migrate|--no-default-features --features storage-sqlite"
   "sid-server|"
   "sid-server|--no-default-features --features embedded-dev"
+  "sid-server|--no-default-features --features storage-coordinode"
 )
 
 fail=0
@@ -185,7 +186,7 @@ check_each_server() {
   local partition=()
   [[ -n "${1:-}" ]] && partition=(--partition "$1")
   hack_in_copy -p sid-server --feature-powerset --depth 2 \
-    --at-least-one-of storage-pg,embedded-dev "${partition[@]}"
+    --at-least-one-of storage-pg,storage-coordinode,embedded-dev "${partition[@]}"
 }
 
 check_each_migrate() {

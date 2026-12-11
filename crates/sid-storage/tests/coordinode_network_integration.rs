@@ -58,8 +58,10 @@ async fn setup() -> CoordinodeBackend {
 /// its outcome.
 async fn finish(backend: CoordinodeBackend, outcome: Result<(), tokio::task::JoinError>) {
     drop(backend);
+    // The scenario provisioned it, so it exists: the server's statement has
+    // no IF EXISTS form.
     if let Some(namespace) = SCENARIO.get() {
-        catalog(format!("DROP NAMESPACE IF EXISTS {namespace}")).await;
+        catalog(format!("DROP NAMESPACE {namespace}")).await;
     }
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic.into_panic());
@@ -84,7 +86,7 @@ async fn storage_opens_again_in_a_namespace_that_holds_it() {
         .await
         .expect("the second opening over the published schema");
     drop((first, second));
-    catalog(format!("DROP NAMESPACE IF EXISTS {namespace}")).await;
+    catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
 /// Opening in a namespace the server does not hold is refused for that
@@ -108,5 +110,5 @@ async fn an_unprovisioned_namespace_is_refused() {
         .await
         .expect("the same name opens once provisioned");
     drop(opened);
-    catalog(format!("DROP NAMESPACE IF EXISTS {absent}")).await;
+    catalog(format!("DROP NAMESPACE {absent}")).await;
 }

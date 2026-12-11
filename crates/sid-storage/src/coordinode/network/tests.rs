@@ -5,7 +5,9 @@ use coordinode_core::graph::types::Value;
 
 use coordinode_client::{ClientError, OperationOutcome, OperationRef};
 
-use super::{Committed, Outstanding, RETIRE_EVERY, Resolution, decide, from_wire, to_wire};
+use super::{
+    Committed, Outstanding, RETIRE_EVERY, Resolution, decide, from_wire, retry_catalog, to_wire,
+};
 
 fn operation() -> OperationRef {
     operation_numbered(3)
@@ -149,6 +151,69 @@ fn a_conflict_runs_again_unresolved() {
         WAIT,
     );
     assert!(matches!(settled(decided), Ok(Committed::Contended)));
+}
+
+/// A catalog statement refused for a concurrent catalog change runs again
+/// until it applies: the refusal applied nothing, and SID's schema
+/// declaration is the same however often it runs.
+/// Bug prevented: replicas (or stores in other namespaces of one server)
+/// opening together, each refused to start by the others' schema statements.
+#[test]
+fn a_catalog_conflict_runs_the_statement_again() {
+    let mut runs = 0;
+    let applied = retry_catalog(
+        || {
+            runs += 1;
+            if runs < 3 {
+                Err(refused("TRANSACTION_CONFLICT"))
+            } else {
+                Ok(runs)
+            }
+        },
+        std::time::Instant::now() + WAIT,
+    );
+    assert_eq!(applied.expect("applied on the third run"), 3);
+    assert_eq!(runs, 3);
+}
+
+/// Any other refusal of a catalog statement is returned at once, unrepeated.
+#[test]
+fn another_catalog_refusal_is_not_repeated() {
+    let mut runs = 0;
+    let refusal = retry_catalog(
+        || -> Result<(), ClientError> {
+            runs += 1;
+            Err(refused("QUERY_SYNTAX"))
+        },
+        std::time::Instant::now() + WAIT,
+    )
+    .expect_err("a syntax refusal stands");
+    assert!(
+        matches!(
+            refusal.reason(),
+            Some(coordinode_client::Reason::QuerySyntax)
+        ),
+        "{refusal}"
+    );
+    assert_eq!(runs, 1);
+}
+
+/// A conflict that persists past the deadline is returned: the opening
+/// fails within its wait rather than retrying for ever.
+#[test]
+fn a_catalog_conflict_past_the_deadline_is_returned() {
+    let refusal = retry_catalog(
+        || -> Result<(), ClientError> { Err(refused("TRANSACTION_CONFLICT")) },
+        std::time::Instant::now(),
+    )
+    .expect_err("past the deadline the conflict stands");
+    assert!(
+        matches!(
+            refusal.reason(),
+            Some(coordinode_client::Reason::TransactionConflict)
+        ),
+        "{refusal}"
+    );
 }
 
 /// Settle `count` numbers that were never open, as earlier commits; true
