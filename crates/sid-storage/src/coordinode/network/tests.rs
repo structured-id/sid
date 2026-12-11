@@ -222,30 +222,40 @@ fn a_catalog_conflict_past_the_deadline_is_returned() {
 /// connection closes shortly after. Connections opened later relay again.
 struct Relay {
     address: std::net::SocketAddr,
-    cut: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    cut: tokio::sync::watch::Sender<u64>,
     /// Bytes of server answers dropped since the cut.
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Connections relaying now, and those that have taken the cut.
+    open: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    armed: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Relay {
-    async fn start(upstream: String) -> Self {
+    async fn start(upstream: String) -> std::sync::Arc<Self> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (cut, _) = tokio::sync::watch::channel(0u64);
-        let cut = Arc::new(cut);
-        let dropped = Arc::new(AtomicU64::new(0));
-        let (cuts, drops) = (cut.clone(), dropped.clone());
+        let relay = Arc::new(Self {
+            address,
+            cut,
+            dropped: Arc::new(AtomicU64::new(0)),
+            open: Arc::new(AtomicU64::new(0)),
+            armed: Arc::new(AtomicU64::new(0)),
+        });
+        let shared = relay.clone();
         tokio::spawn(async move {
             loop {
                 let (client, _) = listener.accept().await.unwrap();
                 let server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
                 // A connection is cut by the first cut after it opened.
-                let generation = *cuts.borrow();
-                let mut watch = cuts.subscribe();
-                let drops = drops.clone();
+                let generation = *shared.cut.borrow();
+                let mut watch = shared.cut.subscribe();
+                let drops = shared.dropped.clone();
+                let (open, armed) = (shared.open.clone(), shared.armed.clone());
+                open.fetch_add(1, Ordering::SeqCst);
                 let (mut client_read, mut client_write) = client.into_split();
                 let (mut server_read, mut server_write) = server.into_split();
                 let upward = tokio::spawn(async move {
@@ -259,6 +269,7 @@ impl Relay {
                     loop {
                         if cut_at.is_none() && *watch.borrow() > generation {
                             cut_at = Some(tokio::time::Instant::now());
+                            armed.fetch_add(1, Ordering::SeqCst);
                         }
                         if cut_at.is_some_and(|at| at.elapsed() > Duration::from_millis(500)) {
                             break;
@@ -281,13 +292,29 @@ impl Relay {
                     }
                     upward.abort();
                     client_write.shutdown().await.ok();
+                    open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        Self {
-            address,
-            cut,
-            dropped,
+        relay
+    }
+
+    /// Cut every connection open now, and return only once each of them
+    /// drops the server's answers: whatever the client sends after this
+    /// call gets no answer on those connections.
+    fn cut_and_wait(&self) {
+        use std::sync::atomic::Ordering;
+        let open = self.open.load(Ordering::SeqCst);
+        assert!(open > 0, "no connection to cut");
+        let before = self.armed.load(Ordering::SeqCst);
+        self.cut.send_modify(|generation| *generation += 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.armed.load(Ordering::SeqCst) < before + open {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the relay did not take the cut"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -336,7 +363,7 @@ async fn a_commit_whose_answer_is_lost_applies_once() {
     let server = std::sync::Arc::new(server);
     let (committed, count) = tokio::task::spawn_blocking({
         let server = server.clone();
-        let relay_cut = relay.cut.clone();
+        let relay = relay.clone();
         move || {
             let tx = server.begin().expect("a transaction");
             assert!(
@@ -344,7 +371,9 @@ async fn a_commit_whose_answer_is_lost_applies_once() {
                     .is_ok(),
                 "the change's statement"
             );
-            relay_cut.send_modify(|generation| *generation += 1);
+            // Every connection drops the server's answers before the commit
+            // is sent, so its answer is lost and only resolution can tell.
+            relay.cut_and_wait();
             let committed = tx.commit(None);
             let read = server.begin().expect("a reading transaction");
             let rows = read

@@ -131,11 +131,17 @@ check_closure() {
 # The server reaches a CoordiNode server through its network client only: no
 # build of it links CoordiNode's database engine.
 check_engine_closure() {
-  local flags found
+  local flags graph found
   for flags in "" "--no-default-features --features storage-coordinode"; do
+    # The graph is read first: a failed read is a failed check, never an
+    # empty graph that would pass.
     # shellcheck disable=SC2086
-    found="$(cargo tree --locked -p sid-server $flags -e normal --prefix none -f '{p}' \
-      | grep -E '^coordinode-embed ' | sort -u || true)"
+    if ! graph="$(cargo tree --locked -p sid-server $flags -e normal --prefix none -f '{p}')"; then
+      echo "FAIL engine closure sid-server [$flags]: the dependency graph could not be read"
+      fail=1
+      continue
+    fi
+    found="$(printf '%s\n' "$graph" | grep -E '^coordinode-embed ' | sort -u || true)"
     if [[ -n "$found" ]]; then
       echo "FAIL engine closure sid-server [$flags] links the CoordiNode engine:"
       echo "$found" | sed 's/^/    /'
