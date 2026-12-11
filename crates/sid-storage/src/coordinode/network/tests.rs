@@ -421,45 +421,80 @@ fn write(store: &super::super::Store, query: &str) {
     .unwrap();
 }
 
-/// What a decision on probe 1 sees when, between its read and its hold of the
-/// node, another session `meanwhile` commits through its own connection;
-/// with how many runs it took.
+/// What a decision built on probe A (`k`) leaves in its dependent record B
+/// when, between reading A and holding it, another session `meanwhile`
+/// commits through its own connection. Each run records the A value it
+/// decided from on B and leaves a trace of its own: a stale run that
+/// committed would show its value and its trace, which a later successful
+/// run cannot erase. Returns B's value and the A values of the committed
+/// traces, in order.
 fn decide_on_probe(
     store: &super::super::Store,
     other: &super::super::Store,
+    k: i64,
     meanwhile: &str,
-) -> (Option<String>, u32) {
+) -> (String, Vec<String>) {
     use super::super::{Decision, Params, get_text, hold_first, in_transaction};
     let attempts = std::cell::Cell::new(0);
-    let seen = in_transaction(store, None, |tx| {
+    in_transaction(store, None, |tx| {
         attempts.set(attempts.get() + 1);
         let rows = tx.run(
-            "MATCH (p:SidProbe) WHERE p.k = 1 RETURN p.v AS v, id(p) AS node",
+            &format!("MATCH (p:SidProbe) WHERE p.k = {k} RETURN p.v AS v, id(p) AS node"),
             Params::default(),
         )?;
         if rows.is_empty() {
-            return Ok(Decision::Abandon(None));
+            return Ok(Decision::Abandon(()));
         }
         let v = get_text(&rows[0], "v")?;
         if attempts.get() == 1 {
             write(other, meanwhile);
         }
         if !hold_first(tx, &rows)? {
-            return Ok(Decision::Abandon(None));
+            return Ok(Decision::Abandon(()));
         }
-        Ok(Decision::Commit(Some(v)))
+        let mut params = Params::default();
+        params.0.insert("v".into(), Value::String(v));
+        params
+            .0
+            .insert("run".into(), Value::Int(i64::from(attempts.get())));
+        tx.run(
+            &format!(
+                "MATCH (b:SidDecision) WHERE b.k = {k} SET b.v = $v
+                 CREATE (:SidDecisionTrace {{k: {k}, v: $v, run: $run}})"
+            ),
+            params,
+        )?;
+        Ok(Decision::Commit(()))
     })
     .unwrap();
-    (seen, attempts.get())
+    in_transaction(store, None, |tx| {
+        let b = tx.run(
+            &format!("MATCH (b:SidDecision) WHERE b.k = {k} RETURN b.v AS v"),
+            Params::default(),
+        )?;
+        let traces = tx.run(
+            &format!("MATCH (t:SidDecisionTrace) WHERE t.k = {k} RETURN t.v AS v ORDER BY t.run"),
+            Params::default(),
+        )?;
+        Ok(Decision::Abandon((
+            get_text(&b[0], "v")?,
+            traces
+                .iter()
+                .map(|row| get_text(row, "v"))
+                .collect::<sid_core::Result<Vec<_>>>()?,
+        )))
+    })
+    .unwrap()
 }
 
-/// Over the network, a decision built on a node another session changed
-/// after the transaction's snapshot runs again on the current node; one
-/// built on a node another session deleted meanwhile applies nothing; and a
-/// change to another node does not disturb it. Bug prevented: a stale
-/// decision committed over a newer version of the node it read, or over a
-/// node that no longer exists. Needs CoordiNode's read-for-update in the
-/// network client; until then the hold is refused.
+/// Over the network, a decision on node A written into a dependent record B
+/// keeps only what the current A decides: when another session changes A
+/// after the snapshot, B holds the decision on the new version and no trace
+/// of the old one; when another session deletes A meanwhile, B stays as it
+/// was; a change to another node lets the decision through. Bug prevented: a
+/// stale decision committed over a newer version of the node it read, or
+/// over a node that no longer exists. Needs CoordiNode's read-for-update in
+/// the network client; until then the hold is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale() {
     let (namespace, store) = network_store().await;
@@ -473,31 +508,53 @@ async fn a_held_node_changed_or_deleted_by_another_session_is_not_decided_stale(
         )
     };
     let outcomes = tokio::task::spawn_blocking(move || {
-        write(&store, "CREATE (p:SidProbe {k: 1, v: 'old'})");
-        write(&store, "CREATE (p:SidProbe {k: 2, v: 'other'})");
+        // A per case (k 1, 3, 5), each with its dependent B, and an
+        // unrelated node (k 9).
+        for k in [1, 3, 5, 9] {
+            write(&store, &format!("CREATE (p:SidProbe {{k: {k}, v: 'old'}})"));
+            write(
+                &store,
+                &format!("CREATE (b:SidDecision {{k: {k}, v: 'none'}})"),
+            );
+        }
         let changed = decide_on_probe(
             &store,
             &other,
+            1,
             "MATCH (p:SidProbe) WHERE p.k = 1 SET p.v = 'new'",
-        );
-        let unrelated = decide_on_probe(
-            &store,
-            &other,
-            "MATCH (p:SidProbe) WHERE p.k = 2 SET p.v = 'elsewhere'",
         );
         let deleted = decide_on_probe(
             &store,
             &other,
-            "MATCH (p:SidProbe) WHERE p.k = 1 DETACH DELETE p",
+            3,
+            "MATCH (p:SidProbe) WHERE p.k = 3 DETACH DELETE p",
         );
-        (changed, unrelated, deleted)
+        let unrelated = decide_on_probe(
+            &store,
+            &other,
+            5,
+            "MATCH (p:SidProbe) WHERE p.k = 9 SET p.v = 'elsewhere'",
+        );
+        (changed, deleted, unrelated)
     })
     .await
     .unwrap();
-    let (changed, unrelated, deleted) = outcomes;
-    assert_eq!(changed, (Some("new".into()), 2), "changed meanwhile");
-    assert_eq!(unrelated, (Some("new".into()), 1), "another node changed");
-    assert_eq!(deleted.0, None, "deleted meanwhile: nothing decided");
+    let (changed, deleted, unrelated) = outcomes;
+    assert_eq!(
+        changed,
+        ("new".to_owned(), vec!["new".to_owned()]),
+        "A changed meanwhile: only the decision on the new version stays"
+    );
+    assert_eq!(
+        deleted,
+        ("none".to_owned(), vec![]),
+        "A deleted meanwhile: B unchanged, nothing decided"
+    );
+    assert_eq!(
+        unrelated,
+        ("old".to_owned(), vec!["old".to_owned()]),
+        "another node changed: the decision goes through"
+    );
     catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
@@ -544,21 +601,45 @@ async fn a_document_and_the_same_bytes_as_binary_keep_their_kinds() {
             super::super::Store::Network(std::sync::Arc::new(server)),
         )
     };
-    let row = tokio::task::spawn_blocking(move || {
+    // The values as read are written back through the adapter into a second
+    // node and committed, then that node is read: a kind lost on the way in
+    // either direction shows here.
+    let (row, again) = tokio::task::spawn_blocking(move || {
+        let read = |label: &str| {
+            in_transaction(&reread, None, |tx| {
+                let rows = tx.run(
+                    &format!("MATCH (p:{label}) RETURN p.doc AS doc, p.bin AS bin"),
+                    Params::default(),
+                )?;
+                Ok(Decision::Abandon(rows.into_iter().next()))
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("the {label} node"))
+        };
+        let row = read("SidKinds");
         in_transaction(&reread, None, |tx| {
-            let rows = tx.run(
-                "MATCH (p:SidKinds) RETURN p.doc AS doc, p.bin AS bin",
-                Params::default(),
-            )?;
-            Ok(Decision::Abandon(rows.into_iter().next()))
+            let mut params = Params::default();
+            for field in ["doc", "bin"] {
+                params
+                    .0
+                    .insert(field.into(), row.get(field).cloned().unwrap());
+            }
+            tx.run("CREATE (p:SidKindsAgain {doc: $doc, bin: $bin})", params)?;
+            Ok(Decision::Commit(()))
         })
-        .unwrap()
-        .expect("the written node")
+        .unwrap();
+        (row.clone(), read("SidKindsAgain"))
     })
     .await
     .unwrap();
-    assert_eq!(row.get("doc"), Some(&as_document));
-    assert_eq!(row.get("bin"), Some(&Value::Binary(bytes)));
+    for (case, read) in [("read", &row), ("written back", &again)] {
+        assert_eq!(read.get("doc"), Some(&as_document), "{case}");
+        assert_eq!(
+            read.get("bin"),
+            Some(&Value::Binary(bytes.clone())),
+            "{case}"
+        );
+    }
     catalog(format!("DROP NAMESPACE {namespace}")).await;
 }
 
