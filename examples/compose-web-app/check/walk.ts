@@ -21,7 +21,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright";
 import { consentScenarios } from "./consent.ts";
-import { ssoScenarios } from "./sso.ts";
+import { ssoScenarios, watchPage } from "./sso.ts";
 
 const recipe = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const envFile = resolve(recipe, ".env");
@@ -225,6 +225,9 @@ try {
 
   // The administrator: claims the installation, registers the application.
   const first = await (await browser.newContext()).newPage();
+  // Watched from its first navigation (claim and registration prove the
+  // password policy) to the end of the walk.
+  const firstChecked = watchPage(first, SID, expect);
   await register(first, owner, claim);
   const client = await registerApplication(first);
   writeFileSync(
@@ -295,6 +298,9 @@ try {
     registerApplication: async (name) =>
       (await registerApplication(first, name)).clientId,
   });
+
+  // What the administrator's page saw over the whole walk.
+  await firstChecked();
 } catch (caught) {
   failure = caught;
 } finally {
