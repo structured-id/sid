@@ -110,7 +110,45 @@ another account and a request with no session are refused.
 | `SID_BIND` | `0.0.0.0:8080` | HTTP address: sign-in, the account pages, the console, SCIM |
 | `SID_GRPC_BIND` | `0.0.0.0:50051` | gRPC address of the API |
 | `SID_ADMIN_CONTACT` | unset | Optional administrator contact shown in the site's admin settings |
+| `SID_EDGE_TRUSTED_PROXIES` | unset | Proxies in front of the HTTP address, comma-separated addresses or networks |
+| `SID_EDGE_CLIENT_HEADER` | `x-forwarded-for` | What those proxies report the client in: `x-forwarded-for` or `x-real-ip` |
+| `SID_GRPC_TRUSTED_PROXIES` | unset | Proxies in front of the gRPC address, set separately |
 | `RUST_LOG` | `sid=info` | Log level |
+
+### Client addresses behind a proxy
+
+Sign-in limits and CAPTCHA count attempts per client address. With nothing
+set, every connection's peer is the client: right when clients connect to
+the installation directly, and wrong behind a reverse proxy or load
+balancer, where every request would come from the proxy. Name the proxies,
+and only them: their report of the client is believed, a client's own
+forwarding header is not. A network may be named only when every address in
+it belongs to a trusted proxy. When a named proxy's report is missing or
+cannot be read, an operation that needs the client address is refused rather
+than counted as the proxy's; other requests are not affected.
+
+Both addresses reached directly: set none of them.
+
+HTTP behind a proxy at `192.0.2.30` that appends to `X-Forwarded-For`, gRPC
+reached directly:
+
+```sh
+SID_EDGE_TRUSTED_PROXIES=192.0.2.30
+```
+
+HTTP behind a proxy at `192.0.2.10` that sends only `X-Real-IP`, gRPC behind
+a proxy at `192.0.2.20`. A proxy reporting in `X-Real-IP` determines the
+client address itself, replaces any value the client sent and removes
+forwarding headers that contradict it:
+
+```sh
+SID_EDGE_TRUSTED_PROXIES=192.0.2.10
+SID_EDGE_CLIENT_HEADER=x-real-ip
+SID_GRPC_TRUSTED_PROXIES=192.0.2.20
+```
+
+The gRPC address reads the client from `X-Forwarded-For`: a proxy in front
+of it appends the address it received the call from.
 
 ## Security
 
