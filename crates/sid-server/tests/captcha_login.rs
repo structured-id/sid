@@ -129,6 +129,57 @@ async fn earn_pass(svc: &TestServices, ip: IpAddr, challenge_id: &str) -> Result
         .map(|r| r.into_inner().bypass_token)
 }
 
+/// Two replicas over one database with one profile holding `ADDRESS`.
+async fn replicas() -> (TestServices, TestServices, Profile) {
+    let holder = Profile::new(Some("holder"));
+    let (a, b) = TestServices::replicas(
+        MockStorage::new()
+            .with_system_project()
+            .with_profile(holder.clone()),
+    )
+    .await;
+    a.storage
+        .save_principal(
+            &Principal::new(holder.id, PrincipalType::Email, ADDRESS),
+            AuditEntry::system("test", "principal").into(),
+        )
+        .await
+        .unwrap();
+    (a, b, holder)
+}
+
+/// A client asked for a CAPTCHA by one replica solves it and signs in through
+/// the other, each request on a new connection from its address: the
+/// challenge, the pass it earns and the attempts counted for the address are
+/// the deployment's, not one process's.
+#[tokio::test]
+async fn a_captcha_asked_by_one_replica_is_answered_through_another() {
+    let (a, b, holder) = replicas().await;
+    let ip: IpAddr = "198.51.100.21".parse().unwrap();
+    crowd(&a, ip).await;
+
+    let challenge = challenge_of(&sign_in(&a, ip, None).await.unwrap_err());
+    let pass = earn_pass(&b, ip, &challenge).await.unwrap();
+    let signed_in = sign_in(&a, ip, Some(&pass)).await.unwrap();
+
+    assert!(signed_in.verified);
+    assert_eq!(b.storage.list_sessions(&holder.id).await.unwrap().len(), 1);
+    // The spent pass answers no further sign-in on either replica.
+    let again = sign_in(&b, ip, Some(&pass)).await.unwrap_err();
+    challenge_of(&again);
+}
+
+/// Attempts counted on one replica ask the other for a CAPTCHA: a client
+/// moving to another connection and another replica meets the same count.
+#[tokio::test]
+async fn attempts_counted_on_one_replica_ask_the_other_for_a_captcha() {
+    let (a, b, _) = replicas().await;
+    let ip: IpAddr = "198.51.100.22".parse().unwrap();
+    crowd(&a, ip).await;
+
+    challenge_of(&sign_in(&b, ip, None).await.unwrap_err());
+}
+
 /// Asked for a CAPTCHA, solve it and retry with the pass: the sign-in goes
 /// through. No sign-in path used to accept the pass, so a user asked for a
 /// CAPTCHA could never sign in.
