@@ -345,6 +345,25 @@ impl RevocationCascadeService {
         Ok(req)
     }
 
+    /// Remove device `device_id` and end every session bound to it, recorded
+    /// under `ctx`: each owes its back-channel logout and its access tokens
+    /// stop in every process. Returns how many sessions ended.
+    pub async fn remove_device(
+        &self,
+        device_id: sid_core::models::DeviceId,
+        reason: RevocationReason,
+        initiated_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<usize> {
+        let ended = self
+            .storage
+            .delete_device(device_id, &SessionEnd::new(reason, initiated_by), ctx)
+            .await?;
+        self.stop_sessions(&ended).await?;
+        info!(device_id = %device_id, ended = ended.len(), "Device sessions revoked");
+        Ok(ended.len())
+    }
+
     /// End every session issued to OAuth client `client_id` (an application's
     /// revocation), recorded under `ctx`: each owes its back-channel logout
     /// and its access tokens stop in every process. Returns how many ended.
