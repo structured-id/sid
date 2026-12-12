@@ -3564,6 +3564,12 @@ pub async fn test_closure_request_moves_with_profile(backend: &dyn StorageBacken
         cancelled.cancel_count, 1,
         "a stale cancellation was counted"
     );
+    // A cancelled closure is no longer pending: a later revocation of the
+    // profile does not let the closure execution erase it.
+    assert!(
+        !cancelled.is_pending(),
+        "a cancelled closure stayed pending"
+    );
 
     // The new request carries neither count nor hold; the stored ones stay.
     assert!(

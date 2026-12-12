@@ -218,6 +218,28 @@ impl AccountClosureService {
         if profile.status == ProfileStatus::Closed {
             return self.erase(profile_id).await;
         }
+        let mut closed = profile.clone();
+        if profile.status == ProfileStatus::Revoked {
+            // Revoked during its closure: access already ended, the erasure
+            // the closure owes still takes place. A revoked profile without
+            // a pending closure is not closed by this.
+            let pending = self
+                .storage
+                .get_closure_request(profile_id)
+                .await?
+                .is_some_and(|request| request.is_pending());
+            if !pending {
+                return Err(SidError::InvalidState(
+                    "revoked profile has no pending closure".into(),
+                ));
+            }
+            closed.status = closed
+                .status
+                .transition_to(ProfileStatus::Closed)
+                .map_err(|e| SidError::InvalidState(e.to_string()))?;
+            closed.updated_at = Timestamp::now();
+            return self.store_closed(profile_id, &closed).await;
+        }
         if !profile.status.is_closing() {
             return Err(SidError::InvalidState(format!(
                 "profile is not in closure state (current: {})",
@@ -230,7 +252,6 @@ impl AccountClosureService {
         // account intact, and once Closed is stored no cancellation applies.
         // The grace period (counted from the request) has ended, so the
         // profile passes through GracePeriod to Closed.
-        let mut closed = profile.clone();
         if closed.status != ProfileStatus::GracePeriod {
             closed
                 .as_closing()
@@ -243,10 +264,21 @@ impl AccountClosureService {
             .ok_or_else(|| SidError::InvalidState("profile not in closing state".into()))?
             .close()
             .map_err(|e| SidError::InvalidState(e.to_string()))?;
+        self.store_closed(profile_id, &closed).await
+    }
+
+    /// Store `closed` over the revision it was read at, then erase. Another
+    /// execution that stored Closed first leaves the erasure to finish here;
+    /// any other change (a cancellation, a revocation) wins.
+    async fn store_closed(
+        &self,
+        profile_id: ProfileId,
+        closed: &sid_core::models::Profile,
+    ) -> SidResult<()> {
         if !self
             .storage
             .update_profile(
-                &closed,
+                closed,
                 AuditEntry::system("profile.closed", profile_id.to_string()).into(),
             )
             .await?
@@ -294,7 +326,9 @@ impl AccountClosureService {
                 profile_id,
                 ProfileStatus::Closed,
                 RevocationReason::GdprErasure,
-                "system",
+                // The closure's own erasure: a system action.
+                AuditEntry::system("profile.revoke", profile_id.to_string()),
+                None,
             )
             .await?;
 

@@ -14,6 +14,7 @@ use common::{
 use sid_core::models::{
     AuditEntry, Credential, CredentialType, Principal, PrincipalId, PrincipalType, Profile, Session,
 };
+use sid_proto::sid::v1::admin_service_server::AdminService;
 use sid_proto::sid::v1::identity_service_server::IdentityService;
 use sid_proto::sid::v1::*;
 use tonic::{Code, Request};
@@ -345,6 +346,138 @@ async fn test_identity_rpcs_refuse_a_foreign_target() {
     );
 }
 
+/// The revocation facts owed now, as the relay worker claims them.
+async fn revocation_facts(svc: &TestServices) -> Vec<sid_core::models::event::Event> {
+    let relay = sid_core::models::WorkKind::new(sid_core::models::event::EVENT_RELAY_KIND).unwrap();
+    svc.storage
+        .claim_work(&[relay], "test", 100, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|work| {
+            serde_json::from_slice::<sid_core::models::event::Event>(&work.payload).unwrap()
+        })
+        .filter(|event| {
+            event.event_type == sid_core::models::event::event_types::REVOCATION_EXECUTED
+        })
+        .collect()
+}
+
+/// `msg` from the bearer of `token` as the command named `key`.
+fn keyed<T>(msg: T, token: &str, key: &str) -> Request<T> {
+    let mut req = Request::new(msg);
+    req.metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    common::name_command(req.metadata_mut(), key);
+    req
+}
+
+/// An administrator's revocation of another's profile, retried under the
+/// same operation key as after a lost response, answers with what the first
+/// commit ended, and leaves one audit record and one
+/// `sid.revocation.executed.v1` fact. The audit is the administrator's
+/// under administrative authority, and names the reason, the fact's
+/// revocation id and what the cascade ended. Bugs prevented: a repeat
+/// writing the profile and the audit again with a smaller count; an audit
+/// recorded as a system action naming none of the revocation.
+#[tokio::test]
+async fn test_revoke_profile_retried_answers_the_first_outcome() {
+    let f = fixture().await;
+    let admin = issue_admin_token(&f.svc.jwt, f.attacker.id);
+    let request = || {
+        keyed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &admin,
+            "revoke-once",
+        )
+    };
+
+    let first = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .unwrap()
+        .into_inner();
+    // The fixture's one session and one credential.
+    assert_eq!(first.entities_revoked, 2, "{first:?}");
+    let again = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.entities_revoked, first.entities_revoked);
+
+    let facts = revocation_facts(&f.svc).await;
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    let fact = &facts[0].data;
+    assert_eq!(fact["entity_id"], f.victim.id.to_string());
+    assert_eq!(fact["reason"], "admin");
+    assert_eq!(fact["by"], f.attacker.id.to_string());
+    assert_eq!(fact["cascade"]["sessions_killed"], 1);
+
+    let audits = f.svc.mock_storage.revocation_audits();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    let audit = &audits[0];
+    assert_eq!(audit.actor_id, f.attacker.id.to_string());
+    assert_eq!(audit.actor_type, sid_core::models::ActorType::Admin);
+    assert_eq!(audit.action, "profile.revoke");
+    assert_eq!(audit.resource, f.victim.id.to_string());
+    assert_eq!(audit.metadata["authority"], "admin");
+    assert_eq!(audit.metadata["reason"], "admin");
+    assert_eq!(audit.metadata["revocation_id"], fact["revocation_id"]);
+    assert_eq!(audit.metadata["cascade"], fact["cascade"]);
+}
+
+/// An owner revoking their own profile ends the very session they asked
+/// from, so its retry under the same key is refused as unauthenticated
+/// before any result is read; the first commit's audit is the owner's,
+/// under the owner's own authority. Bug prevented: an ended session
+/// reading the outcome of a command, or an owner's revocation audited as
+/// an administrator's or the system's.
+#[tokio::test]
+async fn test_revoking_ones_own_profile_ends_the_asking_session() {
+    let f = fixture().await;
+    let (token, _) = common::issue_token_with_session(
+        &f.svc.jwt,
+        &f.victim,
+        &["openid".to_string()],
+        f.session.clone(),
+    );
+    let request = || {
+        keyed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "user_requested".to_string(),
+            },
+            &token,
+            "revoke-own",
+        )
+    };
+
+    f.svc.identity.revoke_profile(request()).await.unwrap();
+    let again = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .expect_err("the asking session ended");
+    assert_eq!(again.code(), Code::Unauthenticated);
+
+    let audits = f.svc.mock_storage.revocation_audits();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0].actor_id, f.victim.id.to_string());
+    assert_eq!(audits[0].actor_type, sid_core::models::ActorType::User);
+    assert_eq!(audits[0].metadata["authority"], "owner");
+    assert_eq!(audits[0].metadata["reason"], "user_requested");
+    assert_eq!(revocation_facts(&f.svc).await.len(), 1);
+}
+
 /// Regression:another signed-in user cannot revoke the victim's profile
 /// (the revocation cascade ends every session and token of the account).
 #[tokio::test]
@@ -486,11 +619,66 @@ async fn test_revoked_profile_cannot_authenticate_and_keeps_revoked_credentials(
     );
 }
 
-/// Regression: revoking a profile that is being closed keeps its closure
-/// state. Overwriting it with `suspended` would take the account out of the
-/// scheduled erasure and let an administrator reopen it.
+/// Regression: a revoked profile stays revoked after an administrator tries
+/// to reactivate it. Revocation set `suspended`, which an administrator may
+/// turn back into `active`, so the revoked account could sign in again.
 #[tokio::test]
-async fn test_revoking_a_closing_profile_keeps_its_closure_state() {
+async fn test_a_revoked_profile_is_not_reactivated() {
+    let f = fixture().await;
+    let admin = Profile::new(Some("admin"));
+    f.svc
+        .storage
+        .create_profile(&admin, AuditEntry::system("test", "admin").into())
+        .await
+        .unwrap();
+    let token = issue_admin_token(&f.svc.jwt, admin.id);
+    f.svc
+        .identity
+        .revoke_profile(authed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &token,
+        ))
+        .await
+        .expect("administrator revokes");
+
+    let reactivation = f
+        .svc
+        .admin
+        .admin_update_profile(authed(
+            AdminUpdateProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                profile_status: ProfileStatus::Active as i32,
+                ..Default::default()
+            },
+            &token,
+        ))
+        .await;
+
+    assert!(reactivation.is_err(), "a revoked profile was reactivated");
+    let victim = f
+        .svc
+        .storage
+        .get_profile(f.victim.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !victim.status.can_authenticate(),
+        "the revoked profile signs in again: {:?}",
+        victim.status
+    );
+}
+
+/// Regression: revoking a profile that is being closed makes it Revoked,
+/// which no administrator or cancelled closure reopens; the erasure its
+/// closure owes still runs when due (closure_lifecycle). Overwriting it with
+/// `suspended` let an administrator reopen it, and keeping the closing state
+/// let the owner's cancellation return it to use.
+#[tokio::test]
+async fn test_revoking_a_closing_profile_ends_it_for_good() {
     let f = fixture().await;
     let mut closing = f
         .svc
@@ -533,10 +721,7 @@ async fn test_revoking_a_closing_profile_keeps_its_closure_state() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        victim.status,
-        sid_core::models::ProfileStatus::ClosureRequested
-    );
+    assert_eq!(victim.status, sid_core::models::ProfileStatus::Revoked);
     assert!(
         f.svc
             .storage

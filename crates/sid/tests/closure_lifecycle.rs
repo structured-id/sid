@@ -231,6 +231,91 @@ async fn executed_closure_cannot_be_cancelled() {
     assert_eq!(status(&storage, pid).await, ProfileStatus::Closed);
 }
 
+/// The revocation service over `storage`, as an administrator's revocation
+/// runs it.
+fn cascade(storage: &Arc<dyn StorageBackend>) -> RevocationCascadeService {
+    RevocationCascadeService::new(
+        storage.clone(),
+        Arc::new(RevocationCache::new(
+            std::time::Duration::from_secs(900),
+            Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+        )),
+    )
+}
+
+/// Revoke `pid` as an administrator does.
+async fn revoke(storage: &Arc<dyn StorageBackend>, pid: ProfileId) {
+    cascade(storage)
+        .revoke_profile(
+            pid,
+            ProfileStatus::Revoked,
+            sid_core::models::RevocationReason::Admin,
+            sid_core::models::AuditEntry::admin("admin", "profile.revoke", pid.to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// A profile revoked while its closure is pending is revoked for good: its
+/// owner's cancellation of the closure is refused instead of returning the
+/// account to use. Before, the revocation left the closing status in place
+/// and the cancellation moved the profile to Active.
+#[tokio::test]
+async fn a_revoked_closing_profile_is_not_cancelled_back_to_use() {
+    let (storage, closures, _) = setup().await;
+    let (pid, _, _) = closing_profile(&storage, &closures).await;
+    revoke(&storage, pid).await;
+
+    let err = closures.cancel_closure(pid, pid, None).await.unwrap_err();
+    assert!(matches!(err, sid_core::Error::InvalidState(_)), "{err:?}");
+    assert_eq!(status(&storage, pid).await, ProfileStatus::Revoked);
+}
+
+/// A revoked profile whose closure was pending is still erased when its
+/// grace period ends: the revocation ends access, not the erasure owed.
+#[tokio::test]
+async fn a_revoked_closing_profile_is_erased_when_due() {
+    let (storage, closures, pool) = setup().await;
+    let (pid, email, _) = closing_profile(&storage, &closures).await;
+    revoke(&storage, pid).await;
+    set_grace_end(&pool, pid, Timestamp::now() - Duration::from_mins(1)).await;
+
+    execute_due_closures(storage.as_ref(), &closures).await;
+
+    assert_eq!(status(&storage, pid).await, ProfileStatus::Closed);
+    assert!(!closures.erasure_pending(pid).await.unwrap());
+    assert!(
+        storage
+            .get_profile_by_principal(sid_core::models::PrincipalType::Email, &email)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A cancelled closure owes nothing: a profile revoked after cancelling it
+/// keeps its data however long ago that closure's grace period ended.
+#[tokio::test]
+async fn a_cancelled_closure_is_not_executed_after_a_revocation() {
+    let (storage, closures, pool) = setup().await;
+    let (pid, email, _) = closing_profile(&storage, &closures).await;
+    set_grace_end(&pool, pid, Timestamp::now() - Duration::from_mins(1)).await;
+    closures.cancel_closure(pid, pid, None).await.unwrap();
+    revoke(&storage, pid).await;
+
+    execute_due_closures(storage.as_ref(), &closures).await;
+
+    assert_eq!(status(&storage, pid).await, ProfileStatus::Revoked);
+    assert!(
+        storage
+            .get_profile_by_principal(sid_core::models::PrincipalType::Email, &email)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// Each cancellation counts: a new request keeps the count of the ones
 /// before it, so the yearly limit on cancel/re-request cycles holds.
 #[tokio::test]
