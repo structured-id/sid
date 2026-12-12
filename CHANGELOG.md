@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.87](https://github.com/structured-id/sid/compare/v0.2.86...v0.2.87) - 2026-12-12
+
+### Fixed
+
+- *(identity)* keep a revoked profile revoked ([#1089](https://github.com/structured-id/sid/pull/1089))
+
+### Other
+
+- *(server)* check the client address over every served transport ([#1086](https://github.com/structured-id/sid/pull/1086))
+
 ## [0.2.86](https://github.com/structured-id/sid/compare/v0.2.85...v0.2.86) - 2026-12-11
 
 ### Fixed
