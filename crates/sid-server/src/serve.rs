@@ -933,24 +933,26 @@ fn assemble(c: CeComponents, services: CeServices) -> anyhow::Result<Assembled<I
     })
 }
 
-/// The HTTP form of an installation a host dispatches to: REST, native gRPC
-/// and gRPC-Web as one service, with no listener of its own.
+/// The HTTP form of an installation served on an application's listener:
+/// REST, native gRPC and gRPC-Web as one service, with no listener of its
+/// own.
 #[cfg(feature = "http")]
-pub type HostedHttp =
+pub type AttachedHttp =
     tower::util::BoxCloneSyncService<http::Request<Body>, http::Response<Body>, Infallible>;
 
-/// An installation assembled with no listener, for a host that dispatches
-/// its requests to it; its background work runs until [`Self::stop`].
-pub struct HostedInstallation {
+/// One installation assembled with no listener, its guarded routes served
+/// on the application's own; its background work runs until
+/// [`Self::stop`]. The application keeps its listener and what it supplied.
+pub struct AttachedInstallation {
     /// Its gRPC services, behind their access guards.
     pub routes: tonic::service::Routes,
     /// Its HTTP form, where a configuration was given.
     #[cfg(feature = "http")]
-    pub http: Option<HostedHttp>,
+    pub http: Option<AttachedHttp>,
     background: Background,
 }
 
-impl HostedInstallation {
+impl AttachedInstallation {
     /// Stop its background work; attempts in flight record their outcome.
     pub async fn stop(self) -> anyhow::Result<()> {
         self.background.stopper.stop();
@@ -958,15 +960,16 @@ impl HostedInstallation {
     }
 }
 
-/// `services` over `c` assembled for a host: their background work started
-/// and, with `config` (a structured-proxy configuration tree), their HTTP
-/// form. A configured HTTP form that cannot be built stops the assembly.
+/// `services` over `c` assembled for an application's listener: their
+/// background work started and, with `config` (a structured-proxy
+/// configuration tree), their HTTP form. A configured HTTP form that cannot
+/// be built stops the assembly.
 #[cfg(feature = "http")]
-pub fn assemble_hosted(
+pub fn assemble_attached(
     c: CeComponents,
     services: CeServices,
     config: Option<serde_json::Value>,
-) -> anyhow::Result<HostedInstallation> {
+) -> anyhow::Result<AttachedInstallation> {
     let Assembled {
         routes,
         http,
@@ -976,33 +979,33 @@ pub fn assemble_hosted(
     let http = http
         .map(|form| {
             form.proxy.service(form.upstream).map(|service| {
-                HostedHttp::new(<_ as tower::ServiceExt<http::Request<Body>>>::map_response(
-                    HostConnection { service },
+                AttachedHttp::new(<_ as tower::ServiceExt<http::Request<Body>>>::map_response(
+                    CallerConnection { service },
                     |response: http::Response<_>| response.map(Body::new),
                 ))
             })
         })
         .transpose()?;
-    Ok(HostedInstallation {
+    Ok(AttachedInstallation {
         routes,
         http,
         background,
     })
 }
 
-/// An installation's HTTP form taking each request on the connection its host
-/// received it on: the host puts that connection on the request as tonic's
-/// `TcpConnectInfo`, and the form resolves the client from it, and from the
-/// proxies its edge trusts, as on a listener of its own. A request without
-/// one has no peer to start from.
+/// An installation's HTTP form taking each request on the connection the
+/// application received it on: the application puts that connection on the
+/// request as tonic's `TcpConnectInfo`, and the form resolves the client
+/// from it, and from the proxies its edge trusts, as on a listener of its
+/// own. A request without one has no peer to start from.
 #[cfg(feature = "http")]
 #[derive(Clone)]
-struct HostConnection<U> {
+struct CallerConnection<U> {
     service: structured_proxy::ProxyService<U>,
 }
 
 #[cfg(feature = "http")]
-impl<U> Service<http::Request<Body>> for HostConnection<U>
+impl<U> Service<http::Request<Body>> for CallerConnection<U>
 where
     U: structured_proxy::upstream::Upstream,
 {
@@ -1029,16 +1032,17 @@ where
     }
 }
 
-/// `services` over `c` assembled for a host, their background work started.
+/// `services` over `c` assembled for an application's listener, their
+/// background work started.
 #[cfg(not(feature = "http"))]
-pub fn assemble_hosted(
+pub fn assemble_attached(
     c: CeComponents,
     services: CeServices,
-) -> anyhow::Result<HostedInstallation> {
+) -> anyhow::Result<AttachedInstallation> {
     let Assembled {
         routes, background, ..
     } = assemble(c, services)?;
-    Ok(HostedInstallation { routes, background })
+    Ok(AttachedInstallation { routes, background })
 }
 
 /// A service the HTTP port serves under a path prefix of its own, ahead of

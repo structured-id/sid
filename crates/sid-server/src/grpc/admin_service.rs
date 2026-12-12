@@ -87,6 +87,17 @@ impl AdminServiceImpl {
         }
     }
 
+    /// The service whose installation Work creation also owes what
+    /// `obligations` names for its holder (see
+    /// [`sid::admin::InstallationWorkObligations`]).
+    pub fn with_installation_work(
+        mut self,
+        obligations: Option<Arc<dyn sid::admin::InstallationWorkObligations>>,
+    ) -> Self {
+        self.admin = self.admin.with_installation_work(obligations);
+        self
+    }
+
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
         authenticate(req, &self.tokens, &self.revocation).await
     }

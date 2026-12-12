@@ -307,8 +307,9 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
             "{err:?}"
         );
 
-        // Assembled with no listener, each serves a request a host hands its
-        // HTTP form, as itself; stopped, it leaves nothing of it running.
+        // Assembled with no listener, each serves a request the application
+        // hands its HTTP form, as itself; stopped, it leaves nothing of it
+        // running.
         for (c, issuer) in [
             (a, "https://a.sid.example.com"),
             (b, "https://b.sid.example.com"),
@@ -317,7 +318,7 @@ fn composed_installations_keep_their_own_settings_and_tokens() {
             let services = sid_server::serve::CeServices::new(&c, Default::default())
                 .await
                 .unwrap();
-            let hosted = sid_server::serve::assemble_hosted(
+            let hosted = sid_server::serve::assemble_attached(
                 c,
                 services,
                 Some(sid_infra::http::listening_on("127.0.0.1:0")),
