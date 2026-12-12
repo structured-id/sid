@@ -263,7 +263,22 @@ async fn a_removed_devices_session_renews_no_more() {
     let signed_in = renewable_sign_in(&svc).await;
     let bound = generation(&signed_in).unwrap();
     let session = sid_ids_proto::required(signed_in.into_inner().session_id.as_ref()).unwrap();
-    let other = generation(&renewable_sign_in(&svc).await).unwrap();
+    // The control session signs in with another application key, which the
+    // removed device never held.
+    let other_key = common::native_client::other_key();
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let other_proof = common::native_client::proof_with(
+        &other_key,
+        &rpc_uri("OpaqueLoginFinish"),
+        Binds::Ceremony(&finish.login_id.as_ref().unwrap().value),
+    );
+    let other = generation(
+        &svc.auth
+            .opaque_login_finish(with_proof(finish, &other_proof))
+            .await
+            .expect("signed in with the other key"),
+    )
+    .unwrap();
     let device = sid_core::models::Device::new(profile, sid_core::models::DeviceType::Mobile);
     svc.storage
         .create_device(
@@ -289,9 +304,29 @@ async fn a_removed_devices_session_renews_no_more() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated);
-    refresh(&svc, &other.refresh_credentials[0], &[10; 16])
+    let credential = &other.refresh_credentials[0];
+    let exchange = [10; 16];
+    let proof = common::native_client::proof_with(
+        &other_key,
+        &rpc_uri("RefreshNativeSession"),
+        Binds::Refresh {
+            credential,
+            exchange: &exchange,
+        },
+    );
+    let mut renewal = with_proof(
+        RefreshNativeSessionRequest {
+            exchange: exchange.to_vec(),
+        },
+        &proof,
+    );
+    renewal
+        .metadata_mut()
+        .insert(REFRESH_METADATA, credential.parse().unwrap());
+    svc.auth
+        .refresh_native_session(renewal)
         .await
-        .expect("the owner's other session renews");
+        .expect("the owner's session of another key renews");
 }
 
 /// A session that ended takes its generation with it.
