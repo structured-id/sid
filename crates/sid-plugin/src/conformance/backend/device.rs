@@ -200,6 +200,38 @@ pub async fn test_a_session_of_a_removed_device_is_refused(backend: &dyn Storage
     assert!(backend.get_session(late.id).await.unwrap().is_none());
 }
 
+/// A session bound to a device and the device's removal racing each other
+/// never leave a live session on the removed device: either the removal
+/// ends it, or it is refused. Bug prevented: the session's write read the
+/// device without claiming it, so both commits passed and the session
+/// outlived its device.
+pub async fn test_a_session_racing_its_devices_removal_ends_with_it(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    for _ in 0..16 {
+        let device = stored_device(backend, &owner).await;
+        let mut bound = super::create_test_session(owner.id);
+        bound.device = Some(device.id);
+        let end = super::test_session_end();
+        let (created, removed) = tokio::join!(
+            backend.create_session(&bound, test_audit()),
+            backend.delete_device(device.id, &end, test_audit()),
+        );
+        // Either may lose the race and be refused; a refused removal is
+        // repeated, and what the removal leaves is what matters.
+        if removed.is_err() {
+            backend
+                .delete_device(device.id, &end, test_audit())
+                .await
+                .unwrap();
+        }
+        assert!(
+            backend.get_session(bound.id).await.unwrap().is_none(),
+            "a session outlived its removed device (its create: {:?})",
+            created.map(|_| ())
+        );
+    }
+}
+
 /// Trusting raises assurance to trusted, a repeat changes nothing, and
 /// distrusting drops it back to recognized; an unknown device is reported.
 pub async fn test_device_trust_changes(backend: &dyn StorageBackend) {

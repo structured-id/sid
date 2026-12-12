@@ -291,15 +291,16 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
     }
     // A session binds only to its owner's device as it stands in this
     // transaction: one removed meanwhile is refused, as the SQL engines'
-    // foreign key refuses it.
+    // foreign key refuses it. The device is claimed, so its removal, which
+    // deletes it, conflicts with this commit instead of missing the session.
     if let Some(device) = session.device {
         let owned = tx.run(
-            "MATCH (d:SidDevice) WHERE d.id = $id AND d.profile_id = $profile RETURN d.id AS id",
+            "MATCH (d:SidDevice) WHERE d.id = $id AND d.profile_id = $profile RETURN id(d) AS node",
             Params::default()
                 .with("id", Value::Binary(device.as_bytes().to_vec()))
                 .with("profile", profile_value(session.profile_id)),
         )?;
-        if owned.is_empty() {
+        if !claim_first(tx, &owned)? {
             return Err(SidError::NotFound(format!("device {device}")));
         }
     }
