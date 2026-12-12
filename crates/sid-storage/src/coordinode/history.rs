@@ -82,7 +82,7 @@ impl CoordinodeBackend {
         self.read(move |tx| {
             Ok(sign_ins(tx, profile)?
                 .iter()
-                .any(|s| s.device_id == Some(device_id) && s.created_at > since))
+                .any(|s| s.user_agent_fingerprint == Some(device_id) && s.created_at > since))
         })
         .await
     }

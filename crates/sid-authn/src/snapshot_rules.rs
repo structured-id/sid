@@ -40,6 +40,10 @@ impl SnapshotRules for AuthnSnapshotRules {
         }
         Ok(())
     }
+
+    fn device_key_thumbprint(&self, public_jwk: &str) -> Result<String, String> {
+        crate::device_key_proof::stored_key_thumbprint(public_jwk).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

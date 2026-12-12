@@ -436,6 +436,16 @@ impl MockStorage {
         *self.unrecordable_admissions.lock().unwrap() = Some(namespace);
     }
 
+    /// Bind `session` to `device`, as a real store binds a native session of
+    /// the device's enrolled key at its commit (the backend conformance
+    /// suite holds them to it); this double does not model enrollment.
+    #[allow(dead_code)]
+    pub fn bind_session_device(&self, session: SessionId, device: DeviceId) {
+        let mut inner = self.inner.lock().unwrap();
+        let bound = inner.sessions.get_mut(&session).expect("a stored session");
+        bound.device = Some(device);
+    }
+
     /// From now on, admissions and state are recorded in every namespace.
     #[allow(dead_code)]
     pub fn record_admissions(&self) {
@@ -2571,7 +2581,7 @@ impl sid_plugin::SignInHistoryStore for MockStorage {
             jiff::Timestamp::now() - jiff::SignedDuration::from_secs(window.as_secs() as i64);
         let found = inner.sessions.values().any(|s| {
             s.profile_id == profile_id
-                && s.device_id == Some(device_id)
+                && s.user_agent_fingerprint == Some(device_id)
                 && s.created_at > cutoff
                 && !s.awaits_second_factor()
         });
@@ -5844,12 +5854,39 @@ impl StorageBackend for MockStorage {
             .cloned()
             .collect())
     }
-    async fn delete_device(&self, id: DeviceId, audit: MutationContext) -> SidResult<()> {
+    async fn delete_device(
+        &self,
+        id: DeviceId,
+        end: &SessionEnd,
+        mut audit: MutationContext,
+    ) -> SidResult<Vec<Session>> {
         let mut inner = self.inner.lock().unwrap();
+        // The device's sessions and the sessions they authenticated.
+        let bound: Vec<SessionId> = inner
+            .sessions
+            .values()
+            .filter(|s| s.device == Some(id))
+            .map(|s| s.id)
+            .collect();
+        let ended: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| {
+                bound.contains(&s.id) || s.authenticated_by.is_some_and(|a| bound.contains(&a))
+            })
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &ended {
+            audit.work.extend(end.owed_by(session, &retries));
+        }
         inner.owe(&audit)?;
+        inner
+            .sessions
+            .retain(|_, s| !ended.iter().any(|e| e.id == s.id));
         inner.devices.remove(&id);
         inner.device_audits.push(audit.audit);
-        Ok(())
+        Ok(ended)
     }
     async fn get_device_by_fingerprint(
         &self,
@@ -5874,6 +5911,7 @@ impl StorageBackend for MockStorage {
     async fn import_device_attestation(
         &self,
         _: &sid_core::models::DeviceAttestation,
+        _: &str,
         _: MutationContext,
     ) -> SidResult<bool> {
         // The server tests never restore a snapshot into this mock.

@@ -270,6 +270,10 @@ pub struct DeviceEnrollment {
     pub target: EnrollmentTarget,
     /// The new key binding, of `target`'s device and `profile_id`.
     pub attestation: DeviceAttestation,
+    /// The JWK thumbprint of the key the ceremony proved. The owner's
+    /// sessions whose live application key is this key, and that no device
+    /// holds yet, are bound to the device in the same commit.
+    pub key_thumbprint: String,
 }
 
 /// The device a ceremony binds its key to, as the ceremony found it.

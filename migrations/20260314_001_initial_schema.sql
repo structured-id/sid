@@ -288,6 +288,7 @@ CREATE TABLE device_attestations (
     key_storage text DEFAULT 'software'::text NOT NULL,
     status text DEFAULT 'unverified'::text NOT NULL,
     public_jwk text NOT NULL,
+    key_thumbprint text NOT NULL,
     attestation_object bytea,
     attestation_certificate bytea,
     aaguid text,
@@ -1161,6 +1162,7 @@ CREATE TABLE sessions (
     id uuid NOT NULL,
     profile_id uuid NOT NULL,
     client_id character varying(255),
+    user_agent_fingerprint uuid,
     device_id uuid,
     ip_address inet,
     user_agent text,
@@ -1190,6 +1192,7 @@ CREATE TABLE sessions (
     CONSTRAINT sessions_host_address CHECK ((masklen(ip_address) = CASE family(ip_address) WHEN 4 THEN 32 ELSE 128 END)),
     CONSTRAINT sessions_pkey PRIMARY KEY (id),
     CONSTRAINT sessions_authenticated_by_fkey FOREIGN KEY (authenticated_by) REFERENCES sessions(id) ON DELETE SET NULL,
+    CONSTRAINT sessions_device_id_fkey FOREIGN KEY (device_id) REFERENCES devices(id),
     CONSTRAINT sessions_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT sessions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
@@ -2031,6 +2034,9 @@ CREATE INDEX idx_credentials_type ON credentials USING btree (credential_type);
 
 CREATE INDEX idx_device_attestations_profile_id ON device_attestations USING btree (profile_id);
 
+-- The owner's live binding of an application key, which binds that key's sessions.
+CREATE INDEX idx_device_attestations_live_key ON device_attestations USING btree (profile_id, key_thumbprint) WHERE (status <> 'revoked'::text);
+
 CREATE INDEX idx_device_attestations_status ON device_attestations USING btree (status);
 
 CREATE UNIQUE INDEX idx_device_auth_device_code_hash ON device_authorization_codes USING btree (device_code_hash);
@@ -2219,7 +2225,7 @@ CREATE INDEX idx_sessions_client_id ON sessions USING btree (client_id) WHERE (c
 
 CREATE INDEX idx_sessions_device_id ON sessions USING btree (device_id) WHERE (device_id IS NOT NULL);
 
-CREATE INDEX idx_sessions_device_lookup ON sessions USING btree (profile_id, device_id, created_at DESC) WHERE (device_id IS NOT NULL);
+CREATE INDEX idx_sessions_fingerprint_lookup ON sessions USING btree (profile_id, user_agent_fingerprint, created_at DESC) WHERE (user_agent_fingerprint IS NOT NULL);
 
 CREATE INDEX idx_sessions_expires_at ON sessions USING btree (expires_at);
 

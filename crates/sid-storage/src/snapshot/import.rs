@@ -973,6 +973,18 @@ pub async fn import(
         }
     }
 
+    // Devices before the sessions bound to them.
+    info!(count = snapshot.devices.len(), "importing devices...");
+    for device in &snapshot.devices {
+        result.devices += created(
+            backend
+                .create_device(device, audit("import_device", &device.id.to_string()))
+                .await,
+            || async { Ok(backend.get_device(device.id).await?.as_ref() == Some(device)) },
+        )
+        .await?;
+    }
+
     info!(count = snapshot.sessions.len(), "importing sessions...");
     // An application session after the IdP session it was authenticated by.
     for session in references_first(
@@ -1302,21 +1314,18 @@ pub async fn import(
         result.profile_metadata += 1;
     }
 
-    info!(count = snapshot.devices.len(), "importing devices...");
-    for device in &snapshot.devices {
-        result.devices += created(
-            backend
-                .create_device(device, audit("import_device", &device.id.to_string()))
-                .await,
-            || async { Ok(backend.get_device(device.id).await?.as_ref() == Some(device)) },
-        )
-        .await?;
-    }
-    // Key bindings after their devices, revoked ones included.
+    // Key bindings after their devices (imported before the sessions bound
+    // to them), revoked ones included.
     for binding in &snapshot.device_attestations {
+        // The thumbprint is derived from the key the binding holds, never
+        // carried beside it.
+        let key_thumbprint = rules
+            .device_key_thumbprint(&binding.public_jwk)
+            .map_err(|e| invalid(format!("device key binding: {e}")))?;
         if backend
             .import_device_attestation(
                 binding,
+                &key_thumbprint,
                 audit("import_device_attestation", &binding.device_id.to_string()),
             )
             .await?

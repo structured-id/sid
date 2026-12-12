@@ -251,6 +251,84 @@ async fn malformed_and_unknown_refreshes_are_refused() {
         .expect("still current");
 }
 
+/// Removing the registered device a native session is bound to stops that
+/// session's renewal: its earlier refresh credential, presented with a valid
+/// proof of the application key, is refused, and the owner's other session
+/// still renews. Bug prevented: a removed device kept a session that renewed
+/// its tokens for as long as its refresh credentials lived.
+#[tokio::test]
+async fn a_removed_devices_session_renews_no_more() {
+    use sid_proto::sid::v1::identity_service_server::IdentityService;
+    let (svc, profile) = services().await;
+    let signed_in = renewable_sign_in(&svc).await;
+    let bound = generation(&signed_in).unwrap();
+    let session = sid_ids_proto::required(signed_in.into_inner().session_id.as_ref()).unwrap();
+    // The control session signs in with another application key, which the
+    // removed device never held.
+    let other_key = common::native_client::other_key();
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let other_proof = common::native_client::proof_with(
+        &other_key,
+        &rpc_uri("OpaqueLoginFinish"),
+        Binds::Ceremony(&finish.login_id.as_ref().unwrap().value),
+    );
+    let other = generation(
+        &svc.auth
+            .opaque_login_finish(with_proof(finish, &other_proof))
+            .await
+            .expect("signed in with the other key"),
+    )
+    .unwrap();
+    let device = sid_core::models::Device::new(profile, sid_core::models::DeviceType::Mobile);
+    svc.storage
+        .create_device(
+            &device,
+            sid_core::models::AuditEntry::system("test", "device").into(),
+        )
+        .await
+        .unwrap();
+    svc.mock_storage.bind_session_device(session, device.id);
+
+    let owner = svc.storage.get_profile(profile).await.unwrap().unwrap();
+    let token = common::issue_token(&svc.jwt, &owner, &["openid".to_string()]);
+    let mut remove = Request::new(RemoveDeviceRequest {
+        device_id: Some(device.id.into()),
+    });
+    remove
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    common::name_new_command(remove.metadata_mut());
+    svc.identity.remove_device(remove).await.expect("removed");
+
+    let refused = refresh(&svc, &bound.refresh_credentials[0], &[9; 16])
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated);
+    let credential = &other.refresh_credentials[0];
+    let exchange = [10; 16];
+    let proof = common::native_client::proof_with(
+        &other_key,
+        &rpc_uri("RefreshNativeSession"),
+        Binds::Refresh {
+            credential,
+            exchange: &exchange,
+        },
+    );
+    let mut renewal = with_proof(
+        RefreshNativeSessionRequest {
+            exchange: exchange.to_vec(),
+        },
+        &proof,
+    );
+    renewal
+        .metadata_mut()
+        .insert(REFRESH_METADATA, credential.parse().unwrap());
+    svc.auth
+        .refresh_native_session(renewal)
+        .await
+        .expect("the owner's session of another key renews");
+}
+
 /// A session that ended takes its generation with it.
 #[tokio::test]
 async fn an_ended_session_renews_no_more() {

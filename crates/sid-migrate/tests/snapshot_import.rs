@@ -1682,7 +1682,12 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             profile.id,
             DeviceAttestationFormat::None,
             KeyStorageType::Software,
-            format!("{{\"kty\":\"OKP\",\"x\":\"{revoked}\"}}"),
+            if revoked {
+                r#"{"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#
+            } else {
+                r#"{"crv":"Ed25519","kty":"OKP","x":"Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE"}"#
+            }
+            .to_owned(),
         );
         binding.created_at = now;
         binding.updated_at = now;
@@ -1690,12 +1695,22 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             binding.status = AttestationStatus::Revoked;
             binding.revoked_at = Some(now);
         }
+        let thumbprint =
+            sid_authn::device_key_proof::stored_key_thumbprint(&binding.public_jwk).unwrap();
         source
-            .import_device_attestation(&binding, ctx())
+            .import_device_attestation(&binding, &thumbprint, ctx())
             .await
             .unwrap();
         bindings.push(binding);
     }
+    // A session bound to a device moves with the device it is bound to.
+    let mut bound = Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    bound.device = Some(bindings[0].device_id);
+    source.create_session(&bound, ctx()).await.unwrap();
 
     // The organization as the source holds it: its creation time at the
     // store's precision, not the host clock's.
@@ -1729,6 +1744,14 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             Some(binding)
         );
     }
+    assert_eq!(
+        sid_plugin::GrantStore::get_session(&target, bound.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .device,
+        Some(bindings[0].device_id)
+    );
     assert!(verify(&source, &target).await.unwrap().passed);
 }
 

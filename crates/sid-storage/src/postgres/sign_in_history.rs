@@ -60,7 +60,7 @@ impl SignInHistoryStore for PostgresBackend {
     ) -> SidResult<bool> {
         let cutoff = window_start(window)?;
         let row: (bool,) = sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE profile_id = $1 AND device_id = $2 AND created_at > $3 \
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE profile_id = $1 AND user_agent_fingerprint = $2 AND created_at > $3 \
              AND NOT (is_provisional AND scopes = $4))",
         ).bind(profile_id)
         .bind(device_id)
