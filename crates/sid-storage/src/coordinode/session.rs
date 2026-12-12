@@ -1194,6 +1194,45 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let filter = filter.clone();
+        self.read(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (s:SidSession) WHERE s.expires_at > $now
+                       AND ($client IS NULL OR s.client_id = $client)
+                     RETURN {SESSION}"
+                ),
+                Params::default().with("now", super::time(now)).with(
+                    "client",
+                    filter.client_id.clone().map_or(Value::Null, Value::String),
+                ),
+            )?;
+            let mut sessions = rows
+                .iter()
+                .map(session)
+                .collect::<SidResult<Vec<_>>>()?
+                .into_iter()
+                .filter(|s| {
+                    filter
+                        .profiles
+                        .as_ref()
+                        .is_none_or(|p| p.contains(&s.profile_id))
+                        && filter.ip.is_none_or(|ip| s.ip_address == Some(ip))
+                        && filter.started_after.is_none_or(|t| s.created_at >= t)
+                        && filter.started_before.is_none_or(|t| s.created_at < t)
+                })
+                .collect::<Vec<_>>();
+            sessions.sort_by(|a, b| (b.created_at, b.id).cmp(&(a.created_at, a.id)));
+            Ok(sessions)
+        })
+        .await
+    }
+
     pub(super) async fn delete_sessions_by_client(
         &self,
         client: Option<String>,

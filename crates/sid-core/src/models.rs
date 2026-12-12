@@ -298,7 +298,7 @@ pub use security_policy::{
 pub use service_binding::{BindingId, BindingScope, EmptyBindingScope, ServiceBinding};
 pub use session::{
     AuthLevel, BrowserCsrfToken, BrowserRotation, BrowserSecretHash, GrantAuthentication,
-    IssuedSubject, Session, SessionAuthentication, SessionDecayLevel, SessionId,
+    IssuedSubject, Session, SessionAuthentication, SessionDecayLevel, SessionFilter, SessionId,
 };
 pub use session_end::{
     SESSION_REVOCATION_ATTEMPTS, SESSION_REVOCATION_KIND, SESSION_REVOCATION_WINDOW, SessionEnd,

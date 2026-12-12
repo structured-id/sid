@@ -448,6 +448,48 @@ impl SqliteBackend {
         Ok(sessions)
     }
 
+    /// The sessions valid at `now` that `filter` selects, newest first. The
+    /// profile set is applied to the rows the other conditions read: a list
+    /// of BLOB keys has no single SQLite parameter.
+    pub(crate) async fn list_active_sessions_impl(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT * FROM sessions
+             WHERE expires_at > ?
+               AND (? IS NULL OR client_id = ?)
+               AND (? IS NULL OR ip_address = ?)
+               AND (? IS NULL OR created_at >= ?)
+               AND (? IS NULL OR created_at < ?)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(fmt_dt(&now))
+        .bind(filter.client_id.as_deref())
+        .bind(filter.client_id.as_deref())
+        .bind(filter.ip.map(super::ip_to_bytes))
+        .bind(filter.ip.map(super::ip_to_bytes))
+        .bind(fmt_dt_opt(filter.started_after))
+        .bind(fmt_dt_opt(filter.started_after))
+        .bind(fmt_dt_opt(filter.started_before))
+        .bind(fmt_dt_opt(filter.started_before))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list active sessions: {e}")))?;
+        let sessions = rows
+            .iter()
+            .map(row_to_session)
+            .collect::<SidResult<Vec<Session>>>()?;
+        Ok(match &filter.profiles {
+            Some(profiles) => sessions
+                .into_iter()
+                .filter(|s| profiles.contains(&s.profile_id))
+                .collect(),
+            None => sessions,
+        })
+    }
+
     /// Delete the sessions issued to `client` (every session when `None`)
     /// and commit the work they owe under `end` in the same transaction.
     pub(crate) async fn end_sessions_where(

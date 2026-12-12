@@ -4114,6 +4114,35 @@ impl StorageBackend for MockStorage {
         Ok(ended)
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let inner = self.inner.lock().unwrap();
+        let mut sessions: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| {
+                s.expires_at > now
+                    && filter
+                        .client_id
+                        .as_deref()
+                        .is_none_or(|c| s.client_id.as_deref() == Some(c))
+                    && filter
+                        .profiles
+                        .as_ref()
+                        .is_none_or(|p| p.contains(&s.profile_id))
+                    && filter.ip.is_none_or(|ip| s.ip_address == Some(ip))
+                    && filter.started_after.is_none_or(|t| s.created_at >= t)
+                    && filter.started_before.is_none_or(|t| s.created_at < t)
+            })
+            .cloned()
+            .collect();
+        sessions.sort_by(|a, b| (b.created_at, b.id).cmp(&(a.created_at, a.id)));
+        Ok(sessions)
+    }
+
     async fn delete_sessions_by_client(
         &self,
         client_id: &str,

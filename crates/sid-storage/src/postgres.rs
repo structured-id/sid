@@ -4185,6 +4185,39 @@ impl StorageBackend for PostgresBackend {
         Ok(sessions)
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let profiles: Option<Vec<uuid::Uuid>> = filter
+            .profiles
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| *id.as_uuid()).collect());
+        sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "SELECT * FROM sessions
+             WHERE expires_at > $1
+               AND ($2::text IS NULL OR client_id = $2)
+               AND ($3::uuid[] IS NULL OR profile_id = ANY($3))
+               AND ($4::inet IS NULL OR ip_address = $4)
+               AND ($5::timestamptz IS NULL OR created_at >= $5)
+               AND ($6::timestamptz IS NULL OR created_at < $6)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(now.pg())
+        .bind(filter.client_id.as_deref())
+        .bind(profiles)
+        .bind(filter.ip)
+        .bind(filter.started_after.map(|t| t.pg()))
+        .bind(filter.started_before.map(|t| t.pg()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list active sessions: {e}")))?
+        .into_iter()
+        .map(|r| r.into_domain())
+        .collect()
+    }
+
     async fn delete_sessions_by_client(
         &self,
         client_id: &str,

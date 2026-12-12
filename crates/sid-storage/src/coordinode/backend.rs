@@ -1012,6 +1012,14 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::delete_sessions_by_profile(self, profile_id, end, ctx).await
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::list_active_sessions(self, filter, now).await
+    }
+
     async fn delete_sessions_by_client(
         &self,
         client_id: &str,

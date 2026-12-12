@@ -1652,6 +1652,14 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.list_active_sessions_impl(filter, now).await
+    }
+
     async fn delete_sessions_by_client(
         &self,
         client_id: &str,

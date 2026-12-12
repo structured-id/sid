@@ -708,5 +708,21 @@ impl<'a, O> ExpiredSession<'a, O> {
     }
 }
 
+/// Which sessions an administrator's listing reads: the sessions still
+/// valid now, narrowed by every field given.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionFilter {
+    /// Sessions issued to this OAuth client only.
+    pub client_id: Option<String>,
+    /// Sessions of these profiles only; an empty list matches none.
+    pub profiles: Option<Vec<ProfileId>>,
+    /// Sessions started from this address only.
+    pub ip: Option<IpAddr>,
+    /// Sessions started at or after this instant.
+    pub started_after: Option<Timestamp>,
+    /// Sessions started before this instant.
+    pub started_before: Option<Timestamp>,
+}
+
 #[cfg(test)]
 mod tests;

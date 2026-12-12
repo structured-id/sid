@@ -723,6 +723,14 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<Vec<Session>>;
 
+    /// The sessions still valid at `now` that `filter` selects, across every
+    /// profile, newest first.
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<Session>>;
+
     /// Delete every session issued to OAuth client `client_id` and return
     /// them, with what each owes under `end` committed in the same
     /// transaction, as [`Self::delete_sessions_by_profile`] does.

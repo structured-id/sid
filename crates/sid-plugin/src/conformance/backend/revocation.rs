@@ -191,6 +191,85 @@ pub async fn test_end_client_sessions_ends_only_that_client(backend: &dyn Storag
     }
 }
 
+/// The administrator's listing reads only valid sessions, narrows by each
+/// filter given, and lists the newest first.
+pub async fn test_list_active_sessions_filters(backend: &dyn StorageBackend) {
+    let client = format!("rp-{}", Uuid::now_v7().simple());
+    let issued = client_session(backend, Some(&client)).await;
+    let idp = client_session(backend, None).await;
+    let profile = create_test_profile("expired_session");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let mut expired = create_test_session(profile.id);
+    expired.client_id = Some(client.clone());
+    expired.created_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3);
+    expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    backend
+        .create_session(&expired, test_audit())
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now();
+    let ids = |sessions: Vec<sid_core::models::Session>| {
+        sessions.into_iter().map(|s| s.id).collect::<Vec<_>>()
+    };
+
+    let by_client = sid_core::models::SessionFilter {
+        client_id: Some(client.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(backend.list_active_sessions(&by_client, now).await.unwrap()),
+        vec![issued.id]
+    );
+    let by_profile = sid_core::models::SessionFilter {
+        profiles: Some(vec![idp.profile_id]),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(backend
+            .list_active_sessions(&by_profile, now)
+            .await
+            .unwrap()),
+        vec![idp.id]
+    );
+    let none = sid_core::models::SessionFilter {
+        profiles: Some(vec![]),
+        ..Default::default()
+    };
+    assert!(
+        backend
+            .list_active_sessions(&none, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let later = sid_core::models::SessionFilter {
+        client_id: Some(client),
+        started_after: Some(now + jiff::SignedDuration::from_hours(1)),
+        ..Default::default()
+    };
+    assert!(
+        backend
+            .list_active_sessions(&later, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let all = ids(backend
+        .list_active_sessions(&Default::default(), now)
+        .await
+        .unwrap());
+    assert!(all.contains(&issued.id) && all.contains(&idp.id));
+    assert!(
+        !all.contains(&expired.id),
+        "an expired session is not active"
+    );
+    let pos = |id| all.iter().position(|s| *s == id).unwrap();
+    assert!(pos(idp.id) < pos(issued.id), "newest first");
+}
+
 /// Ending every session leaves none, each ended one owing its work.
 pub async fn test_end_all_sessions_leaves_none(backend: &dyn StorageBackend) {
     let issued = client_session(backend, Some("rp-all")).await;

@@ -1145,6 +1145,14 @@ impl sid_plugin::StorageBackend for MockStorage {
         unimplemented!()
     }
 
+    async fn list_active_sessions(
+        &self,
+        _: &sid_core::models::SessionFilter,
+        _: jiff::Timestamp,
+    ) -> Result<Vec<Session>> {
+        unimplemented!()
+    }
+
     async fn delete_sessions_by_client(
         &self,
         _: &str,
