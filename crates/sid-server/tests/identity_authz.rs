@@ -426,6 +426,66 @@ async fn test_revoke_profile_owner_cannot_claim_an_admin_reason() {
     assert_eq!(err.code(), Code::PermissionDenied);
 }
 
+/// Regression: a revoked profile stays revoked. Its status refuses every
+/// sign-in, so a password reset or recovery giving it a new credential
+/// cannot let it in again, and its credentials are kept as revoked rather
+/// than erased. Before, revocation left the profile `active` and deleted
+/// its credentials, so any path that enrolled a new one revived it.
+#[tokio::test]
+async fn test_revoked_profile_cannot_authenticate_and_keeps_revoked_credentials() {
+    let f = fixture().await;
+    let admin = Profile::new(Some("admin"));
+    f.svc
+        .storage
+        .create_profile(&admin, AuditEntry::system("test", "admin").into())
+        .await
+        .unwrap();
+    let token = issue_admin_token(&f.svc.jwt, admin.id);
+    f.svc
+        .identity
+        .revoke_profile(authed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &token,
+        ))
+        .await
+        .expect("administrator revokes");
+
+    let victim = f
+        .svc
+        .storage
+        .get_profile(f.victim.id)
+        .await
+        .unwrap()
+        .expect("a revoked profile is kept");
+    assert!(
+        !victim.status.can_authenticate(),
+        "revoked profile still signs in: {:?}",
+        victim.status
+    );
+    let credentials = f
+        .svc
+        .storage
+        .get_credentials_by_profile(f.victim.id, None)
+        .await
+        .unwrap();
+    let credential = credentials
+        .iter()
+        .find(|c| c.id == f.credential.id)
+        .expect("a revoked credential is kept, not erased");
+    assert!(!credential.status.is_active());
+    assert!(
+        f.svc
+            .storage
+            .get_session(f.session.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// The owner reads and edits their own account, naming it or not.
 #[tokio::test]
 async fn test_identity_rpcs_allow_the_owner() {

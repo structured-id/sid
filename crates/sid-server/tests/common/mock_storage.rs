@@ -4126,7 +4126,7 @@ impl StorageBackend for MockStorage {
             .values_mut()
             .filter(|c| c.profile_id == profile.id && c.status.is_active())
         {
-            c.status = sid_core::models::CredentialStatus::Revoked;
+            c.status = sid_core::models::credential::CredentialStatus::Revoked;
             credentials += 1;
         }
         let mut consents = 0;
