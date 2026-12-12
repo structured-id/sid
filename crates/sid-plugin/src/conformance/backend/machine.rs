@@ -369,44 +369,6 @@ pub async fn test_revoke_machine_credential_is_scoped(backend: &dyn StorageBacke
     );
 }
 
-/// Revoking all credentials of a machine user (suspension cascade) revokes a
-/// credential in its grace period too: it is still accepted until then.
-pub async fn test_cascade_revokes_grace_period_credentials(backend: &dyn StorageBackend) {
-    let mu = stored_machine_user(backend).await;
-    let old = secret(&mu);
-    backend
-        .add_machine_credential(&old, None, test_audit())
-        .await
-        .unwrap();
-    let new = secret(&mu);
-    assert!(
-        backend
-            .rotate_machine_credential(
-                mu.id,
-                &old.kid,
-                &new,
-                Timestamp::now() + Duration::from_hours(72),
-                test_audit()
-            )
-            .await
-            .unwrap()
-    );
-
-    let revoked = backend
-        .revoke_active_machine_credentials_by_user(mu.id, test_audit())
-        .await
-        .unwrap();
-    assert_eq!(revoked, 2);
-    assert_eq!(
-        status_of(backend, &old.kid).await,
-        CredentialStatus::Revoked
-    );
-    assert_eq!(
-        status_of(backend, &new.kid).await,
-        CredentialStatus::Revoked
-    );
-}
-
 /// A machine user resolves by its client id, and machine users list per
 /// project only.
 pub async fn test_machine_users_by_client_and_project(backend: &dyn StorageBackend) {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use sid_core::Result as SidResult;
 use sid_core::models::{
-    AuditEntry, CascadeTier, MachineUserId, MutationContext, PatId, ProfileId, RevocationReason,
+    AuditEntry, CascadeTier, MutationContext, PatId, ProfileId, ProfileStatus, RevocationReason,
     RevocationRequest, RevocationTarget, SessionEnd, SessionId,
 };
 use sid_plugin::StorageBackend;
@@ -28,6 +28,10 @@ fn propagated(unpropagated: Option<CacheError>) -> SidResult<()> {
         ))),
     }
 }
+
+/// How many times a revocation re-reads a profile changed concurrently
+/// (a rename, another status write) before reporting the conflict.
+const REVOCATION_ATTEMPTS: usize = 3;
 
 /// The audit entry of sessions ended by a profile's revocation.
 fn cascade_audit(profile_id: ProfileId) -> AuditEntry {
@@ -57,19 +61,21 @@ impl RevocationCascadeService {
         }
     }
 
-    /// Revoke a profile and cascade to all dependent entities.
-    ///
-    /// Cascade order:
-    /// 1. Kill all sessions (Tier 1: immediate via cache + DB), each owing
-    ///    its client a back-channel logout.
-    /// 2. Delete all credentials (Tier 2: fast via DB).
-    /// 3. Revoke all PATs (Tier 2: fast via DB).
+    /// Revoke a profile: move an account in use to `status`, which refuses
+    /// every sign-in (a closing, closed or held one keeps its own state), and
+    /// end what it holds (its sessions with the back-channel logout each
+    /// owes, its PATs, credentials and consents) in one storage transition,
+    /// then stop the ended sessions' access tokens in every process. The
+    /// revoked records are kept by status. A concurrent change of the profile
+    /// is read again and the revocation applied over it.
     pub async fn revoke_profile(
         &self,
         profile_id: ProfileId,
+        status: ProfileStatus,
         reason: RevocationReason,
         initiated_by: &str,
     ) -> SidResult<RevocationRequest> {
+        debug_assert!(!status.can_authenticate(), "a revocation ends sign-in");
         let mut req = RevocationRequest::new(
             RevocationTarget::Profile,
             profile_id.to_string(),
@@ -77,59 +83,61 @@ impl RevocationCascadeService {
             initiated_by,
         );
         let end = SessionEnd::new(reason, initiated_by);
-        let unpropagated = self
-            .end_sessions(&mut req, profile_id, &end, cascade_audit(profile_id))
-            .await?;
-        self.revoke_pats(&mut req, profile_id, initiated_by).await?;
-
-        // Revoke all credentials (Tier 2: fast).
-        let cred_count = self
-            .storage
-            .delete_credentials_by_profile(
-                profile_id,
-                AuditEntry::system("credential.cascade_delete", profile_id.to_string()).into(),
-            )
-            .await?;
-
-        if cred_count > 0 {
-            for _ in 0..cred_count {
-                req.add_cascade(
-                    RevocationTarget::Credential,
-                    format!("profile:{profile_id}"),
-                    CascadeTier::Fast,
-                );
+        let mut revoked = None;
+        for _ in 0..REVOCATION_ATTEMPTS {
+            let mut profile = self
+                .storage
+                .get_profile(profile_id)
+                .await?
+                .ok_or_else(|| sid_core::Error::NotFound(format!("profile {profile_id}")))?;
+            // Only an account in use moves to `status`. One already refusing
+            // sign-in keeps its state: a closing or closed account stays on
+            // its way to erasure, and none becomes reactivatable by this.
+            if profile.status.is_in_use() {
+                profile.status = status;
             }
-            info!(
-                profile_id = %profile_id,
-                deleted_credentials = cred_count,
-                "Cascade: deleted credentials for profile",
+            profile.updated_at = jiff::Timestamp::now();
+            revoked = self
+                .storage
+                .revoke_profile(
+                    &profile,
+                    &end,
+                    initiated_by,
+                    AuditEntry::system("profile.revoke", profile_id.to_string()).into(),
+                )
+                .await?;
+            if revoked.is_some() {
+                break;
+            }
+        }
+        let revoked = revoked.ok_or_else(|| {
+            sid_core::Error::Conflict(format!("profile {profile_id} kept changing"))
+        })?;
+
+        let mut unpropagated = None;
+        for session in &revoked.sessions {
+            if let Err(e) = self
+                .revocation_cache
+                .revoke_session(session.id.to_string())
+                .await
+            {
+                unpropagated.get_or_insert(e);
+            }
+            req.add_cascade(
+                RevocationTarget::Session,
+                session.id.to_string(),
+                CascadeTier::Immediate,
             );
         }
-
-        // Revoke all consents (Tier 2: GDPR compliance).
-        let consent_count = self
-            .storage
-            .revoke_consents_by_profile(
-                profile_id,
-                AuditEntry::system("consent.cascade_revoke", profile_id.to_string()).into(),
-            )
-            .await?;
-
-        if consent_count > 0 {
-            for _ in 0..consent_count {
-                req.add_cascade(
-                    RevocationTarget::Consent,
-                    format!("profile:{profile_id}"),
-                    CascadeTier::Fast,
-                );
+        for (target, count) in [
+            (RevocationTarget::Pat, revoked.pats),
+            (RevocationTarget::Credential, revoked.credentials),
+            (RevocationTarget::Consent, revoked.consents),
+        ] {
+            for _ in 0..count {
+                req.add_cascade(target, format!("profile:{profile_id}"), CascadeTier::Fast);
             }
-            info!(
-                profile_id = %profile_id,
-                revoked_consents = consent_count,
-                "Cascade: revoked consents for profile",
-            );
         }
-
         propagated(unpropagated)?;
 
         req.complete();
@@ -359,61 +367,6 @@ impl RevocationCascadeService {
             .await?;
 
         req.complete();
-        Ok(req)
-    }
-
-    /// Suspend a machine user and revoke all active credentials.
-    ///
-    /// Cascade order:
-    /// 1. Delete (soft) the machine user.
-    /// 2. Revoke all usable credentials (Tier 2: fast).
-    pub async fn suspend_machine_user(
-        &self,
-        mu_id: MachineUserId,
-        reason: RevocationReason,
-        initiated_by: &str,
-    ) -> SidResult<RevocationRequest> {
-        let mut req = RevocationRequest::new(
-            RevocationTarget::MachineUser,
-            mu_id.to_string(),
-            reason,
-            initiated_by,
-        );
-
-        // 1. Set machine user status = deleted (soft delete via storage).
-        self.storage
-            .delete_machine_user(
-                mu_id,
-                AuditEntry::system("machine_user.suspend", mu_id.to_string()).into(),
-            )
-            .await?;
-
-        // 2. Revoke all active credentials atomically.
-        // Uses UPDATE ... WHERE status = 'active' — no TOCTOU race.
-        let cred_count = self
-            .storage
-            .revoke_active_machine_credentials_by_user(
-                mu_id,
-                AuditEntry::system("credential.cascade_revoke", mu_id.to_string()).into(),
-            )
-            .await?;
-
-        if cred_count > 0 {
-            for _ in 0..cred_count {
-                req.add_cascade(
-                    RevocationTarget::Credential,
-                    format!("machine_user:{mu_id}"),
-                    CascadeTier::Fast,
-                );
-            }
-        }
-
-        req.complete();
-        info!(
-            machine_user_id = %mu_id,
-            credentials_revoked = cred_count,
-            "Machine user suspended with cascade",
-        );
         Ok(req)
     }
 }

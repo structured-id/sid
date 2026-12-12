@@ -290,7 +290,12 @@ impl AccountClosureService {
         // 1. Execute revocation cascade.
         let revocation = self
             .cascade
-            .revoke_profile(profile_id, RevocationReason::GdprErasure, "system")
+            .revoke_profile(
+                profile_id,
+                ProfileStatus::Closed,
+                RevocationReason::GdprErasure,
+                "system",
+            )
             .await?;
 
         info!(

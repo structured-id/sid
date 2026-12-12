@@ -1164,6 +1164,36 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn revoke_profile(
+        &self,
+        profile: &sid_core::models::Profile,
+        end: &SessionEnd,
+        revoked_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::ProfileRevocation>> {
+        let (stored, end, revoked_by) = (profile.clone(), end.clone(), revoked_by.to_owned());
+        self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
+            if !super::profile::update(tx, &stored)? {
+                return Ok(Decision::Abandon(None));
+            }
+            let sessions = end_profile_sessions(tx, stored.id, &end, &mut ctx)?;
+            let pats = super::directory::revoke_active(tx, stored.id, &revoked_by)?;
+            let credentials = super::credential::revoke_credentials_in(tx, stored.id)?;
+            let consents = super::consent::revoke_consents_in(tx, stored.id)?;
+            finalize(tx, &format!("profile:{}:revocation", stored.id), ctx)?;
+            Ok(Decision::Commit(Some(
+                sid_core::models::ProfileRevocation {
+                    sessions,
+                    pats,
+                    credentials,
+                    consents,
+                },
+            )))
+        })
+        .await
+    }
+
     // === Refresh tokens ===
 
     pub(super) async fn create_refresh_token(

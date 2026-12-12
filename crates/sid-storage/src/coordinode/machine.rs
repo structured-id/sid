@@ -620,31 +620,6 @@ impl CoordinodeBackend {
         .await
     }
 
-    pub(super) async fn revoke_active_machine_credentials_by_user(
-        &self,
-        machine: MachineUserId,
-        ctx: MutationContext,
-    ) -> SidResult<u64> {
-        self.transaction(move |tx| {
-            take_turn(tx, "SidMachineUser", bin(machine.as_bytes()))?;
-            let rows = tx.run(
-                "MATCH (k:SidMachineCredential) WHERE k.machine_user_id = $machine
-                   AND k.status IN ['active', 'grace_period']
-                 SET k.status = 'revoked' RETURN k.kid AS kid",
-                Params::default().with("machine", bin(machine.as_bytes())),
-            )?;
-            finalize(
-                tx,
-                &format!("machine_cred:cascade_revoke:user:{machine}"),
-                ctx.clone(),
-            )?;
-            Ok(Decision::Commit(
-                u64::try_from(rows.len()).map_err(|_| SidError::Storage("revoked count".into()))?,
-            ))
-        })
-        .await
-    }
-
     pub(super) async fn list_machine_credentials_by_user(
         &self,
         machine: MachineUserId,

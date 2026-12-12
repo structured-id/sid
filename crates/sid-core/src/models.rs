@@ -281,8 +281,8 @@ pub use reported_session::{
     ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, StoredReport,
 };
 pub use revocation::{
-    CascadeEntry, CascadeTier, RevocationId, RevocationMode, RevocationReason, RevocationRequest,
-    RevocationTarget,
+    CascadeEntry, CascadeTier, ProfileRevocation, RevocationId, RevocationMode, RevocationReason,
+    RevocationRequest, RevocationTarget,
 };
 pub use scim_outbound::{
     AttributeMapping, AttributeMappingEntry, GroupMappingEntry, GroupPushConfig, MappingSource,

@@ -1437,7 +1437,12 @@ impl Identity {
         }
         let revocation = self
             .cascade
-            .revoke_profile(profile_id, reason, &caller.profile_id.to_string())
+            .revoke_profile(
+                profile_id,
+                sid_core::models::ProfileStatus::Suspended,
+                reason,
+                &caller.profile_id.to_string(),
+            )
             .await
             .map_err(|e| internal("revoke profile", e))?;
         info!(

@@ -4088,6 +4088,67 @@ impl StorageBackend for MockStorage {
         Ok(ended)
     }
 
+    // One lock for the whole transition, as the stores use one transaction.
+    async fn revoke_profile(
+        &self,
+        profile: &Profile,
+        end: &SessionEnd,
+        _revoked_by: &str,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::ProfileRevocation>> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(stored) = inner.profiles.get(&profile.id) else {
+            return Ok(None);
+        };
+        if stored.revision != profile.revision {
+            return Ok(None);
+        }
+        let mut next = profile.clone();
+        next.created_at = stored.created_at;
+        next.revision += 1;
+        let sessions: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| s.profile_id == profile.id)
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &sessions {
+            ctx.work.extend(end.owed_by(session, &retries));
+        }
+        // A completed command commits nothing, as the stores refuse it.
+        inner.owe(&ctx)?;
+        inner.profiles.insert(profile.id, next);
+        inner.sessions.retain(|_, s| s.profile_id != profile.id);
+        let mut credentials = 0;
+        for c in inner
+            .credentials
+            .values_mut()
+            .filter(|c| c.profile_id == profile.id && c.status.is_active())
+        {
+            c.status = sid_core::models::credential::CredentialStatus::Revoked;
+            credentials += 1;
+        }
+        let mut consents = 0;
+        for consent in inner
+            .consents
+            .values_mut()
+            .filter(|c| c.profile_id == profile.id)
+        {
+            if let Some(active) = consent.as_active() {
+                active.revoke_all();
+                consents += 1;
+            }
+        }
+        // This double keeps no PATs (see `revoke_active_pats_by_profile`).
+        Ok(Some(sid_core::models::ProfileRevocation {
+            sessions,
+            pats: 0,
+            credentials,
+            consents,
+        }))
+    }
+
     async fn update_oauth2_client(
         &self,
         client: &OAuth2Client,
@@ -6496,23 +6557,6 @@ impl StorageBackend for MockStorage {
             }
             None => Ok(false),
         }
-    }
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        _audit: MutationContext,
-    ) -> SidResult<u64> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut count = 0u64;
-        for c in &mut inner.machine_credentials {
-            if c.machine_user_id == id
-                && matches!(c.status, sid_core::models::CredentialStatus::Active)
-            {
-                c.status = sid_core::models::CredentialStatus::Revoked;
-                count += 1;
-            }
-        }
-        Ok(count)
     }
     async fn list_machine_credentials_by_user(
         &self,

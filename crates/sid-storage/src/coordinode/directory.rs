@@ -156,7 +156,11 @@ fn revoke(tx: &Statements<'_>, ids: &[PatId], revoked_by: Option<&str>) -> SidRe
 }
 
 /// Revoke every active token of `profile` in `tx`; how many.
-fn revoke_active(tx: &Statements<'_>, profile: ProfileId, revoked_by: &str) -> SidResult<u64> {
+pub(super) fn revoke_active(
+    tx: &Statements<'_>,
+    profile: ProfileId,
+    revoked_by: &str,
+) -> SidResult<u64> {
     let active: Vec<PatId> = pats_where(tx, "t.profile_id = $value", bin(profile.as_bytes()))?
         .into_iter()
         .filter(|t| t.status == PatStatus::Active)

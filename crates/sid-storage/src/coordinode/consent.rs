@@ -440,6 +440,41 @@ pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) ->
     Ok(())
 }
 
+/// Revoke in `tx` the active consents of `profile` and return how many. A
+/// revoked consent shares nothing: its claim grants end with it, also for a
+/// consent revoked earlier whose grants are still open.
+pub(super) fn revoke_consents_in(tx: &Statements<'_>, profile: ProfileId) -> SidResult<u64> {
+    let now = time(Timestamp::now());
+    let consents = consents_where(
+        tx,
+        "c.profile_id = $id",
+        Params::default().with("id", bin(profile.as_bytes())),
+    )?;
+    let mut revoked = 0u64;
+    for c in &consents {
+        if c.status.as_str() == "active" {
+            tx.run(
+                "MATCH (c:SidConsent) WHERE c.id = $id
+                 SET c.status = 'revoked', c.revoked_at = $now, c.updated_at = $now",
+                Params::default()
+                    .with("id", uuid(&c.id.0))
+                    .with("now", now.clone()),
+            )?;
+            revoked += 1;
+        } else if c.status.as_str() != "revoked" {
+            continue;
+        }
+        tx.run(
+            "MATCH (g:SidClaimGrant) WHERE g.consent_id = $id AND g.revoked_at IS NULL
+             SET g.revoked_at = $now",
+            Params::default()
+                .with("id", uuid(&c.id.0))
+                .with("now", now.clone()),
+        )?;
+    }
+    Ok(revoked)
+}
+
 /// Delete in `tx` the profile grants of `project`.
 pub(super) fn delete_project_records(tx: &Statements<'_>, project: ProjectId) -> SidResult<()> {
     tx.run(
@@ -693,35 +728,7 @@ impl CoordinodeBackend {
         ctx: MutationContext,
     ) -> SidResult<u64> {
         self.transaction(move |tx| {
-            let now = time(Timestamp::now());
-            let consents = consents_where(
-                tx,
-                "c.profile_id = $id",
-                Params::default().with("id", bin(profile.as_bytes())),
-            )?;
-            let mut revoked = 0u64;
-            for c in &consents {
-                if c.status.as_str() == "active" {
-                    tx.run(
-                        "MATCH (c:SidConsent) WHERE c.id = $id
-                         SET c.status = 'revoked', c.revoked_at = $now, c.updated_at = $now",
-                        Params::default()
-                            .with("id", uuid(&c.id.0))
-                            .with("now", now.clone()),
-                    )?;
-                    revoked += 1;
-                } else if c.status.as_str() != "revoked" {
-                    continue;
-                }
-                // A revoked consent shares nothing: its grants end with it.
-                tx.run(
-                    "MATCH (g:SidClaimGrant) WHERE g.consent_id = $id AND g.revoked_at IS NULL
-                     SET g.revoked_at = $now",
-                    Params::default()
-                        .with("id", uuid(&c.id.0))
-                        .with("now", now.clone()),
-                )?;
-            }
+            let revoked = revoke_consents_in(tx, profile)?;
             finalize(tx, &format!("profile:{profile}:consents"), ctx.clone())?;
             Ok(Decision::Commit(revoked))
         })

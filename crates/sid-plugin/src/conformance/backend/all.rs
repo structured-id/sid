@@ -308,7 +308,6 @@ macro_rules! __storage_conformance {
                 test_add_machine_credential_limit_under_concurrency
                 test_rotate_machine_credential
                 test_revoke_machine_credential_is_scoped
-                test_cascade_revokes_grace_period_credentials
                 test_machine_users_by_client_and_project
                 test_machine_credentials_listing_and_expiry
                 test_impersonation_grants
@@ -400,6 +399,11 @@ macro_rules! __storage_conformance {
                 test_binding_import_keeps_identity
                 test_binding_import_conflict
                 test_binding_needs_profile
+            );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],revocation:
+                test_revoke_profile_ends_everything_in_one_transition
+                test_revoke_profile_over_a_changed_profile_writes_nothing
+                test_concurrent_revocations_apply_once
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],session:
                 test_create_session_never_replaces

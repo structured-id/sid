@@ -1652,6 +1652,39 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn revoke_profile(
+        &self,
+        profile: &sid_core::models::Profile,
+        end: &sid_core::models::SessionEnd,
+        revoked_by: &str,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::ProfileRevocation>> {
+        // One write transaction: SQLite serializes it against every other
+        // writer, so a sign-in or enrollment commits before it or sees it.
+        let mut tx = self.begin_write().await?;
+        if !directory::update_profile(&mut tx, profile).await? {
+            return Ok(None);
+        }
+        let sessions = directory::end_sessions(&mut tx, profile.id, end, &mut ctx).await?;
+        let pats = directory::revoke_pats(&mut tx, profile.id, revoked_by).await?;
+        let credentials = sqlx::query(
+            "UPDATE credentials SET status = 'revoked' WHERE profile_id = ? AND status = 'active'",
+        )
+        .bind(profile.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("revoke credentials: {e}")))?
+        .rows_affected();
+        let consents = consent::revoke_consents_in(&mut tx, profile.id).await?;
+        Self::commit_mutation(tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
+        Ok(Some(sid_core::models::ProfileRevocation {
+            sessions,
+            pats,
+            credentials,
+            consents,
+        }))
+    }
+
     // Project operations — see project.rs
     async fn get_project(
         &self,
@@ -2998,15 +3031,6 @@ impl StorageBackend for SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<bool> {
         self.revoke_machine_credential_impl(machine_user_id, kid, audit)
-            .await
-    }
-
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: sid_core::models::MachineUserId,
-        audit: MutationContext,
-    ) -> SidResult<u64> {
-        self.revoke_active_machine_credentials_by_user_impl(id, audit)
             .await
     }
 

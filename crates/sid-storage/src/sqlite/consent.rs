@@ -13,7 +13,37 @@ use sid_core::{
 };
 use uuid::Uuid;
 
-use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_error, uuid_col};
+use super::{
+    SqliteBackend, WriteTx, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_error, uuid_col,
+};
+
+/// Revoke the active consents of `profile_id` in `tx` and return how many.
+/// A revoked consent shares nothing: its claim grants end with it.
+pub(super) async fn revoke_consents_in(tx: &mut WriteTx, profile_id: ProfileId) -> SidResult<u64> {
+    let now = fmt_dt(&jiff::Timestamp::now());
+    let revoked = sqlx::query(
+        "UPDATE consents SET status = 'revoked', revoked_at = ?, updated_at = ? \
+         WHERE profile_id = ? AND status = 'active'",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(profile_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("revoke consents: {e}")))?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE claim_grants SET revoked_at = ? \
+         WHERE revoked_at IS NULL AND consent_id IN \
+           (SELECT id FROM consents WHERE profile_id = ? AND status = 'revoked')",
+    )
+    .bind(&now)
+    .bind(profile_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("revoke claim grants: {e}")))?;
+    Ok(revoked)
+}
 
 macro_rules! select_consents {
     ($where:literal) => {
@@ -376,30 +406,8 @@ impl SqliteBackend {
         profile_id: ProfileId,
         audit: MutationContext,
     ) -> SidResult<u64> {
-        let now = fmt_dt(&jiff::Timestamp::now());
         let mut tx = self.begin_write().await?;
-        let revoked = sqlx::query(
-            "UPDATE consents SET status = 'revoked', revoked_at = ?, updated_at = ? \
-             WHERE profile_id = ? AND status = 'active'",
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(e.to_string()))?
-        .rows_affected();
-        // A revoked consent shares nothing: its grants end with it.
-        sqlx::query(
-            "UPDATE claim_grants SET revoked_at = ? \
-             WHERE revoked_at IS NULL AND consent_id IN \
-               (SELECT id FROM consents WHERE profile_id = ? AND status = 'revoked')",
-        )
-        .bind(&now)
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(format!("revoke claim grants: {e}")))?;
+        let revoked = revoke_consents_in(&mut tx, profile_id).await?;
         Self::commit_mutation(tx, &format!("profile:{profile_id}:consents"), audit).await?;
         Ok(revoked)
     }
