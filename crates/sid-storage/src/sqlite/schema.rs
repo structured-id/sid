@@ -1917,6 +1917,8 @@ CREATE TABLE IF NOT EXISTS device_attestations (
     key_storage             TEXT NOT NULL,
     status                  TEXT NOT NULL,
     public_jwk              TEXT NOT NULL,
+    -- The RFC 7638 thumbprint of public_jwk, derived when the key is bound.
+    key_thumbprint          TEXT NOT NULL,
     attestation_object      BLOB,
     attestation_certificate BLOB,
     aaguid                  TEXT,
@@ -1927,6 +1929,9 @@ CREATE TABLE IF NOT EXISTS device_attestations (
 
 CREATE INDEX IF NOT EXISTS idx_device_attestations_profile_id
     ON device_attestations (profile_id);
+
+CREATE INDEX IF NOT EXISTS idx_device_attestations_live_key
+    ON device_attestations (profile_id, key_thumbprint) WHERE status != 'revoked';
 
 CREATE TABLE IF NOT EXISTS anomaly_events (
     id          BLOB PRIMARY KEY CHECK (length(id) = 16),

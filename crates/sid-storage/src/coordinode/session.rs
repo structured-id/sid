@@ -711,6 +711,40 @@ fn create_limited(
         owe_ends(tx, &end, &ended, &mut ctx.work)?;
         evicted.extend(ended.iter().map(|ended| ended.id));
     }
+    // A native session whose application key is the live enrolled key of
+    // exactly one of the owner's devices is that device's; the profile's turn
+    // orders this with an enrollment of the key.
+    let bound;
+    let session = match (&ctx.generation, session.device) {
+        (Some(generation), None) => {
+            let holders = tx.run(
+                "MATCH (a:SidDeviceAttestation)
+                 WHERE a.profile_id = $profile AND a.key_thumbprint = $jkt
+                   AND a.status <> 'revoked'
+                 RETURN a.device_id AS device_id",
+                Params::default()
+                    .with(
+                        "profile",
+                        Value::Binary(session.profile_id.as_bytes().to_vec()),
+                    )
+                    .with("jkt", Value::String(generation.key_jkt.clone())),
+            )?;
+            match holders.as_slice() {
+                [only] => {
+                    let device =
+                        sid_core::models::DeviceId::from_slice(&get_bytes(only, "device_id")?)
+                            .map_err(|e| SidError::Storage(format!("stored device id: {e}")))?;
+                    bound = Session {
+                        device: Some(device),
+                        ..session.clone()
+                    };
+                    &bound
+                }
+                _ => session,
+            }
+        }
+        _ => session,
+    };
     insert(tx, session)?;
     Ok(evicted)
 }

@@ -2073,6 +2073,7 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn import_device_attestation(
         &self,
         _: &sid_core::models::DeviceAttestation,
+        _: &str,
         _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()

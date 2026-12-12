@@ -5881,6 +5881,7 @@ impl StorageBackend for MockStorage {
     async fn import_device_attestation(
         &self,
         _: &sid_core::models::DeviceAttestation,
+        _: &str,
         _: MutationContext,
     ) -> SidResult<bool> {
         // The server tests never restore a snapshot into this mock.

@@ -341,6 +341,129 @@ async fn native_sign_in(f: &Fixture, sign_in: &crate::sign_in::SignIn, key: &Key
         .unwrap()
 }
 
+// A native sign-in with key K is held after its checks and before its
+// session commit while the enrollment of K commits; the sign-in then
+// commits, and its session is the device's: removing the device ends it and
+// stops its token at once, while another account's session of the same key
+// and the owner's browser session stay. Bug prevented: the device read
+// before the session's own commit, so a session committed just after the
+// key's enrollment stayed unbound and outlived the device's removal.
+#[tokio::test]
+async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
+    let f = fixture().await;
+    let sign_in = Arc::new(crate::test_support::sign_in(f.storage.clone()));
+    let key = ec_key();
+    let thumbprint = key.thumbprint();
+    let stranger = stored_profile(f.storage.as_ref(), "mallory").await;
+    let stranger = f.storage.get_profile(stranger).await.unwrap().unwrap();
+    let strangers = sign_in
+        .sign_in_by(
+            &stranger,
+            crate::sign_in::LoginMethod::Password,
+            None,
+            None,
+            sid_authn::sign_in_delivery::CeremonyClient::Native,
+            Some(&thumbprint),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
+    let browser = sign_in
+        .sign_in_by(
+            &profile,
+            crate::sign_in::LoginMethod::Password,
+            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
+            None,
+            sid_authn::sign_in_delivery::CeremonyClient::Browser,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let paused = crate::session_commit_barrier::pause_next().await;
+    let held = tokio::spawn({
+        let sign_in = sign_in.clone();
+        let thumbprint = thumbprint.clone();
+        async move {
+            sign_in
+                .sign_in_by(
+                    &profile,
+                    crate::sign_in::LoginMethod::Password,
+                    None,
+                    None,
+                    sid_authn::sign_in_delivery::CeremonyClient::Native,
+                    Some(&thumbprint),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    });
+    paused.reached.await.unwrap();
+    f.enroll(&key).await;
+    paused.resume.send(()).unwrap();
+    let signed = held.await.unwrap();
+    let session = f
+        .storage
+        .get_session(signed.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.device,
+        Some(f.device),
+        "the session committed after the enrollment"
+    );
+
+    let cache = Arc::new(sid_authn::revocation_cache::RevocationCache::new(
+        std::time::Duration::from_secs(900),
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+    ));
+    sid_authn::revocation_cascade::RevocationCascadeService::new(f.storage.clone(), cache.clone())
+        .remove_device(
+            f.device,
+            sid_core::models::RevocationReason::UserRequested,
+            &f.profile.to_string(),
+            AuditEntry::system("test", "remove").into(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        f.storage
+            .get_session(signed.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        cache
+            .is_revoked("any-jti", &signed.session_id.to_string())
+            .await
+            .unwrap(),
+        "the removed device's access token is refused"
+    );
+    assert!(
+        f.storage
+            .get_session(strangers.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.storage
+            .get_session(browser.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 // The device-removal path a user walks, with nothing stored by hand: a
 // native sign-in with application key K, the enrollment of K as a device
 // (from another session of the owner), a later native sign-in with K, an

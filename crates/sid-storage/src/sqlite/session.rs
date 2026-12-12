@@ -5,7 +5,7 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        ApplicationSessionReport, AuthLevel, BrowserCsrfToken, BrowserSecretHash,
+        ApplicationSessionReport, AuthLevel, BrowserCsrfToken, BrowserSecretHash, DeviceId,
         IssuedSessionState, IssuedSubject, MutationContext, ProfileId, REPORT_KEPT_AFTER_EXPIRY,
         ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, RevocationReason,
         Session, SessionAuthentication, SessionEnd, SessionId, StoredReport, session::Elevation,
@@ -391,6 +391,36 @@ impl SqliteBackend {
                 evicted.extend(ended.iter().map(|ended| ended.id));
             }
         }
+        // A native session whose application key is the live enrolled key
+        // of exactly one of the owner's devices is that device's; the write
+        // transaction orders this with an enrollment of the key.
+        let bound;
+        let session = match (&ctx.generation, session.device) {
+            (Some(generation), None) => {
+                let devices: Vec<DeviceId> = sqlx::query_scalar(
+                    "SELECT a.device_id FROM device_attestations a
+                     JOIN devices d ON d.id = a.device_id
+                     WHERE a.profile_id = ? AND a.key_thumbprint = ? AND a.status != 'revoked'
+                     LIMIT 2",
+                )
+                .bind(session.profile_id)
+                .bind(&generation.key_jkt)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?;
+                match devices.as_slice() {
+                    [device] => {
+                        bound = Session {
+                            device: Some(*device),
+                            ..session.clone()
+                        };
+                        &bound
+                    }
+                    _ => session,
+                }
+            }
+            _ => session,
+        };
         insert_session(&mut *tx, session).await?;
         Self::commit_mutation(tx, &format!("profile:{}", session.profile_id), ctx).await?;
         Ok(evicted)

@@ -1723,12 +1723,15 @@ pub trait StorageBackend:
     ) -> Result<()>;
 
     /// Restore the key binding `attestation` as the snapshot holds it, live
-    /// or revoked, onto its device, which must exist and be its Profile's.
-    /// Returns `false`, writing nothing, when exactly this binding is already
-    /// stored; another binding of the device is a `Conflict`, never replaced.
+    /// or revoked, onto its device, which must exist and be its Profile's;
+    /// `key_thumbprint` is the RFC 7638 thumbprint the caller derived from
+    /// its key. Returns `false`, writing nothing, when exactly this binding
+    /// is already stored; another binding of the device is a `Conflict`,
+    /// never replaced.
     async fn import_device_attestation(
         &self,
         attestation: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> Result<bool>;
 

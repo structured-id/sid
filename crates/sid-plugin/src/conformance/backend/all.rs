@@ -202,6 +202,7 @@ macro_rules! __storage_conformance {
                 test_concurrent_finishes_bind_once
                 test_a_retried_finish_is_answered_by_its_outcome
                 test_an_enrollment_binds_the_sessions_of_its_key
+                test_a_session_of_an_enrolled_key_is_bound_when_stored
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],directory:
                 test_directory_user_create_stores_everything

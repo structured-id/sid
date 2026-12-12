@@ -2703,9 +2703,11 @@ impl StorageBackend for SqliteBackend {
     async fn import_device_attestation(
         &self,
         attestation: &sid_core::models::DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        self.import_device_attestation_impl(attestation, ctx).await
+        self.import_device_attestation_impl(attestation, key_thumbprint, ctx)
+            .await
     }
 
     async fn revoke_device_attestation(

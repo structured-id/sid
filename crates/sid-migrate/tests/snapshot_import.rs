@@ -1607,7 +1607,12 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             profile.id,
             DeviceAttestationFormat::None,
             KeyStorageType::Software,
-            format!("{{\"kty\":\"OKP\",\"x\":\"{revoked}\"}}"),
+            if revoked {
+                r#"{"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#
+            } else {
+                r#"{"crv":"Ed25519","kty":"OKP","x":"Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE"}"#
+            }
+            .to_owned(),
         );
         binding.created_at = now;
         binding.updated_at = now;
@@ -1615,8 +1620,10 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             binding.status = AttestationStatus::Revoked;
             binding.revoked_at = Some(now);
         }
+        let thumbprint =
+            sid_authn::device_key_proof::stored_key_thumbprint(&binding.public_jwk).unwrap();
         source
-            .import_device_attestation(&binding, ctx())
+            .import_device_attestation(&binding, &thumbprint, ctx())
             .await
             .unwrap();
         bindings.push(binding);

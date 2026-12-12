@@ -1317,9 +1317,15 @@ pub async fn import(
     // Key bindings after their devices (imported before the sessions bound
     // to them), revoked ones included.
     for binding in &snapshot.device_attestations {
+        // The thumbprint is derived from the key the binding holds, never
+        // carried beside it.
+        let key_thumbprint = rules
+            .device_key_thumbprint(&binding.public_jwk)
+            .map_err(|e| invalid(format!("device key binding: {e}")))?;
         if backend
             .import_device_attestation(
                 binding,
+                &key_thumbprint,
                 audit("import_device_attestation", &binding.device_id.to_string()),
             )
             .await?

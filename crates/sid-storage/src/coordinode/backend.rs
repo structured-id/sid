@@ -1935,9 +1935,10 @@ impl StorageBackend for CoordinodeBackend {
     async fn import_device_attestation(
         &self,
         attestation: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> Result<bool> {
-        CoordinodeBackend::import_device_attestation(self, attestation, ctx).await
+        CoordinodeBackend::import_device_attestation(self, attestation, key_thumbprint, ctx).await
     }
 
     async fn revoke_device_attestation(

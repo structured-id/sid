@@ -86,6 +86,7 @@ impl SqliteBackend {
     pub(crate) async fn import_device_attestation_impl(
         &self,
         att: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         // The write transaction holds the database write lock: what is read
@@ -114,7 +115,7 @@ impl SqliteBackend {
         sqlx::query(concat!(
             "INSERT INTO device_attestations (",
             attestation_columns!(),
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ", key_thumbprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ))
         .bind(att.id)
         .bind(att.device_id)
@@ -129,6 +130,7 @@ impl SqliteBackend {
         .bind(fmt_dt(&att.created_at))
         .bind(fmt_dt(&att.updated_at))
         .bind(fmt_dt_opt(att.revoked_at))
+        .bind(key_thumbprint)
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("device attestation", e))?;
@@ -222,11 +224,12 @@ impl SqliteBackend {
         sqlx::query(concat!(
             "INSERT INTO device_attestations (",
             attestation_columns!(),
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            ", key_thumbprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(device_id) DO UPDATE SET \
                 id = excluded.id, profile_id = excluded.profile_id, \
                 format = excluded.format, key_storage = excluded.key_storage, \
                 status = excluded.status, public_jwk = excluded.public_jwk, \
+                key_thumbprint = excluded.key_thumbprint, \
                 attestation_object = excluded.attestation_object, \
                 attestation_certificate = excluded.attestation_certificate, \
                 aaguid = excluded.aaguid, \
@@ -246,6 +249,7 @@ impl SqliteBackend {
         .bind(fmt_dt(&att.created_at))
         .bind(fmt_dt(&att.updated_at))
         .bind(fmt_dt_opt(att.revoked_at))
+        .bind(&enrollment.key_thumbprint)
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("device attestation", e))?;
@@ -256,12 +260,16 @@ impl SqliteBackend {
             .await
             .map_err(storage)?;
         // The owner's sessions whose live application key is the proven key,
-        // and that no device holds, are this device's from now on.
+        // and that no device holds, are this device's from now on: unless
+        // another live binding of the owner holds the same key, when the key
+        // does not tell which device signed in and none is bound.
         sqlx::query(
             "UPDATE sessions SET device_id = ?1
              WHERE profile_id = ?2 AND device_id IS NULL
                AND id IN (SELECT session_id FROM native_generations
-                          WHERE key_jkt = ?3 AND successor_id IS NULL AND expires_at > ?4)",
+                          WHERE key_jkt = ?3 AND successor_id IS NULL AND expires_at > ?4)
+               AND (SELECT COUNT(*) FROM device_attestations
+                    WHERE profile_id = ?2 AND key_thumbprint = ?3 AND status != 'revoked') = 1",
         )
         .bind(device_id)
         .bind(enrollment.profile_id)

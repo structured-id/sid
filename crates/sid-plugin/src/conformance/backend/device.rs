@@ -159,7 +159,7 @@ pub async fn test_removing_a_device_revokes_its_key(backend: &dyn StorageBackend
         r#"{"kty":"OKP","crv":"Ed25519","x":"removed"}"#.into(),
     );
     backend
-        .import_device_attestation(&binding, test_audit())
+        .import_device_attestation(&binding, "removed-thumbprint", test_audit())
         .await
         .unwrap();
 

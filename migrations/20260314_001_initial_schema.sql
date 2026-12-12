@@ -288,6 +288,7 @@ CREATE TABLE device_attestations (
     key_storage text DEFAULT 'software'::text NOT NULL,
     status text DEFAULT 'unverified'::text NOT NULL,
     public_jwk text NOT NULL,
+    key_thumbprint text NOT NULL,
     attestation_object bytea,
     attestation_certificate bytea,
     aaguid text,
@@ -2032,6 +2033,9 @@ CREATE INDEX idx_credentials_profile_type ON credentials USING btree (profile_id
 CREATE INDEX idx_credentials_type ON credentials USING btree (credential_type);
 
 CREATE INDEX idx_device_attestations_profile_id ON device_attestations USING btree (profile_id);
+
+-- The owner's live binding of an application key, which binds that key's sessions.
+CREATE INDEX idx_device_attestations_live_key ON device_attestations USING btree (profile_id, key_thumbprint) WHERE (status <> 'revoked'::text);
 
 CREATE INDEX idx_device_attestations_status ON device_attestations USING btree (status);
 
