@@ -1688,8 +1688,15 @@ pub trait StorageBackend:
     /// List all devices for a profile.
     async fn list_devices_by_profile(&self, profile_id: ProfileId) -> Result<Vec<Device>>;
 
-    /// Delete a device by ID.
-    async fn delete_device(&self, id: DeviceId, ctx: MutationContext) -> Result<()>;
+    /// Remove device `id` and end every session bound to it in the same
+    /// transaction, each with what it owes under `end`; returns the ended
+    /// sessions. A missing device changes nothing.
+    async fn delete_device(
+        &self,
+        id: DeviceId,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>>;
 
     /// Get a device by fingerprint hash (for recognition).
     async fn get_device_by_fingerprint(
@@ -1716,12 +1723,15 @@ pub trait StorageBackend:
     ) -> Result<()>;
 
     /// Restore the key binding `attestation` as the snapshot holds it, live
-    /// or revoked, onto its device, which must exist and be its Profile's.
-    /// Returns `false`, writing nothing, when exactly this binding is already
-    /// stored; another binding of the device is a `Conflict`, never replaced.
+    /// or revoked, onto its device, which must exist and be its Profile's;
+    /// `key_thumbprint` is the RFC 7638 thumbprint the caller derived from
+    /// its key. Returns `false`, writing nothing, when exactly this binding
+    /// is already stored; another binding of the device is a `Conflict`,
+    /// never replaced.
     async fn import_device_attestation(
         &self,
         attestation: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> Result<bool>;
 

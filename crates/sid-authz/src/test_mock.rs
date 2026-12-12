@@ -2050,7 +2050,12 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn list_devices_by_profile(&self, _: ProfileId) -> Result<Vec<Device>> {
         unimplemented!()
     }
-    async fn delete_device(&self, _: DeviceId, _audit: MutationContext) -> Result<()> {
+    async fn delete_device(
+        &self,
+        _: DeviceId,
+        _: &sid_core::models::SessionEnd,
+        _audit: MutationContext,
+    ) -> Result<Vec<Session>> {
         unimplemented!()
     }
     async fn get_device_by_fingerprint(&self, _: ProfileId, _: &str) -> Result<Option<Device>> {
@@ -2068,6 +2073,7 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn import_device_attestation(
         &self,
         _: &sid_core::models::DeviceAttestation,
+        _: &str,
         _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()

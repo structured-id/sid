@@ -1037,7 +1037,7 @@ impl SignIn {
                     method.auth_level(self.policy.auth.passkey_satisfies_mfa),
                     method.amr(),
                 );
-                session.device_id = device_id;
+                session.user_agent_fingerprint = device_id;
                 session.external_sign_in = method.external_sign_in();
                 // Kept for as long as the context lives; a completion that
                 // finds none completes nothing.
@@ -1083,7 +1083,7 @@ impl SignIn {
         policy: Option<ActorFence>,
     ) -> Result<SignedIn, SignInError> {
         let mut session = self.new_session(profile.id, client_ip);
-        session.device_id = device_id;
+        session.user_agent_fingerprint = device_id;
         session.assurance_level = method.auth_level(self.policy.auth.passkey_satisfies_mfa);
         session.amr = method.amr();
         session.external_sign_in = method.external_sign_in();

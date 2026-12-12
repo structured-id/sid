@@ -229,7 +229,7 @@ mod harness {
         ) {
             let mut session = create_test_session(*owner);
             session.ip_address = ip;
-            session.device_id = device;
+            session.user_agent_fingerprint = device;
             self.0
                 .create_session_atomic(&session, 0, None, test_audit())
                 .await
@@ -248,7 +248,7 @@ mod harness {
                 sid_core::models::AuthLevel::Basic,
                 vec!["pwd".into()],
             );
-            pending.device_id = device;
+            pending.user_agent_fingerprint = device;
             self.0
                 .create_session_atomic(&pending, 0, None, test_audit())
                 .await

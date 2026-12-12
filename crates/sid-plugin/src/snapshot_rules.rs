@@ -32,4 +32,8 @@ pub trait SnapshotRules: Send + Sync {
     /// Whether `sealed` has the form of an OPAQUE server setup sealed under
     /// the installation DEK, without opening it; or why it has not.
     fn check_opaque_setup(&self, sealed: &[u8]) -> Result<(), String>;
+
+    /// The RFC 7638 thumbprint of a device's bound public key `public_jwk`,
+    /// in the form its binding stores it; or why it is no such key.
+    fn device_key_thumbprint(&self, public_jwk: &str) -> Result<String, String>;
 }

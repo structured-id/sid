@@ -37,7 +37,7 @@ use super::{
 };
 
 const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS client_id,
-    s.device_id AS device_id, s.ip AS ip, s.user_agent AS user_agent, s.scopes AS scopes,
+    s.user_agent_fingerprint AS user_agent_fingerprint, s.device_id AS device_id, s.ip AS ip, s.user_agent AS user_agent, s.scopes AS scopes,
     s.assurance_level AS assurance_level, s.elevation_level AS elevation_level,
     s.elevation_until AS elevation_until, s.is_provisional AS is_provisional,
     s.passkey_prompt AS passkey_prompt, s.authenticated_at AS authenticated_at, s.amr AS amr,
@@ -72,7 +72,7 @@ const REPORTED: &str = "r.session_id AS session_id, r.client_id AS client_id,
     r.state AS state, r.observed_at AS observed_at, r.received_at AS received_at,
     r.session_expires_at AS session_expires_at";
 
-fn session_value(id: SessionId) -> Value {
+pub(super) fn session_value(id: SessionId) -> Value {
     uuid(id.as_uuid())
 }
 
@@ -229,7 +229,8 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
         id: get_id(row, "id")?,
         profile_id: get_id(row, "profile_id")?,
         client_id: get_opt_text(row, "client_id")?,
-        device_id: get_opt_uuid(row, "device_id")?,
+        user_agent_fingerprint: get_opt_uuid(row, "user_agent_fingerprint")?,
+        device: get_opt_id(row, "device_id")?,
         ip_address: get_opt_bytes(row, "ip")?
             .as_deref()
             .map(ip_of)
@@ -288,6 +289,21 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             "a session with an issued subject belongs to a client".into(),
         ));
     }
+    // A session binds only to its owner's device as it stands in this
+    // transaction: one removed meanwhile is refused, as the SQL engines'
+    // foreign key refuses it. The device is claimed, so its removal, which
+    // deletes it, conflicts with this commit instead of missing the session.
+    if let Some(device) = session.device {
+        let owned = tx.run(
+            "MATCH (d:SidDevice) WHERE d.id = $id AND d.profile_id = $profile RETURN id(d) AS node",
+            Params::default()
+                .with("id", Value::Binary(device.as_bytes().to_vec()))
+                .with("profile", profile_value(session.profile_id)),
+        )?;
+        if !claim_first(tx, &owned)? {
+            return Err(SidError::NotFound(format!("device {device}")));
+        }
+    }
     let params = Params::default()
         .with(
             "issuer_id",
@@ -300,7 +316,14 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         .with("id", session_value(session.id))
         .with("profile_id", profile_value(session.profile_id))
         .with("client_id", opt_text(session.client_id.as_deref()))
-        .with("device_id", opt_uuid(session.device_id.as_ref()))
+        .with(
+            "user_agent_fingerprint",
+            opt_uuid(session.user_agent_fingerprint.as_ref()),
+        )
+        .with(
+            "device_id",
+            opt_uuid(session.device.as_ref().map(|d| d.as_uuid())),
+        )
         .with("ip", session.ip_address.map_or(Value::Null, ip_value))
         .with("user_agent", opt_text(session.user_agent.as_deref()))
         .with("scopes", texts(&session.scopes))
@@ -339,7 +362,7 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         );
     tx.run(
         "CREATE (s:SidSession {id: $id, profile_id: $profile_id, client_id: $client_id,
-            device_id: $device_id, ip: $ip, user_agent: $user_agent, scopes: $scopes,
+            user_agent_fingerprint: $user_agent_fingerprint, device_id: $device_id, ip: $ip, user_agent: $user_agent, scopes: $scopes,
             assurance_level: $assurance_level, elevation_level: $elevation_level,
             elevation_until: $elevation_until, is_provisional: $is_provisional,
             passkey_prompt: $passkey_prompt, authenticated_at: $authenticated_at, amr: $amr,
@@ -511,6 +534,27 @@ pub(super) fn end_client_sessions(
     Ok(sessions)
 }
 
+/// End every session bound to `device` and the sessions they authenticated,
+/// each kept in the day's activity, adding what each owes under `end` to
+/// `ctx`; returns them.
+pub(super) fn end_device_sessions(
+    tx: &Statements<'_>,
+    device: sid_core::models::DeviceId,
+    end: &SessionEnd,
+    ctx: &mut MutationContext,
+) -> SidResult<Vec<Session>> {
+    let rows = tx.run(
+        "MATCH (s:SidSession) WHERE s.device_id = $device RETURN s.id AS id",
+        Params::default().with("device", uuid(device.as_uuid())),
+    )?;
+    let mut sessions = Vec::new();
+    for row in &rows {
+        sessions.extend(end_with_dependents(tx, get_id(row, "id")?)?);
+    }
+    owe_ends(tx, end, &sessions, &mut ctx.work)?;
+    Ok(sessions)
+}
+
 /// End every session that holds a browser secret; each ended session's owed
 /// work is added to `ctx`.
 pub(super) fn end_browser_sessions(
@@ -668,6 +712,40 @@ fn create_limited(
         owe_ends(tx, &end, &ended, &mut ctx.work)?;
         evicted.extend(ended.iter().map(|ended| ended.id));
     }
+    // A native session whose application key is the live enrolled key of
+    // exactly one of the owner's devices is that device's; the profile's turn
+    // orders this with an enrollment of the key.
+    let bound;
+    let session = match (&ctx.generation, session.device) {
+        (Some(generation), None) => {
+            let holders = tx.run(
+                "MATCH (a:SidDeviceAttestation)
+                 WHERE a.profile_id = $profile AND a.key_thumbprint = $jkt
+                   AND a.status <> 'revoked'
+                 RETURN a.device_id AS device_id",
+                Params::default()
+                    .with(
+                        "profile",
+                        Value::Binary(session.profile_id.as_bytes().to_vec()),
+                    )
+                    .with("jkt", Value::String(generation.key_jkt.clone())),
+            )?;
+            match holders.as_slice() {
+                [only] => {
+                    let device =
+                        sid_core::models::DeviceId::from_slice(&get_bytes(only, "device_id")?)
+                            .map_err(|e| SidError::Storage(format!("stored device id: {e}")))?;
+                    bound = Session {
+                        device: Some(device),
+                        ..session.clone()
+                    };
+                    &bound
+                }
+                _ => session,
+            }
+        }
+        _ => session,
+    };
     insert(tx, session)?;
     Ok(evicted)
 }

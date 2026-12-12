@@ -84,7 +84,7 @@ impl SqliteBackend {
     ) -> SidResult<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sessions \
-             WHERE profile_id = ? AND device_id = ? AND created_at > ? \
+             WHERE profile_id = ? AND user_agent_fingerprint = ? AND created_at > ? \
              AND NOT (is_provisional AND scopes = ?))",
         )
         .bind(profile_id)

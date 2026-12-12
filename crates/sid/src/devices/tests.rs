@@ -317,6 +317,268 @@ async fn a_retried_finish_answers_its_recorded_outcome() {
     assert!(matches!(other, Err(DeviceKeyError::CeremonyExpired)));
 }
 
+/// A native sign-in of the fixture's owner with application key `key`,
+/// from the browser `agent`, through the sign-in engine.
+async fn native_sign_in(f: &Fixture, sign_in: &crate::sign_in::SignIn, key: &Key) -> Session {
+    let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
+    let signed = sign_in
+        .sign_in_by(
+            &profile,
+            crate::sign_in::LoginMethod::Password,
+            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
+            None,
+            sid_authn::sign_in_delivery::CeremonyClient::Native,
+            Some(&key.thumbprint()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    f.storage
+        .get_session(signed.session_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+// A native sign-in with key K is held after its checks and before its
+// session commit while the enrollment of K commits; the sign-in then
+// commits, and its session is the device's: removing the device ends it and
+// stops its token at once, while another account's session of the same key
+// and the owner's browser session stay. Bug prevented: the device read
+// before the session's own commit, so a session committed just after the
+// key's enrollment stayed unbound and outlived the device's removal.
+// The commit barrier that holds the sign-in exists under `test-support`.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
+    let f = fixture().await;
+    let sign_in = Arc::new(crate::test_support::sign_in(f.storage.clone()));
+    let key = ec_key();
+    let thumbprint = key.thumbprint();
+    let stranger = stored_profile(f.storage.as_ref(), "mallory").await;
+    let stranger = f.storage.get_profile(stranger).await.unwrap().unwrap();
+    let strangers = sign_in
+        .sign_in_by(
+            &stranger,
+            crate::sign_in::LoginMethod::Password,
+            None,
+            None,
+            sid_authn::sign_in_delivery::CeremonyClient::Native,
+            Some(&thumbprint),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
+    let browser = sign_in
+        .sign_in_by(
+            &profile,
+            crate::sign_in::LoginMethod::Password,
+            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
+            None,
+            sid_authn::sign_in_delivery::CeremonyClient::Browser,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let paused = crate::session_commit_barrier::pause_next().await;
+    let held = tokio::spawn({
+        let sign_in = sign_in.clone();
+        let thumbprint = thumbprint.clone();
+        async move {
+            sign_in
+                .sign_in_by(
+                    &profile,
+                    crate::sign_in::LoginMethod::Password,
+                    None,
+                    None,
+                    sid_authn::sign_in_delivery::CeremonyClient::Native,
+                    Some(&thumbprint),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    });
+    paused.reached.await.unwrap();
+    f.enroll(&key).await;
+    paused.resume.send(()).unwrap();
+    let signed = held.await.unwrap();
+    let session = f
+        .storage
+        .get_session(signed.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.device,
+        Some(f.device),
+        "the session committed after the enrollment"
+    );
+
+    let cache = Arc::new(sid_authn::revocation_cache::RevocationCache::new(
+        std::time::Duration::from_secs(900),
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+    ));
+    sid_authn::revocation_cascade::RevocationCascadeService::new(f.storage.clone(), cache.clone())
+        .remove_device(
+            f.device,
+            sid_core::models::RevocationReason::UserRequested,
+            &f.profile.to_string(),
+            AuditEntry::system("test", "remove").into(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        f.storage
+            .get_session(signed.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        cache
+            .is_revoked("any-jti", &signed.session_id.to_string())
+            .await
+            .unwrap(),
+        "the removed device's access token is refused"
+    );
+    assert!(
+        f.storage
+            .get_session(strangers.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.storage
+            .get_session(browser.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+// The device-removal path a user walks, with nothing stored by hand: a
+// native sign-in with application key K, the enrollment of K as a device
+// (from another session of the owner), a later native sign-in with K, an
+// application session that later sign-in authenticated, and a browser
+// session from the identical User-Agent. The enrollment binds the earlier
+// K session, the later one is bound when issued, and removing the device
+// ends those, the application session with them, and stops their tokens at
+// once; the browser session stays. Bug prevented: sessions matched by the
+// User-Agent fingerprint, which no real sign-in sets to a device id, so a
+// removed device stayed signed in.
+#[tokio::test]
+async fn removing_an_enrolled_device_ends_the_sessions_its_key_signed_in() {
+    let f = fixture().await;
+    let sign_in = crate::test_support::sign_in(f.storage.clone());
+    let key = ec_key();
+    let earlier = native_sign_in(&f, &sign_in, &key).await;
+    assert_eq!(earlier.device, None, "no device holds the key yet");
+
+    f.enroll(&key).await;
+    let earlier = f.storage.get_session(earlier.id).await.unwrap().unwrap();
+    assert_eq!(
+        earlier.device,
+        Some(f.device),
+        "the enrollment binds its key's session"
+    );
+    let caller_session = f.caller.session.unwrap();
+    let enrolling = f
+        .storage
+        .get_session(caller_session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        enrolling.device, None,
+        "the enrolling session is not the device's"
+    );
+
+    let later = native_sign_in(&f, &sign_in, &key).await;
+    assert_eq!(
+        later.device,
+        Some(f.device),
+        "a sign-in with the enrolled key is bound"
+    );
+    let mut granted = Session::new(
+        f.profile,
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    granted.client_id = Some("device-app".into());
+    granted = granted.with_grant_authentication(&later.grant_authentication());
+    f.storage
+        .create_session(&granted, AuditEntry::system("test", "grant").into())
+        .await
+        .unwrap();
+    let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
+    let browser = sign_in
+        .sign_in_by(
+            &profile,
+            crate::sign_in::LoginMethod::Password,
+            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
+            None,
+            sid_authn::sign_in_delivery::CeremonyClient::Browser,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cache = Arc::new(sid_authn::revocation_cache::RevocationCache::new(
+        std::time::Duration::from_secs(900),
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+    ));
+    let cascade = sid_authn::revocation_cascade::RevocationCascadeService::new(
+        f.storage.clone(),
+        cache.clone(),
+    );
+    let ended = cascade
+        .remove_device(
+            f.device,
+            sid_core::models::RevocationReason::UserRequested,
+            &f.profile.to_string(),
+            AuditEntry::system("test", "remove").into(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(ended, 3);
+    for gone in [earlier.id, later.id, granted.id] {
+        assert!(f.storage.get_session(gone).await.unwrap().is_none());
+        assert!(
+            cache
+                .is_revoked("any-jti", &gone.to_string())
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        f.storage
+            .get_session(browser.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.storage
+            .get_session(caller_session)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 // Two finishes of one ceremony race: exactly one binds the key, the other
 // finds the ceremony consumed.
 #[tokio::test]

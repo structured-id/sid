@@ -514,6 +514,7 @@ impl DeviceKeys {
                         return Err(Effect::Refused(DeviceKeyError::CeremonyExpired));
                     }
                 };
+                let key_thumbprint = key.thumbprint;
                 let mut attestation = DeviceAttestation::new_ce(
                     pending.device,
                     profile,
@@ -535,6 +536,7 @@ impl DeviceKeys {
                         profile_id: profile,
                         target,
                         attestation,
+                        key_thumbprint,
                     },
                     ctx,
                 )
@@ -599,6 +601,7 @@ impl DeviceKeys {
                     &proposed.thumbprint,
                 )
                 .map_err(|e| Effect::Refused(e.into()))?;
+                let key_thumbprint = proposed.thumbprint;
                 let mut attestation = DeviceAttestation::new_ce(
                     pending.device,
                     profile,
@@ -624,6 +627,7 @@ impl DeviceKeys {
                             current_key,
                         },
                         attestation,
+                        key_thumbprint,
                     },
                     ctx,
                 )
