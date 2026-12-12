@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Profile revocation: one transition that stores the profile's revoked
+//! status and ends what it holds (sessions with what each owes, PATs,
+//! credentials, consents with their claim grants), keeping the revoked
+//! records; a profile changed since it was read is not revoked over.
+
+use sid_core::models::consent::{ClaimType, ConsentMode, ConsentRecord, ConsentStatus};
+use sid_core::models::credential::CredentialStatus;
+use sid_core::models::{
+    Credential, CredentialType, PatStatus, PersonalAccessToken, Profile, ProfileStatus,
+};
+use sid_plugin::storage::StorageBackend;
+use uuid::Uuid;
+
+use super::application::grant_resource;
+use super::{create_test_profile, create_test_session, test_audit, test_session_end};
+
+/// A stored profile holding one session, one PAT, one credential and one
+/// active consent, as read back from the store.
+struct Holdings {
+    profile: Profile,
+    session: sid_core::models::Session,
+    pat: PersonalAccessToken,
+    credential: Credential,
+    consent: ConsentRecord,
+}
+
+async fn holdings(backend: &dyn StorageBackend) -> Holdings {
+    let profile = create_test_profile("revoked");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let session = create_test_session(profile.id);
+    backend
+        .create_session(&session, test_audit())
+        .await
+        .unwrap();
+    let tag = Uuid::now_v7().simple().to_string();
+    let pat = PersonalAccessToken::new(
+        profile.id,
+        "ci",
+        format!("hash{tag}"),
+        format!("sid_{}", &tag[..8]),
+        vec!["openid".to_string()],
+    );
+    backend.create_pat(&pat, None, test_audit()).await.unwrap();
+    let credential = Credential::new(profile.id, CredentialType::Totp, vec![7u8; 20], None);
+    backend
+        .create_credential(&credential, test_audit())
+        .await
+        .unwrap();
+    let mut consent = ConsentRecord::new(profile.id, format!("rp-{tag}"));
+    consent.grant_claim("email", ClaimType::Data, ConsentMode::Subscribed);
+    consent.grant_scopes(grant_resource(backend).await, &["openid".to_owned()]);
+    consent.as_requested().unwrap().grant();
+    backend
+        .create_consent(&consent, test_audit())
+        .await
+        .unwrap();
+    let profile = backend.get_profile(profile.id).await.unwrap().unwrap();
+    Holdings {
+        profile,
+        session,
+        pat,
+        credential,
+        consent,
+    }
+}
+
+/// The revoked status, the ended session with what it owes, the revoked PAT,
+/// credential and consent all land in one transition, and the revoked
+/// records are kept rather than erased.
+pub async fn test_revoke_profile_ends_everything_in_one_transition(backend: &dyn StorageBackend) {
+    let h = holdings(backend).await;
+    let mut revoked = h.profile.clone();
+    revoked.status = ProfileStatus::Suspended;
+    let end = test_session_end();
+
+    let result = backend
+        .revoke_profile(&revoked, &end, "admin", test_audit())
+        .await
+        .unwrap()
+        .expect("revoked over the revision it read");
+
+    assert_eq!(result.sessions.len(), 1);
+    assert_eq!(result.sessions[0].id, h.session.id);
+    assert_eq!(
+        (result.pats, result.credentials, result.consents),
+        (1, 1, 1)
+    );
+    let stored = backend.get_profile(h.profile.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, ProfileStatus::Suspended);
+    assert!(backend.get_session(h.session.id).await.unwrap().is_none());
+    for owed in end.owed_by(&result.sessions[0], &Default::default()) {
+        assert!(backend.get_work(owed.id).await.unwrap().is_some());
+    }
+    assert_eq!(
+        backend.get_pat(h.pat.id).await.unwrap().unwrap().status,
+        PatStatus::Revoked
+    );
+    let credential = backend
+        .get_credentials_by_profile(h.profile.id, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == h.credential.id)
+        .expect("a revoked credential is kept");
+    assert_eq!(credential.status, CredentialStatus::Revoked);
+    let consent = backend.get_consent(h.consent.id).await.unwrap().unwrap();
+    assert_eq!(consent.status, ConsentStatus::Revoked);
+}
+
+/// A revocation computed from a profile read before a concurrent change
+/// writes nothing: the session, PAT, credential and consent stay as they were.
+pub async fn test_revoke_profile_over_a_changed_profile_writes_nothing(
+    backend: &dyn StorageBackend,
+) {
+    let h = holdings(backend).await;
+    let mut edited = h.profile.clone();
+    edited.given_name = Some("Edited".into());
+    assert!(backend.update_profile(&edited, test_audit()).await.unwrap());
+    let mut stale = h.profile.clone();
+    stale.status = ProfileStatus::Suspended;
+
+    let result = backend
+        .revoke_profile(&stale, &test_session_end(), "admin", test_audit())
+        .await
+        .unwrap();
+
+    assert!(result.is_none());
+    let stored = backend.get_profile(h.profile.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, ProfileStatus::Active);
+    assert!(backend.get_session(h.session.id).await.unwrap().is_some());
+    assert_eq!(
+        backend.get_pat(h.pat.id).await.unwrap().unwrap().status,
+        PatStatus::Active
+    );
+    let credential = backend
+        .get_credentials_by_profile(h.profile.id, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == h.credential.id)
+        .unwrap();
+    assert_eq!(credential.status, CredentialStatus::Active);
+}
+
+/// Two revocations computed from one read race: exactly one applies, and
+/// what it ended is ended once.
+pub async fn test_concurrent_revocations_apply_once(backend: &dyn StorageBackend) {
+    let h = holdings(backend).await;
+    let mut revoked = h.profile.clone();
+    revoked.status = ProfileStatus::Suspended;
+    let end = test_session_end();
+
+    let (a, b) = tokio::join!(
+        backend.revoke_profile(&revoked, &end, "admin-a", test_audit()),
+        backend.revoke_profile(&revoked, &end, "admin-b", test_audit()),
+    );
+    let applied: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+
+    assert_eq!(applied.len(), 1, "one revocation applies");
+    assert_eq!(applied[0].sessions.len(), 1);
+    assert_eq!(applied[0].credentials, 1);
+}

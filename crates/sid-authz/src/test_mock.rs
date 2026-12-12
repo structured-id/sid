@@ -1145,6 +1145,16 @@ impl sid_plugin::StorageBackend for MockStorage {
         unimplemented!()
     }
 
+    async fn revoke_profile(
+        &self,
+        _: &Profile,
+        _: &sid_core::models::SessionEnd,
+        _: &str,
+        _: MutationContext,
+    ) -> Result<Option<sid_core::models::ProfileRevocation>> {
+        unimplemented!()
+    }
+
     // === PROJECT ===
     async fn get_project(&self, _: ProjectId) -> Result<Option<Project>> {
         unimplemented!()

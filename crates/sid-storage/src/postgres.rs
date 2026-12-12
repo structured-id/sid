@@ -251,6 +251,30 @@ async fn policy_tracks_source(tx: &mut sqlx::PgConnection) -> SidResult<bool> {
     ))
 }
 
+/// Revoke the active consents of `profile_id` in `tx` and return how many.
+/// A revoked consent shares nothing: its claim grants end with it.
+async fn revoke_consents_in(tx: &mut sqlx::PgConnection, profile_id: ProfileId) -> SidResult<u64> {
+    let revoked = sqlx::query(
+        "UPDATE consents SET status = 'revoked', revoked_at = NOW(), updated_at = NOW() \
+         WHERE profile_id = $1 AND status = 'active'",
+    )
+    .bind(profile_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("revoke consents: {e}")))?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE claim_grants SET revoked_at = NOW() \
+         WHERE revoked_at IS NULL AND consent_id IN \
+           (SELECT id FROM consents WHERE profile_id = $1 AND status = 'revoked')",
+    )
+    .bind(profile_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("revoke claim grants: {e}")))?;
+    Ok(revoked)
+}
+
 /// An initial access token counter as the `INTEGER` column holds it.
 fn iat_count(n: u32) -> SidResult<i32> {
     i32::try_from(n).map_err(|_| SidError::Validation(format!("client count {n} out of range")))
@@ -4161,6 +4185,42 @@ impl StorageBackend for PostgresBackend {
         Ok(sessions)
     }
 
+    async fn revoke_profile(
+        &self,
+        profile: &Profile,
+        end: &SessionEnd,
+        revoked_by: &str,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::ProfileRevocation>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("revoke profile: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The row write holds the profile's lock to the commit: a sign-in or
+        // enrollment committing against this profile waits and then sees it
+        // revoked, with the credential it proved no longer current.
+        if !directory::update_profile(&mut tx, profile).await? {
+            return Ok(None);
+        }
+        let sessions = directory::end_sessions(&mut tx, profile.id, end, &mut ctx).await?;
+        let pats = directory::revoke_pats(&mut tx, profile.id, revoked_by).await?;
+        let credentials = sqlx::query(
+            "UPDATE credentials SET status = 'revoked' WHERE profile_id = $1 AND status = 'active'",
+        )
+        .bind(profile.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        let consents = revoke_consents_in(&mut tx, profile.id).await?;
+        Self::audit_in_tx(&mut tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(sid_core::models::ProfileRevocation {
+            sessions,
+            pats,
+            credentials,
+            consents,
+        }))
+    }
+
     // === PROJECT OPERATIONS ===
 
     async fn get_project(&self, id: ProjectId) -> SidResult<Option<Project>> {
@@ -8062,29 +8122,12 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        let result = sqlx::query(
-            "UPDATE consents SET status = 'revoked', revoked_at = NOW(), updated_at = NOW() \
-             WHERE profile_id = $1 AND status = 'active'",
-        )
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| sid_core::Error::Storage(e.to_string()))?;
-        // A revoked consent shares nothing: its grants end with it.
-        sqlx::query(
-            "UPDATE claim_grants SET revoked_at = NOW() \
-             WHERE revoked_at IS NULL AND consent_id IN \
-               (SELECT id FROM consents WHERE profile_id = $1 AND status = 'revoked')",
-        )
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| sid_core::Error::Storage(format!("revoke claim grants: {e}")))?;
+        let revoked = revoke_consents_in(&mut tx, profile_id).await?;
         Self::audit_in_tx(&mut tx, &format!("profile:{profile_id}:consents"), audit).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(result.rows_affected())
+        Ok(revoked)
     }
 
     async fn create_consent(

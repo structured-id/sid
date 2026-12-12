@@ -723,6 +723,22 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<Vec<Session>>;
 
+    /// Revoke a profile in one transition: write `profile` (carrying the
+    /// status the revocation sets) over the stored row while it is still at
+    /// `profile.revision`, end every session of it with what each owes under
+    /// `end`, and revoke its active PATs (by `revoked_by`), its active
+    /// credentials and its active consents with their claim grants. Revoked
+    /// records are kept by status, never erased. The audit and the work in
+    /// `ctx` commit with it; nothing changes when any part fails. `None`,
+    /// writing nothing, when the profile is gone or changed since it was read.
+    async fn revoke_profile(
+        &self,
+        profile: &Profile,
+        end: &SessionEnd,
+        revoked_by: &str,
+        ctx: MutationContext,
+    ) -> Result<Option<sid_core::models::ProfileRevocation>>;
+
     // === PROJECT OPERATIONS ===
 
     /// Get a project by ID.

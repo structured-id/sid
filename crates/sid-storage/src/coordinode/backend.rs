@@ -1012,6 +1012,16 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::delete_sessions_by_profile(self, profile_id, end, ctx).await
     }
 
+    async fn revoke_profile(
+        &self,
+        profile: &Profile,
+        end: &SessionEnd,
+        revoked_by: &str,
+        ctx: MutationContext,
+    ) -> Result<Option<sid_core::models::ProfileRevocation>> {
+        CoordinodeBackend::revoke_profile(self, profile, end, revoked_by, ctx).await
+    }
+
     // === PROJECTS ===
 
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {

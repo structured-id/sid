@@ -8,6 +8,20 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// What one profile revocation ended in storage, in the transition that
+/// revoked it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileRevocation {
+    /// The sessions it ended; each owed its client what the end names.
+    pub sessions: Vec<super::Session>,
+    /// Personal access tokens it revoked.
+    pub pats: u64,
+    /// Credentials it revoked.
+    pub credentials: u64,
+    /// Consents it revoked; their claim grants ended with them.
+    pub consents: u64,
+}
+
 /// Unique identifier for a revocation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RevocationId(pub Uuid);

@@ -400,6 +400,11 @@ macro_rules! __storage_conformance {
                 test_binding_import_conflict
                 test_binding_needs_profile
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],revocation:
+                test_revoke_profile_ends_everything_in_one_transition
+                test_revoke_profile_over_a_changed_profile_writes_nothing
+                test_concurrent_revocations_apply_once
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],session:
                 test_create_session_never_replaces
                 test_record_authentication_keeps_ended_session_ended
