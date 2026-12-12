@@ -187,23 +187,22 @@ pub async fn in_force(storage: &dyn StorageBackend) -> Result<LoginSettings, Sid
     Ok(storage.login_settings().await?.unwrap_or_default())
 }
 
-/// Admit Personal Profiles at an installation whose login settings were
-/// never written, as the first revision with the defaults otherwise: a hosted
-/// site's creation does it, so its creator signs in by their Personal Binding
-/// at once. Settings stored before, of any revision, are kept whatever they
-/// admit: a repeat completes the creation and never reopens an admission an
-/// administrator closed. `true` when this call wrote them.
-pub async fn admit_personal_initially(
+/// Store `settings` as the installation's first login settings, when none
+/// were ever written: whoever creates the installation chooses what it
+/// admits from the start. Settings stored before, of any revision, are kept
+/// whatever they admit: a repeat completes the creation and never reopens an
+/// admission an administrator closed. `true` when this call wrote them.
+pub async fn apply_initial(
     storage: &dyn StorageBackend,
+    settings: LoginSettings,
     audit: AuditEntry,
 ) -> Result<bool, SidError> {
     if storage.login_settings().await?.is_some() {
         return Ok(false);
     }
     let initial = LoginSettings {
-        allow_personal_profiles: true,
         revision: 1,
-        ..LoginSettings::default()
+        ..settings
     };
     // A new revision owes the platform the site's statements of it,
     // committed with it, as an administrator's change does.
@@ -212,10 +211,7 @@ pub async fn admit_personal_initially(
         .push(AdmissionPublication::Settings(initial.revision).work());
     let written = storage.set_login_settings(&initial, None, ctx).await?;
     if written {
-        tracing::info!(
-            revision = initial.revision,
-            "Personal Profiles admitted initially"
-        );
+        tracing::info!(revision = initial.revision, "Initial login settings stored");
     }
     Ok(written)
 }

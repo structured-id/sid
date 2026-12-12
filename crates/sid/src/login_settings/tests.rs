@@ -11,20 +11,23 @@ fn offline(missing: bool, max_stale_seconds: Option<u64>) -> wire::StatusRequire
     }
 }
 
-/// A hosted site's creation admits Personal Profiles at a store whose
-/// settings were never written, as their first revision with nothing else
-/// admitted; a repeat writes nothing, and once an administrator closed the
-/// admission a repeat leaves it closed. Bug prevented: a hosted site's
-/// creator, whose only sign-in is their Personal Binding, refused by the
-/// site's own defaults; or a repeated creation reopening what an
-/// administrator closed.
+/// The settings an installation is created with are stored as their first
+/// revision at a store where none were ever written, exactly as supplied; a
+/// repeat writes nothing, and once an administrator closed an admission a
+/// repeat leaves it closed. Bug prevented: an installation whose creator's
+/// sign-in is refused by defaults its creation meant to replace; or a
+/// repeated creation reopening what an administrator closed.
 #[tokio::test]
-async fn a_new_hosted_site_admits_personal_profiles_once() {
+async fn the_initial_settings_are_stored_once() {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let created = || AuditEntry::system("installation", "login_settings.initialize");
+    let supplied = || LoginSettings {
+        allow_personal_profiles: true,
+        ..LoginSettings::default()
+    };
 
     assert!(
-        admit_personal_initially(storage.as_ref(), created())
+        apply_initial(storage.as_ref(), supplied(), created())
             .await
             .unwrap()
     );
@@ -36,7 +39,7 @@ async fn a_new_hosted_site_admits_personal_profiles_once() {
     assert_eq!(initial.revision, 1);
 
     assert!(
-        !admit_personal_initially(storage.as_ref(), created())
+        !apply_initial(storage.as_ref(), supplied(), created())
             .await
             .unwrap()
     );
@@ -56,13 +59,39 @@ async fn a_new_hosted_site_admits_personal_profiles_once() {
         .unwrap();
     assert!(!closed.allow_personal_profiles);
     assert!(
-        !admit_personal_initially(storage.as_ref(), created())
+        !apply_initial(storage.as_ref(), supplied(), created())
             .await
             .unwrap()
     );
     let kept = in_force(storage.as_ref()).await.unwrap();
     assert!(!kept.allow_personal_profiles);
     assert_eq!(kept.revision, closed.revision);
+}
+
+/// The first settings are the creator's choice, not a constant: settings
+/// admitting no Personal Profile are stored as given. Bug prevented: an
+/// installation admitting Personal Profiles because the engine chose it,
+/// whatever its creator supplied.
+#[tokio::test]
+async fn the_initial_settings_are_the_creators_choice() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let closed = LoginSettings {
+        allow_personal_profiles: false,
+        ..LoginSettings::default()
+    };
+
+    assert!(
+        apply_initial(
+            storage.as_ref(),
+            closed,
+            AuditEntry::system("installation", "login_settings.initialize"),
+        )
+        .await
+        .unwrap()
+    );
+    let stored = storage.login_settings().await.unwrap().expect("stored");
+    assert!(!stored.allow_personal_profiles);
+    assert_eq!(stored.revision, 1);
 }
 
 /// An installation that was never configured reads the default policy: a

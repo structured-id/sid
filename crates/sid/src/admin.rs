@@ -116,15 +116,49 @@ pub struct CreatedWork {
     pub enrolls: bool,
 }
 
+/// Work the creation of the installation's administrative Work owes beyond
+/// the installation, naming the Work's holder: supplied by the host that
+/// composes the installation, which also runs the handlers of that work. It
+/// is committed with the Work, and a repeat of the step owes it again under
+/// the same work identities, which the store keeps once. An installation
+/// whose host supplies none owes nothing beyond itself.
+pub trait InstallationWorkObligations: Send + Sync + 'static {
+    /// The work owed for `holder`, the holder of the installation's Work.
+    fn owed(&self, holder: ProfileId) -> Vec<sid_core::models::NewWork>;
+}
+
 /// The Profile administration of one installation.
 pub struct Admin {
     storage: Arc<dyn StorageBackend>,
     cascade: Arc<RevocationCascadeService>,
+    installation_work: Option<Arc<dyn InstallationWorkObligations>>,
 }
 
 impl Admin {
     pub fn new(storage: Arc<dyn StorageBackend>, cascade: Arc<RevocationCascadeService>) -> Self {
-        Self { storage, cascade }
+        Self {
+            storage,
+            cascade,
+            installation_work: None,
+        }
+    }
+
+    /// This administration with the host's obligations of the installation
+    /// Work's creation.
+    pub fn with_installation_work(
+        mut self,
+        obligations: Option<Arc<dyn InstallationWorkObligations>>,
+    ) -> Self {
+        self.installation_work = obligations;
+        self
+    }
+
+    /// The work owed for `holder`, as the host supplies it.
+    fn installation_work_owed(&self, holder: ProfileId) -> Vec<sid_core::models::NewWork> {
+        self.installation_work
+            .as_ref()
+            .map(|obligations| obligations.owed(holder))
+            .unwrap_or_default()
     }
 
     /// The signed-in caller presenting the installation's claim: the profile
@@ -164,12 +198,13 @@ impl Admin {
         caller.require_admin()?;
         let mut candidate = sid_core::models::Profile::new(None::<&str>);
         candidate.profile_type = sid_core::models::ProfileType::Corporate;
-        let ctx = MutationContext::from(AuditEntry::admin(
+        let mut ctx = MutationContext::from(AuditEntry::admin(
             caller.profile_id.to_string(),
             "installation.create_work",
             "installation",
-        ))
-        .with_work(crate::work_holder::report(caller.profile_id));
+        ));
+        ctx.work
+            .extend(self.installation_work_owed(caller.profile_id));
         let work = self
             .storage
             .create_installation_work(&candidate, caller.profile_id, ctx)
@@ -178,15 +213,16 @@ impl Admin {
                 SidError::InvalidState(_) => AdminError::WorkPreparedForClaim,
                 e => AdminError::Store(e),
             })?;
-        // A Work created before is answered without a commit: its report is
-        // owed again under the same identity, which the store keeps once, so
-        // a creation whose report never committed still has it made.
+        // A Work created before is answered without a commit: what it owes
+        // is owed again under the same identities, which the store keeps
+        // once, so a creation whose obligations never committed still has
+        // them made, naming the Work's own holder.
         if work.profile != candidate.id
             && let Some(holder) = work.holder
         {
-            self.storage
-                .enqueue_work(&crate::work_holder::report(holder))
-                .await?;
+            for owed in self.installation_work_owed(holder) {
+                self.storage.enqueue_work(&owed).await?;
+            }
         }
         let enrolls = work.holder == Some(caller.profile_id)
             && self
