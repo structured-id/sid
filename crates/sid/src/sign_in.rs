@@ -1576,11 +1576,16 @@ impl SignIn {
                 "profile_id": profile.id.to_string(),
                 "session_id": session.id.to_string(),
             }));
-        let mut ctx = MutationContext::from(AuditEntry::user(
-            profile.id.to_string(),
-            "session.create",
-            session.id.to_string(),
-        ))
+        // The record names the client address the session was signed in
+        // from, as the session stores it.
+        let mut ctx = MutationContext::from(
+            AuditEntry::user(
+                profile.id.to_string(),
+                "session.create",
+                session.id.to_string(),
+            )
+            .with_ip(session.ip_address),
+        )
         .with_work(created.relay())
         .for_purpose(sid_core::models::MutationPurpose::SignIn);
         if let Some(fence) = policy {
