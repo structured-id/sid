@@ -1451,6 +1451,11 @@ impl Identity {
         };
         let command =
             KeyedCommand::by_profile::<keyed::RevokeProfile>(caller.profile_id, operation, &req);
+        // Once the revocation commits, its outcome is the answer, even when
+        // the cascade's immediate revocation-cache write fails afterwards:
+        // the same commit owes each ended session's `session.revocation`
+        // work, retried for as long as its access tokens can live, so every
+        // process refuses them; the cache write only makes that sooner.
         let counts: sid_core::models::RevocationCounts = command
             .execute_recorded(&*self.storage, || async {
                 self.cascade
