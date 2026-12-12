@@ -1907,8 +1907,13 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::list_devices_by_profile(self, profile_id).await
     }
 
-    async fn delete_device(&self, id: DeviceId, ctx: MutationContext) -> Result<()> {
-        CoordinodeBackend::delete_device(self, id, ctx).await
+    async fn delete_device(
+        &self,
+        id: DeviceId,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_device(self, id, end, ctx).await
     }
 
     async fn get_device_by_fingerprint(

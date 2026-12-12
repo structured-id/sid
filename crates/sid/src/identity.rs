@@ -1793,7 +1793,13 @@ impl Identity {
                     device_id.to_string(),
                 ))
                 .with_operation(command.completion(().encode_to_vec()));
-                self.storage.delete_device(device_id, ctx).await?;
+                // The device's sessions end with it: each owes its client's
+                // logout and the revocation that stops its tokens everywhere.
+                let end = sid_core::models::SessionEnd::new(
+                    RevocationReason::UserRequested,
+                    &caller_id.to_string(),
+                );
+                self.storage.delete_device(device_id, &end, ctx).await?;
                 Ok(())
             })
             .await

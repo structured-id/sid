@@ -76,7 +76,7 @@ pub async fn test_rename_device_keeps_trust(backend: &dyn StorageBackend) {
     assert_eq!(stored.assurance, DeviceAssurance::Recognized);
 
     backend
-        .delete_device(device.id, test_audit())
+        .delete_device(device.id, &super::test_session_end(), test_audit())
         .await
         .unwrap();
     assert!(
@@ -89,6 +89,40 @@ pub async fn test_rename_device_keeps_trust(backend: &dyn StorageBackend) {
         backend.get_device(device.id).await.unwrap().is_none(),
         "a removed device was recreated"
     );
+}
+
+/// Removing a device ends the sessions bound to it and leaves the account's
+/// other sessions: a removed lost device stays signed out.
+pub async fn test_removing_a_device_ends_its_sessions(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    let device = stored_device(backend, &owner).await;
+    let mut bound = super::create_test_session(owner.id);
+    bound.device_id = Some(device.id.into());
+    backend.create_session(&bound, test_audit()).await.unwrap();
+    let elsewhere = super::create_test_session(owner.id);
+    backend
+        .create_session(&elsewhere, test_audit())
+        .await
+        .unwrap();
+
+    let end = super::test_session_end();
+    let ended = backend
+        .delete_device(device.id, &end, test_audit())
+        .await
+        .unwrap();
+
+    assert!(
+        backend.get_session(bound.id).await.unwrap().is_none(),
+        "a session of the removed device is still alive"
+    );
+    assert!(backend.get_session(elsewhere.id).await.unwrap().is_some());
+    assert_eq!(
+        ended.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![bound.id]
+    );
+    for owed in end.owed_by(&ended[0], &Default::default()) {
+        assert!(backend.get_work(owed.id).await.unwrap().is_some());
+    }
 }
 
 /// Trusting raises assurance to trusted, a repeat changes nothing, and

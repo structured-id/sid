@@ -5824,12 +5824,29 @@ impl StorageBackend for MockStorage {
             .cloned()
             .collect())
     }
-    async fn delete_device(&self, id: DeviceId, audit: MutationContext) -> SidResult<()> {
+    async fn delete_device(
+        &self,
+        id: DeviceId,
+        end: &SessionEnd,
+        mut audit: MutationContext,
+    ) -> SidResult<Vec<Session>> {
         let mut inner = self.inner.lock().unwrap();
+        let device = Some(uuid::Uuid::from(id));
+        let ended: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| s.device_id == device)
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &ended {
+            audit.work.extend(end.owed_by(session, &retries));
+        }
         inner.owe(&audit)?;
+        inner.sessions.retain(|_, s| s.device_id != device);
         inner.devices.remove(&id);
         inner.device_audits.push(audit.audit);
-        Ok(())
+        Ok(ended)
     }
     async fn get_device_by_fingerprint(
         &self,

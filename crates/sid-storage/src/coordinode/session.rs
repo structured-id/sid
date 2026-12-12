@@ -511,6 +511,30 @@ pub(super) fn end_client_sessions(
     Ok(sessions)
 }
 
+/// End every session bound to `device`, adding what each owes under `end`
+/// to `ctx`; returns them.
+pub(super) fn end_device_sessions(
+    tx: &Statements<'_>,
+    device: uuid::Uuid,
+    end: &SessionEnd,
+    ctx: &mut MutationContext,
+) -> SidResult<Vec<Session>> {
+    let rows = tx.run(
+        &format!("MATCH (s:SidSession) WHERE s.device_id = $device RETURN {SESSION}"),
+        Params::default().with("device", uuid(&device)),
+    )?;
+    let sessions = rows.iter().map(session).collect::<SidResult<Vec<_>>>()?;
+    for ended in &sessions {
+        delete_owned(tx, ended.id)?;
+        tx.run(
+            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
+            Params::default().with("id", session_value(ended.id)),
+        )?;
+    }
+    owe_ends(tx, end, &sessions, &mut ctx.work)?;
+    Ok(sessions)
+}
+
 /// End every session that holds a browser secret; each ended session's owed
 /// work is added to `ctx`.
 pub(super) fn end_browser_sessions(

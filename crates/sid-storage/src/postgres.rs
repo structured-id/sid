@@ -6946,12 +6946,29 @@ impl StorageBackend for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
-    async fn delete_device(&self, id: CoreDeviceId, audit: MutationContext) -> SidResult<()> {
+    async fn delete_device(
+        &self,
+        id: CoreDeviceId,
+        end: &SessionEnd,
+        mut audit: MutationContext,
+    ) -> SidResult<Vec<Session>> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
+        // The sessions bound to the device end with it.
+        let sessions: Vec<Session> = sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "DELETE FROM sessions WHERE device_id = $1 RETURNING *",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("end the device's sessions: {e}")))?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
         sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -6961,7 +6978,7 @@ impl StorageBackend for PostgresBackend {
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(())
+        Ok(sessions)
     }
 
     async fn get_device_by_fingerprint(
