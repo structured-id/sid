@@ -348,6 +348,8 @@ async fn native_sign_in(f: &Fixture, sign_in: &crate::sign_in::SignIn, key: &Key
 // and the owner's browser session stay. Bug prevented: the device read
 // before the session's own commit, so a session committed just after the
 // key's enrollment stayed unbound and outlived the device's removal.
+// The commit barrier that holds the sign-in exists under `test-support`.
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
     let f = fixture().await;
