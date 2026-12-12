@@ -146,6 +146,73 @@ pub async fn test_revoke_profile_over_a_changed_profile_writes_nothing(
     assert_eq!(credential.status, CredentialStatus::Active);
 }
 
+/// A stored session of a new profile issued to `client` (none for an IdP
+/// session).
+async fn client_session(
+    backend: &dyn StorageBackend,
+    client: Option<&str>,
+) -> sid_core::models::Session {
+    let profile = create_test_profile("client_session");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let mut session = create_test_session(profile.id);
+    session.client_id = client.map(str::to_owned);
+    backend
+        .create_session(&session, test_audit())
+        .await
+        .unwrap();
+    session
+}
+
+/// Ending a client's sessions ends exactly those, each with what it owes in
+/// the same commit, and leaves another client's and the IdP's sessions.
+pub async fn test_end_client_sessions_ends_only_that_client(backend: &dyn StorageBackend) {
+    let client = format!("rp-{}", Uuid::now_v7().simple());
+    let other = format!("rp-{}", Uuid::now_v7().simple());
+    let issued = client_session(backend, Some(&client)).await;
+    let elsewhere = client_session(backend, Some(&other)).await;
+    let idp = client_session(backend, None).await;
+    let end = test_session_end();
+
+    let ended = backend
+        .delete_sessions_by_client(&client, &end, test_audit())
+        .await
+        .unwrap();
+
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].id, issued.id);
+    assert!(backend.get_session(issued.id).await.unwrap().is_none());
+    assert!(backend.get_session(elsewhere.id).await.unwrap().is_some());
+    assert!(backend.get_session(idp.id).await.unwrap().is_some());
+    for owed in end.owed_by(&ended[0], &Default::default()) {
+        assert!(backend.get_work(owed.id).await.unwrap().is_some());
+    }
+}
+
+/// Ending every session leaves none, each ended one owing its work.
+pub async fn test_end_all_sessions_leaves_none(backend: &dyn StorageBackend) {
+    let issued = client_session(backend, Some("rp-all")).await;
+    let idp = client_session(backend, None).await;
+    let end = test_session_end();
+
+    let ended = backend
+        .delete_all_sessions(&end, test_audit())
+        .await
+        .unwrap();
+
+    assert!(ended.iter().any(|s| s.id == issued.id));
+    assert!(ended.iter().any(|s| s.id == idp.id));
+    assert!(backend.get_session(issued.id).await.unwrap().is_none());
+    assert!(backend.get_session(idp.id).await.unwrap().is_none());
+    for session in &ended {
+        for owed in end.owed_by(session, &Default::default()) {
+            assert!(backend.get_work(owed.id).await.unwrap().is_some());
+        }
+    }
+}
+
 /// Two revocations computed from one read race: exactly one applies, and
 /// what it ended is ended once.
 pub async fn test_concurrent_revocations_apply_once(backend: &dyn StorageBackend) {

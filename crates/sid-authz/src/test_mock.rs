@@ -1145,6 +1145,23 @@ impl sid_plugin::StorageBackend for MockStorage {
         unimplemented!()
     }
 
+    async fn delete_sessions_by_client(
+        &self,
+        _: &str,
+        _: &sid_core::models::SessionEnd,
+        _: MutationContext,
+    ) -> Result<Vec<Session>> {
+        unimplemented!()
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        _: &sid_core::models::SessionEnd,
+        _: MutationContext,
+    ) -> Result<Vec<Session>> {
+        unimplemented!()
+    }
+
     async fn revoke_profile(
         &self,
         _: &Profile,

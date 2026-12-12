@@ -1652,6 +1652,30 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &sid_core::models::SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.end_sessions_where(
+            Some(client_id),
+            end,
+            ctx,
+            &format!("client:{client_id}:sessions"),
+        )
+        .await
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &sid_core::models::SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.end_sessions_where(None, end, ctx, "sessions:all")
+            .await
+    }
+
     async fn revoke_profile(
         &self,
         profile: &sid_core::models::Profile,

@@ -4185,6 +4185,53 @@ impl StorageBackend for PostgresBackend {
         Ok(sessions)
     }
 
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("end client sessions: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let sessions: Vec<Session> = sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "DELETE FROM sessions WHERE client_id = $1 RETURNING *",
+        )
+        .bind(client_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::audit_in_tx(&mut tx, &format!("client:{client_id}:sessions"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(sessions)
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("end all sessions: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let sessions: Vec<Session> =
+            sqlx::query_as::<_, crate::pg_row::SessionRow>("DELETE FROM sessions RETURNING *")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?
+                .into_iter()
+                .map(|row| row.into_domain())
+                .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::audit_in_tx(&mut tx, "sessions:all", ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(sessions)
+    }
+
     async fn revoke_profile(
         &self,
         profile: &Profile,

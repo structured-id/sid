@@ -440,6 +440,36 @@ pub(super) fn end_profile_sessions(
     Ok(sessions)
 }
 
+/// End every session issued to `client` (every session when `None`), adding
+/// what each owes under `end` to `ctx`; returns them.
+pub(super) fn end_client_sessions(
+    tx: &Statements<'_>,
+    client: Option<&str>,
+    end: &SessionEnd,
+    ctx: &mut MutationContext,
+) -> SidResult<Vec<Session>> {
+    let rows = match client {
+        Some(client) => tx.run(
+            &format!("MATCH (s:SidSession) WHERE s.client_id = $client RETURN {SESSION}"),
+            Params::default().with("client", Value::String(client.to_owned())),
+        )?,
+        None => tx.run(
+            &format!("MATCH (s:SidSession) RETURN {SESSION}"),
+            Params::default(),
+        )?,
+    };
+    let sessions = rows.iter().map(session).collect::<SidResult<Vec<_>>>()?;
+    for ended in &sessions {
+        delete_owned(tx, ended.id)?;
+        tx.run(
+            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
+            Params::default().with("id", session_value(ended.id)),
+        )?;
+    }
+    owe_ends(tx, end, &sessions, &mut ctx.work)?;
+    Ok(sessions)
+}
+
 /// End every session that holds a browser secret; each ended session's owed
 /// work is added to `ctx`.
 pub(super) fn end_browser_sessions(
@@ -1159,6 +1189,27 @@ impl CoordinodeBackend {
             let sessions = end_profile_sessions(tx, profile, &end, &mut ctx)?;
             ctx.record_effect(&sessions.len())?;
             finalize(tx, &format!("profile:{profile}"), ctx)?;
+            Ok(Decision::Commit(sessions))
+        })
+        .await
+    }
+
+    pub(super) async fn delete_sessions_by_client(
+        &self,
+        client: Option<String>,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let end = end.clone();
+        let chain = client.as_deref().map_or_else(
+            || "sessions:all".to_owned(),
+            |c| format!("client:{c}:sessions"),
+        );
+        self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
+            let sessions = end_client_sessions(tx, client.as_deref(), &end, &mut ctx)?;
+            ctx.record_effect(&sessions.len())?;
+            finalize(tx, &chain, ctx)?;
             Ok(Decision::Commit(sessions))
         })
         .await

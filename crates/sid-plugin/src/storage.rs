@@ -723,6 +723,24 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<Vec<Session>>;
 
+    /// Delete every session issued to OAuth client `client_id` and return
+    /// them, with what each owes under `end` committed in the same
+    /// transaction, as [`Self::delete_sessions_by_profile`] does.
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>>;
+
+    /// Delete every session of the installation and return them, with what
+    /// each owes under `end` committed in the same transaction.
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>>;
+
     /// Revoke a profile in one transition: write `profile` (carrying the
     /// status the revocation sets) over the stored row while it is still at
     /// `profile.revision`, end every session of it with what each owes under

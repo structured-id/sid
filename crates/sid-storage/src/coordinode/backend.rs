@@ -1012,6 +1012,24 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::delete_sessions_by_profile(self, profile_id, end, ctx).await
     }
 
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_sessions_by_client(self, Some(client_id.to_owned()), end, ctx)
+            .await
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_sessions_by_client(self, None, end, ctx).await
+    }
+
     async fn revoke_profile(
         &self,
         profile: &Profile,

@@ -346,6 +346,32 @@ pub struct MockStorage {
 }
 
 impl MockStorage {
+    /// End the sessions `matches` selects with what each owes under `end`,
+    /// under one lock as the stores use one transaction.
+    fn end_sessions_matching(
+        &self,
+        matches: impl Fn(&Session) -> bool,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let mut inner = self.inner.lock().unwrap();
+        let ended: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| matches(s))
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &ended {
+            ctx.work.extend(end.owed_by(session, &retries));
+        }
+        ctx.record_effect(&ended.len())?;
+        // A completed command commits nothing, as the stores refuse it.
+        inner.owe(&ctx)?;
+        inner.sessions.retain(|_, s| !matches(s));
+        Ok(ended)
+    }
+
     /// Close the grace window of every rotated refresh token, as the passing
     /// of that window would: a replay of one then reads as theft.
     #[allow(dead_code)]
@@ -4086,6 +4112,23 @@ impl StorageBackend for MockStorage {
         inner.owe(&ctx)?;
         inner.sessions.retain(|_, s| s.profile_id != profile_id);
         Ok(ended)
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        self.end_sessions_matching(|s| s.client_id.as_deref() == Some(client_id), end, ctx)
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        self.end_sessions_matching(|_| true, end, ctx)
     }
 
     // One lock for the whole transition, as the stores use one transaction.

@@ -448,6 +448,40 @@ impl SqliteBackend {
         Ok(sessions)
     }
 
+    /// Delete the sessions issued to `client` (every session when `None`)
+    /// and commit the work they owe under `end` in the same transaction.
+    pub(crate) async fn end_sessions_where(
+        &self,
+        client: Option<&str>,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+        chain: &str,
+    ) -> SidResult<Vec<Session>> {
+        let mut tx = self.begin_write().await?;
+        let rows = match client {
+            Some(client) => {
+                sqlx::query("DELETE FROM sessions WHERE client_id = ? RETURNING *")
+                    .bind(client)
+                    .fetch_all(&mut *tx)
+                    .await
+            }
+            None => {
+                sqlx::query("DELETE FROM sessions RETURNING *")
+                    .fetch_all(&mut *tx)
+                    .await
+            }
+        }
+        .map_err(|e| SidError::Storage(format!("end sessions: {e}")))?;
+        let sessions = rows
+            .iter()
+            .map(row_to_session)
+            .collect::<SidResult<Vec<Session>>>()?;
+        owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::commit_mutation(tx, chain, ctx).await?;
+        Ok(sessions)
+    }
+
     pub(crate) async fn list_sessions_impl(
         &self,
         profile_id: ProfileId,
