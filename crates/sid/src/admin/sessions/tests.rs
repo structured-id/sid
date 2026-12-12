@@ -65,6 +65,12 @@ fn the_sign_in_method_follows_the_recorded_methods() {
     assert_eq!(m(&["pwd", "otp"]), SessionAuthMethod::Mfa);
     assert_eq!(m(&["pwd", "hwk"]), SessionAuthMethod::Mfa);
     assert_eq!(m(&["hwk"]), SessionAuthMethod::Passkey);
+    // What a passkey sign-in records: its key kind and proof of possession,
+    // and `mfa` when the user was verified (RFC 8176).
+    assert_eq!(m(&["swk", "pop"]), SessionAuthMethod::Passkey);
+    assert_eq!(m(&["hwk", "pop"]), SessionAuthMethod::Passkey);
+    assert_eq!(m(&["swk", "pop", "mfa"]), SessionAuthMethod::Mfa);
+    assert_eq!(m(&["hwk", "pop", "mfa"]), SessionAuthMethod::Mfa);
     assert_eq!(m(&["pwd"]), SessionAuthMethod::Password);
     assert_eq!(m(&[]), SessionAuthMethod::Unspecified);
 }

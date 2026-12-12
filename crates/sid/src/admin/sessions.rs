@@ -33,18 +33,23 @@ const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 100;
 
 /// How a session was signed in, read from the methods it recorded
-/// (RFC 8176 `amr`): federation first, then mailbox possession, then more
-/// than one factor, a passkey, a password.
+/// (RFC 8176 `amr`): federation first, then mailbox possession, then
+/// multi-factor (`mfa` as a passkey records it with user verification, a
+/// one-time code, or more than one factor), a passkey (hardware or software
+/// key), a password.
 pub fn auth_method(amr: &[String]) -> SessionAuthMethod {
     let has = |m: &str| amr.iter().any(|a| a == m);
-    let factors = ["pwd", "hwk", "otp"].iter().filter(|m| has(m)).count();
+    let factors = ["pwd", "hwk", "swk", "otp"]
+        .iter()
+        .filter(|m| has(m))
+        .count();
     if has("fed") {
         SessionAuthMethod::Sso
     } else if has("mca") {
         SessionAuthMethod::MagicLink
-    } else if has("otp") || factors > 1 {
+    } else if has("mfa") || has("otp") || factors > 1 {
         SessionAuthMethod::Mfa
-    } else if has("hwk") {
+    } else if has("hwk") || has("swk") {
         SessionAuthMethod::Passkey
     } else if has("pwd") {
         SessionAuthMethod::Password
