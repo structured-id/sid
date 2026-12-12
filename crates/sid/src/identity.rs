@@ -1454,8 +1454,9 @@ impl Identity {
         // Once the revocation commits, its outcome is the answer, even when
         // the cascade's immediate revocation-cache write fails afterwards:
         // the same commit owes each ended session's `session.revocation`
-        // work, retried for as long as its access tokens can live, so every
-        // process refuses them; the cache write only makes that sooner.
+        // work, retried for as long as its access tokens can live, and every
+        // process refuses them once it is delivered; the immediate write
+        // only delivers it sooner.
         let counts: sid_core::models::RevocationCounts = command
             .execute_recorded(&*self.storage, || async {
                 self.cascade

@@ -434,6 +434,78 @@ async fn test_revoke_profile_retried_answers_the_first_outcome() {
     assert_eq!(audit.metadata["cascade"], fact["cascade"]);
 }
 
+/// A revocation whose immediate session revocation cannot be recorded after
+/// its commit still answers with what it committed, and its retry under the
+/// same key answers the same without a second fact; the commit owes each
+/// ended session's revocation as durable work, which, once the record is
+/// back, makes another process refuse the session's tokens. Bug prevented:
+/// a committed revocation whose post-commit step failed either answered an
+/// error its retry could never repair, or left the session's access tokens
+/// accepted by other processes with nothing left to revoke them.
+#[tokio::test]
+async fn test_a_revocation_unrecorded_after_its_commit_is_delivered_later() {
+    use sid_authn::work_runner::{WorkHandler, WorkOutcome};
+    let f = fixture().await;
+    let other = f.svc.restarted().await;
+    let admin = issue_admin_token(&f.svc.jwt, f.attacker.id);
+    let request = || {
+        keyed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &admin,
+            "revoke-unrecorded",
+        )
+    };
+
+    f.svc.mock_storage.fail_admissions("revoked-session");
+    let first = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .expect("the committed revocation answers")
+        .into_inner();
+    assert_eq!(first.entities_revoked, 2, "{first:?}");
+    let again = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.entities_revoked, first.entities_revoked);
+    assert_eq!(revocation_facts(&f.svc).await.len(), 1);
+
+    // The record is back; the owed revocation is delivered, as the work
+    // runner delivers it.
+    f.svc.mock_storage.record_admissions();
+    let kind = sid_core::models::WorkKind::new(sid_core::models::SESSION_REVOCATION_KIND).unwrap();
+    let owed = f
+        .svc
+        .storage
+        .claim_work(&[kind], "test", 100, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(owed.len(), 1, "one revocation owed for the one session");
+    let handler = sid_authn::session_revocation::SessionRevocationHandler::new(
+        f.svc.revocation_cache.clone(),
+    );
+    assert!(matches!(
+        handler.handle(&owed[0]).await,
+        WorkOutcome::Done(_)
+    ));
+    assert!(
+        other
+            .revocation_cache
+            .is_revoked("any-jti", &f.session.id.to_string())
+            .await
+            .unwrap(),
+        "another process refuses the ended session's tokens"
+    );
+}
+
 /// An owner revoking their own profile ends the very session they asked
 /// from, so its retry under the same key is refused as unauthenticated
 /// before any result is read; the first commit's audit is the owner's,
