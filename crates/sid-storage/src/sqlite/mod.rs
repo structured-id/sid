@@ -1736,13 +1736,15 @@ impl StorageBackend for SqliteBackend {
         .map_err(|e| SidError::Storage(format!("revoke credentials: {e}")))?
         .rows_affected();
         let consents = consent::revoke_consents_in(&mut tx, profile.id).await?;
-        Self::commit_mutation(tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
-        Ok(Some(sid_core::models::ProfileRevocation {
+        let revocation = sid_core::models::ProfileRevocation {
             sessions,
             pats,
             credentials,
             consents,
-        }))
+        };
+        revocation.record(profile.id, end, &mut ctx)?;
+        Self::commit_mutation(tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
+        Ok(Some(revocation))
     }
 
     // Project operations — see project.rs
