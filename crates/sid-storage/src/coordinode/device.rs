@@ -433,6 +433,15 @@ impl CoordinodeBackend {
             // The sessions bound to the device end with it, with the sessions
             // they authenticated.
             let sessions = super::session::end_device_sessions(tx, device_id, &end, &mut ctx)?;
+            // The device's key is revoked with it: it no longer counts as an
+            // enrolled key, and the binding stays as its record.
+            tx.run(
+                "MATCH (a:SidDeviceAttestation) WHERE a.device_id = $id AND a.status <> 'revoked'
+                 SET a.status = 'revoked', a.revoked_at = $now, a.updated_at = $now",
+                Params::default()
+                    .with("id", bin(device_id.as_bytes()))
+                    .with("now", time(Timestamp::now())),
+            )?;
             tx.run(
                 "MATCH (d:SidDevice) WHERE d.id = $id DETACH DELETE d",
                 Params::default().with("id", bin(device_id.as_bytes())),

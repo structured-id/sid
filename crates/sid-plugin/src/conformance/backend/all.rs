@@ -181,6 +181,7 @@ macro_rules! __storage_conformance {
                 test_device_by_fingerprint
                 test_removing_a_device_ends_its_sessions
                 test_a_session_of_a_removed_device_is_refused
+                test_removing_a_device_revokes_its_key
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],device_auth:
                 test_device_auth_create_and_get

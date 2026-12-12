@@ -268,6 +268,18 @@ impl SqliteBackend {
         .map(super::session::row_to_session)
         .collect::<SidResult<Vec<_>>>()?;
         super::session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
+        // The device's key is revoked with it: it no longer counts as an
+        // enrolled key, and the binding stays as its record.
+        let now = super::fmt_dt(&jiff::Timestamp::now());
+        sqlx::query(
+            "UPDATE device_attestations SET status = 'revoked', revoked_at = ?1, updated_at = ?1
+             WHERE device_id = ?2 AND status != 'revoked'",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("revoke the device's key: {e}")))?;
         sqlx::query("DELETE FROM devices WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)

@@ -6980,6 +6980,16 @@ impl StorageBackend for PostgresBackend {
         .map(|row| row.into_domain())
         .collect::<SidResult<_>>()?;
         session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
+        // The device's key is revoked with it: it no longer counts as an
+        // enrolled key, and the binding stays as its record.
+        sqlx::query(
+            "UPDATE device_attestations SET status = 'revoked', revoked_at = NOW(), updated_at = NOW()
+             WHERE device_id = $1 AND status <> 'revoked'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("revoke the device's key: {e}")))?;
         sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)

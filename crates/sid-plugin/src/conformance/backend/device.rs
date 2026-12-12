@@ -145,6 +145,39 @@ pub async fn test_removing_a_device_ends_its_sessions(backend: &dyn StorageBacke
     }
 }
 
+/// Removing a device revokes its key binding in the same transition: the
+/// removed device's key no longer counts as an enrolled key. Bug prevented:
+/// a live binding of a removed device kept matching sign-ins with its key.
+pub async fn test_removing_a_device_revokes_its_key(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    let device = stored_device(backend, &owner).await;
+    let binding = sid_core::models::DeviceAttestation::new_ce(
+        device.id,
+        owner.id,
+        sid_core::models::DeviceAttestationFormat::None,
+        sid_core::models::KeyStorageType::Software,
+        r#"{"kty":"OKP","crv":"Ed25519","x":"removed"}"#.into(),
+    );
+    backend
+        .import_device_attestation(&binding, test_audit())
+        .await
+        .unwrap();
+
+    backend
+        .delete_device(device.id, &super::test_session_end(), test_audit())
+        .await
+        .unwrap();
+
+    let live: Vec<_> = backend
+        .list_device_attestations_by_profile(owner.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.status != sid_core::models::AttestationStatus::Revoked)
+        .collect();
+    assert!(live.is_empty(), "{live:?}");
+}
+
 /// A session bound to a device that was removed meanwhile is refused, not
 /// committed: a sign-in racing the removal cannot leave a live session on a
 /// device the owner took away.
