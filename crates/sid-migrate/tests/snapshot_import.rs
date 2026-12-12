@@ -2170,7 +2170,14 @@ async fn applications_resources_and_access_survive_migration() {
         .create_application(&old_app, None, Some(&old), ctx())
         .await
         .unwrap();
-    source.delete_application(old_app.id, ctx()).await.unwrap();
+    source
+        .delete_application(
+            old_app.id,
+            &sid_core::models::SessionEnd::new(sid_core::models::RevocationReason::Admin, "test"),
+            ctx(),
+        )
+        .await
+        .unwrap();
 
     let web_app = app("Web");
     let mut web = client_for(&web_app);

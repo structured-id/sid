@@ -1852,9 +1852,10 @@ impl StorageBackend for SqliteBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &sid_core::models::SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.delete_application_impl(id, ctx).await
+    ) -> SidResult<Option<Vec<sid_core::models::Session>>> {
+        self.delete_application_impl(id, end, ctx).await
     }
 
     async fn create_protected_resource(

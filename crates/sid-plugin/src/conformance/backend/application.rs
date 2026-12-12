@@ -337,9 +337,10 @@ pub async fn test_project_in_use_is_not_deleted(backend: &dyn StorageBackend) {
 
     assert!(
         backend
-            .delete_application(app.id, test_audit())
+            .delete_application(app.id, &super::test_session_end(), test_audit())
             .await
             .unwrap()
+            .is_some()
     );
     let now = Timestamp::now();
     let target = ScimOutboundTarget {
@@ -645,18 +646,33 @@ pub async fn test_resource_update_and_retirement(backend: &dyn StorageBackend) {
             .unwrap()
     );
 
-    // Removing the application retires the resource and ends every access.
+    // Removing the application retires the resource, ends every access and
+    // ends the sessions issued to its client, each owing its work.
+    let holder = super::create_test_profile("app_session");
+    backend.create_profile(&holder, test_audit()).await.unwrap();
+    let mut issued = super::create_test_session(holder.id);
+    issued.client_id = Some(client.client_id.clone());
+    backend.create_session(&issued, test_audit()).await.unwrap();
+    let end = super::test_session_end();
+    let ended = backend
+        .delete_application(app.id, &end, test_audit())
+        .await
+        .unwrap()
+        .expect("the application existed");
+    assert_eq!(
+        ended.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![issued.id]
+    );
+    assert!(backend.get_session(issued.id).await.unwrap().is_none());
+    for owed in end.owed_by(&ended[0], &Default::default()) {
+        assert!(backend.get_work(owed.id).await.unwrap().is_some());
+    }
     assert!(
         backend
-            .delete_application(app.id, test_audit())
+            .delete_application(app.id, &end, test_audit())
             .await
             .unwrap()
-    );
-    assert!(
-        !backend
-            .delete_application(app.id, test_audit())
-            .await
-            .unwrap()
+            .is_none()
     );
     assert!(backend.get_application(app.id).await.unwrap().is_none());
     assert!(
@@ -853,7 +869,7 @@ pub async fn test_resource_access(backend: &dyn StorageBackend) {
         .await
         .unwrap();
     backend
-        .delete_application(retiring.id, test_audit())
+        .delete_application(retiring.id, &super::test_session_end(), test_audit())
         .await
         .unwrap();
     let late = client_of(&application(project, "Late"));
@@ -994,7 +1010,7 @@ pub async fn test_resource_listing_and_import(backend: &dyn StorageBackend) {
         .await
         .unwrap();
     backend
-        .delete_application(gone_app.id, test_audit())
+        .delete_application(gone_app.id, &super::test_session_end(), test_audit())
         .await
         .unwrap();
 

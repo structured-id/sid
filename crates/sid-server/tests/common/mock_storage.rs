@@ -4398,19 +4398,36 @@ impl StorageBackend for MockStorage {
         Ok(true)
     }
 
-    async fn delete_application(&self, id: ApplicationId, ctx: MutationContext) -> SidResult<bool> {
+    async fn delete_application(
+        &self,
+        id: ApplicationId,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<Vec<Session>>> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.applications.contains_key(&id) {
-            return Ok(false);
+            return Ok(None);
         }
-        inner.owe(&ctx)?;
-        inner.applications.remove(&id);
         let removed: Vec<String> = inner
             .oauth2_clients
             .values()
             .filter(|c| c.application_id == id)
             .map(|c| c.client_id.clone())
             .collect();
+        let issued = |s: &Session| s.client_id.as_ref().is_some_and(|c| removed.contains(c));
+        let ended: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| issued(s))
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &ended {
+            ctx.work.extend(end.owed_by(session, &retries));
+        }
+        inner.owe(&ctx)?;
+        inner.sessions.retain(|_, s| !issued(s));
+        inner.applications.remove(&id);
         for client_id in &removed {
             inner.oauth2_clients.remove(client_id);
         }
@@ -4441,7 +4458,7 @@ impl StorageBackend for MockStorage {
                 client.revision += 1;
             }
         }
-        Ok(true)
+        Ok(Some(ended))
     }
 
     async fn create_protected_resource(

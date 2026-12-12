@@ -876,15 +876,18 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Remove application `id` in one transaction: its client role and every
-    /// access that client held are deleted, its resource role is retired
-    /// (its indicator stays reserved) and every access to it is deleted.
-    /// False when there was no such application.
+    /// Remove application `id` in one transaction: every session issued to
+    /// its client ends with what it owes under `end`, its client role and
+    /// every access that client held are deleted, its resource role is
+    /// retired (its indicator stays reserved) and every access to it is
+    /// deleted. Returns the ended sessions; `None`, changing nothing, when
+    /// there was no such application.
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> Result<bool>;
+    ) -> Result<Option<Vec<Session>>>;
 
     // === PROTECTED RESOURCES ===
 

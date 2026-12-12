@@ -1443,8 +1443,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn delete_application(
         &self,
         _: sid_core::models::ApplicationId,
+        _: &sid_core::models::SessionEnd,
         _: MutationContext,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<Session>>> {
         unimplemented!()
     }
     async fn create_protected_resource(

@@ -1155,10 +1155,16 @@ impl Projects {
             .execute(&*self.storage, || async {
                 let ctx = admin_ctx(caller, "application.delete", id.to_string())
                     .with_operation(command.completion(().encode_to_vec()));
-                if !self.storage.delete_application(id, ctx).await? {
+                // Its sessions end with it: each owes its client's logout and
+                // the revocation that stops its tokens in every process.
+                let end = sid_core::models::SessionEnd::new(
+                    sid_core::models::RevocationReason::Admin,
+                    &caller.profile_id.to_string(),
+                );
+                let Some(ended) = self.storage.delete_application(id, &end, ctx).await? else {
                     return Err(ProjectError::ApplicationNotFound(id).into());
-                }
-                info!("Deleted application {}", id);
+                };
+                info!("Deleted application {} ending {} sessions", id, ended.len());
                 Ok(())
             })
             .await

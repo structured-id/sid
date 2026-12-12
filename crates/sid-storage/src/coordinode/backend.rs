@@ -1162,9 +1162,10 @@ impl StorageBackend for CoordinodeBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> Result<bool> {
-        CoordinodeBackend::delete_application(self, id, ctx).await
+    ) -> Result<Option<Vec<Session>>> {
+        CoordinodeBackend::delete_application(self, id, end, ctx).await
     }
 
     async fn create_protected_resource(

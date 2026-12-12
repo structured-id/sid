@@ -370,9 +370,17 @@ mod harness {
                 .expect("an active resource with its application");
             assert!(
                 self.0
-                    .delete_application(app_id, test_audit())
+                    .delete_application(
+                        app_id,
+                        &sid_core::models::SessionEnd::new(
+                            sid_core::models::RevocationReason::Admin,
+                            "test",
+                        ),
+                        test_audit(),
+                    )
                     .await
                     .unwrap()
+                    .is_some()
             );
         }
     }

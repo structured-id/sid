@@ -206,9 +206,26 @@ impl PostgresBackend {
     pub(super) async fn delete_application_impl(
         &self,
         id: ApplicationId,
-        ctx: MutationContext,
-    ) -> SidResult<bool> {
+        end: &sid_core::models::SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<Vec<sid_core::models::Session>>> {
         let mut tx = self.begin().await?;
+        // The sessions issued to its client end first, while the client's
+        // logout settings are still there to read for what each owes.
+        let sessions: Vec<sid_core::models::Session> =
+            sqlx::query_as::<_, crate::pg_row::SessionRow>(
+                "DELETE FROM sessions WHERE client_id IN
+                   (SELECT client_id FROM oauth2_clients WHERE application_id = $1)
+                 RETURNING *",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(failed("end the application's sessions"))?
+            .into_iter()
+            .map(|row| row.into_domain())
+            .collect::<SidResult<_>>()?;
+        super::session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
         // The client role goes; its access rows go with it.
         sqlx::query("DELETE FROM oauth2_clients WHERE application_id = $1")
             .bind(id)
@@ -249,11 +266,11 @@ impl PostgresBackend {
             .map_err(failed("delete application"))?
             .rows_affected();
         if deleted != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         Self::audit_in_tx(&mut tx, &format!("application:{id}"), ctx).await?;
         Self::commit(tx).await?;
-        Ok(true)
+        Ok(Some(sessions))
     }
 
     pub(super) async fn delete_oauth2_client_impl(

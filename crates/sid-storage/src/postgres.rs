@@ -4510,9 +4510,10 @@ impl StorageBackend for PostgresBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.delete_application_impl(id, ctx).await
+    ) -> SidResult<Option<Vec<Session>>> {
+        self.delete_application_impl(id, end, ctx).await
     }
 
     // === PROTECTED RESOURCES ===
