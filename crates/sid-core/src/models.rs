@@ -281,8 +281,8 @@ pub use reported_session::{
     ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, StoredReport,
 };
 pub use revocation::{
-    CascadeEntry, CascadeTier, ProfileRevocation, RevocationId, RevocationMode, RevocationReason,
-    RevocationRequest, RevocationTarget,
+    CascadeEntry, CascadeTier, ProfileRevocation, RevocationCounts, RevocationId, RevocationMode,
+    RevocationReason, RevocationRequest, RevocationTarget,
 };
 pub use scim_outbound::{
     AttributeMapping, AttributeMappingEntry, GroupMappingEntry, GroupPushConfig, MappingSource,
@@ -297,8 +297,9 @@ pub use security_policy::{
 };
 pub use service_binding::{BindingId, BindingScope, EmptyBindingScope, ServiceBinding};
 pub use session::{
-    AuthLevel, BrowserCsrfToken, BrowserRotation, BrowserSecretHash, GrantAuthentication,
-    IssuedSubject, Session, SessionAuthentication, SessionDecayLevel, SessionId,
+    AuthLevel, BrowserCsrfToken, BrowserRotation, BrowserSecretHash, ExternalSignIn,
+    GrantAuthentication, IssuedSubject, Session, SessionAuthentication, SessionDecayLevel,
+    SessionFilter, SessionId, SessionInterval,
 };
 pub use session_end::{
     SESSION_REVOCATION_ATTEMPTS, SESSION_REVOCATION_KIND, SESSION_REVOCATION_WINDOW, SessionEnd,

@@ -452,6 +452,20 @@ async fn test_relay_refuses_what_is_not_an_identity_fact() {
     }
 }
 
+/// The fact a profile revocation owes is relayed as an identity fact: its
+/// relay plans the fan-out instead of failing. Bug prevented: an
+/// unregistered type, failed by the relay, so no revocation ever reached
+/// the event history or its receivers.
+#[tokio::test]
+async fn test_a_revocation_fact_is_relayed() {
+    let store = Arc::new(RecordingStore::default());
+    let event = Event::new("src", event_types::REVOCATION_EXECUTED);
+    let outcome = relay(store.clone()).handle(&claimed(event.relay())).await;
+    assert!(!matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
+    let plan = plan_of(&store, &event);
+    assert!(store.ids().contains(&plan.id));
+}
+
 /// A platform producer's relay plans platform facts to its required
 /// receivers and refuses identity facts, as the identity relay refuses
 /// platform ones: each family's facts travel only on their own bus.

@@ -18,8 +18,9 @@ fn storage(what: &'static str) -> impl Fn(sqlx::Error) -> SidError {
     move |e| SidError::Storage(format!("{what}: {e}"))
 }
 
-/// `query` with the approval's authentication bound to its six columns
-/// (`authorizing_session_id` through `elevation_until`), all null without one.
+/// `query` with the approval's authentication bound to its seven columns
+/// (`authorizing_session_id` through `external_sign_in`), all null without
+/// one.
 fn bind_approval<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     authentication: Option<&GrantAuthentication>,
@@ -39,6 +40,11 @@ fn bind_approval<'q>(
                 .and_then(|a| a.elevation)
                 .map(|e| e.until.pg()),
         )
+        .bind(
+            authentication
+                .and_then(|a| a.external_sign_in)
+                .map(|e| e.as_str()),
+        )
 }
 
 impl PostgresBackend {
@@ -53,9 +59,9 @@ impl PostgresBackend {
                 scope, project_id, expires_at, interval_secs, status,
                 authorized_by, authorized_at, last_polled_at, created_at, redeemed_session_id,
                 resource_id, authorizing_session_id, authenticated_at, amr, assurance_level,
-                elevation_level, elevation_until)
+                elevation_level, elevation_until, external_sign_in)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21)",
+                $18, $19, $20, $21, $22)",
         )
         .bind(code.id.0)
         .bind(&code.client_id)
@@ -99,7 +105,8 @@ impl PostgresBackend {
             "UPDATE device_authorization_codes SET status = $2, authorized_by = $3,
                 authorized_at = CASE WHEN $3::UUID IS NULL THEN NULL ELSE NOW() END,
                 authorizing_session_id = $4, authenticated_at = $5, amr = $6,
-                assurance_level = $7, elevation_level = $8, elevation_until = $9
+                assurance_level = $7, elevation_level = $8, elevation_until = $9,
+                external_sign_in = $10
              WHERE id = $1 AND status = 'pending' AND expires_at > NOW()",
         )
         .bind(id.0)

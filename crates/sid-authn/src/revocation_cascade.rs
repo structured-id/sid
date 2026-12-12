@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use sid_core::Result as SidResult;
 use sid_core::models::{
-    AuditEntry, CascadeTier, MutationContext, PatId, ProfileId, ProfileStatus, RevocationReason,
-    RevocationRequest, RevocationTarget, SessionEnd, SessionId,
+    AuditEntry, CascadeTier, MutationContext, OperationCompletion, PatId, ProfileId, ProfileStatus,
+    RevocationReason, RevocationRequest, RevocationTarget, SessionEnd, SessionId,
 };
 use sid_plugin::StorageBackend;
 use sid_plugin::cache::CacheError;
@@ -61,21 +61,29 @@ impl RevocationCascadeService {
         }
     }
 
-    /// Revoke a profile: move an account in use to `status`, which refuses
-    /// every sign-in (a closing, closed or held one keeps its own state), and
+    /// Revoke a profile: move it to `status`, which refuses every sign-in,
+    /// where its lifecycle allows (a closing, closed or held one keeps its
+    /// own state), and
     /// end what it holds (its sessions with the back-channel logout each
     /// owes, its PATs, credentials and consents) in one storage transition,
     /// then stop the ended sessions' access tokens in every process. The
     /// revoked records are kept by status. A concurrent change of the profile
-    /// is read again and the revocation applied over it.
+    /// is read again and the revocation applied over it. The commit owes the
+    /// revocation's `sid.revocation.executed.v1` event and writes `audit`,
+    /// the initiator's entry under the authority it acted on, naming the
+    /// same revocation; a keyed command's `completion` records what it
+    /// ended, so its retry answers the same and revokes nothing again.
     pub async fn revoke_profile(
         &self,
         profile_id: ProfileId,
         status: ProfileStatus,
         reason: RevocationReason,
-        initiated_by: &str,
+        audit: AuditEntry,
+        completion: Option<OperationCompletion>,
     ) -> SidResult<RevocationRequest> {
         debug_assert!(!status.can_authenticate(), "a revocation ends sign-in");
+        let initiated_by = audit.actor_id.clone();
+        let initiated_by = initiated_by.as_str();
         let mut req = RevocationRequest::new(
             RevocationTarget::Profile,
             profile_id.to_string(),
@@ -90,21 +98,23 @@ impl RevocationCascadeService {
                 .get_profile(profile_id)
                 .await?
                 .ok_or_else(|| sid_core::Error::NotFound(format!("profile {profile_id}")))?;
-            // Only an account in use moves to `status`. One already refusing
-            // sign-in keeps its state: a closing or closed account stays on
-            // its way to erasure, and none becomes reactivatable by this.
-            if profile.status.is_in_use() {
-                profile.status = status;
+            // The profile moves to `status` where its lifecycle allows it (in
+            // use, suspended, or with a pending closure). A closed account
+            // keeps its state on its way to erasure, and a held one keeps its
+            // hold (`transition_to` refuses both), so revoking access neither
+            // reactivates an account nor lifts a litigation freeze; the
+            // cascade below ends its access either way.
+            if let Ok(next) = profile.status.transition_to(status) {
+                profile.status = next;
             }
             profile.updated_at = jiff::Timestamp::now();
+            let mut ctx = MutationContext::from(audit.clone());
+            if let Some(completion) = &completion {
+                ctx = ctx.with_operation(completion.clone());
+            }
             revoked = self
                 .storage
-                .revoke_profile(
-                    &profile,
-                    &end,
-                    initiated_by,
-                    AuditEntry::system("profile.revoke", profile_id.to_string()).into(),
-                )
+                .revoke_profile(&profile, &end, initiated_by, ctx)
                 .await?;
             if revoked.is_some() {
                 break;
@@ -343,6 +353,79 @@ impl RevocationCascadeService {
 
         req.complete();
         Ok(req)
+    }
+
+    /// Remove device `device_id` and end every session bound to it, recorded
+    /// under `ctx`: each owes its back-channel logout and its access tokens
+    /// stop in every process. Returns how many sessions ended.
+    pub async fn remove_device(
+        &self,
+        device_id: sid_core::models::DeviceId,
+        reason: RevocationReason,
+        initiated_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<usize> {
+        let ended = self
+            .storage
+            .delete_device(device_id, &SessionEnd::new(reason, initiated_by), ctx)
+            .await?;
+        self.stop_sessions(&ended).await?;
+        info!(device_id = %device_id, ended = ended.len(), "Device sessions revoked");
+        Ok(ended.len())
+    }
+
+    /// End every session issued to OAuth client `client_id` (an application's
+    /// revocation), recorded under `ctx`: each owes its back-channel logout
+    /// and its access tokens stop in every process. Returns how many ended.
+    pub async fn revoke_client_sessions(
+        &self,
+        client_id: &str,
+        reason: RevocationReason,
+        initiated_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<usize> {
+        let ended = self
+            .storage
+            .delete_sessions_by_client(client_id, &SessionEnd::new(reason, initiated_by), ctx)
+            .await?;
+        self.stop_sessions(&ended).await?;
+        info!(client_id, ended = ended.len(), "Client sessions revoked");
+        Ok(ended.len())
+    }
+
+    /// End every session of the installation, recorded under `ctx`: each owes
+    /// its back-channel logout and its access tokens stop in every process.
+    /// Returns how many ended.
+    pub async fn revoke_all_sessions(
+        &self,
+        reason: RevocationReason,
+        initiated_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<usize> {
+        let ended = self
+            .storage
+            .delete_all_sessions(&SessionEnd::new(reason, initiated_by), ctx)
+            .await?;
+        self.stop_sessions(&ended).await?;
+        info!(ended = ended.len(), "Every session revoked");
+        Ok(ended.len())
+    }
+
+    /// Stop the access tokens of `ended` sessions in every process. Every
+    /// session is tried; a failure is reported after the rest, as a retry of
+    /// the idempotent revocation delivers it.
+    async fn stop_sessions(&self, ended: &[sid_core::models::Session]) -> SidResult<()> {
+        let mut unpropagated = None;
+        for session in ended {
+            if let Err(e) = self
+                .revocation_cache
+                .revoke_session(session.id.to_string())
+                .await
+            {
+                unpropagated.get_or_insert(e);
+            }
+        }
+        propagated(unpropagated)
     }
 
     /// Revoke a single PAT. Leaf node — no cascade.

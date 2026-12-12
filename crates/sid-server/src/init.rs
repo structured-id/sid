@@ -101,9 +101,9 @@ pub struct CeComponents {
     /// any installation holds them.
     pub(crate) _shared: SharedParts,
     pub storage: Arc<dyn StorageBackend>,
-    /// Tells the host's platform who holds the installation's Work; none in
-    /// a host with no platform.
-    pub(crate) work_holder: Option<Arc<dyn sid::work_holder::WorkHolderReporter>>,
+    /// The handlers of the work the host makes the installation owe, run
+    /// by its engine with its own.
+    pub(crate) work_handlers: Vec<Arc<dyn sid_authn::work_runner::WorkHandler>>,
     /// The installation's own bearer-token signer; none in a host whose
     /// sign-ins end in browser sessions only.
     pub jwt: Option<Arc<JwtService>>,
@@ -602,8 +602,8 @@ pub struct CeHost {
     /// live in, scoped to it by the host; none opens the shared cache the
     /// process environment names.
     pub cache: Option<Arc<dyn CacheBackend>>,
-    /// Parts every installation of the process shares; none builds them for
-    /// this installation alone.
+    /// Address intelligence, GeoIP and metrics the application already
+    /// runs; none builds them for this installation.
     pub shared: Option<SharedParts>,
     /// Whether the installation issues bearer tokens of its own.
     pub own_tokens: OwnTokens,
@@ -616,10 +616,13 @@ pub struct CeHost {
     /// the host for each page origin (a hosted site's routing owner); none
     /// admits it on the installation's own sign-in page only.
     pub local_sign_in: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
-    /// Tells the host's platform who holds the installation's administrative
-    /// Work (a hosted organization's site, whose platform reconciles the
-    /// holder's association); none owes that report to nobody.
-    pub work_holder: Option<Arc<dyn sid::work_holder::WorkHolderReporter>>,
+    /// What the creation of the installation's administrative Work also
+    /// owes for its holder, committed with it; none owes nothing beyond the
+    /// installation.
+    pub installation_work: Option<Arc<dyn sid::admin::InstallationWorkObligations>>,
+    /// The handlers of the work the host makes the installation owe, run by
+    /// the installation's engine with its own.
+    pub work_handlers: Vec<Arc<dyn sid_authn::work_runner::WorkHandler>>,
 }
 
 /// Whether an installation issues bearer tokens of its own.
@@ -664,10 +667,11 @@ impl HostStore {
     }
 }
 
-/// What every installation a process composes shares: the public address
-/// intelligence feeds, refreshed once by the process, the GeoIP chain and the
-/// metrics. An installation's own address data (its learned reputation, its
-/// allowlist) stays its own.
+/// The public address intelligence feeds, refreshed in the background, the
+/// GeoIP chain and the metrics: built for the installation when the
+/// application supplies none, or supplied by an application that already
+/// runs them and decides itself what it reuses them for. The installation's
+/// own address data (its learned reputation, its allowlist) stays its own.
 #[derive(Clone)]
 pub struct SharedParts {
     pub ip_feeds: Vec<Arc<dyn IpIntelligenceProvider>>,
@@ -1517,13 +1521,16 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         .with_sod_warnings(sod_warnings),
     );
 
-    let admin_svc = Arc::new(AdminServiceImpl::new(
-        storage.clone(),
-        tokens.clone(),
-        revocation_cache.clone(),
-        cascade_service.clone(),
-        auth_svc.clone(),
-    ));
+    let admin_svc = Arc::new(
+        AdminServiceImpl::new(
+            storage.clone(),
+            tokens.clone(),
+            revocation_cache.clone(),
+            cascade_service.clone(),
+            auth_svc.clone(),
+        )
+        .with_installation_work(host.installation_work),
+    );
     let branding_svc = Arc::new(crate::grpc::branding_service::BrandingServiceImpl::new(
         storage.clone(),
         tokens.clone(),
@@ -1657,7 +1664,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         _tasks: tasks,
         _shared: shared,
         storage,
-        work_holder: host.work_holder,
+        work_handlers: host.work_handlers,
         jwt,
         tokens,
         oauth2,
@@ -1845,7 +1852,7 @@ pub fn engine(
     also_required: &[sid_core::models::RequiredReceiver],
 ) -> anyhow::Result<sid::Engine> {
     let sid::work::CeWork {
-        handlers,
+        mut handlers,
         maintenance,
     } = sid::work::CeWork::assemble(sid::work::CeWorkParts {
         storage: c.storage.clone(),
@@ -1875,11 +1882,11 @@ pub fn engine(
             )),
             build_platform_admissions()?,
         ))),
-        work_holder: c.work_holder.clone(),
         audit_storage: c.audit_storage,
         migration_deadline_days: c.migration_deadline_days,
         source: "sid-server".into(),
     })?;
+    handlers.extend(c.work_handlers.iter().cloned());
     sid::Engine::new(sid::EngineParts {
         storage: c.storage.clone(),
         worker: format!("sid-server-{}-{}", std::process::id(), uuid::Uuid::now_v7()),

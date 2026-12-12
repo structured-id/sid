@@ -221,6 +221,15 @@ impl LoginMethod {
             Self::Upstream => Vec::new(),
         }
     }
+
+    /// Who signed the user in when SID did not: an upstream provider for
+    /// [`Self::Upstream`], nobody for a method SID verified itself.
+    pub fn external_sign_in(self) -> Option<sid_core::models::ExternalSignIn> {
+        match self {
+            Self::Upstream => Some(sid_core::models::ExternalSignIn::Upstream),
+            Self::Password | Self::Passkey { .. } => None,
+        }
+    }
 }
 
 /// A completed first-factor sign-in: its credential, and when it is a
@@ -1028,7 +1037,8 @@ impl SignIn {
                     method.auth_level(self.policy.auth.passkey_satisfies_mfa),
                     method.amr(),
                 );
-                session.device_id = device_id;
+                session.user_agent_fingerprint = device_id;
+                session.external_sign_in = method.external_sign_in();
                 // Kept for as long as the context lives; a completion that
                 // finds none completes nothing.
                 let kept = self.first_factor_proofs.keep(&session, proved_by).await?;
@@ -1073,9 +1083,10 @@ impl SignIn {
         policy: Option<ActorFence>,
     ) -> Result<SignedIn, SignInError> {
         let mut session = self.new_session(profile.id, client_ip);
-        session.device_id = device_id;
+        session.user_agent_fingerprint = device_id;
         session.assurance_level = method.auth_level(self.policy.auth.passkey_satisfies_mfa);
         session.amr = method.amr();
+        session.external_sign_in = method.external_sign_in();
         self.sign_in(
             profile,
             session,
@@ -1565,11 +1576,16 @@ impl SignIn {
                 "profile_id": profile.id.to_string(),
                 "session_id": session.id.to_string(),
             }));
-        let mut ctx = MutationContext::from(AuditEntry::user(
-            profile.id.to_string(),
-            "session.create",
-            session.id.to_string(),
-        ))
+        // The record names the client address the session was signed in
+        // from, as the session stores it.
+        let mut ctx = MutationContext::from(
+            AuditEntry::user(
+                profile.id.to_string(),
+                "session.create",
+                session.id.to_string(),
+            )
+            .with_ip(session.ip_address),
+        )
         .with_work(created.relay())
         .for_purpose(sid_core::models::MutationPurpose::SignIn);
         if let Some(fence) = policy {

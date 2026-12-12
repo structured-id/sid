@@ -66,11 +66,13 @@ fn approval_col(row: &sqlx::sqlite::SqliteRow) -> SidResult<Option<GrantAuthenti
             &col::<String>(row, "assurance_level")?,
         )?,
         elevation: super::session::elevation_col(row)?,
+        external_sign_in: super::session::external_sign_in_col(row)?,
     }))
 }
 
-/// `query` with the approval's authentication bound to its six columns
-/// (`authorizing_session_id` through `elevation_until`), all null without one.
+/// `query` with the approval's authentication bound to its seven columns
+/// (`authorizing_session_id` through `external_sign_in`), all null without
+/// one.
 fn bind_approval<'q>(
     query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     authentication: Option<&GrantAuthentication>,
@@ -89,6 +91,11 @@ fn bind_approval<'q>(
             authentication
                 .and_then(|a| a.elevation)
                 .map(|e| fmt_dt(&e.until)),
+        )
+        .bind(
+            authentication
+                .and_then(|a| a.external_sign_in)
+                .map(|e| e.as_str()),
         )
 }
 
@@ -240,15 +247,46 @@ impl SqliteBackend {
     pub(crate) async fn delete_device_impl(
         &self,
         id: DeviceId,
-        audit: MutationContext,
-    ) -> SidResult<()> {
+        end: &sid_core::models::SessionEnd,
+        mut audit: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
         let mut tx = self.begin_write().await?;
+        // The sessions bound to the device end with it, and the sessions they
+        // authenticated with them. The write transaction serializes with a
+        // sign-in binding a session to the device.
+        let sessions = sqlx::query(
+            "DELETE FROM sessions
+             WHERE device_id = ?1
+                OR authenticated_by IN (SELECT id FROM sessions WHERE device_id = ?1)
+             RETURNING *",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("end the device's sessions: {e}")))?
+        .iter()
+        .map(super::session::row_to_session)
+        .collect::<SidResult<Vec<_>>>()?;
+        super::session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
+        // The device's key is revoked with it: it no longer counts as an
+        // enrolled key, and the binding stays as its record.
+        let now = super::fmt_dt(&jiff::Timestamp::now());
+        sqlx::query(
+            "UPDATE device_attestations SET status = 'revoked', revoked_at = ?1, updated_at = ?1
+             WHERE device_id = ?2 AND status != 'revoked'",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("revoke the device's key: {e}")))?;
         sqlx::query("DELETE FROM devices WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Self::commit_mutation(tx, &format!("device:{id}"), audit).await
+        Self::commit_mutation(tx, &format!("device:{id}"), audit).await?;
+        Ok(sessions)
     }
 
     pub(crate) async fn get_device_by_fingerprint_impl(
@@ -279,8 +317,8 @@ impl SqliteBackend {
                 scope, status, authorized_by, project_id, interval_secs, created_at, expires_at,
                 authorized_at, last_polled_at, redeemed_session_id, resource_id,
                 authorizing_session_id, authenticated_at, amr, assurance_level, elevation_level,
-                elevation_until)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                elevation_until, external_sign_in)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(code.id.0)
         .bind(&code.client_id)
@@ -365,7 +403,7 @@ impl SqliteBackend {
         let update = sqlx::query(
             "UPDATE device_authorization_codes SET status = ?, authorized_by = ?, authorized_at = ?,
                 authorizing_session_id = ?, authenticated_at = ?, amr = ?, assurance_level = ?,
-                elevation_level = ?, elevation_until = ?
+                elevation_level = ?, elevation_until = ?, external_sign_in = ?
              WHERE id = ? AND status = 'pending' AND expires_at > ?",
         )
         .bind(status)

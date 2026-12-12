@@ -327,7 +327,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     id                BLOB PRIMARY KEY CHECK (length(id) = 16),
     profile_id        BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     client_id         TEXT,
-    device_id         BLOB CHECK (length(device_id) = 16),
+    -- Fingerprint of the User-Agent the session signed in with.
+    user_agent_fingerprint BLOB CHECK (length(user_agent_fingerprint) = 16),
+    -- The registered device whose enrolled key signed the session in; a
+    -- removed device cannot be referenced.
+    device_id         BLOB CHECK (length(device_id) = 16) REFERENCES devices(id),
     ip_address        BLOB CHECK (length(ip_address) IN (4, 16)),
     user_agent        TEXT,
     scopes            TEXT NOT NULL DEFAULT '',
@@ -355,6 +359,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- recorded when they were issued; the logout it owes names the same.
     issuer_id         BLOB CHECK (length(issuer_id) = 16) REFERENCES oidc_issuers(id),
     issued_sub        BLOB CHECK (length(issued_sub) = 16),
+    -- Another identity provider that signed the user in, if one did.
+    external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
     CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
@@ -365,6 +371,25 @@ CREATE INDEX IF NOT EXISTS idx_sessions_profile_id ON sessions(profile_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(client_id) WHERE client_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sessions_authenticated_by ON sessions(authenticated_by) WHERE authenticated_by IS NOT NULL;
+
+-- When an ended session was active: what the day's peak of concurrent
+-- sessions is counted from once its row is gone. No identity, secret or
+-- address; written by the trigger below on every session deletion and kept
+-- two days. Times are in the stored format (microseconds, UTC).
+CREATE TABLE IF NOT EXISTS session_intervals (
+    started_at TEXT NOT NULL,
+    ended_at   TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_intervals_ended_at ON session_intervals(ended_at);
+
+CREATE TRIGGER IF NOT EXISTS sessions_record_interval AFTER DELETE ON sessions
+WHEN min(OLD.expires_at, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
+     > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-2 days')
+BEGIN
+    INSERT INTO session_intervals (started_at, ended_at)
+    VALUES (OLD.created_at, min(OLD.expires_at, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')));
+END;
 
 -- A site's reports of its local application sessions under a session the
 -- issuer gave it. No reference to sessions: a report outlives its session's
@@ -726,6 +751,7 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     elevation_until TEXT,
     -- The holder's proof made for this code's sign-in, if one was.
     presentation    BLOB,
+    external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
 ) STRICT;
@@ -1399,8 +1425,10 @@ CREATE TABLE IF NOT EXISTS device_authorization_codes (
     assurance_level   TEXT CHECK (assurance_level IN ('basic', 'standard')),
     elevation_level   TEXT,
     elevation_until   TEXT,
+    external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((authorizing_session_id IS NULL AND authenticated_at IS NULL AND amr IS NULL
-            AND assurance_level IS NULL AND elevation_level IS NULL)
+            AND assurance_level IS NULL AND elevation_level IS NULL
+            AND external_sign_in IS NULL)
         OR (authorizing_session_id IS NOT NULL AND authenticated_at IS NOT NULL
             AND amr IS NOT NULL AND assurance_level IS NOT NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
@@ -1889,6 +1917,8 @@ CREATE TABLE IF NOT EXISTS device_attestations (
     key_storage             TEXT NOT NULL,
     status                  TEXT NOT NULL,
     public_jwk              TEXT NOT NULL,
+    -- The RFC 7638 thumbprint of public_jwk, derived when the key is bound.
+    key_thumbprint          TEXT NOT NULL,
     attestation_object      BLOB,
     attestation_certificate BLOB,
     aaguid                  TEXT,
@@ -1899,6 +1929,9 @@ CREATE TABLE IF NOT EXISTS device_attestations (
 
 CREATE INDEX IF NOT EXISTS idx_device_attestations_profile_id
     ON device_attestations (profile_id);
+
+CREATE INDEX IF NOT EXISTS idx_device_attestations_live_key
+    ON device_attestations (profile_id, key_thumbprint) WHERE status != 'revoked';
 
 CREATE TABLE IF NOT EXISTS anomaly_events (
     id          BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -1945,8 +1978,12 @@ CREATE TABLE IF NOT EXISTS profile_locations (
     PRIMARY KEY (profile_id, country)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_sessions_device_lookup
-    ON sessions (profile_id, device_id, created_at DESC) WHERE device_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_fingerprint_lookup
+    ON sessions (profile_id, user_agent_fingerprint, created_at DESC)
+    WHERE user_agent_fingerprint IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sessions_device_id
+    ON sessions (device_id) WHERE device_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS password_reset_sessions (
     id              BLOB PRIMARY KEY CHECK (length(id) = 16),

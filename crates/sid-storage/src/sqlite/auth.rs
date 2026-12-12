@@ -64,6 +64,7 @@ pub(super) fn row_to_auth_code(row: &sqlx::sqlite::SqliteRow) -> SidResult<Autho
                 &col::<String>(row, "assurance_level")?,
             )?,
             elevation: super::session::elevation_col(row)?,
+            external_sign_in: super::session::external_sign_in_col(row)?,
         },
         expires_at: dt_col(row, "expires_at")?,
         created_at: dt_col(row, "created_at")?,
@@ -130,8 +131,8 @@ pub(super) async fn insert_auth_code(
     sqlx::query(
         "INSERT INTO authorization_codes (code_hash, profile_id, client_id, redirect_uri, scopes, code_challenge, nonce, expires_at, created_at, used, resource_id,
             authenticated_at, amr, assurance_level, elevation_level, elevation_until, authorizing_session_id, session_id,
-            presentation)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            presentation, external_sign_in)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&code.code_hash).bind(code.profile_id)
     .bind(&code.client_id)
@@ -151,6 +152,7 @@ pub(super) async fn insert_auth_code(
     .bind(code.authentication.session)
     .bind(code.session_id)
     .bind(&code.presentation)
+    .bind(code.authentication.external_sign_in.map(|e| e.as_str()))
     .execute(&mut **tx)
     .await
     .map_err(|e| match &e {

@@ -723,6 +723,63 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<Vec<Session>>;
 
+    /// The sessions still valid at `now` that `filter` selects, across every
+    /// profile, newest first.
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<Session>>;
+
+    /// When the installation's sessions were active within `[since, now]`:
+    /// each stored session as its start and the earlier of its expiry and
+    /// `now`, and each deleted session as the interval kept when its row
+    /// went. Only intervals that overlap the window are read.
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>>;
+
+    /// Every kept interval of an ended session, for the installation's
+    /// snapshot.
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>>;
+
+    /// Replace the kept intervals with `intervals` in one transaction: a
+    /// snapshot's import. Intervals carry no identity, so a retried import
+    /// replaces rather than adds and counts each once.
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> Result<()>;
+
+    /// Forget the kept intervals of sessions that ended before `before`:
+    /// they no longer count for any day's peak. Returns how many went.
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<u64>;
+
+    /// Delete every session issued to OAuth client `client_id` and return
+    /// them, with what each owes under `end` committed in the same
+    /// transaction, as [`Self::delete_sessions_by_profile`] does.
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>>;
+
+    /// Delete every session of the installation and return them, with what
+    /// each owes under `end` committed in the same transaction.
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>>;
+
     /// Revoke a profile in one transition: write `profile` (carrying the
     /// status the revocation sets) over the stored row while it is still at
     /// `profile.revision`, end every session of it with what each owes under
@@ -850,15 +907,18 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Remove application `id` in one transaction: its client role and every
-    /// access that client held are deleted, its resource role is retired
-    /// (its indicator stays reserved) and every access to it is deleted.
-    /// False when there was no such application.
+    /// Remove application `id` in one transaction: every session issued to
+    /// its client ends with what it owes under `end`, its client role and
+    /// every access that client held are deleted, its resource role is
+    /// retired (its indicator stays reserved) and every access to it is
+    /// deleted. Returns the ended sessions; `None`, changing nothing, when
+    /// there was no such application.
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> Result<bool>;
+    ) -> Result<Option<Vec<Session>>>;
 
     // === PROTECTED RESOURCES ===
 
@@ -1628,8 +1688,15 @@ pub trait StorageBackend:
     /// List all devices for a profile.
     async fn list_devices_by_profile(&self, profile_id: ProfileId) -> Result<Vec<Device>>;
 
-    /// Delete a device by ID.
-    async fn delete_device(&self, id: DeviceId, ctx: MutationContext) -> Result<()>;
+    /// Remove device `id` and end every session bound to it in the same
+    /// transaction, each with what it owes under `end`; returns the ended
+    /// sessions. A missing device changes nothing.
+    async fn delete_device(
+        &self,
+        id: DeviceId,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>>;
 
     /// Get a device by fingerprint hash (for recognition).
     async fn get_device_by_fingerprint(
@@ -1656,12 +1723,15 @@ pub trait StorageBackend:
     ) -> Result<()>;
 
     /// Restore the key binding `attestation` as the snapshot holds it, live
-    /// or revoked, onto its device, which must exist and be its Profile's.
-    /// Returns `false`, writing nothing, when exactly this binding is already
-    /// stored; another binding of the device is a `Conflict`, never replaced.
+    /// or revoked, onto its device, which must exist and be its Profile's;
+    /// `key_thumbprint` is the RFC 7638 thumbprint the caller derived from
+    /// its key. Returns `false`, writing nothing, when exactly this binding
+    /// is already stored; another binding of the device is a `Conflict`,
+    /// never replaced.
     async fn import_device_attestation(
         &self,
         attestation: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> Result<bool>;
 

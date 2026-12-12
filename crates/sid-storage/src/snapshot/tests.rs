@@ -73,6 +73,46 @@ fn test_a_snapshot_before_issued_subjects_is_refused_by_its_version() {
     assert!(matches!(refused, SnapshotError::Format(18)), "{refused}");
 }
 
+// A snapshot of the format before sessions told a browser's fingerprint from
+// a registered device (26, which already clears cancelled closures) is
+// refused by its version: its sessions carry the fingerprint under
+// `device_id`, and read as this format's they would lose it, changing which
+// sign-ins count as from a new device.
+#[test]
+fn test_a_snapshot_before_session_devices_is_refused_by_its_version() {
+    let mut snapshot = Snapshot::new("sqlite");
+    snapshot.sessions.push(Session::new(
+        sid_core::models::ProfileId::generate(),
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    ));
+    let mut earlier = serde_json::to_value(&snapshot).unwrap();
+    earlier["metadata"]["version"] = serde_json::json!(26);
+    let session = earlier["sessions"][0].as_object_mut().unwrap();
+    session.remove("user_agent_fingerprint");
+    session.remove("device");
+    session.insert(
+        "device_id".into(),
+        serde_json::json!(uuid::Uuid::new_v4().to_string()),
+    );
+    let refused = Snapshot::parse(earlier.to_string().as_bytes()).unwrap_err();
+    assert!(matches!(refused, SnapshotError::Format(26)), "{refused}");
+}
+
+// A snapshot of the format before a cancelled closure cleared its grace
+// deadline (25) is refused by its version: its cancelled closures look
+// pending, and a later revocation would execute one once its old deadline
+// passed. Bug prevented: a 25 snapshot imported under an unchanged version,
+// erasing an account whose closure had been cancelled.
+#[test]
+fn test_a_snapshot_before_cancelled_closures_cleared_their_deadline_is_refused() {
+    let snapshot = Snapshot::new("sqlite");
+    let mut earlier = serde_json::to_value(&snapshot).unwrap();
+    earlier["metadata"]["version"] = serde_json::json!(25);
+    let refused = Snapshot::parse(earlier.to_string().as_bytes()).unwrap_err();
+    assert!(matches!(refused, SnapshotError::Format(25)), "{refused}");
+}
+
 // A snapshot of the format before export jobs carried their archive (23)
 // holds bare jobs: it is refused by its version as a format this build does
 // not read. Bug prevented: an earlier snapshot with an export job passed the

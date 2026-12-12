@@ -79,6 +79,11 @@ pub enum ProfileStatus {
     Provisioned,
     /// Temporarily disabled by admin. Can be re-activated.
     Suspended,
+    /// Revoked by its owner or an administrator: refuses every sign-in, and
+    /// no reactivation, hold, factor reset, recovery, provisioning or
+    /// cancelled closure brings it back. A closure pending when it was
+    /// revoked is still executed when due.
+    Revoked,
     /// Profile owner requested closure. Export may be in progress.
     ClosureRequested,
     /// Data export is ready for download.
@@ -99,6 +104,7 @@ impl ProfileStatus {
             Self::Active => "active",
             Self::Provisioned => "provisioned",
             Self::Suspended => "suspended",
+            Self::Revoked => "revoked",
             Self::ClosureRequested => "closure_requested",
             Self::ExportAvailable => "export_available",
             Self::GracePeriod => "grace_period",
@@ -148,7 +154,9 @@ impl ProfileStatus {
         )
     }
 
-    /// Whether this is a terminal state (no further transitions).
+    /// Whether this is a terminal state (no further transitions). Revoked
+    /// is final for access but not terminal: a closure pending when it was
+    /// revoked still moves it to Closed.
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Closed | Self::Purged)
     }
@@ -161,6 +169,27 @@ impl ProfileStatus {
     /// Validate state transition. Returns Ok(new_state) if allowed.
     pub fn transition_to(&self, target: ProfileStatus) -> Result<ProfileStatus, &'static str> {
         match (self, target) {
+            // A revoked profile never returns to use: not reactivated, not
+            // under a hold that could later restore it, not into a
+            // cancellable closure. A closure it was revoked during is still
+            // executed, so it moves on to Closed only.
+            (Self::Revoked, Self::Revoked | Self::Closed) => Ok(target),
+            (Self::Revoked, _) => Err("a revoked profile stays revoked"),
+            // A hold is lifted only by its own release: a revocation of a
+            // held profile ends its access and leaves it held.
+            (Self::LegalHold, Self::Revoked) => Err("a held profile stays held"),
+            // An account in use, suspended or with a pending closure can be
+            // revoked: a hard revocation does not wait for the closure, and
+            // the closure can no longer be cancelled back to use.
+            (
+                Self::Active
+                | Self::Provisioned
+                | Self::Suspended
+                | Self::ClosureRequested
+                | Self::ExportAvailable
+                | Self::GracePeriod,
+                Self::Revoked,
+            ) => Ok(target),
             // Provisioned → Active (the user claims), Suspended (admin deactivates)
             (Self::Provisioned, Self::Active) => Ok(target),
             (Self::Provisioned, Self::Suspended) => Ok(target),
@@ -432,7 +461,9 @@ pub struct ClosureRequest {
     /// When closure was requested.
     pub requested_at: Timestamp,
 
-    /// When the grace period ends (after which Closed transition happens).
+    /// When the grace period ends (after which Closed transition happens);
+    /// none once the closure is cancelled, so a cancelled request is never
+    /// executed.
     pub grace_period_end: Option<Timestamp>,
 
     /// Data export status.
@@ -458,6 +489,15 @@ impl ClosureRequest {
             legal_hold: None,
             cancel_count: 0,
         }
+    }
+
+    /// Whether the closure is still to be executed: requested and not
+    /// cancelled. Every cancellation clears the grace deadline in the same
+    /// write, so a stored deadline marks a pending closure; stores are built
+    /// from the current schema and a snapshot of an earlier format is refused
+    /// by its version, so no request arrives from before that rule.
+    pub fn is_pending(&self) -> bool {
+        self.grace_period_end.is_some()
     }
 
     /// Whether the grace period has elapsed.
@@ -576,6 +616,7 @@ parse_stored!(
         Active,
         Provisioned,
         Suspended,
+        Revoked,
         ClosureRequested,
         ExportAvailable,
         GracePeriod,

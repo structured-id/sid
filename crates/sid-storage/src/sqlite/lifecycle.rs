@@ -447,7 +447,8 @@ impl SqliteBackend {
             return Ok(false);
         }
         let counted = sqlx::query(
-            "UPDATE closure_requests SET cancel_count = cancel_count + 1 WHERE profile_id = ?",
+            "UPDATE closure_requests SET cancel_count = cancel_count + 1, grace_period_end = NULL \
+             WHERE profile_id = ?",
         )
         .bind(profile.id)
         .execute(&mut *tx)

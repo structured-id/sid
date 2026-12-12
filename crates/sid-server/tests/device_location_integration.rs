@@ -51,7 +51,7 @@ fn create_test_session_with_device(
         Some(ip.parse().unwrap()),
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.device_id = device_id;
+    session.user_agent_fingerprint = device_id;
     session
 }
 

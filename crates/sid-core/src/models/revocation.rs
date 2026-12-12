@@ -22,6 +22,99 @@ pub struct ProfileRevocation {
     pub consents: u64,
 }
 
+/// What one profile revocation ended, counted: the outcome a keyed
+/// revocation records, and what its `sid.revocation.executed.v1` event
+/// names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationCounts {
+    pub sessions: u64,
+    pub pats: u64,
+    pub credentials: u64,
+    pub consents: u64,
+}
+
+impl RevocationCounts {
+    /// Every entity the revocation ended.
+    pub fn total(&self) -> u64 {
+        self.sessions + self.pats + self.credentials + self.consents
+    }
+}
+
+impl ProfileRevocation {
+    /// What it ended, counted.
+    pub fn counts(&self) -> RevocationCounts {
+        RevocationCounts {
+            sessions: self.sessions.len() as u64,
+            pats: self.pats,
+            credentials: self.credentials,
+            consents: self.consents,
+        }
+    }
+
+    /// Record this revocation of `profile` under `end` in `ctx`, the
+    /// transaction that commits it: its `sid.revocation.executed.v1` event
+    /// as owed work, the same revocation (its id, reason and what it ended)
+    /// in the audit entry the transaction writes beside the actor's own
+    /// metadata, and, for a keyed command, its counts as the command's
+    /// result. A retry of that command answers with these counts and owes
+    /// no second event or audit record.
+    pub fn record(
+        &self,
+        profile: super::ProfileId,
+        end: &super::SessionEnd,
+        ctx: &mut super::MutationContext,
+    ) -> crate::Result<()> {
+        let counts = self.counts();
+        let event = executed_event(profile, end, counts);
+        let mut metadata = match core::mem::take(&mut ctx.audit.metadata) {
+            serde_json::Value::Object(fields) => fields,
+            serde_json::Value::Null => serde_json::Map::new(),
+            other => {
+                return Err(crate::Error::Internal(format!(
+                    "revocation audit metadata is not an object: {other}"
+                )));
+            }
+        };
+        for field in ["revocation_id", "reason", "cascade"] {
+            metadata.insert(field.to_owned(), event.data[field].clone());
+        }
+        ctx.audit.metadata = serde_json::Value::Object(metadata);
+        ctx.work.push(event.relay());
+        ctx.record_effect(&counts)
+    }
+}
+
+/// The `sid.revocation.executed.v1` fact of one profile revocation: the
+/// profile, the reason and actor, and what the cascade ended. Hard is the
+/// only mode a profile revocation has.
+fn executed_event(
+    profile: super::ProfileId,
+    end: &super::SessionEnd,
+    counts: RevocationCounts,
+) -> super::event::Event {
+    let mut event = super::event::Event::new(
+        "sid-revocation",
+        super::event::event_types::REVOCATION_EXECUTED,
+    )
+    .with_subject(format!("profile/{profile}"));
+    let revocation_id = event.id.clone();
+    event = event.with_data(serde_json::json!({
+        "revocation_id": revocation_id,
+        "entity_type": "profile",
+        "entity_id": profile.to_string(),
+        "mode": "hard",
+        "reason": end.reason.as_str(),
+        "by": end.by,
+        "cascade": {
+            "sessions_killed": counts.sessions,
+            "pats_revoked": counts.pats,
+            "credentials_revoked": counts.credentials,
+            "consents_revoked": counts.consents,
+        },
+    }));
+    event
+}
+
 /// Unique identifier for a revocation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RevocationId(pub Uuid);

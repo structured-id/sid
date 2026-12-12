@@ -257,7 +257,11 @@ async fn a_retired_resource_takes_no_inspector() {
         .await
         .unwrap();
     svc.storage
-        .delete_application(app.id, audit())
+        .delete_application(
+            app.id,
+            &sid_core::models::SessionEnd::new(sid_core::models::RevocationReason::Admin, "test"),
+            audit(),
+        )
         .await
         .unwrap();
 

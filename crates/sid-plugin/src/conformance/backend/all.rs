@@ -179,6 +179,10 @@ macro_rules! __storage_conformance {
                 test_device_trust_changes
                 test_device_trust_limit_under_concurrency
                 test_device_by_fingerprint
+                test_removing_a_device_ends_its_sessions
+                test_a_session_of_a_removed_device_is_refused
+                test_a_session_racing_its_devices_removal_ends_with_it
+                test_removing_a_device_revokes_its_key
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],device_auth:
                 test_device_auth_create_and_get
@@ -198,6 +202,8 @@ macro_rules! __storage_conformance {
                 test_a_device_binding_is_restored_as_stored
                 test_concurrent_finishes_bind_once
                 test_a_retried_finish_is_answered_by_its_outcome
+                test_an_enrollment_binds_the_sessions_of_its_key
+                test_a_session_of_an_enrolled_key_is_bound_when_stored
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],directory:
                 test_directory_user_create_stores_everything
@@ -404,6 +410,10 @@ macro_rules! __storage_conformance {
                 test_revoke_profile_ends_everything_in_one_transition
                 test_revoke_profile_over_a_changed_profile_writes_nothing
                 test_concurrent_revocations_apply_once
+                test_end_client_sessions_ends_only_that_client
+                test_end_all_sessions_leaves_none
+                test_list_active_sessions_filters
+                test_session_activity_keeps_what_was_active
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],session:
                 test_create_session_never_replaces

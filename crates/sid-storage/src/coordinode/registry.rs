@@ -1391,17 +1391,32 @@ impl CoordinodeBackend {
     pub(super) async fn delete_application(
         &self,
         id: ApplicationId,
+        end: &sid_core::models::SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
+    ) -> SidResult<Option<Vec<sid_core::models::Session>>> {
+        let end = end.clone();
         self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
             if get_application(tx, id)?.is_none() {
-                return Ok(Decision::Abandon(false));
+                return Ok(Decision::Abandon(None));
             }
-            // The client role goes; its access goes with it.
             let clients = tx.run(
                 "MATCH (c:SidClient) WHERE c.application_id = $id RETURN c.client_id AS client_id",
                 Params::default().with("id", uuid(id.as_uuid())),
             )?;
+            // The sessions issued to its client end first, while the
+            // client's logout settings are still there to read.
+            let mut sessions = Vec::new();
+            for row in &clients {
+                let client = get_text(row, "client_id")?;
+                sessions.extend(super::session::end_client_sessions(
+                    tx,
+                    Some(&client),
+                    &end,
+                    &mut ctx,
+                )?);
+            }
+            // The client role goes; its access goes with it.
             for row in &clients {
                 delete_client(tx, &get_text(row, "client_id")?)?;
             }
@@ -1433,8 +1448,8 @@ impl CoordinodeBackend {
                 "MATCH (a:SidApplication) WHERE a.id = $id DETACH DELETE a",
                 Params::default().with("id", uuid(id.as_uuid())),
             )?;
-            finalize(tx, &format!("application:{id}"), ctx.clone())?;
-            Ok(Decision::Commit(true))
+            finalize(tx, &format!("application:{id}"), ctx)?;
+            Ok(Decision::Commit(Some(sessions)))
         })
         .await
     }

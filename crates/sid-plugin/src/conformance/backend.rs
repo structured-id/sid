@@ -511,7 +511,10 @@ pub async fn test_session_save_and_get(backend: &dyn StorageBackend) {
         .await
         .unwrap();
 
-    let session = create_test_session(profile.id);
+    let mut session = create_test_session(profile.id);
+    // Signed in by a trusted issuer's evidence: kept beside the methods.
+    session.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
+    session.amr = vec!["pwd".into()];
     backend
         .create_session(&session, test_audit())
         .await
@@ -523,6 +526,11 @@ pub async fn test_session_save_and_get(backend: &dyn StorageBackend) {
     assert_eq!(retrieved.id, session.id);
     assert_eq!(retrieved.profile_id, profile.id);
     assert_eq!(retrieved.ip_address, session.ip_address);
+    assert_eq!(
+        retrieved.external_sign_in,
+        Some(sid_core::models::ExternalSignIn::Federated)
+    );
+    assert_eq!(retrieved.amr, ["pwd"]);
 }
 
 /// A role keeps its machine key, display name, grouping label and
@@ -1529,6 +1537,7 @@ pub async fn test_device_attestation_roundtrip(backend: &dyn StorageBackend) {
                 profile_id: owner.id,
                 target: EnrollmentTarget::NewDevice(device.clone()),
                 attestation: att.clone(),
+                key_thumbprint: "key-1-thumbprint".into(),
             },
             test_audit(),
         )
@@ -1630,6 +1639,7 @@ pub async fn test_revoked_key_clears_hardware_attestation(backend: &dyn StorageB
                 profile_id: owner.id,
                 target: EnrollmentTarget::NewDevice(device.clone()),
                 attestation: att,
+                key_thumbprint: "attested-key-thumbprint".into(),
             },
             test_audit(),
         )
@@ -1792,7 +1802,7 @@ pub async fn test_login_history_signals(backend: &dyn StorageBackend) {
         .unwrap();
     let mut latest = create_test_session(profile.id);
     latest.ip_address = Some("192.0.2.20".parse().unwrap());
-    latest.device_id = Some(device);
+    latest.user_agent_fingerprint = Some(device);
     backend.create_session(&latest, test_audit()).await.unwrap();
 
     let (ip, _) = backend
@@ -3555,6 +3565,12 @@ pub async fn test_closure_request_moves_with_profile(backend: &dyn StorageBacken
     assert_eq!(
         cancelled.cancel_count, 1,
         "a stale cancellation was counted"
+    );
+    // A cancelled closure is no longer pending: a later revocation of the
+    // profile does not let the closure execution erase it.
+    assert!(
+        !cancelled.is_pending(),
+        "a cancelled closure stayed pending"
     );
 
     // The new request carries neither count nor hold; the stored ones stay.

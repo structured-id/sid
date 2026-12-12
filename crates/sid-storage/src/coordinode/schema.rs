@@ -263,6 +263,7 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX sid_project_owner ON :SidProject(owner_id)",
     "CREATE INDEX sid_session_profile ON :SidSession(profile_id)",
     "CREATE INDEX sid_session_authenticated_by ON :SidSession(authenticated_by)",
+    "CREATE INDEX sid_session_interval_ended ON :SidSessionInterval(ended_at)",
     "CREATE INDEX sid_refresh_token_session ON :SidRefreshToken(session_id)",
     "CREATE INDEX sid_refresh_token_family ON :SidRefreshToken(family_id)",
     "CREATE INDEX sid_refresh_token_profile ON :SidRefreshToken(profile_id)",
