@@ -38,10 +38,15 @@ impl OperationService for Probe {
         request: Request<GetOperationPeriodRequest>,
     ) -> Result<Response<OperationPeriod>, Status> {
         let client = sid_infra::http::client_ip(&request)?;
-        Err(Status::failed_precondition(format!(
-            "client {}",
-            client.map_or_else(|| "none".to_owned(), |ip| ip.to_string())
-        )))
+        let client = client.map_or_else(|| "none".to_owned(), |ip| ip.to_string());
+        // The proofs that reached the service, when any did: their consumers
+        // refuse more than one, so the edge must hand on every one it got.
+        let proofs = request.metadata().get_all("dpop").iter().count();
+        Err(Status::failed_precondition(if proofs == 0 {
+            format!("client {client}")
+        } else {
+            format!("client {client} proofs {proofs}")
+        }))
     }
 }
 
@@ -350,6 +355,35 @@ fn a_resolved_report_is_one_address_that_nothing_contradicts() {
                     "{transport:?} {headers:?}"
                 );
             }
+        }
+    });
+}
+
+/// Resolving the client address leaves every other header as the client
+/// sent it: two `DPoP` headers both reach the service beside a trusted
+/// chain, so the token endpoint and resource checks still refuse more than
+/// one proof (RFC 9449 §4.3). Bug prevented: the edge's header handling
+/// collapsing a repeated proof to one, which a consumer would accept.
+#[test]
+fn a_repeated_proof_reaches_the_service_behind_a_trusted_proxy() {
+    edge(&[("SID_EDGE_TRUSTED_PROXIES", "127.0.0.1")]);
+    runtime().block_on(async {
+        let base = http_port("127.0.0.1:0").await;
+        for transport in TRANSPORTS {
+            assert_eq!(
+                probe(
+                    &base,
+                    transport,
+                    &[
+                        ("x-forwarded-for", "203.0.113.9"),
+                        ("dpop", "first.proof.value"),
+                        ("dpop", "second.proof.value"),
+                    ],
+                )
+                .await,
+                Seen::Client("203.0.113.9 proofs 2".into()),
+                "{transport:?}"
+            );
         }
     });
 }
