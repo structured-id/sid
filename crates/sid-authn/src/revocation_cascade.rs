@@ -345,6 +345,60 @@ impl RevocationCascadeService {
         Ok(req)
     }
 
+    /// End every session issued to OAuth client `client_id` (an application's
+    /// revocation), recorded under `ctx`: each owes its back-channel logout
+    /// and its access tokens stop in every process. Returns how many ended.
+    pub async fn revoke_client_sessions(
+        &self,
+        client_id: &str,
+        reason: RevocationReason,
+        initiated_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<usize> {
+        let ended = self
+            .storage
+            .delete_sessions_by_client(client_id, &SessionEnd::new(reason, initiated_by), ctx)
+            .await?;
+        self.stop_sessions(&ended).await?;
+        info!(client_id, ended = ended.len(), "Client sessions revoked");
+        Ok(ended.len())
+    }
+
+    /// End every session of the installation, recorded under `ctx`: each owes
+    /// its back-channel logout and its access tokens stop in every process.
+    /// Returns how many ended.
+    pub async fn revoke_all_sessions(
+        &self,
+        reason: RevocationReason,
+        initiated_by: &str,
+        ctx: MutationContext,
+    ) -> SidResult<usize> {
+        let ended = self
+            .storage
+            .delete_all_sessions(&SessionEnd::new(reason, initiated_by), ctx)
+            .await?;
+        self.stop_sessions(&ended).await?;
+        info!(ended = ended.len(), "Every session revoked");
+        Ok(ended.len())
+    }
+
+    /// Stop the access tokens of `ended` sessions in every process. Every
+    /// session is tried; a failure is reported after the rest, as a retry of
+    /// the idempotent revocation delivers it.
+    async fn stop_sessions(&self, ended: &[sid_core::models::Session]) -> SidResult<()> {
+        let mut unpropagated = None;
+        for session in ended {
+            if let Err(e) = self
+                .revocation_cache
+                .revoke_session(session.id.to_string())
+                .await
+            {
+                unpropagated.get_or_insert(e);
+            }
+        }
+        propagated(unpropagated)
+    }
+
     /// Revoke a single PAT. Leaf node — no cascade.
     pub async fn revoke_pat(
         &self,
