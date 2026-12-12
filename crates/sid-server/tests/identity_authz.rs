@@ -14,6 +14,7 @@ use common::{
 use sid_core::models::{
     AuditEntry, Credential, CredentialType, Principal, PrincipalId, PrincipalType, Profile, Session,
 };
+use sid_proto::sid::v1::admin_service_server::AdminService;
 use sid_proto::sid::v1::identity_service_server::IdentityService;
 use sid_proto::sid::v1::*;
 use tonic::{Code, Request};
@@ -483,6 +484,59 @@ async fn test_revoked_profile_cannot_authenticate_and_keeps_revoked_credentials(
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+/// Regression: a revoked profile stays revoked after an administrator tries
+/// to reactivate it. Revocation set `suspended`, which an administrator may
+/// turn back into `active`, so the revoked account could sign in again.
+#[tokio::test]
+async fn test_a_revoked_profile_is_not_reactivated() {
+    let f = fixture().await;
+    let admin = Profile::new(Some("admin"));
+    f.svc
+        .storage
+        .create_profile(&admin, AuditEntry::system("test", "admin").into())
+        .await
+        .unwrap();
+    let token = issue_admin_token(&f.svc.jwt, admin.id);
+    f.svc
+        .identity
+        .revoke_profile(authed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &token,
+        ))
+        .await
+        .expect("administrator revokes");
+
+    let reactivation = f
+        .svc
+        .admin
+        .admin_update_profile(authed(
+            AdminUpdateProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                profile_status: ProfileStatus::Active as i32,
+                ..Default::default()
+            },
+            &token,
+        ))
+        .await;
+
+    assert!(reactivation.is_err(), "a revoked profile was reactivated");
+    let victim = f
+        .svc
+        .storage
+        .get_profile(f.victim.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !victim.status.can_authenticate(),
+        "the revoked profile signs in again: {:?}",
+        victim.status
     );
 }
 

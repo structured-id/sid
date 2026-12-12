@@ -346,6 +346,46 @@ fn test_transition_invalid_purged_to_anything() {
     );
 }
 
+/// An account in use or suspended can be revoked; a revoked one goes
+/// nowhere: not back to use, not under a hold that could later restore it,
+/// not into a cancellable closure. Its status refuses sign-in.
+#[test]
+fn test_revoked_is_reached_and_never_left() {
+    for from in [
+        ProfileStatus::Active,
+        ProfileStatus::Provisioned,
+        ProfileStatus::Suspended,
+    ] {
+        assert_eq!(
+            from.transition_to(ProfileStatus::Revoked),
+            Ok(ProfileStatus::Revoked),
+            "{from:?}"
+        );
+    }
+    for to in [
+        ProfileStatus::Active,
+        ProfileStatus::Provisioned,
+        ProfileStatus::Suspended,
+        ProfileStatus::LegalHold,
+        ProfileStatus::ClosureRequested,
+        ProfileStatus::Closed,
+    ] {
+        assert!(
+            ProfileStatus::Revoked.transition_to(to).is_err(),
+            "revoked went to {to:?}"
+        );
+    }
+    assert!(!ProfileStatus::Revoked.can_authenticate());
+    assert!(!ProfileStatus::Revoked.is_in_use());
+    assert_eq!(ProfileStatus::Revoked.as_str(), "revoked");
+    assert!(
+        ProfileStatus::GracePeriod
+            .transition_to(ProfileStatus::Revoked)
+            .is_err(),
+        "a closing account keeps its closure"
+    );
+}
+
 #[test]
 fn test_transition_same_state_is_noop() {
     assert!(

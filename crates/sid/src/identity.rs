@@ -1439,7 +1439,7 @@ impl Identity {
             .cascade
             .revoke_profile(
                 profile_id,
-                sid_core::models::ProfileStatus::Suspended,
+                sid_core::models::ProfileStatus::Revoked,
                 reason,
                 &caller.profile_id.to_string(),
             )

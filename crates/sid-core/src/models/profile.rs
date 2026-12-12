@@ -79,6 +79,10 @@ pub enum ProfileStatus {
     Provisioned,
     /// Temporarily disabled by admin. Can be re-activated.
     Suspended,
+    /// Revoked by its owner or an administrator: refuses every sign-in, and
+    /// no reactivation, hold, factor reset, recovery or provisioning brings
+    /// it back.
+    Revoked,
     /// Profile owner requested closure. Export may be in progress.
     ClosureRequested,
     /// Data export is ready for download.
@@ -99,6 +103,7 @@ impl ProfileStatus {
             Self::Active => "active",
             Self::Provisioned => "provisioned",
             Self::Suspended => "suspended",
+            Self::Revoked => "revoked",
             Self::ClosureRequested => "closure_requested",
             Self::ExportAvailable => "export_available",
             Self::GracePeriod => "grace_period",
@@ -161,6 +166,13 @@ impl ProfileStatus {
     /// Validate state transition. Returns Ok(new_state) if allowed.
     pub fn transition_to(&self, target: ProfileStatus) -> Result<ProfileStatus, &'static str> {
         match (self, target) {
+            // A revoked profile goes nowhere: not back to use, not under a
+            // hold that could later restore it, not into a cancellable
+            // closure.
+            (Self::Revoked, Self::Revoked) => Ok(target),
+            (Self::Revoked, _) => Err("a revoked profile stays revoked"),
+            // An account in use or suspended can be revoked.
+            (Self::Active | Self::Provisioned | Self::Suspended, Self::Revoked) => Ok(target),
             // Provisioned → Active (the user claims), Suspended (admin deactivates)
             (Self::Provisioned, Self::Active) => Ok(target),
             (Self::Provisioned, Self::Suspended) => Ok(target),

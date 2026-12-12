@@ -61,8 +61,9 @@ impl RevocationCascadeService {
         }
     }
 
-    /// Revoke a profile: move an account in use to `status`, which refuses
-    /// every sign-in (a closing, closed or held one keeps its own state), and
+    /// Revoke a profile: move it to `status`, which refuses every sign-in,
+    /// where its lifecycle allows (a closing, closed or held one keeps its
+    /// own state), and
     /// end what it holds (its sessions with the back-channel logout each
     /// owes, its PATs, credentials and consents) in one storage transition,
     /// then stop the ended sessions' access tokens in every process. The
@@ -90,11 +91,12 @@ impl RevocationCascadeService {
                 .get_profile(profile_id)
                 .await?
                 .ok_or_else(|| sid_core::Error::NotFound(format!("profile {profile_id}")))?;
-            // Only an account in use moves to `status`. One already refusing
-            // sign-in keeps its state: a closing or closed account stays on
-            // its way to erasure, and none becomes reactivatable by this.
-            if profile.status.is_in_use() {
-                profile.status = status;
+            // The profile moves to `status` where its lifecycle allows it (in
+            // use or suspended). A closing, closed or held account keeps its
+            // state: it stays on its way to erasure, and none becomes
+            // reactivatable by this.
+            if let Ok(next) = profile.status.transition_to(status) {
+                profile.status = next;
             }
             profile.updated_at = jiff::Timestamp::now();
             revoked = self
