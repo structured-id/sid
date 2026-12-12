@@ -452,9 +452,10 @@ impl IdentityService for IdentityServiceImpl {
         request: Request<RevokeProfileRequest>,
     ) -> Result<Response<RevokeProfileResponse>, Status> {
         let caller = self.caller(&request).await?;
+        let operation = context(&request)?;
         answered(
             self.identity
-                .revoke_profile(&caller, request.into_inner())
+                .revoke_profile(&caller, operation, request.into_inner())
                 .await,
         )
     }

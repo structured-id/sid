@@ -46,6 +46,7 @@ pub(crate) fn profile_to_proto_with_contacts(
         ProfileStatus::Active => v1::ProfileStatus::Active,
         ProfileStatus::Provisioned => v1::ProfileStatus::Provisioned,
         ProfileStatus::Suspended => v1::ProfileStatus::Suspended,
+        ProfileStatus::Revoked => v1::ProfileStatus::Revoked,
         ProfileStatus::ClosureRequested => v1::ProfileStatus::ClosureRequested,
         ProfileStatus::ExportAvailable => v1::ProfileStatus::ExportAvailable,
         ProfileStatus::GracePeriod => v1::ProfileStatus::GracePeriod,

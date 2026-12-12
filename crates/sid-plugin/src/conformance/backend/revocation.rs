@@ -109,6 +109,37 @@ pub async fn test_revoke_profile_ends_everything_in_one_transition(backend: &dyn
     assert_eq!(credential.status, CredentialStatus::Revoked);
     let consent = backend.get_consent(h.consent.id).await.unwrap().unwrap();
     assert_eq!(consent.status, ConsentStatus::Revoked);
+    // The revocation's executed fact is owed in the same transition, naming
+    // the profile and what it ended.
+    let relay = sid_core::models::WorkKind::new(sid_core::models::event::EVENT_RELAY_KIND).unwrap();
+    let executed: Vec<sid_core::models::event::Event> = backend
+        .claim_work(
+            &[relay],
+            "conformance",
+            1000,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|work| {
+            serde_json::from_slice::<sid_core::models::event::Event>(&work.payload).ok()
+        })
+        .filter(|event| {
+            event.event_type == sid_core::models::event::event_types::REVOCATION_EXECUTED
+                && event.data["entity_id"] == h.profile.id.to_string()
+        })
+        .collect();
+    assert_eq!(executed.len(), 1, "{executed:?}");
+    assert_eq!(
+        executed[0].data["cascade"],
+        serde_json::json!({
+            "sessions_killed": 1,
+            "pats_revoked": 1,
+            "credentials_revoked": 1,
+            "consents_revoked": 1,
+        })
+    );
 }
 
 /// A revocation computed from a profile read before a concurrent change
