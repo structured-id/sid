@@ -45,7 +45,8 @@ const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS cl
     s.created_at AS created_at, s.expires_at AS expires_at,
     s.last_activity_at AS last_activity_at, s.browser_secret_hash AS browser_secret_hash,
     s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by,
-    s.issuer_id AS issuer_id, s.issued_sub AS issued_sub";
+    s.issuer_id AS issuer_id, s.issued_sub AS issued_sub,
+    s.external_sign_in AS external_sign_in";
 
 const TOKEN: &str = "t.id AS id, t.token_hash AS token_hash, t.session_id AS session_id,
     t.profile_id AS profile_id, t.client_id AS client_id, t.scopes AS scopes,
@@ -60,7 +61,7 @@ const CODE: &str = "a.code_hash AS code_hash, a.profile_id AS profile_id,
     a.amr AS amr, a.assurance_level AS assurance_level, a.elevation_level AS elevation_level,
     a.elevation_until AS elevation_until, a.expires_at AS expires_at,
     a.created_at AS created_at, a.used AS used, a.session_id AS session_id,
-    a.presentation AS presentation";
+    a.presentation AS presentation, a.external_sign_in AS external_sign_in";
 
 const GENERATION: &str = "g.id AS id, g.session_id AS session_id, g.key_jkt AS key_jkt,
     g.expires_at AS expires_at, g.created_at AS created_at, g.exchange AS exchange,
@@ -168,12 +169,29 @@ pub(super) fn opt_grant_authentication(row: &Row) -> SidResult<Option<GrantAuthe
         amr: get_texts(row, "amr")?,
         assurance_level: level(row, "assurance_level")?,
         elevation: elevation(row)?,
+        external_sign_in: external_sign_in(row)?,
     }))
 }
 
+/// The stored external sign-in; an unknown one is an error, never absent.
+fn external_sign_in(row: &Row) -> SidResult<Option<sid_core::models::ExternalSignIn>> {
+    get_opt_text(row, "external_sign_in")?
+        .map(|v| {
+            v.parse()
+                .map_err(|e: String| SidError::Storage(format!("external_sign_in: {e}")))
+        })
+        .transpose()
+}
+
+/// The external sign-in as a property value.
+fn external_sign_in_value(value: Option<sid_core::models::ExternalSignIn>) -> Value {
+    value.map_or(Value::Null, |e| Value::String(e.as_str().into()))
+}
+
 /// `params` with `authentication` bound as `authorizing`, `authenticated_at`,
-/// `amr`, `assurance_level`, `elevation_level` and `elevation_until`, all
-/// null without one; levels a grant cannot hold are refused.
+/// `amr`, `assurance_level`, `elevation_level`, `elevation_until` and
+/// `external_sign_in`, all null without one; levels a grant cannot hold are
+/// refused.
 pub(super) fn grant_authentication_params(
     params: Params,
     authentication: Option<&GrantAuthentication>,
@@ -197,6 +215,10 @@ pub(super) fn grant_authentication_params(
                 authentication.map_or(Value::Null, |a| {
                     Value::String(a.assurance_level.as_str().into())
                 }),
+            )
+            .with(
+                "external_sign_in",
+                external_sign_in_value(authentication.and_then(|a| a.external_sign_in)),
             ),
         authentication.and_then(|a| a.elevation),
     ))
@@ -235,6 +257,7 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
             .transpose()?,
         authenticated_by: get_opt_id(row, "authenticated_by")?,
         issued: issued(row)?,
+        external_sign_in: external_sign_in(row)?,
     })
 }
 
@@ -309,6 +332,10 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         .with(
             "authenticated_by",
             opt_uuid(session.authenticated_by.as_ref().map(|s| s.as_uuid())),
+        )
+        .with(
+            "external_sign_in",
+            external_sign_in_value(session.external_sign_in),
         );
     tx.run(
         "CREATE (s:SidSession {id: $id, profile_id: $profile_id, client_id: $client_id,
@@ -320,7 +347,8 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             created_at: $created_at, expires_at: $expires_at,
             last_activity_at: $last_activity_at, browser_secret_hash: $browser_secret_hash,
             browser_csrf: $browser_csrf, authenticated_by: $authenticated_by,
-            issuer_id: $issuer_id, issued_sub: $issued_sub})",
+            issuer_id: $issuer_id, issued_sub: $issued_sub,
+            external_sign_in: $external_sign_in})",
         elevation_params(params, session.elevation),
     )?;
     Ok(())
@@ -359,6 +387,31 @@ fn delete_owned(tx: &Statements<'_>, id: SessionId) -> SidResult<()> {
     Ok(())
 }
 
+/// How long an ended session's activity is kept for the day's peak.
+const INTERVAL_KEPT: jiff::SignedDuration = jiff::SignedDuration::from_hours(48);
+
+/// Delete stored `session` and what it owns in `tx`, keeping when it was
+/// active for the day's peak of concurrent sessions: no identity, secret or
+/// address, only its start and end.
+fn drop_session(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
+    let now = Timestamp::now();
+    let ended = session.expires_at.min(now);
+    if ended > now - INTERVAL_KEPT {
+        tx.run(
+            "CREATE (:SidSessionInterval {started_at: $started, ended_at: $ended})",
+            Params::default()
+                .with("started", time(session.created_at))
+                .with("ended", time(ended)),
+        )?;
+    }
+    delete_owned(tx, session.id)?;
+    tx.run(
+        "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
+        Params::default().with("id", session_value(session.id)),
+    )?;
+    Ok(())
+}
+
 /// Delete session `id` and the sessions it authenticated, with what they
 /// own, in `tx`; returns every session ended.
 fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Session>> {
@@ -373,11 +426,7 @@ fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Sess
         }
     }
     for session in &ended {
-        delete_owned(tx, session.id)?;
-        tx.run(
-            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
-            Params::default().with("id", session_value(session.id)),
-        )?;
+        drop_session(tx, session)?;
     }
     Ok(ended)
 }
@@ -430,11 +479,33 @@ pub(super) fn end_profile_sessions(
 ) -> SidResult<Vec<Session>> {
     let sessions = profile_sessions(tx, profile)?;
     for ended in &sessions {
-        delete_owned(tx, ended.id)?;
-        tx.run(
-            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
-            Params::default().with("id", session_value(ended.id)),
-        )?;
+        drop_session(tx, ended)?;
+    }
+    owe_ends(tx, end, &sessions, &mut ctx.work)?;
+    Ok(sessions)
+}
+
+/// End every session issued to `client` (every session when `None`), adding
+/// what each owes under `end` to `ctx`; returns them.
+pub(super) fn end_client_sessions(
+    tx: &Statements<'_>,
+    client: Option<&str>,
+    end: &SessionEnd,
+    ctx: &mut MutationContext,
+) -> SidResult<Vec<Session>> {
+    let rows = match client {
+        Some(client) => tx.run(
+            &format!("MATCH (s:SidSession) WHERE s.client_id = $client RETURN {SESSION}"),
+            Params::default().with("client", Value::String(client.to_owned())),
+        )?,
+        None => tx.run(
+            &format!("MATCH (s:SidSession) RETURN {SESSION}"),
+            Params::default(),
+        )?,
+    };
+    let sessions = rows.iter().map(session).collect::<SidResult<Vec<_>>>()?;
+    for ended in &sessions {
+        drop_session(tx, ended)?;
     }
     owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
@@ -464,10 +535,9 @@ pub(super) fn end_browser_sessions(
 /// account itself is gone.
 pub(super) fn delete_profile_grants(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
     for ended in profile_sessions(tx, profile)? {
-        delete_owned(tx, ended.id)?;
+        drop_session(tx, &ended)?;
     }
     for query in [
-        "MATCH (s:SidSession) WHERE s.profile_id = $profile DETACH DELETE s",
         "MATCH (t:SidRefreshToken) WHERE t.profile_id = $profile DETACH DELETE t",
         "MATCH (a:SidAuthCode) WHERE a.profile_id = $profile DETACH DELETE a",
         "MATCH (o:SidAuthorizationOperation) WHERE o.profile_id = $profile DETACH DELETE o",
@@ -687,6 +757,7 @@ fn code(row: &Row) -> SidResult<AuthorizationCode> {
             amr: get_texts(row, "amr")?,
             assurance_level: level(row, "assurance_level")?,
             elevation: elevation(row)?,
+            external_sign_in: external_sign_in(row)?,
         },
         expires_at: get_time(row, "expires_at")?,
         created_at: get_time(row, "created_at")?,
@@ -1164,6 +1235,164 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let filter = filter.clone();
+        self.read(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (s:SidSession) WHERE s.expires_at > $now
+                       AND ($client IS NULL OR s.client_id = $client)
+                     RETURN {SESSION}"
+                ),
+                Params::default().with("now", super::time(now)).with(
+                    "client",
+                    filter.client_id.clone().map_or(Value::Null, Value::String),
+                ),
+            )?;
+            let mut sessions = rows
+                .iter()
+                .map(session)
+                .collect::<SidResult<Vec<_>>>()?
+                .into_iter()
+                .filter(|s| {
+                    filter
+                        .profiles
+                        .as_ref()
+                        .is_none_or(|p| p.contains(&s.profile_id))
+                        && filter.ip.is_none_or(|ip| s.ip_address == Some(ip))
+                        && filter.started_after.is_none_or(|t| s.created_at >= t)
+                        && filter.started_before.is_none_or(|t| s.created_at < t)
+                })
+                .collect::<Vec<_>>();
+            sessions.sort_by_key(|s| std::cmp::Reverse((s.created_at, s.id)));
+            Ok(sessions)
+        })
+        .await
+    }
+
+    pub(super) async fn session_activity(
+        &self,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> SidResult<Vec<(Timestamp, Timestamp)>> {
+        self.read(move |tx| {
+            let mut intervals = Vec::new();
+            let params = || {
+                Params::default()
+                    .with("since", time(since))
+                    .with("now", time(now))
+            };
+            for row in &tx.run(
+                "MATCH (s:SidSession) WHERE s.expires_at > $since AND s.created_at <= $now
+                 RETURN s.created_at AS started_at, s.expires_at AS ended_at",
+                params(),
+            )? {
+                let ended: Timestamp = get_time(row, "ended_at")?;
+                intervals.push((get_time(row, "started_at")?, ended.min(now)));
+            }
+            for row in &tx.run(
+                "MATCH (i:SidSessionInterval) WHERE i.ended_at > $since AND i.started_at <= $now
+                 RETURN i.started_at AS started_at, i.ended_at AS ended_at",
+                params(),
+            )? {
+                intervals.push((get_time(row, "started_at")?, get_time(row, "ended_at")?));
+            }
+            Ok(intervals)
+        })
+        .await
+    }
+
+    pub(super) async fn export_session_intervals(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        self.read(|tx| {
+            let mut intervals = tx
+                .run(
+                    "MATCH (i:SidSessionInterval)
+                     RETURN i.started_at AS started_at, i.ended_at AS ended_at",
+                    Params::default(),
+                )?
+                .iter()
+                .map(|row| {
+                    Ok(sid_core::models::SessionInterval {
+                        started_at: get_time(row, "started_at")?,
+                        ended_at: get_time(row, "ended_at")?,
+                    })
+                })
+                .collect::<SidResult<Vec<_>>>()?;
+            intervals.sort_by_key(|i| (i.ended_at, i.started_at));
+            Ok(intervals)
+        })
+        .await
+    }
+
+    pub(super) async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        let intervals = intervals.to_vec();
+        self.transaction(move |tx| {
+            tx.run(
+                "MATCH (i:SidSessionInterval) DETACH DELETE i",
+                Params::default(),
+            )?;
+            for interval in &intervals {
+                tx.run(
+                    "CREATE (:SidSessionInterval {started_at: $started, ended_at: $ended})",
+                    Params::default()
+                        .with("started", time(interval.started_at))
+                        .with("ended", time(interval.ended_at)),
+                )?;
+            }
+            finalize(tx, "sessions:intervals", ctx.clone())?;
+            Ok(Decision::Commit(()))
+        })
+        .await
+    }
+
+    pub(super) async fn prune_session_intervals(
+        &self,
+        before: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<u64> {
+        self.transaction(move |tx| {
+            let pruned = get_count(&tx.run(
+                "MATCH (i:SidSessionInterval) WHERE i.ended_at < $before DETACH DELETE i
+                 RETURN count(*) AS n",
+                Params::default().with("before", time(before)),
+            )?)?;
+            finalize(tx, "sessions:intervals", ctx.clone())?;
+            Ok(Decision::Commit(pruned))
+        })
+        .await
+    }
+
+    pub(super) async fn delete_sessions_by_client(
+        &self,
+        client: Option<String>,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let end = end.clone();
+        let chain = client.as_deref().map_or_else(
+            || "sessions:all".to_owned(),
+            |c| format!("client:{c}:sessions"),
+        );
+        self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
+            let sessions = end_client_sessions(tx, client.as_deref(), &end, &mut ctx)?;
+            ctx.record_effect(&sessions.len())?;
+            finalize(tx, &chain, ctx)?;
+            Ok(Decision::Commit(sessions))
+        })
+        .await
+    }
+
     pub(super) async fn revoke_profile(
         &self,
         profile: &sid_core::models::Profile,
@@ -1635,7 +1864,8 @@ fn insert_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidResult<()> {
             resource_id: $resource_id, authorizing_session_id: $authorizing,
             authenticated_at: $authenticated_at, amr: $amr,
             assurance_level: $assurance_level, elevation_level: $elevation_level,
-            elevation_until: $elevation_until, presentation: $presentation})",
+            elevation_until: $elevation_until, presentation: $presentation,
+            external_sign_in: $external_sign_in})",
         grant_authentication_params(
             Params::default()
                 .with(

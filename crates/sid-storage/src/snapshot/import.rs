@@ -1559,6 +1559,17 @@ pub async fn import(
         )
         .await?;
     }
+    // The kept intervals carry no identity: they are replaced as a whole, and
+    // a resumed import that finds them already in place changes nothing.
+    if backend.export_session_intervals().await? != snapshot.session_intervals {
+        backend
+            .import_session_intervals(
+                &snapshot.session_intervals,
+                audit("import_session_intervals", "sessions"),
+            )
+            .await?;
+        result.session_intervals = snapshot.session_intervals.len() as u64;
+    }
     for target in &snapshot.scim_outbound_targets {
         result.scim_outbound_targets += created(
             backend
@@ -1781,6 +1792,8 @@ pub struct ImportResult {
     pub operation_results: u64,
     pub operation_resources: u64,
     pub magic_link_sessions: u64,
+    /// Kept activity intervals of ended sessions.
+    pub session_intervals: u64,
     pub scim_outbound_targets: u64,
     pub scim_outbound_records: u64,
     pub outbound_dlq_entries: u64,
@@ -1843,6 +1856,7 @@ impl ImportResult {
             self.operation_results,
             self.operation_resources,
             self.magic_link_sessions,
+            self.session_intervals,
             self.scim_outbound_targets,
             self.scim_outbound_records,
             self.outbound_dlq_entries,
@@ -1901,6 +1915,7 @@ impl std::fmt::Display for ImportResult {
         writeln!(f, "  Operation Results:    {}", self.operation_results)?;
         writeln!(f, "  Operation Resources:  {}", self.operation_resources)?;
         writeln!(f, "  Magic Link Sessions:  {}", self.magic_link_sessions)?;
+        writeln!(f, "  Session Intervals:    {}", self.session_intervals)?;
         writeln!(f, "  SCIM Targets:         {}", self.scim_outbound_targets)?;
         writeln!(f, "  SCIM Records:         {}", self.scim_outbound_records)?;
         writeln!(f, "  SCIM DLQ Entries:     {}", self.outbound_dlq_entries)?;

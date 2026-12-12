@@ -69,6 +69,7 @@ const LOCK_MIGRATION_DEADLINE: i64 = 48;
 const LOCK_AUDIT_PARTITION: i64 = 49;
 const LOCK_PRINCIPAL_EXPIRY: i64 = 50;
 const LOCK_ENROLLMENT_COMPACTION: i64 = 51;
+const LOCK_SESSION_INTERVAL_PRUNE: i64 = 52;
 
 /// The future of one run of a job.
 pub type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -271,6 +272,17 @@ impl Maintenance {
             with(|s| {
                 Box::pin(async move {
                     cleanup_quarantine(s.as_ref()).await;
+                })
+            }),
+        ));
+        jobs.push(Job::exclusive(
+            "session_interval_prune",
+            day,
+            FirstRun::AtStart,
+            LOCK_SESSION_INTERVAL_PRUNE,
+            with(|s| {
+                Box::pin(async move {
+                    prune_session_intervals(s.as_ref(), Timestamp::now()).await;
                 })
             }),
         ));
@@ -686,6 +698,26 @@ pub async fn cleanup_quarantine(storage: &dyn StorageBackend) -> u64 {
         }
         Err(e) => {
             warn!("Quarantine cleanup failed: {}", e);
+            0
+        }
+    }
+}
+
+// ─── Session interval pruning ───────────────────────────────────
+
+/// One run of the pruning of ended sessions' kept intervals: those that
+/// ended more than two days before `now` count for no day's peak any more.
+pub async fn prune_session_intervals(storage: &dyn StorageBackend, now: Timestamp) -> u64 {
+    match storage
+        .prune_session_intervals(
+            now - jiff::SignedDuration::from_hours(48),
+            AuditEntry::system("session_interval.prune", "background_task").into(),
+        )
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            warn!("Session interval pruning failed: {}", e);
             0
         }
     }

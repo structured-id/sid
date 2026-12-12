@@ -511,7 +511,10 @@ pub async fn test_session_save_and_get(backend: &dyn StorageBackend) {
         .await
         .unwrap();
 
-    let session = create_test_session(profile.id);
+    let mut session = create_test_session(profile.id);
+    // Signed in by a trusted issuer's evidence: kept beside the methods.
+    session.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
+    session.amr = vec!["pwd".into()];
     backend
         .create_session(&session, test_audit())
         .await
@@ -523,6 +526,11 @@ pub async fn test_session_save_and_get(backend: &dyn StorageBackend) {
     assert_eq!(retrieved.id, session.id);
     assert_eq!(retrieved.profile_id, profile.id);
     assert_eq!(retrieved.ip_address, session.ip_address);
+    assert_eq!(
+        retrieved.external_sign_in,
+        Some(sid_core::models::ExternalSignIn::Federated)
+    );
+    assert_eq!(retrieved.amr, ["pwd"]);
 }
 
 /// A role keeps its machine key, display name, grouping label and

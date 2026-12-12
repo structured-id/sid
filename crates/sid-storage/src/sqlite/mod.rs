@@ -1652,6 +1652,66 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.list_active_sessions_impl(filter, now).await
+    }
+
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        self.session_activity_impl(since, now).await
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        self.export_session_intervals_impl().await
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        self.import_session_intervals_impl(intervals, audit).await
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        self.prune_session_intervals_impl(before, audit).await
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &sid_core::models::SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.end_sessions_where(
+            Some(client_id),
+            end,
+            ctx,
+            &format!("client:{client_id}:sessions"),
+        )
+        .await
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &sid_core::models::SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.end_sessions_where(None, end, ctx, "sessions:all")
+            .await
+    }
+
     async fn revoke_profile(
         &self,
         profile: &sid_core::models::Profile,
@@ -1820,9 +1880,10 @@ impl StorageBackend for SqliteBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &sid_core::models::SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.delete_application_impl(id, ctx).await
+    ) -> SidResult<Option<Vec<sid_core::models::Session>>> {
+        self.delete_application_impl(id, end, ctx).await
     }
 
     async fn create_protected_resource(

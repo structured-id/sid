@@ -119,6 +119,20 @@ $$;
 -- The key of one holder's assignments in one exact scope: the holder's kind,
 -- its id (a client id with its 4-byte length), then 0 for no scope or 1 and
 -- the scope. The database encoding is UTF-8, so the conversion is fixed.
+CREATE FUNCTION record_session_interval() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- The ended session's activity, for the day's peak of concurrent
+    -- sessions; one that ended more than two days ago counts for none.
+    IF LEAST(OLD.expires_at, now()) > now() - INTERVAL '2 days' THEN
+        INSERT INTO session_intervals (started_at, ended_at)
+        VALUES (OLD.created_at, LEAST(OLD.expires_at, now()));
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
 CREATE FUNCTION role_assignment_set_key(profile_id uuid, group_id uuid, machine_user_id uuid, oauth_client_id text, provisioning_connector_id uuid, scope text) RETURNS bytea
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     RETURN CASE
@@ -1168,6 +1182,8 @@ CREATE TABLE sessions (
     browser_csrf bytea,
     issuer_id uuid,
     issued_sub uuid,
+    external_sign_in text,
+    CONSTRAINT sessions_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
     CONSTRAINT sessions_issued_subject CHECK ((((issuer_id IS NULL) AND (issued_sub IS NULL)) OR ((issuer_id IS NOT NULL) AND (issued_sub IS NOT NULL) AND (client_id IS NOT NULL)))),
     CONSTRAINT sessions_base_assurance CHECK (((assurance_level)::text = ANY ((ARRAY['basic'::character varying, 'standard'::character varying])::text[]))),
     CONSTRAINT sessions_elevation_complete CHECK ((((elevation_level IS NULL) AND (elevation_until IS NULL)) OR ((elevation_level = ANY (ARRAY['elevated'::text, 'critical'::text])) AND (elevation_until IS NOT NULL)))),
@@ -1177,6 +1193,16 @@ CREATE TABLE sessions (
     CONSTRAINT sessions_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT sessions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
+
+-- When an ended session was active: what the day's peak of concurrent
+-- sessions is counted from once its row is gone. No identity, secret or
+-- address; written by a trigger on every session deletion, kept two days.
+CREATE TABLE session_intervals (
+    started_at timestamp with time zone NOT NULL,
+    ended_at timestamp with time zone NOT NULL
+);
+
+CREATE INDEX session_intervals_ended_at ON session_intervals USING btree (ended_at);
 
 -- A site's reports of its local application sessions under a session the
 -- issuer gave it. No foreign key to sessions: a report outlives its
@@ -1607,6 +1633,8 @@ CREATE TABLE authorization_codes (
     elevation_level text,
     elevation_until timestamp with time zone,
     presentation bytea,
+    external_sign_in text,
+    CONSTRAINT authorization_codes_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
     CONSTRAINT authorization_codes_pkey PRIMARY KEY (code_hash),
     CONSTRAINT authorization_codes_authorizing_session_id_fkey FOREIGN KEY (authorizing_session_id) REFERENCES sessions(id) ON DELETE CASCADE,
     CONSTRAINT authorization_codes_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
@@ -1691,7 +1719,9 @@ CREATE TABLE device_authorization_codes (
     assurance_level text,
     elevation_level text,
     elevation_until timestamp with time zone,
-    CONSTRAINT device_authorization_codes_approval_whole CHECK ((((authorizing_session_id IS NULL) AND (authenticated_at IS NULL) AND (amr IS NULL) AND (assurance_level IS NULL) AND (elevation_level IS NULL)) OR ((authorizing_session_id IS NOT NULL) AND (authenticated_at IS NOT NULL) AND (amr IS NOT NULL) AND (assurance_level IS NOT NULL)))),
+    external_sign_in text,
+    CONSTRAINT device_authorization_codes_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
+    CONSTRAINT device_authorization_codes_approval_whole CHECK ((((authorizing_session_id IS NULL) AND (authenticated_at IS NULL) AND (amr IS NULL) AND (assurance_level IS NULL) AND (elevation_level IS NULL) AND (external_sign_in IS NULL)) OR ((authorizing_session_id IS NOT NULL) AND (authenticated_at IS NOT NULL) AND (amr IS NOT NULL) AND (assurance_level IS NOT NULL)))),
     CONSTRAINT device_authorization_codes_status_known CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'authorized'::character varying, 'denied'::character varying, 'expired'::character varying, 'redeemed'::character varying])::text[]))),
     CONSTRAINT device_authorization_codes_pkey PRIMARY KEY (id),
     CONSTRAINT device_authorization_codes_authorized_by_fkey FOREIGN KEY (authorized_by) REFERENCES profiles(id) ON DELETE SET NULL,
@@ -2244,6 +2274,8 @@ CREATE TRIGGER instance_secrets_no_claim_when_centrally_managed BEFORE INSERT OR
 CREATE TRIGGER principals_email_policy_fence BEFORE INSERT OR UPDATE OF value, email_policy_revision, principal_type ON principals FOR EACH ROW EXECUTE FUNCTION principals_email_policy_fence();
 
 CREATE TRIGGER role_assignment_set_changed AFTER INSERT OR DELETE ON role_assignments FOR EACH ROW EXECUTE FUNCTION role_assignment_set_changed();
+
+CREATE TRIGGER sessions_record_interval AFTER DELETE ON sessions FOR EACH ROW EXECUTE FUNCTION record_session_interval();
 
 CREATE TRIGGER trg_audit_records_no_delete BEFORE DELETE ON audit_records FOR EACH ROW EXECUTE FUNCTION audit_records_immutable();
 

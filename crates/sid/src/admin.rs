@@ -31,6 +31,8 @@ use tracing::info;
 
 use crate::wire::{FieldError, json_to_value, to_timestamp, value_to_json, wire_id};
 
+pub mod sessions;
+
 /// Why an administration operation was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum AdminError {

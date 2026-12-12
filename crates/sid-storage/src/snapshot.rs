@@ -327,6 +327,10 @@ pub struct Snapshot {
     /// Magic link sessions.
     pub magic_link_sessions: Vec<MagicLinkSession>,
 
+    /// When ended sessions were active, so the day's peak of concurrent
+    /// sessions survives the move.
+    pub session_intervals: Vec<sid_core::models::SessionInterval>,
+
     /// SCIM outbound targets.
     pub scim_outbound_targets: Vec<ScimOutboundTarget>,
 
@@ -447,7 +451,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 24;
+pub const FORMAT_VERSION: u32 = 25;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused
@@ -570,6 +574,7 @@ impl Snapshot {
             operation_results: Vec::new(),
             operation_resources: Vec::new(),
             magic_link_sessions: Vec::new(),
+            session_intervals: Vec::new(),
             scim_outbound_targets: Vec::new(),
             scim_outbound_records: Vec::new(),
             outbound_dlq_entries: Vec::new(),
@@ -676,6 +681,7 @@ impl Snapshot {
             self.operation_results.len() as u64,
             self.operation_resources.len() as u64,
             self.magic_link_sessions.len() as u64,
+            self.session_intervals.len() as u64,
             self.scim_outbound_targets.len() as u64,
             self.scim_outbound_records.len() as u64,
             self.outbound_dlq_entries.len() as u64,

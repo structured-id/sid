@@ -1145,6 +1145,55 @@ impl sid_plugin::StorageBackend for MockStorage {
         unimplemented!()
     }
 
+    async fn list_active_sessions(
+        &self,
+        _: &sid_core::models::SessionFilter,
+        _: jiff::Timestamp,
+    ) -> Result<Vec<Session>> {
+        unimplemented!()
+    }
+
+    async fn session_activity(
+        &self,
+        _: jiff::Timestamp,
+        _: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        unimplemented!()
+    }
+
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>> {
+        unimplemented!()
+    }
+
+    async fn import_session_intervals(
+        &self,
+        _: &[sid_core::models::SessionInterval],
+        _: MutationContext,
+    ) -> Result<()> {
+        unimplemented!()
+    }
+
+    async fn prune_session_intervals(&self, _: jiff::Timestamp, _: MutationContext) -> Result<u64> {
+        unimplemented!()
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        _: &str,
+        _: &sid_core::models::SessionEnd,
+        _: MutationContext,
+    ) -> Result<Vec<Session>> {
+        unimplemented!()
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        _: &sid_core::models::SessionEnd,
+        _: MutationContext,
+    ) -> Result<Vec<Session>> {
+        unimplemented!()
+    }
+
     async fn revoke_profile(
         &self,
         _: &Profile,
@@ -1418,8 +1467,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn delete_application(
         &self,
         _: sid_core::models::ApplicationId,
+        _: &sid_core::models::SessionEnd,
         _: MutationContext,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<Session>>> {
         unimplemented!()
     }
     async fn create_protected_resource(

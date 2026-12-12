@@ -146,6 +146,233 @@ pub async fn test_revoke_profile_over_a_changed_profile_writes_nothing(
     assert_eq!(credential.status, CredentialStatus::Active);
 }
 
+/// A stored session of a new profile issued to `client` (none for an IdP
+/// session).
+async fn client_session(
+    backend: &dyn StorageBackend,
+    client: Option<&str>,
+) -> sid_core::models::Session {
+    let profile = create_test_profile("client_session");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let mut session = create_test_session(profile.id);
+    session.client_id = client.map(str::to_owned);
+    backend
+        .create_session(&session, test_audit())
+        .await
+        .unwrap();
+    session
+}
+
+/// Ending a client's sessions ends exactly those, each with what it owes in
+/// the same commit, and leaves another client's and the IdP's sessions.
+pub async fn test_end_client_sessions_ends_only_that_client(backend: &dyn StorageBackend) {
+    let client = format!("rp-{}", Uuid::now_v7().simple());
+    let other = format!("rp-{}", Uuid::now_v7().simple());
+    let issued = client_session(backend, Some(&client)).await;
+    let elsewhere = client_session(backend, Some(&other)).await;
+    let idp = client_session(backend, None).await;
+    let end = test_session_end();
+
+    let ended = backend
+        .delete_sessions_by_client(&client, &end, test_audit())
+        .await
+        .unwrap();
+
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].id, issued.id);
+    assert!(backend.get_session(issued.id).await.unwrap().is_none());
+    assert!(backend.get_session(elsewhere.id).await.unwrap().is_some());
+    assert!(backend.get_session(idp.id).await.unwrap().is_some());
+    for owed in end.owed_by(&ended[0], &Default::default()) {
+        assert!(backend.get_work(owed.id).await.unwrap().is_some());
+    }
+}
+
+/// The administrator's listing reads only valid sessions, narrows by each
+/// filter given, and lists the newest first.
+pub async fn test_list_active_sessions_filters(backend: &dyn StorageBackend) {
+    let client = format!("rp-{}", Uuid::now_v7().simple());
+    let issued = client_session(backend, Some(&client)).await;
+    let idp = client_session(backend, None).await;
+    let profile = create_test_profile("expired_session");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let mut expired = create_test_session(profile.id);
+    expired.client_id = Some(client.clone());
+    expired.created_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3);
+    expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    backend
+        .create_session(&expired, test_audit())
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now();
+    let ids = |sessions: Vec<sid_core::models::Session>| {
+        sessions.into_iter().map(|s| s.id).collect::<Vec<_>>()
+    };
+
+    let by_client = sid_core::models::SessionFilter {
+        client_id: Some(client.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(backend.list_active_sessions(&by_client, now).await.unwrap()),
+        vec![issued.id]
+    );
+    let by_profile = sid_core::models::SessionFilter {
+        profiles: Some(vec![idp.profile_id]),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(backend
+            .list_active_sessions(&by_profile, now)
+            .await
+            .unwrap()),
+        vec![idp.id]
+    );
+    let none = sid_core::models::SessionFilter {
+        profiles: Some(vec![]),
+        ..Default::default()
+    };
+    assert!(
+        backend
+            .list_active_sessions(&none, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let later = sid_core::models::SessionFilter {
+        client_id: Some(client),
+        started_after: Some(now + jiff::SignedDuration::from_hours(1)),
+        ..Default::default()
+    };
+    assert!(
+        backend
+            .list_active_sessions(&later, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let all = ids(backend
+        .list_active_sessions(&Default::default(), now)
+        .await
+        .unwrap());
+    assert!(all.contains(&issued.id) && all.contains(&idp.id));
+    assert!(
+        !all.contains(&expired.id),
+        "an expired session is not active"
+    );
+    let pos = |id| all.iter().position(|s| *s == id).unwrap();
+    assert!(pos(idp.id) < pos(issued.id), "newest first");
+}
+
+/// When sessions were active is read for the day's peak: a deleted
+/// session's interval is kept when its row goes, a naturally expired one is
+/// read from its row up to its expiry, one started before the window is read
+/// from its start, concurrent sign-ins each count, and pruning forgets the
+/// kept intervals that ended before its cut.
+pub async fn test_session_activity_keeps_what_was_active(backend: &dyn StorageBackend) {
+    let profile = create_test_profile("activity");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now();
+    let since = now - jiff::SignedDuration::from_hours(6);
+    let session_from = |created_hours_ago: i64, expires_in_hours: i64| {
+        let mut s = create_test_session(profile.id);
+        s.created_at = now - jiff::SignedDuration::from_hours(created_hours_ago);
+        s.expires_at = now + jiff::SignedDuration::from_hours(expires_in_hours);
+        s
+    };
+    // Started before the window, ended by revocation within it.
+    let revoked = session_from(8, 4);
+    // Expired naturally within the window; its row stays.
+    let expired = session_from(5, -1);
+    backend
+        .create_session(&revoked, test_audit())
+        .await
+        .unwrap();
+    backend
+        .create_session(&expired, test_audit())
+        .await
+        .unwrap();
+    // Two sign-ins at once.
+    let (a, b) = (session_from(1, 2), session_from(1, 2));
+    let (ra, rb) = tokio::join!(
+        backend.create_session(&a, test_audit()),
+        backend.create_session(&b, test_audit()),
+    );
+    ra.unwrap();
+    rb.unwrap();
+    backend
+        .delete_session(revoked.id, &test_session_end(), test_audit())
+        .await
+        .unwrap();
+
+    let read_at = jiff::Timestamp::now();
+    let activity = backend.session_activity(since, read_at).await.unwrap();
+    let near =
+        |x: jiff::Timestamp, y: jiff::Timestamp| (x - y).abs() < jiff::SignedDuration::from_secs(5);
+    assert!(
+        activity
+            .iter()
+            .any(|(s, e)| near(*s, revoked.created_at) && *e <= read_at && near(*e, read_at)),
+        "the revoked session's interval was kept: {activity:?}"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|(s, e)| near(*s, expired.created_at) && near(*e, expired.expires_at)),
+        "the expired session is read up to its expiry: {activity:?}"
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|(s, e)| near(*s, a.created_at) && near(*e, read_at))
+            .count(),
+        2,
+        "both concurrent sign-ins count: {activity:?}"
+    );
+
+    let pruned = backend
+        .prune_session_intervals(read_at + jiff::SignedDuration::from_secs(1), test_audit())
+        .await
+        .unwrap();
+    assert!(pruned >= 1);
+    let after = backend.session_activity(since, read_at).await.unwrap();
+    assert!(
+        !after.iter().any(|(s, _)| near(*s, revoked.created_at)),
+        "pruning forgot the kept interval: {after:?}"
+    );
+}
+
+/// Ending every session leaves none, each ended one owing its work.
+pub async fn test_end_all_sessions_leaves_none(backend: &dyn StorageBackend) {
+    let issued = client_session(backend, Some("rp-all")).await;
+    let idp = client_session(backend, None).await;
+    let end = test_session_end();
+
+    let ended = backend
+        .delete_all_sessions(&end, test_audit())
+        .await
+        .unwrap();
+
+    assert!(ended.iter().any(|s| s.id == issued.id));
+    assert!(ended.iter().any(|s| s.id == idp.id));
+    assert!(backend.get_session(issued.id).await.unwrap().is_none());
+    assert!(backend.get_session(idp.id).await.unwrap().is_none());
+    for session in &ended {
+        for owed in end.owed_by(session, &Default::default()) {
+            assert!(backend.get_work(owed.id).await.unwrap().is_some());
+        }
+    }
+}
+
 /// Two revocations computed from one read race: exactly one applies, and
 /// what it ended is ended once.
 pub async fn test_concurrent_revocations_apply_once(backend: &dyn StorageBackend) {

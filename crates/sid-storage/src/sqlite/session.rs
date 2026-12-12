@@ -71,7 +71,22 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
             .transpose()?,
         authenticated_by: col(row, "authenticated_by")?,
         issued: issued_col(row)?,
+        external_sign_in: external_sign_in_col(row)?,
     })
+}
+
+/// The stored external sign-in of a row; an unknown one is an error, never
+/// absent.
+pub(super) fn external_sign_in_col(
+    row: &sqlx::sqlite::SqliteRow,
+) -> SidResult<Option<sid_core::models::ExternalSignIn>> {
+    let value: Option<String> = col(row, "external_sign_in")?;
+    value
+        .map(|v| {
+            v.parse()
+                .map_err(|e: String| SidError::Storage(format!("column external_sign_in: {e}")))
+        })
+        .transpose()
 }
 
 /// The issuer and subject a session's tokens carried: stored together or not
@@ -97,8 +112,8 @@ where
             scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
             expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
-            issuer_id, issued_sub)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            issuer_id, issued_sub, external_sign_in)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -124,6 +139,7 @@ where
     .bind(session.authenticated_by)
     .bind(session.issued.map(|i| i.issuer_id))
     .bind(session.issued.map(|i| i.sub))
+    .bind(session.external_sign_in.map(|e| e.as_str()))
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;
@@ -445,6 +461,173 @@ impl SqliteBackend {
         let sessions = super::directory::end_sessions(&mut tx, profile_id, end, &mut ctx).await?;
         ctx.record_effect(&sessions.len())?;
         Self::commit_mutation(tx, &format!("profile:{profile_id}"), ctx).await?;
+        Ok(sessions)
+    }
+
+    /// The sessions valid at `now` that `filter` selects, newest first. The
+    /// profile set is applied to the rows the other conditions read: a list
+    /// of BLOB keys has no single SQLite parameter.
+    pub(crate) async fn list_active_sessions_impl(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT * FROM sessions
+             WHERE expires_at > ?
+               AND (? IS NULL OR client_id = ?)
+               AND (? IS NULL OR ip_address = ?)
+               AND (? IS NULL OR created_at >= ?)
+               AND (? IS NULL OR created_at < ?)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(fmt_dt(&now))
+        .bind(filter.client_id.as_deref())
+        .bind(filter.client_id.as_deref())
+        .bind(filter.ip.map(super::ip_to_bytes))
+        .bind(filter.ip.map(super::ip_to_bytes))
+        .bind(fmt_dt_opt(filter.started_after))
+        .bind(fmt_dt_opt(filter.started_after))
+        .bind(fmt_dt_opt(filter.started_before))
+        .bind(fmt_dt_opt(filter.started_before))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list active sessions: {e}")))?;
+        let sessions = rows
+            .iter()
+            .map(row_to_session)
+            .collect::<SidResult<Vec<Session>>>()?;
+        Ok(match &filter.profiles {
+            Some(profiles) => sessions
+                .into_iter()
+                .filter(|s| profiles.contains(&s.profile_id))
+                .collect(),
+            None => sessions,
+        })
+    }
+
+    /// The activity intervals overlapping `[since, now]`: stored sessions up
+    /// to the earlier of expiry and `now`, and kept intervals of deleted ones.
+    pub(crate) async fn session_activity_impl(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        let (since, now) = (fmt_dt(&since), fmt_dt(&now));
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT created_at, min(expires_at, ?2) FROM sessions
+              WHERE expires_at > ?1 AND created_at <= ?2
+             UNION ALL
+             SELECT started_at, ended_at FROM session_intervals
+              WHERE ended_at > ?1 AND started_at <= ?2",
+        )
+        .bind(&since)
+        .bind(&now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("session activity: {e}")))?;
+        let parse = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .map_err(|e| SidError::Storage(format!("session activity time {s}: {e}")))
+        };
+        rows.iter()
+            .map(|(start, end)| Ok((parse(start)?, parse(end)?)))
+            .collect()
+    }
+
+    pub(crate) async fn export_session_intervals_impl(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT started_at, ended_at FROM session_intervals ORDER BY ended_at, started_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export session intervals: {e}")))?;
+        let parse = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .map_err(|e| SidError::Storage(format!("session interval time {s}: {e}")))
+        };
+        rows.iter()
+            .map(|(s, e)| {
+                Ok(sid_core::models::SessionInterval {
+                    started_at: parse(s)?,
+                    ended_at: parse(e)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn import_session_intervals_impl(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("import session intervals: {e}"));
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM session_intervals")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for interval in intervals {
+            sqlx::query("INSERT INTO session_intervals (started_at, ended_at) VALUES (?, ?)")
+                .bind(fmt_dt(&interval.started_at))
+                .bind(fmt_dt(&interval.ended_at))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        Self::commit_mutation(tx, "sessions:intervals", audit).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn prune_session_intervals_impl(
+        &self,
+        before: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        let mut tx = self.begin_write().await?;
+        let pruned = sqlx::query("DELETE FROM session_intervals WHERE ended_at < ?")
+            .bind(fmt_dt(&before))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("prune session intervals: {e}")))?
+            .rows_affected();
+        Self::commit_mutation(tx, "sessions:intervals", audit).await?;
+        Ok(pruned)
+    }
+
+    /// Delete the sessions issued to `client` (every session when `None`)
+    /// and commit the work they owe under `end` in the same transaction.
+    pub(crate) async fn end_sessions_where(
+        &self,
+        client: Option<&str>,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+        chain: &str,
+    ) -> SidResult<Vec<Session>> {
+        let mut tx = self.begin_write().await?;
+        let rows = match client {
+            Some(client) => {
+                sqlx::query("DELETE FROM sessions WHERE client_id = ? RETURNING *")
+                    .bind(client)
+                    .fetch_all(&mut *tx)
+                    .await
+            }
+            None => {
+                sqlx::query("DELETE FROM sessions RETURNING *")
+                    .fetch_all(&mut *tx)
+                    .await
+            }
+        }
+        .map_err(|e| SidError::Storage(format!("end sessions: {e}")))?;
+        let sessions = rows
+            .iter()
+            .map(row_to_session)
+            .collect::<SidResult<Vec<Session>>>()?;
+        owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::commit_mutation(tx, chain, ctx).await?;
         Ok(sessions)
     }
 

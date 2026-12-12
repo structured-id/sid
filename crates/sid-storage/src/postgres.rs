@@ -4185,6 +4185,172 @@ impl StorageBackend for PostgresBackend {
         Ok(sessions)
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let profiles: Option<Vec<uuid::Uuid>> = filter
+            .profiles
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| *id.as_uuid()).collect());
+        sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "SELECT * FROM sessions
+             WHERE expires_at > $1
+               AND ($2::text IS NULL OR client_id = $2)
+               AND ($3::uuid[] IS NULL OR profile_id = ANY($3))
+               AND ($4::inet IS NULL OR ip_address = $4)
+               AND ($5::timestamptz IS NULL OR created_at >= $5)
+               AND ($6::timestamptz IS NULL OR created_at < $6)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(now.pg())
+        .bind(filter.client_id.as_deref())
+        .bind(profiles)
+        .bind(filter.ip)
+        .bind(filter.started_after.map(|t| t.pg()))
+        .bind(filter.started_before.map(|t| t.pg()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list active sessions: {e}")))?
+        .into_iter()
+        .map(|r| r.into_domain())
+        .collect()
+    }
+
+    async fn session_activity(
+        &self,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> SidResult<Vec<(Timestamp, Timestamp)>> {
+        let rows: Vec<(jiff_sqlx::Timestamp, jiff_sqlx::Timestamp)> = sqlx::query_as(
+            "SELECT created_at, LEAST(expires_at, $2) FROM sessions
+              WHERE expires_at > $1 AND created_at <= $2
+             UNION ALL
+             SELECT started_at, ended_at FROM session_intervals
+              WHERE ended_at > $1 AND started_at <= $2",
+        )
+        .bind(since.pg())
+        .bind(now.pg())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("session activity: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(start, end)| (start.to_jiff(), end.to_jiff()))
+            .collect())
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        let rows: Vec<(jiff_sqlx::Timestamp, jiff_sqlx::Timestamp)> = sqlx::query_as(
+            "SELECT started_at, ended_at FROM session_intervals ORDER BY ended_at, started_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export session intervals: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(s, e)| sid_core::models::SessionInterval {
+                started_at: s.to_jiff(),
+                ended_at: e.to_jiff(),
+            })
+            .collect())
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("import session intervals: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        sqlx::query("DELETE FROM session_intervals")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for interval in intervals {
+            sqlx::query("INSERT INTO session_intervals (started_at, ended_at) VALUES ($1, $2)")
+                .bind(interval.started_at.pg())
+                .bind(interval.ended_at.pg())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        Self::audit_in_tx(&mut tx, "sessions:intervals", audit).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(())
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let pruned = sqlx::query("DELETE FROM session_intervals WHERE ended_at < $1")
+            .bind(before.pg())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("prune session intervals: {e}")))?
+            .rows_affected();
+        Self::audit_in_tx(&mut tx, "sessions:intervals", audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(pruned)
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("end client sessions: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let sessions: Vec<Session> = sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "DELETE FROM sessions WHERE client_id = $1 RETURNING *",
+        )
+        .bind(client_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::audit_in_tx(&mut tx, &format!("client:{client_id}:sessions"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(sessions)
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("end all sessions: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let sessions: Vec<Session> =
+            sqlx::query_as::<_, crate::pg_row::SessionRow>("DELETE FROM sessions RETURNING *")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?
+                .into_iter()
+                .map(|row| row.into_domain())
+                .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::audit_in_tx(&mut tx, "sessions:all", ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(sessions)
+    }
+
     async fn revoke_profile(
         &self,
         profile: &Profile,
@@ -4430,9 +4596,10 @@ impl StorageBackend for PostgresBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.delete_application_impl(id, ctx).await
+    ) -> SidResult<Option<Vec<Session>>> {
+        self.delete_application_impl(id, end, ctx).await
     }
 
     // === PROTECTED RESOURCES ===

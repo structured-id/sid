@@ -277,6 +277,12 @@ impl CeServices {
             .await
             .add(AdminServiceServer::from_arc(c.admin_svc.clone()))
             .await
+            .add(
+                sid_proto::sid::v1::admin::session_service_server::SessionServiceServer::from_arc(
+                    c.admin_svc.clone(),
+                ),
+            )
+            .await
             .add(BrandingServiceServer::from_arc(c.branding_svc.clone()))
             .await
             .add(FlowConfigServiceServer::from_arc(c.flow_config_svc.clone()))

@@ -428,6 +428,7 @@ impl Host {
                     amr: vec!["pwd".into()],
                     assurance_level: sid_core::models::AuthLevel::Basic,
                     elevation: None,
+                    external_sign_in: None,
                 },
             )
             .expect("a code");

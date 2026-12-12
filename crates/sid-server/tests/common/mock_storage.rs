@@ -346,6 +346,32 @@ pub struct MockStorage {
 }
 
 impl MockStorage {
+    /// End the sessions `matches` selects with what each owes under `end`,
+    /// under one lock as the stores use one transaction.
+    fn end_sessions_matching(
+        &self,
+        matches: impl Fn(&Session) -> bool,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let mut inner = self.inner.lock().unwrap();
+        let ended: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| matches(s))
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &ended {
+            ctx.work.extend(end.owed_by(session, &retries));
+        }
+        ctx.record_effect(&ended.len())?;
+        // A completed command commits nothing, as the stores refuse it.
+        inner.owe(&ctx)?;
+        inner.sessions.retain(|_, s| !matches(s));
+        Ok(ended)
+    }
+
     /// Close the grace window of every rotated refresh token, as the passing
     /// of that window would: a replay of one then reads as theft.
     #[allow(dead_code)]
@@ -4088,6 +4114,89 @@ impl StorageBackend for MockStorage {
         Ok(ended)
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let inner = self.inner.lock().unwrap();
+        let mut sessions: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| {
+                s.expires_at > now
+                    && filter
+                        .client_id
+                        .as_deref()
+                        .is_none_or(|c| s.client_id.as_deref() == Some(c))
+                    && filter
+                        .profiles
+                        .as_ref()
+                        .is_none_or(|p| p.contains(&s.profile_id))
+                    && filter.ip.is_none_or(|ip| s.ip_address == Some(ip))
+                    && filter.started_after.is_none_or(|t| s.created_at >= t)
+                    && filter.started_before.is_none_or(|t| s.created_at < t)
+            })
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse((s.created_at, s.id)));
+        Ok(sessions)
+    }
+
+    // This double keeps no intervals of deleted sessions: activity is read
+    // from the stored sessions alone (the stores' kept intervals are their
+    // conformance).
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .sessions
+            .values()
+            .filter(|s| s.expires_at > since && s.created_at <= now)
+            .map(|s| (s.created_at, s.expires_at.min(now)))
+            .collect())
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        _before: jiff::Timestamp,
+        _ctx: MutationContext,
+    ) -> SidResult<u64> {
+        Ok(0)
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        Ok(Vec::new())
+    }
+
+    async fn import_session_intervals(
+        &self,
+        _intervals: &[sid_core::models::SessionInterval],
+        _ctx: MutationContext,
+    ) -> SidResult<()> {
+        Ok(())
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        self.end_sessions_matching(|s| s.client_id.as_deref() == Some(client_id), end, ctx)
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        self.end_sessions_matching(|_| true, end, ctx)
+    }
+
     // One lock for the whole transition, as the stores use one transaction.
     async fn revoke_profile(
         &self,
@@ -4326,19 +4435,36 @@ impl StorageBackend for MockStorage {
         Ok(true)
     }
 
-    async fn delete_application(&self, id: ApplicationId, ctx: MutationContext) -> SidResult<bool> {
+    async fn delete_application(
+        &self,
+        id: ApplicationId,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<Vec<Session>>> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.applications.contains_key(&id) {
-            return Ok(false);
+            return Ok(None);
         }
-        inner.owe(&ctx)?;
-        inner.applications.remove(&id);
         let removed: Vec<String> = inner
             .oauth2_clients
             .values()
             .filter(|c| c.application_id == id)
             .map(|c| c.client_id.clone())
             .collect();
+        let issued = |s: &Session| s.client_id.as_ref().is_some_and(|c| removed.contains(c));
+        let ended: Vec<Session> = inner
+            .sessions
+            .values()
+            .filter(|s| issued(s))
+            .cloned()
+            .collect();
+        let retries = inner.logout_retries();
+        for session in &ended {
+            ctx.work.extend(end.owed_by(session, &retries));
+        }
+        inner.owe(&ctx)?;
+        inner.sessions.retain(|_, s| !issued(s));
+        inner.applications.remove(&id);
         for client_id in &removed {
             inner.oauth2_clients.remove(client_id);
         }
@@ -4369,7 +4495,7 @@ impl StorageBackend for MockStorage {
                 client.revision += 1;
             }
         }
-        Ok(true)
+        Ok(Some(ended))
     }
 
     async fn create_protected_resource(

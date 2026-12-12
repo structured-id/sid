@@ -21,6 +21,8 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::instrument;
 
+mod sessions;
+
 /// The status an administration refusal answers with.
 fn refusal(e: AdminError) -> Status {
     match e {

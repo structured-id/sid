@@ -66,11 +66,13 @@ fn approval_col(row: &sqlx::sqlite::SqliteRow) -> SidResult<Option<GrantAuthenti
             &col::<String>(row, "assurance_level")?,
         )?,
         elevation: super::session::elevation_col(row)?,
+        external_sign_in: super::session::external_sign_in_col(row)?,
     }))
 }
 
-/// `query` with the approval's authentication bound to its six columns
-/// (`authorizing_session_id` through `elevation_until`), all null without one.
+/// `query` with the approval's authentication bound to its seven columns
+/// (`authorizing_session_id` through `external_sign_in`), all null without
+/// one.
 fn bind_approval<'q>(
     query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     authentication: Option<&GrantAuthentication>,
@@ -89,6 +91,11 @@ fn bind_approval<'q>(
             authentication
                 .and_then(|a| a.elevation)
                 .map(|e| fmt_dt(&e.until)),
+        )
+        .bind(
+            authentication
+                .and_then(|a| a.external_sign_in)
+                .map(|e| e.as_str()),
         )
 }
 
@@ -279,8 +286,8 @@ impl SqliteBackend {
                 scope, status, authorized_by, project_id, interval_secs, created_at, expires_at,
                 authorized_at, last_polled_at, redeemed_session_id, resource_id,
                 authorizing_session_id, authenticated_at, amr, assurance_level, elevation_level,
-                elevation_until)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                elevation_until, external_sign_in)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(code.id.0)
         .bind(&code.client_id)
@@ -365,7 +372,7 @@ impl SqliteBackend {
         let update = sqlx::query(
             "UPDATE device_authorization_codes SET status = ?, authorized_by = ?, authorized_at = ?,
                 authorizing_session_id = ?, authenticated_at = ?, amr = ?, assurance_level = ?,
-                elevation_level = ?, elevation_until = ?
+                elevation_level = ?, elevation_until = ?, external_sign_in = ?
              WHERE id = ? AND status = 'pending' AND expires_at > ?",
         )
         .bind(status)

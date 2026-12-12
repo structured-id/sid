@@ -355,6 +355,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- recorded when they were issued; the logout it owes names the same.
     issuer_id         BLOB CHECK (length(issuer_id) = 16) REFERENCES oidc_issuers(id),
     issued_sub        BLOB CHECK (length(issued_sub) = 16),
+    -- Another identity provider that signed the user in, if one did.
+    external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
     CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
@@ -365,6 +367,25 @@ CREATE INDEX IF NOT EXISTS idx_sessions_profile_id ON sessions(profile_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(client_id) WHERE client_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sessions_authenticated_by ON sessions(authenticated_by) WHERE authenticated_by IS NOT NULL;
+
+-- When an ended session was active: what the day's peak of concurrent
+-- sessions is counted from once its row is gone. No identity, secret or
+-- address; written by the trigger below on every session deletion and kept
+-- two days. Times are in the stored format (microseconds, UTC).
+CREATE TABLE IF NOT EXISTS session_intervals (
+    started_at TEXT NOT NULL,
+    ended_at   TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_intervals_ended_at ON session_intervals(ended_at);
+
+CREATE TRIGGER IF NOT EXISTS sessions_record_interval AFTER DELETE ON sessions
+WHEN min(OLD.expires_at, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
+     > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-2 days')
+BEGIN
+    INSERT INTO session_intervals (started_at, ended_at)
+    VALUES (OLD.created_at, min(OLD.expires_at, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')));
+END;
 
 -- A site's reports of its local application sessions under a session the
 -- issuer gave it. No reference to sessions: a report outlives its session's
@@ -726,6 +747,7 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     elevation_until TEXT,
     -- The holder's proof made for this code's sign-in, if one was.
     presentation    BLOB,
+    external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
 ) STRICT;
@@ -1399,8 +1421,10 @@ CREATE TABLE IF NOT EXISTS device_authorization_codes (
     assurance_level   TEXT CHECK (assurance_level IN ('basic', 'standard')),
     elevation_level   TEXT,
     elevation_until   TEXT,
+    external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((authorizing_session_id IS NULL AND authenticated_at IS NULL AND amr IS NULL
-            AND assurance_level IS NULL AND elevation_level IS NULL)
+            AND assurance_level IS NULL AND elevation_level IS NULL
+            AND external_sign_in IS NULL)
         OR (authorizing_session_id IS NOT NULL AND authenticated_at IS NOT NULL
             AND amr IS NOT NULL AND assurance_level IS NOT NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)

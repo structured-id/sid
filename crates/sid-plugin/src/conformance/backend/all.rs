@@ -404,6 +404,10 @@ macro_rules! __storage_conformance {
                 test_revoke_profile_ends_everything_in_one_transition
                 test_revoke_profile_over_a_changed_profile_writes_nothing
                 test_concurrent_revocations_apply_once
+                test_end_client_sessions_ends_only_that_client
+                test_end_all_sessions_leaves_none
+                test_list_active_sessions_filters
+                test_session_activity_keeps_what_was_active
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],session:
                 test_create_session_never_replaces

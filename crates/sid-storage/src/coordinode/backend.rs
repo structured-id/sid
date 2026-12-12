@@ -1012,6 +1012,60 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::delete_sessions_by_profile(self, profile_id, end, ctx).await
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::list_active_sessions(self, filter, now).await
+    }
+
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        CoordinodeBackend::session_activity(self, since, now).await
+    }
+
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>> {
+        CoordinodeBackend::export_session_intervals(self).await
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> Result<()> {
+        CoordinodeBackend::import_session_intervals(self, intervals, ctx).await
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<u64> {
+        CoordinodeBackend::prune_session_intervals(self, before, ctx).await
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_sessions_by_client(self, Some(client_id.to_owned()), end, ctx)
+            .await
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_sessions_by_client(self, None, end, ctx).await
+    }
+
     async fn revoke_profile(
         &self,
         profile: &Profile,
@@ -1136,9 +1190,10 @@ impl StorageBackend for CoordinodeBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> Result<bool> {
-        CoordinodeBackend::delete_application(self, id, ctx).await
+    ) -> Result<Option<Vec<Session>>> {
+        CoordinodeBackend::delete_application(self, id, end, ctx).await
     }
 
     async fn create_protected_resource(
