@@ -434,6 +434,16 @@ impl MockStorage {
         *self.unrecordable_admissions.lock().unwrap() = Some(namespace);
     }
 
+    /// Bind `session` to `device`, as a real store binds a native session of
+    /// the device's enrolled key at its commit (the backend conformance
+    /// suite holds them to it); this double does not model enrollment.
+    #[allow(dead_code)]
+    pub fn bind_session_device(&self, session: SessionId, device: DeviceId) {
+        let mut inner = self.inner.lock().unwrap();
+        let bound = inner.sessions.get_mut(&session).expect("a stored session");
+        bound.device = Some(device);
+    }
+
     /// From now on, admissions and state are recorded in every namespace.
     #[allow(dead_code)]
     pub fn record_admissions(&self) {
