@@ -175,6 +175,9 @@ impl ProfileStatus {
             // executed, so it moves on to Closed only.
             (Self::Revoked, Self::Revoked | Self::Closed) => Ok(target),
             (Self::Revoked, _) => Err("a revoked profile stays revoked"),
+            // A hold is lifted only by its own release: a revocation of a
+            // held profile ends its access and leaves it held.
+            (Self::LegalHold, Self::Revoked) => Err("a held profile stays held"),
             // An account in use, suspended or with a pending closure can be
             // revoked: a hard revocation does not wait for the closure, and
             // the closure can no longer be cancelled back to use.

@@ -347,6 +347,19 @@ fn test_transition_invalid_purged_to_anything() {
 }
 
 /// An account in use, suspended or with a pending closure can be revoked; a
+/// A legal hold is lifted only by its own release, never by a revocation:
+/// revoking a held profile ends its access and leaves it held. Bug
+/// prevented: a revocation replacing the hold, so a frozen closure was
+/// erased when due.
+#[test]
+fn test_a_legal_hold_is_not_lifted_by_a_revocation() {
+    assert!(
+        ProfileStatus::LegalHold
+            .transition_to(ProfileStatus::Revoked)
+            .is_err()
+    );
+}
+
 /// revoked one never returns to use: not reactivated, not under a hold that
 /// could later restore it, not into a cancellable closure. It only moves on
 /// to Closed, when a closure it was revoked during is executed. Its status
