@@ -1793,7 +1793,16 @@ impl Identity {
                     device_id.to_string(),
                 ))
                 .with_operation(command.completion(().encode_to_vec()));
-                self.storage.delete_device(device_id, ctx).await?;
+                // The device's sessions end with it: each owes its client's
+                // logout, and their access tokens stop at once.
+                self.cascade
+                    .remove_device(
+                        device_id,
+                        RevocationReason::UserRequested,
+                        &caller_id.to_string(),
+                        ctx,
+                    )
+                    .await?;
                 Ok(())
             })
             .await

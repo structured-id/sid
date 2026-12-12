@@ -2677,9 +2677,10 @@ impl StorageBackend for SqliteBackend {
     async fn delete_device(
         &self,
         id: sid_core::models::DeviceId,
+        end: &sid_core::models::SessionEnd,
         audit: MutationContext,
-    ) -> SidResult<()> {
-        self.delete_device_impl(id, audit).await
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.delete_device_impl(id, end, audit).await
     }
 
     async fn get_device_by_fingerprint(

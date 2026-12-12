@@ -298,7 +298,7 @@ pub async fn test_an_enrollment_without_current_authority_commits_nothing(
     let removed = Device::new(owner.profile.id, DeviceType::Mobile);
     backend.create_device(&removed, test_audit()).await.unwrap();
     backend
-        .delete_device(removed.id, test_audit())
+        .delete_device(removed.id, &super::test_session_end(), test_audit())
         .await
         .unwrap();
     let err = backend

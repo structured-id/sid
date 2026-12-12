@@ -247,15 +247,27 @@ impl SqliteBackend {
     pub(crate) async fn delete_device_impl(
         &self,
         id: DeviceId,
-        audit: MutationContext,
-    ) -> SidResult<()> {
+        end: &sid_core::models::SessionEnd,
+        mut audit: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
         let mut tx = self.begin_write().await?;
+        // The sessions bound to the device end with it.
+        let sessions = sqlx::query("DELETE FROM sessions WHERE device_id = ? RETURNING *")
+            .bind(uuid::Uuid::from(id))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("end the device's sessions: {e}")))?
+            .iter()
+            .map(super::session::row_to_session)
+            .collect::<SidResult<Vec<_>>>()?;
+        super::session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
         sqlx::query("DELETE FROM devices WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Self::commit_mutation(tx, &format!("device:{id}"), audit).await
+        Self::commit_mutation(tx, &format!("device:{id}"), audit).await?;
+        Ok(sessions)
     }
 
     pub(crate) async fn get_device_by_fingerprint_impl(

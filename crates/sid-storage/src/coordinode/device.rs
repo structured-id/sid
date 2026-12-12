@@ -424,14 +424,25 @@ impl CoordinodeBackend {
     pub(super) async fn delete_device(
         &self,
         device_id: DeviceId,
+        end: &sid_core::models::SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<()> {
-        self.mutate(format!("device:{device_id}"), ctx, move |tx| {
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        let end = end.clone();
+        self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
+            // The sessions bound to the device end with it.
+            let sessions = super::session::end_device_sessions(
+                tx,
+                uuid::Uuid::from(device_id),
+                &end,
+                &mut ctx,
+            )?;
             tx.run(
                 "MATCH (d:SidDevice) WHERE d.id = $id DETACH DELETE d",
                 Params::default().with("id", bin(device_id.as_bytes())),
             )?;
-            Ok(())
+            super::finalize(tx, &format!("device:{device_id}"), ctx)?;
+            Ok(super::Decision::Commit(sessions))
         })
         .await
     }

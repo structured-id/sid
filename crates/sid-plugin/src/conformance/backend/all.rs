@@ -179,6 +179,7 @@ macro_rules! __storage_conformance {
                 test_device_trust_changes
                 test_device_trust_limit_under_concurrency
                 test_device_by_fingerprint
+                test_removing_a_device_ends_its_sessions
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],device_auth:
                 test_device_auth_create_and_get
