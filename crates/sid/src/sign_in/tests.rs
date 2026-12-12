@@ -195,6 +195,47 @@ async fn browser_sign_in_delivers_cookie() {
     assert!(stored.browser_secret_hash.is_some());
 }
 
+/// The record of a session's creation names the client address the session
+/// was signed in from, as the session stores it. Bug prevented: the audit
+/// record kept no address, so a sign-in could not be traced to its client.
+#[tokio::test]
+async fn the_session_creation_audit_names_the_client_address() {
+    use sid_plugin::AuditLog as _;
+    let backend = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .await
+            .unwrap(),
+    );
+    let storage: Arc<dyn StorageBackend> = backend.clone();
+    let sign_in = sign_in(storage.clone());
+    let profile = stored_profile(storage.as_ref()).await;
+    let address: IpAddr = "198.51.100.23".parse().unwrap();
+    let session = sign_in.new_session(profile.id, Some(address));
+    let signed_in = sign_in
+        .sign_in(
+            &profile,
+            session,
+            CeremonyClient::Browser,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let records = sid_storage::sqlite::SqliteAuditLog::new(backend.pool().clone())
+        .query(&format!("profile:{}", profile.id), None, None)
+        .await
+        .unwrap();
+    let created = records
+        .iter()
+        .find(|r| r.action == "session.create")
+        .expect("the creation is audited");
+    assert_eq!(created.resource, signed_in.session_id.to_string());
+    assert_eq!(created.ip_address, Some(address));
+}
+
 /// The bug: a host serving browsers alone had to hand sign-in a token signer
 /// and its PEM pair it never uses. Without one, a browser sign-in and a
 /// browser sign-in owing a second factor both deliver the session cookie.
