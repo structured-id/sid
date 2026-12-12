@@ -251,6 +251,7 @@ async fn revoke(storage: &Arc<dyn StorageBackend>, pid: ProfileId) {
             ProfileStatus::Revoked,
             sid_core::models::RevocationReason::Admin,
             "admin",
+            None,
         )
         .await
         .unwrap();

@@ -346,6 +346,67 @@ async fn test_identity_rpcs_refuse_a_foreign_target() {
     );
 }
 
+/// The revocation facts owed now, as the relay worker claims them.
+async fn revocation_facts(svc: &TestServices) -> Vec<sid_core::models::event::Event> {
+    let relay = sid_core::models::WorkKind::new(sid_core::models::event::EVENT_RELAY_KIND).unwrap();
+    svc.storage
+        .claim_work(&[relay], "test", 100, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|work| {
+            serde_json::from_slice::<sid_core::models::event::Event>(&work.payload).unwrap()
+        })
+        .filter(|event| {
+            event.event_type == sid_core::models::event::event_types::REVOCATION_EXECUTED
+        })
+        .collect()
+}
+
+/// A revocation retried under the same operation key, as after a lost
+/// response, answers with what the first commit ended and owes one
+/// `sid.revocation.executed.v1` fact naming it. Bug prevented: a repeat
+/// writing the profile and the audit again and answering with a smaller
+/// count (the session ended the first time was not counted again).
+#[tokio::test]
+async fn test_revoke_profile_retried_answers_the_first_outcome() {
+    let f = fixture().await;
+    let token = issue_token(&f.svc.jwt, &f.victim, &["openid".to_string()]);
+    let request = || {
+        let mut req = Request::new(RevokeProfileRequest {
+            profile_id: Some(f.victim.id.into()),
+            reason: "user_requested".to_string(),
+        });
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        common::name_command(req.metadata_mut(), "revoke-once");
+        req
+    };
+
+    let first = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.entities_revoked >= 1, "the session ended: {first:?}");
+    let again = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.entities_revoked, first.entities_revoked);
+
+    let facts = revocation_facts(&f.svc).await;
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(facts[0].data["entity_id"], f.victim.id.to_string());
+    assert_eq!(facts[0].data["reason"], "user_requested");
+    assert_eq!(facts[0].data["cascade"]["sessions_killed"], 1);
+}
+
 /// Regression:another signed-in user cannot revoke the victim's profile
 /// (the revocation cascade ends every session and token of the account).
 #[tokio::test]
@@ -540,11 +601,13 @@ async fn test_a_revoked_profile_is_not_reactivated() {
     );
 }
 
-/// Regression: revoking a profile that is being closed keeps its closure
-/// state. Overwriting it with `suspended` would take the account out of the
-/// scheduled erasure and let an administrator reopen it.
+/// Regression: revoking a profile that is being closed makes it Revoked,
+/// which no administrator or cancelled closure reopens; the erasure its
+/// closure owes still runs when due (closure_lifecycle). Overwriting it with
+/// `suspended` let an administrator reopen it, and keeping the closing state
+/// let the owner's cancellation return it to use.
 #[tokio::test]
-async fn test_revoking_a_closing_profile_keeps_its_closure_state() {
+async fn test_revoking_a_closing_profile_ends_it_for_good() {
     let f = fixture().await;
     let mut closing = f
         .svc
@@ -587,10 +650,7 @@ async fn test_revoking_a_closing_profile_keeps_its_closure_state() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        victim.status,
-        sid_core::models::ProfileStatus::ClosureRequested
-    );
+    assert_eq!(victim.status, sid_core::models::ProfileStatus::Revoked);
     assert!(
         f.svc
             .storage

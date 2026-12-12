@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use sid_core::Result as SidResult;
 use sid_core::models::{
-    AuditEntry, CascadeTier, MutationContext, PatId, ProfileId, ProfileStatus, RevocationReason,
-    RevocationRequest, RevocationTarget, SessionEnd, SessionId,
+    AuditEntry, CascadeTier, MutationContext, OperationCompletion, PatId, ProfileId, ProfileStatus,
+    RevocationReason, RevocationRequest, RevocationTarget, SessionEnd, SessionId,
 };
 use sid_plugin::StorageBackend;
 use sid_plugin::cache::CacheError;
@@ -68,13 +68,17 @@ impl RevocationCascadeService {
     /// owes, its PATs, credentials and consents) in one storage transition,
     /// then stop the ended sessions' access tokens in every process. The
     /// revoked records are kept by status. A concurrent change of the profile
-    /// is read again and the revocation applied over it.
+    /// is read again and the revocation applied over it. The commit owes the
+    /// revocation's `sid.revocation.executed.v1` event; a keyed command's
+    /// `completion` records what it ended, so its retry answers the same and
+    /// revokes nothing again.
     pub async fn revoke_profile(
         &self,
         profile_id: ProfileId,
         status: ProfileStatus,
         reason: RevocationReason,
         initiated_by: &str,
+        completion: Option<OperationCompletion>,
     ) -> SidResult<RevocationRequest> {
         debug_assert!(!status.can_authenticate(), "a revocation ends sign-in");
         let mut req = RevocationRequest::new(
@@ -92,21 +96,21 @@ impl RevocationCascadeService {
                 .await?
                 .ok_or_else(|| sid_core::Error::NotFound(format!("profile {profile_id}")))?;
             // The profile moves to `status` where its lifecycle allows it (in
-            // use or suspended). A closing, closed or held account keeps its
-            // state: it stays on its way to erasure, and none becomes
-            // reactivatable by this.
+            // use, suspended, or with a pending closure). A closed or held
+            // account keeps its state: it stays on its way to erasure, and
+            // none becomes reactivatable by this.
             if let Ok(next) = profile.status.transition_to(status) {
                 profile.status = next;
             }
             profile.updated_at = jiff::Timestamp::now();
+            let mut ctx =
+                MutationContext::from(AuditEntry::system("profile.revoke", profile_id.to_string()));
+            if let Some(completion) = &completion {
+                ctx = ctx.with_operation(completion.clone());
+            }
             revoked = self
                 .storage
-                .revoke_profile(
-                    &profile,
-                    &end,
-                    initiated_by,
-                    AuditEntry::system("profile.revoke", profile_id.to_string()).into(),
-                )
+                .revoke_profile(&profile, &end, initiated_by, ctx)
                 .await?;
             if revoked.is_some() {
                 break;

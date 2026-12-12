@@ -502,6 +502,9 @@ pub mod event_types {
     pub const FEDERATION_SYNC_COMPLETED: &str = "sid.federation.sync_completed.v1";
 
     // Revocation
+    /// A revocation committed: the entity, its reason and actor, and what
+    /// its cascade ended.
+    pub const REVOCATION_EXECUTED: &str = "sid.revocation.executed.v1";
     pub const CREDENTIAL_REVOKED: &str = "sid.credential.revoked.v1";
     pub const REFRESH_TOKEN_REVOKED: &str = "sid.token.refresh_revoked.v1";
     pub const PROFILE_SUSPENDED: &str = "sid.profile.suspended.v1";

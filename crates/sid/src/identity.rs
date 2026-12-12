@@ -1405,10 +1405,12 @@ impl Identity {
 
     /// End everything a Profile holds. Named even by its owner: revocation
     /// ends every session of the Profile, so it is never implied by the
-    /// caller's context.
+    /// caller's context. A retry of the same operation answers with what the
+    /// first commit ended and revokes, audits and announces nothing again.
     pub async fn revoke_profile(
         &self,
         caller: &Caller,
+        operation: OperationContext,
         req: RevokeProfileRequest,
     ) -> Result<RevokeProfileResponse, IdentityError> {
         let profile_id = wire_id(req.profile_id.as_ref(), "profile_id")?;
@@ -1435,23 +1437,32 @@ impl Identity {
         if reason != RevocationReason::UserRequested {
             caller.require_admin()?;
         }
-        let revocation = self
-            .cascade
-            .revoke_profile(
-                profile_id,
-                sid_core::models::ProfileStatus::Revoked,
-                reason,
-                &caller.profile_id.to_string(),
-            )
+        let command =
+            KeyedCommand::by_profile::<keyed::RevokeProfile>(caller.profile_id, operation, &req);
+        let counts: sid_core::models::RevocationCounts = command
+            .execute_recorded(&*self.storage, || async {
+                self.cascade
+                    .revoke_profile(
+                        profile_id,
+                        sid_core::models::ProfileStatus::Revoked,
+                        reason,
+                        &caller.profile_id.to_string(),
+                        Some(command.effect_completion()),
+                    )
+                    .await?;
+                // What this commit ended, as it recorded it.
+                Ok(command.recorded_effect(&*self.storage).await?)
+            })
             .await
-            .map_err(|e| internal("revoke profile", e))?;
+            .map_err(CommandError::<IdentityError>::refusal)?;
         info!(
             profile_id = %profile_id,
-            entities_revoked = revocation.total_revoked(),
+            entities_revoked = counts.total(),
             "Profile revoked",
         );
         Ok(RevokeProfileResponse {
-            entities_revoked: revocation.total_revoked() as i32,
+            entities_revoked: i32::try_from(counts.total())
+                .map_err(|e| internal("count revoked entities", e))?,
         })
     }
 

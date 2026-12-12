@@ -4225,20 +4225,38 @@ impl StorageBackend for MockStorage {
         for session in &sessions {
             ctx.work.extend(end.owed_by(session, &retries));
         }
+        let credentials = inner
+            .credentials
+            .values()
+            .filter(|c| c.profile_id == profile.id && c.status.is_active())
+            .count() as u64;
+        let consents = inner
+            .consents
+            .values()
+            .filter(|c| {
+                c.profile_id == profile.id
+                    && c.status == sid_core::models::consent::ConsentStatus::Active
+            })
+            .count() as u64;
+        // This double keeps no PATs (see `revoke_active_pats_by_profile`).
+        let revocation = sid_core::models::ProfileRevocation {
+            sessions,
+            pats: 0,
+            credentials,
+            consents,
+        };
+        revocation.record(profile.id, end, &mut ctx)?;
         // A completed command commits nothing, as the stores refuse it.
         inner.owe(&ctx)?;
         inner.profiles.insert(profile.id, next);
         inner.sessions.retain(|_, s| s.profile_id != profile.id);
-        let mut credentials = 0;
         for c in inner
             .credentials
             .values_mut()
             .filter(|c| c.profile_id == profile.id && c.status.is_active())
         {
             c.status = sid_core::models::credential::CredentialStatus::Revoked;
-            credentials += 1;
         }
-        let mut consents = 0;
         for consent in inner
             .consents
             .values_mut()
@@ -4246,16 +4264,9 @@ impl StorageBackend for MockStorage {
         {
             if let Some(active) = consent.as_active() {
                 active.revoke_all();
-                consents += 1;
             }
         }
-        // This double keeps no PATs (see `revoke_active_pats_by_profile`).
-        Ok(Some(sid_core::models::ProfileRevocation {
-            sessions,
-            pats: 0,
-            credentials,
-            consents,
-        }))
+        Ok(Some(revocation))
     }
 
     async fn update_oauth2_client(

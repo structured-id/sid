@@ -327,6 +327,7 @@ impl AccountClosureService {
                 ProfileStatus::Closed,
                 RevocationReason::GdprErasure,
                 "system",
+                None,
             )
             .await?;
 
