@@ -486,6 +486,67 @@ async fn test_revoked_profile_cannot_authenticate_and_keeps_revoked_credentials(
     );
 }
 
+/// Regression: revoking a profile that is being closed keeps its closure
+/// state. Overwriting it with `suspended` would take the account out of the
+/// scheduled erasure and let an administrator reopen it.
+#[tokio::test]
+async fn test_revoking_a_closing_profile_keeps_its_closure_state() {
+    let f = fixture().await;
+    let mut closing = f
+        .svc
+        .storage
+        .get_profile(f.victim.id)
+        .await
+        .unwrap()
+        .unwrap();
+    closing.status = sid_core::models::ProfileStatus::ClosureRequested;
+    assert!(
+        f.svc
+            .storage
+            .update_profile(&closing, AuditEntry::system("test", "closing").into())
+            .await
+            .unwrap()
+    );
+    let admin = Profile::new(Some("admin"));
+    f.svc
+        .storage
+        .create_profile(&admin, AuditEntry::system("test", "admin").into())
+        .await
+        .unwrap();
+    let token = issue_admin_token(&f.svc.jwt, admin.id);
+    f.svc
+        .identity
+        .revoke_profile(authed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &token,
+        ))
+        .await
+        .expect("administrator revokes");
+
+    let victim = f
+        .svc
+        .storage
+        .get_profile(f.victim.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        victim.status,
+        sid_core::models::ProfileStatus::ClosureRequested
+    );
+    assert!(
+        f.svc
+            .storage
+            .get_session(f.session.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// The owner reads and edits their own account, naming it or not.
 #[tokio::test]
 async fn test_identity_rpcs_allow_the_owner() {

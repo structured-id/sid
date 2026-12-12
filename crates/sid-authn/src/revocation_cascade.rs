@@ -61,8 +61,9 @@ impl RevocationCascadeService {
         }
     }
 
-    /// Revoke a profile: move it to `status`, which refuses every sign-in,
-    /// and end what it holds (its sessions with the back-channel logout each
+    /// Revoke a profile: move an account in use to `status`, which refuses
+    /// every sign-in (a closing, closed or held one keeps its own state), and
+    /// end what it holds (its sessions with the back-channel logout each
     /// owes, its PATs, credentials and consents) in one storage transition,
     /// then stop the ended sessions' access tokens in every process. The
     /// revoked records are kept by status. A concurrent change of the profile
@@ -89,7 +90,12 @@ impl RevocationCascadeService {
                 .get_profile(profile_id)
                 .await?
                 .ok_or_else(|| sid_core::Error::NotFound(format!("profile {profile_id}")))?;
-            profile.status = status;
+            // Only an account in use moves to `status`. One already refusing
+            // sign-in keeps its state: a closing or closed account stays on
+            // its way to erasure, and none becomes reactivatable by this.
+            if profile.status.is_in_use() {
+                profile.status = status;
+            }
             profile.updated_at = jiff::Timestamp::now();
             revoked = self
                 .storage
