@@ -308,7 +308,6 @@ macro_rules! __storage_conformance {
                 test_add_machine_credential_limit_under_concurrency
                 test_rotate_machine_credential
                 test_revoke_machine_credential_is_scoped
-                test_cascade_revokes_grace_period_credentials
                 test_machine_users_by_client_and_project
                 test_machine_credentials_listing_and_expiry
                 test_impersonation_grants

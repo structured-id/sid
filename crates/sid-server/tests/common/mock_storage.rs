@@ -6497,23 +6497,6 @@ impl StorageBackend for MockStorage {
             None => Ok(false),
         }
     }
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        _audit: MutationContext,
-    ) -> SidResult<u64> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut count = 0u64;
-        for c in &mut inner.machine_credentials {
-            if c.machine_user_id == id
-                && matches!(c.status, sid_core::models::CredentialStatus::Active)
-            {
-                c.status = sid_core::models::CredentialStatus::Revoked;
-                count += 1;
-            }
-        }
-        Ok(count)
-    }
     async fn list_machine_credentials_by_user(
         &self,
         id: MachineUserId,

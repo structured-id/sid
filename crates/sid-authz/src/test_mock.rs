@@ -2315,13 +2315,6 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        _: MachineUserId,
-        _audit: MutationContext,
-    ) -> Result<u64> {
-        unimplemented!()
-    }
     async fn list_machine_credentials_by_user(
         &self,
         _: MachineUserId,

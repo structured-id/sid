@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use sid_core::Result as SidResult;
 use sid_core::models::{
-    AuditEntry, CascadeTier, MachineUserId, MutationContext, PatId, ProfileId, RevocationReason,
+    AuditEntry, CascadeTier, MutationContext, PatId, ProfileId, RevocationReason,
     RevocationRequest, RevocationTarget, SessionEnd, SessionId,
 };
 use sid_plugin::StorageBackend;
@@ -359,61 +359,6 @@ impl RevocationCascadeService {
             .await?;
 
         req.complete();
-        Ok(req)
-    }
-
-    /// Suspend a machine user and revoke all active credentials.
-    ///
-    /// Cascade order:
-    /// 1. Delete (soft) the machine user.
-    /// 2. Revoke all usable credentials (Tier 2: fast).
-    pub async fn suspend_machine_user(
-        &self,
-        mu_id: MachineUserId,
-        reason: RevocationReason,
-        initiated_by: &str,
-    ) -> SidResult<RevocationRequest> {
-        let mut req = RevocationRequest::new(
-            RevocationTarget::MachineUser,
-            mu_id.to_string(),
-            reason,
-            initiated_by,
-        );
-
-        // 1. Set machine user status = deleted (soft delete via storage).
-        self.storage
-            .delete_machine_user(
-                mu_id,
-                AuditEntry::system("machine_user.suspend", mu_id.to_string()).into(),
-            )
-            .await?;
-
-        // 2. Revoke all active credentials atomically.
-        // Uses UPDATE ... WHERE status = 'active' — no TOCTOU race.
-        let cred_count = self
-            .storage
-            .revoke_active_machine_credentials_by_user(
-                mu_id,
-                AuditEntry::system("credential.cascade_revoke", mu_id.to_string()).into(),
-            )
-            .await?;
-
-        if cred_count > 0 {
-            for _ in 0..cred_count {
-                req.add_cascade(
-                    RevocationTarget::Credential,
-                    format!("machine_user:{mu_id}"),
-                    CascadeTier::Fast,
-                );
-            }
-        }
-
-        req.complete();
-        info!(
-            machine_user_id = %mu_id,
-            credentials_revoked = cred_count,
-            "Machine user suspended with cascade",
-        );
         Ok(req)
     }
 }

@@ -1985,16 +1985,6 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Atomically revoke all usable credentials for a machine user. Returns count.
-    ///
-    /// Uses `UPDATE ... WHERE machine_user_id = ? AND status IN ('active', ...)` — no TOCTOU.
-    /// Used by cascade revocation (machine user suspension).
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        ctx: MutationContext,
-    ) -> Result<u64>;
-
     /// List credentials for a machine user.
     async fn list_machine_credentials_by_user(
         &self,

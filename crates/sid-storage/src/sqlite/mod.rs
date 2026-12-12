@@ -3001,15 +3001,6 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: sid_core::models::MachineUserId,
-        audit: MutationContext,
-    ) -> SidResult<u64> {
-        self.revoke_active_machine_credentials_by_user_impl(id, audit)
-            .await
-    }
-
     async fn list_machine_credentials_by_user(
         &self,
         id: sid_core::models::MachineUserId,

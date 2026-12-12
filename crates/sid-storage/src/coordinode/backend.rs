@@ -2224,14 +2224,6 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::revoke_machine_credential(self, machine_user_id, kid, ctx).await
     }
 
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        ctx: MutationContext,
-    ) -> Result<u64> {
-        CoordinodeBackend::revoke_active_machine_credentials_by_user(self, id, ctx).await
-    }
-
     async fn list_machine_credentials_by_user(
         &self,
         id: MachineUserId,

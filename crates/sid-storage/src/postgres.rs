@@ -7927,31 +7927,6 @@ impl StorageBackend for PostgresBackend {
         Ok(true)
     }
 
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        audit: MutationContext,
-    ) -> SidResult<u64> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
-        let result = sqlx::query(
-            "UPDATE machine_user_credentials SET status = 'revoked'
-            WHERE machine_user_id = $1 AND status IN ('active', 'grace_period')",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(format!("Bulk revoke failed: {}", e)))?;
-        Self::audit_in_tx(&mut tx, &format!("machine_user:{id}:credentials"), audit).await?;
-        tx.commit()
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(result.rows_affected())
-    }
-
     async fn get_provisioning_connector(
         &self,
         id: sid_core::models::ProvisioningConnectorId,
