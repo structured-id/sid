@@ -69,18 +69,21 @@ impl RevocationCascadeService {
     /// then stop the ended sessions' access tokens in every process. The
     /// revoked records are kept by status. A concurrent change of the profile
     /// is read again and the revocation applied over it. The commit owes the
-    /// revocation's `sid.revocation.executed.v1` event; a keyed command's
-    /// `completion` records what it ended, so its retry answers the same and
-    /// revokes nothing again.
+    /// revocation's `sid.revocation.executed.v1` event and writes `audit`,
+    /// the initiator's entry under the authority it acted on, naming the
+    /// same revocation; a keyed command's `completion` records what it
+    /// ended, so its retry answers the same and revokes nothing again.
     pub async fn revoke_profile(
         &self,
         profile_id: ProfileId,
         status: ProfileStatus,
         reason: RevocationReason,
-        initiated_by: &str,
+        audit: AuditEntry,
         completion: Option<OperationCompletion>,
     ) -> SidResult<RevocationRequest> {
         debug_assert!(!status.can_authenticate(), "a revocation ends sign-in");
+        let initiated_by = audit.actor_id.clone();
+        let initiated_by = initiated_by.as_str();
         let mut req = RevocationRequest::new(
             RevocationTarget::Profile,
             profile_id.to_string(),
@@ -103,8 +106,7 @@ impl RevocationCascadeService {
                 profile.status = next;
             }
             profile.updated_at = jiff::Timestamp::now();
-            let mut ctx =
-                MutationContext::from(AuditEntry::system("profile.revoke", profile_id.to_string()));
+            let mut ctx = MutationContext::from(audit.clone());
             if let Some(completion) = &completion {
                 ctx = ctx.with_operation(completion.clone());
             }

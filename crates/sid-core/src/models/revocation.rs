@@ -53,9 +53,11 @@ impl ProfileRevocation {
 
     /// Record this revocation of `profile` under `end` in `ctx`, the
     /// transaction that commits it: its `sid.revocation.executed.v1` event
-    /// as owed work and, for a keyed command, its counts as the command's
+    /// as owed work, the same revocation (its id, reason and what it ended)
+    /// in the audit entry the transaction writes beside the actor's own
+    /// metadata, and, for a keyed command, its counts as the command's
     /// result. A retry of that command answers with these counts and owes
-    /// no second event.
+    /// no second event or audit record.
     pub fn record(
         &self,
         profile: super::ProfileId,
@@ -63,7 +65,21 @@ impl ProfileRevocation {
         ctx: &mut super::MutationContext,
     ) -> crate::Result<()> {
         let counts = self.counts();
-        ctx.work.push(executed_event(profile, end, counts).relay());
+        let event = executed_event(profile, end, counts);
+        let mut metadata = match core::mem::take(&mut ctx.audit.metadata) {
+            serde_json::Value::Object(fields) => fields,
+            serde_json::Value::Null => serde_json::Map::new(),
+            other => {
+                return Err(crate::Error::Internal(format!(
+                    "revocation audit metadata is not an object: {other}"
+                )));
+            }
+        };
+        for field in ["revocation_id", "reason", "cascade"] {
+            metadata.insert(field.to_owned(), event.data[field].clone());
+        }
+        ctx.audit.metadata = serde_json::Value::Object(metadata);
+        ctx.work.push(event.relay());
         ctx.record_effect(&counts)
     }
 }

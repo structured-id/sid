@@ -78,6 +78,8 @@ pub struct MockStorageInner {
     session_audits: Vec<AuditEntry>,
     /// Audit entries passed to `create_machine_user`, in order.
     machine_user_audits: Vec<AuditEntry>,
+    /// Audit entries committed with profile revocations, in order.
+    revocation_audits: Vec<AuditEntry>,
     devices: HashMap<DeviceId, Device>,
     /// Audit entries of device writes, in order.
     device_audits: Vec<AuditEntry>,
@@ -836,6 +838,12 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn session_audits(&self) -> Vec<AuditEntry> {
         self.inner.lock().unwrap().session_audits.clone()
+    }
+
+    /// Audit entries committed with profile revocations, in order.
+    #[allow(dead_code)]
+    pub fn revocation_audits(&self) -> Vec<AuditEntry> {
+        self.inner.lock().unwrap().revocation_audits.clone()
     }
 
     /// Audit entries written with created machine users, in order.
@@ -4266,6 +4274,7 @@ impl StorageBackend for MockStorage {
                 active.revoke_all();
             }
         }
+        inner.revocation_audits.push(ctx.audit);
         Ok(Some(revocation))
     }
 

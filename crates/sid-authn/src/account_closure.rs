@@ -326,7 +326,8 @@ impl AccountClosureService {
                 profile_id,
                 ProfileStatus::Closed,
                 RevocationReason::GdprErasure,
-                "system",
+                // The closure's own erasure: a system action.
+                AuditEntry::system("profile.revoke", profile_id.to_string()),
                 None,
             )
             .await?;

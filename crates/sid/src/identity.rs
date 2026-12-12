@@ -1437,6 +1437,18 @@ impl Identity {
         if reason != RevocationReason::UserRequested {
             caller.require_admin()?;
         }
+        // The authority it acts on: the owner's own request for their
+        // profile, an administrator's decision otherwise.
+        let actor = caller.profile_id.to_string();
+        let target = profile_id.to_string();
+        let audit = if reason == RevocationReason::UserRequested && caller.profile_id == profile_id
+        {
+            AuditEntry::user(actor, "profile.revoke", target)
+                .with_metadata(serde_json::json!({ "authority": "owner" }))
+        } else {
+            AuditEntry::admin(actor, "profile.revoke", target)
+                .with_metadata(serde_json::json!({ "authority": "admin" }))
+        };
         let command =
             KeyedCommand::by_profile::<keyed::RevokeProfile>(caller.profile_id, operation, &req);
         let counts: sid_core::models::RevocationCounts = command
@@ -1446,7 +1458,7 @@ impl Identity {
                         profile_id,
                         sid_core::models::ProfileStatus::Revoked,
                         reason,
-                        &caller.profile_id.to_string(),
+                        audit.clone(),
                         Some(command.effect_completion()),
                     )
                     .await?;

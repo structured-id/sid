@@ -363,24 +363,36 @@ async fn revocation_facts(svc: &TestServices) -> Vec<sid_core::models::event::Ev
         .collect()
 }
 
-/// A revocation retried under the same operation key, as after a lost
-/// response, answers with what the first commit ended and owes one
-/// `sid.revocation.executed.v1` fact naming it. Bug prevented: a repeat
-/// writing the profile and the audit again and answering with a smaller
-/// count (the session ended the first time was not counted again).
+/// `msg` from the bearer of `token` as the command named `key`.
+fn keyed<T>(msg: T, token: &str, key: &str) -> Request<T> {
+    let mut req = Request::new(msg);
+    req.metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    common::name_command(req.metadata_mut(), key);
+    req
+}
+
+/// An administrator's revocation of another's profile, retried under the
+/// same operation key as after a lost response, answers with what the first
+/// commit ended, and leaves one audit record and one
+/// `sid.revocation.executed.v1` fact. The audit is the administrator's
+/// under administrative authority, and names the reason, the fact's
+/// revocation id and what the cascade ended. Bugs prevented: a repeat
+/// writing the profile and the audit again with a smaller count; an audit
+/// recorded as a system action naming none of the revocation.
 #[tokio::test]
 async fn test_revoke_profile_retried_answers_the_first_outcome() {
     let f = fixture().await;
-    let token = issue_token(&f.svc.jwt, &f.victim, &["openid".to_string()]);
+    let admin = issue_admin_token(&f.svc.jwt, f.attacker.id);
     let request = || {
-        let mut req = Request::new(RevokeProfileRequest {
-            profile_id: Some(f.victim.id.into()),
-            reason: "user_requested".to_string(),
-        });
-        req.metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        common::name_command(req.metadata_mut(), "revoke-once");
-        req
+        keyed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "admin".to_string(),
+            },
+            &admin,
+            "revoke-once",
+        )
     };
 
     let first = f
@@ -390,7 +402,8 @@ async fn test_revoke_profile_retried_answers_the_first_outcome() {
         .await
         .unwrap()
         .into_inner();
-    assert!(first.entities_revoked >= 1, "the session ended: {first:?}");
+    // The fixture's one session and one credential.
+    assert_eq!(first.entities_revoked, 2, "{first:?}");
     let again = f
         .svc
         .identity
@@ -402,9 +415,67 @@ async fn test_revoke_profile_retried_answers_the_first_outcome() {
 
     let facts = revocation_facts(&f.svc).await;
     assert_eq!(facts.len(), 1, "{facts:?}");
-    assert_eq!(facts[0].data["entity_id"], f.victim.id.to_string());
-    assert_eq!(facts[0].data["reason"], "user_requested");
-    assert_eq!(facts[0].data["cascade"]["sessions_killed"], 1);
+    let fact = &facts[0].data;
+    assert_eq!(fact["entity_id"], f.victim.id.to_string());
+    assert_eq!(fact["reason"], "admin");
+    assert_eq!(fact["by"], f.attacker.id.to_string());
+    assert_eq!(fact["cascade"]["sessions_killed"], 1);
+
+    let audits = f.svc.mock_storage.revocation_audits();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    let audit = &audits[0];
+    assert_eq!(audit.actor_id, f.attacker.id.to_string());
+    assert_eq!(audit.actor_type, sid_core::models::ActorType::Admin);
+    assert_eq!(audit.action, "profile.revoke");
+    assert_eq!(audit.resource, f.victim.id.to_string());
+    assert_eq!(audit.metadata["authority"], "admin");
+    assert_eq!(audit.metadata["reason"], "admin");
+    assert_eq!(audit.metadata["revocation_id"], fact["revocation_id"]);
+    assert_eq!(audit.metadata["cascade"], fact["cascade"]);
+}
+
+/// An owner revoking their own profile ends the very session they asked
+/// from, so its retry under the same key is refused as unauthenticated
+/// before any result is read; the first commit's audit is the owner's,
+/// under the owner's own authority. Bug prevented: an ended session
+/// reading the outcome of a command, or an owner's revocation audited as
+/// an administrator's or the system's.
+#[tokio::test]
+async fn test_revoking_ones_own_profile_ends_the_asking_session() {
+    let f = fixture().await;
+    let (token, _) = common::issue_token_with_session(
+        &f.svc.jwt,
+        &f.victim,
+        &["openid".to_string()],
+        f.session.clone(),
+    );
+    let request = || {
+        keyed(
+            RevokeProfileRequest {
+                profile_id: Some(f.victim.id.into()),
+                reason: "user_requested".to_string(),
+            },
+            &token,
+            "revoke-own",
+        )
+    };
+
+    f.svc.identity.revoke_profile(request()).await.unwrap();
+    let again = f
+        .svc
+        .identity
+        .revoke_profile(request())
+        .await
+        .expect_err("the asking session ended");
+    assert_eq!(again.code(), Code::Unauthenticated);
+
+    let audits = f.svc.mock_storage.revocation_audits();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0].actor_id, f.victim.id.to_string());
+    assert_eq!(audits[0].actor_type, sid_core::models::ActorType::User);
+    assert_eq!(audits[0].metadata["authority"], "owner");
+    assert_eq!(audits[0].metadata["reason"], "user_requested");
+    assert_eq!(revocation_facts(&f.svc).await.len(), 1);
 }
 
 /// Regression:another signed-in user cannot revoke the victim's profile
