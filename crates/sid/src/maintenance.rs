@@ -520,11 +520,14 @@ pub async fn enforce_migration_deadline(storage: &dyn StorageBackend, deadline_d
 
 // ─── Closure execution (closing → Closed) ───────────────────────
 
-/// Profile states in which a closure request is pending.
-const CLOSING_STATES: [ProfileStatus; 3] = [
+/// Profile states in which a closure request can be pending: the closing
+/// ones, and Revoked, which a closure pending when the profile was revoked
+/// still erases.
+const CLOSING_STATES: [ProfileStatus; 4] = [
     ProfileStatus::ClosureRequested,
     ProfileStatus::ExportAvailable,
     ProfileStatus::GracePeriod,
+    ProfileStatus::Revoked,
 ];
 
 /// One run of closure execution: every pending closure whose grace period
@@ -546,13 +549,16 @@ pub async fn execute_due_closures(
         };
         for profile in &profiles {
             let request = match storage.get_closure_request(profile.id).await {
-                Ok(Some(request)) => request,
-                Ok(None) => {
-                    warn!(profile_id = %profile.id, "Closing profile without a closure request");
-                    continue;
-                }
+                Ok(Some(request)) if request.is_pending() => request,
                 Err(e) => {
                     warn!(profile_id = %profile.id, error = %e, "Closure request lookup failed");
+                    continue;
+                }
+                // A revoked profile with no closure, or one whose closure was
+                // cancelled before it was revoked, owes no erasure.
+                Ok(_) if status == ProfileStatus::Revoked => continue,
+                Ok(_) => {
+                    warn!(profile_id = %profile.id, "Closing profile without a pending closure request");
                     continue;
                 }
             };

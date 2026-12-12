@@ -9233,7 +9233,8 @@ impl StorageBackend for PostgresBackend {
             return Ok(false);
         }
         let counted = sqlx::query(
-            "UPDATE closure_requests SET cancel_count = cancel_count + 1 WHERE profile_id = $1",
+            "UPDATE closure_requests SET cancel_count = cancel_count + 1, grace_period_end = NULL \
+             WHERE profile_id = $1",
         )
         .bind(profile.id)
         .execute(&mut *tx)

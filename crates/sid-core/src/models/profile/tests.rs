@@ -346,15 +346,20 @@ fn test_transition_invalid_purged_to_anything() {
     );
 }
 
-/// An account in use or suspended can be revoked; a revoked one goes
-/// nowhere: not back to use, not under a hold that could later restore it,
-/// not into a cancellable closure. Its status refuses sign-in.
+/// An account in use, suspended or with a pending closure can be revoked; a
+/// revoked one never returns to use: not reactivated, not under a hold that
+/// could later restore it, not into a cancellable closure. It only moves on
+/// to Closed, when a closure it was revoked during is executed. Its status
+/// refuses sign-in.
 #[test]
 fn test_revoked_is_reached_and_never_left() {
     for from in [
         ProfileStatus::Active,
         ProfileStatus::Provisioned,
         ProfileStatus::Suspended,
+        ProfileStatus::ClosureRequested,
+        ProfileStatus::ExportAvailable,
+        ProfileStatus::GracePeriod,
     ] {
         assert_eq!(
             from.transition_to(ProfileStatus::Revoked),
@@ -368,22 +373,59 @@ fn test_revoked_is_reached_and_never_left() {
         ProfileStatus::Suspended,
         ProfileStatus::LegalHold,
         ProfileStatus::ClosureRequested,
-        ProfileStatus::Closed,
+        ProfileStatus::ExportAvailable,
+        ProfileStatus::GracePeriod,
+        ProfileStatus::Purged,
     ] {
         assert!(
             ProfileStatus::Revoked.transition_to(to).is_err(),
             "revoked went to {to:?}"
         );
     }
+    assert_eq!(
+        ProfileStatus::Revoked.transition_to(ProfileStatus::Closed),
+        Ok(ProfileStatus::Closed)
+    );
     assert!(!ProfileStatus::Revoked.can_authenticate());
     assert!(!ProfileStatus::Revoked.is_in_use());
+    assert!(!ProfileStatus::Revoked.is_closing());
     assert_eq!(ProfileStatus::Revoked.as_str(), "revoked");
-    assert!(
-        ProfileStatus::GracePeriod
-            .transition_to(ProfileStatus::Revoked)
-            .is_err(),
-        "a closing account keeps its closure"
-    );
+}
+
+/// Every status reads back from the text a store keeps it as. A status the
+/// parser did not list (Revoked was missing) made every stored profile in
+/// it unreadable.
+#[test]
+fn test_every_status_reads_back_from_its_stored_text() {
+    // The match is exhaustive: a new status has to be added here.
+    let all = |s: ProfileStatus| match s {
+        ProfileStatus::Active
+        | ProfileStatus::Provisioned
+        | ProfileStatus::Suspended
+        | ProfileStatus::Revoked
+        | ProfileStatus::ClosureRequested
+        | ProfileStatus::ExportAvailable
+        | ProfileStatus::GracePeriod
+        | ProfileStatus::LegalHold
+        | ProfileStatus::Closed
+        | ProfileStatus::Purged => s,
+    };
+    for status in [
+        ProfileStatus::Active,
+        ProfileStatus::Provisioned,
+        ProfileStatus::Suspended,
+        ProfileStatus::Revoked,
+        ProfileStatus::ClosureRequested,
+        ProfileStatus::ExportAvailable,
+        ProfileStatus::GracePeriod,
+        ProfileStatus::LegalHold,
+        ProfileStatus::Closed,
+        ProfileStatus::Purged,
+    ]
+    .map(all)
+    {
+        assert_eq!(status.as_str().parse::<ProfileStatus>(), Ok(status));
+    }
 }
 
 #[test]

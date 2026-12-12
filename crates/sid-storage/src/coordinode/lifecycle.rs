@@ -278,7 +278,8 @@ impl CoordinodeBackend {
             }
             let counted = tx.run(
                 "MATCH (c:SidClosureRequest) WHERE c.profile_id = $id
-                 SET c.cancel_count = c.cancel_count + 1 RETURN c.profile_id AS id",
+                 SET c.cancel_count = c.cancel_count + 1, c.grace_period_end = null
+                 RETURN c.profile_id AS id",
                 Params::default().with("id", bin(profile.id.as_bytes())),
             )?;
             if counted.is_empty() {
