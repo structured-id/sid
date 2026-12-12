@@ -53,6 +53,41 @@ pub fn auth_method(amr: &[String]) -> SessionAuthMethod {
     }
 }
 
+/// The most sessions active at once within `[since, now]`, from when each
+/// was active: a session active at `since` counts from it, and one ending
+/// at the instant another starts is not active with it.
+pub fn peak_active(
+    intervals: &[(jiff::Timestamp, jiff::Timestamp)],
+    since: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> u32 {
+    let mut events: Vec<(jiff::Timestamp, i32)> = Vec::with_capacity(intervals.len() * 2);
+    for &(start, end) in intervals {
+        let start = start.max(since);
+        if end <= since || start > now || end <= start {
+            continue;
+        }
+        events.push((start, 1));
+        if end <= now {
+            events.push((end, -1));
+        }
+    }
+    // At one instant an end comes before a start: -1 sorts before +1.
+    events.sort_unstable();
+    let (mut active, mut peak) = (0i64, 0i64);
+    for (_, change) in events {
+        active += i64::from(change);
+        peak = peak.max(active);
+    }
+    u32::try_from(peak).unwrap_or(u32::MAX)
+}
+
+/// The start of the UTC day `now` falls in.
+fn day_start(now: jiff::Timestamp) -> jiff::Timestamp {
+    let day = now.as_second().div_euclid(86_400) * 86_400;
+    jiff::Timestamp::from_second(day).expect("a day start within the range of `now`")
+}
+
 /// Who a session belongs to, as the listing shows and searches it.
 #[derive(Default)]
 struct Holder {
@@ -198,10 +233,17 @@ impl Admin {
     /// application.
     pub async fn session_stats(&self, caller: &Caller) -> Result<SessionStats, AdminError> {
         caller.require_admin()?;
+        let now = jiff::Timestamp::now();
         let sessions = self
             .storage
-            .list_active_sessions(&SessionFilter::default(), jiff::Timestamp::now())
+            .list_active_sessions(&SessionFilter::default(), now)
             .await?;
+        let since = day_start(now);
+        let peak_today = peak_active(
+            &self.storage.session_activity(since, now).await?,
+            since,
+            now,
+        );
         let users: HashSet<ProfileId> = sessions.iter().map(|s| s.profile_id).collect();
         let mut by_client: HashMap<&str, (u32, HashSet<ProfileId>)> = HashMap::new();
         for session in &sessions {
@@ -229,8 +271,8 @@ impl Admin {
         Ok(SessionStats {
             total_active: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
             active_users: u32::try_from(users.len()).unwrap_or(u32::MAX),
+            peak_today,
             by_client: counts,
-            ..Default::default()
         })
     }
 
@@ -381,6 +423,9 @@ impl Admin {
         Ok(name)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// The wire timestamp of `field` as an instant; one out of range is refused.
 fn timestamp(

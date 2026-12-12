@@ -299,6 +299,7 @@ pub use service_binding::{BindingId, BindingScope, EmptyBindingScope, ServiceBin
 pub use session::{
     AuthLevel, BrowserCsrfToken, BrowserRotation, BrowserSecretHash, GrantAuthentication,
     IssuedSubject, Session, SessionAuthentication, SessionDecayLevel, SessionFilter, SessionId,
+    SessionInterval,
 };
 pub use session_end::{
     SESSION_REVOCATION_ATTEMPTS, SESSION_REVOCATION_KIND, SESSION_REVOCATION_WINDOW, SessionEnd,

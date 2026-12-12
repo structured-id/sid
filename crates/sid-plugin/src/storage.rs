@@ -731,6 +731,37 @@ pub trait StorageBackend:
         now: jiff::Timestamp,
     ) -> Result<Vec<Session>>;
 
+    /// When the installation's sessions were active within `[since, now]`:
+    /// each stored session as its start and the earlier of its expiry and
+    /// `now`, and each deleted session as the interval kept when its row
+    /// went. Only intervals that overlap the window are read.
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>>;
+
+    /// Every kept interval of an ended session, for the installation's
+    /// snapshot.
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>>;
+
+    /// Replace the kept intervals with `intervals` in one transaction: a
+    /// snapshot's import. Intervals carry no identity, so a retried import
+    /// replaces rather than adds and counts each once.
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> Result<()>;
+
+    /// Forget the kept intervals of sessions that ended before `before`:
+    /// they no longer count for any day's peak. Returns how many went.
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<u64>;
+
     /// Delete every session issued to OAuth client `client_id` and return
     /// them, with what each owes under `end` committed in the same
     /// transaction, as [`Self::delete_sessions_by_profile`] does.

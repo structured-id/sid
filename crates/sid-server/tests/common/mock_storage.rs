@@ -4139,8 +4139,45 @@ impl StorageBackend for MockStorage {
             })
             .cloned()
             .collect();
-        sessions.sort_by(|a, b| (b.created_at, b.id).cmp(&(a.created_at, a.id)));
+        sessions.sort_by_key(|s| std::cmp::Reverse((s.created_at, s.id)));
         Ok(sessions)
+    }
+
+    // This double keeps no intervals of deleted sessions: activity is read
+    // from the stored sessions alone (the stores' kept intervals are their
+    // conformance).
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .sessions
+            .values()
+            .filter(|s| s.expires_at > since && s.created_at <= now)
+            .map(|s| (s.created_at, s.expires_at.min(now)))
+            .collect())
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        _before: jiff::Timestamp,
+        _ctx: MutationContext,
+    ) -> SidResult<u64> {
+        Ok(0)
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        Ok(Vec::new())
+    }
+
+    async fn import_session_intervals(
+        &self,
+        _intervals: &[sid_core::models::SessionInterval],
+        _ctx: MutationContext,
+    ) -> SidResult<()> {
+        Ok(())
     }
 
     async fn delete_sessions_by_client(

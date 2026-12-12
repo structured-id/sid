@@ -270,6 +270,87 @@ pub async fn test_list_active_sessions_filters(backend: &dyn StorageBackend) {
     assert!(pos(idp.id) < pos(issued.id), "newest first");
 }
 
+/// When sessions were active is read for the day's peak: a deleted
+/// session's interval is kept when its row goes, a naturally expired one is
+/// read from its row up to its expiry, one started before the window is read
+/// from its start, concurrent sign-ins each count, and pruning forgets the
+/// kept intervals that ended before its cut.
+pub async fn test_session_activity_keeps_what_was_active(backend: &dyn StorageBackend) {
+    let profile = create_test_profile("activity");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now();
+    let since = now - jiff::SignedDuration::from_hours(6);
+    let session_from = |created_hours_ago: i64, expires_in_hours: i64| {
+        let mut s = create_test_session(profile.id);
+        s.created_at = now - jiff::SignedDuration::from_hours(created_hours_ago);
+        s.expires_at = now + jiff::SignedDuration::from_hours(expires_in_hours);
+        s
+    };
+    // Started before the window, ended by revocation within it.
+    let revoked = session_from(8, 4);
+    // Expired naturally within the window; its row stays.
+    let expired = session_from(5, -1);
+    backend
+        .create_session(&revoked, test_audit())
+        .await
+        .unwrap();
+    backend
+        .create_session(&expired, test_audit())
+        .await
+        .unwrap();
+    // Two sign-ins at once.
+    let (a, b) = (session_from(1, 2), session_from(1, 2));
+    let (ra, rb) = tokio::join!(
+        backend.create_session(&a, test_audit()),
+        backend.create_session(&b, test_audit()),
+    );
+    ra.unwrap();
+    rb.unwrap();
+    backend
+        .delete_session(revoked.id, &test_session_end(), test_audit())
+        .await
+        .unwrap();
+
+    let read_at = jiff::Timestamp::now();
+    let activity = backend.session_activity(since, read_at).await.unwrap();
+    let near =
+        |x: jiff::Timestamp, y: jiff::Timestamp| (x - y).abs() < jiff::SignedDuration::from_secs(5);
+    assert!(
+        activity
+            .iter()
+            .any(|(s, e)| near(*s, revoked.created_at) && *e <= read_at && near(*e, read_at)),
+        "the revoked session's interval was kept: {activity:?}"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|(s, e)| near(*s, expired.created_at) && near(*e, expired.expires_at)),
+        "the expired session is read up to its expiry: {activity:?}"
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|(s, e)| near(*s, a.created_at) && near(*e, read_at))
+            .count(),
+        2,
+        "both concurrent sign-ins count: {activity:?}"
+    );
+
+    let pruned = backend
+        .prune_session_intervals(read_at + jiff::SignedDuration::from_secs(1), test_audit())
+        .await
+        .unwrap();
+    assert!(pruned >= 1);
+    let after = backend.session_activity(since, read_at).await.unwrap();
+    assert!(
+        !after.iter().any(|(s, _)| near(*s, revoked.created_at)),
+        "pruning forgot the kept interval: {after:?}"
+    );
+}
+
 /// Ending every session leaves none, each ended one owing its work.
 pub async fn test_end_all_sessions_leaves_none(backend: &dyn StorageBackend) {
     let issued = client_session(backend, Some("rp-all")).await;

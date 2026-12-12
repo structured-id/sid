@@ -490,6 +490,97 @@ impl SqliteBackend {
         })
     }
 
+    /// The activity intervals overlapping `[since, now]`: stored sessions up
+    /// to the earlier of expiry and `now`, and kept intervals of deleted ones.
+    pub(crate) async fn session_activity_impl(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        let (since, now) = (fmt_dt(&since), fmt_dt(&now));
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT created_at, min(expires_at, ?2) FROM sessions
+              WHERE expires_at > ?1 AND created_at <= ?2
+             UNION ALL
+             SELECT started_at, ended_at FROM session_intervals
+              WHERE ended_at > ?1 AND started_at <= ?2",
+        )
+        .bind(&since)
+        .bind(&now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("session activity: {e}")))?;
+        let parse = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .map_err(|e| SidError::Storage(format!("session activity time {s}: {e}")))
+        };
+        rows.iter()
+            .map(|(start, end)| Ok((parse(start)?, parse(end)?)))
+            .collect()
+    }
+
+    pub(crate) async fn export_session_intervals_impl(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT started_at, ended_at FROM session_intervals ORDER BY ended_at, started_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export session intervals: {e}")))?;
+        let parse = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .map_err(|e| SidError::Storage(format!("session interval time {s}: {e}")))
+        };
+        rows.iter()
+            .map(|(s, e)| {
+                Ok(sid_core::models::SessionInterval {
+                    started_at: parse(s)?,
+                    ended_at: parse(e)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn import_session_intervals_impl(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("import session intervals: {e}"));
+        let mut tx = self.begin_write().await?;
+        sqlx::query("DELETE FROM session_intervals")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for interval in intervals {
+            sqlx::query("INSERT INTO session_intervals (started_at, ended_at) VALUES (?, ?)")
+                .bind(fmt_dt(&interval.started_at))
+                .bind(fmt_dt(&interval.ended_at))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        Self::commit_mutation(tx, "sessions:intervals", audit).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn prune_session_intervals_impl(
+        &self,
+        before: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        let mut tx = self.begin_write().await?;
+        let pruned = sqlx::query("DELETE FROM session_intervals WHERE ended_at < ?")
+            .bind(fmt_dt(&before))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("prune session intervals: {e}")))?
+            .rows_affected();
+        Self::commit_mutation(tx, "sessions:intervals", audit).await?;
+        Ok(pruned)
+    }
+
     /// Delete the sessions issued to `client` (every session when `None`)
     /// and commit the work they owe under `end` in the same transaction.
     pub(crate) async fn end_sessions_where(

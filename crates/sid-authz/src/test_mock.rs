@@ -1153,6 +1153,30 @@ impl sid_plugin::StorageBackend for MockStorage {
         unimplemented!()
     }
 
+    async fn session_activity(
+        &self,
+        _: jiff::Timestamp,
+        _: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        unimplemented!()
+    }
+
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>> {
+        unimplemented!()
+    }
+
+    async fn import_session_intervals(
+        &self,
+        _: &[sid_core::models::SessionInterval],
+        _: MutationContext,
+    ) -> Result<()> {
+        unimplemented!()
+    }
+
+    async fn prune_session_intervals(&self, _: jiff::Timestamp, _: MutationContext) -> Result<u64> {
+        unimplemented!()
+    }
+
     async fn delete_sessions_by_client(
         &self,
         _: &str,

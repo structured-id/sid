@@ -1159,7 +1159,7 @@ impl Projects {
                 // the revocation that stops its tokens in every process.
                 let end = sid_core::models::SessionEnd::new(
                     sid_core::models::RevocationReason::Admin,
-                    &caller.profile_id.to_string(),
+                    caller.profile_id.to_string(),
                 );
                 let Some(ended) = self.storage.delete_application(id, &end, ctx).await? else {
                     return Err(ProjectError::ApplicationNotFound(id).into());

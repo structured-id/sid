@@ -1660,6 +1660,34 @@ impl StorageBackend for SqliteBackend {
         self.list_active_sessions_impl(filter, now).await
     }
 
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        self.session_activity_impl(since, now).await
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        self.export_session_intervals_impl().await
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        self.import_session_intervals_impl(intervals, audit).await
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        self.prune_session_intervals_impl(before, audit).await
+    }
+
     async fn delete_sessions_by_client(
         &self,
         client_id: &str,

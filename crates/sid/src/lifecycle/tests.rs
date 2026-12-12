@@ -236,6 +236,7 @@ async fn the_ce_maintenance_owes_its_jobs() {
             "credential_expiry",
             "role_expiry",
             "quarantine_cleanup",
+            "session_interval_prune",
             "profile_purge",
             "migration_deadline",
             "audit_partition",

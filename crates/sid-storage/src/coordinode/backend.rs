@@ -1020,6 +1020,34 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::list_active_sessions(self, filter, now).await
     }
 
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        CoordinodeBackend::session_activity(self, since, now).await
+    }
+
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>> {
+        CoordinodeBackend::export_session_intervals(self).await
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> Result<()> {
+        CoordinodeBackend::import_session_intervals(self, intervals, ctx).await
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<u64> {
+        CoordinodeBackend::prune_session_intervals(self, before, ctx).await
+    }
+
     async fn delete_sessions_by_client(
         &self,
         client_id: &str,

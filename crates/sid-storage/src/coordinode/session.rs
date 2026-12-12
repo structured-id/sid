@@ -359,6 +359,31 @@ fn delete_owned(tx: &Statements<'_>, id: SessionId) -> SidResult<()> {
     Ok(())
 }
 
+/// How long an ended session's activity is kept for the day's peak.
+const INTERVAL_KEPT: jiff::SignedDuration = jiff::SignedDuration::from_hours(48);
+
+/// Delete stored `session` and what it owns in `tx`, keeping when it was
+/// active for the day's peak of concurrent sessions: no identity, secret or
+/// address, only its start and end.
+fn drop_session(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
+    let now = Timestamp::now();
+    let ended = session.expires_at.min(now);
+    if ended > now - INTERVAL_KEPT {
+        tx.run(
+            "CREATE (:SidSessionInterval {started_at: $started, ended_at: $ended})",
+            Params::default()
+                .with("started", time(session.created_at))
+                .with("ended", time(ended)),
+        )?;
+    }
+    delete_owned(tx, session.id)?;
+    tx.run(
+        "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
+        Params::default().with("id", session_value(session.id)),
+    )?;
+    Ok(())
+}
+
 /// Delete session `id` and the sessions it authenticated, with what they
 /// own, in `tx`; returns every session ended.
 fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Session>> {
@@ -373,11 +398,7 @@ fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Sess
         }
     }
     for session in &ended {
-        delete_owned(tx, session.id)?;
-        tx.run(
-            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
-            Params::default().with("id", session_value(session.id)),
-        )?;
+        drop_session(tx, session)?;
     }
     Ok(ended)
 }
@@ -430,11 +451,7 @@ pub(super) fn end_profile_sessions(
 ) -> SidResult<Vec<Session>> {
     let sessions = profile_sessions(tx, profile)?;
     for ended in &sessions {
-        delete_owned(tx, ended.id)?;
-        tx.run(
-            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
-            Params::default().with("id", session_value(ended.id)),
-        )?;
+        drop_session(tx, ended)?;
     }
     owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
@@ -460,11 +477,7 @@ pub(super) fn end_client_sessions(
     };
     let sessions = rows.iter().map(session).collect::<SidResult<Vec<_>>>()?;
     for ended in &sessions {
-        delete_owned(tx, ended.id)?;
-        tx.run(
-            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
-            Params::default().with("id", session_value(ended.id)),
-        )?;
+        drop_session(tx, ended)?;
     }
     owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
@@ -494,10 +507,9 @@ pub(super) fn end_browser_sessions(
 /// account itself is gone.
 pub(super) fn delete_profile_grants(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
     for ended in profile_sessions(tx, profile)? {
-        delete_owned(tx, ended.id)?;
+        drop_session(tx, &ended)?;
     }
     for query in [
-        "MATCH (s:SidSession) WHERE s.profile_id = $profile DETACH DELETE s",
         "MATCH (t:SidRefreshToken) WHERE t.profile_id = $profile DETACH DELETE t",
         "MATCH (a:SidAuthCode) WHERE a.profile_id = $profile DETACH DELETE a",
         "MATCH (o:SidAuthorizationOperation) WHERE o.profile_id = $profile DETACH DELETE o",
@@ -1227,8 +1239,106 @@ impl CoordinodeBackend {
                         && filter.started_before.is_none_or(|t| s.created_at < t)
                 })
                 .collect::<Vec<_>>();
-            sessions.sort_by(|a, b| (b.created_at, b.id).cmp(&(a.created_at, a.id)));
+            sessions.sort_by_key(|s| std::cmp::Reverse((s.created_at, s.id)));
             Ok(sessions)
+        })
+        .await
+    }
+
+    pub(super) async fn session_activity(
+        &self,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> SidResult<Vec<(Timestamp, Timestamp)>> {
+        self.read(move |tx| {
+            let mut intervals = Vec::new();
+            let params = || {
+                Params::default()
+                    .with("since", time(since))
+                    .with("now", time(now))
+            };
+            for row in &tx.run(
+                "MATCH (s:SidSession) WHERE s.expires_at > $since AND s.created_at <= $now
+                 RETURN s.created_at AS started_at, s.expires_at AS ended_at",
+                params(),
+            )? {
+                let ended: Timestamp = get_time(row, "ended_at")?;
+                intervals.push((get_time(row, "started_at")?, ended.min(now)));
+            }
+            for row in &tx.run(
+                "MATCH (i:SidSessionInterval) WHERE i.ended_at > $since AND i.started_at <= $now
+                 RETURN i.started_at AS started_at, i.ended_at AS ended_at",
+                params(),
+            )? {
+                intervals.push((get_time(row, "started_at")?, get_time(row, "ended_at")?));
+            }
+            Ok(intervals)
+        })
+        .await
+    }
+
+    pub(super) async fn export_session_intervals(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        self.read(|tx| {
+            let mut intervals = tx
+                .run(
+                    "MATCH (i:SidSessionInterval)
+                     RETURN i.started_at AS started_at, i.ended_at AS ended_at",
+                    Params::default(),
+                )?
+                .iter()
+                .map(|row| {
+                    Ok(sid_core::models::SessionInterval {
+                        started_at: get_time(row, "started_at")?,
+                        ended_at: get_time(row, "ended_at")?,
+                    })
+                })
+                .collect::<SidResult<Vec<_>>>()?;
+            intervals.sort_by_key(|i| (i.ended_at, i.started_at));
+            Ok(intervals)
+        })
+        .await
+    }
+
+    pub(super) async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        let intervals = intervals.to_vec();
+        self.transaction(move |tx| {
+            tx.run(
+                "MATCH (i:SidSessionInterval) DETACH DELETE i",
+                Params::default(),
+            )?;
+            for interval in &intervals {
+                tx.run(
+                    "CREATE (:SidSessionInterval {started_at: $started, ended_at: $ended})",
+                    Params::default()
+                        .with("started", time(interval.started_at))
+                        .with("ended", time(interval.ended_at)),
+                )?;
+            }
+            finalize(tx, "sessions:intervals", ctx.clone())?;
+            Ok(Decision::Commit(()))
+        })
+        .await
+    }
+
+    pub(super) async fn prune_session_intervals(
+        &self,
+        before: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<u64> {
+        self.transaction(move |tx| {
+            let pruned = get_count(&tx.run(
+                "MATCH (i:SidSessionInterval) WHERE i.ended_at < $before DETACH DELETE i
+                 RETURN count(*) AS n",
+                Params::default().with("before", time(before)),
+            )?)?;
+            finalize(tx, "sessions:intervals", ctx.clone())?;
+            Ok(Decision::Commit(pruned))
         })
         .await
     }

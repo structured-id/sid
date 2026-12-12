@@ -366,6 +366,25 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(client_id) WHERE client_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sessions_authenticated_by ON sessions(authenticated_by) WHERE authenticated_by IS NOT NULL;
 
+-- When an ended session was active: what the day's peak of concurrent
+-- sessions is counted from once its row is gone. No identity, secret or
+-- address; written by the trigger below on every session deletion and kept
+-- two days. Times are in the stored format (microseconds, UTC).
+CREATE TABLE IF NOT EXISTS session_intervals (
+    started_at TEXT NOT NULL,
+    ended_at   TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_intervals_ended_at ON session_intervals(ended_at);
+
+CREATE TRIGGER IF NOT EXISTS sessions_record_interval AFTER DELETE ON sessions
+WHEN min(OLD.expires_at, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
+     > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-2 days')
+BEGIN
+    INSERT INTO session_intervals (started_at, ended_at)
+    VALUES (OLD.created_at, min(OLD.expires_at, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')));
+END;
+
 -- A site's reports of its local application sessions under a session the
 -- issuer gave it. No reference to sessions: a report outlives its session's
 -- end so the termination stays readable, until session_expires_at plus the

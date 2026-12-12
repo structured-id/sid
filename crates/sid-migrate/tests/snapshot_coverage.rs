@@ -949,6 +949,21 @@ async fn settings(source: &SqliteBackend, installation: &Installation, profile: 
         .quarantine_principal("released-hash", "email", now + days(30), ctx())
         .await
         .unwrap();
+    // A session signed out today: its activity is kept for the day's peak
+    // once its row is gone, and moves with the installation.
+    let signed_out = Session::new(profile.id, None, now + Duration::from_hours(1));
+    source.create_session(&signed_out, ctx()).await.unwrap();
+    source
+        .delete_session(
+            signed_out.id,
+            &sid_core::models::SessionEnd::new(
+                sid_core::models::RevocationReason::UserRequested,
+                "coverage",
+            ),
+            ctx(),
+        )
+        .await
+        .unwrap();
 }
 
 /// What the installation records about its users' activity and its own

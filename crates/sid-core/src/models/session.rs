@@ -708,6 +708,14 @@ impl<'a, O> ExpiredSession<'a, O> {
     }
 }
 
+/// When an ended session was active, kept once its record is gone for the
+/// day's peak of concurrent sessions: no identity, secret or address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInterval {
+    pub started_at: Timestamp,
+    pub ended_at: Timestamp,
+}
+
 /// Which sessions an administrator's listing reads: the sessions still
 /// valid now, narrowed by every field given.
 #[derive(Debug, Clone, PartialEq, Default)]
