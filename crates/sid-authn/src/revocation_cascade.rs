@@ -99,9 +99,11 @@ impl RevocationCascadeService {
                 .await?
                 .ok_or_else(|| sid_core::Error::NotFound(format!("profile {profile_id}")))?;
             // The profile moves to `status` where its lifecycle allows it (in
-            // use, suspended, or with a pending closure). A closed or held
-            // account keeps its state: it stays on its way to erasure, and
-            // none becomes reactivatable by this.
+            // use, suspended, or with a pending closure). A closed account
+            // keeps its state on its way to erasure, and a held one keeps its
+            // hold (`transition_to` refuses both), so revoking access neither
+            // reactivates an account nor lifts a litigation freeze; the
+            // cascade below ends its access either way.
             if let Ok(next) = profile.status.transition_to(status) {
                 profile.status = next;
             }
