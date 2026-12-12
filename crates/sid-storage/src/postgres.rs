@@ -4377,14 +4377,16 @@ impl StorageBackend for PostgresBackend {
         .map_err(storage)?
         .rows_affected();
         let consents = revoke_consents_in(&mut tx, profile.id).await?;
-        Self::audit_in_tx(&mut tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
-        tx.commit().await.map_err(storage)?;
-        Ok(Some(sid_core::models::ProfileRevocation {
+        let revocation = sid_core::models::ProfileRevocation {
             sessions,
             pats,
             credentials,
             consents,
-        }))
+        };
+        revocation.record(profile.id, end, &mut ctx)?;
+        Self::audit_in_tx(&mut tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(revocation))
     }
 
     // === PROJECT OPERATIONS ===
@@ -9233,7 +9235,8 @@ impl StorageBackend for PostgresBackend {
             return Ok(false);
         }
         let counted = sqlx::query(
-            "UPDATE closure_requests SET cancel_count = cancel_count + 1 WHERE profile_id = $1",
+            "UPDATE closure_requests SET cancel_count = cancel_count + 1, grace_period_end = NULL \
+             WHERE profile_id = $1",
         )
         .bind(profile.id)
         .execute(&mut *tx)

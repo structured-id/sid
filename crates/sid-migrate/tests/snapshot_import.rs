@@ -1522,6 +1522,81 @@ async fn a_registered_profile_moves_with_its_contacts() {
     assert!(verify(&source, &target).await.unwrap().passed);
 }
 
+/// A pending closure and a cancelled one move as they stand: the pending one
+/// keeps its grace deadline, the cancelled one has none and keeps its count,
+/// so the target's maintenance executes only the pending one.
+/// Bug prevented: a cancelled closure restored as pending, executed (the
+/// account erased) once its old deadline passed.
+#[tokio::test]
+async fn pending_and_cancelled_closures_move_as_they_stand() {
+    use sid_core::models::*;
+    let org = Organization::implicit_community("sid.example.com");
+    let source = installation(&org).await;
+    let mut closures = Vec::new();
+    for cancel in [false, true] {
+        let profile = Profile::new(None::<String>);
+        source
+            .create_profile(&profile, AuditEntry::system("test", "create").into())
+            .await
+            .unwrap();
+        let mut closing = source.get_profile(profile.id).await.unwrap().unwrap();
+        closing
+            .transition_status(ProfileStatus::ClosureRequested)
+            .unwrap();
+        let request = ClosureRequest::new(profile.id, ClosureMode::Voluntary, profile.id)
+            .with_grace_period_days(30);
+        assert!(
+            source
+                .request_profile_closure(
+                    &closing,
+                    &request,
+                    AuditEntry::system("test", "close").into()
+                )
+                .await
+                .unwrap()
+        );
+        if cancel {
+            let mut restored = source.get_profile(profile.id).await.unwrap().unwrap();
+            restored.as_closing().expect("closing").cancel();
+            assert!(
+                source
+                    .cancel_profile_closure(&restored, AuditEntry::system("test", "cancel").into())
+                    .await
+                    .unwrap()
+            );
+        }
+        closures.push(profile.id);
+    }
+
+    let snapshot = export(&source).await.unwrap();
+    let target = uninitialized().await;
+    import(&target, &snapshot).await.unwrap();
+    let pending = target
+        .get_closure_request(closures[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(
+        Some(pending),
+        source.get_closure_request(closures[0]).await.unwrap()
+    );
+    let cancelled = target
+        .get_closure_request(closures[1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !cancelled.is_pending(),
+        "the cancelled closure stays cancelled"
+    );
+    assert_eq!(cancelled.cancel_count, 1);
+    assert_eq!(
+        Some(cancelled),
+        source.get_closure_request(closures[1]).await.unwrap()
+    );
+}
+
 /// An initialized installation of the same authority is not an import
 /// destination: only the interrupted import of this same snapshot is
 /// resumed there. A different snapshot of that authority, or one whose

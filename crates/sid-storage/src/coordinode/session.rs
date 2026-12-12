@@ -1410,15 +1410,15 @@ impl CoordinodeBackend {
             let pats = super::directory::revoke_active(tx, stored.id, &revoked_by)?;
             let credentials = super::credential::revoke_credentials_in(tx, stored.id)?;
             let consents = super::consent::revoke_consents_in(tx, stored.id)?;
+            let revocation = sid_core::models::ProfileRevocation {
+                sessions,
+                pats,
+                credentials,
+                consents,
+            };
+            revocation.record(stored.id, &end, &mut ctx)?;
             finalize(tx, &format!("profile:{}:revocation", stored.id), ctx)?;
-            Ok(Decision::Commit(Some(
-                sid_core::models::ProfileRevocation {
-                    sessions,
-                    pats,
-                    credentials,
-                    consents,
-                },
-            )))
+            Ok(Decision::Commit(Some(revocation)))
         })
         .await
     }
