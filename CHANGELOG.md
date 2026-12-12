@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.88](https://github.com/structured-id/sid/compare/v0.2.87...v0.2.88) - 2026-12-12
+
+### Added
+
+- *(admin)* serve the session service with exact counts ([#1092](https://github.com/structured-id/sid/pull/1092))
+
+### Fixed
+
+- *(identity)* end a device's sessions when it is removed ([#1098](https://github.com/structured-id/sid/pull/1098))
+- *(identity)* make profile revocation terminal, retriable and audited ([#1100](https://github.com/structured-id/sid/pull/1100))
+
+### Other
+
+- *(auth)* continue a CAPTCHA across replicas ([#1101](https://github.com/structured-id/sid/pull/1101))
+- *(engine)* leave installation work obligations to the host ([#1097](https://github.com/structured-id/sid/pull/1097))
+
 ## [0.2.87](https://github.com/structured-id/sid/compare/v0.2.86...v0.2.87) - 2026-12-12
 
 ### Fixed
