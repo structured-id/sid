@@ -642,6 +642,7 @@ pub mod event_types {
         REFRESH_TOKEN_REVOKED,
         PROFILE_SUSPENDED,
         PROFILE_CLOSED,
+        REVOCATION_EXECUTED,
         CONSENT_GRANTED,
         CONSENT_REVOKED,
         NOTIFY_DLQ,

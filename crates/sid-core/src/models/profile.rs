@@ -492,7 +492,9 @@ impl ClosureRequest {
     }
 
     /// Whether the closure is still to be executed: requested and not
-    /// cancelled.
+    /// cancelled. Every cancellation clears the grace deadline in the same
+    /// write, so a stored deadline marks a pending closure; stores are built
+    /// from the current schema, never carried over from an earlier one.
     pub fn is_pending(&self) -> bool {
         self.grace_period_end.is_some()
     }
