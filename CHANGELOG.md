@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.88](https://github.com/structured-id/sid/compare/v0.2.87...v0.2.88) - 2026-12-12
+
+### Added
+
+- *(admin)* serve the session service with exact counts ([#1092](https://github.com/structured-id/sid/pull/1092))
+
+### Other
+
+- *(engine)* leave installation work obligations to the host ([#1097](https://github.com/structured-id/sid/pull/1097))
+
 ## [0.2.87](https://github.com/structured-id/sid/compare/v0.2.86...v0.2.87) - 2026-12-12
 
 ### Fixed
