@@ -211,8 +211,8 @@ async fn a_reset_signs_in_with_the_clients_address_and_device() {
         .expect("the reset's session");
     assert_eq!(session.ip_address, Some("203.0.113.7".parse().unwrap()));
     assert!(
-        session.device_id.is_some(),
-        "the reset's session names no device"
+        session.user_agent_fingerprint.is_some(),
+        "the reset's session names no browser fingerprint"
     );
 
     let again = sign_in_from_device(&svc, principal, NEW_PASSWORD)

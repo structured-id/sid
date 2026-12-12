@@ -37,7 +37,7 @@ use super::{
 };
 
 const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS client_id,
-    s.device_id AS device_id, s.ip AS ip, s.user_agent AS user_agent, s.scopes AS scopes,
+    s.user_agent_fingerprint AS user_agent_fingerprint, s.device_id AS device_id, s.ip AS ip, s.user_agent AS user_agent, s.scopes AS scopes,
     s.assurance_level AS assurance_level, s.elevation_level AS elevation_level,
     s.elevation_until AS elevation_until, s.is_provisional AS is_provisional,
     s.passkey_prompt AS passkey_prompt, s.authenticated_at AS authenticated_at, s.amr AS amr,
@@ -72,7 +72,7 @@ const REPORTED: &str = "r.session_id AS session_id, r.client_id AS client_id,
     r.state AS state, r.observed_at AS observed_at, r.received_at AS received_at,
     r.session_expires_at AS session_expires_at";
 
-fn session_value(id: SessionId) -> Value {
+pub(super) fn session_value(id: SessionId) -> Value {
     uuid(id.as_uuid())
 }
 
@@ -229,7 +229,8 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
         id: get_id(row, "id")?,
         profile_id: get_id(row, "profile_id")?,
         client_id: get_opt_text(row, "client_id")?,
-        device_id: get_opt_uuid(row, "device_id")?,
+        user_agent_fingerprint: get_opt_uuid(row, "user_agent_fingerprint")?,
+        device: get_opt_id(row, "device_id")?,
         ip_address: get_opt_bytes(row, "ip")?
             .as_deref()
             .map(ip_of)
@@ -288,6 +289,20 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             "a session with an issued subject belongs to a client".into(),
         ));
     }
+    // A session binds only to its owner's device as it stands in this
+    // transaction: one removed meanwhile is refused, as the SQL engines'
+    // foreign key refuses it.
+    if let Some(device) = session.device {
+        let owned = tx.run(
+            "MATCH (d:SidDevice) WHERE d.id = $id AND d.profile_id = $profile RETURN d.id AS id",
+            Params::default()
+                .with("id", Value::Binary(device.as_bytes().to_vec()))
+                .with("profile", profile_value(session.profile_id)),
+        )?;
+        if owned.is_empty() {
+            return Err(SidError::NotFound(format!("device {device}")));
+        }
+    }
     let params = Params::default()
         .with(
             "issuer_id",
@@ -300,7 +315,14 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         .with("id", session_value(session.id))
         .with("profile_id", profile_value(session.profile_id))
         .with("client_id", opt_text(session.client_id.as_deref()))
-        .with("device_id", opt_uuid(session.device_id.as_ref()))
+        .with(
+            "user_agent_fingerprint",
+            opt_uuid(session.user_agent_fingerprint.as_ref()),
+        )
+        .with(
+            "device_id",
+            opt_uuid(session.device.as_ref().map(|d| d.as_uuid())),
+        )
         .with("ip", session.ip_address.map_or(Value::Null, ip_value))
         .with("user_agent", opt_text(session.user_agent.as_deref()))
         .with("scopes", texts(&session.scopes))
@@ -339,7 +361,7 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         );
     tx.run(
         "CREATE (s:SidSession {id: $id, profile_id: $profile_id, client_id: $client_id,
-            device_id: $device_id, ip: $ip, user_agent: $user_agent, scopes: $scopes,
+            user_agent_fingerprint: $user_agent_fingerprint, device_id: $device_id, ip: $ip, user_agent: $user_agent, scopes: $scopes,
             assurance_level: $assurance_level, elevation_level: $elevation_level,
             elevation_until: $elevation_until, is_provisional: $is_provisional,
             passkey_prompt: $passkey_prompt, authenticated_at: $authenticated_at, amr: $amr,
@@ -511,25 +533,22 @@ pub(super) fn end_client_sessions(
     Ok(sessions)
 }
 
-/// End every session bound to `device`, adding what each owes under `end`
-/// to `ctx`; returns them.
+/// End every session bound to `device` and the sessions they authenticated,
+/// each kept in the day's activity, adding what each owes under `end` to
+/// `ctx`; returns them.
 pub(super) fn end_device_sessions(
     tx: &Statements<'_>,
-    device: uuid::Uuid,
+    device: sid_core::models::DeviceId,
     end: &SessionEnd,
     ctx: &mut MutationContext,
 ) -> SidResult<Vec<Session>> {
     let rows = tx.run(
-        &format!("MATCH (s:SidSession) WHERE s.device_id = $device RETURN {SESSION}"),
-        Params::default().with("device", uuid(&device)),
+        "MATCH (s:SidSession) WHERE s.device_id = $device RETURN s.id AS id",
+        Params::default().with("device", uuid(device.as_uuid())),
     )?;
-    let sessions = rows.iter().map(session).collect::<SidResult<Vec<_>>>()?;
-    for ended in &sessions {
-        delete_owned(tx, ended.id)?;
-        tx.run(
-            "MATCH (s:SidSession) WHERE s.id = $id DETACH DELETE s",
-            Params::default().with("id", session_value(ended.id)),
-        )?;
+    let mut sessions = Vec::new();
+    for row in &rows {
+        sessions.extend(end_with_dependents(tx, get_id(row, "id")?)?);
     }
     owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)

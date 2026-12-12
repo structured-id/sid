@@ -1537,6 +1537,7 @@ pub async fn test_device_attestation_roundtrip(backend: &dyn StorageBackend) {
                 profile_id: owner.id,
                 target: EnrollmentTarget::NewDevice(device.clone()),
                 attestation: att.clone(),
+                key_thumbprint: "key-1-thumbprint".into(),
             },
             test_audit(),
         )
@@ -1638,6 +1639,7 @@ pub async fn test_revoked_key_clears_hardware_attestation(backend: &dyn StorageB
                 profile_id: owner.id,
                 target: EnrollmentTarget::NewDevice(device.clone()),
                 attestation: att,
+                key_thumbprint: "attested-key-thumbprint".into(),
             },
             test_audit(),
         )
@@ -1800,7 +1802,7 @@ pub async fn test_login_history_signals(backend: &dyn StorageBackend) {
         .unwrap();
     let mut latest = create_test_session(profile.id);
     latest.ip_address = Some("192.0.2.20".parse().unwrap());
-    latest.device_id = Some(device);
+    latest.user_agent_fingerprint = Some(device);
     backend.create_session(&latest, test_audit()).await.unwrap();
 
     let (ip, _) = backend

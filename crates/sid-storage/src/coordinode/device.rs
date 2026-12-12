@@ -430,13 +430,9 @@ impl CoordinodeBackend {
         let end = end.clone();
         self.transaction(move |tx| {
             let mut ctx = ctx.clone();
-            // The sessions bound to the device end with it.
-            let sessions = super::session::end_device_sessions(
-                tx,
-                uuid::Uuid::from(device_id),
-                &end,
-                &mut ctx,
-            )?;
+            // The sessions bound to the device end with it, with the sessions
+            // they authenticated.
+            let sessions = super::session::end_device_sessions(tx, device_id, &end, &mut ctx)?;
             tx.run(
                 "MATCH (d:SidDevice) WHERE d.id = $id DETACH DELETE d",
                 Params::default().with("id", bin(device_id.as_bytes())),
@@ -591,6 +587,35 @@ impl CoordinodeBackend {
                         ),
                     ),
             )?;
+            // The owner's sessions whose live application key is the proven
+            // key, and that no device holds, are this device's from now on.
+            let generations = tx.run(
+                "MATCH (g:SidNativeGeneration) WHERE g.key_jkt = $jkt
+                 RETURN g.session_id AS session_id, g.successor_id AS successor_id,
+                        g.expires_at AS expires_at",
+                Params::default().with("jkt", Value::String(enrollment.key_thumbprint.clone())),
+            )?;
+            let now = jiff::Timestamp::now();
+            for row in &generations {
+                if super::get_opt_uuid(row, "successor_id")?.is_some()
+                    || super::get_time(row, "expires_at")? <= now
+                {
+                    continue;
+                }
+                let session: sid_core::models::SessionId = super::get_id(row, "session_id")?;
+                tx.run(
+                    "MATCH (s:SidSession) WHERE s.id = $session AND s.profile_id = $profile
+                       AND s.device_id IS NULL
+                     SET s.device_id = $device",
+                    Params::default()
+                        .with("session", super::session::session_value(session))
+                        .with(
+                            "profile",
+                            super::profile::profile_value(enrollment.profile_id),
+                        )
+                        .with("device", super::uuid(device_id.as_uuid())),
+                )?;
+            }
             Ok(())
         })
         .await

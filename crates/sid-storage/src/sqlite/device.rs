@@ -251,15 +251,22 @@ impl SqliteBackend {
         mut audit: MutationContext,
     ) -> SidResult<Vec<sid_core::models::Session>> {
         let mut tx = self.begin_write().await?;
-        // The sessions bound to the device end with it.
-        let sessions = sqlx::query("DELETE FROM sessions WHERE device_id = ? RETURNING *")
-            .bind(uuid::Uuid::from(id))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| SidError::Storage(format!("end the device's sessions: {e}")))?
-            .iter()
-            .map(super::session::row_to_session)
-            .collect::<SidResult<Vec<_>>>()?;
+        // The sessions bound to the device end with it, and the sessions they
+        // authenticated with them. The write transaction serializes with a
+        // sign-in binding a session to the device.
+        let sessions = sqlx::query(
+            "DELETE FROM sessions
+             WHERE device_id = ?1
+                OR authenticated_by IN (SELECT id FROM sessions WHERE device_id = ?1)
+             RETURNING *",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("end the device's sessions: {e}")))?
+        .iter()
+        .map(super::session::row_to_session)
+        .collect::<SidResult<Vec<_>>>()?;
         super::session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
         sqlx::query("DELETE FROM devices WHERE id = ?")
             .bind(id)

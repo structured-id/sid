@@ -180,6 +180,7 @@ macro_rules! __storage_conformance {
                 test_device_trust_limit_under_concurrency
                 test_device_by_fingerprint
                 test_removing_a_device_ends_its_sessions
+                test_a_session_of_a_removed_device_is_refused
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],device_auth:
                 test_device_auth_create_and_get
@@ -199,6 +200,7 @@ macro_rules! __storage_conformance {
                 test_a_device_binding_is_restored_as_stored
                 test_concurrent_finishes_bind_once
                 test_a_retried_finish_is_answered_by_its_outcome
+                test_an_enrollment_binds_the_sessions_of_its_key
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],directory:
                 test_directory_user_create_stores_everything

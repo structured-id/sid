@@ -120,8 +120,10 @@ async fn test_device_removal_is_audited_as_the_user() {
     assert!(svc.storage.get_device(d.id).await.unwrap().is_none());
 }
 
-/// After a device is removed, an access token of a session bound to it is
+/// After `RemoveDevice`, an access token of a session bound to the device is
 /// refused at once, and the owner's session on another device stays usable.
+/// How a sign-in binds its session to an enrolled device is proved through
+/// the engine in the device tests; this checks the service's removal path.
 /// Bug prevented: a removed (lost or stolen) device kept calling the API
 /// with the tokens it held until they expired.
 #[tokio::test]
@@ -133,7 +135,7 @@ async fn test_a_removed_devices_tokens_are_refused_at_once() {
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    bound.device_id = Some(d.id.into_uuid());
+    bound.device = Some(d.id);
     svc.storage
         .create_session(&bound, AuditEntry::system("test", "setup").into())
         .await
@@ -266,7 +268,7 @@ async fn test_a_session_fingerprint_is_not_listed_as_a_device() {
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.device_id = Some(sid_authn::sign_in_security::device_id("Mozilla/5.0"));
+    session.user_agent_fingerprint = Some(sid_authn::sign_in_security::device_id("Mozilla/5.0"));
     svc.storage
         .create_session(&session, AuditEntry::system("test", "setup").into())
         .await

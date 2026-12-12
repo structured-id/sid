@@ -46,7 +46,8 @@ fn test_grant_from_a_redeemed_session_names_the_idp_session() {
 fn test_session_new_defaults() {
     let session = make_session(Duration::from_hours(1));
     assert!(session.client_id.is_none());
-    assert!(session.device_id.is_none());
+    assert!(session.user_agent_fingerprint.is_none());
+    assert!(session.device.is_none());
     assert!(session.user_agent.is_none());
     assert!(session.scopes.is_empty());
     assert!(session.last_activity_at.is_none());

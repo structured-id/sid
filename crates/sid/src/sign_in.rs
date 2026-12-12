@@ -1037,7 +1037,7 @@ impl SignIn {
                     method.auth_level(self.policy.auth.passkey_satisfies_mfa),
                     method.amr(),
                 );
-                session.device_id = device_id;
+                session.user_agent_fingerprint = device_id;
                 session.external_sign_in = method.external_sign_in();
                 // Kept for as long as the context lives; a completion that
                 // finds none completes nothing.
@@ -1083,7 +1083,7 @@ impl SignIn {
         policy: Option<ActorFence>,
     ) -> Result<SignedIn, SignInError> {
         let mut session = self.new_session(profile.id, client_ip);
-        session.device_id = device_id;
+        session.user_agent_fingerprint = device_id;
         session.assurance_level = method.auth_level(self.policy.auth.passkey_satisfies_mfa);
         session.amr = method.amr();
         session.external_sign_in = method.external_sign_in();
@@ -1439,6 +1439,13 @@ impl SignIn {
                 // A host without a token signer commits no session it cannot
                 // deliver.
                 self.serves(client)?;
+                // An application key proved to be one of the owner's enrolled
+                // device keys binds the session to that device, so removing
+                // the device ends it. The commit refuses a device removed
+                // meanwhile.
+                if let Some(key) = native_key {
+                    session.device = self.enrolled_device(profile.id, key).await?;
+                }
                 // Checked before anything commits: a policy that cannot shape
                 // a generation creates no session.
                 let first = native_key
@@ -1546,6 +1553,30 @@ impl SignIn {
             session_id: session.id,
             expires_in,
             delivery: Delivery::Bearer { token, refresh },
+        })
+    }
+
+    /// The owner's registered device whose live enrolled key is the
+    /// application key `key` (a JWK thumbprint): exactly one such device, or
+    /// none. Several devices holding the same key bind none: the key alone
+    /// does not tell which of them signed in.
+    async fn enrolled_device(
+        &self,
+        owner: ProfileId,
+        key: &str,
+    ) -> Result<Option<sid_core::models::DeviceId>, SignInError> {
+        let bindings = self
+            .storage
+            .list_device_attestations_by_profile(owner)
+            .await?;
+        let mut matching = bindings.into_iter().filter(|binding| {
+            binding.status != sid_core::models::AttestationStatus::Revoked
+                && sid_authn::device_key_proof::stored_key_thumbprint(&binding.public_jwk)
+                    .is_ok_and(|thumbprint| thumbprint == key)
+        });
+        Ok(match (matching.next(), matching.next()) {
+            (Some(only), None) => Some(only.device_id),
+            _ => None,
         })
     }
 

@@ -330,8 +330,14 @@ pub struct Session<O = ProfileId> {
 
     /// Fingerprint of the User-Agent the session signed in with, the
     /// sign-in history the new-device rule compares later sign-ins by. Not a
-    /// registered `Device` id.
-    pub device_id: Option<Uuid>,
+    /// registered device: see [`Self::device`].
+    pub user_agent_fingerprint: Option<Uuid>,
+
+    /// The owner's registered device the session is bound to: the session's
+    /// application key was proved to be that device's enrolled key. Removing
+    /// the device ends the session. None for a session no enrolled key
+    /// signed in, such as a browser's.
+    pub device: Option<super::DeviceId>,
 
     /// Client address; none when the transport reported no peer.
     pub ip_address: Option<IpAddr>,
@@ -428,7 +434,8 @@ impl<O> Session<O> {
             id: SessionId::generate(),
             profile_id,
             client_id: None,
-            device_id: None,
+            user_agent_fingerprint: None,
+            device: None,
             ip_address,
             user_agent: None,
             scopes: Vec::new(),
@@ -461,7 +468,8 @@ impl Session {
             id: SessionId::generate(),
             profile_id,
             client_id: None,
-            device_id: None,
+            user_agent_fingerprint: None,
+            device: None,
             ip_address,
             user_agent: None,
             scopes: vec![

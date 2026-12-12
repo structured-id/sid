@@ -255,6 +255,21 @@ impl SqliteBackend {
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
+        // The owner's sessions whose live application key is the proven key,
+        // and that no device holds, are this device's from now on.
+        sqlx::query(
+            "UPDATE sessions SET device_id = ?1
+             WHERE profile_id = ?2 AND device_id IS NULL
+               AND id IN (SELECT session_id FROM native_generations
+                          WHERE key_jkt = ?3 AND successor_id IS NULL AND expires_at > ?4)",
+        )
+        .bind(device_id)
+        .bind(enrollment.profile_id)
+        .bind(&enrollment.key_thumbprint)
+        .bind(fmt_dt(&jiff::Timestamp::now()))
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
         Self::commit_mutation(tx, &format!("device_attestation:{device_id}"), ctx).await
     }
 

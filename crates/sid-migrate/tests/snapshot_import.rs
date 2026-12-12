@@ -1621,6 +1621,14 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             .unwrap();
         bindings.push(binding);
     }
+    // A session bound to a device moves with the device it is bound to.
+    let mut bound = Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    bound.device = Some(bindings[0].device_id);
+    source.create_session(&bound, ctx()).await.unwrap();
 
     // The organization as the source holds it: its creation time at the
     // store's precision, not the host clock's.
@@ -1654,6 +1662,14 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             Some(binding)
         );
     }
+    assert_eq!(
+        sid_plugin::GrantStore::get_session(&target, bound.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .device,
+        Some(bindings[0].device_id)
+    );
     assert!(verify(&source, &target).await.unwrap().passed);
 }
 

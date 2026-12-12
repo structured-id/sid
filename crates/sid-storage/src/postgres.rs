@@ -6957,9 +6957,20 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        // The sessions bound to the device end with it.
+        // The device is held to the commit: a sign-in binding a session to
+        // it waits, then finds it gone and is refused by the foreign key.
+        sqlx::query("SELECT 1 FROM devices WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("hold the device: {e}")))?;
+        // The sessions bound to the device end with it, and the sessions
+        // they authenticated with them.
         let sessions: Vec<Session> = sqlx::query_as::<_, crate::pg_row::SessionRow>(
-            "DELETE FROM sessions WHERE device_id = $1 RETURNING *",
+            "DELETE FROM sessions
+             WHERE device_id = $1
+                OR authenticated_by IN (SELECT id FROM sessions WHERE device_id = $1)
+             RETURNING *",
         )
         .bind(id)
         .fetch_all(&mut *tx)
@@ -7128,6 +7139,20 @@ impl StorageBackend for PostgresBackend {
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
+        // The owner's sessions whose live application key is the proven key,
+        // and that no device holds, are this device's from now on.
+        sqlx::query(
+            "UPDATE sessions SET device_id = $1
+             WHERE profile_id = $2 AND device_id IS NULL
+               AND id IN (SELECT session_id FROM native_generations
+                          WHERE key_jkt = $3 AND successor_id IS NULL AND expires_at > NOW())",
+        )
+        .bind(device_id)
+        .bind(enrollment.profile_id)
+        .bind(&enrollment.key_thumbprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
         Self::audit_in_tx(&mut tx, &format!("device_attestation:{device_id}"), ctx).await?;
         tx.commit().await.map_err(storage)
     }

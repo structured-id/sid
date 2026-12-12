@@ -327,7 +327,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     id                BLOB PRIMARY KEY CHECK (length(id) = 16),
     profile_id        BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     client_id         TEXT,
-    device_id         BLOB CHECK (length(device_id) = 16),
+    -- Fingerprint of the User-Agent the session signed in with.
+    user_agent_fingerprint BLOB CHECK (length(user_agent_fingerprint) = 16),
+    -- The registered device whose enrolled key signed the session in; a
+    -- removed device cannot be referenced.
+    device_id         BLOB CHECK (length(device_id) = 16) REFERENCES devices(id),
     ip_address        BLOB CHECK (length(ip_address) IN (4, 16)),
     user_agent        TEXT,
     scopes            TEXT NOT NULL DEFAULT '',
@@ -1969,8 +1973,12 @@ CREATE TABLE IF NOT EXISTS profile_locations (
     PRIMARY KEY (profile_id, country)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_sessions_device_lookup
-    ON sessions (profile_id, device_id, created_at DESC) WHERE device_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_fingerprint_lookup
+    ON sessions (profile_id, user_agent_fingerprint, created_at DESC)
+    WHERE user_agent_fingerprint IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sessions_device_id
+    ON sessions (device_id) WHERE device_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS password_reset_sessions (
     id              BLOB PRIMARY KEY CHECK (length(id) = 16),

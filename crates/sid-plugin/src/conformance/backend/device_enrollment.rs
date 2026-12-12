@@ -75,7 +75,13 @@ fn enrollment(owner: &Owner, target: EnrollmentTarget, key: &str) -> DeviceEnrol
         profile_id: owner.profile.id,
         attestation: binding(&device, key),
         target,
+        key_thumbprint: thumbprint_of(key),
     }
+}
+
+/// The thumbprint these scenarios give key `key`.
+fn thumbprint_of(key: &str) -> String {
+    format!("{key}-thumbprint")
 }
 
 /// A mutation authorized by `owner`'s sign-in, consuming `ceremony`.
@@ -106,6 +112,70 @@ async fn pending(backend: &dyn StorageBackend, ceremony: &CeremonyConsumption) -
         .await
         .unwrap()
         .is_some()
+}
+
+/// A native session of `owner` whose application key has thumbprint `jkt`.
+async fn native_session(backend: &dyn StorageBackend, owner: &Owner, jkt: &str) -> Session {
+    let session = create_test_session(owner.profile.id);
+    let generation = sid_core::models::NativeGeneration {
+        id: Uuid::now_v7(),
+        session_id: session.id,
+        key_jkt: jkt.to_owned(),
+        credential_hashes: vec![Uuid::now_v7().as_bytes().repeat(2)],
+        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24),
+        created_at: jiff::Timestamp::now(),
+    };
+    backend
+        .create_session_atomic(&session, 0, None, test_audit().issuing(generation))
+        .await
+        .unwrap();
+    session
+}
+
+/// The device a stored session is bound to.
+async fn bound_device(
+    backend: &dyn StorageBackend,
+    session: &Session,
+) -> Option<sid_core::models::DeviceId> {
+    backend
+        .get_session(session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .device
+}
+
+/// An enrollment binds, in its commit, the owner's unbound sessions whose
+/// live application key is the enrolled key, and nothing else: a session of
+/// another key, a browser session, a session already bound to another device
+/// and another owner's session of the same key stay as they were. A device
+/// enrolled from a session it does not hold does not take that session.
+pub async fn test_an_enrollment_binds_the_sessions_of_its_key(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    let other_device = enrolled(backend, &owner, "key-other").await;
+    let of_key = native_session(backend, &owner, &thumbprint_of("key-1")).await;
+    let of_other_key = native_session(backend, &owner, &thumbprint_of("key-2")).await;
+    let mut held = create_test_session(owner.profile.id);
+    held.device = Some(other_device.device_id);
+    backend.create_session(&held, test_audit()).await.unwrap();
+    let stranger = self::owner(backend).await;
+    let strangers = native_session(backend, &stranger, &thumbprint_of("key-1")).await;
+
+    let device = Device::new(owner.profile.id, DeviceType::Mobile);
+    let e = enrollment(&owner, EnrollmentTarget::NewDevice(device.clone()), "key-1");
+    backend
+        .commit_device_enrollment(&e, by(&owner, ceremony(backend).await))
+        .await
+        .unwrap();
+
+    assert_eq!(bound_device(backend, &of_key).await, Some(device.id));
+    assert_eq!(bound_device(backend, &of_other_key).await, None);
+    assert_eq!(bound_device(backend, &owner.session).await, None);
+    assert_eq!(
+        bound_device(backend, &held).await,
+        Some(other_device.device_id)
+    );
+    assert_eq!(bound_device(backend, &strangers).await, None);
 }
 
 /// A new device is created with its first key, its ceremony consumed; a
