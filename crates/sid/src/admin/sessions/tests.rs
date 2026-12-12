@@ -55,12 +55,49 @@ fn the_day_starts_at_utc_midnight() {
     assert_eq!(day_start(at(0)), at(0));
 }
 
-/// The method is read from the recorded methods: federation, mailbox
-/// possession, more than one factor, a passkey, a password.
+/// A session `external` signed in with `amr`.
+fn signed_in(
+    external: Option<sid_core::models::ExternalSignIn>,
+    amr: &[&str],
+) -> sid_core::models::Session {
+    let mut session = sid_core::models::Session::new(
+        sid_core::models::ProfileId::generate(),
+        None,
+        jiff::Timestamp::now() + SignedDuration::from_hours(1),
+    );
+    session.amr = amr.iter().map(|s| s.to_string()).collect();
+    session.external_sign_in = external;
+    session
+}
+
+/// A session another identity provider signed in is single sign-on whatever
+/// methods it records: an upstream provider's, which records none, and a
+/// trusted issuer's evidence attesting a password. The same password
+/// verified by SID itself is a password. Bug prevented: SSO read only from
+/// a `fed` method nothing records, so every SSO session showed as
+/// unspecified or as a local password.
+#[test]
+fn single_sign_on_follows_who_signed_the_user_in() {
+    use sid_core::models::ExternalSignIn;
+    assert_eq!(
+        auth_method(&signed_in(Some(ExternalSignIn::Upstream), &[])),
+        SessionAuthMethod::Sso
+    );
+    assert_eq!(
+        auth_method(&signed_in(Some(ExternalSignIn::Federated), &["pwd"])),
+        SessionAuthMethod::Sso
+    );
+    assert_eq!(
+        auth_method(&signed_in(None, &["pwd"])),
+        SessionAuthMethod::Password
+    );
+}
+
+/// Without another provider the method is read from the recorded methods:
+/// mailbox possession, more than one factor, a passkey, a password.
 #[test]
 fn the_sign_in_method_follows_the_recorded_methods() {
-    let m = |amr: &[&str]| auth_method(&amr.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    assert_eq!(m(&["fed"]), SessionAuthMethod::Sso);
+    let m = |amr: &[&str]| auth_method(&signed_in(None, amr));
     assert_eq!(m(&["mca"]), SessionAuthMethod::MagicLink);
     assert_eq!(m(&["pwd", "otp"]), SessionAuthMethod::Mfa);
     assert_eq!(m(&["pwd", "hwk"]), SessionAuthMethod::Mfa);

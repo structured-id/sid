@@ -408,6 +408,19 @@ pub struct SessionRow {
     pub authenticated_by: Option<SessionId>,
     pub issuer_id: Option<sid_core::models::IssuerId>,
     pub issued_sub: Option<Uuid>,
+    pub external_sign_in: Option<String>,
+}
+
+/// A stored external sign-in; an unknown one is an error, never absent.
+pub(crate) fn external_sign_in(
+    value: Option<&str>,
+) -> SidResult<Option<sid_core::models::ExternalSignIn>> {
+    value
+        .map(|v| {
+            v.parse()
+                .map_err(|e: String| SidError::Storage(format!("column external_sign_in: {e}")))
+        })
+        .transpose()
 }
 
 /// The issuer and subject a session's tokens carried: stored together or
@@ -484,6 +497,7 @@ impl SessionRow {
                 .transpose()?,
             authenticated_by: self.authenticated_by,
             issued: issued_subject(self.issuer_id, self.issued_sub)?,
+            external_sign_in: external_sign_in(self.external_sign_in.as_deref())?,
         })
     }
 }
@@ -855,6 +869,7 @@ pub struct AuthCodeRow {
     pub elevation_level: Option<String>,
     pub elevation_until: Option<PgTime>,
     pub presentation: Option<Vec<u8>>,
+    pub external_sign_in: Option<String>,
 }
 
 impl AuthCodeRow {
@@ -874,6 +889,7 @@ impl AuthCodeRow {
                 amr: split_ws(&self.amr),
                 assurance_level: auth_level("assurance_level", &self.assurance_level)?,
                 elevation: elevation(self.elevation_level, self.elevation_until)?,
+                external_sign_in: external_sign_in(self.external_sign_in.as_deref())?,
             },
             expires_at: self.expires_at.jiff(),
             created_at: self.created_at.jiff(),
@@ -1247,6 +1263,7 @@ pub struct DeviceAuthRow {
     pub assurance_level: Option<String>,
     pub elevation_level: Option<String>,
     pub elevation_until: Option<PgTime>,
+    pub external_sign_in: Option<String>,
 }
 
 impl DeviceAuthRow {
@@ -1266,6 +1283,7 @@ impl DeviceAuthRow {
             amr: split_ws(amr),
             assurance_level: auth_level("assurance_level", assurance_level)?,
             elevation: elevation(self.elevation_level.clone(), self.elevation_until)?,
+            external_sign_in: external_sign_in(self.external_sign_in.as_deref())?,
         }))
     }
 

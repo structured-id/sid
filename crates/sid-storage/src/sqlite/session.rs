@@ -71,7 +71,22 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
             .transpose()?,
         authenticated_by: col(row, "authenticated_by")?,
         issued: issued_col(row)?,
+        external_sign_in: external_sign_in_col(row)?,
     })
+}
+
+/// The stored external sign-in of a row; an unknown one is an error, never
+/// absent.
+pub(super) fn external_sign_in_col(
+    row: &sqlx::sqlite::SqliteRow,
+) -> SidResult<Option<sid_core::models::ExternalSignIn>> {
+    let value: Option<String> = col(row, "external_sign_in")?;
+    value
+        .map(|v| {
+            v.parse()
+                .map_err(|e: String| SidError::Storage(format!("column external_sign_in: {e}")))
+        })
+        .transpose()
 }
 
 /// The issuer and subject a session's tokens carried: stored together or not
@@ -97,8 +112,8 @@ where
             scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
             expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
-            issuer_id, issued_sub)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            issuer_id, issued_sub, external_sign_in)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -124,6 +139,7 @@ where
     .bind(session.authenticated_by)
     .bind(session.issued.map(|i| i.issuer_id))
     .bind(session.issued.map(|i| i.sub))
+    .bind(session.external_sign_in.map(|e| e.as_str()))
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;

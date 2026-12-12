@@ -591,8 +591,10 @@ async fn commit_completion<H: PendingSignInHost>(
     session.assurance_level = completed_by.assurance_level;
     session.elevation = completed_by.elevation;
     session.amr = completed_by.amr;
-    // The authentication began with the first factor.
+    // The authentication began with the first factor, and so did who
+    // signed the user in.
     session.authenticated_at = pending.authenticated_at;
+    session.external_sign_in = pending.external_sign_in;
     let retained = match completed {
         Some(completed) => Some(RetainedCompletion {
             namespace: SECOND_FACTOR_NAMESPACE,

@@ -45,7 +45,8 @@ const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS cl
     s.created_at AS created_at, s.expires_at AS expires_at,
     s.last_activity_at AS last_activity_at, s.browser_secret_hash AS browser_secret_hash,
     s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by,
-    s.issuer_id AS issuer_id, s.issued_sub AS issued_sub";
+    s.issuer_id AS issuer_id, s.issued_sub AS issued_sub,
+    s.external_sign_in AS external_sign_in";
 
 const TOKEN: &str = "t.id AS id, t.token_hash AS token_hash, t.session_id AS session_id,
     t.profile_id AS profile_id, t.client_id AS client_id, t.scopes AS scopes,
@@ -60,7 +61,7 @@ const CODE: &str = "a.code_hash AS code_hash, a.profile_id AS profile_id,
     a.amr AS amr, a.assurance_level AS assurance_level, a.elevation_level AS elevation_level,
     a.elevation_until AS elevation_until, a.expires_at AS expires_at,
     a.created_at AS created_at, a.used AS used, a.session_id AS session_id,
-    a.presentation AS presentation";
+    a.presentation AS presentation, a.external_sign_in AS external_sign_in";
 
 const GENERATION: &str = "g.id AS id, g.session_id AS session_id, g.key_jkt AS key_jkt,
     g.expires_at AS expires_at, g.created_at AS created_at, g.exchange AS exchange,
@@ -168,12 +169,29 @@ pub(super) fn opt_grant_authentication(row: &Row) -> SidResult<Option<GrantAuthe
         amr: get_texts(row, "amr")?,
         assurance_level: level(row, "assurance_level")?,
         elevation: elevation(row)?,
+        external_sign_in: external_sign_in(row)?,
     }))
 }
 
+/// The stored external sign-in; an unknown one is an error, never absent.
+fn external_sign_in(row: &Row) -> SidResult<Option<sid_core::models::ExternalSignIn>> {
+    get_opt_text(row, "external_sign_in")?
+        .map(|v| {
+            v.parse()
+                .map_err(|e: String| SidError::Storage(format!("external_sign_in: {e}")))
+        })
+        .transpose()
+}
+
+/// The external sign-in as a property value.
+fn external_sign_in_value(value: Option<sid_core::models::ExternalSignIn>) -> Value {
+    value.map_or(Value::Null, |e| Value::String(e.as_str().into()))
+}
+
 /// `params` with `authentication` bound as `authorizing`, `authenticated_at`,
-/// `amr`, `assurance_level`, `elevation_level` and `elevation_until`, all
-/// null without one; levels a grant cannot hold are refused.
+/// `amr`, `assurance_level`, `elevation_level`, `elevation_until` and
+/// `external_sign_in`, all null without one; levels a grant cannot hold are
+/// refused.
 pub(super) fn grant_authentication_params(
     params: Params,
     authentication: Option<&GrantAuthentication>,
@@ -197,6 +215,10 @@ pub(super) fn grant_authentication_params(
                 authentication.map_or(Value::Null, |a| {
                     Value::String(a.assurance_level.as_str().into())
                 }),
+            )
+            .with(
+                "external_sign_in",
+                external_sign_in_value(authentication.and_then(|a| a.external_sign_in)),
             ),
         authentication.and_then(|a| a.elevation),
     ))
@@ -235,6 +257,7 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
             .transpose()?,
         authenticated_by: get_opt_id(row, "authenticated_by")?,
         issued: issued(row)?,
+        external_sign_in: external_sign_in(row)?,
     })
 }
 
@@ -309,6 +332,10 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         .with(
             "authenticated_by",
             opt_uuid(session.authenticated_by.as_ref().map(|s| s.as_uuid())),
+        )
+        .with(
+            "external_sign_in",
+            external_sign_in_value(session.external_sign_in),
         );
     tx.run(
         "CREATE (s:SidSession {id: $id, profile_id: $profile_id, client_id: $client_id,
@@ -320,7 +347,8 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             created_at: $created_at, expires_at: $expires_at,
             last_activity_at: $last_activity_at, browser_secret_hash: $browser_secret_hash,
             browser_csrf: $browser_csrf, authenticated_by: $authenticated_by,
-            issuer_id: $issuer_id, issued_sub: $issued_sub})",
+            issuer_id: $issuer_id, issued_sub: $issued_sub,
+            external_sign_in: $external_sign_in})",
         elevation_params(params, session.elevation),
     )?;
     Ok(())
@@ -729,6 +757,7 @@ fn code(row: &Row) -> SidResult<AuthorizationCode> {
             amr: get_texts(row, "amr")?,
             assurance_level: level(row, "assurance_level")?,
             elevation: elevation(row)?,
+            external_sign_in: external_sign_in(row)?,
         },
         expires_at: get_time(row, "expires_at")?,
         created_at: get_time(row, "created_at")?,
@@ -1835,7 +1864,8 @@ fn insert_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidResult<()> {
             resource_id: $resource_id, authorizing_session_id: $authorizing,
             authenticated_at: $authenticated_at, amr: $amr,
             assurance_level: $assurance_level, elevation_level: $elevation_level,
-            elevation_until: $elevation_until, presentation: $presentation})",
+            elevation_until: $elevation_until, presentation: $presentation,
+            external_sign_in: $external_sign_in})",
         grant_authentication_params(
             Params::default()
                 .with(

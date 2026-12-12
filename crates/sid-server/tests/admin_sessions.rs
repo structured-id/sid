@@ -108,6 +108,97 @@ async fn a_non_administrator_is_refused() {
     assert!(f.svc.storage.get_session(f.idp.id).await.unwrap().is_some());
 }
 
+/// The application session granted from `idp`, as a code redeems it.
+fn granted(idp: &Session, client: &str) -> Session {
+    let mut app = session_of_owner(idp.profile_id, Some(client));
+    app = app.with_grant_authentication(&idp.grant_authentication());
+    app
+}
+
+fn session_of_owner(owner: sid_core::models::ProfileId, client: Option<&str>) -> Session {
+    let mut session = Session::new(
+        owner,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    session.client_id = client.map(str::to_owned);
+    session
+}
+
+/// An application's sessions granted from sign-ins another provider made
+/// are single sign-on in the listing and under its SSO filter, the
+/// application's filter included, whatever methods they carry: an
+/// upstream provider's (none) and a trusted issuer's attesting a password.
+/// The same password verified locally lists as a password and is not under
+/// the SSO filter. Bug prevented: SSO read only from a `fed` method nothing
+/// records, so these sessions listed as unspecified or as local passwords.
+#[tokio::test]
+async fn single_sign_on_sessions_list_and_filter_as_sso() {
+    use sid_core::models::ExternalSignIn;
+    use sid_proto::sid::v1::admin::SessionAuthMethod;
+    let user = Profile::new(Some("holder"));
+    let admin = Profile::new(Some("admin"));
+    let idp = |external: Option<ExternalSignIn>, amr: &[&str]| {
+        let mut s = session_of_owner(user.id, None);
+        s.external_sign_in = external;
+        s.amr = amr.iter().map(|m| m.to_string()).collect();
+        s
+    };
+    let upstream = granted(&idp(Some(ExternalSignIn::Upstream), &[]), "rp-a");
+    let federated = granted(&idp(Some(ExternalSignIn::Federated), &["pwd"]), "rp-a");
+    let local = granted(&idp(None, &["pwd"]), "rp-a");
+    let elsewhere = granted(&idp(Some(ExternalSignIn::Upstream), &[]), "rp-b");
+    let storage = MockStorage::new()
+        .with_profile(user.clone())
+        .with_profile(admin.clone())
+        .with_session(upstream.clone())
+        .with_session(federated.clone())
+        .with_session(local.clone())
+        .with_session(elsewhere.clone());
+    let svc = TestServices::new(storage);
+    let token = issue_admin_token(&svc.jwt, admin.id);
+    let list = |filter: AdminListSessionsRequest| {
+        let svc = &svc;
+        let token = token.clone();
+        async move {
+            svc.admin
+                .list_sessions(bearer(filter, &token))
+                .await
+                .unwrap()
+                .into_inner()
+                .sessions
+        }
+    };
+
+    let rows = list(AdminListSessionsRequest {
+        client_id: "rp-a".into(),
+        ..Default::default()
+    })
+    .await;
+    let method_of = |session: &Session| {
+        rows.iter()
+            .find(|r| r.session_id == Some(session.id.into()))
+            .map(|r| r.auth_method())
+    };
+    assert_eq!(method_of(&upstream), Some(SessionAuthMethod::Sso));
+    assert_eq!(method_of(&federated), Some(SessionAuthMethod::Sso));
+    assert_eq!(method_of(&local), Some(SessionAuthMethod::Password));
+
+    let sso = list(AdminListSessionsRequest {
+        client_id: "rp-a".into(),
+        auth_method: SessionAuthMethod::Sso as i32,
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(sso.len(), 2, "{sso:?}");
+    for session in [&upstream, &federated] {
+        assert!(
+            sso.iter().any(|r| r.session_id == Some(session.id.into())),
+            "{sso:?}"
+        );
+    }
+}
+
 /// Ending every session without the exact confirmation is refused on the
 /// field and ends none.
 #[tokio::test]

@@ -351,6 +351,9 @@ impl SignIn {
         session.elevation = authentication.elevation;
         session.authenticated_at = authentication.authenticated_at;
         session.amr = authentication.amr.clone();
+        // A trusted issuer's evidence signed the user in; its methods stay
+        // the ones it attested.
+        session.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
         let Some(completion) = completion else {
             return self
                 .sign_in(
@@ -442,6 +445,7 @@ impl SignIn {
         pending.authenticated_at = authentication.authenticated_at;
         pending.elevation = authentication.elevation;
         pending.device_id = device_id;
+        pending.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
         let factors = self
             .admitted_factors(profile.id, &requirements, &pending)
             .await?;

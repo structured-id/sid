@@ -65,6 +65,11 @@ async fn upstream_sign_in_stores_a_basic_session_without_amr() {
     assert_eq!(session.assurance_level, AuthLevel::Basic);
     assert!(session.amr.is_empty());
     assert_eq!(session.ip_address, Some(CLIENT_IP));
+    // Who signed the user in is kept beside the methods, not among them.
+    assert_eq!(
+        session.external_sign_in,
+        Some(sid_core::models::ExternalSignIn::Upstream)
+    );
 }
 
 // Regression: an account whose enabled protection asks for its second factor
@@ -110,6 +115,12 @@ async fn upstream_sign_in_of_a_protected_account_awaits_its_second_factor() {
         .unwrap();
     assert!(session.awaits_second_factor());
     assert!(session.amr.is_empty());
+    // The pending context keeps who signed the user in, for the session the
+    // factor completes it into.
+    assert_eq!(
+        session.external_sign_in,
+        Some(sid_core::models::ExternalSignIn::Upstream)
+    );
 }
 
 /// A login policy written right after each of its next `writes` reads: the
@@ -451,6 +462,12 @@ async fn an_admitted_sign_in_owing_the_accounts_factor_awaits_it() {
         .unwrap();
     assert!(session.awaits_second_factor());
     assert_eq!(session.amr, ["pwd"]);
+    // The issuer's attested methods stay as they were, and who signed the
+    // user in is kept beside them.
+    assert_eq!(
+        session.external_sign_in,
+        Some(sid_core::models::ExternalSignIn::Federated)
+    );
     assert!(matches!(
         sign_in.first_factor_fence(&session).await.unwrap(),
         Some(FirstFactorFence::Assignment(kept)) if kept == assignment

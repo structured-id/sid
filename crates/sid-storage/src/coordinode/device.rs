@@ -44,7 +44,7 @@ const AUTH: &str = "c.id AS id, c.client_id AS client_id,
     c.authorizing_session_id AS authorizing_session_id,
     c.authenticated_at AS authenticated_at, c.amr AS amr,
     c.assurance_level AS assurance_level, c.elevation_level AS elevation_level,
-    c.elevation_until AS elevation_until";
+    c.elevation_until AS elevation_until, c.external_sign_in AS external_sign_in";
 
 /// RFC 8628 §3.5: each slow_down adds 5 seconds to the polling interval.
 const SLOW_DOWN_STEP_SECS: i32 = 5;
@@ -716,7 +716,8 @@ impl CoordinodeBackend {
                     last_polled_at: $last_polled_at, redeemed_session_id: $redeemed,
                     authorizing_session_id: $authorizing, authenticated_at: $authenticated_at,
                     amr: $amr, assurance_level: $assurance_level,
-                    elevation_level: $elevation_level, elevation_until: $elevation_until})",
+                    elevation_level: $elevation_level, elevation_until: $elevation_until,
+                    external_sign_in: $external_sign_in})",
                 super::session::grant_authentication_params(
                     Params::default(),
                     c.authorized_with.as_ref(),
@@ -826,7 +827,8 @@ impl CoordinodeBackend {
                      c.authenticated_at = $authenticated_at, c.amr = $amr,
                      c.assurance_level = $assurance_level,
                      c.elevation_level = $elevation_level,
-                     c.elevation_until = $elevation_until",
+                     c.elevation_until = $elevation_until,
+                     c.external_sign_in = $external_sign_in",
                 super::session::grant_authentication_params(
                     Params::default()
                         .with("id", uuid(&id.0))

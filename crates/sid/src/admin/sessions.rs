@@ -32,20 +32,24 @@ const DEFAULT_PAGE_SIZE: usize = 50;
 /// Sessions in a page at most.
 const MAX_PAGE_SIZE: usize = 100;
 
-/// How a session was signed in, read from the methods it recorded
-/// (RFC 8176 `amr`): federation first, then mailbox possession, then
+/// How `session` was signed in: single sign-on when another identity
+/// provider signed the user in (an upstream provider, or a trusted issuer's
+/// evidence, whatever methods that evidence attests); otherwise read from
+/// the methods SID verified (RFC 8176 `amr`): mailbox possession, then
 /// multi-factor (`mfa` as a passkey records it with user verification, a
 /// one-time code, or more than one factor), a passkey (hardware or software
-/// key), a password.
-pub fn auth_method(amr: &[String]) -> SessionAuthMethod {
+/// key), a password. The listing's row and its filter both read this.
+pub fn auth_method(session: &Session) -> SessionAuthMethod {
+    if session.external_sign_in.is_some() {
+        return SessionAuthMethod::Sso;
+    }
+    let amr = &session.amr;
     let has = |m: &str| amr.iter().any(|a| a == m);
     let factors = ["pwd", "hwk", "swk", "otp"]
         .iter()
         .filter(|m| has(m))
         .count();
-    if has("fed") {
-        SessionAuthMethod::Sso
-    } else if has("mca") {
+    if has("mca") {
         SessionAuthMethod::MagicLink
     } else if has("mfa") || has("otp") || factors > 1 {
         SessionAuthMethod::Mfa
@@ -167,7 +171,7 @@ impl Admin {
             .list_active_sessions(&filter, jiff::Timestamp::now())
             .await?;
         if method != SessionAuthMethod::Unspecified {
-            sessions.retain(|s| auth_method(&s.amr) == method);
+            sessions.retain(|s| auth_method(s) == method);
         }
         let mut holders = HashMap::new();
         let search = req.search.trim().to_lowercase();
@@ -221,7 +225,7 @@ impl Admin {
                     .map(|ip| ip.to_string())
                     .unwrap_or_default(),
                 user_agent: session.user_agent.clone().unwrap_or_default(),
-                auth_method: auth_method(&session.amr).into(),
+                auth_method: auth_method(session).into(),
                 started_at: Some(to_timestamp(session.created_at)),
                 last_activity: session.last_activity_at.map(to_timestamp),
             });

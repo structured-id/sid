@@ -355,6 +355,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- recorded when they were issued; the logout it owes names the same.
     issuer_id         BLOB CHECK (length(issuer_id) = 16) REFERENCES oidc_issuers(id),
     issued_sub        BLOB CHECK (length(issued_sub) = 16),
+    -- Another identity provider that signed the user in, if one did.
+    external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
     CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
@@ -745,6 +747,7 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     elevation_until TEXT,
     -- The holder's proof made for this code's sign-in, if one was.
     presentation    BLOB,
+    external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
 ) STRICT;
@@ -1418,8 +1421,10 @@ CREATE TABLE IF NOT EXISTS device_authorization_codes (
     assurance_level   TEXT CHECK (assurance_level IN ('basic', 'standard')),
     elevation_level   TEXT,
     elevation_until   TEXT,
+    external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     CHECK ((authorizing_session_id IS NULL AND authenticated_at IS NULL AND amr IS NULL
-            AND assurance_level IS NULL AND elevation_level IS NULL)
+            AND assurance_level IS NULL AND elevation_level IS NULL
+            AND external_sign_in IS NULL)
         OR (authorizing_session_id IS NOT NULL AND authenticated_at IS NOT NULL
             AND amr IS NOT NULL AND assurance_level IS NOT NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)

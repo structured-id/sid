@@ -191,6 +191,31 @@ impl AcceptedEvidence {
     }
 }
 
+/// Who authenticated the user of a session that another identity provider
+/// signed in: the session's methods (`amr`) list only what SID itself
+/// verified or a trusted issuer attested, so this is kept beside them.
+/// Absent for a sign-in SID performed itself, and for a session no user
+/// signed in to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSignIn {
+    /// A configured upstream identity provider verified the user.
+    Upstream,
+    /// A trusted issuer's evidence admitted the user.
+    Federated,
+}
+
+impl ExternalSignIn {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upstream => "upstream",
+            Self::Federated => "federated",
+        }
+    }
+}
+
+parse_stored!(ExternalSignIn, "external sign-in", [Upstream, Federated]);
+
 /// When and how the user behind a grant authenticated: an authorization
 /// code carries it from the session that authorized it to the tokens it
 /// redeems into (`auth_time`, `amr`, `acr`).
@@ -205,6 +230,9 @@ pub struct GrantAuthentication {
     pub assurance_level: AuthLevel,
     /// Its step-up, still bound to the time it lapses.
     pub elevation: Option<Elevation>,
+    /// Whether another identity provider signed the user in.
+    #[serde(default)]
+    pub external_sign_in: Option<ExternalSignIn>,
 }
 
 /// SHA-256 of the random secret in a browser's IdP session cookie; the
@@ -376,6 +404,11 @@ pub struct Session<O = ProfileId> {
     /// recomputed, so the logout this session owes and every renewal of its
     /// tokens name the same subject.
     pub issued: Option<IssuedSubject>,
+
+    /// Whether another identity provider signed the user in, as the sign-in
+    /// that created the session established it; kept through its second
+    /// factor, step-up and renewal, and into the sessions granted from it.
+    pub external_sign_in: Option<ExternalSignIn>,
 }
 
 /// The identity an application session's tokens carried: the issuer that
@@ -414,6 +447,7 @@ impl<O> Session<O> {
             browser_csrf: None,
             authenticated_by: None,
             issued: None,
+            external_sign_in: None,
         }
     }
 }
@@ -451,6 +485,7 @@ impl Session {
             browser_csrf: None,
             authenticated_by: None,
             issued: None,
+            external_sign_in: None,
         }
     }
 }
@@ -504,6 +539,7 @@ impl<O> Session<O> {
             amr: self.amr.clone(),
             assurance_level: self.assurance_level,
             elevation: self.elevation,
+            external_sign_in: self.external_sign_in,
         }
     }
 
@@ -515,6 +551,7 @@ impl<O> Session<O> {
         self.amr = grant.amr.clone();
         self.assurance_level = grant.assurance_level;
         self.elevation = grant.elevation;
+        self.external_sign_in = grant.external_sign_in;
         self
     }
 
