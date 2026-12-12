@@ -35,10 +35,12 @@ const MAX_PAGE_SIZE: usize = 100;
 /// How `session` was signed in: single sign-on when another identity
 /// provider signed the user in (an upstream provider, or a trusted issuer's
 /// evidence, whatever methods that evidence attests); otherwise read from
-/// the methods SID verified (RFC 8176 `amr`): mailbox possession, then
-/// multi-factor (`mfa` as a passkey records it with user verification, a
-/// one-time code, or more than one factor), a passkey (hardware or software
-/// key), a password. The listing's row and its filter both read this.
+/// the methods SID verified (RFC 8176 `amr`): multi-factor (`mfa` as a
+/// passkey records it with user verification, a one-time code, or more than
+/// one factor), a passkey (hardware or software key), a password, and last
+/// mailbox possession (`mca`). A recovery code records `mca` too and is no
+/// independent factor, so it never outranks the method that signed in. The
+/// listing's row and its filter both read this.
 pub fn auth_method(session: &Session) -> SessionAuthMethod {
     if session.external_sign_in.is_some() {
         return SessionAuthMethod::Sso;
@@ -49,14 +51,14 @@ pub fn auth_method(session: &Session) -> SessionAuthMethod {
         .iter()
         .filter(|m| has(m))
         .count();
-    if has("mca") {
-        SessionAuthMethod::MagicLink
-    } else if has("mfa") || has("otp") || factors > 1 {
+    if has("mfa") || has("otp") || factors > 1 {
         SessionAuthMethod::Mfa
     } else if has("hwk") || has("swk") {
         SessionAuthMethod::Passkey
     } else if has("pwd") {
         SessionAuthMethod::Password
+    } else if has("mca") {
+        SessionAuthMethod::MagicLink
     } else {
         SessionAuthMethod::Unspecified
     }

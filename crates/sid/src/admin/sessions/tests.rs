@@ -93,6 +93,22 @@ fn single_sign_on_follows_who_signed_the_user_in() {
     );
 }
 
+/// `mca` is the sign-in method only when nothing else signed the user in:
+/// alone it is a mailbox sign-in. A recovery code also records `mca` and
+/// is no independent second factor, so beside a password or a passkey the
+/// session lists by that method; a code generator beside it is
+/// multi-factor. Bug prevented: a password sign-in completed by a recovery
+/// code listed as a magic link.
+#[test]
+fn a_recovery_code_keeps_the_method_that_signed_in() {
+    let m = |amr: &[&str]| auth_method(&signed_in(None, amr));
+    assert_eq!(m(&["pwd", "mca"]), SessionAuthMethod::Password);
+    assert_eq!(m(&["hwk", "pop", "mca"]), SessionAuthMethod::Passkey);
+    assert_eq!(m(&["mca", "otp"]), SessionAuthMethod::Mfa);
+    assert_eq!(m(&["pwd", "otp", "mca"]), SessionAuthMethod::Mfa);
+    assert_eq!(m(&["mca"]), SessionAuthMethod::MagicLink);
+}
+
 /// Without another provider the method is read from the recorded methods:
 /// mailbox possession, more than one factor, a passkey, a password.
 #[test]
