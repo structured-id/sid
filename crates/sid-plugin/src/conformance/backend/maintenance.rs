@@ -35,7 +35,7 @@ pub async fn test_maintenance_moves_only_from_its_revision(backend: &dyn Storage
         MaintenanceState::INITIAL
     );
     let raised = backend
-        .set_maintenance_state(MaintenanceLevel::Backup, 0, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Backup, 0, None, test_audit())
         .await
         .unwrap();
     assert_eq!(
@@ -43,7 +43,7 @@ pub async fn test_maintenance_moves_only_from_its_revision(backend: &dyn Storage
         MaintenanceTransition::Set(state(MaintenanceLevel::Backup, 1))
     );
     let stale = backend
-        .set_maintenance_state(MaintenanceLevel::Off, 0, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Off, 0, None, test_audit())
         .await
         .unwrap();
     assert_eq!(
@@ -55,7 +55,7 @@ pub async fn test_maintenance_moves_only_from_its_revision(backend: &dyn Storage
         state(MaintenanceLevel::Backup, 1)
     );
     let full = backend
-        .set_maintenance_state(MaintenanceLevel::Full, 1, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Full, 1, None, test_audit())
         .await
         .unwrap();
     assert_eq!(
@@ -63,7 +63,7 @@ pub async fn test_maintenance_moves_only_from_its_revision(backend: &dyn Storage
         MaintenanceTransition::Set(state(MaintenanceLevel::Full, 2))
     );
     let off = backend
-        .set_maintenance_state(MaintenanceLevel::Off, 2, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Off, 2, None, test_audit())
         .await
         .unwrap();
     assert_eq!(
@@ -81,7 +81,7 @@ pub async fn test_maintenance_refuses_changes_and_keeps_sign_in(backend: &dyn St
     let mut revision = 0;
     for level in [MaintenanceLevel::Backup, MaintenanceLevel::Full] {
         let MaintenanceTransition::Set(set) = backend
-            .set_maintenance_state(level, revision, test_audit())
+            .set_maintenance_state(level, revision, None, test_audit())
             .await
             .unwrap()
         else {
@@ -107,7 +107,7 @@ pub async fn test_maintenance_refuses_changes_and_keeps_sign_in(backend: &dyn St
         }
     }
     backend
-        .set_maintenance_state(MaintenanceLevel::Off, revision, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Off, revision, None, test_audit())
         .await
         .unwrap();
     let change = create_test_profile(&username("after"));
@@ -160,7 +160,7 @@ pub async fn test_concurrent_changes_never_commit_past_the_barrier(backend: &dyn
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let raised = backend
-            .set_maintenance_state(MaintenanceLevel::Backup, 0, test_audit())
+            .set_maintenance_state(MaintenanceLevel::Backup, 0, None, test_audit())
             .await
             .unwrap();
         // What is visible now is everything that committed before the
@@ -202,31 +202,64 @@ pub async fn test_concurrent_changes_never_commit_past_the_barrier(backend: &dyn
 
 /// A holder that raised BACKUP at one revision releases only that revision:
 /// once an operator moved the setting on (to FULL here), the holder's
-/// release is stale and the operator's level stays. Bug prevented: a backup
-/// finishing and switching off a maintenance an operator started meanwhile.
+/// release is stale and the operator's level stays. The store names the
+/// holder with the revision it raised and with no later one, so a holder
+/// that lost its reply finds out from the store whether the level is its own.
+/// Bug prevented: a backup finishing and switching off a maintenance an
+/// operator started meanwhile, or unable to tell its own BACKUP from one the
+/// operator set again.
 pub async fn test_maintenance_holder_releases_only_its_revision(backend: &dyn StorageBackend) {
+    let holding = |state, holder: Option<&str>| sid_core::models::MaintenanceHolding {
+        state,
+        holder: holder.map(str::to_owned),
+    };
+    assert_eq!(
+        backend.maintenance_holding().await.unwrap(),
+        holding(MaintenanceState::INITIAL, None)
+    );
     let MaintenanceTransition::Set(held) = backend
-        .set_maintenance_state(MaintenanceLevel::Backup, 0, test_audit())
+        .set_maintenance_state(
+            MaintenanceLevel::Backup,
+            0,
+            Some("backup_run:r1"),
+            test_audit(),
+        )
         .await
         .unwrap()
     else {
         panic!("raising from the initial setting must commit");
     };
+    assert_eq!(
+        backend.maintenance_holding().await.unwrap(),
+        holding(held, Some("backup_run:r1"))
+    );
+    // The operator sets BACKUP again: the same level, no longer the holder's.
+    let MaintenanceTransition::Set(again) = backend
+        .set_maintenance_state(MaintenanceLevel::Backup, held.revision, None, test_audit())
+        .await
+        .unwrap()
+    else {
+        panic!("the operator's transition must commit");
+    };
+    assert_eq!(
+        backend.maintenance_holding().await.unwrap(),
+        holding(again, None)
+    );
     backend
-        .set_maintenance_state(MaintenanceLevel::Full, held.revision, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Full, again.revision, None, test_audit())
         .await
         .unwrap();
     let release = backend
-        .set_maintenance_state(MaintenanceLevel::Off, held.revision, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Off, held.revision, None, test_audit())
         .await
         .unwrap();
     assert_eq!(
         release,
-        MaintenanceTransition::Stale(state(MaintenanceLevel::Full, 2))
+        MaintenanceTransition::Stale(state(MaintenanceLevel::Full, 3))
     );
     assert_eq!(
         backend.maintenance_state().await.unwrap(),
-        state(MaintenanceLevel::Full, 2)
+        state(MaintenanceLevel::Full, 3)
     );
 }
 
@@ -259,7 +292,7 @@ pub async fn test_maintenance_holds_proof_expiry(backend: &dyn StorageBackend) {
     }
 
     backend
-        .set_maintenance_state(MaintenanceLevel::Backup, 0, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Backup, 0, None, test_audit())
         .await
         .unwrap();
     let refused = backend.expire_principal_verifications(test_audit()).await;
@@ -273,7 +306,7 @@ pub async fn test_maintenance_holds_proof_expiry(backend: &dyn StorageBackend) {
     );
 
     backend
-        .set_maintenance_state(MaintenanceLevel::Off, 1, test_audit())
+        .set_maintenance_state(MaintenanceLevel::Off, 1, None, test_audit())
         .await
         .unwrap();
     assert!(
@@ -325,7 +358,7 @@ pub async fn test_maintenance_keeps_the_held_platform_ca_set(backend: &dyn Stora
     let mut revision = 0;
     for level in [MaintenanceLevel::Backup, MaintenanceLevel::Full] {
         let MaintenanceTransition::Set(raised) = backend
-            .set_maintenance_state(level, revision, test_audit())
+            .set_maintenance_state(level, revision, None, test_audit())
             .await
             .unwrap()
         else {

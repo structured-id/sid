@@ -200,7 +200,9 @@ pub use magic_link::{
     MAGIC_LINK_EMAIL_KIND, MAGIC_LINK_EXPIRY_SECS, MAGIC_LINK_RATE_LIMIT_MAX, MagicLinkSession,
     magic_link_sealing_context,
 };
-pub use maintenance::{MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationPurpose};
+pub use maintenance::{
+    MaintenanceHolding, MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationPurpose,
+};
 pub use mapped_claims::MappedClaims;
 pub use mfa::{
     ChallengeStatus, EnrollmentStatus, FactorCategory, FactorProperties, MfaChallenge,

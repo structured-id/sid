@@ -7059,12 +7059,21 @@ impl StorageBackend for MockStorage {
             .maintenance
             .unwrap_or(MaintenanceState::INITIAL))
     }
+    /// The holder is exercised against the real backends by the storage
+    /// conformance suite.
+    async fn maintenance_holding(&self) -> SidResult<sid_core::models::MaintenanceHolding> {
+        Ok(sid_core::models::MaintenanceHolding {
+            state: self.maintenance_state().await?,
+            holder: None,
+        })
+    }
     /// The setting only: the commit barrier is exercised against the real
     /// backends by the storage conformance suite.
     async fn set_maintenance_state(
         &self,
         level: MaintenanceLevel,
         expected_revision: u64,
+        _holder: Option<&str>,
         ctx: MutationContext,
     ) -> SidResult<MaintenanceTransition> {
         let mut inner = self.inner.lock().unwrap();

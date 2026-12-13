@@ -117,6 +117,7 @@ async fn signing_in_goes_on_during_a_backup(h: Harness) {
         .set_maintenance_state(
             MaintenanceLevel::Backup,
             0,
+            None,
             AuditEntry::system("backup", "raise").into(),
         )
         .await

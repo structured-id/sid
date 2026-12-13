@@ -1413,13 +1413,18 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::maintenance_state(self).await
     }
 
+    async fn maintenance_holding(&self) -> Result<sid_core::models::MaintenanceHolding> {
+        CoordinodeBackend::maintenance_holding(self).await
+    }
+
     async fn set_maintenance_state(
         &self,
         level: sid_core::models::MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> Result<sid_core::models::MaintenanceTransition> {
-        CoordinodeBackend::set_maintenance_state(self, level, expected_revision, ctx).await
+        CoordinodeBackend::set_maintenance_state(self, level, expected_revision, holder, ctx).await
     }
 
     async fn login_settings(&self) -> Result<Option<sid_core::models::LoginSettings>> {

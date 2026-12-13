@@ -1185,6 +1185,10 @@ pub trait StorageBackend:
     /// commits.
     async fn maintenance_state(&self) -> Result<sid_core::models::MaintenanceState>;
 
+    /// The installation's maintenance setting with the holder its current
+    /// revision was set for, read together.
+    async fn maintenance_holding(&self) -> Result<sid_core::models::MaintenanceHolding>;
+
     /// Move the installation's maintenance setting to `level` when it is
     /// still at `expected_revision`, advancing the revision, with its audit
     /// entry in the same transaction. A stale revision writes nothing and
@@ -1193,10 +1197,13 @@ pub trait StorageBackend:
     /// is refused, and a change committed before it is complete when it
     /// returns. Moving to the level already stored still advances the
     /// revision, so each holder releases only the revision it acquired.
+    /// `holder` is recorded with the new revision in the same commit; a
+    /// transition without one leaves the new revision without a holder.
     async fn set_maintenance_state(
         &self,
         level: sid_core::models::MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> Result<sid_core::models::MaintenanceTransition>;
 

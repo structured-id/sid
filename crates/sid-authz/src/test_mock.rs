@@ -2652,10 +2652,14 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn maintenance_state(&self) -> Result<sid_core::models::MaintenanceState> {
         Ok(sid_core::models::MaintenanceState::INITIAL)
     }
+    async fn maintenance_holding(&self) -> Result<sid_core::models::MaintenanceHolding> {
+        unimplemented!()
+    }
     async fn set_maintenance_state(
         &self,
         _: sid_core::models::MaintenanceLevel,
         _: u64,
+        _: Option<&str>,
         _: MutationContext,
     ) -> Result<sid_core::models::MaintenanceTransition> {
         unimplemented!()

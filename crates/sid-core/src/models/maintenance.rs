@@ -52,6 +52,15 @@ impl MaintenanceState {
     };
 }
 
+/// The stored setting with the holder its current revision was set for: a
+/// transition made for a holder names it until the next transition, whoever
+/// makes it. Lets that holder tell its own level from one set again since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceHolding {
+    pub state: MaintenanceState,
+    pub holder: Option<String>,
+}
+
 /// The outcome of a transition named by its expected revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceTransition {
