@@ -2118,13 +2118,18 @@ impl StorageBackend for SqliteBackend {
         self.maintenance_state_impl().await
     }
 
+    async fn maintenance_holding(&self) -> SidResult<sid_core::models::MaintenanceHolding> {
+        self.maintenance_holding_impl().await
+    }
+
     async fn set_maintenance_state(
         &self,
         level: sid_core::models::MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::MaintenanceTransition> {
-        self.set_maintenance_state_impl(level, expected_revision, ctx)
+        self.set_maintenance_state_impl(level, expected_revision, holder, ctx)
             .await
     }
 

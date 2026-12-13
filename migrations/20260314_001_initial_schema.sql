@@ -589,10 +589,12 @@ CREATE TABLE platform_ca_status (
 
 -- The installation's maintenance setting: one level (0 OFF, 1 BACKUP,
 -- 2 FULL) and one revision, present from the start so every commit reads it.
+-- held_by names the holder the current revision was set for, if any.
 CREATE TABLE maintenance_state (
     id boolean DEFAULT true NOT NULL,
     level smallint DEFAULT 0 NOT NULL,
     revision bigint DEFAULT 0 NOT NULL,
+    held_by text,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT maintenance_state_pkey PRIMARY KEY (id),
     CONSTRAINT maintenance_state_id_check CHECK (id),
