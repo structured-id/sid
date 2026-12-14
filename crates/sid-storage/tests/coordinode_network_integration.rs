@@ -76,13 +76,31 @@ async fn provisioned() -> String {
 /// processes run at once.
 const POOL: usize = 64;
 
-/// Lease a namespace of the pool for this test process: the first slot whose
-/// lock is free, its lock held until the process ends (each test runs in a
-/// process of its own). Every slot taken: wait for this process's own.
+/// The run the pool belongs to: the id nextest gives every process of one
+/// run, or this process's own outside nextest. Pool namespaces are named
+/// after it, so runs sharing a server (one named by `SID_TEST_COORDINODE_URL`,
+/// even from several hosts) never lease or empty each other's namespaces.
+fn run() -> String {
+    std::env::var("NEXTEST_RUN_ID")
+        .ok()
+        .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+        .unwrap_or_else(uuid::Uuid::now_v7)
+        .simple()
+        .to_string()
+}
+
+/// Lease a namespace of this run's pool for this test process: the first
+/// slot whose lock is free, its lock held until the process ends (each test
+/// runs in a process of its own). Every slot taken: wait for this process's
+/// own. The lock only orders the processes of one run on one host, which are
+/// the only ones using its namespaces.
 async fn leased() -> String {
-    let slot = tokio::task::spawn_blocking(|| {
+    let run = run();
+    let lock_run = run.clone();
+    let slot = tokio::task::spawn_blocking(move || {
         let lock = |slot: usize| {
-            let path = std::env::temp_dir().join(format!("sid-coordinode-pool-{slot}.lock"));
+            let path =
+                std::env::temp_dir().join(format!("sid-coordinode-pool-{lock_run}-{slot}.lock"));
             std::fs::File::create(path).expect("the pool's lock file")
         };
         for slot in 0..POOL {
@@ -100,14 +118,15 @@ async fn leased() -> String {
     })
     .await
     .unwrap();
-    format!("sid_pool_{slot}")
+    format!("sid_pool_{run}_{slot}")
 }
 
-/// A fresh store for one scenario of the contract: a namespace of the pool
-/// leased to this process, provisioned once by the operator, SID's schema
-/// published in it (only the first opening publishes; later ones find it in
-/// force), then every record left by an earlier scenario removed. An
-/// unreachable server or a refused schema fails the scenario.
+/// A fresh store for one scenario of the contract: a namespace of this run's
+/// pool leased to this process, provisioned once by the operator, SID's
+/// schema published in it (only the first opening publishes; later ones find
+/// it in force), then every record an earlier scenario of this same run left
+/// there removed. An unreachable server or a refused schema fails the
+/// scenario.
 async fn setup() -> CoordinodeBackend {
     let namespace = leased().await;
     {
@@ -117,7 +136,7 @@ async fn setup() -> CoordinodeBackend {
             .build()
             .await
             .expect("the test CoordiNode server");
-        // Provisioned by an earlier scenario, or now.
+        // Provisioned by an earlier scenario of this run, or now.
         if let Err(e) = client
             .execute_cypher(&format!("CREATE NAMESPACE {namespace}"))
             .await
@@ -135,7 +154,7 @@ async fn setup() -> CoordinodeBackend {
     client
         .execute_cypher("MATCH (n) DETACH DELETE n")
         .await
-        .expect("an earlier scenario's records removed");
+        .expect("an earlier scenario's records of this run removed");
     CoordinodeBackend::connect(&endpoint(), &namespace)
         .await
         .expect("SID's storage on the test CoordiNode server")
