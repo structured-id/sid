@@ -3,9 +3,9 @@
 //! separately running CoordiNode server, each scenario in a namespace of its
 //! own, as the PostgreSQL contract gives each an installation of its own: a
 //! scenario about the installation as a whole (its enrollment policy, its
-//! maintenance level) needs a fresh store. Each fixture opens its store in
-//! the operator's turn, so the scenarios' schema publications do not contend
-//! with each other; concurrent openings are exercised by their own tests.
+//! maintenance level) needs a fresh store. The operator provisions the
+//! namespaces one at a time; SID opens its stores in them concurrently, as
+//! the scenarios run, the way installations on one server start.
 //!
 //! Run with: cargo nextest run -p sid-storage --features storage-coordinode-network --test coordinode_network_integration
 #![cfg(feature = "storage-coordinode-network")]
@@ -69,17 +69,16 @@ async fn provisioned() -> String {
 }
 
 /// A fresh store for one scenario of the contract, in a namespace of its
-/// own, provisioned and opened (its schema published) in the operator's
-/// turn. An unreachable server or a refused schema fails the scenario.
+/// own the operator provisioned. The store opens (its schema published)
+/// outside the operator's turn, concurrently with the other scenarios':
+/// holding the turn across every opening queued all of a run's scenarios
+/// behind each other. An unreachable server or a refused schema fails the
+/// scenario.
 async fn setup() -> CoordinodeBackend {
-    let namespace = format!("sid_{}", uuid::Uuid::now_v7().simple());
-    let turn = operator_turn().await;
-    run_catalog(&format!("CREATE NAMESPACE {namespace}")).await;
-    let backend = CoordinodeBackend::connect(&endpoint(), &namespace)
+    let namespace = provisioned().await;
+    CoordinodeBackend::connect(&endpoint(), &namespace)
         .await
-        .expect("SID's storage on the test CoordiNode server");
-    drop(turn);
-    backend
+        .expect("SID's storage on the test CoordiNode server")
 }
 
 /// Report the scenario's outcome once its store is dropped.
