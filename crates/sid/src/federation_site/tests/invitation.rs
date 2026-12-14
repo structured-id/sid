@@ -198,6 +198,24 @@ async fn a_lost_answer_is_retried_as_the_same_invitation() {
     invite(i.mount.clone())
         .await
         .expect_err("the answer was lost");
+
+    // No result is recorded yet: the conflict comes from the binding alone.
+    let other = invite("https://other.sid.example.com/i/0123456789abcdef0123456789abcdef".into())
+        .await
+        .expect_err("another entry under the same key");
+    assert!(
+        matches!(
+            other,
+            EnrollmentError::Operation(sid_authn::operation::OperationError::KeyConflict)
+        ),
+        "{other:?}"
+    );
+    assert_eq!(
+        platform.admitted.lock().unwrap().len(),
+        1,
+        "nothing handed over for the conflicting command"
+    );
+
     let answered = invite(i.mount.clone()).await.unwrap();
     assert_eq!(
         answered.continue_at,
@@ -209,16 +227,6 @@ async fn a_lost_answer_is_retried_as_the_same_invitation() {
         read(&handed[0]).code,
         read(&handed[1]).code,
         "the same invitation"
-    );
-
-    let other = invite("https://other.sid.example.com/i/0123456789abcdef0123456789abcdef".into())
-        .await
-        .expect_err("another entry under the same key");
-    assert!(matches!(other, EnrollmentError::Operation(_)), "{other:?}");
-    assert_eq!(
-        platform.admitted.lock().unwrap().len(),
-        2,
-        "nothing handed over for the conflicting command"
     );
 }
 
