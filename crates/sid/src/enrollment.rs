@@ -215,14 +215,15 @@ impl Inviter {
     }
 }
 
-/// The code of the registration invitation the keyed command `command`
-/// makes: the same for every attempt of it, and no other command's. The code
-/// is no secret by itself: only the site's signature over it admits anyone.
-fn invitation_code(command: uuid::Uuid) -> [u8; sid_fed::registration_invitation::CODE_LEN] {
+/// The code of the registration invitation of the keyed command whose bound
+/// identifier is `bound`: the same for every attempt of it, and no other
+/// command's. The code is no secret by itself: only the site's signature
+/// over it admits anyone.
+fn invitation_code(bound: uuid::Uuid) -> [u8; sid_fed::registration_invitation::CODE_LEN] {
     use sha2::Digest as _;
     let mut digest = sha2::Sha256::new();
     digest.update(b"sid registration invitation code\0");
-    digest.update(command.as_bytes());
+    digest.update(bound.as_bytes());
     digest.finalize().into()
 }
 
@@ -529,9 +530,11 @@ impl Enrollment {
     /// Invite one visitor who came through the installation's entry
     /// `req.mount` to register with the platform, for a machine inviter:
     /// the installation's site signs the invitation and `platform` hands it
-    /// over. The invitation's code comes from the command itself, so a retry
-    /// under the same operation invites the same visitor, whom the platform
-    /// admits once, and answers the address it recorded.
+    /// over. The invitation's code comes from the identifier bound to the
+    /// command and its inputs before anything is handed over: a retry of the
+    /// same command hands over the same invitation, which the platform admits
+    /// once, while the same key with another entry conflicts before any
+    /// invitation leaves; a completed one answers the address it recorded.
     pub async fn invite_to_register(
         &self,
         inviter: Inviter,
@@ -548,12 +551,15 @@ impl Enrollment {
             .ok_or_else(|| invalid_field("mount", "an https address without query or fragment"))?;
         let platform = platform.ok_or(crate::federation_site::FederationSiteError::NoPlatform)?;
         let command = inviter.command::<keyed::InviteToRegister>(operation, &req);
-        let code = invitation_code(command.command_id());
         command
             .unchanged(
                 &*self.storage,
                 inviter.audit("invite.platform_registration", mount.to_string()),
                 || async {
+                    // Bound durably to the command, its inputs and period
+                    // before the invitation leaves.
+                    let bound = command.resource_id(&*self.storage).await?;
+                    let code = invitation_code(bound);
                     let address = site.invite(platform, &mount, code).await?;
                     Ok(v1::RegistrationInvitation {
                         continue_at: address.to_string(),

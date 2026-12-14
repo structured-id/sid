@@ -46,7 +46,8 @@ pub const STATEMENT_TYPE: &str = "SIDRegistrationInvitation";
 /// The statement's purpose: registering an account with the platform.
 pub const ACCOUNT_REGISTRATION: &str = "account-registration";
 
-/// The bytes of an invitation code: 256 random bits.
+/// The bytes of an invitation code: 32, unique to the visitor the site
+/// invites; it identifies the invitation and is no secret by itself.
 pub const CODE_LEN: usize = 32;
 
 /// The longest validity window a statement may state, in seconds: an

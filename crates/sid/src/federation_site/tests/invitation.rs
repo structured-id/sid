@@ -139,6 +139,89 @@ async fn a_retried_invitation_invites_the_same_visitor() {
     ));
 }
 
+/// A platform that admits every invitation, losing its first answer on the
+/// way back.
+struct LosingFirstAnswer {
+    admitted: Mutex<Vec<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl InvitationTransport for LosingFirstAnswer {
+    async fn admit(&self, invitation: &[u8]) -> Result<url::Url, InvitationError> {
+        let mut admitted = self.admitted.lock().unwrap();
+        admitted.push(invitation.to_vec());
+        if admitted.len() == 1 {
+            return Err(InvitationError::Unavailable("the answer was lost".into()));
+        }
+        Ok(url::Url::parse("https://sid.example.com/register/continue?r=x").unwrap())
+    }
+}
+
+// The platform admitted the invitation but its answer was lost before the
+// result was recorded. The retry under the same key hands over the same
+// invitation (same code) and answers the address; the same key with another
+// entry conflicts before anything is handed over. Bug prevented: a second
+// invitation, for another entry, signed under a key whose first one the
+// platform already admitted.
+#[tokio::test]
+async fn a_lost_answer_is_retried_as_the_same_invitation() {
+    use crate::enrollment::{Enrollment, EnrollmentError, Inviter};
+    use crate::test_support::operation;
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let platform = LosingFirstAnswer {
+        admitted: Mutex::new(Vec::new()),
+    };
+    let enrollment = Enrollment::new(i.storage.clone());
+    let machine = Inviter::Machine(sid_core::models::MachineUserId::generate());
+    let invite = |mount: String| {
+        let enrollment = &enrollment;
+        let site = &i.site;
+        let platform = &platform;
+        let storage = i.storage.clone();
+        async move {
+            enrollment
+                .invite_to_register(
+                    machine,
+                    operation(storage.as_ref(), "lost-answer").await,
+                    sid_proto::sid::v1::admin::InviteToRegisterRequest { mount },
+                    site,
+                    Some(platform),
+                )
+                .await
+        }
+    };
+
+    invite(i.mount.clone())
+        .await
+        .expect_err("the answer was lost");
+    let answered = invite(i.mount.clone()).await.unwrap();
+    assert_eq!(
+        answered.continue_at,
+        "https://sid.example.com/register/continue?r=x"
+    );
+    let handed = platform.admitted.lock().unwrap().clone();
+    assert_eq!(handed.len(), 2);
+    assert_eq!(
+        read(&handed[0]).code,
+        read(&handed[1]).code,
+        "the same invitation"
+    );
+
+    let other = invite("https://other.sid.example.com/i/0123456789abcdef0123456789abcdef".into())
+        .await
+        .expect_err("another entry under the same key");
+    assert!(matches!(other, EnrollmentError::Operation(_)), "{other:?}");
+    assert_eq!(
+        platform.admitted.lock().unwrap().len(),
+        2,
+        "nothing handed over for the conflicting command"
+    );
+}
+
 // Inviting hands the signed invitation to the platform and answers the
 // address it named; an absent platform is retried, a refusal is final.
 // Bug prevented: a refused organization's invitation retried as if the
