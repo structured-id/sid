@@ -23,8 +23,8 @@ fn superseded() -> &'static str {
     sid_proto::sid::v1::common::ErrorReason::SiteAdmissionSuperseded.as_str_name()
 }
 
-/// The longest refusal read for its reason.
-const MAX_ERROR_BODY: usize = 1 << 16;
+/// The longest answer read.
+pub(super) const MAX_ERROR_BODY: usize = 1 << 16;
 
 /// The platform this build names, taking statements.
 pub struct PlatformAdmissions {
@@ -100,7 +100,7 @@ fn answer(status: reqwest::StatusCode, body: &[u8]) -> Result<Published, Publish
 
 /// The `google.rpc.ErrorInfo` reason of a refusal's `google.rpc.Status`
 /// JSON body, when it carries one.
-fn refusal_reason(body: &[u8]) -> Option<String> {
+pub(super) fn refusal_reason(body: &[u8]) -> Option<String> {
     let status: serde_json::Value = serde_json::from_slice(body).ok()?;
     status
         .get("details")?

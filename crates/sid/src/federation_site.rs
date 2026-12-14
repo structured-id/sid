@@ -34,8 +34,13 @@ use sid_fed::passport_path::AcceptedParticipant;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_fed::site_key::{SiteKey, SiteKeyError};
 use sid_keys::KeyManager;
+use sid_plugin::registration_invitation::{InvitationError, InvitationTransport};
 use sid_plugin::site_admission::{AdmissionPublisher, PublishError, Published};
 use sid_plugin::storage::StorageBackend;
+
+/// How long a site's registration invitation is good for: it is handed to
+/// the platform at once, not kept.
+const INVITATION_VALIDITY: Duration = Duration::from_secs(5 * 60);
 
 /// How many times a certificate is held again when another one lands
 /// between its read and its write.
@@ -73,6 +78,12 @@ pub enum FederationSiteError {
     /// Other certificates kept landing between this one's read and write.
     #[error("the site enrollment kept changing")]
     Contended,
+    /// This build names no platform to invite to.
+    #[error("this installation names no platform to invite to")]
+    NoPlatform,
+    /// The platform refused the invitation or did not answer.
+    #[error(transparent)]
+    Invitation(#[from] InvitationError),
 }
 
 impl FederationSiteError {
@@ -81,6 +92,7 @@ impl FederationSiteError {
     pub fn undecided(&self) -> bool {
         match self {
             Self::Refused(refused) => refused.undecided(),
+            Self::Invitation(InvitationError::Unavailable(_)) => true,
             Self::Store(_) | Self::Contended => true,
             _ => false,
         }
@@ -336,6 +348,58 @@ impl FederationSite {
             return Err(FederationSiteError::NotAnEntry(mount.to_string()));
         }
         self.signed(held, &accepted, mount, now).await
+    }
+
+    /// The site's signed invitation of one visitor who came through its
+    /// entry `mount` to register an account with the platform: a fresh
+    /// single-use code, good for a few minutes and no longer than the
+    /// site's certificate stands. Who may ask for it is decided where the
+    /// call enters: the application's own server, never a browser.
+    pub async fn invitation(&self, mount: &Mount) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::registration_invitation::{CODE_LEN, Invitation, sealed};
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        if !accepted.participant.admits(mount) {
+            return Err(FederationSiteError::NotAnEntry(mount.to_string()));
+        }
+        let second = |at: SystemTime| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+                .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))
+        };
+        let mut code = [0_u8; CODE_LEN];
+        rand::fill(&mut code);
+        let invitation = Invitation {
+            organization: accepted.participant.organization,
+            site: accepted.participant.site,
+            mount: mount.clone(),
+            code,
+            not_before: second(now)?,
+            not_after: second((now + INVITATION_VALIDITY).min(accepted.until))?,
+            certificate: held.certificate,
+            chain: held.chain,
+        };
+        let key = self.key().await?;
+        sealed(&invitation.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// Invite one visitor who came through `mount` to register with the
+    /// platform through `platform`: the address to send the visitor to.
+    pub async fn invite(
+        &self,
+        platform: &dyn InvitationTransport,
+        mount: &Mount,
+    ) -> Result<url::Url, FederationSiteError> {
+        let invitation = self.invitation(mount).await?;
+        Ok(platform.admit(&invitation).await?)
     }
 
     /// The statements of every entry the held certificate lists, signed now
