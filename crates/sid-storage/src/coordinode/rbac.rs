@@ -1434,12 +1434,27 @@ impl CoordinodeBackend {
         self.read(move |tx| get_role(tx, role_id)).await
     }
 
+    /// The stored roles among `ids`, read a bounded batch of ids per
+    /// statement rather than one statement per id: on a CoordiNode server
+    /// each statement is a round trip, and an assignment check reads the
+    /// roles of many grants at once.
     pub(super) async fn get_roles(&self, ids: &[RoleId]) -> SidResult<Vec<Role>> {
+        /// Ids per statement: bounds the statement's parameters.
+        const BATCH: usize = 1024;
         let ids = ids.to_vec();
         self.read(move |tx| {
-            let mut found = Vec::with_capacity(ids.len());
-            for role_id in &ids {
-                found.extend(get_role(tx, *role_id)?);
+            let mut found = Vec::new();
+            for batch in ids.chunks(BATCH) {
+                let rows = tx.run(
+                    &format!("MATCH (r:SidRole) WHERE r.id IN $ids RETURN {ROLE}"),
+                    Params::default().with(
+                        "ids",
+                        Value::Array(batch.iter().map(|id| bin(id.as_bytes())).collect()),
+                    ),
+                )?;
+                for row in &rows {
+                    found.push(role(row)?);
+                }
             }
             Ok(found)
         })
