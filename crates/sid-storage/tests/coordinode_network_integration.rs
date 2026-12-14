@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The storage conformance scenarios against SID's CoordiNode backend on a
-//! separately running CoordiNode server. The scenarios of one run share one
-//! namespace the operator provisioned and SID's schema published there once,
-//! as the PostgreSQL suite shares one prepared database: each works on
-//! records it created under unique keys. Concurrent openings are exercised
-//! by their own tests, in namespaces of their own.
+//! separately running CoordiNode server, each scenario in a namespace of its
+//! own, as the PostgreSQL contract gives each an installation of its own: a
+//! scenario about the installation as a whole (its enrollment policy, its
+//! maintenance level) needs a fresh store. Each fixture opens its store in
+//! the operator's turn, so the scenarios' schema publications do not contend
+//! with each other; concurrent openings are exercised by their own tests.
 //!
 //! Run with: cargo nextest run -p sid-storage --features storage-coordinode-network --test coordinode_network_integration
 #![cfg(feature = "storage-coordinode-network")]
@@ -57,38 +58,6 @@ async fn run_catalog(statement: &str) {
         .unwrap_or_else(|e| panic!("{statement}: {e}"));
 }
 
-/// The namespace the scenarios of this run share: provisioned and holding
-/// SID's schema before any scenario works in it. The first scenario of the
-/// run prepares it in the operator's turn and records it; the others find
-/// it recorded. Every opening of the shared store takes the same turn, so
-/// its schema is published by one opening at a time and the scenarios' own
-/// work stays concurrent.
-async fn shared() -> CoordinodeBackend {
-    let run = std::env::var("NEXTEST_RUN_ID")
-        .unwrap_or_else(|_| format!("process-{}", std::process::id()))
-        .replace('-', "");
-    let record = std::env::temp_dir().join(format!("sid-coordinode-run-{run}"));
-    let turn = operator_turn().await;
-    let namespace = match tokio::fs::read_to_string(&record).await {
-        Ok(namespace) => namespace,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let namespace = format!("sid_run_{run}");
-            run_catalog(&format!("CREATE NAMESPACE {namespace}")).await;
-            namespace
-        }
-        Err(e) => panic!("the run's namespace record: {e}"),
-    };
-    let backend = CoordinodeBackend::connect(&endpoint(), &namespace)
-        .await
-        .expect("SID's storage in the run's namespace");
-    // Recorded only once SID's schema stands in it.
-    tokio::fs::write(&record, &namespace)
-        .await
-        .expect("the run's namespace record");
-    drop(turn);
-    backend
-}
-
 /// A namespace no other scenario or run uses, provisioned on the server
 /// before SID works in it. Namespaces are never dropped: the run's server
 /// is a fresh one (docker-compose.test.yml, recreated per run) and is
@@ -99,10 +68,18 @@ async fn provisioned() -> String {
     namespace
 }
 
-/// The store one scenario of the contract works in: the run's shared one.
-/// An unreachable server or a refused schema fails the scenario.
+/// A fresh store for one scenario of the contract, in a namespace of its
+/// own, provisioned and opened (its schema published) in the operator's
+/// turn. An unreachable server or a refused schema fails the scenario.
 async fn setup() -> CoordinodeBackend {
-    shared().await
+    let namespace = format!("sid_{}", uuid::Uuid::now_v7().simple());
+    let turn = operator_turn().await;
+    run_catalog(&format!("CREATE NAMESPACE {namespace}")).await;
+    let backend = CoordinodeBackend::connect(&endpoint(), &namespace)
+        .await
+        .expect("SID's storage on the test CoordiNode server");
+    drop(turn);
+    backend
 }
 
 /// Report the scenario's outcome once its store is dropped.

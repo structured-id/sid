@@ -768,9 +768,9 @@ struct OpenedStore {
 
 /// The store `SID_STORAGE_BACKEND` selects among those this build carries:
 /// PostgreSQL (`postgresql`), a separately running CoordiNode server
-/// (`coordinode`). Unset, it is PostgreSQL, or the SQLite file in an embedded
-/// build without PostgreSQL; a build carrying only CoordiNode has no default
-/// store, so the setting must name it.
+/// (`coordinode`), the SQLite file of an embedded build without PostgreSQL
+/// (`sqlite`). Unset, it is PostgreSQL, or that SQLite file; a build carrying
+/// only CoordiNode has no default store, so the setting must name it.
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-coordinode",
@@ -780,8 +780,9 @@ async fn open_store(settings: &Settings) -> anyhow::Result<OpenedStore> {
     match settings.get("SID_STORAGE_BACKEND")?.as_deref() {
         #[cfg(feature = "storage-pg")]
         None | Some("postgresql") => open_postgres(settings).await,
+        // The embedded image names it (`Dockerfile.embedded`).
         #[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
-        None => open_sqlite(settings).await,
+        None | Some("sqlite") => open_sqlite(settings).await,
         #[cfg(feature = "storage-coordinode")]
         Some("coordinode") => open_coordinode(settings).await,
         #[cfg(not(any(feature = "storage-pg", feature = "embedded-dev")))]

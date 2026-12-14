@@ -1063,6 +1063,25 @@ async fn store_refusal(settings: &[(&str, &str)]) -> String {
     }
 }
 
+/// The embedded build serves its SQLite file whether the store is left unset
+/// or named `sqlite`, as the embedded image names it (`Dockerfile.embedded`).
+/// Bug prevented: the embedded image refusing to start on its own setting.
+#[cfg(all(feature = "embedded-dev", not(feature = "storage-pg")))]
+#[tokio::test]
+async fn the_embedded_build_opens_its_sqlite_file_when_named() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let file = dir.path().join("auth.db");
+    let path = file.to_str().expect("a UTF-8 path");
+    for backend in [None, Some("sqlite")] {
+        let mut settings = vec![("SID_STORAGE_SQLITE_PATH".to_owned(), path.to_owned())];
+        if let Some(backend) = backend {
+            settings.push(("SID_STORAGE_BACKEND".to_owned(), backend.to_owned()));
+        }
+        let opened = open_store(&Settings::of(settings.into_iter().collect())).await;
+        assert!(opened.is_ok(), "{backend:?}: {:?}", opened.err());
+    }
+}
+
 /// A store name the server does not open stops the start, naming it, rather
 /// than falling back to PostgreSQL. Bug prevented: a misspelt
 /// `SID_STORAGE_BACKEND` served the installation from another store.
