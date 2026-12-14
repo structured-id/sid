@@ -26,6 +26,8 @@ const CE_SERVICES: &[&str] = &[
     pb::flow_action_service_server::SERVICE_NAME,
     pb::delivery_management_service_server::SERVICE_NAME,
     pb::admin::enrollment_service_server::SERVICE_NAME,
+    // The service accounts an installation's own services sign in as.
+    pb::machine_user_service_server::SERVICE_NAME,
     pb::admin::security_service_server::SERVICE_NAME,
     pb::admin::realm_service_server::SERVICE_NAME,
     pb::authz::governance_service_server::SERVICE_NAME,

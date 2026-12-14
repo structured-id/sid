@@ -447,6 +447,170 @@ async fn an_action_outside_the_token_scopes_is_refused() {
     assert_eq!(revoke.code(), Code::PermissionDenied, "{revoke:?}");
 }
 
+/// An administrator sets up an inviting service through the API alone: the
+/// service account and its secret, its access to the enrollment API for
+/// `enrollment.invite.create`, and the invite issuer role on that API. The
+/// service then signs in with its own secret and invites. Bug prevented: an
+/// installation with no supported way to create the service account its
+/// invitations need, so only a store seed could make one.
+#[tokio::test]
+async fn an_administrator_sets_up_an_inviting_service_through_the_api() {
+    use sid_proto::sid::v1::authz::AssignRoleRequest;
+    use sid_proto::sid::v1::authz::assign_role_request::Principal;
+    use sid_proto::sid::v1::authz_service_server::AuthzService;
+    use sid_proto::sid::v1::machine_user_service_server::MachineUserService;
+    use sid_proto::sid::v1::project_service_server::ProjectService;
+    use sid_proto::sid::v1::{
+        AddMachineCredentialRequest, CreateMachineUserRequest, ListRolesRequest,
+        MachineCredentialType, MachineUserType, OAuth2TokenRequest, SetResourceAccessRequest,
+        auth_service_server::AuthService,
+    };
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_profile(test_profile())
+            .with_client(test_client()),
+    );
+    // What a server start provisions: the enrollment API and its verifier.
+    let resource =
+        sid_authn::issuer::ensure_enrollment_api_resource(svc.storage.as_ref(), &svc.issuer)
+            .await
+            .unwrap();
+    let tokens = Arc::new(
+        sid_authn::resource_token::ResourceTokenVerifier::new(
+            svc.issuers.clone(),
+            svc.issuer.clone(),
+            resource.indicator.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let enrollment = EnrollmentServiceImpl::new(
+        svc.storage.clone(),
+        svc.jwt.shared_verifier(),
+        svc.revocation_cache.clone(),
+    )
+    .with_invite_services(InviteServices {
+        engine: Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
+        tokens,
+        resource: resource.id,
+    });
+    let authz = sid_server::grpc::authz_service::AuthzServiceImpl::new(
+        Arc::new(sid_authz::CeAuthzEngine::new(svc.storage.clone())),
+        svc.storage.clone(),
+        sid_authz::cedar::CedarService::new(),
+        svc.jwt.shared_verifier(),
+        svc.revocation_cache.clone(),
+        common::RecordingAuditLog::shared(),
+    );
+    let admin = common::administrator_token(&svc.jwt, svc.storage.as_ref()).await;
+
+    let machine = svc
+        .machine_user
+        .create_machine_user(bearing(
+            &admin,
+            CreateMachineUserRequest {
+                project_id: Some(ProjectId::SYSTEM.into()),
+                display_name: "Onboarding service".into(),
+                machine_type: MachineUserType::Service as i32,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .machine_user
+        .unwrap();
+    let credential = svc
+        .machine_user
+        .add_machine_credential(bearing(
+            &admin,
+            AddMachineCredentialRequest {
+                machine_user_id: machine.id.clone(),
+                credential_type: MachineCredentialType::ClientSecret as i32,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        !credential.client_secret.is_empty(),
+        "the secret is shown once"
+    );
+    svc.project
+        .set_resource_access(bearing(
+            &admin,
+            SetResourceAccessRequest {
+                client_id: machine.client_id.clone(),
+                resource_id: Some(resource.id.into()),
+                scopes: vec![sid_core::models::INVITE_CREATE.into()],
+            },
+        ))
+        .await
+        .unwrap();
+    let role = authz
+        .list_roles(bearing(
+            &admin,
+            ListRolesRequest {
+                project_id: Some(ProjectId::SYSTEM.into()),
+                page_size: 100,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .roles
+        .into_iter()
+        .find(|r| {
+            r.permissions
+                .iter()
+                .any(|p| p == sid_core::models::INVITE_CREATE)
+        })
+        .expect("the invite issuer role, provisioned at start");
+    authz
+        .assign_role(bearing(
+            &admin,
+            AssignRoleRequest {
+                principal: Some(Principal::MachineUserId(machine.id.clone().unwrap())),
+                role_id: role.id,
+                scope: Some(format!("oauth_resource:{}", resource.id)),
+                expires_at: None,
+                admin: None,
+                policy_admin: None,
+            },
+        ))
+        .await
+        .unwrap();
+
+    let token = svc
+        .auth
+        .o_auth2_token(Request::new(OAuth2TokenRequest {
+            grant_type: "client_credentials".into(),
+            client_id: Some(machine.client_id.clone()),
+            client_secret: Some(credential.client_secret),
+            issuer_handle: svc.issuer.handle.to_string(),
+            resource: vec![sid_authn::issuer::enrollment_api_endpoint(
+                &svc.issuer.canonical_url,
+            )],
+            scope: Some(sid_core::models::INVITE_CREATE.into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .access_token;
+    let invite = enrollment
+        .create_invite(bearing(&token, single_use()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        invite.created_by,
+        Some(CreatedBy::CreatedByMachineUserId(machine.id.unwrap()))
+    );
+}
+
 /// The invite issuer role goes only to a machine user, on one protected
 /// resource: assigning it to a Profile or an OAuth client, or project-wide,
 /// is refused, so no role assignment promises what the invite RPCs refuse.
