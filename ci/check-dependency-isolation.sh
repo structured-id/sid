@@ -6,7 +6,8 @@
 # neighbour enabled it. These checks build and resolve packages on their own.
 #
 #   closure     client-facing packages: no server/storage crate in their normal
-#               dependency graph, for each supported feature set and target
+#               dependency graph, for each supported feature set and target;
+#               the server links no CoordiNode database engine
 #   combos [M/N]
 #               each supported feature combination of each package, built
 #               alone; with M/N only every N-th combination from the M-th
@@ -102,6 +103,7 @@ COMBOS=(
   "sid-migrate|--no-default-features --features storage-sqlite"
   "sid-server|"
   "sid-server|--no-default-features --features embedded-dev"
+  "sid-server|--no-default-features --features storage-coordinode"
 )
 
 fail=0
@@ -123,6 +125,30 @@ check_closure() {
         echo "ok   closure $pkg [$flags] on $target"
       fi
     done
+  done
+}
+
+# The server reaches a CoordiNode server through its network client only: no
+# build of it links CoordiNode's database engine.
+check_engine_closure() {
+  local flags graph found
+  for flags in "" "--no-default-features --features storage-coordinode"; do
+    # The graph is read first: a failed read is a failed check, never an
+    # empty graph that would pass.
+    # shellcheck disable=SC2086
+    if ! graph="$(cargo tree --locked -p sid-server $flags -e normal --prefix none -f '{p}')"; then
+      echo "FAIL engine closure sid-server [$flags]: the dependency graph could not be read"
+      fail=1
+      continue
+    fi
+    found="$(printf '%s\n' "$graph" | grep -E '^coordinode-embed ' | sort -u || true)"
+    if [[ -n "$found" ]]; then
+      echo "FAIL engine closure sid-server [$flags] links the CoordiNode engine:"
+      echo "$found" | sed 's/^/    /'
+      fail=1
+    else
+      echo "ok   engine closure sid-server [$flags]"
+    fi
   done
 }
 
@@ -185,7 +211,7 @@ check_each_server() {
   local partition=()
   [[ -n "${1:-}" ]] && partition=(--partition "$1")
   hack_in_copy -p sid-server --feature-powerset --depth 2 \
-    --at-least-one-of storage-pg,embedded-dev "${partition[@]}"
+    --at-least-one-of storage-pg,storage-coordinode,embedded-dev "${partition[@]}"
 }
 
 check_each_migrate() {
@@ -303,7 +329,7 @@ check_crypto_closures() {
 }
 
 case "${1:-all}" in
-  closure) check_closure ;;
+  closure) check_closure; check_engine_closure ;;
   combos) check_combos "${2:-1/1}" ;;
   each) check_each ;;
   each-workspace) check_each_workspace "${2:-}" ;;
@@ -312,7 +338,7 @@ case "${1:-all}" in
   consumers) check_consumers ;;
   crypto) check_crypto_closures ;;
   transport) check_transport_closures ;;
-  all) check_closure; check_combos; check_each; check_consumers; check_crypto_closures; check_transport_closures ;;
+  all) check_closure; check_engine_closure; check_combos; check_each; check_consumers; check_crypto_closures; check_transport_closures ;;
   *) echo "usage: $0 [closure|combos [M/N]|each|each-workspace [M/N]|each-server [M/N]|each-migrate|consumers|crypto|transport|all]"; exit 2 ;;
 esac
 

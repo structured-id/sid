@@ -86,19 +86,22 @@ pub mod application_store;
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 mod directory_query;
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 pub mod key_versions;
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 mod policy_evidence;
 
@@ -118,7 +121,8 @@ fn stored_branding(config: &sid_core::models::BrandingConfig) -> sid_core::model
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 pub(crate) fn micros(at: jiff::Timestamp) -> jiff::Timestamp {
     at.round(
@@ -134,7 +138,8 @@ pub(crate) fn micros(at: jiff::Timestamp) -> jiff::Timestamp {
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 pub(crate) fn month_start(at: jiff::Timestamp) -> sid_core::Result<jiff::Timestamp> {
     let utc = jiff::tz::TimeZone::UTC;
@@ -150,7 +155,8 @@ pub(crate) fn month_start(at: jiff::Timestamp) -> sid_core::Result<jiff::Timesta
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 pub(crate) fn stored_seconds(column: &str, value: i64) -> sid_core::Result<jiff::SignedDuration> {
     if value < 0 {
@@ -166,7 +172,8 @@ pub(crate) fn stored_seconds(column: &str, value: i64) -> sid_core::Result<jiff:
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 pub(crate) fn hours_from_now(hours: i64) -> sid_core::Result<jiff::Timestamp> {
     jiff::SignedDuration::try_from_hours(hours)
@@ -179,7 +186,8 @@ pub(crate) fn hours_from_now(hours: i64) -> sid_core::Result<jiff::Timestamp> {
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 const FEDERATED_HOLDS_NO_CREDENTIAL: &str = "a federated reference holds no local credential";
 
@@ -188,7 +196,8 @@ const FEDERATED_HOLDS_NO_CREDENTIAL: &str = "a federated reference holds no loca
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 const FEDERATED_HOLDS_NO_LOGIN_NAME: &str = "a federated reference holds no local login name";
 
@@ -235,7 +244,8 @@ const LOCK_ENROLLMENT_POLICY_FOR_REGISTRATION_SQL: &str =
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn invite_use_entry(
     registration: &sid_core::models::AuditEntry,
@@ -325,7 +335,8 @@ fn warn_quarantined_email_keys(count: i64) {
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn check_other_administrator(
     closing: sid_core::models::ProfileId,
@@ -349,7 +360,8 @@ fn check_other_administrator(
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn usable_administrator(status: &str) -> bool {
     matches!(status, "active" | "suspended")
@@ -363,7 +375,8 @@ fn usable_administrator(status: &str) -> bool {
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn check_other_administrator_assignment(
     removed: sid_core::models::RoleAssignmentId,
@@ -394,7 +407,8 @@ fn check_other_administrator_assignment(
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn check_administrator_kept(
     removed: &[sid_core::models::RoleAssignmentId],
@@ -418,7 +432,8 @@ fn check_administrator_kept(
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn administrator_role_assigned() -> sid_core::Error {
     sid_core::Error::InvalidState(
@@ -445,7 +460,8 @@ fn transfer_repeat<T: PartialEq>(stored: &T, wanted: &T, what: &str) -> sid_core
 #[cfg(any(
     feature = "storage-pg",
     feature = "storage-sqlite",
-    feature = "storage-coordinode"
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
 ))]
 fn decay_cutoff(older_than: std::time::Duration) -> sid_core::Result<jiff::Timestamp> {
     jiff::Timestamp::now().checked_sub(older_than).map_err(|_| {
@@ -457,6 +473,8 @@ fn decay_cutoff(older_than: std::time::Duration) -> sid_core::Result<jiff::Times
 #[cfg(feature = "storage-sqlite")]
 pub mod sqlite;
 
-// SID's records in a host's CoordiNode database (embedded server hosts).
-#[cfg(feature = "storage-coordinode")]
+// SID's records in CoordiNode: the host's embedded database
+// (`storage-coordinode`) or a separately running server
+// (`storage-coordinode-network`).
+#[cfg(any(feature = "storage-coordinode", feature = "storage-coordinode-network"))]
 pub mod coordinode;

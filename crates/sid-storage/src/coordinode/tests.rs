@@ -2,10 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::sync::Arc;
+
 use super::{
-    Decision, Params, Row, claim_first, document, get_document, get_text, hold_first,
+    Decision, Params, Row, Store, claim_first, document, get_document, get_text, hold_first,
     in_transaction,
 };
+
+/// A fresh in-memory database and the embedded store over it.
+fn embedded() -> (Arc<coordinode_embed::Database>, Store) {
+    let db = Arc::new(coordinode_embed::Database::open_in_memory().unwrap());
+    (db.clone(), Store::Embedded(db))
+}
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 enum Shape {
@@ -55,10 +63,10 @@ fn write(db: &coordinode_embed::Database, query: &str) {
 /// the newer version under a decision made from the older one.
 #[test]
 fn a_decision_on_a_node_changed_after_the_snapshot_runs_again() {
-    let db = coordinode_embed::Database::open_in_memory().unwrap();
+    let (db, store) = embedded();
     write(&db, "CREATE (p:SidProbe {k: 1, v: 'old'})");
     let attempts = std::cell::Cell::new(0);
-    let seen = in_transaction(&db, None, |tx| {
+    let seen = in_transaction(&store, None, |tx| {
         attempts.set(attempts.get() + 1);
         let rows = tx.run(
             "MATCH (p:SidProbe) WHERE p.k = 1 RETURN p.v AS v, id(p) AS node",
@@ -81,8 +89,8 @@ fn a_decision_on_a_node_changed_after_the_snapshot_runs_again() {
 
 /// Create a child of parent `k` in a transaction of its own, claiming the
 /// parent as a child creation does.
-fn create_child(db: &coordinode_embed::Database, k: i64) {
-    in_transaction(db, None, |tx| {
+fn create_child(store: &Store, k: i64) {
+    in_transaction(store, None, |tx| {
         let rows = tx.run(
             &format!("MATCH (p:SidProbe) WHERE p.k = {k} RETURN id(p) AS node"),
             Params::default(),
@@ -104,10 +112,10 @@ fn create_child(db: &coordinode_embed::Database, k: i64) {
 /// again, so no child outlives its parent (the foreign key of a SQL store).
 #[test]
 fn a_child_created_during_its_parents_deletion_is_seen() {
-    let db = coordinode_embed::Database::open_in_memory().unwrap();
+    let (db, store) = embedded();
     write(&db, "CREATE (p:SidProbe {k: 2})");
     let attempts = std::cell::Cell::new(0);
-    let deleted = in_transaction(&db, None, |tx| {
+    let deleted = in_transaction(&store, None, |tx| {
         attempts.set(attempts.get() + 1);
         let children = tx.run(
             "MATCH (c:SidProbeChild) WHERE c.parent = 2 RETURN c.parent AS p",
@@ -115,7 +123,7 @@ fn a_child_created_during_its_parents_deletion_is_seen() {
         )?;
         if attempts.get() == 1 {
             // A child is created and committed between the read and the delete.
-            create_child(&db, 2);
+            create_child(&store, 2);
         }
         if !children.is_empty() {
             return Ok(Decision::Abandon(false));
@@ -136,8 +144,8 @@ fn a_child_created_during_its_parents_deletion_is_seen() {
 
 /// Create a child of probe `k` that writes its parent's turn, committed in a
 /// transaction of its own; false when the parent is gone.
-fn create_child_writing_parent(db: &coordinode_embed::Database, k: i64) -> bool {
-    in_transaction(db, None, |tx| {
+fn create_child_writing_parent(store: &Store, k: i64) -> bool {
+    in_transaction(store, None, |tx| {
         let rows = tx.run(
             &format!(
                 "MATCH (p:SidProbe) WHERE p.k = {k} SET p.turn = coalesce(p.turn, 0) + 1
@@ -161,17 +169,17 @@ fn create_child_writing_parent(db: &coordinode_embed::Database, k: i64) -> bool 
 /// children before the child committed runs again and sees it.
 #[test]
 fn a_child_writing_its_parent_during_the_deletion_is_seen() {
-    let db = coordinode_embed::Database::open_in_memory().unwrap();
+    let (db, store) = embedded();
     write(&db, "CREATE (p:SidProbe {k: 3})");
     let attempts = std::cell::Cell::new(0);
-    let deleted = in_transaction(&db, None, |tx| {
+    let deleted = in_transaction(&store, None, |tx| {
         attempts.set(attempts.get() + 1);
         let children = tx.run(
             "MATCH (c:SidProbeChild) WHERE c.parent = 3 RETURN c.parent AS p",
             Params::default(),
         )?;
         if attempts.get() == 1 {
-            assert!(create_child_writing_parent(&db, 3));
+            assert!(create_child_writing_parent(&store, 3));
         }
         if !children.is_empty() {
             return Ok(Decision::Abandon(false));
@@ -193,10 +201,10 @@ fn a_child_writing_its_parent_during_the_deletion_is_seen() {
 /// A child written after its parent's deletion committed finds no parent.
 #[test]
 fn a_child_after_the_parents_deletion_finds_none() {
-    let db = coordinode_embed::Database::open_in_memory().unwrap();
+    let (db, store) = embedded();
     write(&db, "CREATE (p:SidProbe {k: 4})");
     write(&db, "MATCH (p:SidProbe) WHERE p.k = 4 DETACH DELETE p");
-    assert!(!create_child_writing_parent(&db, 4));
+    assert!(!create_child_writing_parent(&store, 4));
 }
 
 /// A free-form JSON value reads back as written, numbers keeping their kind.

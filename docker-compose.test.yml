@@ -40,6 +40,16 @@ services:
       timeout: 2s
       retries: 5
 
+  # A separately running CoordiNode server for the storage adapter's network
+  # placement; each scenario works in a namespace of its own on it.
+  coordinode-test:
+    image: ghcr.io/structured-world/coordinode:latest
+    container_name: sid-test-coordinode
+    ports:
+      - "7099:7080"
+    tmpfs:
+      - /data:uid=65532,gid=65532
+
   nats-test:
     image: nats:2.15-alpine
     container_name: sid-test-nats
