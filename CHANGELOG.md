@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.91](https://github.com/structured-id/sid/compare/v0.2.90...v0.2.91) - 2026-12-14
+
+### Added
+
+- *(federation)* invite a visitor to register with the platform ([#1111](https://github.com/structured-id/sid/pull/1111))
+
 ## [0.2.90](https://github.com/structured-id/sid/compare/v0.2.89...v0.2.90) - 2026-12-14
 
 ### Added
