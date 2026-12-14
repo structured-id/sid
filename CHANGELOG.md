@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.90](https://github.com/structured-id/sid/compare/v0.2.89...v0.2.90) - 2026-12-14
+
+### Added
+
+- *(storage)* serve a CE installation from a CoordiNode server ([#1108](https://github.com/structured-id/sid/pull/1108))
+
 ## [0.2.89](https://github.com/structured-id/sid/compare/v0.2.88...v0.2.89) - 2026-12-14
 
 ### Added
