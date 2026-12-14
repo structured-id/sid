@@ -66,6 +66,7 @@ async fn at(storage: &dyn StorageBackend, level: MaintenanceLevel) -> Arc<Mainte
         .set_maintenance_state(
             level,
             current.revision,
+            None,
             AuditEntry::system("test", "maintenance").into(),
         )
         .await

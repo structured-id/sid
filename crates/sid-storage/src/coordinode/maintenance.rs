@@ -7,15 +7,19 @@
 
 use coordinode_core::graph::types::Value;
 use sid_core::models::{
-    MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationContext, MutationPurpose,
+    MaintenanceHolding, MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationContext,
+    MutationPurpose,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
-use super::{CoordinodeBackend, Decision, Params, Row, Statements, get_int, hold_first};
+use super::{
+    CoordinodeBackend, Decision, Params, Row, Statements, get_int, get_opt_text, hold_first,
+    opt_text,
+};
 
-/// The setting node with its level and revision.
+/// The setting node with its level, revision and holder.
 const STATE: &str = "MATCH (m:SidMaintenance) WHERE m.id = 1
-    RETURN id(m) AS node, m.level AS level, m.revision AS revision";
+    RETURN id(m) AS node, m.level AS level, m.revision AS revision, m.held_by AS held_by";
 
 /// The setting `row` holds, read with [`STATE`].
 fn stored(row: &Row) -> SidResult<MaintenanceState> {
@@ -81,12 +85,27 @@ impl CoordinodeBackend {
         self.read(|tx| read(tx).map(|(state, _)| state)).await
     }
 
+    pub(super) async fn maintenance_holding(&self) -> SidResult<MaintenanceHolding> {
+        self.read(|tx| {
+            let (state, rows) = read(tx)?;
+            let holder = rows
+                .first()
+                .map(|row| get_opt_text(row, "held_by"))
+                .transpose()?
+                .flatten();
+            Ok(MaintenanceHolding { state, holder })
+        })
+        .await
+    }
+
     pub(super) async fn set_maintenance_state(
         &self,
         level: MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> SidResult<MaintenanceTransition> {
+        let holder = opt_text(holder);
         // Every change holds the setting at its commit: the transition takes
         // its turn behind them instead of losing to the one in flight.
         self.setting_transaction(move |tx| {
@@ -108,10 +127,12 @@ impl CoordinodeBackend {
                 .map_err(|_| SidError::Storage("maintenance revision exhausted".into()))?;
             tx.run(
                 "MATCH (m:SidMaintenance) WHERE m.id = 1
-                 SET m.level = $level, m.revision = $revision RETURN m.id AS id",
+                 SET m.level = $level, m.revision = $revision, m.held_by = $held_by
+                 RETURN m.id AS id",
                 Params::default()
                     .with("level", Value::Int(i64::from(level.tag())))
-                    .with("revision", Value::Int(stored_next)),
+                    .with("revision", Value::Int(stored_next))
+                    .with("held_by", holder.clone()),
             )?;
             super::finalize(
                 tx,

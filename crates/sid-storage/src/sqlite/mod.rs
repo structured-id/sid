@@ -1652,6 +1652,101 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.list_active_sessions_impl(filter, now).await
+    }
+
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> SidResult<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        self.session_activity_impl(since, now).await
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        self.export_session_intervals_impl().await
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        self.import_session_intervals_impl(intervals, audit).await
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        self.prune_session_intervals_impl(before, audit).await
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &sid_core::models::SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.end_sessions_where(
+            Some(client_id),
+            end,
+            ctx,
+            &format!("client:{client_id}:sessions"),
+        )
+        .await
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &sid_core::models::SessionEnd,
+        ctx: MutationContext,
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.end_sessions_where(None, end, ctx, "sessions:all")
+            .await
+    }
+
+    async fn revoke_profile(
+        &self,
+        profile: &sid_core::models::Profile,
+        end: &sid_core::models::SessionEnd,
+        revoked_by: &str,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::ProfileRevocation>> {
+        // One write transaction: SQLite serializes it against every other
+        // writer, so a sign-in or enrollment commits before it or sees it.
+        let mut tx = self.begin_write().await?;
+        if !directory::update_profile(&mut tx, profile).await? {
+            return Ok(None);
+        }
+        let sessions = directory::end_sessions(&mut tx, profile.id, end, &mut ctx).await?;
+        let pats = directory::revoke_pats(&mut tx, profile.id, revoked_by).await?;
+        let credentials = sqlx::query(
+            "UPDATE credentials SET status = 'revoked' WHERE profile_id = ? AND status = 'active'",
+        )
+        .bind(profile.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("revoke credentials: {e}")))?
+        .rows_affected();
+        let consents = consent::revoke_consents_in(&mut tx, profile.id).await?;
+        let revocation = sid_core::models::ProfileRevocation {
+            sessions,
+            pats,
+            credentials,
+            consents,
+        };
+        revocation.record(profile.id, end, &mut ctx)?;
+        Self::commit_mutation(tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
+        Ok(Some(revocation))
+    }
+
     // Project operations — see project.rs
     async fn get_project(
         &self,
@@ -1787,9 +1882,10 @@ impl StorageBackend for SqliteBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &sid_core::models::SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.delete_application_impl(id, ctx).await
+    ) -> SidResult<Option<Vec<sid_core::models::Session>>> {
+        self.delete_application_impl(id, end, ctx).await
     }
 
     async fn create_protected_resource(
@@ -2022,13 +2118,18 @@ impl StorageBackend for SqliteBackend {
         self.maintenance_state_impl().await
     }
 
+    async fn maintenance_holding(&self) -> SidResult<sid_core::models::MaintenanceHolding> {
+        self.maintenance_holding_impl().await
+    }
+
     async fn set_maintenance_state(
         &self,
         level: sid_core::models::MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::MaintenanceTransition> {
-        self.set_maintenance_state_impl(level, expected_revision, ctx)
+        self.set_maintenance_state_impl(level, expected_revision, holder, ctx)
             .await
     }
 
@@ -2583,9 +2684,10 @@ impl StorageBackend for SqliteBackend {
     async fn delete_device(
         &self,
         id: sid_core::models::DeviceId,
+        end: &sid_core::models::SessionEnd,
         audit: MutationContext,
-    ) -> SidResult<()> {
-        self.delete_device_impl(id, audit).await
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        self.delete_device_impl(id, end, audit).await
     }
 
     async fn get_device_by_fingerprint(
@@ -2608,9 +2710,11 @@ impl StorageBackend for SqliteBackend {
     async fn import_device_attestation(
         &self,
         attestation: &sid_core::models::DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        self.import_device_attestation_impl(attestation, ctx).await
+        self.import_device_attestation_impl(attestation, key_thumbprint, ctx)
+            .await
     }
 
     async fn revoke_device_attestation(
@@ -2998,15 +3102,6 @@ impl StorageBackend for SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<bool> {
         self.revoke_machine_credential_impl(machine_user_id, kid, audit)
-            .await
-    }
-
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: sid_core::models::MachineUserId,
-        audit: MutationContext,
-    ) -> SidResult<u64> {
-        self.revoke_active_machine_credentials_by_user_impl(id, audit)
             .await
     }
 

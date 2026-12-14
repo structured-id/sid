@@ -372,22 +372,6 @@ impl SqliteBackend {
         Ok(true)
     }
 
-    pub(crate) async fn revoke_active_machine_credentials_by_user_impl(
-        &self,
-        id: MachineUserId,
-        audit: MutationContext,
-    ) -> SidResult<u64> {
-        let mut tx = self.begin_write().await?;
-        let result = sqlx::query(
-            "UPDATE machine_user_credentials SET status = 'revoked' WHERE machine_user_id = ? AND status IN ('active', 'grace_period')",
-        ).bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(e.to_string()))?;
-        Self::commit_mutation(tx, &format!("machine_cred:cascade_revoke:user:{id}"), audit).await?;
-        Ok(result.rows_affected())
-    }
-
     pub(crate) async fn list_machine_credentials_by_user_impl(
         &self,
         id: MachineUserId,

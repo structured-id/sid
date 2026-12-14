@@ -11,7 +11,8 @@
 //! schema do not hold each other's barrier.
 
 use sid_core::models::{
-    MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationContext, MutationPurpose,
+    MaintenanceHolding, MaintenanceLevel, MaintenanceState, MaintenanceTransition, MutationContext,
+    MutationPurpose,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -22,21 +23,32 @@ type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 /// The lock key of this schema's maintenance setting.
 const LOCK_KEY: &str = "hashtextextended('sid.maintenance.' || current_schema(), 0)";
 
+/// The stored setting with its holder, read on `executor`.
+async fn holding<'e, E>(executor: E) -> SidResult<MaintenanceHolding>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let (level, revision, holder): (i16, i64, Option<String>) =
+        sqlx::query_as("SELECT level, revision, held_by FROM maintenance_state WHERE id")
+            .fetch_one(executor)
+            .await
+            .map_err(|e| SidError::Storage(format!("read maintenance state: {e}")))?;
+    let corrupt = |what: &str| SidError::Storage(format!("stored maintenance state: {what}"));
+    Ok(MaintenanceHolding {
+        state: MaintenanceState {
+            level: MaintenanceLevel::from_tag(level).ok_or_else(|| corrupt("unknown level"))?,
+            revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
+        },
+        holder,
+    })
+}
+
 /// The stored setting read on `executor`.
 async fn stored<'e, E>(executor: E) -> SidResult<MaintenanceState>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    let (level, revision): (i16, i64) =
-        sqlx::query_as("SELECT level, revision FROM maintenance_state WHERE id")
-            .fetch_one(executor)
-            .await
-            .map_err(|e| SidError::Storage(format!("read maintenance state: {e}")))?;
-    let corrupt = |what: &str| SidError::Storage(format!("stored maintenance state: {what}"));
-    Ok(MaintenanceState {
-        level: MaintenanceLevel::from_tag(level).ok_or_else(|| corrupt("unknown level"))?,
-        revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
-    })
+    holding(executor).await.map(|h| h.state)
 }
 
 impl PostgresBackend {
@@ -72,10 +84,15 @@ impl PostgresBackend {
         stored(&self.pool).await
     }
 
+    pub(super) async fn maintenance_holding_impl(&self) -> SidResult<MaintenanceHolding> {
+        holding(&self.pool).await
+    }
+
     pub(super) async fn set_maintenance_state_impl(
         &self,
         level: MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> SidResult<MaintenanceTransition> {
         let storage = |e: sqlx::Error| SidError::Storage(format!("set maintenance state: {e}"));
@@ -98,10 +115,12 @@ impl PostgresBackend {
             .and_then(|r| i64::try_from(r).ok())
             .ok_or_else(|| SidError::Storage("maintenance revision exhausted".into()))?;
         sqlx::query(
-            "UPDATE maintenance_state SET level = $1, revision = $2, updated_at = NOW() WHERE id",
+            "UPDATE maintenance_state SET level = $1, revision = $2, held_by = $3, \
+             updated_at = NOW() WHERE id",
         )
         .bind(level.tag())
         .bind(revision)
+        .bind(holder)
         .execute(&mut *tx)
         .await
         .map_err(storage)?;

@@ -1012,6 +1012,70 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::delete_sessions_by_profile(self, profile_id, end, ctx).await
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::list_active_sessions(self, filter, now).await
+    }
+
+    async fn session_activity(
+        &self,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<(jiff::Timestamp, jiff::Timestamp)>> {
+        CoordinodeBackend::session_activity(self, since, now).await
+    }
+
+    async fn export_session_intervals(&self) -> Result<Vec<sid_core::models::SessionInterval>> {
+        CoordinodeBackend::export_session_intervals(self).await
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        ctx: MutationContext,
+    ) -> Result<()> {
+        CoordinodeBackend::import_session_intervals(self, intervals, ctx).await
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<u64> {
+        CoordinodeBackend::prune_session_intervals(self, before, ctx).await
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_sessions_by_client(self, Some(client_id.to_owned()), end, ctx)
+            .await
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_sessions_by_client(self, None, end, ctx).await
+    }
+
+    async fn revoke_profile(
+        &self,
+        profile: &Profile,
+        end: &SessionEnd,
+        revoked_by: &str,
+        ctx: MutationContext,
+    ) -> Result<Option<sid_core::models::ProfileRevocation>> {
+        CoordinodeBackend::revoke_profile(self, profile, end, revoked_by, ctx).await
+    }
+
     // === PROJECTS ===
 
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
@@ -1126,9 +1190,10 @@ impl StorageBackend for CoordinodeBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> Result<bool> {
-        CoordinodeBackend::delete_application(self, id, ctx).await
+    ) -> Result<Option<Vec<Session>>> {
+        CoordinodeBackend::delete_application(self, id, end, ctx).await
     }
 
     async fn create_protected_resource(
@@ -1348,13 +1413,18 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::maintenance_state(self).await
     }
 
+    async fn maintenance_holding(&self) -> Result<sid_core::models::MaintenanceHolding> {
+        CoordinodeBackend::maintenance_holding(self).await
+    }
+
     async fn set_maintenance_state(
         &self,
         level: sid_core::models::MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> Result<sid_core::models::MaintenanceTransition> {
-        CoordinodeBackend::set_maintenance_state(self, level, expected_revision, ctx).await
+        CoordinodeBackend::set_maintenance_state(self, level, expected_revision, holder, ctx).await
     }
 
     async fn login_settings(&self) -> Result<Option<sid_core::models::LoginSettings>> {
@@ -1842,8 +1912,13 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::list_devices_by_profile(self, profile_id).await
     }
 
-    async fn delete_device(&self, id: DeviceId, ctx: MutationContext) -> Result<()> {
-        CoordinodeBackend::delete_device(self, id, ctx).await
+    async fn delete_device(
+        &self,
+        id: DeviceId,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>> {
+        CoordinodeBackend::delete_device(self, id, end, ctx).await
     }
 
     async fn get_device_by_fingerprint(
@@ -1865,9 +1940,10 @@ impl StorageBackend for CoordinodeBackend {
     async fn import_device_attestation(
         &self,
         attestation: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> Result<bool> {
-        CoordinodeBackend::import_device_attestation(self, attestation, ctx).await
+        CoordinodeBackend::import_device_attestation(self, attestation, key_thumbprint, ctx).await
     }
 
     async fn revoke_device_attestation(
@@ -2222,14 +2298,6 @@ impl StorageBackend for CoordinodeBackend {
         ctx: MutationContext,
     ) -> Result<bool> {
         CoordinodeBackend::revoke_machine_credential(self, machine_user_id, kid, ctx).await
-    }
-
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        ctx: MutationContext,
-    ) -> Result<u64> {
-        CoordinodeBackend::revoke_active_machine_credentials_by_user(self, id, ctx).await
     }
 
     async fn list_machine_credentials_by_user(

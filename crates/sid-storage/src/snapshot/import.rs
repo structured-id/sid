@@ -973,6 +973,18 @@ pub async fn import(
         }
     }
 
+    // Devices before the sessions bound to them.
+    info!(count = snapshot.devices.len(), "importing devices...");
+    for device in &snapshot.devices {
+        result.devices += created(
+            backend
+                .create_device(device, audit("import_device", &device.id.to_string()))
+                .await,
+            || async { Ok(backend.get_device(device.id).await?.as_ref() == Some(device)) },
+        )
+        .await?;
+    }
+
     info!(count = snapshot.sessions.len(), "importing sessions...");
     // An application session after the IdP session it was authenticated by.
     for session in references_first(
@@ -1302,21 +1314,18 @@ pub async fn import(
         result.profile_metadata += 1;
     }
 
-    info!(count = snapshot.devices.len(), "importing devices...");
-    for device in &snapshot.devices {
-        result.devices += created(
-            backend
-                .create_device(device, audit("import_device", &device.id.to_string()))
-                .await,
-            || async { Ok(backend.get_device(device.id).await?.as_ref() == Some(device)) },
-        )
-        .await?;
-    }
-    // Key bindings after their devices, revoked ones included.
+    // Key bindings after their devices (imported before the sessions bound
+    // to them), revoked ones included.
     for binding in &snapshot.device_attestations {
+        // The thumbprint is derived from the key the binding holds, never
+        // carried beside it.
+        let key_thumbprint = rules
+            .device_key_thumbprint(&binding.public_jwk)
+            .map_err(|e| invalid(format!("device key binding: {e}")))?;
         if backend
             .import_device_attestation(
                 binding,
+                &key_thumbprint,
                 audit("import_device_attestation", &binding.device_id.to_string()),
             )
             .await?
@@ -1559,6 +1568,17 @@ pub async fn import(
         )
         .await?;
     }
+    // The kept intervals carry no identity: they are replaced as a whole, and
+    // a resumed import that finds them already in place changes nothing.
+    if backend.export_session_intervals().await? != snapshot.session_intervals {
+        backend
+            .import_session_intervals(
+                &snapshot.session_intervals,
+                audit("import_session_intervals", "sessions"),
+            )
+            .await?;
+        result.session_intervals = snapshot.session_intervals.len() as u64;
+    }
     for target in &snapshot.scim_outbound_targets {
         result.scim_outbound_targets += created(
             backend
@@ -1781,6 +1801,8 @@ pub struct ImportResult {
     pub operation_results: u64,
     pub operation_resources: u64,
     pub magic_link_sessions: u64,
+    /// Kept activity intervals of ended sessions.
+    pub session_intervals: u64,
     pub scim_outbound_targets: u64,
     pub scim_outbound_records: u64,
     pub outbound_dlq_entries: u64,
@@ -1843,6 +1865,7 @@ impl ImportResult {
             self.operation_results,
             self.operation_resources,
             self.magic_link_sessions,
+            self.session_intervals,
             self.scim_outbound_targets,
             self.scim_outbound_records,
             self.outbound_dlq_entries,
@@ -1901,6 +1924,7 @@ impl std::fmt::Display for ImportResult {
         writeln!(f, "  Operation Results:    {}", self.operation_results)?;
         writeln!(f, "  Operation Resources:  {}", self.operation_resources)?;
         writeln!(f, "  Magic Link Sessions:  {}", self.magic_link_sessions)?;
+        writeln!(f, "  Session Intervals:    {}", self.session_intervals)?;
         writeln!(f, "  SCIM Targets:         {}", self.scim_outbound_targets)?;
         writeln!(f, "  SCIM Records:         {}", self.scim_outbound_records)?;
         writeln!(f, "  SCIM DLQ Entries:     {}", self.outbound_dlq_entries)?;

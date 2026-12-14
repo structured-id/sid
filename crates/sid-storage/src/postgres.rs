@@ -251,6 +251,30 @@ async fn policy_tracks_source(tx: &mut sqlx::PgConnection) -> SidResult<bool> {
     ))
 }
 
+/// Revoke the active consents of `profile_id` in `tx` and return how many.
+/// A revoked consent shares nothing: its claim grants end with it.
+async fn revoke_consents_in(tx: &mut sqlx::PgConnection, profile_id: ProfileId) -> SidResult<u64> {
+    let revoked = sqlx::query(
+        "UPDATE consents SET status = 'revoked', revoked_at = NOW(), updated_at = NOW() \
+         WHERE profile_id = $1 AND status = 'active'",
+    )
+    .bind(profile_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("revoke consents: {e}")))?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE claim_grants SET revoked_at = NOW() \
+         WHERE revoked_at IS NULL AND consent_id IN \
+           (SELECT id FROM consents WHERE profile_id = $1 AND status = 'revoked')",
+    )
+    .bind(profile_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("revoke claim grants: {e}")))?;
+    Ok(revoked)
+}
+
 /// An initial access token counter as the `INTEGER` column holds it.
 fn iat_count(n: u32) -> SidResult<i32> {
     i32::try_from(n).map_err(|_| SidError::Validation(format!("client count {n} out of range")))
@@ -849,6 +873,37 @@ impl PostgresBackend {
             session::owe_ends(tx, &end, &ended, &mut audit.work).await?;
             evicted.extend(ended.iter().map(|ended| ended.id));
         }
+
+        // A native session whose application key is the live enrolled key of
+        // exactly one of the owner's devices is that device's; the owner's
+        // row lock orders this with an enrollment of the key.
+        let bound;
+        let session = match (&audit.generation, session.device) {
+            (Some(generation), None) => {
+                let devices: Vec<sid_core::models::DeviceId> = sqlx::query_scalar(
+                    "SELECT a.device_id FROM device_attestations a
+                     JOIN devices d ON d.id = a.device_id
+                     WHERE a.profile_id = $1 AND a.key_thumbprint = $2 AND a.status <> 'revoked'
+                     LIMIT 2",
+                )
+                .bind(session.profile_id)
+                .bind(&generation.key_jkt)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("find the key's device: {e}")))?;
+                match devices.as_slice() {
+                    [device] => {
+                        bound = Session {
+                            device: Some(*device),
+                            ..session.clone()
+                        };
+                        &bound
+                    }
+                    _ => session,
+                }
+            }
+            _ => session,
+        };
 
         // Insert the new session within the same transaction.
         session::write(tx, session).await?;
@@ -4161,6 +4216,210 @@ impl StorageBackend for PostgresBackend {
         Ok(sessions)
     }
 
+    async fn list_active_sessions(
+        &self,
+        filter: &sid_core::models::SessionFilter,
+        now: Timestamp,
+    ) -> SidResult<Vec<Session>> {
+        let profiles: Option<Vec<uuid::Uuid>> = filter
+            .profiles
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| *id.as_uuid()).collect());
+        sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "SELECT * FROM sessions
+             WHERE expires_at > $1
+               AND ($2::text IS NULL OR client_id = $2)
+               AND ($3::uuid[] IS NULL OR profile_id = ANY($3))
+               AND ($4::inet IS NULL OR ip_address = $4)
+               AND ($5::timestamptz IS NULL OR created_at >= $5)
+               AND ($6::timestamptz IS NULL OR created_at < $6)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(now.pg())
+        .bind(filter.client_id.as_deref())
+        .bind(profiles)
+        .bind(filter.ip)
+        .bind(filter.started_after.map(|t| t.pg()))
+        .bind(filter.started_before.map(|t| t.pg()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list active sessions: {e}")))?
+        .into_iter()
+        .map(|r| r.into_domain())
+        .collect()
+    }
+
+    async fn session_activity(
+        &self,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> SidResult<Vec<(Timestamp, Timestamp)>> {
+        let rows: Vec<(jiff_sqlx::Timestamp, jiff_sqlx::Timestamp)> = sqlx::query_as(
+            "SELECT created_at, LEAST(expires_at, $2) FROM sessions
+              WHERE expires_at > $1 AND created_at <= $2
+             UNION ALL
+             SELECT started_at, ended_at FROM session_intervals
+              WHERE ended_at > $1 AND started_at <= $2",
+        )
+        .bind(since.pg())
+        .bind(now.pg())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("session activity: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(start, end)| (start.to_jiff(), end.to_jiff()))
+            .collect())
+    }
+
+    async fn export_session_intervals(&self) -> SidResult<Vec<sid_core::models::SessionInterval>> {
+        let rows: Vec<(jiff_sqlx::Timestamp, jiff_sqlx::Timestamp)> = sqlx::query_as(
+            "SELECT started_at, ended_at FROM session_intervals ORDER BY ended_at, started_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export session intervals: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(s, e)| sid_core::models::SessionInterval {
+                started_at: s.to_jiff(),
+                ended_at: e.to_jiff(),
+            })
+            .collect())
+    }
+
+    async fn import_session_intervals(
+        &self,
+        intervals: &[sid_core::models::SessionInterval],
+        audit: MutationContext,
+    ) -> SidResult<()> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("import session intervals: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        sqlx::query("DELETE FROM session_intervals")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for interval in intervals {
+            sqlx::query("INSERT INTO session_intervals (started_at, ended_at) VALUES ($1, $2)")
+                .bind(interval.started_at.pg())
+                .bind(interval.ended_at.pg())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        Self::audit_in_tx(&mut tx, "sessions:intervals", audit).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(())
+    }
+
+    async fn prune_session_intervals(
+        &self,
+        before: Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<u64> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let pruned = sqlx::query("DELETE FROM session_intervals WHERE ended_at < $1")
+            .bind(before.pg())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("prune session intervals: {e}")))?
+            .rows_affected();
+        Self::audit_in_tx(&mut tx, "sessions:intervals", audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(pruned)
+    }
+
+    async fn delete_sessions_by_client(
+        &self,
+        client_id: &str,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("end client sessions: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let sessions: Vec<Session> = sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "DELETE FROM sessions WHERE client_id = $1 RETURNING *",
+        )
+        .bind(client_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::audit_in_tx(&mut tx, &format!("client:{client_id}:sessions"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(sessions)
+    }
+
+    async fn delete_all_sessions(
+        &self,
+        end: &SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("end all sessions: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let sessions: Vec<Session> =
+            sqlx::query_as::<_, crate::pg_row::SessionRow>("DELETE FROM sessions RETURNING *")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?
+                .into_iter()
+                .map(|row| row.into_domain())
+                .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        ctx.record_effect(&sessions.len())?;
+        Self::audit_in_tx(&mut tx, "sessions:all", ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(sessions)
+    }
+
+    async fn revoke_profile(
+        &self,
+        profile: &Profile,
+        end: &SessionEnd,
+        revoked_by: &str,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::ProfileRevocation>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("revoke profile: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The row write holds the profile's lock to the commit: a sign-in or
+        // enrollment committing against this profile waits and then sees it
+        // revoked, with the credential it proved no longer current.
+        if !directory::update_profile(&mut tx, profile).await? {
+            return Ok(None);
+        }
+        let sessions = directory::end_sessions(&mut tx, profile.id, end, &mut ctx).await?;
+        let pats = directory::revoke_pats(&mut tx, profile.id, revoked_by).await?;
+        let credentials = sqlx::query(
+            "UPDATE credentials SET status = 'revoked' WHERE profile_id = $1 AND status = 'active'",
+        )
+        .bind(profile.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        let consents = revoke_consents_in(&mut tx, profile.id).await?;
+        let revocation = sid_core::models::ProfileRevocation {
+            sessions,
+            pats,
+            credentials,
+            consents,
+        };
+        revocation.record(profile.id, end, &mut ctx)?;
+        Self::audit_in_tx(&mut tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(revocation))
+    }
+
     // === PROJECT OPERATIONS ===
 
     async fn get_project(&self, id: ProjectId) -> SidResult<Option<Project>> {
@@ -4370,9 +4629,10 @@ impl StorageBackend for PostgresBackend {
     async fn delete_application(
         &self,
         id: sid_core::models::ApplicationId,
+        end: &SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.delete_application_impl(id, ctx).await
+    ) -> SidResult<Option<Vec<Session>>> {
+        self.delete_application_impl(id, end, ctx).await
     }
 
     // === PROTECTED RESOURCES ===
@@ -5203,13 +5463,18 @@ impl StorageBackend for PostgresBackend {
         self.maintenance_state_impl().await
     }
 
+    async fn maintenance_holding(&self) -> SidResult<sid_core::models::MaintenanceHolding> {
+        self.maintenance_holding_impl().await
+    }
+
     async fn set_maintenance_state(
         &self,
         level: sid_core::models::MaintenanceLevel,
         expected_revision: u64,
+        holder: Option<&str>,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::MaintenanceTransition> {
-        self.set_maintenance_state_impl(level, expected_revision, ctx)
+        self.set_maintenance_state_impl(level, expected_revision, holder, ctx)
             .await
     }
 
@@ -6719,12 +6984,50 @@ impl StorageBackend for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
-    async fn delete_device(&self, id: CoreDeviceId, audit: MutationContext) -> SidResult<()> {
+    async fn delete_device(
+        &self,
+        id: CoreDeviceId,
+        end: &SessionEnd,
+        mut audit: MutationContext,
+    ) -> SidResult<Vec<Session>> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
+        // The device is held to the commit: a sign-in binding a session to
+        // it waits, then finds it gone and is refused by the foreign key.
+        sqlx::query("SELECT 1 FROM devices WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("hold the device: {e}")))?;
+        // The sessions bound to the device end with it, and the sessions
+        // they authenticated with them.
+        let sessions: Vec<Session> = sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "DELETE FROM sessions
+             WHERE device_id = $1
+                OR authenticated_by IN (SELECT id FROM sessions WHERE device_id = $1)
+             RETURNING *",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("end the device's sessions: {e}")))?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect::<SidResult<_>>()?;
+        session::owe_ends(&mut tx, end, &sessions, &mut audit.work).await?;
+        // The device's key is revoked with it: it no longer counts as an
+        // enrolled key, and the binding stays as its record.
+        sqlx::query(
+            "UPDATE device_attestations SET status = 'revoked', revoked_at = NOW(), updated_at = NOW()
+             WHERE device_id = $1 AND status <> 'revoked'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("revoke the device's key: {e}")))?;
         sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -6734,7 +7037,7 @@ impl StorageBackend for PostgresBackend {
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(())
+        Ok(sessions)
     }
 
     async fn get_device_by_fingerprint(
@@ -6766,6 +7069,14 @@ impl StorageBackend for PostgresBackend {
         let device_id = enrollment.target.device();
         let mut ctx = ctx;
         let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The owner's row, as a sign-in storing a session holds it first: an
+        // enrollment and a session of the same key are ordered, so whichever
+        // commits second sees the other and the key's sessions are bound.
+        sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(enrollment.profile_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
 
         // A retry of a finish that committed is answered by its outcome
         // before anything it changed is judged again.
@@ -6843,8 +7154,8 @@ impl StorageBackend for PostgresBackend {
         sqlx::query(
             "INSERT INTO device_attestations (id, device_id, profile_id, format, key_storage,
                 status, public_jwk, attestation_object, attestation_certificate,
-                aaguid, created_at, updated_at, revoked_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                aaguid, created_at, updated_at, revoked_at, key_thumbprint)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (device_id) DO UPDATE SET
                 id = EXCLUDED.id,
                 profile_id = EXCLUDED.profile_id,
@@ -6852,6 +7163,7 @@ impl StorageBackend for PostgresBackend {
                 key_storage = EXCLUDED.key_storage,
                 status = EXCLUDED.status,
                 public_jwk = EXCLUDED.public_jwk,
+                key_thumbprint = EXCLUDED.key_thumbprint,
                 attestation_object = EXCLUDED.attestation_object,
                 attestation_certificate = EXCLUDED.attestation_certificate,
                 aaguid = EXCLUDED.aaguid,
@@ -6872,6 +7184,7 @@ impl StorageBackend for PostgresBackend {
         .bind(att.created_at.pg())
         .bind(att.updated_at.pg())
         .bind(att.revoked_at.pg())
+        .bind(&enrollment.key_thumbprint)
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("device attestation", e))?;
@@ -6884,6 +7197,24 @@ impl StorageBackend for PostgresBackend {
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
+        // The owner's sessions whose live application key is the proven key,
+        // and that no device holds, are this device's from now on: unless
+        // another live binding of the owner holds the same key, when the key
+        // does not tell which device signed in and none is bound.
+        sqlx::query(
+            "UPDATE sessions SET device_id = $1
+             WHERE profile_id = $2 AND device_id IS NULL
+               AND id IN (SELECT session_id FROM native_generations
+                          WHERE key_jkt = $3 AND successor_id IS NULL AND expires_at > NOW())
+               AND (SELECT COUNT(*) FROM device_attestations
+                    WHERE profile_id = $2 AND key_thumbprint = $3 AND status <> 'revoked') = 1",
+        )
+        .bind(device_id)
+        .bind(enrollment.profile_id)
+        .bind(&enrollment.key_thumbprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
         Self::audit_in_tx(&mut tx, &format!("device_attestation:{device_id}"), ctx).await?;
         tx.commit().await.map_err(storage)
     }
@@ -6891,6 +7222,7 @@ impl StorageBackend for PostgresBackend {
     async fn import_device_attestation(
         &self,
         att: &sid_core::models::DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         let storage = |e: sqlx::Error| SidError::Storage(format!("import device binding: {e}"));
@@ -6918,8 +7250,8 @@ impl StorageBackend for PostgresBackend {
         sqlx::query(
             "INSERT INTO device_attestations (id, device_id, profile_id, format, key_storage,
                 status, public_jwk, attestation_object, attestation_certificate,
-                aaguid, created_at, updated_at, revoked_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                aaguid, created_at, updated_at, revoked_at, key_thumbprint)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(att.id)
         .bind(att.device_id)
@@ -6934,6 +7266,7 @@ impl StorageBackend for PostgresBackend {
         .bind(att.created_at.pg())
         .bind(att.updated_at.pg())
         .bind(att.revoked_at.pg())
+        .bind(key_thumbprint)
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("device attestation", e))?;
@@ -7927,31 +8260,6 @@ impl StorageBackend for PostgresBackend {
         Ok(true)
     }
 
-    async fn revoke_active_machine_credentials_by_user(
-        &self,
-        id: MachineUserId,
-        audit: MutationContext,
-    ) -> SidResult<u64> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
-        let result = sqlx::query(
-            "UPDATE machine_user_credentials SET status = 'revoked'
-            WHERE machine_user_id = $1 AND status IN ('active', 'grace_period')",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(format!("Bulk revoke failed: {}", e)))?;
-        Self::audit_in_tx(&mut tx, &format!("machine_user:{id}:credentials"), audit).await?;
-        tx.commit()
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(result.rows_affected())
-    }
-
     async fn get_provisioning_connector(
         &self,
         id: sid_core::models::ProvisioningConnectorId,
@@ -8087,29 +8395,12 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        let result = sqlx::query(
-            "UPDATE consents SET status = 'revoked', revoked_at = NOW(), updated_at = NOW() \
-             WHERE profile_id = $1 AND status = 'active'",
-        )
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| sid_core::Error::Storage(e.to_string()))?;
-        // A revoked consent shares nothing: its grants end with it.
-        sqlx::query(
-            "UPDATE claim_grants SET revoked_at = NOW() \
-             WHERE revoked_at IS NULL AND consent_id IN \
-               (SELECT id FROM consents WHERE profile_id = $1 AND status = 'revoked')",
-        )
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| sid_core::Error::Storage(format!("revoke claim grants: {e}")))?;
+        let revoked = revoke_consents_in(&mut tx, profile_id).await?;
         Self::audit_in_tx(&mut tx, &format!("profile:{profile_id}:consents"), audit).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(result.rows_affected())
+        Ok(revoked)
     }
 
     async fn create_consent(
@@ -9048,7 +9339,8 @@ impl StorageBackend for PostgresBackend {
             return Ok(false);
         }
         let counted = sqlx::query(
-            "UPDATE closure_requests SET cancel_count = cancel_count + 1 WHERE profile_id = $1",
+            "UPDATE closure_requests SET cancel_count = cancel_count + 1, grace_period_end = NULL \
+             WHERE profile_id = $1",
         )
         .bind(profile.id)
         .execute(&mut *tx)

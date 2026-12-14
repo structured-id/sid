@@ -337,7 +337,7 @@ impl<'a> EmailSignIn<'a> {
             .admitted(profile.id, attempt.client_ip, method, &amr, attempt.context)
             .await?;
         let mut session = Session::new_provisional(profile.id, attempt.client_ip);
-        session.device_id = attempt
+        session.user_agent_fingerprint = attempt
             .context
             .user_agent
             .map(sid_authn::sign_in_security::device_id);

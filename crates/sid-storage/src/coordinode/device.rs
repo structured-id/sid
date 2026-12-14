@@ -44,7 +44,7 @@ const AUTH: &str = "c.id AS id, c.client_id AS client_id,
     c.authorizing_session_id AS authorizing_session_id,
     c.authenticated_at AS authenticated_at, c.amr AS amr,
     c.assurance_level AS assurance_level, c.elevation_level AS elevation_level,
-    c.elevation_until AS elevation_until";
+    c.elevation_until AS elevation_until, c.external_sign_in AS external_sign_in";
 
 /// RFC 8628 §3.5: each slow_down adds 5 seconds to the polling interval.
 const SLOW_DOWN_STEP_SECS: i32 = 5;
@@ -169,12 +169,17 @@ fn owned_device(tx: &Statements<'_>, device: DeviceId, owner: ProfileId) -> SidR
 
 // === Attestations ===
 
-/// Create attestation `a`'s node.
-fn insert_attestation(tx: &Statements<'_>, a: &DeviceAttestation) -> SidResult<()> {
+/// Create attestation `a`'s node; `key_thumbprint` is its key's RFC 7638
+/// thumbprint.
+fn insert_attestation(
+    tx: &Statements<'_>,
+    a: &DeviceAttestation,
+    key_thumbprint: &str,
+) -> SidResult<()> {
     tx.run(
         "CREATE (a:SidDeviceAttestation {id: $id, device_id: $device_id,
         profile_id: $profile_id, format: $format, key_storage: $key_storage,
-        status: $status, public_jwk: $public_jwk,
+        status: $status, public_jwk: $public_jwk, key_thumbprint: $key_thumbprint,
         attestation_object: $attestation_object,
         attestation_certificate: $attestation_certificate, aaguid: $aaguid,
         created_at: $created_at, updated_at: $updated_at, revoked_at: $revoked_at})",
@@ -186,6 +191,7 @@ fn insert_attestation(tx: &Statements<'_>, a: &DeviceAttestation) -> SidResult<(
             .with("key_storage", Value::String(a.key_storage.as_str().into()))
             .with("status", Value::String(a.status.as_str().into()))
             .with("public_jwk", Value::String(a.public_jwk.clone()))
+            .with("key_thumbprint", Value::String(key_thumbprint.to_owned()))
             .with(
                 "attestation_object",
                 a.attestation_object
@@ -424,14 +430,30 @@ impl CoordinodeBackend {
     pub(super) async fn delete_device(
         &self,
         device_id: DeviceId,
+        end: &sid_core::models::SessionEnd,
         ctx: MutationContext,
-    ) -> SidResult<()> {
-        self.mutate(format!("device:{device_id}"), ctx, move |tx| {
+    ) -> SidResult<Vec<sid_core::models::Session>> {
+        let end = end.clone();
+        self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
+            // The sessions bound to the device end with it, with the sessions
+            // they authenticated.
+            let sessions = super::session::end_device_sessions(tx, device_id, &end, &mut ctx)?;
+            // The device's key is revoked with it: it no longer counts as an
+            // enrolled key, and the binding stays as its record.
+            tx.run(
+                "MATCH (a:SidDeviceAttestation) WHERE a.device_id = $id AND a.status <> 'revoked'
+                 SET a.status = 'revoked', a.revoked_at = $now, a.updated_at = $now",
+                Params::default()
+                    .with("id", bin(device_id.as_bytes()))
+                    .with("now", time(Timestamp::now())),
+            )?;
             tx.run(
                 "MATCH (d:SidDevice) WHERE d.id = $id DETACH DELETE d",
                 Params::default().with("id", bin(device_id.as_bytes())),
             )?;
-            Ok(())
+            super::finalize(tx, &format!("device:{device_id}"), ctx)?;
+            Ok(super::Decision::Commit(sessions))
         })
         .await
     }
@@ -462,9 +484,11 @@ impl CoordinodeBackend {
     pub(super) async fn import_device_attestation(
         &self,
         attestation: &DeviceAttestation,
+        key_thumbprint: &str,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         let restored = attestation.clone();
+        let key_thumbprint = key_thumbprint.to_owned();
         let device_id = restored.device_id;
         self.transaction(move |tx| {
             // The device is claimed for the binding created under it: its
@@ -492,7 +516,7 @@ impl CoordinodeBackend {
                     )))
                 };
             }
-            insert_attestation(tx, &restored)?;
+            insert_attestation(tx, &restored, &key_thumbprint)?;
             finalize(tx, &format!("device_attestation:{device_id}"), ctx.clone())?;
             Ok(Decision::Commit(true))
         })
@@ -514,6 +538,14 @@ impl CoordinodeBackend {
             if let Some(operation) = &operation {
                 super::operation::record(tx, operation)?;
             }
+            // The owner's turn, which a sign-in storing a session takes too:
+            // an enrollment and a session of the same key conflict, so
+            // whichever commits second sees the other.
+            tx.run(
+                "MATCH (p:SidProfile) WHERE p.id = $id
+                 SET p.session_turn = coalesce(p.session_turn, 0) + 1",
+                Params::default().with("id", super::profile::profile_value(enrollment.profile_id)),
+            )?;
             // The acting sign-in (`ctx.fence`) is held when the mutation
             // finalizes. The target as the ceremony found it; the binding node is
             // written below, so a concurrent change of it conflicts.
@@ -567,7 +599,7 @@ impl CoordinodeBackend {
             let mut attestation = enrollment.attestation.clone();
             attestation.device_id = device_id;
             attestation.profile_id = enrollment.profile_id;
-            insert_attestation(tx, &attestation)?;
+            insert_attestation(tx, &attestation, &enrollment.key_thumbprint)?;
             tx.run(
                 "MATCH (d:SidDevice) WHERE d.id = $id SET d.hardware_attested = $attested",
                 Params::default()
@@ -580,6 +612,49 @@ impl CoordinodeBackend {
                         ),
                     ),
             )?;
+            // The owner's sessions whose live application key is the proven
+            // key, and that no device holds, are this device's from now on:
+            // unless another live binding of the owner holds the same key,
+            // when the key does not tell which device signed in.
+            let holders = tx.run(
+                "MATCH (a:SidDeviceAttestation)
+                 WHERE a.profile_id = $profile AND a.key_thumbprint = $jkt
+                   AND a.status <> 'revoked'
+                 RETURN a.id AS id",
+                Params::default()
+                    .with("profile", bin(enrollment.profile_id.as_bytes()))
+                    .with("jkt", Value::String(enrollment.key_thumbprint.clone())),
+            )?;
+            if holders.len() != 1 {
+                return Ok(());
+            }
+            let generations = tx.run(
+                "MATCH (g:SidNativeGeneration) WHERE g.key_jkt = $jkt
+                 RETURN g.session_id AS session_id, g.successor_id AS successor_id,
+                        g.expires_at AS expires_at",
+                Params::default().with("jkt", Value::String(enrollment.key_thumbprint.clone())),
+            )?;
+            let now = jiff::Timestamp::now();
+            for row in &generations {
+                if super::get_opt_uuid(row, "successor_id")?.is_some()
+                    || super::get_time(row, "expires_at")? <= now
+                {
+                    continue;
+                }
+                let session: sid_core::models::SessionId = super::get_id(row, "session_id")?;
+                tx.run(
+                    "MATCH (s:SidSession) WHERE s.id = $session AND s.profile_id = $profile
+                       AND s.device_id IS NULL
+                     SET s.device_id = $device",
+                    Params::default()
+                        .with("session", super::session::session_value(session))
+                        .with(
+                            "profile",
+                            super::profile::profile_value(enrollment.profile_id),
+                        )
+                        .with("device", super::uuid(device_id.as_uuid())),
+                )?;
+            }
             Ok(())
         })
         .await
@@ -716,7 +791,8 @@ impl CoordinodeBackend {
                     last_polled_at: $last_polled_at, redeemed_session_id: $redeemed,
                     authorizing_session_id: $authorizing, authenticated_at: $authenticated_at,
                     amr: $amr, assurance_level: $assurance_level,
-                    elevation_level: $elevation_level, elevation_until: $elevation_until})",
+                    elevation_level: $elevation_level, elevation_until: $elevation_until,
+                    external_sign_in: $external_sign_in})",
                 super::session::grant_authentication_params(
                     Params::default(),
                     c.authorized_with.as_ref(),
@@ -826,7 +902,8 @@ impl CoordinodeBackend {
                      c.authenticated_at = $authenticated_at, c.amr = $amr,
                      c.assurance_level = $assurance_level,
                      c.elevation_level = $elevation_level,
-                     c.elevation_until = $elevation_until",
+                     c.elevation_until = $elevation_until,
+                     c.external_sign_in = $external_sign_in",
                 super::session::grant_authentication_params(
                     Params::default()
                         .with("id", uuid(&id.0))

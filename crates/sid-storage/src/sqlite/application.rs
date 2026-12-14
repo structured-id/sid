@@ -251,9 +251,25 @@ impl SqliteBackend {
     pub(crate) async fn delete_application_impl(
         &self,
         id: ApplicationId,
-        ctx: MutationContext,
-    ) -> SidResult<bool> {
+        end: &sid_core::models::SessionEnd,
+        mut ctx: MutationContext,
+    ) -> SidResult<Option<Vec<sid_core::models::Session>>> {
         let mut tx = self.begin_write().await?;
+        // The sessions issued to its client end first, while the client's
+        // logout settings are still there to read for what each owes.
+        let sessions = sqlx::query(
+            "DELETE FROM sessions WHERE client_id IN
+               (SELECT client_id FROM oauth2_clients WHERE application_id = ?)
+             RETURNING *",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?
+        .iter()
+        .map(super::session::row_to_session)
+        .collect::<SidResult<Vec<_>>>()?;
+        super::session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
         // The client role goes; its access rows go with it.
         sqlx::query("DELETE FROM oauth2_clients WHERE application_id = ?")
             .bind(id)
@@ -295,10 +311,10 @@ impl SqliteBackend {
             .map_err(storage)?
             .rows_affected();
         if deleted != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         Self::commit_mutation(tx, &format!("application:{id}"), ctx).await?;
-        Ok(true)
+        Ok(Some(sessions))
     }
 
     pub(crate) async fn oauth2_client_of_application_impl(

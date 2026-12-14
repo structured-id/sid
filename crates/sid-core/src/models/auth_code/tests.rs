@@ -11,6 +11,7 @@ fn authentication() -> GrantAuthentication {
         amr: vec!["pwd".into()],
         assurance_level: AuthLevel::Basic,
         elevation: None,
+        external_sign_in: None,
     }
 }
 

@@ -147,6 +147,18 @@ fn credential_turn(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
     Ok(())
 }
 
+/// Revoke every active credential of `profile` in `tx`, keeping them as
+/// revoked; returns how many.
+pub(super) fn revoke_credentials_in(tx: &Statements<'_>, profile: ProfileId) -> SidResult<u64> {
+    credential_turn(tx, profile)?;
+    get_count(&tx.run(
+        "MATCH (c:SidCredential) WHERE c.profile_id = $profile AND c.status = 'active'
+         SET c.status = 'revoked', c.active_password_of = null
+         RETURN count(*) AS n",
+        Params::default().with("profile", profile_value(profile)),
+    )?)
+}
+
 /// Store a new credential in `tx`; an existing id is `Conflict`.
 pub(super) fn insert(tx: &Statements<'_>, credential: &Credential) -> SidResult<()> {
     let (verified, policy_version, artifact) =

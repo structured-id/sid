@@ -81,7 +81,7 @@ mod postgres {
 
         let transition = tokio::spawn(async move {
             replica
-                .set_maintenance_state(MaintenanceLevel::Backup, 0, audit("raise"))
+                .set_maintenance_state(MaintenanceLevel::Backup, 0, None, audit("raise"))
                 .await
         });
         tokio::time::sleep(WAIT).await;
@@ -113,7 +113,7 @@ mod postgres {
             .unwrap();
         assert_eq!(
             replica
-                .set_maintenance_state(MaintenanceLevel::Backup, 0, audit("raise"))
+                .set_maintenance_state(MaintenanceLevel::Backup, 0, None, audit("raise"))
                 .await
                 .unwrap(),
             raised()
@@ -230,7 +230,7 @@ mod sqlite {
             .unwrap();
         let transition = tokio::spawn(async move {
             replica
-                .set_maintenance_state(MaintenanceLevel::Backup, 0, audit("raise"))
+                .set_maintenance_state(MaintenanceLevel::Backup, 0, None, audit("raise"))
                 .await
         });
         tokio::time::sleep(WAIT).await;
@@ -278,6 +278,7 @@ mod coordinode {
                 .block_on(backend.set_maintenance_state(
                     MaintenanceLevel::Backup,
                     0,
+                    None,
                     audit("raise"),
                 ))
                 .unwrap();

@@ -13,7 +13,7 @@ mod common;
 
 use std::sync::Arc;
 
-use sid::admin::{Admin, AdminError};
+use sid::admin::{Admin, AdminError, InstallationWorkObligations};
 use sid::first_factor::{FirstFactorEnrollments, Opened};
 use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_core::models::{
@@ -88,6 +88,8 @@ struct Installation {
     admin: Admin,
     auth: Arc<AuthServiceImpl>,
     enrollments: FirstFactorEnrollments,
+    /// The store's connections, where a scenario reads its rows directly.
+    pool: Option<sqlx::PgPool>,
 }
 
 fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
@@ -103,6 +105,7 @@ fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
         auth: common::auth_service_enrolling(storage.clone(), enrollments()),
         enrollments: enrollments(),
         storage,
+        pool: None,
     }
 }
 
@@ -185,6 +188,8 @@ async fn a_self_managed_installation_refuses_the_step(at: &Installation) {
         "{refused:?}"
     );
     assert_eq!(at.storage.administrative_work().await.unwrap(), None);
+    // A refused step owes nothing of what the host supplies.
+    assert_eq!(owed_now(at).await, None);
 }
 
 /// The holder who created the Work enrolls its first password through the
@@ -331,10 +336,41 @@ async fn the_console_sets_the_first_password(at: &Installation) {
     assert_eq!(held.id, created.account);
 }
 
-/// The holders named by the Work holder reports owed now, as a worker
-/// claims them.
-async fn reported_holders(storage: &dyn StorageBackend) -> Vec<ProfileId> {
-    let kind = sid_core::models::WorkKind::new(sid::work_holder::WORK_HOLDER_REPORT_KIND).unwrap();
+/// The kind of the work a test host makes the Work's creation owe.
+const OWED_KIND: &str = "test.installation_work";
+
+/// A host owing one work per installation for the Work's holder.
+struct OwingHost;
+
+impl sid::admin::InstallationWorkObligations for OwingHost {
+    fn owed(&self, holder: ProfileId) -> Vec<sid_core::models::NewWork> {
+        let mut work = sid_core::models::NewWork::new(
+            sid_core::models::WorkKind::new(OWED_KIND).unwrap(),
+            holder.as_bytes().to_vec(),
+        );
+        work.id = sid_core::models::WorkId(uuid::Uuid::from_u128(
+            0x0193_0000_7a1d_7000_8000_0000_0000_00ff,
+        ));
+        vec![work]
+    }
+}
+
+/// The host's owed work as the store keeps it, read without leasing it:
+/// the holder it names, if it is owed.
+async fn owed_now(at: &Installation) -> Option<ProfileId> {
+    let id = OwingHost.owed(ProfileId::generate())[0].id;
+    at.storage.get_work(id).await.unwrap()?;
+    let payload: Vec<u8> = sqlx::query_scalar("SELECT payload FROM durable_work WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(at.pool.as_ref().expect("a PostgreSQL installation"))
+        .await
+        .unwrap();
+    Some(ProfileId::from_slice(&payload).unwrap())
+}
+
+/// The holders named by the host's owed work, as a worker claims it.
+async fn owed_holders(storage: &dyn StorageBackend) -> Vec<ProfileId> {
+    let kind = sid_core::models::WorkKind::new(OWED_KIND).unwrap();
     storage
         .claim_work(&[kind], "test", 100, std::time::Duration::from_secs(60))
         .await
@@ -344,12 +380,11 @@ async fn reported_holders(storage: &dyn StorageBackend) -> Vec<ProfileId> {
         .collect()
 }
 
-/// The step owes the report that the Work is held, naming its holder, with
-/// the Work, once however often it runs. Bugs prevented: a hosted Work
-/// whose holder association Central never learns of (no delivery, so the
-/// Work stays unconfirmed for good), and a repeat by another administrator
-/// owing a second report or one naming that administrator.
-async fn the_step_owes_the_holder_fact_once(at: &Installation) {
+/// The step commits what the host makes it owe, naming the Work's holder,
+/// with the Work, once however often it runs. Bugs prevented: a host's
+/// obligation lost with a committed Work, and a repeat by another
+/// administrator owing it a second time or naming that administrator.
+async fn the_step_owes_the_hosts_work_once(at: &Installation) {
     at.storage.adopt_central_management(audit()).await.unwrap();
     let (holder, other) = (
         site_administrator(at.storage.as_ref()).await,
@@ -359,16 +394,18 @@ async fn the_step_owes_the_holder_fact_once(at: &Installation) {
         .create_installation_work(&administrator(holder))
         .await
         .unwrap();
+    // The first commit owes it already, before any repeat could add it.
+    assert_eq!(owed_now(at).await, Some(holder));
     at.admin
         .create_installation_work(&administrator(other))
         .await
         .unwrap();
-    assert_eq!(reported_holders(at.storage.as_ref()).await, vec![holder]);
+    assert_eq!(owed_holders(at.storage.as_ref()).await, vec![holder]);
 }
 
-/// A Work created by a commit that owed no report gets it on the next step,
-/// naming its own holder rather than the caller.
-async fn a_work_without_its_fact_gets_it(at: &Installation) {
+/// A Work created by a commit that owed nothing gets the host's work on the
+/// next step, naming its own holder rather than the caller.
+async fn a_work_without_its_obligation_gets_it(at: &Installation) {
     at.storage.adopt_central_management(audit()).await.unwrap();
     let (holder, other) = (
         site_administrator(at.storage.as_ref()).await,
@@ -380,12 +417,43 @@ async fn a_work_without_its_fact_gets_it(at: &Installation) {
         .create_installation_work(&candidate, holder, audit())
         .await
         .unwrap();
-    assert!(reported_holders(at.storage.as_ref()).await.is_empty());
+    assert!(owed_holders(at.storage.as_ref()).await.is_empty());
     at.admin
         .create_installation_work(&administrator(other))
         .await
         .unwrap();
-    assert_eq!(reported_holders(at.storage.as_ref()).await, vec![holder]);
+    assert_eq!(owed_holders(at.storage.as_ref()).await, vec![holder]);
+}
+
+/// The work the store owes, of any kind.
+async fn owed_work(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM durable_work")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// An installation whose host makes it owe nothing commits no work with its
+/// Work, on creation or on a repeat, before any handler runs. Bug
+/// prevented: a Community installation's Work owing a report that only a
+/// missing handler ended later, so the obligation existed where none is
+/// owed.
+async fn without_a_host_obligation_nothing_is_owed(at: &Installation, pool: &sqlx::PgPool) {
+    at.storage.adopt_central_management(audit()).await.unwrap();
+    let (holder, other) = (
+        site_administrator(at.storage.as_ref()).await,
+        site_administrator(at.storage.as_ref()).await,
+    );
+    let before = owed_work(pool).await;
+    at.admin
+        .create_installation_work(&administrator(holder))
+        .await
+        .unwrap();
+    at.admin
+        .create_installation_work(&administrator(other))
+        .await
+        .unwrap();
+    assert_eq!(owed_work(pool).await, before);
 }
 
 /// The scenarios over isolated PostgreSQL copies, removed at the end.
@@ -393,8 +461,9 @@ async fn a_work_without_its_fact_gets_it(at: &Installation) {
 async fn installation_work() {
     sid_storage::testing::in_isolated_postgres(|backend| async move {
         common::adopt_operation_period(&backend).await;
+        let pool = backend.pool().clone();
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
-        a_self_managed_installation_refuses_the_step(&installation(storage.clone())).await;
+        a_self_managed_installation_refuses_the_step(&owing(installation(storage), pool)).await;
     })
     .await;
     sid_storage::testing::in_isolated_postgres(|backend| async move {
@@ -411,14 +480,32 @@ async fn installation_work() {
     .await;
     sid_storage::testing::in_isolated_postgres(|backend| async move {
         common::adopt_operation_period(&backend).await;
+        let pool = backend.pool().clone();
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
-        the_step_owes_the_holder_fact_once(&installation(storage)).await;
+        the_step_owes_the_hosts_work_once(&owing(installation(storage), pool)).await;
     })
     .await;
     sid_storage::testing::in_isolated_postgres(|backend| async move {
         common::adopt_operation_period(&backend).await;
+        let pool = backend.pool().clone();
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
-        a_work_without_its_fact_gets_it(&installation(storage)).await;
+        a_work_without_its_obligation_gets_it(&owing(installation(storage), pool)).await;
     })
     .await;
+    sid_storage::testing::in_isolated_postgres(|backend| async move {
+        common::adopt_operation_period(&backend).await;
+        let pool = backend.pool().clone();
+        let storage: Arc<dyn StorageBackend> = Arc::new(backend);
+        without_a_host_obligation_nothing_is_owed(&installation(storage), &pool).await;
+    })
+    .await;
+}
+
+/// `at` with a host owing [`OwingHost`]'s work, its store read over `pool`.
+fn owing(at: Installation, pool: sqlx::PgPool) -> Installation {
+    Installation {
+        admin: at.admin.with_installation_work(Some(Arc::new(OwingHost))),
+        pool: Some(pool),
+        ..at
+    }
 }

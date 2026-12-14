@@ -1522,6 +1522,81 @@ async fn a_registered_profile_moves_with_its_contacts() {
     assert!(verify(&source, &target).await.unwrap().passed);
 }
 
+/// A pending closure and a cancelled one move as they stand: the pending one
+/// keeps its grace deadline, the cancelled one has none and keeps its count,
+/// so the target's maintenance executes only the pending one.
+/// Bug prevented: a cancelled closure restored as pending, executed (the
+/// account erased) once its old deadline passed.
+#[tokio::test]
+async fn pending_and_cancelled_closures_move_as_they_stand() {
+    use sid_core::models::*;
+    let org = Organization::implicit_community("sid.example.com");
+    let source = installation(&org).await;
+    let mut closures = Vec::new();
+    for cancel in [false, true] {
+        let profile = Profile::new(None::<String>);
+        source
+            .create_profile(&profile, AuditEntry::system("test", "create").into())
+            .await
+            .unwrap();
+        let mut closing = source.get_profile(profile.id).await.unwrap().unwrap();
+        closing
+            .transition_status(ProfileStatus::ClosureRequested)
+            .unwrap();
+        let request = ClosureRequest::new(profile.id, ClosureMode::Voluntary, profile.id)
+            .with_grace_period_days(30);
+        assert!(
+            source
+                .request_profile_closure(
+                    &closing,
+                    &request,
+                    AuditEntry::system("test", "close").into()
+                )
+                .await
+                .unwrap()
+        );
+        if cancel {
+            let mut restored = source.get_profile(profile.id).await.unwrap().unwrap();
+            restored.as_closing().expect("closing").cancel();
+            assert!(
+                source
+                    .cancel_profile_closure(&restored, AuditEntry::system("test", "cancel").into())
+                    .await
+                    .unwrap()
+            );
+        }
+        closures.push(profile.id);
+    }
+
+    let snapshot = export(&source).await.unwrap();
+    let target = uninitialized().await;
+    import(&target, &snapshot).await.unwrap();
+    let pending = target
+        .get_closure_request(closures[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(
+        Some(pending),
+        source.get_closure_request(closures[0]).await.unwrap()
+    );
+    let cancelled = target
+        .get_closure_request(closures[1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !cancelled.is_pending(),
+        "the cancelled closure stays cancelled"
+    );
+    assert_eq!(cancelled.cancel_count, 1);
+    assert_eq!(
+        Some(cancelled),
+        source.get_closure_request(closures[1]).await.unwrap()
+    );
+}
+
 /// An initialized installation of the same authority is not an import
 /// destination: only the interrupted import of this same snapshot is
 /// resumed there. A different snapshot of that authority, or one whose
@@ -1607,7 +1682,12 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             profile.id,
             DeviceAttestationFormat::None,
             KeyStorageType::Software,
-            format!("{{\"kty\":\"OKP\",\"x\":\"{revoked}\"}}"),
+            if revoked {
+                r#"{"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#
+            } else {
+                r#"{"crv":"Ed25519","kty":"OKP","x":"Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE"}"#
+            }
+            .to_owned(),
         );
         binding.created_at = now;
         binding.updated_at = now;
@@ -1615,12 +1695,22 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             binding.status = AttestationStatus::Revoked;
             binding.revoked_at = Some(now);
         }
+        let thumbprint =
+            sid_authn::device_key_proof::stored_key_thumbprint(&binding.public_jwk).unwrap();
         source
-            .import_device_attestation(&binding, ctx())
+            .import_device_attestation(&binding, &thumbprint, ctx())
             .await
             .unwrap();
         bindings.push(binding);
     }
+    // A session bound to a device moves with the device it is bound to.
+    let mut bound = Session::new(
+        profile.id,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    bound.device = Some(bindings[0].device_id);
+    source.create_session(&bound, ctx()).await.unwrap();
 
     // The organization as the source holds it: its creation time at the
     // store's precision, not the host clock's.
@@ -1654,6 +1744,14 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
             Some(binding)
         );
     }
+    assert_eq!(
+        sid_plugin::GrantStore::get_session(&target, bound.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .device,
+        Some(bindings[0].device_id)
+    );
     assert!(verify(&source, &target).await.unwrap().passed);
 }
 
@@ -2170,7 +2268,14 @@ async fn applications_resources_and_access_survive_migration() {
         .create_application(&old_app, None, Some(&old), ctx())
         .await
         .unwrap();
-    source.delete_application(old_app.id, ctx()).await.unwrap();
+    source
+        .delete_application(
+            old_app.id,
+            &sid_core::models::SessionEnd::new(sid_core::models::RevocationReason::Admin, "test"),
+            ctx(),
+        )
+        .await
+        .unwrap();
 
     let web_app = app("Web");
     let mut web = client_for(&web_app);

@@ -69,6 +69,7 @@ const LOCK_MIGRATION_DEADLINE: i64 = 48;
 const LOCK_AUDIT_PARTITION: i64 = 49;
 const LOCK_PRINCIPAL_EXPIRY: i64 = 50;
 const LOCK_ENROLLMENT_COMPACTION: i64 = 51;
+const LOCK_SESSION_INTERVAL_PRUNE: i64 = 52;
 
 /// The future of one run of a job.
 pub type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -271,6 +272,17 @@ impl Maintenance {
             with(|s| {
                 Box::pin(async move {
                     cleanup_quarantine(s.as_ref()).await;
+                })
+            }),
+        ));
+        jobs.push(Job::exclusive(
+            "session_interval_prune",
+            day,
+            FirstRun::AtStart,
+            LOCK_SESSION_INTERVAL_PRUNE,
+            with(|s| {
+                Box::pin(async move {
+                    prune_session_intervals(s.as_ref(), Timestamp::now()).await;
                 })
             }),
         ));
@@ -508,11 +520,14 @@ pub async fn enforce_migration_deadline(storage: &dyn StorageBackend, deadline_d
 
 // ─── Closure execution (closing → Closed) ───────────────────────
 
-/// Profile states in which a closure request is pending.
-const CLOSING_STATES: [ProfileStatus; 3] = [
+/// Profile states in which a closure request can be pending: the closing
+/// ones, and Revoked, which a closure pending when the profile was revoked
+/// still erases.
+const CLOSING_STATES: [ProfileStatus; 4] = [
     ProfileStatus::ClosureRequested,
     ProfileStatus::ExportAvailable,
     ProfileStatus::GracePeriod,
+    ProfileStatus::Revoked,
 ];
 
 /// One run of closure execution: every pending closure whose grace period
@@ -534,13 +549,16 @@ pub async fn execute_due_closures(
         };
         for profile in &profiles {
             let request = match storage.get_closure_request(profile.id).await {
-                Ok(Some(request)) => request,
-                Ok(None) => {
-                    warn!(profile_id = %profile.id, "Closing profile without a closure request");
-                    continue;
-                }
+                Ok(Some(request)) if request.is_pending() => request,
                 Err(e) => {
                     warn!(profile_id = %profile.id, error = %e, "Closure request lookup failed");
+                    continue;
+                }
+                // A revoked profile with no closure, or one whose closure was
+                // cancelled before it was revoked, owes no erasure.
+                Ok(_) if status == ProfileStatus::Revoked => continue,
+                Ok(_) => {
+                    warn!(profile_id = %profile.id, "Closing profile without a pending closure request");
                     continue;
                 }
             };
@@ -686,6 +704,26 @@ pub async fn cleanup_quarantine(storage: &dyn StorageBackend) -> u64 {
         }
         Err(e) => {
             warn!("Quarantine cleanup failed: {}", e);
+            0
+        }
+    }
+}
+
+// ─── Session interval pruning ───────────────────────────────────
+
+/// One run of the pruning of ended sessions' kept intervals: those that
+/// ended more than two days before `now` count for no day's peak any more.
+pub async fn prune_session_intervals(storage: &dyn StorageBackend, now: Timestamp) -> u64 {
+    match storage
+        .prune_session_intervals(
+            now - jiff::SignedDuration::from_hours(48),
+            AuditEntry::system("session_interval.prune", "background_task").into(),
+        )
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            warn!("Session interval pruning failed: {}", e);
             0
         }
     }

@@ -19,6 +19,7 @@ fn approval() -> crate::models::GrantAuthentication {
         amr: vec!["pwd".into()],
         assurance_level: crate::models::AuthLevel::Basic,
         elevation: None,
+        external_sign_in: None,
     }
 }
 

@@ -76,7 +76,7 @@ pub async fn test_rename_device_keeps_trust(backend: &dyn StorageBackend) {
     assert_eq!(stored.assurance, DeviceAssurance::Recognized);
 
     backend
-        .delete_device(device.id, test_audit())
+        .delete_device(device.id, &super::test_session_end(), test_audit())
         .await
         .unwrap();
     assert!(
@@ -89,6 +89,147 @@ pub async fn test_rename_device_keeps_trust(backend: &dyn StorageBackend) {
         backend.get_device(device.id).await.unwrap().is_none(),
         "a removed device was recreated"
     );
+}
+
+/// Removing a device ends the sessions bound to it and the sessions they
+/// authenticated, each with what it owes, and leaves the account's other
+/// sessions: one from the same browser fingerprint included. A removed lost
+/// device stays signed out.
+pub async fn test_removing_a_device_ends_its_sessions(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    let device = stored_device(backend, &owner).await;
+    let mut bound = super::create_test_session(owner.id);
+    bound.device = Some(device.id);
+    backend.create_session(&bound, test_audit()).await.unwrap();
+    // An application session granted from the bound sign-in.
+    let mut granted = super::create_test_session(owner.id);
+    granted.client_id = Some("device-app".into());
+    granted.authenticated_by = Some(bound.id);
+    backend
+        .create_session(&granted, test_audit())
+        .await
+        .unwrap();
+    // Another device of the same account, signed in from an identical
+    // browser: the fingerprint does not bind it to the removed device.
+    let mut elsewhere = super::create_test_session(owner.id);
+    elsewhere.user_agent_fingerprint = Some(device.id.into_uuid());
+    backend
+        .create_session(&elsewhere, test_audit())
+        .await
+        .unwrap();
+
+    let end = super::test_session_end();
+    let ended = backend
+        .delete_device(device.id, &end, test_audit())
+        .await
+        .unwrap();
+
+    assert!(
+        backend.get_session(bound.id).await.unwrap().is_none(),
+        "a session of the removed device is still alive"
+    );
+    assert!(
+        backend.get_session(granted.id).await.unwrap().is_none(),
+        "a session the removed device's sign-in authenticated is still alive"
+    );
+    assert!(backend.get_session(elsewhere.id).await.unwrap().is_some());
+    let mut ended_ids: Vec<_> = ended.iter().map(|s| s.id).collect();
+    ended_ids.sort();
+    let mut expected = vec![bound.id, granted.id];
+    expected.sort();
+    assert_eq!(ended_ids, expected);
+    for session in &ended {
+        for owed in end.owed_by(session, &Default::default()) {
+            assert!(backend.get_work(owed.id).await.unwrap().is_some());
+        }
+    }
+}
+
+/// Removing a device revokes its key binding in the same transition: the
+/// removed device's key no longer counts as an enrolled key. Bug prevented:
+/// a live binding of a removed device kept matching sign-ins with its key.
+pub async fn test_removing_a_device_revokes_its_key(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    let device = stored_device(backend, &owner).await;
+    let binding = sid_core::models::DeviceAttestation::new_ce(
+        device.id,
+        owner.id,
+        sid_core::models::DeviceAttestationFormat::None,
+        sid_core::models::KeyStorageType::Software,
+        r#"{"kty":"OKP","crv":"Ed25519","x":"removed"}"#.into(),
+    );
+    backend
+        .import_device_attestation(&binding, "removed-thumbprint", test_audit())
+        .await
+        .unwrap();
+
+    backend
+        .delete_device(device.id, &super::test_session_end(), test_audit())
+        .await
+        .unwrap();
+
+    let live: Vec<_> = backend
+        .list_device_attestations_by_profile(owner.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.status != sid_core::models::AttestationStatus::Revoked)
+        .collect();
+    assert!(live.is_empty(), "{live:?}");
+}
+
+/// A session bound to a device that was removed meanwhile is refused, not
+/// committed: a sign-in racing the removal cannot leave a live session on a
+/// device the owner took away.
+pub async fn test_a_session_of_a_removed_device_is_refused(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    let device = stored_device(backend, &owner).await;
+    backend
+        .delete_device(device.id, &super::test_session_end(), test_audit())
+        .await
+        .unwrap();
+    let mut late = super::create_test_session(owner.id);
+    late.device = Some(device.id);
+
+    let refused = backend.create_session(&late, test_audit()).await;
+
+    assert!(
+        refused.is_err(),
+        "a session bound to a removed device committed"
+    );
+    assert!(backend.get_session(late.id).await.unwrap().is_none());
+}
+
+/// A session bound to a device and the device's removal racing each other
+/// never leave a live session on the removed device: either the removal
+/// ends it, or it is refused. Bug prevented: the session's write read the
+/// device without claiming it, so both commits passed and the session
+/// outlived its device.
+pub async fn test_a_session_racing_its_devices_removal_ends_with_it(backend: &dyn StorageBackend) {
+    let owner = owner(backend).await;
+    for _ in 0..16 {
+        let device = stored_device(backend, &owner).await;
+        let mut bound = super::create_test_session(owner.id);
+        bound.device = Some(device.id);
+        let end = super::test_session_end();
+        let (created, removed) = tokio::join!(
+            backend.create_session(&bound, test_audit()),
+            backend.delete_device(device.id, &end, test_audit()),
+        );
+        // Either may lose the race and be refused; a refused removal is
+        // repeated, and what the removal leaves is what matters.
+        if removed.is_err() {
+            backend
+                .delete_device(device.id, &end, test_audit())
+                .await
+                .unwrap();
+        }
+        assert!(
+            backend.get_session(bound.id).await.unwrap().is_none(),
+            "a session outlived its removed device (its create: {:?})",
+            created.map(|_| ())
+        );
+    }
 }
 
 /// Trusting raises assurance to trusted, a repeat changes nothing, and

@@ -52,6 +52,9 @@ fn approval(profile: &Profile) -> DeviceAuthDecision {
                 level: sid_core::models::AuthLevel::Elevated,
                 until: trunc(Timestamp::now() + Duration::from_mins(5), Unit::Second),
             }),
+            // An upstream provider's sign-in: the approval keeps who signed
+            // the user in for the session it is redeemed into.
+            external_sign_in: Some(sid_core::models::ExternalSignIn::Upstream),
         },
     }
 }

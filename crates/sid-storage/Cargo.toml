@@ -60,10 +60,10 @@ sqlx = { workspace = true, features = ["runtime-tokio", "uuid", "json", "ipnet"]
 # version sqlx links: one SQLite library per binary.
 libsqlite3-sys = { version = "0.40", optional = true }
 # The host's CoordiNode database and its value type.
-coordinode-embed = { version = "0.13", optional = true }
-coordinode-core = { version = "0.13", optional = true }
+coordinode-embed = { version = "0.14", optional = true }
+coordinode-core = { version = "0.14", optional = true }
 # A separately running CoordiNode server's network client.
-coordinode-client = { version = "0.13", optional = true }
+coordinode-client = { version = "0.14", optional = true }
 # The turns contending writers of one audit chain take after a conflict, on
 # the blocking threads CoordiNode's calls run on.
 parking_lot = { workspace = true, optional = true }

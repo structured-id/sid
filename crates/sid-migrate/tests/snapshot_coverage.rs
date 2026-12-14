@@ -17,6 +17,10 @@ use sid_storage::snapshot;
 use sid_storage::sqlite::{SqliteAuditLog, SqliteBackend};
 use uuid::Uuid;
 
+/// The public key of the populated device's binding.
+const COVERAGE_KEY: &str =
+    r#"{"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
+
 /// Tables whose rows a move does not carry, with the reason.
 const NOT_MOVED: &[(&str, &str)] = &[
     (
@@ -636,8 +640,9 @@ async fn directory(source: &SqliteBackend, profile: &Profile) {
                 profile.id,
                 DeviceAttestationFormat::None,
                 KeyStorageType::Software,
-                "{\"kty\":\"OKP\",\"x\":\"coverage\"}".into(),
+                COVERAGE_KEY.into(),
             ),
+            &sid_authn::device_key_proof::stored_key_thumbprint(COVERAGE_KEY).unwrap(),
             ctx(),
         )
         .await
@@ -947,6 +952,21 @@ async fn settings(source: &SqliteBackend, installation: &Installation, profile: 
         .unwrap();
     source
         .quarantine_principal("released-hash", "email", now + days(30), ctx())
+        .await
+        .unwrap();
+    // A session signed out today: its activity is kept for the day's peak
+    // once its row is gone, and moves with the installation.
+    let signed_out = Session::new(profile.id, None, now + Duration::from_hours(1));
+    source.create_session(&signed_out, ctx()).await.unwrap();
+    source
+        .delete_session(
+            signed_out.id,
+            &sid_core::models::SessionEnd::new(
+                sid_core::models::RevocationReason::UserRequested,
+                "coverage",
+            ),
+            ctx(),
+        )
         .await
         .unwrap();
 }

@@ -93,6 +93,7 @@ fn test_validate_poll_authorized() {
             amr: vec!["pwd".into()],
             assurance_level: sid_core::models::AuthLevel::Basic,
             elevation: None,
+            external_sign_in: None,
         },
     );
     assert!(validate_poll(&auth).is_ok());

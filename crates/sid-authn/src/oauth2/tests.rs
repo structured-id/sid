@@ -109,6 +109,7 @@ fn test_authentication() -> sid_core::models::GrantAuthentication {
         amr: vec!["pwd".into()],
         assurance_level: sid_core::models::AuthLevel::Basic,
         elevation: None,
+        external_sign_in: None,
     }
 }
 

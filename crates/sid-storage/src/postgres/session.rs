@@ -14,17 +14,17 @@ pub(super) async fn write(
 ) -> SidResult<()> {
     sqlx::query(
         "INSERT INTO sessions (
-            id, profile_id, client_id, device_id, ip_address, user_agent,
+            id, profile_id, client_id, user_agent_fingerprint, ip_address, user_agent,
             scopes, assurance_level, elevation_level, elevation_until,
             authenticated_at, amr, is_provisional, passkey_prompt, policy_grace,
             grace_deadline, created_at, expires_at, last_activity_at, browser_secret_hash,
-            browser_csrf, authenticated_by, issuer_id, issued_sub
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+            browser_csrf, authenticated_by, issuer_id, issued_sub, external_sign_in, device_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)",
     )
     .bind(session.id)
     .bind(session.profile_id)
     .bind(&session.client_id)
-    .bind(session.device_id)
+    .bind(session.user_agent_fingerprint)
     .bind(session.ip_address)
     .bind(&session.user_agent)
     .bind(session.scopes_string())
@@ -45,6 +45,10 @@ pub(super) async fn write(
     .bind(session.authenticated_by)
     .bind(session.issued.map(|i| i.issuer_id))
     .bind(session.issued.map(|i| i.sub))
+    .bind(session.external_sign_in.map(|e| e.as_str()))
+    // A device removed meanwhile fails its foreign key: the session is
+    // refused rather than left live on a device its owner took away.
+    .bind(session.device)
     .execute(&mut **tx)
     .await
     .map_err(|e| super::insert_error("session", e))?;

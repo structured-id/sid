@@ -21,6 +21,8 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::instrument;
 
+mod sessions;
+
 /// The status an administration refusal answers with.
 fn refusal(e: AdminError) -> Status {
     match e {
@@ -83,6 +85,17 @@ impl AdminServiceImpl {
             admin: Admin::new(storage, cascade),
             ceremonies,
         }
+    }
+
+    /// The service whose installation Work creation also owes what
+    /// `obligations` names for its holder (see
+    /// [`sid::admin::InstallationWorkObligations`]).
+    pub fn with_installation_work(
+        mut self,
+        obligations: Option<Arc<dyn sid::admin::InstallationWorkObligations>>,
+    ) -> Self {
+        self.admin = self.admin.with_installation_work(obligations);
+        self
     }
 
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {

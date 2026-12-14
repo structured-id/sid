@@ -585,14 +585,18 @@ async fn commit_completion<H: PendingSignInHost>(
     let proved_by = first_factor_fence(host, pending).await?;
 
     let mut session = host.new_session(owner, pending.ip_address);
-    session.device_id = pending.device_id;
+    session.user_agent_fingerprint = pending.user_agent_fingerprint;
+    // The device whose enrolled key began the sign-in stays its device.
+    session.device = pending.device;
     session.user_agent = pending.user_agent.clone();
     let completed_by = factor.completes(pending);
     session.assurance_level = completed_by.assurance_level;
     session.elevation = completed_by.elevation;
     session.amr = completed_by.amr;
-    // The authentication began with the first factor.
+    // The authentication began with the first factor, and so did who
+    // signed the user in.
     session.authenticated_at = pending.authenticated_at;
+    session.external_sign_in = pending.external_sign_in;
     let retained = match completed {
         Some(completed) => Some(RetainedCompletion {
             namespace: SECOND_FACTOR_NAMESPACE,
