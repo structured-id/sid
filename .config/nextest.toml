@@ -78,9 +78,21 @@ binary_id(sid-storage::coordinode_integration) | binary_id(sid-storage::coordino
 """
 setup = "coordinode-template"
 
+[test-groups]
+# The closure lifecycle jobs (execute due closures, purge closed profiles)
+# sweep every profile in the shared database, so one test's sweep acts on
+# another's closures mid-scenario: a closure executed before its own test
+# cancels it, or a profile still closing while its test purges. That sweep
+# is the shared resource; its tests run one at a time, beside every other.
+closure-sweeps = { max-threads = 1 }
+
 [profile.default]
 # Default: 8 parallel test threads
 test-threads = 8
+
+[[profile.default.overrides]]
+filter = "binary_id(structured-id::closure_lifecycle)"
+test-group = "closure-sweeps"
 # Default timeout: 2 minutes (covers backchannel retry tests ~30s)
 slow-timeout = { period = "30s", terminate-after = 4 }
 
