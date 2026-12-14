@@ -11,11 +11,6 @@
 //! every child creation claims its parent ([`Statements::claim`]) and the
 //! parent's deletion, which writes the parent, conflicts with it.
 
-#[cfg(not(any(feature = "storage-coordinode", feature = "storage-coordinode-network")))]
-compile_error!(
-    "the CoordiNode adapter needs a placement: storage-coordinode or storage-coordinode-network"
-);
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
