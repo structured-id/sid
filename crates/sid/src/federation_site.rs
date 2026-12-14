@@ -351,12 +351,16 @@ impl FederationSite {
     }
 
     /// The site's signed invitation of one visitor who came through its
-    /// entry `mount` to register an account with the platform: a fresh
-    /// single-use code, good for a few minutes and no longer than the
+    /// entry `mount` to register an account with the platform under the
+    /// single-use `code`, good for a few minutes and no longer than the
     /// site's certificate stands. Who may ask for it is decided where the
     /// call enters: the application's own server, never a browser.
-    pub async fn invitation(&self, mount: &Mount) -> Result<Vec<u8>, FederationSiteError> {
-        use sid_fed::registration_invitation::{CODE_LEN, Invitation, sealed};
+    pub async fn invitation(
+        &self,
+        mount: &Mount,
+        code: [u8; sid_fed::registration_invitation::CODE_LEN],
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::registration_invitation::{Invitation, sealed};
         let now = SystemTime::now();
         let held = self
             .storage
@@ -373,8 +377,6 @@ impl FederationSite {
                 .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
                 .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))
         };
-        let mut code = [0_u8; CODE_LEN];
-        rand::fill(&mut code);
         let invitation = Invitation {
             organization: accepted.participant.organization,
             site: accepted.participant.site,
@@ -392,13 +394,16 @@ impl FederationSite {
     }
 
     /// Invite one visitor who came through `mount` to register with the
-    /// platform through `platform`: the address to send the visitor to.
+    /// platform through `platform`, under `code`: the address to send the
+    /// visitor to. The platform admits an invitation once by its site and
+    /// code, so the same code invites the same visitor again.
     pub async fn invite(
         &self,
         platform: &dyn InvitationTransport,
         mount: &Mount,
+        code: [u8; sid_fed::registration_invitation::CODE_LEN],
     ) -> Result<url::Url, FederationSiteError> {
-        let invitation = self.invitation(mount).await?;
+        let invitation = self.invitation(mount, code).await?;
         Ok(platform.admit(&invitation).await?)
     }
 

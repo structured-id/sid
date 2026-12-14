@@ -221,6 +221,21 @@ impl CeServices {
         maintenance.spawn_refresh(c.storage.clone(), MAINTENANCE_REFRESH);
         access = access.with_maintenance(maintenance);
 
+        // The installation's federation site, built here after a host has set
+        // the recipient side its composition verifies with. The enrollment
+        // API invites visitors to the platform through it.
+        let site = std::sync::Arc::new(sid::federation_site::FederationSite::new(
+            c.storage.clone(),
+            c.key_manager.clone(),
+            c.identities.clone(),
+            c.organization.id,
+        ));
+        c.enrollment_svc
+            .invite_through(crate::grpc::enrollment_service::PlatformInvitations {
+                site: site.clone(),
+                platform: crate::init::build_platform_invitations()?,
+            });
+
         // Services whose calls outlive a request (event streams) end them
         // when the server they run in stops.
         let (stopper, stopped) = sid_serve::stop_signal();
@@ -343,16 +358,9 @@ impl CeServices {
             .await
             .add(FederatedEntryServiceServer::new(federated_entry(c)?))
             .await
-            // Built here, after a host has set the recipient side its
-            // composition verifies with.
             .add(FederationSiteServiceServer::new(
                 crate::grpc::federation_site_service::FederationSiteServiceImpl::new(
-                    std::sync::Arc::new(sid::federation_site::FederationSite::new(
-                        c.storage.clone(),
-                        c.key_manager.clone(),
-                        c.identities.clone(),
-                        c.organization.id,
-                    )),
+                    site.clone(),
                     c.tokens.clone(),
                     c.revocation_cache.clone(),
                 ),

@@ -134,6 +134,9 @@ pub enum EnrollmentError {
     InvalidField { field: &'static str, reason: String },
     #[error("invite {0} not found")]
     InviteNotFound(InviteId),
+    /// The installation's federation site could not invite.
+    #[error(transparent)]
+    Site(#[from] crate::federation_site::FederationSiteError),
 }
 
 impl From<EnrollmentError> for Effect<EnrollmentError> {
@@ -210,6 +213,17 @@ impl Inviter {
             Self::Machine(id) => KeyedCommand::of::<M>(format!("machine:{id}"), context, req),
         }
     }
+}
+
+/// The code of the registration invitation the keyed command `command`
+/// makes: the same for every attempt of it, and no other command's. The code
+/// is no secret by itself: only the site's signature over it admits anyone.
+fn invitation_code(command: uuid::Uuid) -> [u8; sid_fed::registration_invitation::CODE_LEN] {
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"sid registration invitation code\0");
+    digest.update(command.as_bytes());
+    digest.finalize().into()
 }
 
 /// An invite expiry: a valid timestamp in the future, never replaced by
@@ -508,6 +522,44 @@ impl Enrollment {
                 info!("Created invite {}", invite.id);
                 Ok(response)
             })
+            .await
+            .map_err(CommandError::refusal)
+    }
+
+    /// Invite one visitor who came through the installation's entry
+    /// `req.mount` to register with the platform, for a machine inviter:
+    /// the installation's site signs the invitation and `platform` hands it
+    /// over. The invitation's code comes from the command itself, so a retry
+    /// under the same operation invites the same visitor, whom the platform
+    /// admits once, and answers the address it recorded.
+    pub async fn invite_to_register(
+        &self,
+        inviter: Inviter,
+        operation: OperationContext,
+        req: v1::InviteToRegisterRequest,
+        site: &crate::federation_site::FederationSite,
+        platform: Option<&dyn sid_plugin::registration_invitation::InvitationTransport>,
+    ) -> Result<v1::RegistrationInvitation, EnrollmentError> {
+        // Only an application's own server invites a visitor.
+        if !matches!(inviter, Inviter::Machine(_)) {
+            return Err(CallerError::Denied.into());
+        }
+        let mount = sid_fed::participant::Mount::parse(&req.mount)
+            .ok_or_else(|| invalid_field("mount", "an https address without query or fragment"))?;
+        let platform = platform.ok_or(crate::federation_site::FederationSiteError::NoPlatform)?;
+        let command = inviter.command::<keyed::InviteToRegister>(operation, &req);
+        let code = invitation_code(command.command_id());
+        command
+            .unchanged(
+                &*self.storage,
+                inviter.audit("invite.platform_registration", mount.to_string()),
+                || async {
+                    let address = site.invite(platform, &mount, code).await?;
+                    Ok(v1::RegistrationInvitation {
+                        continue_at: address.to_string(),
+                    })
+                },
+            )
             .await
             .map_err(CommandError::refusal)
     }

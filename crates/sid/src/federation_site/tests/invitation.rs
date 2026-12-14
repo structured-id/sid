@@ -35,16 +35,16 @@ fn read(jws: &[u8]) -> Invitation {
 
 // An enrolled site invites for one of its entries: the invitation names its
 // organization, site and entry, carries its certificate, is signed with its
-// key, is short-lived, and each one carries a fresh code. An entry the
+// key, is short-lived, and carries the code it was asked for. An entry the
 // certificate does not list, and a site not yet enrolled, invite nobody.
-// Bug prevented: an invitation for another site's entry, a code reused for
-// two visitors, or a long-lived invitation kept as a standing grant.
+// Bug prevented: an invitation for another site's entry, a code other than
+// the one asked for, or a long-lived invitation kept as a standing grant.
 #[tokio::test]
-async fn a_site_signs_a_fresh_invitation_for_its_entry() {
+async fn a_site_signs_an_invitation_for_its_entry() {
     let i = installed().await;
     let mount = Mount::parse(&i.mount).unwrap();
     assert!(matches!(
-        i.site.invitation(&mount).await,
+        i.site.invitation(&mount, [1; 32]).await,
         Err(FederationSiteError::NotEnrolled)
     ));
     let certificate = i
@@ -55,21 +55,87 @@ async fn a_site_signs_a_fresh_invitation_for_its_entry() {
         .await
         .unwrap();
 
-    let first = read(&i.site.invitation(&mount).await.unwrap());
-    let second = read(&i.site.invitation(&mount).await.unwrap());
+    let first = read(&i.site.invitation(&mount, [1; 32]).await.unwrap());
     assert_eq!(first.organization, i.organization.into_uuid());
     assert_eq!(first.site, site_id());
     assert_eq!(first.mount, mount);
     assert_eq!(first.certificate, certificate);
+    assert_eq!(first.code, [1; 32]);
     assert!(first.not_after - first.not_before <= MAX_WINDOW_SECS);
-    assert_ne!(first.code, second.code, "a fresh code each time");
 
     let elsewhere =
         Mount::parse("https://elsewhere.sid.example.com/i/0123456789abcdef0123456789abcdef")
             .unwrap();
     assert!(matches!(
-        i.site.invitation(&elsewhere).await,
+        i.site.invitation(&elsewhere, [1; 32]).await,
         Err(FederationSiteError::NotAnEntry(_))
+    ));
+}
+
+// The invite API invites through the site under its operation key: a retry
+// with the same key hands over the same code and answers the recorded
+// address without inviting anyone else; another key is another code. An
+// administrator does not invite: only an application's own server does.
+// Bug prevented: a lost reply making the application invite a second
+// visitor, or a browser session signing invitations.
+#[tokio::test]
+async fn a_retried_invitation_invites_the_same_visitor() {
+    use crate::enrollment::{Enrollment, EnrollmentError, Inviter};
+    use crate::test_support::operation;
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let platform = Platform {
+        admitted: Mutex::new(Vec::new()),
+        answer: || Ok(url::Url::parse("https://sid.example.com/register/continue?r=x").unwrap()),
+    };
+    let enrollment = Enrollment::new(i.storage.clone());
+    let machine = Inviter::Machine(sid_core::models::MachineUserId::generate());
+    let request = sid_proto::sid::v1::admin::InviteToRegisterRequest {
+        mount: i.mount.clone(),
+    };
+    let invite = |key: &'static str| {
+        let request = request.clone();
+        let enrollment = &enrollment;
+        let site = &i.site;
+        let platform = &platform;
+        let storage = i.storage.clone();
+        async move {
+            enrollment
+                .invite_to_register(
+                    machine,
+                    operation(storage.as_ref(), key).await,
+                    request,
+                    site,
+                    Some(platform),
+                )
+                .await
+        }
+    };
+
+    let first = invite("invite-1").await.unwrap();
+    let repeated = invite("invite-1").await.unwrap();
+    assert_eq!(first, repeated);
+    assert_eq!(platform.admitted.lock().unwrap().len(), 1, "invited once");
+    invite("invite-2").await.unwrap();
+    let handed = platform.admitted.lock().unwrap().clone();
+    assert_eq!(handed.len(), 2);
+    assert_ne!(read(&handed[0]).code, read(&handed[1]).code);
+
+    let admin = Inviter::administrator(&i.admin).unwrap();
+    assert!(matches!(
+        enrollment
+            .invite_to_register(
+                admin,
+                operation(i.storage.as_ref(), "invite-3").await,
+                request.clone(),
+                &i.site,
+                Some(&platform),
+            )
+            .await,
+        Err(EnrollmentError::Caller(_))
     ));
 }
 
@@ -91,7 +157,7 @@ async fn inviting_hands_the_invitation_to_the_platform() {
         admitted: Mutex::new(Vec::new()),
         answer: || Ok(url::Url::parse("https://sid.example.com/register/continue?r=x").unwrap()),
     };
-    let address = i.site.invite(&platform, &mount).await.unwrap();
+    let address = i.site.invite(&platform, &mount, [2; 32]).await.unwrap();
     assert_eq!(
         address.as_str(),
         "https://sid.example.com/register/continue?r=x"
@@ -104,14 +170,20 @@ async fn inviting_hands_the_invitation_to_the_platform() {
         admitted: Mutex::new(Vec::new()),
         answer: || Err(InvitationError::Unavailable("away".into())),
     };
-    assert!(i.site.invite(&away, &mount).await.unwrap_err().undecided());
+    assert!(
+        i.site
+            .invite(&away, &mount, [2; 32])
+            .await
+            .unwrap_err()
+            .undecided()
+    );
     let refused = Platform {
         admitted: Mutex::new(Vec::new()),
         answer: || Err(InvitationError::Refused("not permitted".into())),
     };
     assert!(
         !i.site
-            .invite(&refused, &mount)
+            .invite(&refused, &mount, [2; 32])
             .await
             .unwrap_err()
             .undecided()

@@ -34,6 +34,7 @@ pub(crate) fn refusal(e: EnrollmentError) -> Status {
         EnrollmentError::InviteNotFound(id) => {
             not_found(ErrorReason::InviteNotFound, "Invite", id.to_string())
         }
+        EnrollmentError::Site(e) => crate::grpc::federation_site_service::refusal(e),
     }
 }
 
@@ -61,6 +62,17 @@ pub struct EnrollmentServiceImpl {
     enrollment: Enrollment,
     /// Services admitted to the invite RPCs; none: administrators only.
     invite_services: Option<InviteServices>,
+    /// The installation's federation site and the platform it invites to,
+    /// set once when the server is assembled, after its host chose the
+    /// recipient side the site verifies with; unset: no visitor is invited.
+    platform_invitations: std::sync::OnceLock<PlatformInvitations>,
+}
+
+/// What invites a visitor to register with the platform: the installation's
+/// federation site and its build's platform, when it names one.
+pub struct PlatformInvitations {
+    pub site: Arc<sid::federation_site::FederationSite>,
+    pub platform: Option<Arc<dyn sid_plugin::registration_invitation::InvitationTransport>>,
 }
 
 impl EnrollmentServiceImpl {
@@ -75,6 +87,15 @@ impl EnrollmentServiceImpl {
             tokens,
             revocation,
             invite_services: None,
+            platform_invitations: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Invite visitors to the platform through `invitations`; set once, a
+    /// later call keeps the first.
+    pub fn invite_through(&self, invitations: PlatformInvitations) {
+        if self.platform_invitations.set(invitations).is_err() {
+            tracing::debug!("platform invitations were already set");
         }
     }
 
@@ -263,6 +284,31 @@ impl v1::enrollment_service_server::EnrollmentService for EnrollmentServiceImpl 
         let inviter = self.inviter(&request, INVITE_REVOKE).await?;
         self.enrollment
             .revoke_invite(inviter, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "invite_to_register"))]
+    async fn invite_to_register(
+        &self,
+        request: Request<v1::InviteToRegisterRequest>,
+    ) -> Result<Response<v1::RegistrationInvitation>, Status> {
+        let inviter = self.inviter(&request, INVITE_CREATE).await?;
+        let operation = context(&request)?;
+        let Some(invitations) = self.platform_invitations.get() else {
+            return Err(refusal(EnrollmentError::Site(
+                sid::federation_site::FederationSiteError::NoPlatform,
+            )));
+        };
+        self.enrollment
+            .invite_to_register(
+                inviter,
+                operation,
+                request.into_inner(),
+                &invitations.site,
+                invitations.platform.as_deref(),
+            )
             .await
             .map(Response::new)
             .map_err(refusal)
