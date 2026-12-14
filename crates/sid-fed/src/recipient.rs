@@ -1182,7 +1182,7 @@ impl<V: Verdict> Recipient<V> {
             .accept_participant(&admission.certificate, &admission.chain, policy, at)
             .await?;
         verify_site_signature(&envelope, &admission.certificate)
-            .map_err(RecipientError::Admission)?;
+            .map_err(|e| RecipientError::Admission(e.into()))?;
         admission
             .within(&participant.participant, at)
             .map_err(RecipientError::Admission)?;
