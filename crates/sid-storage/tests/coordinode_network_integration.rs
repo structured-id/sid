@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The storage conformance scenarios against SID's CoordiNode backend on a
-//! separately running CoordiNode server, each scenario in a namespace of its
-//! own, as the PostgreSQL contract gives each an installation of its own: a
-//! scenario about the installation as a whole (its enrollment policy, its
-//! maintenance level) needs a fresh store. The operator provisions the
-//! namespaces one at a time; SID opens its stores in them concurrently, as
-//! the scenarios run, the way installations on one server start.
+//! separately running CoordiNode server, each scenario alone in a store with
+//! no records, as the PostgreSQL contract gives each an installation of its
+//! own: a scenario about the installation as a whole (its enrollment policy,
+//! its maintenance level) needs a fresh store. SID's schema is the same for
+//! every installation, so the stores come from a pool of namespaces holding
+//! it ready: a scenario leases one for its whole process and empties its
+//! records first. Publishing the schema in a new namespace for every
+//! scenario costs over a hundred catalog commits each, which the server
+//! serializes. Opening stores in new namespaces, alone and together, is
+//! exercised by its own tests below.
 //!
 //! Run with: cargo nextest run -p sid-storage --features storage-coordinode-network --test coordinode_network_integration
 #![cfg(feature = "storage-coordinode-network")]
@@ -68,14 +72,70 @@ async fn provisioned() -> String {
     namespace
 }
 
-/// A fresh store for one scenario of the contract, in a namespace of its
-/// own the operator provisioned. The store opens (its schema published)
-/// outside the operator's turn, concurrently with the other scenarios':
-/// holding the turn across every opening queued all of a run's scenarios
-/// behind each other. An unreachable server or a refused schema fails the
-/// scenario.
+/// How many namespaces the pool holds: at least as many as a run's test
+/// processes run at once.
+const POOL: usize = 64;
+
+/// Lease a namespace of the pool for this test process: the first slot whose
+/// lock is free, its lock held until the process ends (each test runs in a
+/// process of its own). Every slot taken: wait for this process's own.
+async fn leased() -> String {
+    let slot = tokio::task::spawn_blocking(|| {
+        let lock = |slot: usize| {
+            let path = std::env::temp_dir().join(format!("sid-coordinode-pool-{slot}.lock"));
+            std::fs::File::create(path).expect("the pool's lock file")
+        };
+        for slot in 0..POOL {
+            let file = lock(slot);
+            if file.try_lock().is_ok() {
+                std::mem::forget(file);
+                return slot;
+            }
+        }
+        let slot = std::process::id() as usize % POOL;
+        let file = lock(slot);
+        file.lock().expect("the pool slot");
+        std::mem::forget(file);
+        slot
+    })
+    .await
+    .unwrap();
+    format!("sid_pool_{slot}")
+}
+
+/// A fresh store for one scenario of the contract: a namespace of the pool
+/// leased to this process, provisioned once by the operator, SID's schema
+/// published in it (only the first opening publishes; later ones find it in
+/// force), then every record left by an earlier scenario removed. An
+/// unreachable server or a refused schema fails the scenario.
 async fn setup() -> CoordinodeBackend {
-    let namespace = provisioned().await;
+    let namespace = leased().await;
+    {
+        let turn = operator_turn().await;
+        let mut client = coordinode_client::CoordinodeClient::builder(endpoint())
+            .namespace("default")
+            .build()
+            .await
+            .expect("the test CoordiNode server");
+        // Provisioned by an earlier scenario, or now.
+        if let Err(e) = client
+            .execute_cypher(&format!("CREATE NAMESPACE {namespace}"))
+            .await
+            && !matches!(e.reason(), Some(coordinode_client::Reason::NamespaceExists))
+        {
+            panic!("CREATE NAMESPACE {namespace}: {e}");
+        }
+        drop(turn);
+    }
+    let mut client = coordinode_client::CoordinodeClient::builder(endpoint())
+        .namespace(&namespace)
+        .build()
+        .await
+        .expect("the test CoordiNode server");
+    client
+        .execute_cypher("MATCH (n) DETACH DELETE n")
+        .await
+        .expect("an earlier scenario's records removed");
     CoordinodeBackend::connect(&endpoint(), &namespace)
         .await
         .expect("SID's storage on the test CoordiNode server")
