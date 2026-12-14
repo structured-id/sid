@@ -1962,6 +1962,20 @@ fn build_platform_admissions()
     )
 }
 
+/// The transport of the site's registration invitations to the platform
+/// this build was made for; none for a build made for no platform.
+pub(crate) fn build_platform_invitations()
+-> anyhow::Result<Option<Arc<dyn sid_plugin::registration_invitation::InvitationTransport>>> {
+    Ok(
+        sid_infra::platform_ca::registration_invitation::PlatformInvitations::of_build()
+            .context("the build's platform")?
+            .map(|platform| {
+                Arc::new(platform)
+                    as Arc<dyn sid_plugin::registration_invitation::InvitationTransport>
+            }),
+    )
+}
+
 /// The receivers `SID_EVENT_RECEIVERS` names (comma-separated; `none` for a
 /// deployment without any), each owed every fact: its own routing decides
 /// what it acts on. On the bundled bus (the single-binary installation, which

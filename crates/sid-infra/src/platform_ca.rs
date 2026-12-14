@@ -16,6 +16,7 @@ use sid_plugin::platform_ca::{PlatformCa, PlatformCaSet, PlatformCaSource, Platf
 use sid_proto::sid::v1::PlatformCas;
 
 pub mod discovery;
+pub mod registration_invitation;
 pub mod site_admission;
 
 /// The proto file the publication's message is defined in.

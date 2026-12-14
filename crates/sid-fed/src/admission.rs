@@ -367,17 +367,18 @@ impl Admission {
 }
 
 /// The site's ES256 signature over the statement of `envelope` verifies
-/// with the key of its participant `certificate` (DER).
+/// with the key of its participant `certificate` (DER). Shared by every
+/// statement a site signs with that key.
 pub fn verify_site_signature(
     envelope: &Envelope,
     certificate: &[u8],
-) -> Result<(), AdmissionError> {
+) -> Result<(), PresentationError> {
     let proof = envelope.required(ES256)?;
-    Ok(verify_es256(
+    verify_es256(
         certificate,
         &envelope.signing_input(proof),
         &proof.signature,
-    )?)
+    )
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ pub mod passport_path;
 pub mod presentation;
 pub mod purpose;
 pub mod recipient;
+pub mod registration_invitation;
 pub mod site_key;
 pub mod status;
 

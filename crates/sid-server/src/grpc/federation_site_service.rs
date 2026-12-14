@@ -39,6 +39,7 @@ pub fn refusal(e: FederationSiteError) -> Status {
         return match e {
             FederationSiteError::Store(e) => storage_failure(e),
             FederationSiteError::Contended => changed_concurrently(),
+            e @ FederationSiteError::Invitation(_) => dependency_unavailable("the platform", e),
             other => dependency_unavailable("the platform's certificate status", other),
         };
     }
@@ -55,6 +56,25 @@ pub fn refusal(e: FederationSiteError) -> Status {
             "mount",
             format!("{mount} is not an address this site is entered at"),
         ),
+        FederationSiteError::NoPlatform => ApiError::new(
+            ErrorReason::InvalidState,
+            "this installation names no platform to invite to",
+        )
+        .with_precondition(
+            "PLATFORM_NOT_CONFIGURED",
+            "FederationSite",
+            "the installation's build names no platform",
+        )
+        .into(),
+        // Only a refusal reaches here: an absent platform is undecided.
+        FederationSiteError::Invitation(refused) => {
+            tracing::warn!(error = %refused, "the platform refused a registration invitation");
+            ApiError::new(
+                ErrorReason::InsufficientPermissions,
+                "the platform refused the invitation",
+            )
+            .into()
+        }
         FederationSiteError::NotEnrolled => ApiError::new(
             ErrorReason::InvalidState,
             "this installation is not enrolled as a site",
