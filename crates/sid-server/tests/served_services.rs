@@ -63,13 +63,32 @@ fn free_port() -> u16 {
 /// Starts `binary` against the test stack (PostgreSQL 54399 in its own schema,
 /// Redis 63799, NATS 4399), ignoring any SID setting of the caller.
 fn start(binary: &str, data_dir: &std::path::Path, port: u16, env: &[(&str, &str)]) -> Server {
+    let schema = format!("served_{}", uuid::Uuid::now_v7().simple());
+    let storage = [
+        (
+            "SID_DATABASE_URL",
+            "postgres://sid:sid_dev@localhost:54399/sid",
+        ),
+        ("SID_STORAGE_POSTGRESQL_SCHEMA", schema.as_str()),
+    ];
+    start_on(binary, data_dir, port, &storage, env)
+}
+
+/// Starts `binary` on the store `storage` names, with the rest of the test
+/// stack (Redis 63799, NATS 4399), ignoring any SID setting of the caller.
+fn start_on(
+    binary: &str,
+    data_dir: &std::path::Path,
+    port: u16,
+    storage: &[(&str, &str)],
+    env: &[(&str, &str)],
+) -> Server {
     let mut cmd = Command::new(binary);
     for (key, _) in std::env::vars() {
         if key.starts_with("SID_") {
             cmd.env_remove(key);
         }
     }
-    let schema = format!("served_{}", uuid::Uuid::now_v7().simple());
     // The server is built with its web UI and does not start without both
     // applications' entry pages: this machine has no delivery's bundles, so
     // the server is given a directory holding the two pages.
@@ -81,20 +100,16 @@ fn start(binary: &str, data_dir: &std::path::Path, port: u16, env: &[(&str, &str
             .expect("an entry page");
     }
     cmd.env("SID_UI_DIR", &ui);
-    cmd.env(
-        "SID_DATABASE_URL",
-        "postgres://sid:sid_dev@localhost:54399/sid",
-    )
-    .env("SID_STORAGE_POSTGRESQL_SCHEMA", schema)
-    .env("SID_DATA_DIR", data_dir)
-    .env("SID_NATS_URL", "nats://localhost:4399")
-    // No notification service runs beside this server.
-    .env("SID_EVENT_RECEIVERS", "none")
-    .env("SID_REDIS_URL", "redis://localhost:63799")
-    .env("SID_IPINTEL_PROVIDERS", "none")
-    .env("SID_ISSUER", "https://sid.example.com")
-    .env("SID_GRPC_BIND", format!("127.0.0.1:{port}"))
-    .envs(env.iter().copied());
+    cmd.envs(storage.iter().copied())
+        .env("SID_DATA_DIR", data_dir)
+        .env("SID_NATS_URL", "nats://localhost:4399")
+        // No notification service runs beside this server.
+        .env("SID_EVENT_RECEIVERS", "none")
+        .env("SID_REDIS_URL", "redis://localhost:63799")
+        .env("SID_IPINTEL_PROVIDERS", "none")
+        .env("SID_ISSUER", "https://sid.example.com")
+        .env("SID_GRPC_BIND", format!("127.0.0.1:{port}"))
+        .envs(env.iter().copied());
     Server(cmd.spawn().expect("start the server"))
 }
 
@@ -178,6 +193,74 @@ async fn test_password_operations_are_reported_once_ready() {
     })
     .await;
     assert!(ready.is_ok(), "password operations never became ready");
+}
+
+/// A CE server cold-started with its records on a separately running
+/// CoordiNode server (`SID_STORAGE_BACKEND=coordinode`, the namespace the
+/// operator created), as an operator starts the `latest` image: it publishes
+/// SID's schema there, serves every CE service and answers an operation read
+/// from that store; a restart over the same namespace starts again and
+/// answers alike.
+/// Bug prevented: the server placement passing only the storage suite, while
+/// the binary's own start over it, or its restart, fails or serves nothing.
+#[tokio::test]
+async fn test_ce_server_cold_starts_on_a_coordinode_server() {
+    // The process's TLS provider, before the HTTP client is built.
+    sid_crypto::tls::aws_lc::provider()
+        .install_default()
+        .expect("no TLS provider is installed yet");
+    let endpoint =
+        std::env::var("SID_TEST_COORDINODE_URL").unwrap_or_else(|_| "http://localhost:7099".into());
+    // The operator creates the installation's namespace before the first
+    // start; the server never creates one.
+    let namespace = format!("sid_cold_{}", uuid::Uuid::now_v7().simple());
+    let mut operator = coordinode_client::CoordinodeClient::builder(endpoint.clone())
+        .namespace("default")
+        .build()
+        .await
+        .expect("the test CoordiNode server");
+    operator
+        .execute_cypher(format!("CREATE NAMESPACE {namespace}").as_str())
+        .await
+        .expect("the installation's namespace");
+    let storage = [
+        ("SID_STORAGE_BACKEND", "coordinode"),
+        ("SID_STORAGE_COORDINODE_ENDPOINT", endpoint.as_str()),
+        ("SID_STORAGE_COORDINODE_NAMESPACE", namespace.as_str()),
+    ];
+    let data_dir = tempfile::tempdir().expect("data directory");
+    for start in ["cold start", "restart"] {
+        let port = free_port();
+        let http = format!("127.0.0.1:{}", free_port());
+        let mut server = start_on(
+            env!("CARGO_BIN_EXE_sid"),
+            data_dir.path(),
+            port,
+            &storage,
+            &[("SID_BIND", http.as_str())],
+        );
+        let mut client = connect(&mut server, port).await;
+        let mut not_serving = Vec::new();
+        for &name in CE_SERVICES {
+            let s = status(&mut client, name).await;
+            if s != ServingStatus::Serving {
+                not_serving.push((name, s));
+            }
+        }
+        assert!(
+            not_serving.is_empty(),
+            "{start}: not served: {not_serving:?}"
+        );
+        // The issuer the installation provisioned in that store, read back
+        // through its discovery: the same on the restart.
+        let discovery = reqwest::get(format!("http://{http}/.well-known/openid-configuration"))
+            .await
+            .unwrap_or_else(|e| panic!("{start}: discovery: {e}"));
+        assert_eq!(discovery.status(), reqwest::StatusCode::OK, "{start}");
+        let discovery: serde_json::Value = discovery.json().await.expect("a discovery document");
+        assert_eq!(discovery["issuer"], "https://sid.example.com", "{start}");
+        drop(server);
+    }
 }
 
 /// On SIGTERM the server reports NOT_SERVING, so the load balancer stops

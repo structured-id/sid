@@ -142,13 +142,34 @@ impl CoordinodeBackend {
 
     async fn open(store: Store) -> SidResult<Self> {
         let backend = Self { store };
-        backend.blocking(schema::declare).await?;
-        backend.transaction(operation::init_state).await?;
-        backend.transaction(maintenance::init_state).await?;
-        backend.transaction(principal::init_email_policy).await?;
-        backend.transaction(project::init_system_project).await?;
-        backend.transaction(credential::init_cutoff).await?;
-        backend.transaction(enrollment::init_policies).await?;
+        backend
+            .blocking(schema::declare)
+            .await
+            .map_err(|e| at_stage("schema publication", e))?;
+        backend
+            .transaction(operation::init_state)
+            .await
+            .map_err(|e| at_stage("operation state", e))?;
+        backend
+            .transaction(maintenance::init_state)
+            .await
+            .map_err(|e| at_stage("maintenance level", e))?;
+        backend
+            .transaction(principal::init_email_policy)
+            .await
+            .map_err(|e| at_stage("email policy", e))?;
+        backend
+            .transaction(project::init_system_project)
+            .await
+            .map_err(|e| at_stage("system project", e))?;
+        backend
+            .transaction(credential::init_cutoff)
+            .await
+            .map_err(|e| at_stage("credential cutoff", e))?;
+        backend
+            .transaction(enrollment::init_policies)
+            .await
+            .map_err(|e| at_stage("enrollment policies", e))?;
         Ok(backend)
     }
 
@@ -287,11 +308,29 @@ pub(super) enum Decision<T> {
 }
 
 /// The statements of one open transaction.
+/// Why a run of a change was refused and runs again: the store's reason and
+/// where it came (a statement, the commit, the resolution of a lost commit
+/// answer). Kept for the report once the runs are exhausted; it names no
+/// query or value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Refused {
+    pub(super) class: &'static str,
+    pub(super) at: &'static str,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at {}", self.class, self.at)
+    }
+}
+
 pub(super) struct Statements<'a> {
     tx: Tx<'a>,
     /// Set when a statement was refused for a concurrent transaction: the
     /// whole transaction runs again rather than failing.
     contended: Cell<bool>,
+    /// Why, for the report once the runs are exhausted.
+    refused: Cell<Option<Refused>>,
     /// The turn of the audit chain whose head the transaction wrote, a node
     /// every change of that chain writes: its commit waits behind the commits
     /// already admitted instead of being refused at once, and after a
@@ -326,6 +365,7 @@ impl<'a> Statements<'a> {
         Ok(Self {
             tx,
             contended: Cell::new(false),
+            refused: Cell::new(None),
             turn: Cell::new(None),
         })
     }
@@ -341,12 +381,12 @@ impl<'a> Statements<'a> {
         })
     }
 
-    /// Commit what the transaction wrote: `true` once it landed, `false`
-    /// when it was refused for a concurrent transaction (a unique value
+    /// Commit what the transaction wrote: `Ok` once it landed, `Err` with
+    /// why when it was refused for a concurrent transaction (a unique value
     /// taken after the snapshot included) and applied nothing, so the change
     /// runs again. A commit of the chain's head waits its turn behind the
     /// commits already admitted.
-    fn commit(self, overlap_wait: Option<std::time::Duration>) -> SidResult<bool> {
+    fn commit(self, overlap_wait: Option<std::time::Duration>) -> SidResult<Result<(), Refused>> {
         let overlap_wait = overlap_wait.or(self.turn.get().is_some().then_some(SETTING_TURN_WAIT));
         match self.tx {
             #[cfg(feature = "storage-coordinode")]
@@ -356,7 +396,7 @@ impl<'a> Statements<'a> {
                     ..Default::default()
                 };
                 match db.commit_transaction_with(id, &options) {
-                    Ok(_) => Ok(true),
+                    Ok(_) => Ok(Ok(())),
                     // A statement already refuses a value its snapshot shows
                     // held, so a unique value refused at commit was taken by
                     // a commit after the snapshot. The commit applied
@@ -364,13 +404,19 @@ impl<'a> Statements<'a> {
                     Err(e)
                         if contention(&e) || matches!(e, DatabaseError::UniqueViolation { .. }) =>
                     {
-                        Ok(false)
+                        Ok(Err(Refused {
+                            class: embedded_class(&e),
+                            at: "commit",
+                        }))
                     }
                     Err(e) => Err(storage(e)),
                 }
             }
             #[cfg(feature = "storage-coordinode-network")]
-            Tx::Network(tx) => Ok(matches!(tx.commit(overlap_wait)?, network::Committed::Yes)),
+            Tx::Network(tx) => Ok(match tx.commit(overlap_wait)? {
+                network::Committed::Yes => Ok(()),
+                network::Committed::Again(refused) => Err(refused),
+            }),
         }
     }
 
@@ -432,7 +478,7 @@ impl Statements<'_> {
                     if contention(&e)
                         || (absent && matches!(e, DatabaseError::UniqueViolation { .. }))
                     {
-                        self.contended.set(true);
+                        self.again(embedded_class(&e), "statement");
                     }
                     storage(e)
                 }),
@@ -449,18 +495,26 @@ impl Statements<'_> {
     #[cfg(feature = "storage-coordinode-network")]
     fn refused(&self, refusal: network::Refusal, absent: bool) -> SidError {
         match refusal {
-            network::Refusal::Contended => {
-                self.contended.set(true);
-                SidError::Storage("CoordiNode: refused for a concurrent transaction".into())
+            network::Refusal::Contended(class) => {
+                self.again(class, "statement");
+                SidError::Storage(format!(
+                    "CoordiNode: refused for a concurrent transaction ({class})"
+                ))
             }
             network::Refusal::Unique { index } => {
                 if absent {
-                    self.contended.set(true);
+                    self.again("DuplicateKey", "statement");
                 }
                 SidError::Conflict(format!("{index} already exists"))
             }
             network::Refusal::Failed(e) => e,
         }
+    }
+
+    /// Mark the transaction to run again, for `class` refused at `at`.
+    fn again(&self, class: &'static str, at: &'static str) {
+        self.contended.set(true);
+        self.refused.set(Some(Refused { class, at }));
     }
 
     /// Commit only while the node `node` (its `id(n)`) stays as it is now:
@@ -485,7 +539,7 @@ impl Statements<'_> {
                 // decision read: holding it would commit that decision over
                 // the newer node.
                 if version > *snapshot_floor {
-                    self.contended.set(true);
+                    self.again("RevisionMismatch", "hold");
                     return Err(SidError::Storage(
                         "a held node changed since the transaction began".into(),
                     ));
@@ -574,6 +628,7 @@ impl<'a> HostTransaction<'a> {
                     snapshot_floor,
                 },
                 contended: Cell::new(false),
+                refused: Cell::new(None),
                 turn: Cell::new(None),
             },
         })
@@ -612,8 +667,8 @@ impl<'a> HostTransaction<'a> {
         // runs its claim again; it takes no chain turn here. Any other
         // failure of the commit itself leaves its outcome unestablished.
         match self.statements.commit(None) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(HostWriteError::Contended),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(HostWriteError::Contended),
             Err(e) => Err(HostWriteError::Unknown(e)),
         }
     }
@@ -659,6 +714,8 @@ where
     // ends; and the chain the last conflicted run wrote, if any.
     let mut queued: Option<parking_lot::MutexGuard<'static, ()>> = None;
     let mut conflicted_turn: Option<usize> = None;
+    // Why the last run was refused, for the report once the runs end.
+    let mut last: Option<Refused> = None;
     for attempt in 0u32.. {
         if attempt > 0 {
             // A run that conflicted on its chain's head waits for the chain's
@@ -682,6 +739,7 @@ where
             Ok(decided) => decided,
             Err(e) => {
                 let contended = statements.contended.get();
+                let refused = statements.refused.get();
                 let turn = statements.turn.get();
                 // A failed statement already ended the transaction on the
                 // store: its rollback has nothing left to apply.
@@ -690,6 +748,7 @@ where
                 }
                 if contended {
                     conflicted_turn = turn;
+                    last = refused;
                     continue;
                 }
                 return Err(e);
@@ -702,20 +761,46 @@ where
             }
             Decision::Commit(answer) => {
                 let turn = statements.turn.get();
-                if statements.commit(overlap_wait)? {
-                    return Ok(answer);
+                match statements.commit(overlap_wait)? {
+                    Ok(()) => return Ok(answer),
+                    Err(refused) => last = Some(refused),
                 }
                 conflicted_turn = turn;
             }
         }
     }
-    Err(SidError::Storage(format!(
-        "CoordiNode transaction kept conflicting for {CONFLICT_WAIT:?}"
-    )))
+    Err(SidError::Storage(match last {
+        Some(refused) => format!(
+            "CoordiNode transaction kept conflicting for {CONFLICT_WAIT:?}; last refused: {refused}"
+        ),
+        None => format!("CoordiNode transaction kept conflicting for {CONFLICT_WAIT:?}"),
+    }))
 }
 
 /// A refusal caused by a concurrent transaction, which nothing applied and
 /// a run again resolves on what that transaction left.
+/// `e` naming the step of opening SID's storage it stopped at; its kind is
+/// kept.
+fn at_stage(stage: &str, e: SidError) -> SidError {
+    match e {
+        SidError::Storage(text) => SidError::Storage(format!("opening at {stage}: {text}")),
+        SidError::Unavailable(text) => SidError::Unavailable(format!("opening at {stage}: {text}")),
+        other => other,
+    }
+}
+
+/// The reason of an embedded refusal a run again answers, by its name.
+#[cfg(feature = "storage-coordinode")]
+fn embedded_class(e: &DatabaseError) -> &'static str {
+    match e {
+        DatabaseError::TransactionConflict { .. } => "TransactionConflict",
+        DatabaseError::RevisionMismatch { .. } => "RevisionMismatch",
+        DatabaseError::InvariantRefused { .. } => "InvariantRefused",
+        DatabaseError::UniqueViolation { .. } => "DuplicateKey",
+        _ => "Other",
+    }
+}
+
 #[cfg(feature = "storage-coordinode")]
 fn contention(e: &DatabaseError) -> bool {
     matches!(

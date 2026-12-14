@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The storage conformance scenarios against SID's CoordiNode backend on a
-//! separately running CoordiNode server, each scenario in a namespace of its
-//! own there, as the embedded placement gives each a database of its own.
+//! separately running CoordiNode server. The scenarios of one run share one
+//! namespace the operator provisioned and SID's schema published there once,
+//! as the PostgreSQL suite shares one prepared database: each works on
+//! records it created under unique keys. Concurrent openings are exercised
+//! by their own tests, in namespaces of their own.
 //!
 //! Run with: cargo nextest run -p sid-storage --features storage-coordinode-network --test coordinode_network_integration
 #![cfg(feature = "storage-coordinode-network")]
@@ -22,14 +25,25 @@ fn endpoint() -> String {
 /// prepares them, and SID's own work in them stays concurrent. A conflict
 /// still fails the scenario; nothing is retried or reused.
 async fn catalog(statement: String) {
-    let turn = tokio::task::spawn_blocking(|| {
+    let turn = operator_turn().await;
+    run_catalog(&statement).await;
+    drop(turn);
+}
+
+/// The operator's turn across the test processes of a run.
+async fn operator_turn() -> std::fs::File {
+    tokio::task::spawn_blocking(|| {
         let path = std::env::temp_dir().join("sid-coordinode-operator.lock");
         let file = std::fs::File::create(path).expect("the operator's lock file");
         file.lock().expect("the operator's turn");
         file
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// Run `statement` in the operator's session, within a turn already held.
+async fn run_catalog(statement: &str) {
     // A catalog statement runs in any session; a fresh server holds the
     // `default` namespace, the one the operator's session works in.
     let mut client = coordinode_client::CoordinodeClient::builder(endpoint())
@@ -38,10 +52,41 @@ async fn catalog(statement: String) {
         .await
         .expect("the test CoordiNode server");
     client
-        .execute_cypher(statement.as_str())
+        .execute_cypher(statement)
         .await
         .unwrap_or_else(|e| panic!("{statement}: {e}"));
+}
+
+/// The namespace the scenarios of this run share: provisioned and holding
+/// SID's schema before any scenario works in it. The first scenario of the
+/// run prepares it in the operator's turn and records it; the others find
+/// it recorded. Every opening of the shared store takes the same turn, so
+/// its schema is published by one opening at a time and the scenarios' own
+/// work stays concurrent.
+async fn shared() -> CoordinodeBackend {
+    let run = std::env::var("NEXTEST_RUN_ID")
+        .unwrap_or_else(|_| format!("process-{}", std::process::id()))
+        .replace('-', "");
+    let record = std::env::temp_dir().join(format!("sid-coordinode-run-{run}"));
+    let turn = operator_turn().await;
+    let namespace = match tokio::fs::read_to_string(&record).await {
+        Ok(namespace) => namespace,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let namespace = format!("sid_run_{run}");
+            run_catalog(&format!("CREATE NAMESPACE {namespace}")).await;
+            namespace
+        }
+        Err(e) => panic!("the run's namespace record: {e}"),
+    };
+    let backend = CoordinodeBackend::connect(&endpoint(), &namespace)
+        .await
+        .expect("SID's storage in the run's namespace");
+    // Recorded only once SID's schema stands in it.
+    tokio::fs::write(&record, &namespace)
+        .await
+        .expect("the run's namespace record");
     drop(turn);
+    backend
 }
 
 /// A namespace no other scenario or run uses, provisioned on the server
@@ -54,13 +99,10 @@ async fn provisioned() -> String {
     namespace
 }
 
-/// A fresh store for one scenario of the contract, in a namespace of its
-/// own. An unreachable server or a refused schema fails the scenario.
+/// The store one scenario of the contract works in: the run's shared one.
+/// An unreachable server or a refused schema fails the scenario.
 async fn setup() -> CoordinodeBackend {
-    let namespace = provisioned().await;
-    CoordinodeBackend::connect(&endpoint(), &namespace)
-        .await
-        .expect("SID's storage on the test CoordiNode server")
+    shared().await
 }
 
 /// Report the scenario's outcome once its store is dropped.

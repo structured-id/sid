@@ -262,8 +262,8 @@ pub(crate) struct OpenTransaction<'a> {
 /// How a statement or a commit was refused.
 pub(crate) enum Refusal {
     /// For a concurrent transaction: nothing applied, and the whole
-    /// transaction runs again.
-    Contended,
+    /// transaction runs again. Names the server's reason.
+    Contended(&'static str),
     /// A unique value already held; `index` names its constraint.
     Unique { index: String },
     /// Anything else.
@@ -273,12 +273,10 @@ pub(crate) enum Refusal {
 /// What a commit established.
 pub(crate) enum Committed {
     Yes,
-    /// Refused for a concurrent transaction, or proven never applied: the
-    /// change runs again.
-    Contended,
-    /// A unique value taken by a commit after the transaction began: as
-    /// [`Committed::Contended`].
-    Unique,
+    /// Refused for a concurrent transaction, a unique value taken by a commit
+    /// after the transaction began, or proven never applied: the change runs
+    /// again. Names why, for a report once retries are exhausted.
+    Again(super::Refused),
 }
 
 impl OpenTransaction<'_> {
@@ -403,8 +401,14 @@ fn decide(
     // covers both forms of a refusal.
     if !e.outcome_unknown() {
         return Resolution::Settled(match refusal(e) {
-            Refusal::Contended => Ok(Committed::Contended),
-            Refusal::Unique { .. } => Ok(Committed::Unique),
+            Refusal::Contended(class) => Ok(Committed::Again(super::Refused {
+                class,
+                at: "commit",
+            })),
+            Refusal::Unique { .. } => Ok(Committed::Again(super::Refused {
+                class: "DuplicateKey",
+                at: "commit",
+            })),
             Refusal::Failed(e) => Err(e),
         });
     }
@@ -416,7 +420,10 @@ fn decide(
                 return Resolution::Settled(match outcome {
                     OperationOutcome::Committed { .. } => Ok(Committed::Yes),
                     // Excluded: it never applies, and the change runs again.
-                    OperationOutcome::Aborted => Ok(Committed::Contended),
+                    OperationOutcome::Aborted => Ok(Committed::Again(super::Refused {
+                        class: "Aborted",
+                        at: "resolution",
+                    })),
                     outcome => Err(SidError::Storage(format!(
                         "CoordiNode operation {operation} resolved as {outcome:?}"
                     ))),
@@ -485,9 +492,9 @@ fn retry_catalog<T>(
 /// The refusal `e` is, as the change's retry loop reads it.
 fn refusal(e: ClientError) -> Refusal {
     match e.reason() {
-        Some(Reason::TransactionConflict | Reason::RevisionMismatch | Reason::InvariantRefused) => {
-            Refusal::Contended
-        }
+        Some(Reason::TransactionConflict) => Refusal::Contended("TransactionConflict"),
+        Some(Reason::RevisionMismatch) => Refusal::Contended("RevisionMismatch"),
+        Some(Reason::InvariantRefused) => Refusal::Contended("InvariantRefused"),
         Some(Reason::DuplicateKey) => Refusal::Unique {
             index: e
                 .server()

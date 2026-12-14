@@ -1047,24 +1047,6 @@ checksum = "396de984970346b0d9e93d1415082923c679e5ae5c3ee3dcbd104f5610af126b"
 
 [[package]]
 name = "coordinode-client"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5729671baee6707f6a4c0fa635cb584a2093f434fecd698c08149de79c757e64"
-dependencies = [
- "parking_lot 0.13.0",
- "prost",
- "prost-types",
- "rand 0.10.5",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-types",
-]
-
-[[package]]
-name = "coordinode-client"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fc2e1a42b14a8e3dae1ca641f0a6aaae8e2ef5b979c9b86c682856465102ce0"
@@ -6648,7 +6630,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "coordinode-client 0.13.0",
+ "coordinode-client",
  "dashmap",
  "ff",
  "futures",
@@ -6722,7 +6704,7 @@ name = "sid-storage"
 version = "0.2.89"
 dependencies = [
  "async-trait",
- "coordinode-client 0.14.0",
+ "coordinode-client",
  "coordinode-core",
  "coordinode-embed",
  "futures",

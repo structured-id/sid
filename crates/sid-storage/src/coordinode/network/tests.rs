@@ -76,7 +76,13 @@ fn a_lost_answer_resolved_aborted_runs_again() {
         || Ok(OperationOutcome::Aborted),
         WAIT,
     );
-    assert!(matches!(settled(decided), Ok(Committed::Contended)));
+    assert!(matches!(
+        settled(decided),
+        Ok(Committed::Again(crate::coordinode::Refused {
+            class: "Aborted",
+            at: "resolution"
+        }))
+    ));
 }
 
 /// A lost answer whose first resolution fails is resolved again by the
@@ -150,7 +156,14 @@ fn a_conflict_runs_again_unresolved() {
         || panic!("a conflict is not resolved"),
         WAIT,
     );
-    assert!(matches!(settled(decided), Ok(Committed::Contended)));
+    // Its reason and where it came are kept for the report once the runs end.
+    assert!(matches!(
+        settled(decided),
+        Ok(Committed::Again(crate::coordinode::Refused {
+            class: "TransactionConflict",
+            at: "commit"
+        }))
+    ));
 }
 
 /// A catalog statement refused for a concurrent catalog change runs again
