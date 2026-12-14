@@ -47,8 +47,10 @@ services:
     container_name: sid-test-coordinode
     ports:
       - "7099:7080"
+    # The image runs as a non-root user; a world-writable tmpfs lets it write
+    # its data. Podman refuses uid=/gid= tmpfs options, mode= both accept.
     tmpfs:
-      - /data:uid=65532,gid=65532
+      - /data:mode=1777
 
   nats-test:
     image: nats:2.15-alpine
