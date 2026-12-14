@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.89](https://github.com/structured-id/sid/compare/v0.2.88...v0.2.89) - 2026-12-14
+
+### Added
+
+- *(storage)* record the holder of the maintenance revision ([#1104](https://github.com/structured-id/sid/pull/1104))
+
+### Other
+
+- update Cargo.lock dependencies
+- *(deps)* move the CoordiNode crates to 0.14 ([#1107](https://github.com/structured-id/sid/pull/1107))
+
 ## [0.2.88](https://github.com/structured-id/sid/compare/v0.2.87...v0.2.88) - 2026-12-12
 
 ### Added
