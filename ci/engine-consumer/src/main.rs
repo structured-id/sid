@@ -471,7 +471,11 @@ impl Served {
                 storage.clone(),
                 installation.key_manager.clone(),
             ),
-            projects: Projects::new(storage.clone(), installation.issuer.clone()),
+            projects: Projects::new(
+                storage.clone(),
+                installation.issuer.clone(),
+                installation.issuers.clone(),
+            ),
             machines: Machines::new(
                 storage.clone(),
                 installation.revocation_cache.clone(),
