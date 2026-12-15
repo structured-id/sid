@@ -149,6 +149,47 @@ async fn metadata_is_the_issuers_own() {
     assert!(metadata.authorization_response_iss_parameter_supported);
 }
 
+/// An installation provisioned by a host whose selection generates no RSA
+/// key holds an EdDSA issuer key only: its issuer publishes no ordinary OIDC
+/// discovery (OIDC Discovery 1.0 §3 requires RS256 listed, and listing it
+/// would promise an ID token it cannot sign), refused as a feature not
+/// configured, while its key set still serves the key it holds. Bug
+/// prevented: discovery advertising RS256 that issuance then refuses.
+#[tokio::test]
+async fn an_issuer_signing_no_rs256_publishes_no_discovery() {
+    use sid_plugin::storage::StorageBackend;
+    use tonic_types::StatusExt;
+    let storage = MockStorage::new();
+    sid_authn::issuer::ensure_local_issuer(
+        &storage as &dyn StorageBackend,
+        common::rustcrypto_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        common::test_org(),
+    )
+    .await
+    .expect("the issuer, provisioned with an EdDSA key only");
+    let svc = TestServices::new(storage);
+    let provider = provider_of(&svc);
+
+    let refused = provider
+        .get_provider_metadata(handle(&svc))
+        .await
+        .expect_err("no discovery without RS256");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    let info = refused.get_error_details().error_info().unwrap().clone();
+    assert_eq!(info.reason, "FEATURE_NOT_CONFIGURED");
+    assert_eq!(info.metadata.get("feature").unwrap(), "oidc_discovery");
+
+    let jwks: JsonWebKeySet = provider.get_jwks(handle(&svc)).await.unwrap().into_inner();
+    assert_eq!(
+        jwks.keys
+            .iter()
+            .map(|key| key.alg.as_str())
+            .collect::<Vec<_>>(),
+        ["EdDSA"]
+    );
+}
+
 /// The key set holds this issuer's keys: its Ed25519 key as an OKP JWK and
 /// its RSA key as an RSA JWK (RFC 7518 §6.3.1), each as the signer publishes
 /// it, and HTTP caches are told how long to keep it.
@@ -1692,6 +1733,20 @@ async fn registration_endpoints() -> (TestServices, String) {
 
 /// [`registration_endpoints`], the token registering at most `max_clients`.
 async fn registration_endpoints_limited(max_clients: u32) -> (TestServices, String) {
+    registration_endpoints_over(registration_store(max_clients)).await
+}
+
+/// The registration endpoints of the services over `storage`.
+async fn registration_endpoints_over(storage: MockStorage) -> (TestServices, String) {
+    let svc = TestServices::new(storage);
+    let base = over_http(provider_of(&svc)).await;
+    let endpoints = format!("{base}/i/{}/oauth2", svc.issuer.handle);
+    (svc, endpoints)
+}
+
+/// A store holding the system project and an initial access token
+/// registering at most `max_clients`.
+fn registration_store(max_clients: u32) -> MockStorage {
     use sha2::{Digest, Sha256};
     let iat = sid_core::models::InitialAccessToken {
         id: sid_core::models::InitialAccessTokenId::generate(),
@@ -1707,14 +1762,53 @@ async fn registration_endpoints_limited(max_clients: u32) -> (TestServices, Stri
         created_by: sid_core::models::ProfileId::generate(),
         revoked: false,
     };
-    let svc = TestServices::new(
-        MockStorage::new()
-            .with_system_project()
-            .with_initial_access_token(iat),
+    MockStorage::new()
+        .with_system_project()
+        .with_initial_access_token(iat)
+}
+
+/// On an installation whose issuer signs EdDSA only (provisioned by a host
+/// that generates no RSA key), a registration naming no ID token algorithm
+/// asks for RS256 (OIDC Dynamic Client Registration 1.0 §2 default) and is
+/// refused as invalid_client_metadata, never silently given EdDSA; one that
+/// names EdDSA registers. Bug prevented: a client promised RS256 ID tokens
+/// the issuer can never sign.
+#[tokio::test]
+async fn registration_agrees_only_an_algorithm_the_issuer_signs() {
+    use sid_plugin::storage::StorageBackend;
+    let storage = registration_store(10);
+    sid_authn::issuer::ensure_local_issuer(
+        &storage as &dyn StorageBackend,
+        common::rustcrypto_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        common::test_org(),
+    )
+    .await
+    .expect("the issuer, provisioned with an EdDSA key only");
+    let (_svc, endpoints) = registration_endpoints_over(storage).await;
+    let register = |body| {
+        let url = format!("{endpoints}/register");
+        async move { json_request(reqwest::Method::POST, &url, Some(body), Some(IAT)).await }
+    };
+
+    let body = assert_oauth_error(register(metadata()).await, 400, "invalid_client_metadata").await;
+    assert!(
+        body["error_description"]
+            .as_str()
+            .is_some_and(|d| d.contains("RS256")),
+        "{body}"
     );
-    let base = over_http(provider_of(&svc)).await;
-    let endpoints = format!("{base}/i/{}/oauth2", svc.issuer.handle);
-    (svc, endpoints)
+
+    let mut eddsa = metadata();
+    eddsa["id_token_signed_response_alg"] = json!("EdDSA");
+    let created = register(eddsa).await;
+    assert_eq!(created.status(), 201);
+    let body: Value = created.json().await.unwrap();
+    assert_eq!(
+        body["id_token_signed_response_alg"],
+        json!("EdDSA"),
+        "{body}"
+    );
 }
 
 /// Send `body` as JSON with `method` to `url`, with `token` as a bearer.

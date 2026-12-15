@@ -892,11 +892,24 @@ pub fn test_web_settings(
 /// A key manager over the server's own selection, aws-lc, which also
 /// generates the issuers' RSA keys.
 pub fn test_key_manager() -> Arc<dyn sid_keys::KeyManager> {
+    key_manager_over(Arc::new(sid_crypto::AwsLcPrimitives::new()))
+}
+
+/// The same keys over the RustCrypto selection, which generates no RSA key:
+/// a host whose issuers sign EdDSA only.
+#[allow(dead_code)]
+pub fn rustcrypto_key_manager() -> Arc<dyn sid_keys::KeyManager> {
+    key_manager_over(Arc::new(sid_crypto::RustCryptoPrimitives::new()))
+}
+
+fn key_manager_over(
+    crypto: Arc<dyn sid_crypto::CryptoPrimitives>,
+) -> Arc<dyn sid_keys::KeyManager> {
     Arc::new(
         sid_keys::SoftwareKeyManager::new(
             secrecy::SecretBox::new(Box::new([0x5Au8; 32])),
             vec![sid_keys::KeyVersionParams::new(1, vec![0x01; 32], "key-v1")],
-            Arc::new(sid_crypto::AwsLcPrimitives::new()),
+            crypto,
         )
         .expect("test key manager"),
     )
