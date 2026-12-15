@@ -162,6 +162,18 @@ async fn sign_in_finish(
         .map(|r| r.into_inner())
 }
 
+/// The ErrorInfo reason of a refusal; an answer that is not a refusal fails.
+fn refused<T: std::fmt::Debug>(answer: Result<T, tonic::Status>, what: &str) -> String {
+    let status = answer.expect_err(what);
+    common::error_reason(&status).unwrap_or_else(|| panic!("{what}: no reason in {status:?}"))
+}
+
+/// The answer to a repeat of a spent ceremony: the client starts again.
+const CEREMONY_SPENT: &str = "INVALID_STATE";
+/// The answer to an assertion that does not verify against the current
+/// record: a revoked key, a counter not above the recorded one.
+const NOT_VERIFIED: &str = "AUTHENTICATION_FAILED";
+
 /// A registration started on A finishes on B after A is gone; its repeat on
 /// a restarted replica finds the challenge spent and registers nothing.
 async fn a_registration_outlives_its_replica(db: &Database) {
@@ -202,16 +214,16 @@ async fn a_registration_outlives_its_replica(db: &Database) {
             },
             &token,
         ))
-        .await
-        .expect_err("the challenge is spent");
-    assert_ne!(repeat.code(), tonic::Code::Ok);
+        .await;
+    assert_eq!(refused(repeat, "the challenge is spent"), CEREMONY_SPENT);
     assert_eq!(passkeys(&c, &profile).await.len(), 1, "registered once");
 }
 
 /// A sign-in started on A finishes on B after A is gone, with the record as
 /// the registration stored it on another connection; the repeat on a
-/// restarted replica creates no session; the advanced record read again
-/// after the restart signs in once more.
+/// restarted replica creates no session. After the restart the record holds
+/// the counter that sign-in signed: a fresh ceremony signed with the same
+/// counter is refused, one with a greater counter signs in.
 async fn a_sign_in_outlives_its_replica(db: &Database) {
     let email = format!("in{}@sid.example.com", uuid::Uuid::now_v7().simple());
     let mut key = SoftAuthenticator::new(ORIGIN, RP);
@@ -228,6 +240,7 @@ async fn a_sign_in_outlives_its_replica(db: &Database) {
     let before = a.storage.list_sessions(&profile.id).await.unwrap().len();
     let options = sign_in_start(&a, &email).await;
     drop(a);
+    key.behavior.counter = Some(5);
     let assertion = key.assert(&options);
     let b = replica(db).await;
     sign_in_finish(&b, &email, assertion.clone())
@@ -236,27 +249,34 @@ async fn a_sign_in_outlives_its_replica(db: &Database) {
     drop(b);
 
     let c = replica(db).await;
-    sign_in_finish(&c, &email, assertion)
-        .await
-        .expect_err("the challenge is spent");
+    assert_eq!(
+        refused(
+            sign_in_finish(&c, &email, assertion).await,
+            "the challenge is spent"
+        ),
+        CEREMONY_SPENT
+    );
     assert_eq!(
         c.storage.list_sessions(&profile.id).await.unwrap().len(),
         before + 1,
         "one session for one assertion"
     );
-    let advanced = passkeys(&c, &profile).await;
-    assert_ne!(
-        advanced[0].data.expose(),
-        registered[0].data.expose(),
-        "the sign-in recorded its counter"
-    );
     drop(c);
 
     let d = replica(db).await;
     let options = sign_in_start(&d, &email).await;
+    assert_eq!(
+        refused(
+            sign_in_finish(&d, &email, key.assert(&options)).await,
+            "the recorded counter, signed again"
+        ),
+        NOT_VERIFIED
+    );
+    key.behavior.counter = Some(6);
+    let options = sign_in_start(&d, &email).await;
     sign_in_finish(&d, &email, key.assert(&options))
         .await
-        .expect("the advanced record signs in after a restart");
+        .expect("a counter above the recorded one signs in after a restart");
 }
 
 /// A passkey revoked on one replica signs in on no other, even for a
@@ -287,9 +307,13 @@ async fn a_revocation_holds_on_every_replica(db: &Database) {
         .await
         .expect("the first passkey is revoked; the second remains");
 
-    sign_in_finish(&a, &email, first.assert(&started))
-        .await
-        .expect_err("a ceremony started before the revocation");
+    assert_eq!(
+        refused(
+            sign_in_finish(&a, &email, first.assert(&started)).await,
+            "a ceremony started before the revocation"
+        ),
+        NOT_VERIFIED
+    );
     let c = replica(db).await;
     let options = sign_in_start(&c, &email).await;
     let offered: serde_json::Value = serde_json::from_slice(&options).unwrap();
@@ -310,8 +334,10 @@ async fn a_revocation_holds_on_every_replica(db: &Database) {
         .expect("the passkey that remains signs in");
 }
 
-/// Two assertions of one key, each for its own ceremony, finish at once on
-/// two replicas: only one is recorded and signs in.
+/// Two assertions of one key with the same counter, each for its own
+/// ceremony, finish at once on two replicas. In whichever order they read
+/// and write the record, only one is recorded and signs in: the second
+/// either loses the record update or finds the counter already recorded.
 async fn racing_assertions_record_one(db: &Database) {
     let email = format!("race{}@sid.example.com", uuid::Uuid::now_v7().simple());
     let mut key = SoftAuthenticator::new(ORIGIN, RP);
@@ -324,15 +350,20 @@ async fn racing_assertions_record_one(db: &Database) {
         sign_in_start(&a, &email).await,
         sign_in_start(&b, &email).await,
     );
+    key.behavior.counter = Some(7);
     let (one, two) = (key.assert(&one), key.assert(&two));
     let (x, y) = tokio::join!(
         sign_in_finish(&a, &email, one),
         sign_in_finish(&b, &email, two)
     );
+    let loser = match (x, y) {
+        (Ok(_), Err(lost)) | (Err(lost), Ok(_)) => lost,
+        both => panic!("exactly one of two racing assertions signs in: {both:?}"),
+    };
     assert_eq!(
-        usize::from(x.is_ok()) + usize::from(y.is_ok()),
-        1,
-        "one of two racing assertions: {x:?} {y:?}"
+        common::error_reason(&loser).as_deref(),
+        Some(NOT_VERIFIED),
+        "the losing assertion: {loser:?}"
     );
     assert_eq!(
         a.storage.list_sessions(&profile.id).await.unwrap().len(),
