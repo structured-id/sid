@@ -139,7 +139,8 @@ async function freshSignIn(stand: SsoStand, at: Endpoints): Promise<void> {
  * a passkey, so its next authorization needs more than that password. The
  * sign-in page offers the passkey, and the same request completes without
  * the password; the session from before the step-up still cannot complete a
- * request on its own.
+ * request on its own. Then, with no session left, the account's login typed
+ * on the sign-in page and its passkey complete a request.
  */
 async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
   const context = await stand.browser.newContext();
@@ -157,7 +158,8 @@ async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
       automaticPresenceSimulation: true,
     },
   });
-  await stand.register(page, stand.account("step-up"));
+  const who = stand.account("step-up");
+  await stand.register(page, who);
 
   // The application allowed once, with the password session.
   const first = request(stand, at);
@@ -223,6 +225,22 @@ async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
     false,
   );
   await stale.close();
+
+  // No session: the login named on the sign-in page, then its passkey.
+  await context.clearCookies();
+  const named = request(stand, at);
+  await page.goto(named.url, { waitUntil: "networkidle" });
+  await page.waitForURL((url) => url.pathname === "/account/login", { timeout: 60_000 });
+  const signedIn = page.waitForURL(
+    (address) => address.href.startsWith(`${stand.app}/callback`),
+    { timeout: 120_000 },
+  );
+  await page.getByLabel("Login").fill(who.login);
+  await page.locator('[data-test="passkey"]').click();
+  await signedIn;
+  const byName = new URL(page.url());
+  stand.expect("the named passkey sign-in completes the request", byName.searchParams.has("code"), true);
+  stand.expect("the named sign-in's state", byName.searchParams.get("state"), named.state);
   await context.close();
 }
 
