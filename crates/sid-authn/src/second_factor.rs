@@ -660,6 +660,11 @@ pub async fn offered_factors<O: Copy + Send + Sync>(
     now: jiff::Timestamp,
 ) -> Result<Vec<StepUpMethod>, FactorError> {
     let mut factors = Vec::new();
+    // An authentication that meets the requirements needs no further
+    // factor: only an owed enrollment is left, the one next step.
+    if requirements.authentication_met(first, now) {
+        return Ok(factors);
+    }
     if requirements.met_with(first, AuthLevel::Standard, TOTP_AMR, now)
         && credentials
             .get_credentials_by_profile(owner, Some(CredentialType::Totp))
@@ -687,7 +692,10 @@ pub async fn offered_factors<O: Copy + Send + Sync>(
 
 /// The factors `owner` may enroll first to complete `first` under
 /// `requirements`: none on an account with established protection, whose
-/// lost factor goes through recovery.
+/// lost factor goes through recovery. When `first` meets the
+/// authentication and the account owes a passkey, registering it is the
+/// one next step; when it does not, the factor that meets the
+/// authentication comes first and the passkey after it.
 pub async fn enrollable_factors<O: Clone + Send + Sync>(
     credentials: &dyn CredentialStore<Owner = O>,
     owner: O,
@@ -696,6 +704,13 @@ pub async fn enrollable_factors<O: Clone + Send + Sync>(
     passkey_satisfies_mfa: bool,
     now: jiff::Timestamp,
 ) -> Result<Vec<StepUpMethod>, FactorError> {
+    if requirements.authentication_met(first, now) {
+        return Ok(if requirements.passkey_enrollment {
+            vec![StepUpMethod::Webauthn]
+        } else {
+            Vec::new()
+        });
+    }
     if !requirements.met_with(first, AuthLevel::Standard, TOTP_AMR, now) {
         return Ok(Vec::new());
     }

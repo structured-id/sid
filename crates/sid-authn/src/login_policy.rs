@@ -280,6 +280,20 @@ impl LoginRequirements {
         )
     }
 
+    /// Whether `session`'s authentication itself meets the requirements at
+    /// `now`, whatever an owed passkey enrollment: no further factor is
+    /// needed, only the enrollment may be.
+    pub fn authentication_met<O>(&self, session: &Session<O>, now: Timestamp) -> bool {
+        let authentication = Self {
+            passkey_enrollment: false,
+            ..self.clone()
+        };
+        matches!(
+            authentication.decide(session, now),
+            LoginDecision::Allow { .. }
+        )
+    }
+
     /// The decision on `session` at `now`: met is allowed; unmet is a step-up
     /// under soft or hard enforcement and is allowed, but reported, under
     /// audit, except the account's own enabled protection, which audit does
