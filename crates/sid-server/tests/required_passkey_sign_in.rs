@@ -98,6 +98,16 @@ async fn sign_in(svc: &TestServices) -> Result<Response<OpaqueLoginFinishRespons
     svc.auth.opaque_login_finish(Request::new(finish)).await
 }
 
+/// The installation's own pages: its sign-in page.
+struct SignInPage;
+
+#[async_trait]
+impl sid_infra::authn::access::AdmittedOrigins for SignInPage {
+    async fn admits(&self, origin: &str) -> bool {
+        origin == common::SIGN_IN_ORIGIN
+    }
+}
+
 /// The auth service behind the access guard as the server runs it, on a
 /// loopback port, and a client of it: every call here passes the guard.
 async fn guarded(
@@ -111,16 +121,21 @@ async fn guarded_at(
     svc: &TestServices,
     projection: Option<Arc<sid_infra::authn::access::MaintenanceProjection>>,
 ) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
-    use sid_infra::authn::access::{Access, AccessRules};
+    use sid_infra::authn::access::{Access, AccessRules, BrowserSessions};
     use sid_proto::sid::v1::auth_service_server::AuthServiceServer;
     let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
+    // As the server wires it: the sign-in page's cookie is known to the guard.
     let access = Access::new(
         Arc::new(rules),
         svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         svc.storage.clone(),
         svc.revocation_cache.clone(),
-    );
+    )
+    .with_browser_sessions(BrowserSessions {
+        cookie: svc.auth.browser_cookie().clone(),
+        origins: Arc::new(SignInPage),
+    });
     let access = Arc::new(match projection {
         Some(projection) => access.with_maintenance(projection),
         None => access,
@@ -385,6 +400,119 @@ async fn a_password_sign_in_registers_then_asserts_the_required_passkey() {
     assert!(claims.amr.iter().any(|m| m == "pwd"), "{:?}", claims.amr);
     assert!(claims.amr.iter().any(|m| m == "mfa"), "{:?}", claims.amr);
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+}
+
+/// `message` from the sign-in page with the pending sign-in's `cookie` and
+/// `csrf` token.
+fn from_sign_in_page<T>(message: T, cookie: &str, csrf: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    let metadata = request.metadata_mut();
+    metadata.insert("origin", common::SIGN_IN_ORIGIN.parse().unwrap());
+    metadata.insert("cookie", cookie.parse().unwrap());
+    metadata.insert("x-csrf-token", csrf.parse().unwrap());
+    request
+}
+
+/// The `name=value` of the cookie `response` sets.
+fn cookie_of<T>(response: &Response<T>) -> String {
+    response
+        .metadata()
+        .get("set-cookie")
+        .expect("a cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// The sign-in page walks the same path as the native client, by its
+/// pending cookie and CSRF token through the guard: the registration owes
+/// the assertion, which completes the sign-in and answers with the new
+/// session cookie. The pending cookie then opens nothing more. Bug
+/// prevented: a browser sign-in left with a stored passkey and a pending
+/// cookie no step-up accepted.
+#[tokio::test]
+async fn the_sign_in_page_registers_then_asserts_the_required_passkey() {
+    use sid_proto::sid::v1::{
+        CompleteStepUpRequest, RequestStepUpRequest, complete_step_up_request, step_up_challenge,
+    };
+    let (svc, _policy, profile) = services(requiring(&[], true), None).await;
+    let mut client = guarded(&svc).await;
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let first = common::opaque_client::finish_with_origins(&svc, finish, &[common::SIGN_IN_ORIGIN])
+        .await
+        .expect("pending context");
+    let cookie = cookie_of(&first);
+    let body = first.into_inner();
+    assert_eq!(body.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+    let csrf = body.browser_csrf.expect("the pending sign-in's CSRF token");
+
+    // The relying party's WebAuthn origin, as the issuer configures it.
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let start = client
+        .web_authn_registration_start(from_sign_in_page(Default::default(), &cookie, &csrf))
+        .await
+        .expect("the page starts the owed registration")
+        .into_inner();
+    let owed = client
+        .web_authn_registration_finish(from_sign_in_page(
+            WebAuthnRegistrationFinishRequest {
+                credential: key.register(&start.options),
+                ..Default::default()
+            },
+            &cookie,
+            &csrf,
+        ))
+        .await
+        .expect_err("the password alone does not meet the passkey's protection");
+    assert_eq!(
+        owed.get_details_error_info().map(|i| i.reason),
+        Some("STEP_UP_REQUIRED".to_string())
+    );
+    assert_eq!(passkeys(&svc, profile).await, 1);
+
+    let challenge = client
+        .request_step_up(from_sign_in_page(
+            RequestStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+            },
+            &cookie,
+            &csrf,
+        ))
+        .await
+        .expect("a passkey challenge for the pending sign-in")
+        .into_inner();
+    let Some(step_up_challenge::Challenge::WebauthnOptions(options)) = challenge.challenge else {
+        panic!("a passkey challenge");
+    };
+    let completed = client
+        .complete_step_up(from_sign_in_page(
+            CompleteStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+                challenge_id: challenge.challenge_id,
+                proof: Some(complete_step_up_request::Proof::WebauthnAssertion(
+                    key.assert(&options),
+                )),
+            },
+            &cookie,
+            &csrf,
+        ))
+        .await
+        .expect("the assertion completes the pending sign-in");
+    let session_cookie = cookie_of(&completed);
+    assert_ne!(session_cookie, cookie);
+    assert!(completed.metadata().get("authorization").is_none());
+    assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+
+    // The pending cookie is spent: it starts no other registration.
+    assert!(
+        client
+            .web_authn_registration_start(from_sign_in_page(Default::default(), &cookie, &csrf))
+            .await
+            .is_err()
+    );
 }
 
 /// Under a backup's maintenance the registration a pending sign-in owes is a
