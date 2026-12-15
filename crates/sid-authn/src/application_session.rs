@@ -590,7 +590,12 @@ impl<C: ApplicationClient> BrowserSessions<C> {
         };
         let claims = match self
             .issuers
-            .issued_logout_token(&connection.issuer, &connection.client_id, &token)
+            .issued_logout_token(
+                &connection.issuer,
+                &connection.client_id,
+                &token,
+                connection.id_token_signed_response_alg,
+            )
             .await
         {
             Ok(claims) => claims,

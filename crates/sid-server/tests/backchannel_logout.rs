@@ -15,7 +15,7 @@ use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_authn::work_runner::{RunnerConfig, WorkHandler, WorkOutcome, WorkRunner};
 use sid_core::models::{
     AuditEntry, ClaimedWork, IssuedSubject, LogoutDelivery, LogoutRetries, OAuth2Client,
-    OidcIssuer, ProfileId, RevocationReason, Session, SubjectType, WorkState,
+    OidcIssuer, ProfileId, RevocationReason, Session, SigningAlgorithm, SubjectType, WorkState,
 };
 use sid_plugin::{StorageBackend, WorkStore};
 use std::sync::Arc;
@@ -173,6 +173,39 @@ fn logout_token(request: &str) -> String {
 
 // ── One delivery attempt ──
 
+/// A logout token is signed in the algorithm its client agreed for ID tokens
+/// (Back-Channel Logout 1.0 §2.6: validated as an ID token is), RS256 for
+/// client-456, and validates only in that algorithm. Bug prevented: an RP
+/// enforcing its registered RS256 refusing an EdDSA logout token, which the
+/// delivery records as a permanent failure, leaving its session alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_logout_token_is_signed_in_the_clients_agreed_algorithm() {
+    let mock = MockRp::start().await;
+    let storage = storage_with(&rp(Some(&mock.url()), SubjectType::Public)).await;
+    let server = tokio::spawn(async move { mock.accept_and_respond(200).await });
+
+    let sender = sender(storage).await;
+    let outcome = sender.attempt().await;
+    assert!(matches!(&outcome, WorkOutcome::Done(_)), "{outcome:?}");
+
+    let token = logout_token(&server.await.unwrap());
+    assert_eq!(
+        jsonwebtoken::decode_header(&token).unwrap().alg,
+        jsonwebtoken::Algorithm::RS256
+    );
+    sender
+        .verifier
+        .validate_logout_token(&token, "client-456", SigningAlgorithm::Rs256)
+        .expect("valid in the agreed algorithm");
+    assert!(
+        sender
+            .verifier
+            .validate_logout_token(&token, "client-456", SigningAlgorithm::EdDSA)
+            .is_err(),
+        "never in another algorithm"
+    );
+}
+
 /// A delivered logout POSTs a logout token naming the ended session, signed
 /// by the client's issuer, and the attempt is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -192,7 +225,11 @@ async fn test_delivery_posts_logout_token_for_the_session() {
     assert!(request.starts_with("POST"), "should be POST");
     let claims = sender
         .verifier
-        .validate_logout_token(&logout_token(&request), "client-456")
+        .validate_logout_token(
+            &logout_token(&request),
+            "client-456",
+            SigningAlgorithm::Rs256,
+        )
         .unwrap();
     assert_eq!(claims.iss, sender.verifier.issuer());
     assert_eq!(claims.sub, subject().to_string());
@@ -272,7 +309,7 @@ async fn test_logout_names_the_subject_the_session_was_issued() {
 
     let claims = sender
         .verifier
-        .validate_logout_token(&token, "client-456")
+        .validate_logout_token(&token, "client-456", SigningAlgorithm::Rs256)
         .unwrap();
     assert_eq!(claims.sub, subject().to_string());
     assert_ne!(claims.sub, profile_id().to_string());
@@ -319,7 +356,7 @@ async fn test_every_attempt_signs_its_own_token_for_the_same_session() {
         .map(|token| {
             sender
                 .verifier
-                .validate_logout_token(token, "client-456")
+                .validate_logout_token(token, "client-456", SigningAlgorithm::Rs256)
                 .unwrap()
         })
         .collect();
@@ -566,7 +603,11 @@ async fn test_revoked_session_logout_is_owed_and_delivered() {
         .expect("the RP is sent the logout")
         .unwrap();
     let claims = verifier
-        .validate_logout_token(&logout_token(&request), "client-456")
+        .validate_logout_token(
+            &logout_token(&request),
+            "client-456",
+            SigningAlgorithm::Rs256,
+        )
         .unwrap();
     assert_eq!(claims.sid.as_deref(), Some(session.id.to_string().as_str()));
     assert_eq!(claims.sub, subject().to_string());
@@ -992,7 +1033,11 @@ async fn test_a_dead_logout_is_listed_and_replayed_by_an_administrator() {
     replay(&admin, first).await.unwrap();
     let request = attempted(server).await;
     let claims = verifier
-        .validate_logout_token(&logout_token(&request), "client-456")
+        .validate_logout_token(
+            &logout_token(&request),
+            "client-456",
+            SigningAlgorithm::Rs256,
+        )
         .unwrap();
     assert_eq!(claims.sid.as_deref(), Some(session.id.to_string().as_str()));
     assert_eq!(claims.sub, subject().to_string());
@@ -1088,7 +1133,11 @@ async fn owed_logout_survives_an_unavailable_rp_and_a_worker_restart<S: Store>(
         .expect("the RP is sent the logout after the restart")
         .unwrap();
     let claims = verifier
-        .validate_logout_token(&logout_token(&request), "client-456")
+        .validate_logout_token(
+            &logout_token(&request),
+            "client-456",
+            SigningAlgorithm::Rs256,
+        )
         .unwrap();
     assert_eq!(claims.sid.as_deref(), Some(session.id.to_string().as_str()));
     assert_eq!(claims.sub, subject().to_string());

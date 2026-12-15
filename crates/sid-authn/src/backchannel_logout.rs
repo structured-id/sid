@@ -155,7 +155,10 @@ impl WorkHandler for BackChannelLogoutHandler {
         let token = match crate::jwt::logout_token_signed_by(
             signer.as_ref(),
             &delivery.sub.to_string(),
-            &client.client_id,
+            crate::jwt::IdTokenRecipient {
+                client_id: &client.client_id,
+                algorithm: client.id_token_signed_response_alg,
+            },
             Some(&delivery.session_id),
         ) {
             Ok(token) => token,

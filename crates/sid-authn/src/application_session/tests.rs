@@ -100,12 +100,18 @@ impl Registry {
     /// An ID token: RS256 with the issuer's RSA key, or EdDSA once the test
     /// asked for it.
     fn sign_id_token(&self, claims: &impl serde::Serialize) -> String {
+        self.sign_as_agreed("JWT", claims)
+    }
+
+    /// A token of `typ` in the algorithm the client agreed for its ID tokens,
+    /// as ID tokens and logout tokens are (Back-Channel Logout 1.0 §2.6).
+    fn sign_as_agreed(&self, typ: &str, claims: &impl serde::Serialize) -> String {
         if self.eddsa_id_tokens.load(Ordering::SeqCst) {
-            return self.sign("JWT", claims);
+            return self.sign(typ, claims);
         }
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
         header.kid = Some(self.rsa.kid.clone());
-        header.typ = Some("JWT".into());
+        header.typ = Some(typ.into());
         jsonwebtoken::encode(&header, claims, &self.rsa.encoding).unwrap()
     }
 }
@@ -440,7 +446,7 @@ async fn a_sign_in_completes_across_replicas() {
 /// The issuer's logout of an issuer session, as its back channel posts it.
 fn logout_of(world: &World, sid: &str) -> Vec<u8> {
     let now = jiff::Timestamp::now().as_second();
-    let token = world.registry.sign(
+    let token = world.registry.sign_as_agreed(
         "logout+jwt",
         &serde_json::json!({
             "iss": ISSUER,

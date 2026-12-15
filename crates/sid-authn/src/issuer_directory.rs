@@ -331,17 +331,19 @@ impl IssuerDirectory {
 
     /// The back-channel logout token `issuer` sent `client_id` (Back-Channel
     /// Logout 1.0 §2.6): that issuer's exact `iss` and keys only, for that
-    /// client (see [`IssuerVerifier::validate_logout_token`]).
+    /// client, in the `algorithm` it agreed for its ID tokens (see
+    /// [`IssuerVerifier::validate_logout_token`]).
     pub async fn issued_logout_token(
         &self,
         issuer: &str,
         client_id: &str,
         token: &str,
+        algorithm: sid_core::models::SigningAlgorithm,
     ) -> Result<LogoutTokenClaims, IssuedTokenRefusal> {
         self.signer_of(issuer, token)
             .await?
             .verifier
-            .validate_logout_token(token, client_id)
+            .validate_logout_token(token, client_id, algorithm)
             .map_err(|e| IssuedTokenRefusal::Invalid(e.to_string()))
     }
 

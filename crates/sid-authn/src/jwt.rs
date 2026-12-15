@@ -1054,19 +1054,21 @@ impl JwtService {
 }
 
 /// A back-channel logout token (OIDC Back-Channel Logout 1.0 §2.4) issued by
-/// `signer`: typed `logout+jwt` and short-lived. `sub` is the subject exactly
-/// as the client received it in its ID tokens, so the RP can match it.
+/// `signer`: typed `logout+jwt` and short-lived, in the algorithm the
+/// recipient client agreed for its ID tokens (§2.6 step 3: it is validated
+/// as an ID token is). `sub` is the subject exactly as the client received
+/// it in its ID tokens, so the RP can match it.
 pub fn logout_token_signed_by<S: TokenSigner>(
     signer: &S,
     sub: &str,
-    client_id: &str,
+    recipient: IdTokenRecipient<'_>,
     session_id: Option<&str>,
 ) -> SidResult<String> {
     let now = Timestamp::now();
     let claims = LogoutTokenClaims {
         sub: sub.to_string(),
         iss: signer.iss().to_owned(),
-        aud: client_id.to_string(),
+        aud: recipient.client_id.to_string(),
         iat: now.as_second(),
         exp: (now + SignedDuration::from_secs(LOGOUT_TOKEN_TTL_SECS)).as_second(),
         jti: uuid::Uuid::now_v7().to_string(),
@@ -1076,7 +1078,7 @@ pub fn logout_token_signed_by<S: TokenSigner>(
         )])),
         sid: session_id.map(String::from),
     };
-    signer.sign_claims(Some("logout+jwt"), &claims)
+    signer.sign_claims_as(recipient.algorithm, Some("logout+jwt"), &claims)
 }
 
 /// The event every logout token carries (Back-Channel Logout 1.0 §2.4).

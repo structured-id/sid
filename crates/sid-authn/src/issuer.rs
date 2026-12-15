@@ -1057,13 +1057,15 @@ impl IssuerVerifier {
     /// Validate a back-channel logout token of this issuer as the relying
     /// party `client_id` receives it (Back-Channel Logout 1.0 §2.6): typed
     /// `logout+jwt` (§2.4, RFC 8725 §3.11), signed by this issuer with its
-    /// exact `iss`, live, for exactly this client, carrying the logout event
-    /// and no `nonce`, so neither an ID token nor an access token of the same
-    /// key passes as one.
+    /// exact `iss` in the `algorithm` the client agreed for its ID tokens
+    /// (§2.6 step 3: validated as an ID token is), live, for exactly this
+    /// client, carrying the logout event and no `nonce`, so neither an ID
+    /// token nor an access token of the same key passes as one.
     pub fn validate_logout_token(
         &self,
         token: &str,
         client_id: &str,
+        algorithm: SigningAlgorithm,
     ) -> SidResult<LogoutTokenClaims> {
         /// The claims as received, with the `nonce` a logout token must lack.
         #[derive(serde::Deserialize)]
@@ -1086,7 +1088,7 @@ impl IssuerVerifier {
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[client_id]);
         validation.set_required_spec_claims(&["sub", "iss", "aud", "iat", "exp", "jti"]);
-        let received: Received = self.decode(token, ISSUER_TOKEN, &validation)?;
+        let received: Received = self.decode(token, &[algorithm], &validation)?;
         if received.nonce.is_some() {
             return Err(refused("a logout token carries no nonce"));
         }

@@ -731,6 +731,14 @@ async fn a_resource_accepts_only_tokens_for_itself() {
     );
 }
 
+/// `client-1`, which agreed EdDSA for its ID tokens.
+fn client_1() -> crate::jwt::IdTokenRecipient<'static> {
+    crate::jwt::IdTokenRecipient {
+        client_id: "client-1",
+        algorithm: SigningAlgorithm::EdDSA,
+    }
+}
+
 /// A logout token is issued by the client's issuer and carries what the RP
 /// matches: the subject it knows, its client id as audience, the ended
 /// session, the logout event, a unique `jti` and an expiry
@@ -742,9 +750,11 @@ async fn logout_tokens_are_issued_by_the_issuer() {
     let verifier = registry.verifier(&issuer).await.unwrap();
 
     let token =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", Some("sid-1"))
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), Some("sid-1"))
             .unwrap();
-    let claims = verifier.validate_logout_token(&token, "client-1").unwrap();
+    let claims = verifier
+        .validate_logout_token(&token, "client-1", SigningAlgorithm::EdDSA)
+        .unwrap();
     assert_eq!(claims.iss, issuer.canonical_url);
     assert_eq!(claims.sub, "subject");
     assert_eq!(claims.aud, "client-1");
@@ -756,9 +766,9 @@ async fn logout_tokens_are_issued_by_the_issuer() {
     );
 
     let without_session =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", None).unwrap();
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), None).unwrap();
     let other = verifier
-        .validate_logout_token(&without_session, "client-1")
+        .validate_logout_token(&without_session, "client-1", SigningAlgorithm::EdDSA)
         .unwrap();
     assert!(other.sid.is_none());
     assert_ne!(other.jti, claims.jti);
@@ -774,9 +784,13 @@ async fn a_logout_token_is_for_its_client_alone() {
     let signer = registry.signer(&issuer).await.unwrap();
     let verifier = registry.verifier(&issuer).await.unwrap();
     let token =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", Some("sid-1"))
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), Some("sid-1"))
             .unwrap();
-    assert!(verifier.validate_logout_token(&token, "client-2").is_err());
+    assert!(
+        verifier
+            .validate_logout_token(&token, "client-2", SigningAlgorithm::EdDSA)
+            .is_err()
+    );
 
     let now = jiff::Timestamp::now().as_second();
     let claims = |extra: serde_json::Value| {
@@ -800,7 +814,7 @@ async fn a_logout_token_is_for_its_client_alone() {
         let untyped = signer.sign(typ, &claims(serde_json::json!({}))).unwrap();
         assert!(
             verifier
-                .validate_logout_token(&untyped, "client-1")
+                .validate_logout_token(&untyped, "client-1", SigningAlgorithm::EdDSA)
                 .is_err(),
             "{typ:?}"
         );
@@ -813,13 +827,17 @@ async fn a_logout_token_is_for_its_client_alone() {
         .unwrap();
     assert!(
         verifier
-            .validate_logout_token(&with_nonce, "client-1")
+            .validate_logout_token(&with_nonce, "client-1", SigningAlgorithm::EdDSA)
             .is_err()
     );
     let plain = signer
         .sign(Some("logout+jwt"), &claims(serde_json::json!({})))
         .unwrap();
-    assert!(verifier.validate_logout_token(&plain, "client-1").is_ok());
+    assert!(
+        verifier
+            .validate_logout_token(&plain, "client-1", SigningAlgorithm::EdDSA)
+            .is_ok()
+    );
 }
 
 /// A token without the logout event is not a logout token, even when this
@@ -848,7 +866,7 @@ async fn a_token_without_the_logout_event_is_refused() {
             .verifier(&issuer)
             .await
             .unwrap()
-            .validate_logout_token(&token, "client-1")
+            .validate_logout_token(&token, "client-1", SigningAlgorithm::EdDSA)
             .is_err()
     );
 }
@@ -910,7 +928,7 @@ async fn id_token_hints_are_this_issuers_id_tokens() {
         .sign(Some(AT_JWT), &access_claims(&issuer.canonical_url))
         .unwrap();
     let logout =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", Some("sid-1"))
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), Some("sid-1"))
             .unwrap();
     let mut sessionless = id_claims(&issuer.canonical_url, now + 60);
     sessionless.sid = None;
