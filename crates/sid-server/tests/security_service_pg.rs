@@ -84,6 +84,7 @@ fn make_test_client(client_id: &str, required_acr: Option<AuthLevel>) -> OAuth2C
         token_endpoint_auth_method: TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: jiff::Timestamp::now(),

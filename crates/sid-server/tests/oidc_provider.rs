@@ -140,15 +140,21 @@ async fn metadata_is_the_issuers_own() {
         Some(format!("{issuer}/oauth2/register"))
     );
     assert_eq!(metadata.subject_types_supported, ["public"]);
-    assert_eq!(metadata.id_token_signing_alg_values_supported, ["EdDSA"]);
+    // OIDC Discovery 1.0 §3: RS256 must be listed.
+    assert_eq!(
+        metadata.id_token_signing_alg_values_supported,
+        ["RS256", "EdDSA"]
+    );
     assert_eq!(metadata.code_challenge_methods_supported, ["S256"]);
     assert!(metadata.authorization_response_iss_parameter_supported);
 }
 
-/// The key set holds this issuer's keys: the key that signs its tokens is
-/// in it, and HTTP caches are told how long to keep it.
+/// The key set holds this issuer's keys: its Ed25519 key as an OKP JWK and
+/// its RSA key as an RSA JWK (RFC 7518 §6.3.1), each as the signer publishes
+/// it, and HTTP caches are told how long to keep it.
 #[tokio::test]
 async fn jwks_holds_the_issuers_signing_key() {
+    use sid_authn::jwt::Jwk;
     let (svc, provider) = services();
     let response = provider.get_jwks(handle(&svc)).await.unwrap();
     assert_eq!(
@@ -158,20 +164,32 @@ async fn jwks_holds_the_issuers_signing_key() {
     let jwks: JsonWebKeySet = response.into_inner();
 
     let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
-    let expected = &signer.jwks().keys[0];
-    assert_eq!(jwks.keys.len(), 1);
-    let key = &jwks.keys[0];
-    assert_eq!(key.kid, expected.kid);
-    assert_eq!(key.x, expected.x);
-    assert_eq!(
-        (
-            key.kty.as_str(),
-            key.r#use.as_str(),
-            key.alg.as_str(),
-            key.crv.as_str()
-        ),
-        ("OKP", "sig", "EdDSA", "Ed25519")
-    );
+    assert_eq!(jwks.keys.len(), signer.jwks().keys.len());
+    assert_eq!(jwks.keys.len(), 2);
+    for key in &jwks.keys {
+        let expected = signer
+            .jwks()
+            .keys
+            .iter()
+            .find(|published| published.kid() == key.kid)
+            .expect("the endpoint serves the signer's keys");
+        assert_eq!(key.r#use, "sig");
+        match expected {
+            Jwk::Okp { x, .. } => {
+                assert_eq!(
+                    (key.kty.as_str(), key.alg.as_str(), key.crv.as_deref()),
+                    ("OKP", "EdDSA", Some("Ed25519"))
+                );
+                assert_eq!(key.x.as_ref(), Some(x));
+                assert!(key.n.is_none() && key.e.is_none());
+            }
+            Jwk::Rsa { n, e, .. } => {
+                assert_eq!((key.kty.as_str(), key.alg.as_str()), ("RSA", "RS256"));
+                assert_eq!((key.n.as_ref(), key.e.as_ref()), (Some(n), Some(e)));
+                assert!(key.crv.is_none() && key.x.is_none());
+            }
+        }
+    }
 }
 
 /// A handle this installation does not have is NOT_FOUND, never another
@@ -375,7 +393,8 @@ async fn the_root_issuer_is_discovered_at_the_root() {
         .json()
         .await
         .unwrap();
-    assert_eq!(jwks["keys"].as_array().unwrap().len(), 1);
+    // The root issuer's EdDSA and RS256 keys.
+    assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
 
     let handle = svc.issuer.handle.to_string();
     for path in [
@@ -493,12 +512,15 @@ async fn advertised_endpoints_are_served() {
 }
 
 /// Over HTTP the key set is a JWK Set with the registered member names, and
-/// carries the cache lifetime.
+/// carries the cache lifetime: an RSA key has `n` and `e` and no OKP
+/// members, an OKP key the reverse (RFC 7517 §4).
 #[tokio::test]
 async fn jwks_over_http_is_a_jwk_set() {
     let (svc, provider) = services();
-    let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
-    let kid = signer.jwks().keys[0].kid.clone();
+    // Newest generation first: the issuer's RS256 key, generation 2.
+    let kid = svc.issuers.keys(&svc.issuer).await.unwrap()[1]
+        .key_id
+        .clone();
     let base = over_http(provider).await;
 
     let response = get(format!("{base}/i/{}/jwks", svc.issuer.handle))
@@ -511,8 +533,21 @@ async fn jwks_over_http_is_a_jwk_set() {
     );
     let jwks: Value = response.json().await.unwrap();
     assert_eq!(jwks["keys"][0]["kid"], json!(kid));
-    assert_eq!(jwks["keys"][0]["use"], json!("sig"));
-    assert_eq!(jwks["keys"][0]["kty"], json!("OKP"));
+    let keys = jwks["keys"].as_array().unwrap();
+    for key in keys {
+        assert_eq!(key["use"], json!("sig"));
+        let members = |names: &[&str]| names.iter().all(|name| key.get(*name).is_some());
+        let none = |names: &[&str]| names.iter().all(|name| key.get(*name).is_none());
+        match key["kty"].as_str().unwrap() {
+            "OKP" => assert!(members(&["crv", "x"]) && none(&["n", "e"]), "{key}"),
+            "RSA" => {
+                assert_eq!(key["alg"], json!("RS256"));
+                assert!(members(&["n", "e"]) && none(&["crv", "x"]), "{key}");
+            }
+            other => panic!("unexpected kty {other}"),
+        }
+    }
+    assert_eq!(keys.len(), 2);
 }
 
 // ── UserInfo ───────────────────────────────────────────────────────────
@@ -6048,6 +6083,8 @@ impl Browser {
             .issuance()
             .id_token_signed_by(
                 signer.as_ref(),
+                // The test client agreed the registration default.
+                sid_core::models::SigningAlgorithm::Rs256,
                 &self.user.profile.id.to_string(),
                 &session,
                 "test-client",

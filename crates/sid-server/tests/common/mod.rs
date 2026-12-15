@@ -431,6 +431,7 @@ pub fn test_client() -> sid_core::models::OAuth2Client {
         token_endpoint_auth_method: sid_core::models::TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: sid_core::models::SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: Timestamp::now(),

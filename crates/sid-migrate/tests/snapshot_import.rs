@@ -1793,14 +1793,18 @@ async fn an_issuer_for_a_referenced_organization_moves_with_it() {
         issuer_id: foreign.id,
         generation: 1,
         key_id: "kid-foreign".into(),
-        public_key: [4; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([4; 32]),
         sealed_private_key: vec![2],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
     source
-        .insert_oidc_issuer(&foreign, &key, AuditEntry::system("test", "issuer").into())
+        .insert_oidc_issuer(
+            &foreign,
+            &[key],
+            AuditEntry::system("test", "issuer").into(),
+        )
         .await
         .unwrap();
 
@@ -2197,14 +2201,14 @@ async fn provision_issuer(
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [3; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([3; 32]),
         sealed_private_key: vec![1],
         created_at: issuer.created_at,
         published_at: Some(issuer.created_at),
         activated_at: Some(issuer.created_at),
     };
     backend
-        .insert_oidc_issuer(issuer, &key, AuditEntry::system("test", "issuer").into())
+        .insert_oidc_issuer(issuer, &[key], AuditEntry::system("test", "issuer").into())
         .await
         .unwrap();
 }
@@ -2553,6 +2557,7 @@ fn client_for(app: &sid_core::models::Application) -> sid_core::models::OAuth2Cl
         token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: app.created_at,
@@ -3020,14 +3025,14 @@ async fn dependents_listed_first_restore_after_their_references() {
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [3; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([3; 32]),
         sealed_private_key: vec![1],
         created_at: issuer.created_at,
         published_at: Some(issuer.created_at),
         activated_at: Some(issuer.created_at),
     };
     source
-        .insert_oidc_issuer(&issuer, &key, ctx())
+        .insert_oidc_issuer(&issuer, &[key], ctx())
         .await
         .unwrap();
     application.issued = Some(sid_core::models::IssuedSubject {

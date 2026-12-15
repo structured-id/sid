@@ -252,23 +252,33 @@ async fn installation(source: &SqliteBackend) -> Installation {
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [3; 32],
+        public_key: IssuerPublicKey::Ed25519([3; 32]),
         sealed_private_key: vec![1],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
+    // The RS256 key travels with its modulus and exponent.
+    let rsa = IssuerSigningKey {
+        generation: 2,
+        key_id: "kid-rsa".into(),
+        public_key: IssuerPublicKey::Rsa {
+            modulus: vec![0xc5; 256],
+            exponent: vec![1, 0, 1],
+        },
+        ..key.clone()
+    };
     source
-        .insert_oidc_issuer(&issuer, &key, ctx())
+        .insert_oidc_issuer(&issuer, &[key.clone(), rsa], ctx())
         .await
         .unwrap();
     // A Standby generation travels with its issuer as not yet activated, with
     // its recorded publication, so the restored issuer keeps signing with the
     // first and the window still counts from that publication.
     let standby = IssuerSigningKey {
-        generation: 2,
-        key_id: "kid-2".into(),
-        public_key: [4; 32],
+        generation: 3,
+        key_id: "kid-3".into(),
+        public_key: IssuerPublicKey::Ed25519([4; 32]),
         published_at: None,
         activated_at: None,
         ..key.clone()
@@ -278,7 +288,7 @@ async fn installation(source: &SqliteBackend) -> Installation {
         .await
         .unwrap();
     source
-        .record_oidc_issuer_signing_key_published(issuer.id, "kid-2", now, ctx())
+        .record_oidc_issuer_signing_key_published(issuer.id, "kid-3", now, ctx())
         .await
         .unwrap();
     let app = Application {
@@ -341,6 +351,8 @@ fn client_for(app: &Application, org: OrgId) -> OAuth2Client {
         token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        // Not the default, so the snapshot shows it is carried.
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: app.created_at,

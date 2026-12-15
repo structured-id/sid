@@ -45,6 +45,7 @@ fn create_test_client() -> OAuth2Client {
         token_endpoint_auth_method: sid_core::models::TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: sid_core::models::SubjectType::Pairwise,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: Timestamp::now(),
@@ -495,13 +496,18 @@ async fn test_issue_tokens() {
     assert_eq!(refresh.scopes, scopes);
     assert!(jwt.validate_access_token(&response.access_token).is_err());
 
-    // openid scope → an ID token, from the same issuer.
+    // openid scope → an ID token, from the same issuer, in the algorithm
+    // the client agreed (RS256), under the issuer's published RSA key.
     let id_token = response.id_token.expect("id_token");
     let header = jsonwebtoken::decode_header(&id_token).unwrap();
-    assert_eq!(
-        header.kid.as_deref(),
-        Some(signer.jwks().keys[0].kid.as_str())
-    );
+    assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
+    let rsa = signer
+        .jwks()
+        .keys
+        .iter()
+        .find(|key| matches!(key, crate::jwt::Jwk::Rsa { .. }))
+        .expect("the issuer publishes its RSA key");
+    assert_eq!(header.kid.as_deref(), Some(rsa.kid()));
     let unverified: serde_json::Value = serde_json::from_slice(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(id_token.split('.').nth(1).unwrap())

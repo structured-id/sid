@@ -1108,7 +1108,10 @@ fn issuing_fixture(store: Arc<dyn CeremonyStateStore>) -> (Fixture, jsonwebtoken
         .unwrap();
     let source = KeyedIssuer(IssuerRecord {
         issuer: ISSUER.into(),
-        keys: vec![("issuer-key-1".into(), public)],
+        keys: vec![(
+            "issuer-key-1".into(),
+            sid_core::models::IssuerPublicKey::Ed25519(public),
+        )],
     });
     let f = fixture_with(
         store,

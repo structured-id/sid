@@ -685,7 +685,10 @@ async fn open_active(
             if (&n, &e) != (modulus, exponent) {
                 return Err(mismatch());
             }
-            EncodingKey::from_rsa_der(&opened.secret)
+            // The signer takes the PKCS#1 key inside the stored PKCS#8.
+            let pkcs1 =
+                sid_crypto::rsa_key::rsa_pkcs1_der(&opened.secret).map_err(|_| mismatch())?;
+            EncodingKey::from_rsa_der(&pkcs1)
         }
     };
     Ok(ActiveKey {

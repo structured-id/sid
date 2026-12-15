@@ -118,11 +118,17 @@ pub(crate) fn fixture_with(orders_routes: &str, orders: Option<bool>) -> Fixture
             vec![
                 IssuerRecord {
                     issuer: ISSUER.into(),
-                    keys: vec![("k1".into(), public)],
+                    keys: vec![(
+                        "k1".into(),
+                        sid_core::models::IssuerPublicKey::Ed25519(public),
+                    )],
                 },
                 IssuerRecord {
                     issuer: OTHER_ISSUER.into(),
-                    keys: vec![("k1".into(), other_public)],
+                    keys: vec![(
+                        "k1".into(),
+                        sid_core::models::IssuerPublicKey::Ed25519(other_public),
+                    )],
                 },
             ],
             resources,

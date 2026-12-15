@@ -240,7 +240,9 @@ impl OidcIssuerService for MockIssuers {
             issuer: ISSUER.into(),
             keys: vec![IssuerPublicKey {
                 key_id: "k1".into(),
-                public_key: self.public_key.to_vec(),
+                key: Some(sid_proto::sid::v1::issuer_public_key::Key::Ed25519(
+                    self.public_key.to_vec(),
+                )),
             }],
         }))
     }

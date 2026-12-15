@@ -205,10 +205,12 @@ async fn a_service_holding_the_actions_rotates_its_issuer() {
         .unwrap()
         .into_inner()
         .keys;
-    assert_eq!(listed.len(), 1);
+    // The issuer's first keys: EdDSA and RS256.
+    assert_eq!(listed.len(), 2);
 
     let create = pb::CreateKeyRequest {
         issuer_handle: k.handle(),
+        algorithm: "EdDSA".into(),
     };
     let key = "b10c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02";
     let created = k
@@ -225,7 +227,7 @@ async fn a_service_holding_the_actions_rotates_its_issuer() {
         .unwrap()
         .into_inner();
     assert_eq!(retried, created);
-    assert_eq!(k.key_count().await, 2);
+    assert_eq!(k.key_count().await, 3);
 
     let public = k
         .keys
@@ -272,6 +274,7 @@ async fn a_service_without_the_change_action_changes_nothing() {
             key,
             pb::CreateKeyRequest {
                 issuer_handle: k.handle(),
+                algorithm: "EdDSA".into(),
             },
         )
     };
@@ -329,12 +332,13 @@ async fn a_service_without_the_change_action_changes_nothing() {
             "c10c2c5e-0f0b-4a55-9d54-6d2d3a0c1a05",
             pb::CreateKeyRequest {
                 issuer_handle: k.handle(),
+                algorithm: "EdDSA".into(),
             },
         ))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
-    assert_eq!(k.key_count().await, 1);
+    assert_eq!(k.key_count().await, 2);
 }
 
 /// The service's token for another API is not a token for this one, and no
@@ -358,12 +362,13 @@ async fn a_token_for_another_api_is_not_admitted() {
             "d10c2c5e-0f0b-4a55-9d54-6d2d3a0c1a01",
             pb::CreateKeyRequest {
                 issuer_handle: k.handle(),
+                algorithm: "EdDSA".into(),
             },
         ))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
-    assert_eq!(k.key_count().await, 1);
+    assert_eq!(k.key_count().await, 2);
 }
 
 /// Admitted on one issuer's signing-key API, the service finds no other
@@ -383,8 +388,8 @@ async fn a_service_does_not_reach_a_sibling_issuer() {
     )
     .await
     .unwrap();
-    let sibling_kid = k.svc.issuers.signer(&sibling).await.unwrap().jwks().keys[0]
-        .kid
+    let sibling_kid = k.svc.issuers.keys(&sibling).await.unwrap()[0]
+        .key_id
         .clone();
     let handle = sibling.handle.to_string();
 
@@ -407,6 +412,7 @@ async fn a_service_does_not_reach_a_sibling_issuer() {
             "e10c2c5e-0f0b-4a55-9d54-6d2d3a0c1a02",
             pb::CreateKeyRequest {
                 issuer_handle: handle.clone(),
+                algorithm: "EdDSA".into(),
             },
         ))
         .await
@@ -427,6 +433,6 @@ async fn a_service_does_not_reach_a_sibling_issuer() {
     assert_eq!(activated.code(), Code::NotFound, "{activated:?}");
 
     let sibling_keys = k.svc.issuers.keys(&sibling).await.unwrap();
-    assert_eq!(sibling_keys.len(), 1);
+    assert_eq!(sibling_keys.len(), 2);
     assert_eq!(sibling_keys[0].key_id, sibling_kid);
 }

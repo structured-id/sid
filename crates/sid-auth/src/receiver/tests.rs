@@ -49,7 +49,10 @@ fn fixture_with(registered: bool) -> Fixture {
     let issuers = crate::test_issuers_with(
         vec![IssuerRecord {
             issuer: ISSUER.into(),
-            keys: vec![("k1".into(), public)],
+            keys: vec![(
+                "k1".into(),
+                sid_core::models::IssuerPublicKey::Ed25519(public),
+            )],
         }],
         resources,
     );

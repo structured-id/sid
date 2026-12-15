@@ -38,6 +38,22 @@ fn public_key_info_matches_the_provider() {
     assert!(rsa_public_key_spki(&key.modulus, &[]).is_err());
 }
 
+/// The PKCS#1 key taken out of a generated PKCS#8 key is the same RSA key:
+/// aws-lc reads it as PKCS#1 with the same public components. Bytes that are
+/// no PKCS#8 RSA key are refused.
+#[test]
+fn the_pkcs1_key_is_the_same_key() {
+    let key = generate_rsa_2048().unwrap();
+    let pkcs1 = rsa_pkcs1_der(&key.pkcs8_der).unwrap();
+    let pair = KeyPair::from_der(&pkcs1).unwrap();
+    assert_eq!(components(&pair), (key.modulus, key.exponent));
+    assert!(rsa_pkcs1_der(&pkcs1).is_err());
+    assert!(rsa_pkcs1_der(&[0x30, 0x03, 0x02, 0x01, 0x00]).is_err());
+    let mut truncated = key.pkcs8_der.to_vec();
+    truncated.pop();
+    assert!(rsa_pkcs1_der(&truncated).is_err());
+}
+
 #[test]
 fn debug_hides_the_private_key() {
     let shown = format!("{:?}", generate_rsa_2048().unwrap());

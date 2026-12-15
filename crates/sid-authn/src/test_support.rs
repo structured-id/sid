@@ -97,6 +97,7 @@ pub(crate) fn client_of(
         token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: app.created_at,

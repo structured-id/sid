@@ -12,10 +12,12 @@ use sid_proto::sid::v1::{GetOidcIssuerRequest, GetProtectedResourceRequest};
 use tonic::Request;
 use tonic_types::StatusExt;
 
-/// The installation's issuer answers with its stored URL and the public key
-/// its signer signs with, under the same `kid`.
+/// The installation's issuer answers with its stored URL and the public keys
+/// it publishes, in the JWKS order and under the same `kid`s: its Ed25519 key
+/// and its RSA key with modulus and exponent.
 #[tokio::test]
 async fn a_stored_handle_yields_the_issuer_and_its_keys() {
+    use sid_proto::sid::v1::issuer_public_key::Key;
     let svc = TestServices::new(MockStorage::new().with_system_project());
     let answer = svc
         .oidc_issuer
@@ -27,11 +29,31 @@ async fn a_stored_handle_yields_the_issuer_and_its_keys() {
         .into_inner();
 
     assert_eq!(answer.issuer, svc.issuer.canonical_url);
-    let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
-    let published = &signer.jwks().keys;
-    assert_eq!(answer.keys.len(), published.len());
-    assert_eq!(answer.keys[0].key_id, published[0].kid);
-    assert_eq!(answer.keys[0].public_key.len(), 32);
+    // Newest generation first, as the contract lists them.
+    let mut stored = svc.issuers.keys(&svc.issuer).await.unwrap();
+    stored.reverse();
+    assert_eq!(
+        answer
+            .keys
+            .iter()
+            .map(|key| key.key_id.as_str())
+            .collect::<Vec<_>>(),
+        stored
+            .iter()
+            .map(|key| key.key_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    let mut kinds: Vec<&str> = answer
+        .keys
+        .iter()
+        .map(|key| match key.key.as_ref() {
+            Some(Key::Ed25519(bytes)) if bytes.len() == 32 => "Ed25519",
+            Some(Key::Rsa(rsa)) if rsa.modulus.len() == 256 && rsa.exponent == [1, 0, 1] => "RSA",
+            other => panic!("unexpected key {other:?}"),
+        })
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["Ed25519", "RSA"]);
 }
 
 /// An unknown or malformed handle is NOT_FOUND with the reason clients

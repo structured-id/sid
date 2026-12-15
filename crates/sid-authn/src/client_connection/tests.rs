@@ -63,14 +63,14 @@ async fn registration() -> Registration {
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [1; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([1; 32]),
         sealed_private_key: vec![1],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
     storage
-        .insert_oidc_issuer(&issuer, &key, ctx())
+        .insert_oidc_issuer(&issuer, &[key], ctx())
         .await
         .unwrap();
     let keys = ClientKeySet::try_from(serde_json::json!({"keys": [{
@@ -249,6 +249,21 @@ async fn a_client_that_is_not_web_is_refused() {
         r.client.application_type = kind;
         assert!(refused(r.connection()), "{kind:?}");
     }
+}
+
+/// The BFF verifies RS256 ID tokens only: the account integration registers
+/// its client so, and a client registered for EdDSA gets no connection.
+/// Bug prevented: a BFF connected to a client whose ID tokens it refuses at
+/// every sign-in.
+#[tokio::test]
+async fn a_client_whose_id_tokens_are_not_rs256_is_refused() {
+    let mut r = registration().await;
+    assert_eq!(
+        r.client.id_token_signed_response_alg,
+        ClientConnection::ID_TOKEN_ALGORITHM
+    );
+    r.client.id_token_signed_response_alg = sid_core::models::SigningAlgorithm::EdDSA;
+    assert!(refused(r.connection()));
 }
 
 /// A callback a web client could not register (a custom scheme, plain HTTP

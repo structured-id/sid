@@ -42,11 +42,14 @@ fn claims_for(issuer: &OidcIssuer) -> Claims {
 /// Verify `token` against `jwks` for `issuer`, as a relying party does.
 fn verify(token: &str, jwks: &JwkSet, issuer: &str) -> jsonwebtoken::errors::Result<Claims> {
     let kid = decode_header(token)?.kid.unwrap_or_default();
-    let Some(jwk) = jwks.keys.iter().find(|k| k.kid == kid) else {
+    let Some(jwk) = jwks.keys.iter().find(|k| k.kid() == kid) else {
         return Err(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat.into());
     };
-    let key = DecodingKey::from_ed_components(&jwk.x)?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
+    let (key, algorithm) = match jwk {
+        Jwk::Okp { x, .. } => (DecodingKey::from_ed_components(x)?, Algorithm::EdDSA),
+        Jwk::Rsa { n, e, .. } => (DecodingKey::from_rsa_components(n, e)?, Algorithm::RS256),
+    };
+    let mut validation = Validation::new(algorithm);
     validation.set_issuer(&[issuer]);
     validation.set_audience(&["client"]);
     decode::<Claims>(token, &key, &validation).map(|d| d.claims)
@@ -71,14 +74,17 @@ async fn provisioning_is_stable_across_starts() {
         first.canonical_url,
         format!("https://id.sid.example.com/i/{}", first.handle)
     );
+    // An EdDSA key for the issuer's own tokens and an RS256 key for the ID
+    // tokens of clients that agree it, both signing from creation.
+    let stored = storage.oidc_issuer_signing_keys(first.id).await.unwrap();
     assert_eq!(
-        storage
-            .oidc_issuer_signing_keys(first.id)
-            .await
-            .unwrap()
-            .len(),
-        1
+        stored
+            .iter()
+            .map(|key| (key.generation, key.algorithm()))
+            .collect::<Vec<_>>(),
+        [(1, SigningAlgorithm::EdDSA), (2, SigningAlgorithm::Rs256)]
     );
+    assert!(stored.iter().all(|key| key.activated_at.is_some()));
 }
 
 /// A later start with a different public URL keeps the stored issuer: the
@@ -170,7 +176,8 @@ fn the_base_issuer_url_follows_the_issuer_rules() {
     );
 }
 
-/// Replicas starting together agree on one issuer and one key.
+/// Replicas starting together agree on one issuer and its first keys, one
+/// per algorithm.
 #[tokio::test]
 async fn concurrent_provisioning_yields_one_issuer() {
     let (storage, org) = installation().await;
@@ -183,7 +190,7 @@ async fn concurrent_provisioning_yields_one_issuer() {
     assert_eq!(a, b);
     assert_eq!(
         storage.oidc_issuer_signing_keys(a.id).await.unwrap().len(),
-        1
+        2
     );
 }
 
@@ -414,9 +421,21 @@ async fn signer_output_verifies_with_the_issuers_jwks() {
 
     let header = decode_header(&token).unwrap();
     assert_eq!(header.alg, Algorithm::EdDSA);
+    let okp = signer
+        .jwks()
+        .keys
+        .iter()
+        .find(|key| matches!(key, Jwk::Okp { .. }))
+        .unwrap();
+    assert_eq!(header.kid.as_deref(), Some(okp.kid()));
+    // An RS256 signature names the RSA key and verifies with it.
+    let rsa_signed = signer
+        .sign_as(SigningAlgorithm::Rs256, None, &claims)
+        .unwrap();
+    assert_eq!(decode_header(&rsa_signed).unwrap().alg, Algorithm::RS256);
     assert_eq!(
-        header.kid.as_deref(),
-        Some(signer.jwks().keys[0].kid.as_str())
+        verify(&rsa_signed, signer.jwks(), &issuer.canonical_url).unwrap(),
+        claims
     );
     assert_eq!(
         verify(&token, signer.jwks(), &issuer.canonical_url).unwrap(),
@@ -472,7 +491,8 @@ async fn a_key_that_cannot_be_opened_fails_closed() {
             .await
             .is_err()
     );
-    // Provisioning under the foreign key keeps the stored issuer and key.
+    // Provisioning under the foreign key keeps the stored issuer and its two
+    // first keys, adding none.
     let again = ensure_local_issuer(&storage, foreign.as_ref(), &base(), org)
         .await
         .unwrap();
@@ -483,7 +503,7 @@ async fn a_key_that_cannot_be_opened_fails_closed() {
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
 }
 
@@ -866,6 +886,15 @@ async fn id_token_hints_are_this_issuers_id_tokens() {
     let claims = verifier.validate_id_token_hint(&live).unwrap();
     assert_eq!(claims.aud, "client-1");
     assert_eq!(claims.sid.as_deref(), Some("sid-1"));
+    // An ID token of a client that agreed RS256 is a hint as well.
+    let rs256 = signer
+        .sign_as(
+            SigningAlgorithm::Rs256,
+            None,
+            &id_claims(&issuer.canonical_url, now + 60),
+        )
+        .unwrap();
+    assert!(verifier.validate_id_token_hint(&rs256).is_ok());
     let expired = signer
         .sign(None, &id_claims(&issuer.canonical_url, now - 3600))
         .unwrap();
@@ -893,22 +922,41 @@ async fn id_token_hints_are_this_issuers_id_tokens() {
 
 /// A client accepts the ID token of its own code redemption (OIDC Core 1.0
 /// §3.1.3.7): this issuer's, live, for this client, carrying the nonce the
-/// client sent. Another client's, an expired one, one with another nonce or
-/// none, and an access token are refused.
+/// client sent, in the algorithm it agreed. Another client's, an expired one,
+/// one with another nonce or none, one in the other algorithm of the same
+/// issuer, and an access token are refused.
 #[tokio::test]
 async fn an_id_token_is_the_clients_own() {
+    let rs256 = SigningAlgorithm::Rs256;
     let (registry, issuer) = registry().await;
     let signer = registry.signer(&issuer).await.unwrap();
     let verifier = registry.verifier(&issuer).await.unwrap();
     let now = jiff::Timestamp::now().as_second();
     let with_nonce = |mut claims: crate::jwt::IdTokenClaims, nonce: Option<&str>| {
         claims.nonce = nonce.map(str::to_owned);
-        signer.sign(None, &claims).unwrap()
+        signer.sign_as(rs256, None, &claims).unwrap()
     };
 
     let own = with_nonce(id_claims(&issuer.canonical_url, now + 60), Some("n-1"));
-    let claims = verifier.validate_id_token(&own, "client-1", "n-1").unwrap();
+    let claims = verifier
+        .validate_id_token(&own, "client-1", "n-1", rs256)
+        .unwrap();
     assert_eq!(claims.sub, "subject");
+    // The same claims signed EdDSA are valid for a client that agreed EdDSA,
+    // and refused for one that agreed RS256.
+    let mut eddsa_claims = id_claims(&issuer.canonical_url, now + 60);
+    eddsa_claims.nonce = Some("n-1".into());
+    let eddsa = signer.sign(None, &eddsa_claims).unwrap();
+    assert!(
+        verifier
+            .validate_id_token(&eddsa, "client-1", "n-1", SigningAlgorithm::EdDSA)
+            .is_ok()
+    );
+    assert!(
+        verifier
+            .validate_id_token(&eddsa, "client-1", "n-1", rs256)
+            .is_err()
+    );
 
     let mut other_client = id_claims(&issuer.canonical_url, now + 60);
     other_client.aud = "client-2".into();
@@ -924,7 +972,7 @@ async fn an_id_token_is_the_clients_own() {
     for token in refused {
         assert!(
             verifier
-                .validate_id_token(&token, "client-1", "n-1")
+                .validate_id_token(&token, "client-1", "n-1", rs256)
                 .is_err()
         );
     }

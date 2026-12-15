@@ -49,6 +49,63 @@ pub fn rsa_public_components(pkcs8_der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Cry
     Ok(components(&pair))
 }
 
+/// The PKCS#1 RSAPrivateKey (RFC 8017 A.1.2) inside the PKCS#8
+/// PrivateKeyInfo `pkcs8_der` (RFC 5208 §5): the form JWS signers take an
+/// RSA private key in. The key must be RSA.
+pub fn rsa_pkcs1_der(pkcs8_der: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    // RFC 3279 §2.3.1: rsaEncryption with NULL parameters.
+    const RSA_ALGORITHM: [u8; 15] = [
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    let malformed = || CryptoError::Provider("not a PKCS#8 RSA private key".into());
+    let (tag, info, rest) = der_read(pkcs8_der).ok_or_else(malformed)?;
+    if tag != 0x30 || !rest.is_empty() {
+        return Err(malformed());
+    }
+    // version INTEGER 0.
+    let (tag, version, info) = der_read(info).ok_or_else(malformed)?;
+    if tag != 0x02 || version != [0] {
+        return Err(malformed());
+    }
+    let algorithm = info.get(..RSA_ALGORITHM.len()).ok_or_else(malformed)?;
+    if algorithm != RSA_ALGORITHM {
+        return Err(malformed());
+    }
+    let (tag, key, _attributes) = der_read(&info[RSA_ALGORITHM.len()..]).ok_or_else(malformed)?;
+    if tag != 0x04 {
+        return Err(malformed());
+    }
+    Ok(Zeroizing::new(key.to_vec()))
+}
+
+/// One DER element of `input`: its tag, content and what follows it. Only
+/// definite lengths (X.690 §10.1), in their shortest form.
+fn der_read(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, input) = input.split_first()?;
+    let (&first, input) = input.split_first()?;
+    let (len, input) = if first < 0x80 {
+        (usize::from(first), input)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > core::mem::size_of::<usize>() {
+            return None;
+        }
+        let (bytes, input) = input.split_at_checked(count)?;
+        if bytes[0] == 0 {
+            return None;
+        }
+        let len = bytes
+            .iter()
+            .fold(0usize, |len, byte| (len << 8) | usize::from(*byte));
+        if len < 0x80 {
+            return None;
+        }
+        (len, input)
+    };
+    let (content, rest) = input.split_at_checked(len)?;
+    Some((tag, content, rest))
+}
+
 fn components(pair: &KeyPair) -> (Vec<u8>, Vec<u8>) {
     let public: PublicKeyComponents<Vec<u8>> = pair.public_key().into();
     (public.n, public.e)

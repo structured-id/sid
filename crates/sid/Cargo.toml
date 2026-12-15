@@ -16,8 +16,9 @@ sid-authn = { workspace = true, features = ["keyed", "password-operation"] }
 # The fixed CE built-in roles; no transport.
 sid-authz = { path = "../sid-authz", version = "0.2", default-features = false }
 sid-core = { workspace = true }
-# The primitives trait only: the host selects the provider.
-sid-crypto = { workspace = true }
+# The primitives trait, and the RSA public-key encoding issuer keys are
+# shown in; the host selects the provider.
+sid-crypto = { workspace = true, features = ["aws-lc"] }
 sid-keys = { workspace = true }
 # Verifies the Binding Passport and presentation of an identity signed in
 # through federation.

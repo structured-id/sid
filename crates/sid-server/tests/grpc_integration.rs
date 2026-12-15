@@ -12236,6 +12236,76 @@ async fn test_dcr_auth_method_default_and_unknown() {
     assert_eq!(registered.len(), 1, "registered: {registered:?}");
 }
 
+/// OIDC Registration 1.0 §2 `id_token_signed_response_alg`: a registration
+/// that names none agrees RS256, an explicit RS256 or EdDSA is stored as
+/// sent and returned with the client, and a value outside the enum is refused
+/// as `invalid_client_metadata` with nothing registered. An update replaces
+/// it like the rest of the metadata, left out going back to RS256.
+/// Bug prevented: a registration silently ignoring the requested algorithm,
+/// so an ordinary client expecting RS256 receives EdDSA ID tokens.
+#[tokio::test]
+async fn test_dcr_id_token_algorithm_is_agreed_at_registration() {
+    use sid_core::models::SigningAlgorithm;
+    use sid_proto::sid::v1::IdTokenSigningAlgorithm as Wire;
+    let storage = MockStorage::new().with_system_project();
+    let (storage, iat_token) = setup_iat_for_dcr(storage);
+    let svc = TestServices::new(storage);
+    let register = |name: &str, alg: i32| {
+        let mut req = dcr_request(&svc, name);
+        req.id_token_signed_response_alg = alg;
+        svc.project.register_client(bearer_request(req, &iat_token))
+    };
+
+    let mut registered = Vec::new();
+    for (name, sent, stored) in [
+        ("Omitted", Wire::Unspecified, SigningAlgorithm::Rs256),
+        ("RS256", Wire::Rs256, SigningAlgorithm::Rs256),
+        ("EdDSA", Wire::Eddsa, SigningAlgorithm::EdDSA),
+    ] {
+        let body = register(name, sent as i32).await.unwrap().into_inner();
+        let client = body.client.unwrap();
+        let shown = match stored {
+            SigningAlgorithm::Rs256 => Wire::Rs256,
+            SigningAlgorithm::EdDSA => Wire::Eddsa,
+        };
+        assert_eq!(client.id_token_signed_response_alg, shown as i32, "{name}");
+        let kept = svc
+            .storage
+            .get_oauth2_client(&client.client_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.id_token_signed_response_alg, stored, "{name}");
+        registered.push((client.client_id, body.registration_access_token));
+    }
+
+    let err = register("Unknown", 99).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert_eq!(
+        metadata_refusal(&err),
+        (
+            "invalid_client_metadata".into(),
+            "id_token_signed_response_alg".into()
+        )
+    );
+    let all = svc
+        .storage
+        .list_oauth2_clients_by_project(sid_core::models::ProjectId::SYSTEM, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3, "registered: {all:?}");
+
+    // The EdDSA client's update leaving the algorithm out agrees RS256.
+    let (eddsa_client, rat) = &registered[2];
+    let updated = svc
+        .project
+        .update_registered_client(bearer_request(full_update(&svc, eddsa_client), rat))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(updated.id_token_signed_response_alg, Wire::Rs256 as i32);
+}
+
 /// A confidential application created by an administrator authenticates with
 /// the default method, `client_secret_basic` (RFC 7591 §2, OIDC Core 1.0 §9).
 #[tokio::test]

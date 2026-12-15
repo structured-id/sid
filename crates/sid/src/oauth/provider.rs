@@ -211,8 +211,8 @@ impl OAuth {
                             r#use: "sig".into(),
                             alg,
                             kid,
-                            crv: "Ed25519".into(),
-                            x: URL_SAFE_NO_PAD.encode(x),
+                            crv: Some("Ed25519".into()),
+                            x: Some(URL_SAFE_NO_PAD.encode(x)),
                             ..Default::default()
                         },
                         // RFC 7518 §6.3.1.
@@ -221,8 +221,8 @@ impl OAuth {
                             r#use: "sig".into(),
                             alg,
                             kid,
-                            n: URL_SAFE_NO_PAD.encode(modulus),
-                            e: URL_SAFE_NO_PAD.encode(exponent),
+                            n: Some(URL_SAFE_NO_PAD.encode(modulus)),
+                            e: Some(URL_SAFE_NO_PAD.encode(exponent)),
                             ..Default::default()
                         },
                     }

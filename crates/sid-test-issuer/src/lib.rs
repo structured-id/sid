@@ -1059,6 +1059,8 @@ fn sign_in_client(
         token_endpoint_auth_method: TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        // The registration default (OIDC Registration 1.0 §2).
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: resource.created_at,

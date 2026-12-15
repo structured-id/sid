@@ -38,14 +38,14 @@ async fn installation(provisioned: bool) -> (Arc<dyn StorageBackend>, OidcIssuer
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [1; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([1; 32]),
         sealed_private_key: vec![1],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
     storage
-        .insert_oidc_issuer(&issuer, &key, ctx())
+        .insert_oidc_issuer(&issuer, &[key], ctx())
         .await
         .unwrap();
     if provisioned {
@@ -127,7 +127,13 @@ async fn an_issuer_is_described_as_the_registry_holds_it() {
         .unwrap()
         .unwrap();
     assert_eq!(record.issuer, issuer.canonical_url);
-    assert_eq!(record.keys, [("kid".to_owned(), [1; 32])]);
+    assert_eq!(
+        record.keys,
+        [(
+            "kid".to_owned(),
+            sid_core::models::IssuerPublicKey::Ed25519([1; 32])
+        )]
+    );
 
     let other = IssuerHandle::generate().to_string();
     assert_eq!(source.issuer(&other).await.unwrap(), None);
