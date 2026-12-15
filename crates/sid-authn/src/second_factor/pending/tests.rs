@@ -593,13 +593,7 @@ async fn a_recovery_code_kept_before_its_spend_counts_only_once_spent() {
 
     // The process stops after the factor is kept, before the spend commits.
     let factor = CompletingFactor::from(crate::second_factor::RECOVERY_CODE_AMR);
-    let first = spend().await;
-    assert!(
-        h.proofs
-            .keep_factor(&pending, &factor, Some(&first))
-            .await
-            .unwrap()
-    );
+    assert!(h.proofs.keep_factor(&pending, &factor, true).await.unwrap());
     assert!(
         !may_register_passkey(&h, &pending).await.unwrap(),
         "an unspent code proves nothing"
@@ -623,6 +617,85 @@ async fn a_recovery_code_kept_before_its_spend_counts_only_once_spent() {
             .await
             .unwrap(),
         1
+    );
+}
+
+/// Two pending sign-ins verify the same recovery code at once while each
+/// still owes its passkey: one spend commits, and only that context counts
+/// the code. The other, whose spend lost, proves nothing more. Bug
+/// prevented: one single-use code completing two sign-ins, the loser taking
+/// the winner's spend as its own.
+#[tokio::test]
+async fn a_recovery_code_counts_only_for_the_context_that_spent_it() {
+    let h = host().await;
+    *h.passkey.lock().unwrap() = true;
+    let (first, _) = pending(&h).await;
+    let mut second = Session::new_awaiting_second_factor(
+        first.profile_id,
+        None,
+        AuthLevel::Basic,
+        vec!["pwd".to_string()],
+    );
+    BrowserCredential::bind(&mut second);
+    let hashes: Vec<String> = ["AAAA-1111", "BBBB-2222"]
+        .iter()
+        .map(|code| crate::hash_code(&crate::normalize_code(code)))
+        .collect();
+    let set = Credential::new(
+        first.profile_id,
+        CredentialType::Recovery,
+        CredentialData::new(serde_json::to_vec(&hashes).unwrap()),
+        None,
+    );
+    h.store.create_credential(&set, ctx()).await.unwrap();
+    let ceremonies = crate::second_factor::FactorCeremonies::<ProfileId>::new(
+        "https://sid.example.com".to_string(),
+        "profile",
+        Arc::new(InProcessCeremonyState::new()),
+        h.keys.clone(),
+    );
+    // Both read the set before either spends.
+    let spend = || async {
+        ceremonies
+            .recovery_spend(&h.store, first.profile_id, "AAAA-1111")
+            .await
+            .unwrap()
+            .0
+    };
+    let for_first = spend().await;
+    // The second's spend, read before the first committed, then loses.
+    let for_second = spend().await;
+    let factor = CompletingFactor::from(crate::second_factor::RECOVERY_CODE_AMR);
+    // The second keeps its evidence first and is then outrun by the first.
+    assert!(h.proofs.keep_factor(&second, &factor, true).await.unwrap());
+    let won = complete_second_factor(
+        &h,
+        first.clone(),
+        crate::second_factor::RECOVERY_CODE_AMR,
+        CeremonyClient::Browser,
+        None,
+        Some(for_first),
+    )
+    .await
+    .expect("the first spend commits");
+    assert!(matches!(won, PendingOutcome::RegisterPasskey));
+    assert!(may_register_passkey(&h, &first).await.unwrap());
+    // The second's spend of the code already spent commits nothing.
+    assert!(
+        complete_second_factor(
+            &h,
+            second.clone(),
+            crate::second_factor::RECOVERY_CODE_AMR,
+            CeremonyClient::Browser,
+            None,
+            Some(for_second),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        !may_register_passkey(&h, &second).await.unwrap(),
+        "the code paid for the first context only"
     );
 }
 

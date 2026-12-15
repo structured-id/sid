@@ -107,58 +107,48 @@ impl FirstFactorFence {
     }
 }
 
+/// The namespace of the receipts a code's spend leaves for the pending
+/// context it paid for.
+const FACTOR_SPEND_NAMESPACE: &str = "pending-factor-spend";
+
+/// The method a factor's spend for a pending context records.
+const FACTOR_SPEND_METHOD: &str = "spend_for_pending_factor";
+
 /// A further factor verified for a pending context whose sign-in still owed
 /// a registration then: kept with the context so its completion counts it
 /// and the factor is not asked again. A factor a recovery code pays for is
-/// kept before the code is spent and counts only once it is.
+/// kept before the code is spent and counts only with the receipt the spend
+/// committed for this context.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct KeptFactor {
     methods: Vec<String>,
     level: AuthLevel,
-    paid_by: Option<PaidBy>,
+    paid: bool,
 }
 
-/// The recovery code a kept factor is paid with: its set and the hash the
-/// set loses when the code is spent.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct PaidBy {
-    set: uuid::Uuid,
-    code: String,
+/// The key of the receipt a spend leaves for `pending`.
+fn spend_receipt<O>(pending: &Session<O>) -> Result<OperationKey, PendingError> {
+    OperationKey::parse(&format!("pending:{}", pending.id))
+        .map_err(|e| PendingError::Internal(format!("name a factor spend: {e}")))
 }
 
-impl PaidBy {
-    /// What `spend` pays with: the hash its set keeps before and not after.
-    fn of(spend: &FactorSpend) -> Result<Self, PendingError> {
-        let hashes = |data: &[u8]| {
-            serde_json::from_slice::<Vec<String>>(data)
-                .map_err(|e| PendingError::Internal(format!("read recovery code set: {e}")))
-        };
-        let left = hashes(&spend.spend.left)?;
-        let code = hashes(&spend.spend.read)?
-            .into_iter()
-            .find(|h| !left.contains(h))
-            .ok_or_else(|| PendingError::Internal("the spend spends no code".into()))?;
-        Ok(Self {
-            set: spend.spend.credential.0,
-            code,
-        })
-    }
-
-    /// Whether the code is spent: its set no longer keeps it.
-    async fn spent<O: Send + Sync>(
-        &self,
-        credentials: &dyn CredentialStore<Owner = O>,
-    ) -> Result<bool, PendingError> {
-        let Some(set) = credentials
-            .get_credential(sid_core::models::CredentialId(self.set))
-            .await?
-        else {
-            return Ok(false);
-        };
-        let kept: Vec<String> = serde_json::from_slice(set.data.expose())
-            .map_err(|e| PendingError::Internal(format!("read recovery code set: {e}")))?;
-        Ok(!kept.contains(&self.code))
-    }
+/// `ctx` with the receipt of a spend paying for `pending`'s factor: it
+/// commits with the spend, so only the context whose spend committed holds
+/// one.
+fn with_spend_receipt<O>(
+    ctx: MutationContext,
+    pending: &Session<O>,
+) -> Result<MutationContext, PendingError> {
+    Ok(ctx.with_operation(
+        sid_core::models::OperationCompletion::new(
+            FACTOR_SPEND_NAMESPACE,
+            spend_receipt(pending)?,
+            FACTOR_SPEND_METHOD,
+            &[],
+            Vec::new(),
+        )
+        .retained_until(pending.expires_at),
+    ))
 }
 
 /// What each pending context's first factor proved, keyed by the context:
@@ -186,20 +176,20 @@ impl FirstFactorProofs {
         }
     }
 
-    /// Keep `factor`, verified for `pending` and paid by `spend` when a code
-    /// pays for it, for as long as the context lives; `false` when it could
-    /// not be kept. Kept before the spend commits: the two stores share no
-    /// transaction, and a factor whose code is not spent counts for nothing.
+    /// Keep `factor`, verified for `pending` and `paid` for by a code's
+    /// spend, for as long as the context lives; `false` when it could not be
+    /// kept. Kept before the spend commits: the two stores share no
+    /// transaction, and a paid factor counts only with its spend's receipt.
     pub async fn keep_factor<O>(
         &self,
         pending: &Session<O>,
         factor: &CompletingFactor<'_>,
-        spend: Option<&FactorSpend>,
+        paid: bool,
     ) -> Result<bool, PendingError> {
         let kept = KeptFactor {
             methods: factor.methods.iter().map(|m| (*m).to_owned()).collect(),
             level: factor.level,
-            paid_by: spend.map(PaidBy::of).transpose()?,
+            paid,
         };
         Ok(self
             .factors
@@ -208,17 +198,21 @@ impl FirstFactorProofs {
     }
 
     /// `pending`'s authentication with the further factor kept for it, if
-    /// any and paid for: what the context has proved so far.
-    pub async fn proved<O: Clone + Send + Sync>(
+    /// any and, when a code pays for it, with its spend's receipt in
+    /// `operations`: what the context has proved so far.
+    pub async fn proved<O: Clone>(
         &self,
-        credentials: &dyn CredentialStore<Owner = O>,
+        operations: &dyn OperationResultStore,
         pending: &Session<O>,
     ) -> Result<Session<O>, PendingError> {
         let Some(kept) = self.factors.read(&pending.id.to_string()).await? else {
             return Ok(pending.clone());
         };
-        if let Some(paid_by) = &kept.paid_by
-            && !paid_by.spent(credentials).await?
+        if kept.paid
+            && operations
+                .get_operation_result(FACTOR_SPEND_NAMESPACE, &spend_receipt(pending)?)
+                .await?
+                .is_none()
         {
             return Ok(pending.clone());
         }
@@ -640,7 +634,7 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     {
         if !host
             .proofs()
-            .keep_factor(&pending, &factor, spend.as_ref())
+            .keep_factor(&pending, &factor, spend.is_some())
             .await?
         {
             return Err(PendingError::Internal("keep the verified factor".into()).into());
@@ -652,14 +646,23 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
                 spend.spend.credential.0.to_string(),
             ))
             .for_purpose(MutationPurpose::SignIn);
-            let credential = spend.spend.credential;
-            let spent = host
+            let ctx = with_spend_receipt(spend.into_context(ctx), &pending)?;
+            let credential = ctx
+                .spend
+                .as_ref()
+                .map(|spend| spend.credential)
+                .ok_or_else(|| PendingError::Internal("a spend without its credential".into()))?;
+            match host
                 .credentials()
-                .mark_credential_used(credential, spend.into_context(ctx))
+                .mark_credential_used(credential, ctx)
                 .await
-                .map_err(PendingError::from)?;
-            if !spent {
-                return Err(PendingError::AuthenticationFailed.into());
+            {
+                Ok(true) => {}
+                Ok(false) => return Err(PendingError::AuthenticationFailed.into()),
+                // Another code of this context committed its receipt first:
+                // the context is paid for, and this code stays unspent.
+                Err(sid_core::Error::OperationCompleted(_)) => {}
+                Err(e) => return Err(PendingError::from(e).into()),
             }
         }
         return Ok(PendingOutcome::RegisterPasskey);
@@ -741,7 +744,7 @@ pub async fn may_register_passkey<H: PendingSignInHost>(
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
     let requirements = host.requirements(pending.profile_id).await?;
-    let proved = host.proofs().proved(host.credentials(), pending).await?;
+    let proved = host.proofs().proved(host.operations(), pending).await?;
     Ok(only_registration_left(
         &requirements,
         &proved,
@@ -770,7 +773,7 @@ pub async fn complete_registration<H: PendingSignInHost>(
     let mut decided_again = false;
     loop {
         let requirements = host.requirements(owner).await?;
-        let proved = host.proofs().proved(host.credentials(), &pending).await?;
+        let proved = host.proofs().proved(host.operations(), &pending).await?;
         if let LoginDecision::StepUp(unmet) = requirements.decide(&proved, Timestamp::now()) {
             return Err(PendingError::StepUp(unmet).into());
         }
