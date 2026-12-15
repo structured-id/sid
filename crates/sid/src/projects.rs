@@ -251,6 +251,9 @@ pub struct Projects {
     org: model::OrgId,
     /// That organization's OIDC issuer, the one its applications configure.
     issuer: model::OidcIssuer,
+    /// The issuers' signers: a client agrees only an ID token algorithm its
+    /// issuer signs with.
+    signers: Arc<sid_authn::issuer::IssuerRegistry>,
     /// What registering another organization's federation site needs; an
     /// installation without it registers none.
     sites: Option<SiteRegistrar>,
@@ -299,13 +302,50 @@ const ADD_RESOURCE_FIELDS: ResourceFields = ResourceFields {
 };
 
 impl Projects {
-    pub fn new(storage: Arc<dyn StorageBackend>, issuer: model::OidcIssuer) -> Self {
+    pub fn new(
+        storage: Arc<dyn StorageBackend>,
+        issuer: model::OidcIssuer,
+        signers: Arc<sid_authn::issuer::IssuerRegistry>,
+    ) -> Self {
         Self {
             storage,
             org: issuer.recipient_org,
             issuer,
+            signers,
             sites: None,
         }
+    }
+
+    /// Refuse `client` when its issuer signs no ID token in the algorithm
+    /// it agreed (OIDC Registration 1.0 §2): the host's provider makes no
+    /// key of it or signs none with it. No other algorithm stands in.
+    async fn agreed_algorithm_signed(&self, client: &OAuth2Client) -> Result<(), ProjectError> {
+        if !client.receives_id_tokens() {
+            return Ok(());
+        }
+        let Some(issuer) = self.client_issuer(client).await? else {
+            warn!(client_id = %client.client_id, "application without an issuer here");
+            return Err(ProjectError::Internal);
+        };
+        self.issuer_signs(&issuer, client).await
+    }
+
+    /// Refuse `client`'s ID token agreement unless `issuer` signs ID tokens
+    /// in that algorithm. A client that is never issued an ID token, one not
+    /// allowed `openid`, agrees nothing that needs signing.
+    async fn issuer_signs(
+        &self,
+        issuer: &model::OidcIssuer,
+        client: &OAuth2Client,
+    ) -> Result<(), ProjectError> {
+        let algorithm = client.id_token_signed_response_alg;
+        if !client.receives_id_tokens() || self.signers.signer(issuer).await?.signs(algorithm) {
+            return Ok(());
+        }
+        Err(metadata_refusal(
+            "id_token_signed_response_alg",
+            format!("the issuer signs no ID token with {}", algorithm.as_str()),
+        ))
     }
 
     /// These projects, registering other organizations' federation sites
@@ -685,6 +725,11 @@ impl Projects {
             // The documented registration value (registration metadata A):
             // issuer-relative public, which does not decide a user's subject.
             subject_type: model::SubjectType::Public,
+            // As agreed at creation; unspecified is the registration default,
+            // RS256 (OIDC Registration 1.0 §2).
+            id_token_signed_response_alg: requested_id_token_algorithm(
+                settings.id_token_signed_response_alg,
+            )?,
             sector_identifier_uri: None,
             contacts: vec![],
             client_id_issued_at: now,
@@ -1211,6 +1256,7 @@ impl Projects {
                     .into());
                 }
                 let (client, client_secret) = self.new_client(&app, settings, site)?;
+                self.agreed_algorithm_signed(&client).await?;
                 // The application as this addition leaves it: its stored
                 // roles and the new client.
                 let mut view = self.application_view(&app).await?;
@@ -1541,6 +1587,8 @@ impl Projects {
         // before any credential is generated or anything is written.
         dcr::validate_registration_request(&dcr_req)
             .map_err(|e| dcr_refusal(e, RegistrationCheck::Metadata))?;
+        let id_token_signed_response_alg =
+            requested_id_token_algorithm(req.id_token_signed_response_alg)?;
 
         // Validate IAT constraints
         dcr::validate_iat_constraints(&iat, &dcr_req)
@@ -1604,6 +1652,7 @@ impl Projects {
             token_endpoint_auth_method: dcr_req.token_endpoint_auth_method,
             response_types: req.response_types,
             subject_type: dcr_req.subject_type,
+            id_token_signed_response_alg,
             sector_identifier_uri: req.sector_identifier_uri,
             contacts: req.contacts,
             client_id_issued_at: now,
@@ -1644,6 +1693,10 @@ impl Projects {
         if let Some(problem) = client.credential_problem() {
             return Err(metadata_refusal("token_endpoint_auth_method", problem));
         }
+        // An OpenID client's algorithm left out is RS256 all the same: an
+        // issuer that signs none refuses the registration rather than agree
+        // another (OIDC Registration 1.0 §2).
+        self.issuer_signs(&self.issuer, &client).await?;
 
         // One transaction: the token's use is counted under a lock and the
         // client inserted, so concurrent registrations cannot exceed the limit
@@ -1747,6 +1800,10 @@ impl Projects {
         client.contacts = req.contacts;
         client.allowed_scopes = req.scope;
         client.post_logout_redirect_uris = req.post_logout_redirect_uris;
+        // Replaced like the rest: left out, the client agrees RS256.
+        client.id_token_signed_response_alg =
+            requested_id_token_algorithm(req.id_token_signed_response_alg)?;
+        self.agreed_algorithm_signed(&client).await?;
         // The client's own DPoP declaration is replaced like any metadata it
         // sends (left out: none); the issuer's mode and proof age limit are
         // not the client's to edit and stay. Declaring itself bound while the
@@ -2004,6 +2061,7 @@ impl Projects {
         let (client, client_secret) = match req.client {
             Some(settings) => {
                 let (client, secret) = self.new_client(&app, settings, site)?;
+                self.agreed_algorithm_signed(&client).await?;
                 (Some(client), secret)
             }
             None => (None, None),
@@ -2183,6 +2241,9 @@ impl Projects {
         // would accept; a change of activity alone is not held to it.
         if edits_settings {
             check_registered_metadata(&client)?;
+            // Allowing `openid` makes it a client of ID tokens in its
+            // agreed algorithm, which its issuer must sign.
+            self.agreed_algorithm_signed(&client).await?;
         }
 
         // The application as this edit leaves it: the store applies the edit
@@ -2513,6 +2574,21 @@ fn requested_subject_type(proto: i32) -> Result<model::SubjectType, ProjectError
         Err(_) => Err(metadata_refusal(
             "subject_type",
             "subject_type is not a known value. Supported value: 'public'.",
+        )),
+    }
+}
+
+/// The ID token algorithm a registration asks for (OIDC Registration 1.0 §2
+/// `id_token_signed_response_alg`): unspecified is that section's default,
+/// RS256; a value outside the enum is refused, never read as the default.
+fn requested_id_token_algorithm(proto: i32) -> Result<model::SigningAlgorithm, ProjectError> {
+    use v1::IdTokenSigningAlgorithm as Proto;
+    match Proto::try_from(proto) {
+        Ok(Proto::Unspecified | Proto::Rs256) => Ok(model::SigningAlgorithm::Rs256),
+        Ok(Proto::Eddsa) => Ok(model::SigningAlgorithm::EdDSA),
+        Err(_) => Err(metadata_refusal(
+            "id_token_signed_response_alg",
+            "id_token_signed_response_alg is not supported. Supported values: 'RS256', 'EdDSA'.",
         )),
     }
 }

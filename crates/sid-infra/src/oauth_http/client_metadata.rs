@@ -6,8 +6,8 @@
 use serde_json::{Map, Value};
 use sid_proto::google::api::HttpBody;
 use sid_proto::sid::v1::{
-    ApplicationType, OAuthClient, RegisterClientRequest, SubjectType, TokenEndpointAuthMethod,
-    UpdateRegisteredClientRequest,
+    ApplicationType, IdTokenSigningAlgorithm, OAuthClient, RegisterClientRequest, SubjectType,
+    TokenEndpointAuthMethod, UpdateRegisteredClientRequest,
 };
 
 /// Why a body is not client metadata the endpoint can read: the field it
@@ -53,6 +53,9 @@ pub struct Metadata {
     /// RFC 9449 §5.2 `dpop_bound_access_tokens`; left out, the client
     /// declares no requirement of its own.
     pub dpop_bound_access_tokens: Option<bool>,
+    /// OIDC Registration 1.0 §2 `id_token_signed_response_alg`; left out
+    /// (unspecified), the registration agrees RS256.
+    pub id_token_signed_response_alg: IdTokenSigningAlgorithm,
 }
 
 impl Metadata {
@@ -109,6 +112,10 @@ impl Metadata {
                     ));
                 }
             },
+            id_token_signed_response_alg: string(&object, "id_token_signed_response_alg")?
+                .map_or(Ok(IdTokenSigningAlgorithm::Unspecified), |alg| {
+                    id_token_algorithm(&alg)
+                })?,
         })
     }
 
@@ -134,6 +141,7 @@ impl Metadata {
             jwks: self.jwks,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
             dpop_bound_access_tokens: self.dpop_bound_access_tokens,
+            id_token_signed_response_alg: self.id_token_signed_response_alg.into(),
         }
     }
 
@@ -169,6 +177,7 @@ impl Metadata {
             jwks: self.jwks,
             post_logout_redirect_uris: self.post_logout_redirect_uris,
             dpop_bound_access_tokens: self.dpop_bound_access_tokens,
+            id_token_signed_response_alg: self.id_token_signed_response_alg.into(),
         })
     }
 }
@@ -239,6 +248,19 @@ fn subject_type(value: &str) -> Result<SubjectType, Invalid> {
         _ => Err(Invalid::field(
             "subject_type",
             "subject_type is not a known value. Supported value: 'public'.",
+        )),
+    }
+}
+
+/// An `id_token_signed_response_alg` value (OIDC Registration 1.0 §2): one
+/// the issuer signs with. Any other is refused, never replaced by RS256.
+fn id_token_algorithm(value: &str) -> Result<IdTokenSigningAlgorithm, Invalid> {
+    match value {
+        "RS256" => Ok(IdTokenSigningAlgorithm::Rs256),
+        "EdDSA" => Ok(IdTokenSigningAlgorithm::Eddsa),
+        _ => Err(Invalid::field(
+            "id_token_signed_response_alg",
+            "id_token_signed_response_alg is not supported. Supported values: 'RS256', 'EdDSA'.",
         )),
     }
 }
@@ -322,6 +344,13 @@ pub fn client_information(
     body.insert("application_type".into(), kind.into());
     // Scoped issuers register only the issuer-relative public subject type.
     body.insert("subject_type".into(), "public".into());
+    // A stored client always has its algorithm; OIDC Registration 1.0 §3.2
+    // returns every registered value.
+    let alg = match application.id_token_signed_response_alg() {
+        IdTokenSigningAlgorithm::Eddsa => "EdDSA",
+        IdTokenSigningAlgorithm::Rs256 | IdTokenSigningAlgorithm::Unspecified => "RS256",
+    };
+    body.insert("id_token_signed_response_alg".into(), alg.into());
     if !application.contacts.is_empty() {
         body.insert("contacts".into(), application.contacts.clone().into());
     }

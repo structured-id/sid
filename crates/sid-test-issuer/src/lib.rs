@@ -109,13 +109,14 @@ pub fn totp_code(seed: &[u8]) -> String {
     sid_authn::generate_current_totp(seed)
 }
 
-/// The field-encryption key manager of the test installation.
+/// The field-encryption key manager of the test installation, over the
+/// server's own selection (aws-lc), which also generates RSA keys.
 fn key_manager() -> Arc<dyn sid_keys::KeyManager> {
     Arc::new(
         sid_keys::SoftwareKeyManager::new(
             secrecy::SecretBox::new(Box::new([0x5Au8; 32])),
             vec![sid_keys::KeyVersionParams::new(1, vec![0x01; 32], "key-v1")],
-            Arc::new(sid_crypto::RustCryptoPrimitives::new()),
+            Arc::new(sid_crypto::AwsLcPrimitives::new()),
         )
         .expect("test key manager"),
     )
@@ -1059,6 +1060,8 @@ fn sign_in_client(
         token_endpoint_auth_method: TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        // The registration default (OIDC Registration 1.0 §2).
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: resource.created_at,

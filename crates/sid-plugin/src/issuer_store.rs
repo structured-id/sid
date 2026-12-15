@@ -22,14 +22,15 @@ pub trait IssuerStore: Send + Sync {
     /// The issuer named by `handle`.
     async fn oidc_issuer_by_handle(&self, handle: &IssuerHandle) -> Result<Option<OidcIssuer>>;
 
-    /// Store `issuer` with its generation-1 signing key in one transaction.
-    /// Returns `false`, writing nothing, when its authority and organization
-    /// already have an issuer: concurrent provisioners agree on the first.
-    /// A key of another issuer or generation is a validation error.
+    /// Store `issuer` with its first signing keys, one active key of each
+    /// algorithm as generations 1, 2, …, in one transaction. Returns `false`,
+    /// writing nothing, when its authority and organization already have an
+    /// issuer: concurrent provisioners agree on the first. Keys that are not
+    /// such a history of this issuer are a validation error.
     async fn insert_oidc_issuer(
         &self,
         issuer: &OidcIssuer,
-        first_key: &IssuerSigningKey,
+        first_keys: &[IssuerSigningKey],
         ctx: MutationContext,
     ) -> Result<bool>;
 

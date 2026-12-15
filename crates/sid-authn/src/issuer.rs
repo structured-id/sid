@@ -21,7 +21,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use sid_core::models::{
-    AuditEntry, IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, OidcIssuer, OrgId,
+    AuditEntry, IssuerAuthority, IssuerHandle, IssuerId, IssuerPublicKey, IssuerSigningKey,
+    OidcIssuer, OrgId, SigningAlgorithm,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_keys::KeyManager;
@@ -186,13 +187,21 @@ async fn ensure_issuer(
         recipient_org: org,
         created_at: jiff::Timestamp::now(),
     };
-    let first_key = new_signing_key(keys, &issuer, 1, true).await?;
+    // The first key of each algorithm signs from the start: EdDSA for the
+    // issuer's own tokens, RS256 for ID tokens of clients that expect it,
+    // when the host's selected operations generate RSA keys. A generation
+    // that fails fails the issuer's creation; it is not taken for its absence.
+    let mut first_keys =
+        vec![new_signing_key(keys, &issuer, 1, SigningAlgorithm::EdDSA, true).await?];
+    if keys.rsa_key_generation().is_some() {
+        first_keys.push(new_signing_key(keys, &issuer, 2, SigningAlgorithm::Rs256, true).await?);
+    }
     // Replicas starting together race here: the first insert is kept and
     // every one of them reads that one back below.
     storage
         .insert_oidc_issuer(
             &issuer,
-            &first_key,
+            &first_keys,
             AuditEntry::system("oidc_issuer.created", issuer.id.to_string()).into(),
         )
         .await?;
@@ -512,17 +521,46 @@ async fn new_signing_key(
     keys: &dyn KeyManager,
     issuer: &OidcIssuer,
     generation: u32,
+    algorithm: SigningAlgorithm,
     active: bool,
 ) -> SidResult<IssuerSigningKey> {
-    let mut seed = Zeroizing::new([0u8; 32]);
-    rand::rngs::SysRng
-        .try_fill_bytes(seed.as_mut())
-        .map_err(|e| SidError::Internal(format!("operating system random source: {e}")))?;
-    let public_key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    // The private half as sealed: an Ed25519 seed, or an RSA key as PKCS#8.
+    let (public_key, private_key): (IssuerPublicKey, Zeroizing<Vec<u8>>) = match algorithm {
+        SigningAlgorithm::EdDSA => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            rand::rngs::SysRng
+                .try_fill_bytes(seed.as_mut())
+                .map_err(|e| SidError::Internal(format!("operating system random source: {e}")))?;
+            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            (
+                IssuerPublicKey::Ed25519(public),
+                Zeroizing::new(seed.to_vec()),
+            )
+        }
+        SigningAlgorithm::Rs256 => {
+            // The host's selected operations generate it; without them this
+            // installation makes no RSA key, which only this request needs.
+            let generation = keys.rsa_key_generation().ok_or_else(|| {
+                SidError::Validation(
+                    "the host's cryptographic provider generates no RSA signing key".into(),
+                )
+            })?;
+            let generated = generation
+                .generate_rsa_2048()
+                .map_err(|e| SidError::Internal(format!("generating issuer RSA key: {e}")))?;
+            (
+                IssuerPublicKey::Rsa {
+                    modulus: generated.modulus,
+                    exponent: generated.exponent,
+                },
+                generated.pkcs8_der,
+            )
+        }
+    };
     let sealed_private_key = sealed_secret::seal(
         keys,
         &IssuerSigningKey::sealing_context(issuer.id, generation),
-        seed.as_ref(),
+        &private_key,
     )
     .await
     .map_err(|e| SidError::Internal(format!("sealing issuer signing key: {e}")))?;
@@ -541,18 +579,59 @@ async fn new_signing_key(
     })
 }
 
-/// The JWS `kid` of a public key: its SHA-256 thumbprint, base64url.
-fn key_id(public_key: &[u8; 32]) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(public_key))
+/// The JWS `kid` of a public key: the SHA-256 of the Ed25519 key, or of the
+/// RSA modulus followed by its exponent, base64url. The key kinds have
+/// different lengths, so the two never name each other's keys.
+fn key_id(public_key: &IssuerPublicKey) -> String {
+    let mut digest = Sha256::new();
+    match public_key {
+        IssuerPublicKey::Ed25519(key) => digest.update(key),
+        IssuerPublicKey::Rsa { modulus, exponent } => {
+            digest.update(modulus);
+            digest.update(exponent);
+        }
+    }
+    URL_SAFE_NO_PAD.encode(digest.finalize())
 }
 
-/// Signs tokens as one issuer, with its current key, and publishes the
-/// issuer's public keys.
-pub struct IssuerSigner {
-    issuer: OidcIssuer,
+/// The JWK publishing `key` under its `kid` for its algorithm.
+fn public_jwk(key: &IssuerSigningKey) -> Jwk {
+    match &key.public_key {
+        IssuerPublicKey::Ed25519(x) => Jwk::Okp {
+            use_field: "sig".into(),
+            alg: SigningAlgorithm::EdDSA.as_str().into(),
+            kid: key.key_id.clone(),
+            crv: "Ed25519".into(),
+            x: URL_SAFE_NO_PAD.encode(x),
+        },
+        IssuerPublicKey::Rsa { modulus, exponent } => Jwk::Rsa {
+            use_field: "sig".into(),
+            alg: SigningAlgorithm::Rs256.as_str().into(),
+            kid: key.key_id.clone(),
+            n: URL_SAFE_NO_PAD.encode(modulus),
+            e: URL_SAFE_NO_PAD.encode(exponent),
+        },
+    }
+}
+
+/// One algorithm's Active key, opened for signing.
+struct ActiveKey {
+    algorithm: SigningAlgorithm,
     generation: u32,
     key_id: String,
     encoding_key: EncodingKey,
+}
+
+/// Signs tokens as one issuer, with the Active key of the algorithm each
+/// token needs, and publishes the issuer's public keys.
+pub struct IssuerSigner {
+    issuer: OidcIssuer,
+    /// The Active key of each algorithm the issuer has one for and the host's
+    /// provider signs with.
+    active: Vec<ActiveKey>,
+    /// The Active generation of each algorithm it was opened from, signing
+    /// or not, to tell whether it still matches the store.
+    opened_from: Vec<(SigningAlgorithm, u32)>,
     jwks: JwkSet,
 }
 
@@ -560,10 +639,103 @@ impl std::fmt::Debug for IssuerSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IssuerSigner")
             .field("issuer", &self.issuer.canonical_url)
-            .field("key_id", &self.key_id)
-            .field("encoding_key", &"[REDACTED]")
+            .field(
+                "active",
+                &self
+                    .active
+                    .iter()
+                    .map(|key| (key.algorithm.as_str(), key.key_id.as_str()))
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
+}
+
+/// Open the Active `key` of `issuer` under `keys` for signing, checking the
+/// private key against its stored public key; `None` for an RSA key the
+/// host's JWT provider signs nothing with.
+async fn open_active(
+    keys: &dyn KeyManager,
+    issuer: &OidcIssuer,
+    key: &IssuerSigningKey,
+) -> SidResult<Option<ActiveKey>> {
+    let opened = sealed_secret::open(
+        keys,
+        &IssuerSigningKey::sealing_context(issuer.id, key.generation),
+        &key.sealed_private_key,
+    )
+    .await
+    .map_err(|e| {
+        SidError::Internal(format!(
+            "cannot open signing key {} of issuer {}: {e}",
+            key.generation, issuer.id
+        ))
+    })?;
+    let mismatch = || {
+        SidError::Internal(format!(
+            "issuer {} signing key {} does not match its stored public key",
+            issuer.id, key.generation
+        ))
+    };
+    let encoding_key = match &key.public_key {
+        IssuerPublicKey::Ed25519(public) => {
+            let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+                opened
+                    .secret
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| mismatch())?,
+            );
+            let signing_key = SigningKey::from_bytes(&seed);
+            if signing_key.verifying_key().to_bytes() != *public {
+                return Err(mismatch());
+            }
+            let der = signing_key
+                .to_pkcs8_der()
+                .map_err(|e| SidError::Internal(format!("encoding issuer signing key: {e}")))?;
+            EncodingKey::from_ed_der(der.as_bytes())
+        }
+        IssuerPublicKey::Rsa { modulus, exponent } => {
+            let (n, e) = sid_crypto::rsa_key::rsa_public_components(&opened.secret)
+                .map_err(|_| mismatch())?;
+            if (&n, &e) != (modulus, exponent) {
+                return Err(mismatch());
+            }
+            // The signer takes the PKCS#1 key inside the stored PKCS#8.
+            let pkcs1 =
+                sid_crypto::rsa_key::rsa_pkcs1_der(&opened.secret).map_err(|_| mismatch())?;
+            let encoding_key = EncodingKey::from_rsa_der(&pkcs1);
+            // The host's JWT provider reads the whole private key as it builds
+            // a signer: a key it refuses is no key of this issuer, and a
+            // provider that signs no RS256 leaves the key unused for signing.
+            let provider = jsonwebtoken::crypto::CryptoProvider::try_get_default()
+                .ok_or_else(|| SidError::Internal("no JWT provider is selected".into()))?;
+            let signer = match (provider.signer_factory)(&Algorithm::RS256, &encoding_key) {
+                Ok(signer) => signer,
+                Err(e) if *e.kind() == jsonwebtoken::errors::ErrorKind::InvalidAlgorithm => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(mismatch()),
+            };
+            // A key can parse and still not sign: a signature it makes must
+            // verify under the stored public key, both by the same provider.
+            const PROBE: &[u8] = b"sid issuer RS256 key check";
+            let signature = jsonwebtoken::signature::Signer::try_sign(signer.as_ref(), PROBE)
+                .map_err(|_| mismatch())?;
+            let public = DecodingKey::from_rsa_raw_components(modulus, exponent);
+            let verifier =
+                (provider.verifier_factory)(&Algorithm::RS256, &public).map_err(|_| mismatch())?;
+            jsonwebtoken::signature::Verifier::verify(verifier.as_ref(), PROBE, &signature)
+                .map_err(|_| mismatch())?;
+            encoding_key
+        }
+    };
+    Ok(Some(ActiveKey {
+        algorithm: key.algorithm(),
+        generation: key.generation,
+        key_id: key.key_id.clone(),
+        encoding_key,
+    }))
 }
 
 impl IssuerSigner {
@@ -583,65 +755,53 @@ impl IssuerSigner {
     }
 
     /// The signer of `issuer` over its `stored` keys, oldest generation first:
-    /// it signs with the Active one and publishes every stored one.
+    /// it signs with each algorithm's Active key and publishes every stored
+    /// one. An issuer must have an Active EdDSA key, its tokens' default.
     async fn open(
         keys: &dyn KeyManager,
         issuer: OidcIssuer,
         stored: &[IssuerSigningKey],
     ) -> SidResult<Self> {
-        let current = IssuerSigningKey::active(stored).ok_or_else(|| {
-            SidError::Internal(format!("issuer {} has no active signing key", issuer.id))
-        })?;
-        let opened = sealed_secret::open(
-            keys,
-            &IssuerSigningKey::sealing_context(issuer.id, current.generation),
-            &current.sealed_private_key,
-        )
-        .await
-        .map_err(|e| {
-            SidError::Internal(format!(
-                "cannot open signing key {} of issuer {}: {e}",
-                current.generation, issuer.id
-            ))
-        })?;
-        let seed: Zeroizing<[u8; 32]> =
-            Zeroizing::new(opened.secret.as_slice().try_into().map_err(|_| {
-                SidError::Internal(format!("issuer {} signing key is not 32 bytes", issuer.id))
-            })?);
-        let signing_key = SigningKey::from_bytes(&seed);
-        if signing_key.verifying_key().to_bytes() != current.public_key {
+        if IssuerSigningKey::active(stored, SigningAlgorithm::EdDSA).is_none() {
             return Err(SidError::Internal(format!(
-                "issuer {} signing key does not match its stored public key",
+                "issuer {} has no active signing key",
                 issuer.id
             )));
         }
-        let der = signing_key
-            .to_pkcs8_der()
-            .map_err(|e| SidError::Internal(format!("encoding issuer signing key: {e}")))?;
-        let jwks = JwkSet {
-            keys: stored
-                .iter()
-                .map(|key| Jwk {
-                    kty: "OKP".into(),
-                    use_field: "sig".into(),
-                    alg: "EdDSA".into(),
-                    kid: key.key_id.clone(),
-                    crv: "Ed25519".into(),
-                    x: URL_SAFE_NO_PAD.encode(key.public_key),
-                })
-                .collect(),
-        };
+        let mut active = Vec::new();
+        let mut opened_from = Vec::new();
+        for algorithm in [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256] {
+            if let Some(key) = IssuerSigningKey::active(stored, algorithm) {
+                opened_from.push((algorithm, key.generation));
+                if let Some(opened) = open_active(keys, &issuer, key).await? {
+                    active.push(opened);
+                }
+            }
+        }
         Ok(Self {
-            generation: current.generation,
-            key_id: current.key_id.clone(),
-            encoding_key: EncodingKey::from_ed_der(der.as_bytes()),
-            jwks,
+            active,
+            opened_from,
+            jwks: JwkSet {
+                keys: stored.iter().map(public_jwk).collect(),
+            },
             issuer,
         })
     }
 
+    /// The Active generation of each algorithm, to tell whether a cached
+    /// signer still matches the store.
+    fn active_generations(&self) -> Vec<(SigningAlgorithm, u32)> {
+        self.opened_from.clone()
+    }
+
     pub fn issuer(&self) -> &OidcIssuer {
         &self.issuer
+    }
+
+    /// Whether this issuer signs ID tokens with `algorithm`: it holds an
+    /// Active key of it that the host's provider signs with.
+    pub fn signs(&self, algorithm: SigningAlgorithm) -> bool {
+        self.active.iter().any(|key| key.algorithm == algorithm)
     }
 
     /// The issuer's public keys, every generation, for its JWKS endpoint.
@@ -649,15 +809,42 @@ impl IssuerSigner {
         &self.jwks
     }
 
-    /// Sign `claims` with the current key, naming it in `kid`; `typ` sets the
-    /// JWS type (`logout+jwt` for a logout token).
+    /// Sign `claims` with the Active EdDSA key, naming it in `kid`; `typ` sets
+    /// the JWS type (`logout+jwt` for a logout token). Access, logout and
+    /// other issuer tokens keep this algorithm.
     pub fn sign<T: Serialize>(&self, typ: Option<&str>, claims: &T) -> SidResult<String> {
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.key_id.clone());
+        self.sign_as(SigningAlgorithm::EdDSA, typ, claims)
+    }
+
+    /// Sign `claims` with the Active key of `algorithm`, as an ID token is
+    /// signed with the algorithm agreed for its client. Without an Active key
+    /// of that algorithm nothing is signed: no other algorithm stands in.
+    pub fn sign_as<T: Serialize>(
+        &self,
+        algorithm: SigningAlgorithm,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> SidResult<String> {
+        let key = self
+            .active
+            .iter()
+            .find(|key| key.algorithm == algorithm)
+            .ok_or_else(|| {
+                SidError::Internal(format!(
+                    "issuer {} has no active {} signing key",
+                    self.issuer.id,
+                    algorithm.as_str()
+                ))
+            })?;
+        let mut header = Header::new(match algorithm {
+            SigningAlgorithm::EdDSA => Algorithm::EdDSA,
+            SigningAlgorithm::Rs256 => Algorithm::RS256,
+        });
+        header.kid = Some(key.key_id.clone());
         if let Some(typ) = typ {
             header.typ = Some(typ.to_owned());
         }
-        encode(&header, claims, &self.encoding_key)
+        encode(&header, claims, &key.encoding_key)
             .map_err(|e| SidError::Internal(format!("signing token as issuer: {e}")))
     }
 }
@@ -670,14 +857,34 @@ impl crate::jwt::TokenSigner for IssuerSigner {
     fn sign_claims<T: Serialize>(&self, typ: Option<&str>, claims: &T) -> SidResult<String> {
         self.sign(typ, claims)
     }
+
+    fn sign_claims_as<T: Serialize>(
+        &self,
+        algorithm: SigningAlgorithm,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> SidResult<String> {
+        self.sign_as(algorithm, typ, claims)
+    }
 }
 
 /// Verifies tokens of one issuer: its exact `iss` and only its own keys,
 /// chosen by `kid`. A key of any other issuer is unknown here.
 pub struct IssuerVerifier {
     issuer: String,
-    keys: Vec<(String, DecodingKey)>,
+    keys: Vec<(String, SigningAlgorithm, DecodingKey)>,
 }
+
+/// The JWS algorithm `algorithm` names.
+const fn jws(algorithm: SigningAlgorithm) -> Algorithm {
+    match algorithm {
+        SigningAlgorithm::EdDSA => Algorithm::EdDSA,
+        SigningAlgorithm::Rs256 => Algorithm::RS256,
+    }
+}
+
+/// The issuer's own tokens other than ID tokens are signed with EdDSA.
+const ISSUER_TOKEN: &[SigningAlgorithm] = &[SigningAlgorithm::EdDSA];
 
 impl std::fmt::Debug for IssuerVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -690,11 +897,19 @@ impl std::fmt::Debug for IssuerVerifier {
 
 impl IssuerVerifier {
     /// A verifier for `issuer` (its exact identifier) holding `keys` as
-    /// (`kid`, Ed25519 public key) pairs.
-    pub fn new(issuer: String, keys: impl IntoIterator<Item = (String, [u8; 32])>) -> Self {
+    /// (`kid`, public key) pairs.
+    pub fn new(issuer: String, keys: impl IntoIterator<Item = (String, IssuerPublicKey)>) -> Self {
         let keys = keys
             .into_iter()
-            .map(|(kid, public_key)| (kid, DecodingKey::from_ed_der(&public_key)))
+            .map(|(kid, public_key)| {
+                let decoding = match &public_key {
+                    IssuerPublicKey::Ed25519(key) => DecodingKey::from_ed_der(key),
+                    IssuerPublicKey::Rsa { modulus, exponent } => {
+                        DecodingKey::from_rsa_raw_components(modulus, exponent)
+                    }
+                };
+                (kid, public_key.algorithm(), decoding)
+            })
             .collect();
         Self { issuer, keys }
     }
@@ -706,7 +921,7 @@ impl IssuerVerifier {
 
     /// Whether this verifier holds the key named `kid`.
     pub fn knows(&self, kid: &str) -> bool {
-        self.keys.iter().any(|(known, _)| known == kid)
+        self.keys.iter().any(|(known, _, _)| known == kid)
     }
 
     /// Validate an access token this issuer gave an application and return
@@ -730,7 +945,7 @@ impl IssuerVerifier {
         validation.set_issuer(&[&self.issuer]);
         validation.validate_aud = false;
         validation.set_required_spec_claims(&["sub", "iss", "exp", "iat", "aud"]);
-        let claims: AccessTokenClaims = self.decode(token, &validation)?;
+        let claims: AccessTokenClaims = self.decode(token, ISSUER_TOKEN, &validation)?;
         // RFC 9068 §2.2: an audience and the requesting client, which is no
         // audience of the token by requesting it.
         if claims.aud.is_empty() {
@@ -767,7 +982,7 @@ impl IssuerVerifier {
         validation.set_issuer(&[&self.issuer]);
         validation.validate_aud = false;
         validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-        self.decode(token, &validation)
+        self.decode(token, ISSUER_TOKEN, &validation)
     }
 
     /// An ID token of this issuer given back as `id_token_hint` (OIDC
@@ -789,7 +1004,13 @@ impl IssuerVerifier {
         validation.validate_aud = false;
         validation.validate_exp = false;
         validation.set_required_spec_claims(&["iss", "sub", "aud"]);
-        let claims: crate::jwt::IdTokenClaims = self.decode(token, &validation)?;
+        // A hint names a session; it is accepted in whichever algorithm the
+        // issuer signed it for its client.
+        let claims: crate::jwt::IdTokenClaims = self.decode(
+            token,
+            &[SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256],
+            &validation,
+        )?;
         if claims.sid.is_none() {
             return Err(refused("names no session"));
         }
@@ -798,14 +1019,16 @@ impl IssuerVerifier {
 
     /// The ID token of `client_id`'s own code redemption, as that client
     /// validates it (OIDC Core 1.0 §3.1.3.7): signed by this issuer with its
-    /// exact `iss`, live, of the ID token's type, for exactly this client,
-    /// and carrying the `nonce` the client sent, which binds it to that
-    /// sign-in (§3.1.2.1).
+    /// exact `iss` in the `algorithm` agreed at the client's registration
+    /// (item 7), live, of the ID token's type, for exactly this client, and
+    /// carrying the `nonce` the client sent, which binds it to that sign-in
+    /// (§3.1.2.1).
     pub fn validate_id_token(
         &self,
         token: &str,
         client_id: &str,
         nonce: &str,
+        algorithm: SigningAlgorithm,
     ) -> SidResult<crate::jwt::IdTokenClaims> {
         let refused = |why: &str| SidError::AuthenticationFailed(format!("Invalid token: {why}"));
         let typ = decode_header(token)
@@ -819,7 +1042,7 @@ impl IssuerVerifier {
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[client_id]);
         validation.set_required_spec_claims(&["iss", "sub", "aud", "exp", "iat"]);
-        let claims: crate::jwt::IdTokenClaims = self.decode(token, &validation)?;
+        let claims: crate::jwt::IdTokenClaims = self.decode(token, &[algorithm], &validation)?;
         if claims.nonce.as_deref() != Some(nonce) {
             return Err(refused("nonce of another sign-in"));
         }
@@ -828,19 +1051,21 @@ impl IssuerVerifier {
 
     /// Whether this verifier holds the key named `kid`.
     pub fn knows_key(&self, kid: &str) -> bool {
-        self.keys.iter().any(|(id, _)| id == kid)
+        self.keys.iter().any(|(id, _, _)| id == kid)
     }
 
     /// Validate a back-channel logout token of this issuer as the relying
     /// party `client_id` receives it (Back-Channel Logout 1.0 §2.6): typed
     /// `logout+jwt` (§2.4, RFC 8725 §3.11), signed by this issuer with its
-    /// exact `iss`, live, for exactly this client, carrying the logout event
-    /// and no `nonce`, so neither an ID token nor an access token of the same
-    /// key passes as one.
+    /// exact `iss` in the `algorithm` the client agreed for its ID tokens
+    /// (§2.6 step 3: validated as an ID token is), live, for exactly this
+    /// client, carrying the logout event and no `nonce`, so neither an ID
+    /// token nor an access token of the same key passes as one.
     pub fn validate_logout_token(
         &self,
         token: &str,
         client_id: &str,
+        algorithm: SigningAlgorithm,
     ) -> SidResult<LogoutTokenClaims> {
         /// The claims as received, with the `nonce` a logout token must lack.
         #[derive(serde::Deserialize)]
@@ -863,7 +1088,7 @@ impl IssuerVerifier {
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[client_id]);
         validation.set_required_spec_claims(&["sub", "iss", "aud", "iat", "exp", "jti"]);
-        let received: Received = self.decode(token, &validation)?;
+        let received: Received = self.decode(token, &[algorithm], &validation)?;
         if received.nonce.is_some() {
             return Err(refused("a logout token carries no nonce"));
         }
@@ -880,16 +1105,37 @@ impl IssuerVerifier {
 
     /// Decode `token` with the key its `kid` names; a token naming no key, or
     /// a key this issuer does not hold, is refused.
-    fn decode<T: DeserializeOwned>(&self, token: &str, validation: &Validation) -> SidResult<T> {
+    /// Decode `token` with the key its `kid` names, which must be of one of
+    /// `allowed` algorithms; the header's `alg` must be that key's algorithm
+    /// (RFC 8725 §3.1).
+    fn decode<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        allowed: &[SigningAlgorithm],
+        validation: &Validation,
+    ) -> SidResult<T> {
         let refused = |e: String| SidError::AuthenticationFailed(format!("Invalid token: {e}"));
         let header = decode_header(token).map_err(|e| refused(e.to_string()))?;
         let kid = header.kid.ok_or_else(|| refused("no key id".into()))?;
-        let (_, key) = self
+        let (_, algorithm, key) = self
             .keys
             .iter()
-            .find(|(id, _)| *id == kid)
+            .find(|(id, _, _)| *id == kid)
             .ok_or_else(|| refused("unknown key".into()))?;
-        decode::<T>(token, key, validation)
+        if !allowed.contains(algorithm) {
+            return Err(refused(format!(
+                "signed with {} where {} is expected",
+                algorithm.as_str(),
+                allowed
+                    .iter()
+                    .map(|a| a.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            )));
+        }
+        let mut validation = validation.clone();
+        validation.algorithms = vec![jws(*algorithm)];
+        decode::<T>(token, key, &validation)
             .map(|data| data.claims)
             .map_err(|e| refused(e.to_string()))
     }
@@ -984,11 +1230,19 @@ impl IssuerRegistry {
     /// new key, and none before.
     pub async fn signer(&self, issuer: &OidcIssuer) -> SidResult<Arc<IssuerSigner>> {
         let stored = self.storage.oidc_issuer_signing_keys(issuer.id).await?;
-        let current = IssuerSigningKey::active(&stored).map(|key| key.generation);
+        let current: Vec<(SigningAlgorithm, u32)> =
+            [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256]
+                .into_iter()
+                .filter_map(|algorithm| {
+                    IssuerSigningKey::active(&stored, algorithm)
+                        .map(|key| (algorithm, key.generation))
+                })
+                .collect();
         // The cached signer holds the key set it was opened with: reused only
-        // while both the Active generation and the published set are as then.
+        // while every algorithm's Active generation and the published set are
+        // as then.
         if let Some(signer) = self.signers.get(&issuer.id)
-            && Some(signer.generation) == current
+            && signer.active_generations() == current
             && signer.jwks.keys.len() == stored.len()
         {
             return Ok(signer.clone());
@@ -1004,13 +1258,15 @@ impl IssuerRegistry {
         self.storage.oidc_issuer_signing_keys(issuer.id).await
     }
 
-    /// Create a Standby key for `issuer` as its next generation, committing
-    /// with it the context `ctx_for` builds from that key, then record its
-    /// publication: it signs nothing until activated. `Conflict` when a
-    /// concurrent creation took the generation.
+    /// Create a Standby key of `algorithm` for `issuer` as its next
+    /// generation, committing with it the context `ctx_for` builds from that
+    /// key, then record its publication: it signs nothing until activated,
+    /// and then replaces only the Active key of its own algorithm. `Conflict`
+    /// when a concurrent creation took the generation.
     pub async fn create_key_with(
         &self,
         issuer: &OidcIssuer,
+        algorithm: SigningAlgorithm,
         ctx_for: impl FnOnce(&IssuerSigningKey) -> sid_core::models::MutationContext,
     ) -> SidResult<IssuerSigningKey> {
         let stored = self.keys(issuer).await?;
@@ -1018,7 +1274,7 @@ impl IssuerRegistry {
             .last()
             .and_then(|key| key.generation.checked_add(1))
             .ok_or_else(|| SidError::Internal(format!("issuer {} has no key", issuer.id)))?;
-        let key = new_signing_key(self.keys.as_ref(), issuer, next, false).await?;
+        let key = new_signing_key(self.keys.as_ref(), issuer, next, algorithm, false).await?;
         self.storage
             .add_oidc_issuer_signing_key(&key, ctx_for(&key))
             .await?;
@@ -1092,9 +1348,12 @@ impl IssuerRegistry {
         }
     }
 
-    /// Every stored public key of `issuer` as (`kid`, Ed25519 key), oldest
-    /// generation first.
-    pub async fn public_keys(&self, issuer: &OidcIssuer) -> SidResult<Vec<(String, [u8; 32])>> {
+    /// Every stored public key of `issuer` as (`kid`, key), oldest generation
+    /// first.
+    pub async fn public_keys(
+        &self,
+        issuer: &OidcIssuer,
+    ) -> SidResult<Vec<(String, IssuerPublicKey)>> {
         let stored = self.storage.oidc_issuer_signing_keys(issuer.id).await?;
         Ok(stored
             .into_iter()

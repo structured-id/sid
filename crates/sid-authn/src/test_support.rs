@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use secrecy::SecretBox;
-use sid_crypto::RustCryptoPrimitives;
+use sid_crypto::{AwsLcPrimitives, RustCryptoPrimitives};
 use sid_keys::{KeyManager, KeyVersionParams, SoftwareKeyManager};
 
 /// A key manager over a fixed test master secret.
@@ -32,7 +32,7 @@ pub(crate) fn key_manager_with(master: [u8; 32], versions: &[u32]) -> Arc<dyn Ke
         SoftwareKeyManager::new(
             SecretBox::new(Box::new(master)),
             params,
-            Arc::new(RustCryptoPrimitives::new()),
+            Arc::new(AwsLcPrimitives::new()),
         )
         .expect("test key manager"),
     )
@@ -97,6 +97,7 @@ pub(crate) fn client_of(
         token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: app.created_at,
@@ -196,12 +197,26 @@ impl sid_plugin::CeremonyStateStore for DownCeremonies {
     }
 }
 
+/// The host's default selection: aws-lc, which also generates RSA keys.
 fn key_manager_over(master: [u8; 32]) -> Arc<dyn KeyManager> {
+    key_manager_from(master, Arc::new(AwsLcPrimitives::new()))
+}
+
+/// A key manager over the RustCrypto selection, which generates no RSA key:
+/// a host whose issuers sign EdDSA only.
+pub(crate) fn rustcrypto_key_manager() -> Arc<dyn KeyManager> {
+    key_manager_from([3u8; 32], Arc::new(RustCryptoPrimitives::new()))
+}
+
+fn key_manager_from(
+    master: [u8; 32],
+    crypto: Arc<dyn sid_crypto::CryptoPrimitives>,
+) -> Arc<dyn KeyManager> {
     Arc::new(
         SoftwareKeyManager::new(
             SecretBox::new(Box::new(master)),
             vec![KeyVersionParams::new(1, vec![1u8; 16], "key-v1")],
-            Arc::new(RustCryptoPrimitives::new()),
+            crypto,
         )
         .expect("test key manager"),
     )

@@ -123,6 +123,16 @@ impl CryptoPrimitives for AwsLcPrimitives {
     fn is_fips(&self) -> bool {
         cfg!(feature = "fips")
     }
+
+    fn rsa_key_generation(&self) -> Option<&dyn crate::rsa_key::RsaKeyGeneration> {
+        Some(self)
+    }
+}
+
+impl crate::rsa_key::RsaKeyGeneration for AwsLcPrimitives {
+    fn generate_rsa_2048(&self) -> Result<crate::rsa_key::GeneratedRsaKey, CryptoError> {
+        crate::rsa_key::generate_rsa_2048()
+    }
 }
 
 struct HkdfLength(usize);

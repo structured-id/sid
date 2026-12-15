@@ -140,15 +140,62 @@ async fn metadata_is_the_issuers_own() {
         Some(format!("{issuer}/oauth2/register"))
     );
     assert_eq!(metadata.subject_types_supported, ["public"]);
-    assert_eq!(metadata.id_token_signing_alg_values_supported, ["EdDSA"]);
+    // OIDC Discovery 1.0 §3: RS256 must be listed.
+    assert_eq!(
+        metadata.id_token_signing_alg_values_supported,
+        ["RS256", "EdDSA"]
+    );
     assert_eq!(metadata.code_challenge_methods_supported, ["S256"]);
     assert!(metadata.authorization_response_iss_parameter_supported);
 }
 
-/// The key set holds this issuer's keys: the key that signs its tokens is
-/// in it, and HTTP caches are told how long to keep it.
+/// An installation provisioned by a host whose selection generates no RSA
+/// key holds an EdDSA issuer key only: its issuer publishes no ordinary OIDC
+/// discovery (OIDC Discovery 1.0 §3 requires RS256 listed, and listing it
+/// would promise an ID token it cannot sign), refused as a feature not
+/// configured, while its key set still serves the key it holds. Bug
+/// prevented: discovery advertising RS256 that issuance then refuses.
+#[tokio::test]
+async fn an_issuer_signing_no_rs256_publishes_no_discovery() {
+    use sid_plugin::storage::StorageBackend;
+    use tonic_types::StatusExt;
+    let storage = MockStorage::new();
+    sid_authn::issuer::ensure_local_issuer(
+        &storage as &dyn StorageBackend,
+        common::rustcrypto_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        common::test_org(),
+    )
+    .await
+    .expect("the issuer, provisioned with an EdDSA key only");
+    let svc = TestServices::new(storage);
+    let provider = provider_of(&svc);
+
+    let refused = provider
+        .get_provider_metadata(handle(&svc))
+        .await
+        .expect_err("no discovery without RS256");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    let info = refused.get_error_details().error_info().unwrap().clone();
+    assert_eq!(info.reason, "FEATURE_NOT_CONFIGURED");
+    assert_eq!(info.metadata.get("feature").unwrap(), "oidc_discovery");
+
+    let jwks: JsonWebKeySet = provider.get_jwks(handle(&svc)).await.unwrap().into_inner();
+    assert_eq!(
+        jwks.keys
+            .iter()
+            .map(|key| key.alg.as_str())
+            .collect::<Vec<_>>(),
+        ["EdDSA"]
+    );
+}
+
+/// The key set holds this issuer's keys: its Ed25519 key as an OKP JWK and
+/// its RSA key as an RSA JWK (RFC 7518 §6.3.1), each as the signer publishes
+/// it, and HTTP caches are told how long to keep it.
 #[tokio::test]
 async fn jwks_holds_the_issuers_signing_key() {
+    use sid_authn::jwt::Jwk;
     let (svc, provider) = services();
     let response = provider.get_jwks(handle(&svc)).await.unwrap();
     assert_eq!(
@@ -158,20 +205,32 @@ async fn jwks_holds_the_issuers_signing_key() {
     let jwks: JsonWebKeySet = response.into_inner();
 
     let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
-    let expected = &signer.jwks().keys[0];
-    assert_eq!(jwks.keys.len(), 1);
-    let key = &jwks.keys[0];
-    assert_eq!(key.kid, expected.kid);
-    assert_eq!(key.x, expected.x);
-    assert_eq!(
-        (
-            key.kty.as_str(),
-            key.r#use.as_str(),
-            key.alg.as_str(),
-            key.crv.as_str()
-        ),
-        ("OKP", "sig", "EdDSA", "Ed25519")
-    );
+    assert_eq!(jwks.keys.len(), signer.jwks().keys.len());
+    assert_eq!(jwks.keys.len(), 2);
+    for key in &jwks.keys {
+        let expected = signer
+            .jwks()
+            .keys
+            .iter()
+            .find(|published| published.kid() == key.kid)
+            .expect("the endpoint serves the signer's keys");
+        assert_eq!(key.r#use, "sig");
+        match expected {
+            Jwk::Okp { x, .. } => {
+                assert_eq!(
+                    (key.kty.as_str(), key.alg.as_str(), key.crv.as_deref()),
+                    ("OKP", "EdDSA", Some("Ed25519"))
+                );
+                assert_eq!(key.x.as_ref(), Some(x));
+                assert!(key.n.is_none() && key.e.is_none());
+            }
+            Jwk::Rsa { n, e, .. } => {
+                assert_eq!((key.kty.as_str(), key.alg.as_str()), ("RSA", "RS256"));
+                assert_eq!((key.n.as_ref(), key.e.as_ref()), (Some(n), Some(e)));
+                assert!(key.crv.is_none() && key.x.is_none());
+            }
+        }
+    }
 }
 
 /// A handle this installation does not have is NOT_FOUND, never another
@@ -375,7 +434,8 @@ async fn the_root_issuer_is_discovered_at_the_root() {
         .json()
         .await
         .unwrap();
-    assert_eq!(jwks["keys"].as_array().unwrap().len(), 1);
+    // The root issuer's EdDSA and RS256 keys.
+    assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
 
     let handle = svc.issuer.handle.to_string();
     for path in [
@@ -493,12 +553,15 @@ async fn advertised_endpoints_are_served() {
 }
 
 /// Over HTTP the key set is a JWK Set with the registered member names, and
-/// carries the cache lifetime.
+/// carries the cache lifetime: an RSA key has `n` and `e` and no OKP
+/// members, an OKP key the reverse (RFC 7517 §4).
 #[tokio::test]
 async fn jwks_over_http_is_a_jwk_set() {
     let (svc, provider) = services();
-    let signer = svc.issuers.signer(&svc.issuer).await.unwrap();
-    let kid = signer.jwks().keys[0].kid.clone();
+    // Newest generation first: the issuer's RS256 key, generation 2.
+    let kid = svc.issuers.keys(&svc.issuer).await.unwrap()[1]
+        .key_id
+        .clone();
     let base = over_http(provider).await;
 
     let response = get(format!("{base}/i/{}/jwks", svc.issuer.handle))
@@ -511,8 +574,21 @@ async fn jwks_over_http_is_a_jwk_set() {
     );
     let jwks: Value = response.json().await.unwrap();
     assert_eq!(jwks["keys"][0]["kid"], json!(kid));
-    assert_eq!(jwks["keys"][0]["use"], json!("sig"));
-    assert_eq!(jwks["keys"][0]["kty"], json!("OKP"));
+    let keys = jwks["keys"].as_array().unwrap();
+    for key in keys {
+        assert_eq!(key["use"], json!("sig"));
+        let members = |names: &[&str]| names.iter().all(|name| key.get(*name).is_some());
+        let none = |names: &[&str]| names.iter().all(|name| key.get(*name).is_none());
+        match key["kty"].as_str().unwrap() {
+            "OKP" => assert!(members(&["crv", "x"]) && none(&["n", "e"]), "{key}"),
+            "RSA" => {
+                assert_eq!(key["alg"], json!("RS256"));
+                assert!(members(&["n", "e"]) && none(&["crv", "x"]), "{key}");
+            }
+            other => panic!("unexpected kty {other}"),
+        }
+    }
+    assert_eq!(keys.len(), 2);
 }
 
 // ── UserInfo ───────────────────────────────────────────────────────────
@@ -1657,6 +1733,20 @@ async fn registration_endpoints() -> (TestServices, String) {
 
 /// [`registration_endpoints`], the token registering at most `max_clients`.
 async fn registration_endpoints_limited(max_clients: u32) -> (TestServices, String) {
+    registration_endpoints_over(registration_store(max_clients)).await
+}
+
+/// The registration endpoints of the services over `storage`.
+async fn registration_endpoints_over(storage: MockStorage) -> (TestServices, String) {
+    let svc = TestServices::new(storage);
+    let base = over_http(provider_of(&svc)).await;
+    let endpoints = format!("{base}/i/{}/oauth2", svc.issuer.handle);
+    (svc, endpoints)
+}
+
+/// A store holding the system project and an initial access token
+/// registering at most `max_clients`.
+fn registration_store(max_clients: u32) -> MockStorage {
     use sha2::{Digest, Sha256};
     let iat = sid_core::models::InitialAccessToken {
         id: sid_core::models::InitialAccessTokenId::generate(),
@@ -1672,14 +1762,59 @@ async fn registration_endpoints_limited(max_clients: u32) -> (TestServices, Stri
         created_by: sid_core::models::ProfileId::generate(),
         revoked: false,
     };
-    let svc = TestServices::new(
-        MockStorage::new()
-            .with_system_project()
-            .with_initial_access_token(iat),
+    MockStorage::new()
+        .with_system_project()
+        .with_initial_access_token(iat)
+}
+
+/// On an installation whose issuer signs EdDSA only (provisioned by a host
+/// that generates no RSA key), a registration naming no ID token algorithm
+/// asks for RS256 (OIDC Dynamic Client Registration 1.0 §2 default) and is
+/// refused as invalid_client_metadata, never silently given EdDSA; one that
+/// names EdDSA registers. Bug prevented: a client promised RS256 ID tokens
+/// the issuer can never sign.
+#[tokio::test]
+async fn registration_agrees_only_an_algorithm_the_issuer_signs() {
+    use sid_plugin::storage::StorageBackend;
+    let storage = registration_store(10);
+    sid_authn::issuer::ensure_local_issuer(
+        &storage as &dyn StorageBackend,
+        common::rustcrypto_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        common::test_org(),
+    )
+    .await
+    .expect("the issuer, provisioned with an EdDSA key only");
+    let (_svc, endpoints) = registration_endpoints_over(storage).await;
+    let register = |body| {
+        let url = format!("{endpoints}/register");
+        async move { json_request(reqwest::Method::POST, &url, Some(body), Some(IAT)).await }
+    };
+
+    let body = assert_oauth_error(register(metadata()).await, 400, "invalid_client_metadata").await;
+    assert!(
+        body["error_description"]
+            .as_str()
+            .is_some_and(|d| d.contains("RS256")),
+        "{body}"
     );
-    let base = over_http(provider_of(&svc)).await;
-    let endpoints = format!("{base}/i/{}/oauth2", svc.issuer.handle);
-    (svc, endpoints)
+
+    // A client registering no `openid` is never issued an ID token, so the
+    // RS256 default it never uses refuses nothing.
+    let mut oauth_only = metadata();
+    oauth_only["scope"] = json!("profile");
+    assert_eq!(register(oauth_only).await.status(), 201);
+
+    let mut eddsa = metadata();
+    eddsa["id_token_signed_response_alg"] = json!("EdDSA");
+    let created = register(eddsa).await;
+    assert_eq!(created.status(), 201);
+    let body: Value = created.json().await.unwrap();
+    assert_eq!(
+        body["id_token_signed_response_alg"],
+        json!("EdDSA"),
+        "{body}"
+    );
 }
 
 /// Send `body` as JSON with `method` to `url`, with `token` as a bearer.
@@ -6048,9 +6183,13 @@ impl Browser {
             .issuance()
             .id_token_signed_by(
                 signer.as_ref(),
+                sid_authn::jwt::IdTokenRecipient {
+                    client_id: "test-client",
+                    // The test client agreed the registration default.
+                    algorithm: sid_core::models::SigningAlgorithm::Rs256,
+                },
                 &self.user.profile.id.to_string(),
                 &session,
-                "test-client",
                 None,
                 None,
             )

@@ -6,9 +6,11 @@ use crate::conformance::trunc;
 use async_trait::async_trait;
 use jiff::{Timestamp, Unit};
 use sid_core::models::{
-    AuditEntry, IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, MutationContext,
-    OidcIssuer, OrgId,
+    AuditEntry, IssuerAuthority, IssuerHandle, IssuerId, IssuerPublicKey, IssuerSigningKey,
+    MutationContext, OidcIssuer, OrgId, SigningAlgorithm,
 };
+
+const EDDSA: SigningAlgorithm = SigningAlgorithm::EdDSA;
 
 use crate::IssuerStore;
 
@@ -53,7 +55,7 @@ fn issuer(org: OrgId) -> (OidcIssuer, IssuerSigningKey) {
         issuer_id: id,
         generation: 1,
         key_id: format!("kid-{id}"),
-        public_key: [9; 32],
+        public_key: IssuerPublicKey::Ed25519([9; 32]),
         sealed_private_key: vec![1, 2, 3, 4],
         created_at: now,
         published_at: Some(now),
@@ -69,7 +71,7 @@ fn standby_key(issuer: &OidcIssuer, generation: u32, tag: u8) -> IssuerSigningKe
         issuer_id: issuer.id,
         generation,
         key_id: format!("kid-{generation}-{tag}-{}", issuer.id),
-        public_key: [tag; 32],
+        public_key: IssuerPublicKey::Ed25519([tag; 32]),
         sealed_private_key: vec![tag],
         created_at: trunc(Timestamp::now(), Unit::Millisecond),
         published_at: None,
@@ -92,7 +94,7 @@ pub async fn a_standby_key_is_created_once<H: IssuerHarness>(h: &H) {
     let (stored, first) = issuer(h.organization().await);
     assert!(
         store
-            .insert_oidc_issuer(&stored, &first, ctx())
+            .insert_oidc_issuer(&stored, std::slice::from_ref(&first), ctx())
             .await
             .unwrap()
     );
@@ -143,7 +145,10 @@ pub async fn a_standby_key_is_created_once<H: IssuerHarness>(h: &H) {
 
     let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
     assert_eq!(keys, [first, winner, beside]);
-    assert_eq!(IssuerSigningKey::active(&keys).unwrap().generation, 1);
+    assert_eq!(
+        IssuerSigningKey::active(&keys, EDDSA).unwrap().generation,
+        1
+    );
 }
 
 /// A key's publication is recorded once: a later or concurrent record
@@ -156,7 +161,7 @@ pub async fn a_key_publication_is_recorded_once<H: IssuerHarness>(h: &H) {
     let (stored, first) = issuer(h.organization().await);
     assert!(
         store
-            .insert_oidc_issuer(&stored, &first, ctx())
+            .insert_oidc_issuer(&stored, std::slice::from_ref(&first), ctx())
             .await
             .unwrap()
     );
@@ -209,7 +214,7 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
     let (stored, first) = issuer(h.organization().await);
     assert!(
         store
-            .insert_oidc_issuer(&stored, &first, ctx())
+            .insert_oidc_issuer(&stored, std::slice::from_ref(&first), ctx())
             .await
             .unwrap()
     );
@@ -250,9 +255,12 @@ pub async fn a_standby_key_is_activated_once<H: IssuerHarness>(h: &H) {
         })
     );
     assert_eq!(
-        IssuerSigningKey::active(&store.oidc_issuer_signing_keys(stored.id).await.unwrap())
-            .unwrap()
-            .generation,
+        IssuerSigningKey::active(
+            &store.oidc_issuer_signing_keys(stored.id).await.unwrap(),
+            EDDSA
+        )
+        .unwrap()
+        .generation,
         1,
         "a refused activation changed the signing key"
     );
@@ -321,7 +329,7 @@ pub async fn two_prepared_keys_are_chosen_by_kid<H: IssuerHarness>(h: &H) {
     let (stored, first) = issuer(h.organization().await);
     assert!(
         store
-            .insert_oidc_issuer(&stored, &first, ctx())
+            .insert_oidc_issuer(&stored, std::slice::from_ref(&first), ctx())
             .await
             .unwrap()
     );
@@ -347,7 +355,7 @@ pub async fn two_prepared_keys_are_chosen_by_kid<H: IssuerHarness>(h: &H) {
         .unwrap();
     let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
     assert_eq!(
-        IssuerSigningKey::active(&keys).unwrap().key_id,
+        IssuerSigningKey::active(&keys, EDDSA).unwrap().key_id,
         third.key_id
     );
     assert_eq!(keys[1].state(&keys), KeyState::Standby);
@@ -361,7 +369,7 @@ pub async fn two_prepared_keys_are_chosen_by_kid<H: IssuerHarness>(h: &H) {
         .unwrap();
     let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
     assert_eq!(
-        IssuerSigningKey::active(&keys).unwrap().key_id,
+        IssuerSigningKey::active(&keys, EDDSA).unwrap().key_id,
         second.key_id
     );
     assert_eq!(
@@ -389,8 +397,8 @@ pub async fn issuer_provisioned_once<H: IssuerHarness>(h: &H) {
 
     let ((a, a_key), (b, b_key)) = (issuer(org), issuer(org));
     let (ra, rb) = tokio::join!(
-        store.insert_oidc_issuer(&a, &a_key, ctx()),
-        store.insert_oidc_issuer(&b, &b_key, ctx()),
+        store.insert_oidc_issuer(&a, std::slice::from_ref(&a_key), ctx()),
+        store.insert_oidc_issuer(&b, std::slice::from_ref(&b_key), ctx()),
     );
     let (ra, rb) = (ra.unwrap(), rb.unwrap());
     assert!(ra ^ rb, "inserts: {ra} {rb}");
@@ -440,7 +448,7 @@ pub async fn issuer_provisioned_once<H: IssuerHarness>(h: &H) {
     let (again, again_key) = issuer(org);
     assert!(
         !store
-            .insert_oidc_issuer(&again, &again_key, ctx())
+            .insert_oidc_issuer(&again, std::slice::from_ref(&again_key), ctx())
             .await
             .unwrap()
     );
@@ -464,7 +472,7 @@ pub async fn foreign_first_key_refused<H: IssuerHarness>(h: &H) {
     let (_, foreign_key) = issuer(org);
     assert!(
         store
-            .insert_oidc_issuer(&issuer_a, &foreign_key, ctx())
+            .insert_oidc_issuer(&issuer_a, std::slice::from_ref(&foreign_key), ctx())
             .await
             .is_err()
     );
@@ -472,7 +480,7 @@ pub async fn foreign_first_key_refused<H: IssuerHarness>(h: &H) {
     second_generation.generation = 2;
     assert!(
         store
-            .insert_oidc_issuer(&issuer_b, &second_generation, ctx())
+            .insert_oidc_issuer(&issuer_b, std::slice::from_ref(&second_generation), ctx())
             .await
             .is_err()
     );
@@ -492,7 +500,7 @@ pub async fn unknown_handle_names_nothing<H: IssuerHarness>(h: &H) {
     let (stored, key) = issuer(h.organization().await);
     assert!(
         store
-            .insert_oidc_issuer(&stored, &key, ctx())
+            .insert_oidc_issuer(&stored, std::slice::from_ref(&key), ctx())
             .await
             .unwrap()
     );
@@ -632,7 +640,7 @@ pub async fn a_handle_and_url_stay_their_issuers<H: IssuerHarness>(h: &H) {
     let (stored, key) = issuer(org);
     assert!(
         store
-            .insert_oidc_issuer(&stored, &key, ctx())
+            .insert_oidc_issuer(&stored, std::slice::from_ref(&key), ctx())
             .await
             .unwrap()
     );
@@ -649,7 +657,7 @@ pub async fn a_handle_and_url_stay_their_issuers<H: IssuerHarness>(h: &H) {
         // Not `Ok(false)` either: that answer is for a context that already
         // has an issuer, and this recipient has none.
         let provisioned = store
-            .insert_oidc_issuer(newcomer, newcomer_key, ctx())
+            .insert_oidc_issuer(newcomer, std::slice::from_ref(newcomer_key), ctx())
             .await;
         assert!(
             provisioned.is_err(),
@@ -682,7 +690,7 @@ pub async fn a_handle_and_url_stay_their_issuers<H: IssuerHarness>(h: &H) {
         let (own, own_key) = issuer(newcomer.recipient_org);
         assert!(
             store
-                .insert_oidc_issuer(&own, &own_key, ctx())
+                .insert_oidc_issuer(&own, std::slice::from_ref(&own_key), ctx())
                 .await
                 .unwrap()
         );
@@ -722,13 +730,105 @@ pub async fn unknown_organization_refused<H: IssuerHarness>(h: &H) {
     let (unknown, key) = issuer(OrgId::generate());
     assert!(
         store
-            .insert_oidc_issuer(&unknown, &key, ctx())
+            .insert_oidc_issuer(&unknown, std::slice::from_ref(&key), ctx())
             .await
             .is_err()
     );
     assert!(
         store
             .oidc_issuer_by_handle(&unknown.handle)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A generation-`generation` RSA key of `issuer`, active or Standby.
+fn rsa_key(issuer: &OidcIssuer, generation: u32, tag: u8, active: bool) -> IssuerSigningKey {
+    let created_at = trunc(Timestamp::now(), Unit::Millisecond);
+    IssuerSigningKey {
+        issuer_id: issuer.id,
+        generation,
+        key_id: format!("kid-rsa-{generation}-{tag}-{}", issuer.id),
+        public_key: IssuerPublicKey::Rsa {
+            modulus: vec![tag; 256],
+            exponent: vec![1, 0, 1],
+        },
+        sealed_private_key: vec![tag, tag],
+        created_at,
+        published_at: active.then_some(created_at),
+        activated_at: active.then_some(created_at),
+    }
+}
+
+/// An issuer is stored with an active key of each algorithm, every key read
+/// back as written (an RSA key with its exponent). Activating a new RSA
+/// generation retires only the former RSA key: the EdDSA key keeps signing.
+/// A first key of an algorithm that is not active is refused.
+/// Bug prevented: RSA keys stored without their exponent, or one algorithm's
+/// rotation retiring the other algorithm's signing key.
+pub async fn each_algorithm_keeps_its_own_active_key<H: IssuerHarness>(h: &H) {
+    use sid_core::models::KeyState;
+    let store = h.store();
+    let (stored, first) = issuer(h.organization().await);
+    let rsa = rsa_key(&stored, 2, 3, true);
+    assert!(
+        store
+            .insert_oidc_issuer(&stored, &[first.clone(), rsa.clone()], ctx())
+            .await
+            .unwrap()
+    );
+    let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
+    assert_eq!(keys, [first.clone(), rsa.clone()]);
+    assert_eq!(IssuerSigningKey::active(&keys, EDDSA), Some(&first));
+    assert_eq!(
+        IssuerSigningKey::active(&keys, SigningAlgorithm::Rs256),
+        Some(&rsa)
+    );
+
+    let next = rsa_key(&stored, 3, 4, false);
+    store
+        .add_oidc_issuer_signing_key(&next, ctx())
+        .await
+        .unwrap();
+    let published = store
+        .record_oidc_issuer_signing_key_published(
+            stored.id,
+            &next.key_id,
+            ms(Timestamp::now()),
+            ctx(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .activate_oidc_issuer_signing_key(
+            stored.id,
+            &next.key_id,
+            published,
+            ms(Timestamp::now()),
+            ctx(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let keys = store.oidc_issuer_signing_keys(stored.id).await.unwrap();
+    assert_eq!(keys[0].state(&keys), KeyState::Active);
+    assert_eq!(keys[1].state(&keys), KeyState::Retiring);
+    assert_eq!(keys[2].state(&keys), KeyState::Active);
+    assert_eq!(keys[2].public_key, next.public_key);
+
+    let (refused, refused_first) = issuer(h.other_organization().await);
+    let standby_rsa = rsa_key(&refused, 2, 5, false);
+    assert!(
+        store
+            .insert_oidc_issuer(&refused, &[refused_first, standby_rsa], ctx())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .oidc_issuer_by_handle(&refused.handle)
             .await
             .unwrap()
             .is_none()

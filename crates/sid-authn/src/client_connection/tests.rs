@@ -63,14 +63,14 @@ async fn registration() -> Registration {
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [1; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([1; 32]),
         sealed_private_key: vec![1],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
     storage
-        .insert_oidc_issuer(&issuer, &key, ctx())
+        .insert_oidc_issuer(&issuer, &[key], ctx())
         .await
         .unwrap();
     let keys = ClientKeySet::try_from(serde_json::json!({"keys": [{
@@ -249,6 +249,27 @@ async fn a_client_that_is_not_web_is_refused() {
         r.client.application_type = kind;
         assert!(refused(r.connection()), "{kind:?}");
     }
+}
+
+/// The connection carries exactly the algorithm agreed at the client's
+/// registration: RS256 by default, EdDSA where the host agreed it, so the
+/// BFF verifies each client's ID tokens in its own agreement and no other.
+/// Bug prevented: every BFF bound to one fixed algorithm, refusing a client
+/// that agreed another at every sign-in.
+#[tokio::test]
+async fn the_connection_carries_the_agreed_id_token_algorithm() {
+    use sid_core::models::SigningAlgorithm;
+    let r = registration().await;
+    assert_eq!(
+        r.connection().unwrap().id_token_signed_response_alg,
+        SigningAlgorithm::Rs256
+    );
+    let mut r = registration().await;
+    r.client.id_token_signed_response_alg = SigningAlgorithm::EdDSA;
+    assert_eq!(
+        r.connection().unwrap().id_token_signed_response_alg,
+        SigningAlgorithm::EdDSA
+    );
 }
 
 /// A callback a web client could not register (a custom scheme, plain HTTP

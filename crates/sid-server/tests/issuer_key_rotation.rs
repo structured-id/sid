@@ -142,18 +142,20 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
     )
     .await
     .unwrap();
-    let sibling_kid = a.issuers.signer(&sibling).await.unwrap().jwks().keys[0]
-        .kid
-        .clone();
+    let sibling_kid = a.issuers.keys(&sibling).await.unwrap()[0].key_id.clone();
+    // The issuer's RS256 key, published from the start beside the first key.
+    let rsa = a.issuers.keys(&a.issuer).await.unwrap()[1].key_id.clone();
 
     // Both replicas warm, on the first key.
     let before_a = issued(&a).await;
     let before_b = issued(&b).await;
     let first = kid_of(&before_a);
     assert_eq!(kid_of(&before_b), first);
+    let mut initial = vec![first.clone(), rsa.clone()];
+    initial.sort();
     for svc in [&a, &b] {
         let (kids, header) = served_kids(svc).await;
-        assert_eq!(kids, std::slice::from_ref(&first));
+        assert_eq!(kids, initial);
         assert_eq!(header, sid_authn::issuer::JwksCachePolicy::DEFAULT.header());
     }
 
@@ -166,6 +168,7 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
     let handle = a.issuer.handle.to_string();
     let create = pb::CreateKeyRequest {
         issuer_handle: handle.clone(),
+        algorithm: "EdDSA".into(),
     };
     let refused = keys_of(&a)
         .create_key(as_caller(
@@ -210,7 +213,12 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
         .unwrap()
         .into_inner();
     assert_eq!(spare.status, pb::KeyStatus::Standby as i32);
-    let mut all = vec![first.clone(), standby.kid.clone(), spare.kid.clone()];
+    let mut all = vec![
+        first.clone(),
+        rsa.clone(),
+        standby.kid.clone(),
+        spare.kid.clone(),
+    ];
     all.sort();
     // Published by both at once; signing on both is unchanged.
     for svc in [&a, &b] {
@@ -272,7 +280,7 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
 
     // At the window's end, through the same command on replica b with the
     // clock moved there.
-    let published = a.issuers.keys(&a.issuer).await.unwrap()[1]
+    let published = a.issuers.keys(&a.issuer).await.unwrap()[2]
         .published_at
         .expect("the creation recorded the publication");
     let at = published + sid_authn::issuer::JwksCachePolicy::DEFAULT.publication_window();
@@ -327,12 +335,21 @@ async fn a_rotation_reaches_both_replicas_at_activation_only() {
         .unwrap()
         .into_inner()
         .keys;
+    // The former EdDSA key verifies only; the RS256 key keeps signing ID
+    // tokens.
     assert_eq!(listed[0].status, pb::KeyStatus::Passive as i32);
     assert_eq!(listed[1].status, pb::KeyStatus::Active as i32);
-    assert_eq!(listed[2].status, pb::KeyStatus::Standby as i32);
+    assert_eq!(listed[2].status, pb::KeyStatus::Active as i32);
+    assert_eq!(listed[3].status, pb::KeyStatus::Standby as i32);
 
-    // The sibling issuer keeps its own single key.
+    // The sibling issuer keeps its own two first keys.
     let sibling_signer = b.issuers.signer(&sibling).await.unwrap();
-    assert_eq!(sibling_signer.jwks().keys.len(), 1);
-    assert_eq!(sibling_signer.jwks().keys[0].kid, sibling_kid);
+    assert_eq!(sibling_signer.jwks().keys.len(), 2);
+    assert!(
+        sibling_signer
+            .jwks()
+            .keys
+            .iter()
+            .any(|key| key.kid() == sibling_kid)
+    );
 }

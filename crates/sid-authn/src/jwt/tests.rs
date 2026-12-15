@@ -531,12 +531,18 @@ fn test_jwks_generation() {
     let jwks = jwt.jwks();
     assert_eq!(jwks.keys.len(), 1);
 
-    let key = &jwks.keys[0];
-    assert_eq!(key.kty, "OKP");
-    assert_eq!(key.alg, "EdDSA");
-    assert_eq!(key.crv, "Ed25519");
-    assert!(!key.x.is_empty());
-    assert_eq!(key.kid, jwt.key_id);
+    let Jwk::Okp {
+        alg, kid, crv, x, ..
+    } = &jwks.keys[0]
+    else {
+        panic!("the session key is an OKP key: {:?}", jwks.keys[0]);
+    };
+    assert_eq!(alg, "EdDSA");
+    assert_eq!(crv, "Ed25519");
+    assert!(!x.is_empty());
+    assert_eq!(kid, &jwt.key_id);
+    let json = serde_json::to_value(&jwks.keys[0]).unwrap();
+    assert_eq!(json["kty"], "OKP");
 }
 
 /// `auth_time` is when the user last authenticated (OIDC Core §2), which a

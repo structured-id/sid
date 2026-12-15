@@ -15,7 +15,7 @@ features = ["primitives", "tls-rustcrypto", "jwt-rustcrypto", "tls12"]
 
 [features]
 default = ["std", "aws-lc", "tls-aws-lc", "jwt"]
-alloc = ["pki-types?/alloc", "aead?/alloc", "ed25519-dalek?/alloc"]
+alloc = ["pki-types?/alloc", "aead?/alloc", "ed25519-dalek?/alloc", "dep:zeroize", "zeroize/alloc"]
 std = ["alloc", "thiserror/std", "pki-types?/std", "rustls?/std"]
 # Explicit RustCrypto symmetric alternative to the default aws-lc adapter.
 primitives = ["alloc", "dep:aes-gcm", "dep:hmac", "dep:hkdf", "dep:pbkdf2", "dep:sha2", "dep:getrandom"]

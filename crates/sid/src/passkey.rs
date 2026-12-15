@@ -380,6 +380,9 @@ impl Passkeys {
         Ok(WebAuthnRegistrationFinishResponse {
             credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored.id.0)
                 .map_err(|e| internal("stored identifier", e))?,
+            // A registration in the account's own session changes no session.
+            session_id: None,
+            expires_in: None,
         })
     }
 

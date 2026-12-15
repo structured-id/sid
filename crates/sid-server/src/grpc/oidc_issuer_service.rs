@@ -13,7 +13,7 @@ use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::oidc_issuer_service_server::OidcIssuerService;
 use sid_proto::sid::v1::{
     GetOidcIssuerRequest, GetProtectedResourceRequest, IssuerPublicKey, OidcIssuer,
-    ProtectedResourceTarget,
+    ProtectedResourceTarget, RsaPublicKey, issuer_public_key,
 };
 use tonic::{Request, Response, Status};
 
@@ -70,7 +70,14 @@ impl OidcIssuerService for OidcIssuerServiceImpl {
                 .into_iter()
                 .map(|(key_id, public_key)| IssuerPublicKey {
                     key_id,
-                    public_key: public_key.to_vec(),
+                    key: Some(match public_key {
+                        sid_core::models::IssuerPublicKey::Ed25519(key) => {
+                            issuer_public_key::Key::Ed25519(key.to_vec())
+                        }
+                        sid_core::models::IssuerPublicKey::Rsa { modulus, exponent } => {
+                            issuer_public_key::Key::Rsa(RsaPublicKey { modulus, exponent })
+                        }
+                    }),
                 })
                 .collect(),
         }))

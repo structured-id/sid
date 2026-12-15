@@ -598,6 +598,8 @@ CREATE TABLE IF NOT EXISTS oauth2_clients (
     token_endpoint_auth_method          TEXT NOT NULL DEFAULT 'client_secret_basic',
     response_types                      TEXT NOT NULL DEFAULT 'code',
     subject_type                        TEXT NOT NULL DEFAULT 'public',
+    id_token_signed_response_alg        TEXT NOT NULL
+        CHECK (id_token_signed_response_alg IN ('EdDSA', 'RS256')),
     sector_identifier_uri               TEXT,
     -- Contact addresses: a JSON array of strings.
     contacts                            TEXT NOT NULL DEFAULT '[]',
@@ -1021,7 +1023,11 @@ CREATE TABLE IF NOT EXISTS oidc_issuer_signing_keys (
     issuer_id           BLOB NOT NULL CHECK (length(issuer_id) = 16) REFERENCES oidc_issuers(id),
     generation          INTEGER NOT NULL CHECK (generation >= 1),
     key_id              TEXT NOT NULL,
-    public_key          BLOB NOT NULL CHECK (length(public_key) = 32),
+    -- The JWS algorithm: the Ed25519 public key, or the RSA modulus with its
+    -- exponent apart.
+    algorithm           TEXT NOT NULL,
+    public_key          BLOB NOT NULL,
+    public_exponent     BLOB,
     sealed_private_key  BLOB NOT NULL,
     created_at          TEXT NOT NULL,
     -- A time the key was already in the JWKS: recorded after its insert
@@ -1029,6 +1035,11 @@ CREATE TABLE IF NOT EXISTS oidc_issuer_signing_keys (
     published_at        TEXT,
     -- When the key began to sign; NULL while it waits as Standby.
     activated_at        TEXT CHECK (generation > 1 OR activated_at IS NOT NULL),
+    CHECK (
+        (algorithm = 'EdDSA' AND length(public_key) = 32 AND public_exponent IS NULL)
+        OR (algorithm = 'RS256' AND length(public_key) >= 256
+            AND length(public_exponent) BETWEEN 1 AND 8)
+    ),
     PRIMARY KEY (issuer_id, generation)
 ) STRICT;
 

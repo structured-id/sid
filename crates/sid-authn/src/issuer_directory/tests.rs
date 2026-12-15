@@ -2,6 +2,7 @@
 
 use super::*;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
+use sid_core::models::{IssuerPublicKey, SigningAlgorithm};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -176,10 +177,18 @@ async fn a_resource_answer_must_match_the_question() {
     assert!(directory.resources.is_empty());
 }
 
+/// A placeholder Ed25519 key for records whose signatures are not checked.
+fn placeholder() -> IssuerPublicKey {
+    IssuerPublicKey::Ed25519([7; 32])
+}
+
 fn record(handle: &str, kids: &[&str]) -> IssuerRecord {
     IssuerRecord {
         issuer: issuer_url(handle),
-        keys: kids.iter().map(|kid| (kid.to_string(), [7; 32])).collect(),
+        keys: kids
+            .iter()
+            .map(|kid| (kid.to_string(), placeholder()))
+            .collect(),
     }
 }
 
@@ -192,7 +201,7 @@ fn record(handle: &str, kids: &[&str]) -> IssuerRecord {
 async fn the_root_base_issuer_is_the_installation_url() {
     let root = IssuerRecord {
         issuer: BASE.into(),
-        keys: vec![("k1".into(), [7; 32])],
+        keys: vec![("k1".into(), placeholder())],
     };
     let registry = Registry::with(vec![("", root)]);
     registry.put_resource("", orders(BASE.into(), true));
@@ -214,7 +223,7 @@ async fn the_root_base_issuer_is_the_installation_url() {
             "",
             IssuerRecord {
                 issuer: answered.clone(),
-                keys: vec![("k1".into(), [7; 32])],
+                keys: vec![("k1".into(), placeholder())],
             },
         )]);
         let directory = IssuerDirectory::new(registry);
@@ -263,7 +272,7 @@ async fn an_answer_for_another_handle_is_not_accepted() {
     for answered in [issuer_url(OTHER_HANDLE), BASE.to_owned()] {
         let wrong = IssuerRecord {
             issuer: answered.clone(),
-            keys: vec![("k1".into(), [7; 32])],
+            keys: vec![("k1".into(), placeholder())],
         };
         let directory = IssuerDirectory::new(Registry::with(vec![(HANDLE, wrong)]));
         assert!(
@@ -276,7 +285,7 @@ async fn an_answer_for_another_handle_is_not_accepted() {
         HANDLE,
         IssuerRecord {
             issuer: elsewhere.clone(),
-            keys: vec![("k1".into(), [7; 32])],
+            keys: vec![("k1".into(), placeholder())],
         },
     )]));
     assert_eq!(
@@ -298,7 +307,7 @@ async fn the_segment_selects_the_issuer_whatever_host_carries_the_request() {
         HANDLE,
         IssuerRecord {
             issuer: canonical.clone(),
-            keys: vec![("k1".into(), [7; 32])],
+            keys: vec![("k1".into(), placeholder())],
         },
     )]);
     let directory = IssuerDirectory::new(registry.clone());
@@ -378,7 +387,7 @@ async fn an_unknown_key_refreshes_the_issuer_once() {
 struct Key {
     kid: &'static str,
     encoding: jsonwebtoken::EncodingKey,
-    public: [u8; 32],
+    public: IssuerPublicKey,
 }
 
 fn key(kid: &'static str, seed: u8) -> Key {
@@ -388,7 +397,7 @@ fn key(kid: &'static str, seed: u8) -> Key {
         encoding: jsonwebtoken::EncodingKey::from_ed_der(
             signing.to_pkcs8_der().unwrap().as_bytes(),
         ),
-        public: signing.verifying_key().to_bytes(),
+        public: IssuerPublicKey::Ed25519(signing.verifying_key().to_bytes()),
     }
 }
 
@@ -432,14 +441,14 @@ fn two_issuers() -> (IssuerDirectory, Key, Key) {
             HANDLE,
             IssuerRecord {
                 issuer: issuer_url(HANDLE),
-                keys: vec![(own.kid.into(), own.public)],
+                keys: vec![(own.kid.into(), own.public.clone())],
             },
         ),
         (
             OTHER_HANDLE,
             IssuerRecord {
                 issuer: issuer_url(OTHER_HANDLE),
-                keys: vec![(other.kid.into(), other.public)],
+                keys: vec![(other.kid.into(), other.public.clone())],
             },
         ),
     ]);
@@ -491,10 +500,11 @@ async fn an_issued_access_token_must_be_the_named_issuers_for_the_resource() {
     }
 }
 
-/// The ID token of a code redemption is accepted only for its client and the
-/// nonce its sign-in sent.
+/// The ID token of a code redemption is accepted only for its client, the
+/// nonce its sign-in sent and the algorithm the client agreed (here EdDSA).
 #[tokio::test]
 async fn an_issued_id_token_must_match_client_and_nonce() {
+    const EDDSA: SigningAlgorithm = SigningAlgorithm::EdDSA;
     let (directory, own, _) = two_issuers();
     let iss = issuer_url(HANDLE);
     let now = jiff::Timestamp::now().as_second();
@@ -507,17 +517,23 @@ async fn an_issued_id_token_must_match_client_and_nonce() {
     let token = signed(&own, "JWT", &id);
 
     let claims = directory
-        .issued_id_token(&iss, "ops-web", "n-1", &token)
+        .issued_id_token(&iss, "ops-web", "n-1", EDDSA, &token)
         .await
         .unwrap();
     assert_eq!(claims.sub, "subject");
-    for (client, nonce) in [("other-web", "n-1"), ("ops-web", "n-2")] {
+    for (client, nonce, algorithm) in [
+        ("other-web", "n-1", EDDSA),
+        ("ops-web", "n-2", EDDSA),
+        ("ops-web", "n-1", SigningAlgorithm::Rs256),
+    ] {
         assert!(
             matches!(
-                directory.issued_id_token(&iss, client, nonce, &token).await,
+                directory
+                    .issued_id_token(&iss, client, nonce, algorithm, &token)
+                    .await,
                 Err(IssuedTokenRefusal::Invalid(_))
             ),
-            "{client} {nonce}"
+            "{client} {nonce} {algorithm:?}"
         );
     }
 }
@@ -539,7 +555,7 @@ async fn a_started_sign_in_refuses_another_issuers_id_token() {
     let token = signed(&other, "JWT", &id);
     assert!(matches!(
         directory
-            .issued_id_token(&expected, "ops-web", "n-1", &token)
+            .issued_id_token(&expected, "ops-web", "n-1", SigningAlgorithm::EdDSA, &token)
             .await,
         Err(IssuedTokenRefusal::Invalid(_))
     ));

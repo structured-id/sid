@@ -47,14 +47,14 @@ async fn fixture() -> Fixture {
         issuer_id: issuer.id,
         generation: 1,
         key_id: "kid".into(),
-        public_key: [1; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([1; 32]),
         sealed_private_key: vec![1],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
     storage
-        .insert_oidc_issuer(&issuer, &key, ctx())
+        .insert_oidc_issuer(&issuer, &[key], ctx())
         .await
         .unwrap();
 

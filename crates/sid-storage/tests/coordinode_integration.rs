@@ -503,6 +503,7 @@ capability!(issuer_store:
     a_key_publication_is_recorded_once,
     a_standby_key_is_activated_once,
     two_prepared_keys_are_chosen_by_kid,
+    each_algorithm_keeps_its_own_active_key,
 );
 
 /// Run work store conformance `scenario` against this backend.

@@ -502,6 +502,9 @@ fn provider_refusal(e: ProviderError) -> Status {
         ProviderError::Unavailable { what, cause } => {
             sid_infra::grpc_error::refuse::dependency_unavailable(what, cause)
         }
+        // The host's cryptographic selection signs no RS256: ordinary OIDC
+        // discovery is not offered here, which no retry changes.
+        ProviderError::NoRs256 => sid_infra::grpc_error::refuse::not_configured("oidc_discovery"),
         ProviderError::Store(e) => internal(e),
     }
 }

@@ -224,8 +224,8 @@ pub use oauth2_client::{
     ProofMaxAgeOutOfRange, RegistrationPolicy, SubjectType, TokenEndpointAuthMethod,
 };
 pub use oidc_issuer::{
-    IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey, KeyActivationRefusal, KeyState,
-    OidcIssuer,
+    IssuerAuthority, IssuerHandle, IssuerId, IssuerPublicKey, IssuerSigningKey,
+    KeyActivationRefusal, KeyState, OidcIssuer, SigningAlgorithm,
 };
 pub use operation::{
     IssuedOperationPeriod, OperationCompletion, OperationContext, OperationKey, OperationPeriod,

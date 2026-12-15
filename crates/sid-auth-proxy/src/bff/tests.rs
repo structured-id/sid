@@ -39,6 +39,7 @@ pub(crate) fn test_connection() -> Connection {
         redirect_uri: CALLBACK.into(),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec!["bff-key".into()],
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
     })
     .unwrap()
 }

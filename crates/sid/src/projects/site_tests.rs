@@ -89,11 +89,16 @@ async fn installation_a() -> InstallationA {
     .unwrap();
     let recipient = Arc::new(Recipient::new(storage.clone(), ClassicalVerdict));
     hold_platform(recipient.as_ref(), 1, &[]).await;
-    let projects = Projects::new(storage.clone(), issuer).with_site_registrar(SiteRegistrar {
-        identities: recipient.clone(),
-        keys,
-        base: url::Url::parse(A).unwrap(),
-    });
+    let signers = Arc::new(sid_authn::issuer::IssuerRegistry::new(
+        storage.clone(),
+        keys.clone(),
+    ));
+    let projects =
+        Projects::new(storage.clone(), issuer, signers).with_site_registrar(SiteRegistrar {
+            identities: recipient.clone(),
+            keys,
+            base: url::Url::parse(A).unwrap(),
+        });
     let admin = administrator(stored_profile(storage.as_ref(), "a-admin").await);
     let created = projects
         .create_project(
@@ -588,6 +593,10 @@ async fn an_installation_without_a_registrar_refuses_sites() {
             .into_iter()
             .next()
             .unwrap(),
+        Arc::new(sid_authn::issuer::IssuerRegistry::new(
+            a.storage.clone(),
+            keys(),
+        )),
     );
     let refused = plain
         .create_application(

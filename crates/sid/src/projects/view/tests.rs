@@ -25,6 +25,7 @@ fn client(kind: ApplicationType) -> OAuth2Client {
         token_endpoint_auth_method: TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: Timestamp::now(),
@@ -75,6 +76,11 @@ fn test_client_to_proto() {
     assert_eq!(
         proto.post_logout_redirect_uris,
         ["https://app.sid.example.com/signed-out"]
+    );
+    // The algorithm the client agreed, never unspecified.
+    assert_eq!(
+        proto.id_token_signed_response_alg,
+        i32::from(proto::IdTokenSigningAlgorithm::Eddsa)
     );
 }
 

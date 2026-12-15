@@ -36,9 +36,10 @@ impl ProjectServiceImpl {
         tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         issuer: sid_core::models::OidcIssuer,
+        signers: Arc<sid_authn::issuer::IssuerRegistry>,
         sites: Option<sid::projects::SiteRegistrar>,
     ) -> Self {
-        let projects = Projects::new(storage, issuer);
+        let projects = Projects::new(storage, issuer, signers);
         Self {
             projects: match sites {
                 Some(sites) => projects.with_site_registrar(sites),

@@ -1309,10 +1309,10 @@ impl sid_plugin::IssuerStore for MockStorage {
     async fn insert_oidc_issuer(
         &self,
         issuer: &sid_core::models::OidcIssuer,
-        first_key: &sid_core::models::IssuerSigningKey,
+        first_keys: &[sid_core::models::IssuerSigningKey],
         _ctx: MutationContext,
     ) -> SidResult<bool> {
-        issuer.check_first_key(first_key)?;
+        issuer.check_provisioned_keys(first_keys)?;
         let mut inner = self.inner.lock().unwrap();
         if inner
             .oidc_issuers
@@ -1331,7 +1331,7 @@ impl sid_plugin::IssuerStore for MockStorage {
             ));
         }
         inner.oidc_issuers.push(issuer.clone());
-        inner.oidc_issuer_keys.push(first_key.clone());
+        inner.oidc_issuer_keys.extend_from_slice(first_keys);
         Ok(true)
     }
 

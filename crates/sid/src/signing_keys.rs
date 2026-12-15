@@ -16,8 +16,8 @@ use sid_authn::issuer::{IssuerRegistry, JwksCachePolicy};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, IssuerId, IssuerSigningKey, KeyActivationRefusal, KeyState, MachineUserId,
-    MutationContext, OidcIssuer, OperationContext, ProfileId,
+    AuditEntry, IssuerId, IssuerPublicKey, IssuerSigningKey, KeyActivationRefusal, KeyState,
+    MachineUserId, MutationContext, OidcIssuer, OperationContext, ProfileId, SigningAlgorithm,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::key_service;
@@ -47,6 +47,9 @@ pub enum SigningKeyError {
     /// The issuer has no key with this ID.
     #[error("key not found")]
     KeyNotFound,
+    /// A key may not be created for this algorithm.
+    #[error("the algorithm is not supported: EdDSA or RS256")]
+    UnsupportedAlgorithm,
     /// The key is the Active one or a former one, not Standby.
     #[error("the key is not Standby")]
     NotStandby,
@@ -139,15 +142,30 @@ fn signing_key(key: &IssuerSigningKey, keys: &[IssuerSigningKey]) -> pb::Signing
         KeyState::Retiring => pb::KeyStatus::Passive,
         KeyState::Standby => pb::KeyStatus::Standby,
     };
+    let (key_type, key_size) = match &key.public_key {
+        IssuerPublicKey::Ed25519(_) => ("OKP", 256),
+        // A generated modulus is at most a few thousand bits.
+        IssuerPublicKey::Rsa { modulus, .. } => ("RSA", (modulus.len() * 8) as i32),
+    };
     pb::SigningKey {
         kid: key.key_id.clone(),
-        algorithm: "EdDSA".into(),
-        key_type: "OKP".into(),
+        algorithm: key.algorithm().as_str().into(),
+        key_type: key_type.into(),
         status: status.into(),
         r#use: pb::KeyUse::Sig.into(),
         provider_id: "generated".into(),
-        key_size: 256,
+        key_size,
         created_at: Some(to_timestamp(key.created_at)),
+    }
+}
+
+/// The algorithm a creation asks for, by its JWS name; any other is refused.
+fn requested_algorithm(name: &str) -> Result<SigningAlgorithm, SigningKeyError> {
+    match name {
+        "" => Err(SigningKeyError::MissingField("algorithm")),
+        "EdDSA" => Ok(SigningAlgorithm::EdDSA),
+        "RS256" => Ok(SigningAlgorithm::Rs256),
+        _ => Err(SigningKeyError::UnsupportedAlgorithm),
     }
 }
 
@@ -161,15 +179,33 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
-/// The PEM `PUBLIC KEY` of an Ed25519 public key (RFC 7468 §13); its 60
-/// base64 characters fit one line.
-fn public_key_pem(public_key: &[u8; 32]) -> String {
+/// The PEM `PUBLIC KEY` of an issuer public key (RFC 7468 §13), its
+/// SubjectPublicKeyInfo: Ed25519 per RFC 8410 §4, RSA per RFC 8017 A.1.1.
+fn public_key_pem(public_key: &IssuerPublicKey) -> Result<String, SigningKeyError> {
     use base64::Engine as _;
-    let mut der = [0u8; 44];
-    der[..12].copy_from_slice(&ED25519_SPKI_PREFIX);
-    der[12..].copy_from_slice(public_key);
+    let der = match public_key {
+        IssuerPublicKey::Ed25519(key) => {
+            let mut der = Vec::with_capacity(44);
+            der.extend_from_slice(&ED25519_SPKI_PREFIX);
+            der.extend_from_slice(key);
+            der
+        }
+        IssuerPublicKey::Rsa { modulus, exponent } => {
+            sid_crypto::rsa_key::rsa_public_key_spki(modulus, exponent)
+                .map_err(|e| SigningKeyError::Store(SidError::Internal(e.to_string())))?
+        }
+    };
     let body = base64::engine::general_purpose::STANDARD.encode(der);
-    format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
+    // RFC 7468 §2: base64 lines of 64 characters.
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).expect("base64 is ASCII"))
+        .collect();
+    Ok(format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        lines.join("\n")
+    ))
 }
 
 /// The token-signing keys of an installation's issuers.
@@ -239,8 +275,8 @@ impl SigningKeys {
             .ok_or(SigningKeyError::KeyNotFound)?;
         Ok(pb::PublicKeyResponse {
             kid: key.key_id.clone(),
-            algorithm: "EdDSA".into(),
-            public_key_pem: public_key_pem(&key.public_key),
+            algorithm: key.algorithm().as_str().into(),
+            public_key_pem: public_key_pem(&key.public_key)?,
             // A generated key has no certificate.
             certificate_pem: String::new(),
         })
@@ -254,6 +290,7 @@ impl SigningKeys {
         operation: OperationContext,
         req: pb::CreateKeyRequest,
     ) -> Result<pb::SigningKey, SigningKeyError> {
+        let algorithm = requested_algorithm(&req.algorithm)?;
         let issuer = self.issuer(by, &req.issuer_handle).await?;
         let command = by.command::<key_service::CreateKey>(operation, &req);
         command
@@ -266,7 +303,7 @@ impl SigningKeys {
                     let mut response = None;
                     let key = self
                         .issuers
-                        .create_key_with(&issuer, |created| {
+                        .create_key_with(&issuer, algorithm, |created: &IssuerSigningKey| {
                             let mut after = keys.clone();
                             after.push(created.clone());
                             let answer = signing_key(created, &after);

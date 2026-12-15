@@ -12,7 +12,7 @@ use super::claim_mapping::ClaimMapping;
 use super::device::DeviceAssurance;
 use super::security_policy::EnforcementMode;
 use super::session::AuthLevel;
-use super::{ApplicationId, ProfileId, ProjectId, ResourceId};
+use super::{ApplicationId, ProfileId, ProjectId, ResourceId, SigningAlgorithm};
 
 mod dpop;
 mod keys;
@@ -314,6 +314,12 @@ pub struct OAuth2Client {
     /// Subject identifier type (pairwise or public).
     pub subject_type: SubjectType,
 
+    /// The algorithm this client's ID tokens are signed with, agreed at
+    /// registration (OIDC Registration 1.0 §2 `id_token_signed_response_alg`;
+    /// RS256 when the registration names none). Fixed for the client: no
+    /// token request or key rotation changes it.
+    pub id_token_signed_response_alg: SigningAlgorithm,
+
     /// Sector identifier URI for pairwise subject calculation.
     /// All redirect_uris must belong to this sector's host.
     pub sector_identifier_uri: Option<String>,
@@ -496,6 +502,13 @@ impl OAuth2Client {
             .filter(|s| self.allowed_scopes.iter().any(|a| a == *s))
             .cloned()
             .collect()
+    }
+
+    /// Whether this client can be issued an ID token: only a request
+    /// granted `openid` carries one (OIDC Core 1.0 §3.1.2.1), and a client
+    /// is granted no scope it is not allowed.
+    pub fn receives_id_tokens(&self) -> bool {
+        self.allowed_scopes.iter().any(|s| s == "openid")
     }
 }
 

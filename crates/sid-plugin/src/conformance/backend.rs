@@ -162,6 +162,8 @@ pub fn create_test_oauth2_client(client_id: &str) -> OAuth2Client {
         token_endpoint_auth_method: sid_core::models::TokenEndpointAuthMethod::None,
         response_types: vec!["code".into()],
         subject_type: sid_core::models::SubjectType::Pairwise,
+        // Not the default, so a round trip shows the store keeps it.
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: Timestamp::now(),
@@ -2961,6 +2963,7 @@ pub async fn test_oauth2_client_full_roundtrip(backend: &dyn StorageBackend) {
         token_endpoint_auth_method: TokenEndpointAuthMethod::PrivateKeyJwt,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
         sector_identifier_uri: Some("https://app.sid.example.com/sector.json".to_string()),
         contacts: vec![
             "a@sid.example.com".to_string(),

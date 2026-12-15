@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sid_core::models::{
-    ApplicationType, OAuth2Client, OidcIssuer, ProtectedResource, ResourceAccess,
+    ApplicationType, OAuth2Client, OidcIssuer, ProtectedResource, ResourceAccess, SigningAlgorithm,
     TokenEndpointAuthMethod, scope_list,
 };
 use sid_core::{Error as SidError, Result as SidResult};
@@ -34,6 +34,10 @@ pub struct ClientConnection {
     /// finds the key that verifies a client assertion by its `kid`, so a
     /// BFF whose key is not among them cannot authenticate as this client.
     pub key_ids: Vec<String>,
+    /// The algorithm agreed at the client's registration for its ID tokens
+    /// (OIDC Registration 1.0 §2 `id_token_signed_response_alg`): the BFF
+    /// refuses an ID token in any other at code redemption.
+    pub id_token_signed_response_alg: SigningAlgorithm,
 }
 
 impl ClientConnection {
@@ -150,6 +154,7 @@ impl ClientConnection {
             redirect_uri,
             token_endpoint_auth_method: client.token_endpoint_auth_method.to_string(),
             key_ids,
+            id_token_signed_response_alg: client.id_token_signed_response_alg,
         })
     }
 }

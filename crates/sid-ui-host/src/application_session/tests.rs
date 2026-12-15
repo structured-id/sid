@@ -143,6 +143,9 @@ fn connection() -> Connection {
         redirect_uri: "https://ops.sid.example.com/auth/callback".into(),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec![],
+        // The test issuer holds an Ed25519 key only, so its client agreed
+        // EdDSA; its logout tokens are validated in that algorithm.
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
     })
     .unwrap()
 }
@@ -1108,7 +1111,10 @@ fn issuing_fixture(store: Arc<dyn CeremonyStateStore>) -> (Fixture, jsonwebtoken
         .unwrap();
     let source = KeyedIssuer(IssuerRecord {
         issuer: ISSUER.into(),
-        keys: vec![("issuer-key-1".into(), public)],
+        keys: vec![(
+            "issuer-key-1".into(),
+            sid_core::models::IssuerPublicKey::Ed25519(public),
+        )],
     });
     let f = fixture_with(
         store,

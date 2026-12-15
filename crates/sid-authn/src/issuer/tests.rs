@@ -42,11 +42,14 @@ fn claims_for(issuer: &OidcIssuer) -> Claims {
 /// Verify `token` against `jwks` for `issuer`, as a relying party does.
 fn verify(token: &str, jwks: &JwkSet, issuer: &str) -> jsonwebtoken::errors::Result<Claims> {
     let kid = decode_header(token)?.kid.unwrap_or_default();
-    let Some(jwk) = jwks.keys.iter().find(|k| k.kid == kid) else {
+    let Some(jwk) = jwks.keys.iter().find(|k| k.kid() == kid) else {
         return Err(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat.into());
     };
-    let key = DecodingKey::from_ed_components(&jwk.x)?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
+    let (key, algorithm) = match jwk {
+        Jwk::Okp { x, .. } => (DecodingKey::from_ed_components(x)?, Algorithm::EdDSA),
+        Jwk::Rsa { n, e, .. } => (DecodingKey::from_rsa_components(n, e)?, Algorithm::RS256),
+    };
+    let mut validation = Validation::new(algorithm);
     validation.set_issuer(&[issuer]);
     validation.set_audience(&["client"]);
     decode::<Claims>(token, &key, &validation).map(|d| d.claims)
@@ -71,14 +74,17 @@ async fn provisioning_is_stable_across_starts() {
         first.canonical_url,
         format!("https://id.sid.example.com/i/{}", first.handle)
     );
+    // An EdDSA key for the issuer's own tokens and an RS256 key for the ID
+    // tokens of clients that agree it, both signing from creation.
+    let stored = storage.oidc_issuer_signing_keys(first.id).await.unwrap();
     assert_eq!(
-        storage
-            .oidc_issuer_signing_keys(first.id)
-            .await
-            .unwrap()
-            .len(),
-        1
+        stored
+            .iter()
+            .map(|key| (key.generation, key.algorithm()))
+            .collect::<Vec<_>>(),
+        [(1, SigningAlgorithm::EdDSA), (2, SigningAlgorithm::Rs256)]
     );
+    assert!(stored.iter().all(|key| key.activated_at.is_some()));
 }
 
 /// A later start with a different public URL keeps the stored issuer: the
@@ -170,7 +176,8 @@ fn the_base_issuer_url_follows_the_issuer_rules() {
     );
 }
 
-/// Replicas starting together agree on one issuer and one key.
+/// Replicas starting together agree on one issuer and its first keys, one
+/// per algorithm.
 #[tokio::test]
 async fn concurrent_provisioning_yields_one_issuer() {
     let (storage, org) = installation().await;
@@ -183,7 +190,7 @@ async fn concurrent_provisioning_yields_one_issuer() {
     assert_eq!(a, b);
     assert_eq!(
         storage.oidc_issuer_signing_keys(a.id).await.unwrap().len(),
-        1
+        2
     );
 }
 
@@ -414,9 +421,21 @@ async fn signer_output_verifies_with_the_issuers_jwks() {
 
     let header = decode_header(&token).unwrap();
     assert_eq!(header.alg, Algorithm::EdDSA);
+    let okp = signer
+        .jwks()
+        .keys
+        .iter()
+        .find(|key| matches!(key, Jwk::Okp { .. }))
+        .unwrap();
+    assert_eq!(header.kid.as_deref(), Some(okp.kid()));
+    // An RS256 signature names the RSA key and verifies with it.
+    let rsa_signed = signer
+        .sign_as(SigningAlgorithm::Rs256, None, &claims)
+        .unwrap();
+    assert_eq!(decode_header(&rsa_signed).unwrap().alg, Algorithm::RS256);
     assert_eq!(
-        header.kid.as_deref(),
-        Some(signer.jwks().keys[0].kid.as_str())
+        verify(&rsa_signed, signer.jwks(), &issuer.canonical_url).unwrap(),
+        claims
     );
     assert_eq!(
         verify(&token, signer.jwks(), &issuer.canonical_url).unwrap(),
@@ -472,7 +491,8 @@ async fn a_key_that_cannot_be_opened_fails_closed() {
             .await
             .is_err()
     );
-    // Provisioning under the foreign key keeps the stored issuer and key.
+    // Provisioning under the foreign key keeps the stored issuer and its two
+    // first keys, adding none.
     let again = ensure_local_issuer(&storage, foreign.as_ref(), &base(), org)
         .await
         .unwrap();
@@ -483,7 +503,7 @@ async fn a_key_that_cannot_be_opened_fails_closed() {
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
 }
 
@@ -711,6 +731,14 @@ async fn a_resource_accepts_only_tokens_for_itself() {
     );
 }
 
+/// `client-1`, which agreed EdDSA for its ID tokens.
+fn client_1() -> crate::jwt::IdTokenRecipient<'static> {
+    crate::jwt::IdTokenRecipient {
+        client_id: "client-1",
+        algorithm: SigningAlgorithm::EdDSA,
+    }
+}
+
 /// A logout token is issued by the client's issuer and carries what the RP
 /// matches: the subject it knows, its client id as audience, the ended
 /// session, the logout event, a unique `jti` and an expiry
@@ -722,9 +750,11 @@ async fn logout_tokens_are_issued_by_the_issuer() {
     let verifier = registry.verifier(&issuer).await.unwrap();
 
     let token =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", Some("sid-1"))
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), Some("sid-1"))
             .unwrap();
-    let claims = verifier.validate_logout_token(&token, "client-1").unwrap();
+    let claims = verifier
+        .validate_logout_token(&token, "client-1", SigningAlgorithm::EdDSA)
+        .unwrap();
     assert_eq!(claims.iss, issuer.canonical_url);
     assert_eq!(claims.sub, "subject");
     assert_eq!(claims.aud, "client-1");
@@ -736,9 +766,9 @@ async fn logout_tokens_are_issued_by_the_issuer() {
     );
 
     let without_session =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", None).unwrap();
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), None).unwrap();
     let other = verifier
-        .validate_logout_token(&without_session, "client-1")
+        .validate_logout_token(&without_session, "client-1", SigningAlgorithm::EdDSA)
         .unwrap();
     assert!(other.sid.is_none());
     assert_ne!(other.jti, claims.jti);
@@ -754,9 +784,13 @@ async fn a_logout_token_is_for_its_client_alone() {
     let signer = registry.signer(&issuer).await.unwrap();
     let verifier = registry.verifier(&issuer).await.unwrap();
     let token =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", Some("sid-1"))
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), Some("sid-1"))
             .unwrap();
-    assert!(verifier.validate_logout_token(&token, "client-2").is_err());
+    assert!(
+        verifier
+            .validate_logout_token(&token, "client-2", SigningAlgorithm::EdDSA)
+            .is_err()
+    );
 
     let now = jiff::Timestamp::now().as_second();
     let claims = |extra: serde_json::Value| {
@@ -780,7 +814,7 @@ async fn a_logout_token_is_for_its_client_alone() {
         let untyped = signer.sign(typ, &claims(serde_json::json!({}))).unwrap();
         assert!(
             verifier
-                .validate_logout_token(&untyped, "client-1")
+                .validate_logout_token(&untyped, "client-1", SigningAlgorithm::EdDSA)
                 .is_err(),
             "{typ:?}"
         );
@@ -793,13 +827,17 @@ async fn a_logout_token_is_for_its_client_alone() {
         .unwrap();
     assert!(
         verifier
-            .validate_logout_token(&with_nonce, "client-1")
+            .validate_logout_token(&with_nonce, "client-1", SigningAlgorithm::EdDSA)
             .is_err()
     );
     let plain = signer
         .sign(Some("logout+jwt"), &claims(serde_json::json!({})))
         .unwrap();
-    assert!(verifier.validate_logout_token(&plain, "client-1").is_ok());
+    assert!(
+        verifier
+            .validate_logout_token(&plain, "client-1", SigningAlgorithm::EdDSA)
+            .is_ok()
+    );
 }
 
 /// A token without the logout event is not a logout token, even when this
@@ -828,7 +866,7 @@ async fn a_token_without_the_logout_event_is_refused() {
             .verifier(&issuer)
             .await
             .unwrap()
-            .validate_logout_token(&token, "client-1")
+            .validate_logout_token(&token, "client-1", SigningAlgorithm::EdDSA)
             .is_err()
     );
 }
@@ -866,6 +904,15 @@ async fn id_token_hints_are_this_issuers_id_tokens() {
     let claims = verifier.validate_id_token_hint(&live).unwrap();
     assert_eq!(claims.aud, "client-1");
     assert_eq!(claims.sid.as_deref(), Some("sid-1"));
+    // An ID token of a client that agreed RS256 is a hint as well.
+    let rs256 = signer
+        .sign_as(
+            SigningAlgorithm::Rs256,
+            None,
+            &id_claims(&issuer.canonical_url, now + 60),
+        )
+        .unwrap();
+    assert!(verifier.validate_id_token_hint(&rs256).is_ok());
     let expired = signer
         .sign(None, &id_claims(&issuer.canonical_url, now - 3600))
         .unwrap();
@@ -881,7 +928,7 @@ async fn id_token_hints_are_this_issuers_id_tokens() {
         .sign(Some(AT_JWT), &access_claims(&issuer.canonical_url))
         .unwrap();
     let logout =
-        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", "client-1", Some("sid-1"))
+        crate::jwt::logout_token_signed_by(signer.as_ref(), "subject", client_1(), Some("sid-1"))
             .unwrap();
     let mut sessionless = id_claims(&issuer.canonical_url, now + 60);
     sessionless.sid = None;
@@ -893,22 +940,41 @@ async fn id_token_hints_are_this_issuers_id_tokens() {
 
 /// A client accepts the ID token of its own code redemption (OIDC Core 1.0
 /// §3.1.3.7): this issuer's, live, for this client, carrying the nonce the
-/// client sent. Another client's, an expired one, one with another nonce or
-/// none, and an access token are refused.
+/// client sent, in the algorithm it agreed. Another client's, an expired one,
+/// one with another nonce or none, one in the other algorithm of the same
+/// issuer, and an access token are refused.
 #[tokio::test]
 async fn an_id_token_is_the_clients_own() {
+    let rs256 = SigningAlgorithm::Rs256;
     let (registry, issuer) = registry().await;
     let signer = registry.signer(&issuer).await.unwrap();
     let verifier = registry.verifier(&issuer).await.unwrap();
     let now = jiff::Timestamp::now().as_second();
     let with_nonce = |mut claims: crate::jwt::IdTokenClaims, nonce: Option<&str>| {
         claims.nonce = nonce.map(str::to_owned);
-        signer.sign(None, &claims).unwrap()
+        signer.sign_as(rs256, None, &claims).unwrap()
     };
 
     let own = with_nonce(id_claims(&issuer.canonical_url, now + 60), Some("n-1"));
-    let claims = verifier.validate_id_token(&own, "client-1", "n-1").unwrap();
+    let claims = verifier
+        .validate_id_token(&own, "client-1", "n-1", rs256)
+        .unwrap();
     assert_eq!(claims.sub, "subject");
+    // The same claims signed EdDSA are valid for a client that agreed EdDSA,
+    // and refused for one that agreed RS256.
+    let mut eddsa_claims = id_claims(&issuer.canonical_url, now + 60);
+    eddsa_claims.nonce = Some("n-1".into());
+    let eddsa = signer.sign(None, &eddsa_claims).unwrap();
+    assert!(
+        verifier
+            .validate_id_token(&eddsa, "client-1", "n-1", SigningAlgorithm::EdDSA)
+            .is_ok()
+    );
+    assert!(
+        verifier
+            .validate_id_token(&eddsa, "client-1", "n-1", rs256)
+            .is_err()
+    );
 
     let mut other_client = id_claims(&issuer.canonical_url, now + 60);
     other_client.aud = "client-2".into();
@@ -924,10 +990,184 @@ async fn an_id_token_is_the_clients_own() {
     for token in refused {
         assert!(
             verifier
-                .validate_id_token(&token, "client-1", "n-1")
+                .validate_id_token(&token, "client-1", "n-1", rs256)
                 .is_err()
         );
     }
+}
+
+/// A host whose selected operations generate no RSA key (RustCrypto) opens
+/// its installation all the same: the issuer gets its EdDSA key only, signs
+/// EdDSA and no RS256, and a request for an RS256 key is refused alone.
+/// Bug prevented: an embedded engine that cannot open without aws-lc, or an
+/// issuer that claims RS256 with no key to sign it.
+#[tokio::test]
+async fn a_host_without_rsa_generation_signs_eddsa_only() {
+    let (storage, org) = installation().await;
+    let keys = crate::test_support::rustcrypto_key_manager();
+    let issuer = ensure_local_issuer(&storage, keys.as_ref(), &base(), org)
+        .await
+        .expect("the installation opens without RSA generation");
+    let stored = storage.oidc_issuer_signing_keys(issuer.id).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(IssuerSigningKey::algorithm)
+            .collect::<Vec<_>>(),
+        [SigningAlgorithm::EdDSA]
+    );
+    let registry = IssuerRegistry::new(Arc::new(storage), keys);
+    let signer = registry.signer(&issuer).await.unwrap();
+    assert!(signer.signs(SigningAlgorithm::EdDSA));
+    assert!(!signer.signs(SigningAlgorithm::Rs256));
+    let refused = registry
+        .create_key_with(&issuer, SigningAlgorithm::Rs256, |_| {
+            sid_core::models::MutationContext::from(AuditEntry::system("test", "key"))
+        })
+        .await
+        .expect_err("no RSA key without the host's generation");
+    assert!(matches!(refused, SidError::Validation(_)), "{refused:?}");
+}
+
+/// The host's aws-lc selection gives a new issuer both keys, and its signer
+/// signs both algorithms.
+#[tokio::test]
+async fn a_host_with_rsa_generation_signs_both() {
+    let (storage, org) = installation().await;
+    let keys = key_manager();
+    let issuer = ensure_local_issuer(&storage, keys.as_ref(), &base(), org)
+        .await
+        .unwrap();
+    let signer = IssuerRegistry::new(Arc::new(storage), keys)
+        .signer(&issuer)
+        .await
+        .unwrap();
+    assert!(signer.signs(SigningAlgorithm::EdDSA));
+    assert!(signer.signs(SigningAlgorithm::Rs256));
+}
+
+/// A key manager whose RSA generation fails, around a working one.
+struct FailingRsa(Arc<dyn KeyManager>);
+
+struct Refuses;
+
+impl sid_crypto::rsa_key::RsaKeyGeneration for Refuses {
+    fn generate_rsa_2048(
+        &self,
+    ) -> Result<sid_crypto::rsa_key::GeneratedRsaKey, sid_crypto::CryptoError> {
+        Err(sid_crypto::CryptoError::Entropy)
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyManager for FailingRsa {
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<sid_keys::EncryptedField> {
+        self.0.encrypt(plaintext, context).await
+    }
+    async fn decrypt(
+        &self,
+        field: &sid_keys::EncryptedField,
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<Vec<u8>> {
+        self.0.decrypt(field, context).await
+    }
+    fn current_key_version(&self) -> u32 {
+        self.0.current_key_version()
+    }
+    fn rsa_key_generation(&self) -> Option<&dyn sid_crypto::rsa_key::RsaKeyGeneration> {
+        Some(&Refuses)
+    }
+}
+
+/// A generation the host's operation attempts and fails fails the issuer's
+/// creation: it is that operation's error, never taken for RSA being off,
+/// and nothing is stored. Bug prevented: an entropy failure quietly creating
+/// an issuer without RS256.
+#[tokio::test]
+async fn a_failed_rsa_generation_is_an_error_not_its_absence() {
+    let (storage, org) = installation().await;
+    let keys = FailingRsa(key_manager());
+    ensure_local_issuer(&storage, &keys, &base(), org)
+        .await
+        .expect_err("the failed generation fails the creation");
+    assert!(
+        storage
+            .oidc_issuer_for(IssuerAuthority::Local, org)
+            .await
+            .unwrap()
+            .is_none(),
+        "no issuer stored"
+    );
+}
+
+/// A stored RSA key whose public modulus and exponent match but whose
+/// private part is damaged is refused when its signer is opened: the host's
+/// provider reads the whole key, not only the components DER names. Bug
+/// prevented: an issuer taking a key that cannot sign as its RS256 key.
+#[tokio::test]
+async fn an_rsa_key_with_a_damaged_private_part_is_refused_at_opening() {
+    let (storage, org) = installation().await;
+    let keys = key_manager();
+    let handle = IssuerHandle::generate();
+    let issuer = OidcIssuer {
+        id: sid_core::models::IssuerId::generate(),
+        canonical_url: issuer_url(&base(), &handle).unwrap(),
+        handle,
+        authority: IssuerAuthority::Local,
+        recipient_org: org,
+        created_at: jiff::Timestamp::now(),
+    };
+    let eddsa = new_signing_key(keys.as_ref(), &issuer, 1, SigningAlgorithm::EdDSA, true)
+        .await
+        .unwrap();
+    let generated = sid_crypto::rsa_key::generate_rsa_2048().unwrap();
+    // The last octet belongs to the CRT coefficient: the structure and the
+    // public components stay as they were.
+    let mut damaged = generated.pkcs8_der.to_vec();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x01;
+    assert_eq!(
+        sid_crypto::rsa_key::rsa_public_components(&damaged).unwrap(),
+        (generated.modulus.clone(), generated.exponent.clone())
+    );
+    let public_key = IssuerPublicKey::Rsa {
+        modulus: generated.modulus,
+        exponent: generated.exponent,
+    };
+    let created_at = stored_instant(jiff::Timestamp::now());
+    let rsa = IssuerSigningKey {
+        issuer_id: issuer.id,
+        generation: 2,
+        key_id: key_id(&public_key),
+        public_key,
+        sealed_private_key: crate::sealed_secret::seal(
+            keys.as_ref(),
+            &IssuerSigningKey::sealing_context(issuer.id, 2),
+            &damaged,
+        )
+        .await
+        .unwrap(),
+        created_at,
+        published_at: Some(created_at),
+        activated_at: Some(created_at),
+    };
+    storage
+        .insert_oidc_issuer(
+            &issuer,
+            &[eddsa, rsa],
+            AuditEntry::system("oidc_issuer.created", issuer.id.to_string()).into(),
+        )
+        .await
+        .unwrap();
+    let refused = IssuerRegistry::new(Arc::new(storage), keys)
+        .signer(&issuer)
+        .await
+        .expect_err("a damaged private key is no key of the issuer");
+    assert!(matches!(refused, SidError::Internal(_)), "{refused:?}");
 }
 
 /// The private key is never stored in the clear.

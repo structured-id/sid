@@ -121,3 +121,190 @@ fn test_dcr_refusals_keep_their_check() {
         ProjectError::IatUnusable
     ));
 }
+
+/// Projects of an installation over `keys`, with a project created.
+async fn installation_over(
+    keys: Arc<dyn sid_keys::KeyManager>,
+) -> (
+    Projects,
+    Caller,
+    Option<sid_ids_proto::ProjectId>,
+    Arc<dyn StorageBackend>,
+) {
+    use crate::test_support::{administrator, operation, storage, stored_profile};
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let org = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+        .await
+        .unwrap();
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        storage.as_ref(),
+        keys.as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        org.id,
+    )
+    .await
+    .unwrap();
+    let signers = Arc::new(sid_authn::issuer::IssuerRegistry::new(
+        storage.clone(),
+        keys,
+    ));
+    let projects = Projects::new(storage.clone(), issuer, signers);
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let created = projects
+        .create_project(
+            &admin,
+            operation(storage.as_ref(), "project").await,
+            CreateProjectRequest {
+                name: "Apps".into(),
+                description: String::new(),
+                owner_profile_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    (projects, admin, created.id, storage)
+}
+
+/// A web client's settings agreeing `algorithm` for its ID tokens.
+fn web_client(algorithm: v1::IdTokenSigningAlgorithm) -> ClientRoleSettings {
+    ClientRoleSettings {
+        r#type: v1::ApplicationType::Web as i32,
+        redirect_uris: vec!["https://app.sid.example.com/callback".into()],
+        id_token_signed_response_alg: algorithm.into(),
+        ..ClientRoleSettings::default()
+    }
+}
+
+/// On a host whose provider makes no RSA key, a client role that names no
+/// algorithm agrees RS256 all the same and is refused, nothing created; one
+/// that agrees EdDSA is created with it, and an OAuth client allowed no
+/// `openid` is created with the default it never uses. On the default host
+/// both agree. Bug prevented: a client silently given EdDSA for an RS256
+/// default, promised RS256 by an issuer that cannot sign it, or an OAuth-only
+/// client refused for an ID token it is never issued.
+#[tokio::test]
+async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
+    use crate::test_support::operation;
+    use v1::IdTokenSigningAlgorithm as Alg;
+    let (projects, admin, project, storage) =
+        installation_over(crate::test_support::rustcrypto_keys()).await;
+    let create = |name: &'static str, algorithm: Alg| {
+        let projects = &projects;
+        let admin = &admin;
+        let project = project.clone();
+        let storage = storage.clone();
+        async move {
+            projects
+                .create_application(
+                    admin,
+                    operation(storage.as_ref(), name).await,
+                    CreateApplicationRequest {
+                        project_id: project,
+                        name: name.into(),
+                        client: Some(web_client(algorithm)),
+                        resource: None,
+                        org_id: None,
+                    },
+                )
+                .await
+        }
+    };
+    let Err(refused) = create("default", Alg::Unspecified).await else {
+        panic!("RS256 is the default, and this issuer signs none");
+    };
+    assert!(
+        matches!(
+            refused,
+            ProjectError::Metadata {
+                field: "id_token_signed_response_alg",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let created = create("eddsa", Alg::Eddsa)
+        .await
+        .expect("EdDSA agreed explicitly");
+    let client = created
+        .response
+        .application
+        .and_then(|app| app.client)
+        .expect("the client role");
+    assert_eq!(client.id_token_signed_response_alg, i32::from(Alg::Eddsa));
+
+    // An OAuth client allowed no `openid` is never issued an ID token: the
+    // RS256 default needs no signing key, so it is created all the same.
+    let oauth_only = projects
+        .create_application(
+            &admin,
+            operation(storage.as_ref(), "oauth-only").await,
+            CreateApplicationRequest {
+                project_id: project.clone(),
+                name: "oauth-only".into(),
+                client: Some(ClientRoleSettings {
+                    allowed_scopes: vec!["orders.read".into()],
+                    ..web_client(Alg::Unspecified)
+                }),
+                resource: None,
+                org_id: None,
+            },
+        )
+        .await;
+    let oauth_only = oauth_only
+        .expect("an OAuth-only client is created")
+        .response
+        .application
+        .and_then(|app| app.client)
+        .expect("its client role");
+    // Allowing it `openid` afterwards makes it an OpenID client of the RS256
+    // default, refused on this issuer like a new one.
+    let Err(edited) = projects
+        .update_client_role(
+            &admin,
+            operation(storage.as_ref(), "add-openid").await,
+            UpdateClientRoleRequest {
+                client_id: oauth_only.client_id,
+                allowed_scopes: vec!["openid".into(), "orders.read".into()],
+                ..UpdateClientRoleRequest::default()
+            },
+        )
+        .await
+    else {
+        panic!("openid added on an issuer that signs no RS256");
+    };
+    assert!(
+        matches!(
+            edited,
+            ProjectError::Metadata {
+                field: "id_token_signed_response_alg",
+                ..
+            }
+        ),
+        "{edited:?}"
+    );
+
+    let (projects, admin, project, storage) = installation_over(crate::test_support::keys()).await;
+    let created = projects
+        .create_application(
+            &admin,
+            operation(storage.as_ref(), "default").await,
+            CreateApplicationRequest {
+                project_id: project,
+                name: "default".into(),
+                client: Some(web_client(Alg::Unspecified)),
+                resource: None,
+                org_id: None,
+            },
+        )
+        .await
+        .expect("RS256 on the default host");
+    assert_eq!(
+        created
+            .response
+            .application
+            .and_then(|app| app.client)
+            .unwrap()
+            .id_token_signed_response_alg,
+        i32::from(Alg::Rs256)
+    );
+}

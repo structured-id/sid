@@ -573,6 +573,7 @@ pub struct OAuth2ClientRow {
     pub federation_timeout_ms: i32,
     pub unified_input: bool,
     pub subject_type: String,
+    pub id_token_signed_response_alg: String,
     pub sector_identifier_uri: Option<String>,
     pub token_endpoint_auth_method: String,
     pub response_types: String,
@@ -636,6 +637,10 @@ impl OAuth2ClientRow {
                 .subject_type
                 .parse()
                 .map_err(|e| parse("subject_type", e))?,
+            id_token_signed_response_alg: self
+                .id_token_signed_response_alg
+                .parse()
+                .map_err(|e| parse("id_token_signed_response_alg", e))?,
             sector_identifier_uri: self.sector_identifier_uri,
             contacts: self.contacts,
             client_id_issued_at: self.client_id_issued_at.jiff(),

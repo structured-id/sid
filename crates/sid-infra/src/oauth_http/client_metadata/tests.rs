@@ -209,6 +209,80 @@ fn the_dpop_declaration_is_a_boolean() {
     }
 }
 
+/// OIDC Registration 1.0 §2 `id_token_signed_response_alg`: RS256 and EdDSA
+/// are read as sent into the registration and its update, absent or `null` is
+/// unspecified (the registration then agrees RS256), and any other value, a
+/// lowercase spelling included, is refused naming the field: no algorithm is
+/// chosen in its place.
+/// Bug prevented: a client asking for an algorithm the issuer does not sign
+/// with getting RS256 tokens it then rejects.
+#[test]
+fn the_id_token_algorithm_is_read_or_refused() {
+    let parse = |value: Value| Metadata::parse(Some(&body(value)));
+    for (sent, read) in [
+        (
+            json!({ "id_token_signed_response_alg": "RS256" }),
+            IdTokenSigningAlgorithm::Rs256,
+        ),
+        (
+            json!({ "id_token_signed_response_alg": "EdDSA" }),
+            IdTokenSigningAlgorithm::Eddsa,
+        ),
+        (
+            json!({ "id_token_signed_response_alg": null }),
+            IdTokenSigningAlgorithm::Unspecified,
+        ),
+        (json!({}), IdTokenSigningAlgorithm::Unspecified),
+    ] {
+        let metadata = parse(sent.clone()).unwrap();
+        assert_eq!(metadata.id_token_signed_response_alg, read, "{sent}");
+        assert_eq!(
+            metadata
+                .into_registration("h".into())
+                .id_token_signed_response_alg,
+            i32::from(read),
+            "{sent}"
+        );
+    }
+    let update = parse(json!({
+        "client_id": "dyn_1", "id_token_signed_response_alg": "EdDSA",
+    }))
+    .unwrap()
+    .into_update("dyn_1".into(), "h".into())
+    .unwrap();
+    assert_eq!(
+        update.id_token_signed_response_alg,
+        i32::from(IdTokenSigningAlgorithm::Eddsa)
+    );
+    for wrong in [json!("ES256"), json!("none"), json!("rs256"), json!(256)] {
+        assert_eq!(
+            parse(json!({ "id_token_signed_response_alg": wrong }))
+                .unwrap_err()
+                .field,
+            Some("id_token_signed_response_alg"),
+            "{wrong}"
+        );
+    }
+}
+
+/// The client information answer returns the stored ID token algorithm.
+#[test]
+fn the_answer_reports_the_id_token_algorithm() {
+    for (stored, shown) in [
+        (IdTokenSigningAlgorithm::Rs256, "RS256"),
+        (IdTokenSigningAlgorithm::Eddsa, "EdDSA"),
+    ] {
+        let client = OAuthClient {
+            id_token_signed_response_alg: stored.into(),
+            ..application()
+        };
+        assert_eq!(
+            client_information(&client, None)["id_token_signed_response_alg"],
+            json!(shown)
+        );
+    }
+}
+
 /// Every client information answer reports the boolean in effect, true or
 /// false, so a client reads back what its token requests must carry.
 #[test]

@@ -99,6 +99,94 @@ impl IssuerAuthority {
 
 parse_stored!(IssuerAuthority, "issuer authority", [Local]);
 
+/// The JWS algorithm an issuer signing key signs with, fixed when the key is
+/// created. Each algorithm has its own Active key in an issuer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SigningAlgorithm {
+    /// Ed25519 (RFC 8037).
+    EdDSA,
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 7518 §3.3), the ID token
+    /// algorithm every ordinary OIDC client may expect (OIDC Core §15.1) and
+    /// the one a client registration that names none agrees (OIDC
+    /// Registration 1.0 §2).
+    #[default]
+    Rs256,
+}
+
+impl SigningAlgorithm {
+    /// The JWS `alg` name, also the stored value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EdDSA => "EdDSA",
+            Self::Rs256 => "RS256",
+        }
+    }
+}
+
+parse_stored!(SigningAlgorithm, "signing algorithm", [EdDSA, Rs256]);
+
+/// The public half of an issuer signing key; its kind decides the algorithm.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IssuerPublicKey {
+    /// A 32-byte Ed25519 public key.
+    Ed25519([u8; 32]),
+    /// An RSA public key: big-endian modulus and exponent, no leading zeros
+    /// (RFC 7518 §6.3.1).
+    Rsa { modulus: Vec<u8>, exponent: Vec<u8> },
+}
+
+impl IssuerPublicKey {
+    /// The algorithm this key signs with.
+    pub const fn algorithm(&self) -> SigningAlgorithm {
+        match self {
+            Self::Ed25519(_) => SigningAlgorithm::EdDSA,
+            Self::Rsa { .. } => SigningAlgorithm::Rs256,
+        }
+    }
+
+    /// The key as stores keep it: the Ed25519 key or the RSA modulus, and
+    /// the RSA exponent apart.
+    pub fn stored(&self) -> (&[u8], Option<&[u8]>) {
+        match self {
+            Self::Ed25519(key) => (key, None),
+            Self::Rsa { modulus, exponent } => (modulus, Some(exponent)),
+        }
+    }
+
+    /// The key a store kept as `algorithm`, `key` and `exponent`.
+    pub fn from_stored(
+        algorithm: SigningAlgorithm,
+        key: Vec<u8>,
+        exponent: Option<Vec<u8>>,
+    ) -> crate::Result<Self> {
+        let invalid = |why: &str| crate::Error::Storage(format!("issuer signing key: {why}"));
+        match (algorithm, exponent) {
+            (SigningAlgorithm::EdDSA, None) => key
+                .try_into()
+                .map(Self::Ed25519)
+                .map_err(|_| invalid("an Ed25519 key is not 32 bytes")),
+            (SigningAlgorithm::Rs256, Some(exponent))
+                if !key.is_empty() && !exponent.is_empty() =>
+            {
+                Ok(Self::Rsa {
+                    modulus: key,
+                    exponent,
+                })
+            }
+            _ => Err(invalid("the stored key does not fit its algorithm")),
+        }
+    }
+}
+
+impl fmt::Debug for IssuerPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ed25519(_) => f.write_str("Ed25519"),
+            Self::Rsa { modulus, .. } => write!(f, "RSA-{}", modulus.len() * 8),
+        }
+    }
+}
+
 /// A logical OIDC issuer. `handle` and `canonical_url` never change and are
 /// never given to another issuer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +231,29 @@ impl OidcIssuer {
         Ok(())
     }
 
+    /// Whether `keys` may be the keys this issuer is provisioned with: a key
+    /// history whose first key of every algorithm is active, as each signs
+    /// from creation.
+    pub fn check_provisioned_keys(&self, keys: &[IssuerSigningKey]) -> crate::Result<()> {
+        self.check_keys(keys)?;
+        for algorithm in [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256] {
+            let first = keys.iter().find(|key| key.algorithm() == algorithm);
+            if first.is_some_and(|key| key.activated_at.is_none()) {
+                return Err(crate::Error::Validation(format!(
+                    "first {} signing key of issuer {} is not active",
+                    algorithm.as_str(),
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `keys` may be this issuer's complete key history: all its
     /// own, generations 1, 2, … in order without a gap, the first active.
+    /// An algorithm added later may wait with a Standby key: an issuer
+    /// provisioned with EdDSA alone, whose host later generates RSA, adds its
+    /// first RSA key as Standby until its publication window has passed.
     pub fn check_keys(&self, keys: &[IssuerSigningKey]) -> crate::Result<()> {
         let Some(first) = keys.first() else {
             return Err(crate::Error::Validation(format!(
@@ -165,21 +274,22 @@ impl OidcIssuer {
     }
 }
 
-/// One generation of an issuer's Ed25519 token-signing key.
+/// One generation of an issuer's token-signing key, Ed25519 or RSA.
 ///
 /// The private key is stored only sealed under the key manager, bound to
 /// [`IssuerSigningKey::sealing_context`]; a snapshot carries it sealed, as
 /// stored. Every stored generation is published in the issuer's JWKS once
-/// the transaction storing it commits; which one signs follows from
-/// `activated_at`: see [`KeyState`].
+/// the transaction storing it commits; which one signs for its algorithm
+/// follows from `activated_at`: see [`KeyState`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuerSigningKey {
     pub issuer_id: IssuerId,
-    /// 1 for the first key, then one more for each key created.
+    /// 1 for the first key, then one more for each key created, whatever its
+    /// algorithm: the generation alone names the key it seals.
     pub generation: u32,
     /// The JWS `kid`: SHA-256 thumbprint of the public key, base64url.
     pub key_id: String,
-    pub public_key: [u8; 32],
+    pub public_key: IssuerPublicKey,
     pub sealed_private_key: Vec<u8>,
     /// When the key was created, before the transaction storing it.
     pub created_at: Timestamp,
@@ -191,15 +301,15 @@ pub struct IssuerSigningKey {
     pub activated_at: Option<Timestamp>,
 }
 
-/// Where one generation stands in its issuer's key lifecycle, derived from
-/// the generations together: the latest activated one signs, the other
-/// activated ones still verify, the unactivated ones wait whatever their
-/// generation.
+/// Where one generation stands in its issuer's key lifecycle for its
+/// algorithm, derived from that algorithm's generations together: the latest
+/// activated one signs, the other activated ones still verify, the
+/// unactivated ones wait whatever their generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyState {
     /// Published, not signing yet.
     Standby,
-    /// Signs every new token of the issuer.
+    /// Signs every new token of the issuer that uses its algorithm.
     Active,
     /// Signed earlier tokens; published and accepted, signs nothing new.
     Retiring,
@@ -211,12 +321,19 @@ impl IssuerSigningKey {
         format!("oidc-issuer-key:{issuer_id}:{generation}")
     }
 
-    /// The generation of `keys` (one issuer's) that signs: the latest
-    /// activated. Activations of one issuer are serialized and each is
-    /// stamped after the one before ([`Self::activation_time`]), so the order
-    /// is the order they committed in, whatever the replicas' clocks.
-    pub fn active(keys: &[Self]) -> Option<&Self> {
+    /// The algorithm this key signs with.
+    pub const fn algorithm(&self) -> SigningAlgorithm {
+        self.public_key.algorithm()
+    }
+
+    /// The generation of `keys` (one issuer's) that signs with `algorithm`:
+    /// the latest activated of that algorithm. Activations of one issuer are
+    /// serialized and each is stamped after the one before
+    /// ([`Self::activation_time`]), so the order is the order they committed
+    /// in, whatever the replicas' clocks.
+    pub fn active(keys: &[Self], algorithm: SigningAlgorithm) -> Option<&Self> {
         keys.iter()
+            .filter(|key| key.algorithm() == algorithm)
             .filter_map(|key| key.activated_at.map(|at| (at, key)))
             .max_by_key(|(at, key)| (*at, key.generation))
             .map(|(_, key)| key)
@@ -258,9 +375,10 @@ impl IssuerSigningKey {
         }
     }
 
-    /// This generation's state among `keys`, the issuer's generations.
+    /// This generation's state among `keys`, the issuer's generations: only
+    /// a key of its own algorithm replaces it.
     pub fn state(&self, keys: &[Self]) -> KeyState {
-        match (self.activated_at, Self::active(keys)) {
+        match (self.activated_at, Self::active(keys, self.algorithm())) {
             (None, _) => KeyState::Standby,
             (Some(_), Some(active)) if active.generation == self.generation => KeyState::Active,
             (Some(_), _) => KeyState::Retiring,
@@ -290,6 +408,7 @@ impl fmt::Debug for IssuerSigningKey {
             .field("issuer_id", &self.issuer_id)
             .field("generation", &self.generation)
             .field("key_id", &self.key_id)
+            .field("public_key", &self.public_key)
             .field("sealed_private_key", &"[REDACTED]")
             .field("created_at", &self.created_at)
             .finish_non_exhaustive()

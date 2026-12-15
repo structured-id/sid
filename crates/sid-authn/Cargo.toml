@@ -10,6 +10,7 @@ authors.workspace = true
 [dependencies]
 sid-core = { workspace = true }
 sid-keys = { workspace = true }
+# RSA keys are read as DER here; the host's selected provider generates them.
 sid-crypto = { workspace = true, features = ["std"] }
 sid-plugin = { workspace = true }
 # The installation data key under the external key-encryption key.
@@ -131,7 +132,7 @@ password-operation = [
 soft-authenticator = ["p256/ecdsa"]
 
 [dev-dependencies]
-sid-crypto = { workspace = true, features = ["primitives", "tls-aws-lc", "jwt"] }
+sid-crypto = { workspace = true, features = ["primitives", "aws-lc", "tls-aws-lc", "jwt"] }
 # The installation key's backup and rotation are qualified on both SQL stores.
 sid-storage = { path = "../sid-storage", features = ["storage-sqlite", "test-support"] }
 sid-pake-core = { workspace = true }

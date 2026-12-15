@@ -80,7 +80,7 @@ async fn installed_in(
         issuer_id: id,
         generation: 1,
         key_id: format!("kid-{id}"),
-        public_key: [9; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([9; 32]),
         sealed_private_key: vec![1, 2, 3, 4],
         created_at: now,
         published_at: Some(now),
@@ -88,7 +88,7 @@ async fn installed_in(
     };
     assert!(
         storage
-            .insert_oidc_issuer(&issuer, &key, ctx())
+            .insert_oidc_issuer(&issuer, &[key], ctx())
             .await
             .unwrap()
     );

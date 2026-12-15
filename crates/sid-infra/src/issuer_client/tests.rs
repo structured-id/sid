@@ -16,26 +16,31 @@ fn bundle() -> ClientConnection {
         redirect_uri: "https://account.sid.example.com/auth/callback".into(),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec!["previous-key".into(), KID.into()],
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
     }
 }
 
 /// The account API's answer is the same representation: converted, it is
-/// accepted as the same connection.
+/// accepted as the same connection, its agreed ID token algorithm included;
+/// an answer naming none is no connection.
 #[test]
 fn the_account_api_answer_is_the_same_connection() {
+    use sid_proto::sid::v1::IdTokenSigningAlgorithm as Wire;
     let b = bundle();
-    let answer = AccountConnection {
+    let answer = |alg: Wire| AccountConnection {
         issuer: b.issuer.clone(),
         client_id: b.client_id.clone(),
         resource: b.resource.clone(),
         scopes: b.scopes.clone(),
         redirect_uri: b.redirect_uri.clone(),
         token_endpoint_auth_method: b.token_endpoint_auth_method.clone(),
+        id_token_signed_response_alg: alg.into(),
     };
     assert_eq!(
-        Connection::accept(answered(answer, KID)).unwrap(),
-        Connection::accept(b).unwrap()
+        Connection::accept(answered(answer(Wire::Eddsa), KID).unwrap()).unwrap(),
+        Connection::accept(b.clone()).unwrap()
     );
+    assert!(answered(answer(Wire::Unspecified), KID).is_err());
 }
 
 /// A delivered bundle file is read and validated; one that cannot be read is

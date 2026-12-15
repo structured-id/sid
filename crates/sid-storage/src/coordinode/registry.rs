@@ -51,6 +51,7 @@ const CLIENT: &str = "c.client_id AS client_id, c.project_id AS project_id,
     c.grant_types AS grant_types, c.client_name AS client_name, c.logo_uri AS logo_uri,
     c.active AS active, c.token_endpoint_auth_method AS token_endpoint_auth_method,
     c.response_types AS response_types, c.subject_type AS subject_type,
+    c.id_token_signed_response_alg AS id_token_signed_response_alg,
     c.sector_identifier_uri AS sector_identifier_uri, c.contacts AS contacts,
     c.client_id_issued_at AS client_id_issued_at,
     c.client_secret_expires_at AS client_secret_expires_at,
@@ -171,9 +172,11 @@ fn create_issuer(tx: &Statements<'_>, issuer: &OidcIssuer) -> SidResult<()> {
 
 /// Create the node of signing key `k`; its issuer and generation are unique.
 fn create_issuer_key(tx: &Statements<'_>, k: &IssuerSigningKey) -> SidResult<()> {
+    let (public_key, public_exponent) = k.public_key.stored();
     tx.run(
         "CREATE (k:SidIssuerKey {issuer_id: $issuer_id, generation_key: $generation_key,
-            generation: $generation, key_id: $key_id, public_key: $public_key,
+            generation: $generation, key_id: $key_id, algorithm: $algorithm,
+            public_key: $public_key, public_exponent: $public_exponent,
             sealed_private_key: $sealed, created_at: $created_at,
             published_at: $published_at, activated_at: $activated_at})",
         Params::default()
@@ -184,7 +187,12 @@ fn create_issuer_key(tx: &Statements<'_>, k: &IssuerSigningKey) -> SidResult<()>
             )
             .with("generation", Value::Int(i64::from(k.generation)))
             .with("key_id", text(&k.key_id))
-            .with("public_key", Value::Binary(k.public_key.to_vec()))
+            .with("algorithm", text(k.algorithm().as_str()))
+            .with("public_key", Value::Binary(public_key.to_vec()))
+            .with(
+                "public_exponent",
+                public_exponent.map_or(Value::Null, |e| Value::Binary(e.to_vec())),
+            )
             .with("sealed", Value::Binary(k.sealed_private_key.clone()))
             .with("created_at", time(k.created_at))
             .with("published_at", opt_time(k.published_at))
@@ -212,7 +220,8 @@ fn issuer_keys(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Vec<Issuer
     let rows = tx.run(
         "MATCH (k:SidIssuerKey) WHERE k.issuer_id = $id
          RETURN k.issuer_id AS issuer_id, k.generation AS generation, k.key_id AS key_id,
-                k.public_key AS public_key, k.sealed_private_key AS sealed,
+                k.algorithm AS algorithm, k.public_key AS public_key,
+                k.public_exponent AS public_exponent, k.sealed_private_key AS sealed,
                 k.created_at AS created_at, k.published_at AS published_at,
                 k.activated_at AS activated_at
          ORDER BY k.generation",
@@ -227,9 +236,13 @@ fn issuer_keys(tx: &Statements<'_>, issuer_id: IssuerId) -> SidResult<Vec<Issuer
                 generation: u32::try_from(generation)
                     .map_err(|_| SidError::Storage(format!("generation: {generation}")))?,
                 key_id: get_text(row, "key_id")?,
-                public_key: get_bytes(row, "public_key")?
-                    .try_into()
-                    .map_err(|_| SidError::Storage("public key is not 32 bytes".into()))?,
+                public_key: sid_core::models::IssuerPublicKey::from_stored(
+                    get_text(row, "algorithm")?
+                        .parse()
+                        .map_err(|e: String| SidError::Storage(e))?,
+                    get_bytes(row, "public_key")?,
+                    get_opt_bytes(row, "public_exponent")?,
+                )?,
                 sealed_private_key: get_bytes(row, "sealed")?,
                 created_at: get_time(row, "created_at")?,
                 published_at: get_opt_time(row, "published_at")?,
@@ -525,6 +538,7 @@ fn client(row: &Row) -> SidResult<OAuth2Client> {
         token_endpoint_auth_method: get_parsed(row, "token_endpoint_auth_method")?,
         response_types: get_texts(row, "response_types")?,
         subject_type: get_parsed(row, "subject_type")?,
+        id_token_signed_response_alg: get_parsed(row, "id_token_signed_response_alg")?,
         sector_identifier_uri: get_opt_text(row, "sector_identifier_uri")?,
         contacts: get_texts(row, "contacts")?,
         client_id_issued_at: get_time(row, "client_id_issued_at")?,
@@ -614,6 +628,10 @@ fn client_params(client: &OAuth2Client) -> SidResult<Params> {
         )
         .with("response_types", texts(&client.response_types))
         .with("subject_type", text(client.subject_type.as_str()))
+        .with(
+            "id_token_signed_response_alg",
+            text(client.id_token_signed_response_alg.as_str()),
+        )
         .with(
             "sector_identifier_uri",
             opt_text(client.sector_identifier_uri.as_deref()),
@@ -716,6 +734,7 @@ const CLIENT_SET: &str = "c.client_secret_hash = $client_secret_hash,
     c.logo_uri = $logo_uri,
     c.token_endpoint_auth_method = $token_endpoint_auth_method,
     c.response_types = $response_types, c.subject_type = $subject_type,
+    c.id_token_signed_response_alg = $id_token_signed_response_alg,
     c.sector_identifier_uri = $sector_identifier_uri, c.contacts = $contacts,
     c.client_secret_expires_at = $client_secret_expires_at,
     c.registration_access_token_hash = $registration_access_token_hash,
@@ -796,6 +815,7 @@ pub(super) fn insert_client(
             grant_types: $grant_types, client_name: $client_name, logo_uri: $logo_uri,
             active: $active, token_endpoint_auth_method: $token_endpoint_auth_method,
             response_types: $response_types, subject_type: $subject_type,
+            id_token_signed_response_alg: $id_token_signed_response_alg,
             sector_identifier_uri: $sector_identifier_uri, contacts: $contacts,
             client_id_issued_at: $client_id_issued_at,
             client_secret_expires_at: $client_secret_expires_at,
@@ -928,11 +948,11 @@ impl CoordinodeBackend {
     pub(super) async fn insert_oidc_issuer(
         &self,
         stored: &OidcIssuer,
-        first_key: &IssuerSigningKey,
+        first_keys: &[IssuerSigningKey],
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        stored.check_first_key(first_key)?;
-        let (stored, first_key) = (stored.clone(), first_key.clone());
+        stored.check_provisioned_keys(first_keys)?;
+        let (stored, first_keys) = (stored.clone(), first_keys.to_vec());
         self.transaction(move |tx| {
             hold_org(tx, stored.recipient_org)?;
             // Concurrent provisioners agree on the first issuer of the
@@ -948,7 +968,9 @@ impl CoordinodeBackend {
                 return Ok(Decision::Abandon(false));
             }
             create_issuer(tx, &stored)?;
-            create_issuer_key(tx, &first_key)?;
+            for key in &first_keys {
+                create_issuer_key(tx, key)?;
+            }
             finalize(tx, &format!("oidc_issuer:{}", stored.id), ctx.clone())?;
             Ok(Decision::Commit(true))
         })

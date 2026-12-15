@@ -8,7 +8,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sid_authn::resource::{self, Scheme, SenderError};
 use sid_core::Error as SidError;
-use sid_core::models::{OidcIssuer, SessionId};
+use sid_core::models::{IssuerPublicKey, OidcIssuer, SessionId, SigningAlgorithm};
 use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata, UserInfo};
 
 use super::OAuth;
@@ -38,6 +38,10 @@ pub enum ProviderError {
     /// A dependency the decision needs cannot answer now; the client retries.
     #[error("{what} unavailable: {cause}")]
     Unavailable { what: &'static str, cause: String },
+    /// The issuer signs no RS256 ID token (the host's provider makes or
+    /// signs no RSA key), so it publishes no ordinary OIDC discovery.
+    #[error("the issuer signs no RS256 ID token, which OIDC discovery requires")]
+    NoRs256,
     #[error("store: {0}")]
     Store(#[from] SidError),
 }
@@ -62,8 +66,11 @@ const CLIENT_ASSERTION_ALGORITHMS: &[&str] = &[
     "EdDSA", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
 ];
 
-/// The metadata of the issuer at `issuer`: every endpoint under its URL.
-pub fn metadata(issuer: &str) -> ProviderMetadata {
+/// The metadata of the issuer at `issuer`, which signs ID tokens with
+/// `id_token_algorithms`: every endpoint under its URL. Only
+/// [`OAuth::provider_metadata`] answers with it, after checking what the
+/// issuer's signer can sign, so discovery has one answer.
+fn metadata(issuer: &str, id_token_algorithms: Vec<String>) -> ProviderMetadata {
     ProviderMetadata {
         issuer: issuer.to_string(),
         authorization_endpoint: format!("{issuer}/oauth2/authorize"),
@@ -86,8 +93,9 @@ pub fn metadata(issuer: &str) -> ProviderMetadata {
         // client of the organization gets the same permitted subject for a
         // user; other organizations and contours are other issuers.
         subject_types_supported: strings(&["public"]),
-        // Signed with the issuer's own Ed25519 key.
-        id_token_signing_alg_values_supported: strings(&["EdDSA"]),
+        // An ID token is signed in the algorithm agreed at its client's
+        // registration, RS256 unless the client named EdDSA.
+        id_token_signing_alg_values_supported: id_token_algorithms,
         scopes_supported: strings(&["openid", "profile", "email", "offline_access"]),
         token_endpoint_auth_methods_supported: strings(&[
             "client_secret_basic",
@@ -184,10 +192,24 @@ impl OAuth {
             .ok_or_else(|| ProviderError::IssuerNotFound(handle.to_string()))
     }
 
-    /// The discovery metadata of the issuer `handle` names.
+    /// The discovery metadata of the issuer `handle` names, listing the ID
+    /// token algorithms it signs with. An issuer that signs no RS256 ID token
+    /// publishes no ordinary OIDC discovery: OIDC Discovery 1.0 §3 requires
+    /// RS256 among them, and listing it unsigned would promise what issuance
+    /// then refuses.
     pub async fn provider_metadata(&self, handle: &str) -> Result<ProviderMetadata, ProviderError> {
+        let issuer = self.issuer_by_handle(handle).await?;
+        let signer = self.issuers.signer(&issuer).await?;
+        if !signer.signs(SigningAlgorithm::Rs256) {
+            return Err(ProviderError::NoRs256);
+        }
         Ok(metadata(
-            &self.issuer_by_handle(handle).await?.canonical_url,
+            &issuer.canonical_url,
+            [SigningAlgorithm::Rs256, SigningAlgorithm::EdDSA]
+                .into_iter()
+                .filter(|algorithm| signer.signs(*algorithm))
+                .map(|algorithm| algorithm.as_str().to_owned())
+                .collect(),
         ))
     }
 
@@ -200,13 +222,30 @@ impl OAuth {
         Ok(JsonWebKeySet {
             keys: keys
                 .into_iter()
-                .map(|(kid, public_key)| JsonWebKey {
-                    kty: "OKP".into(),
-                    r#use: "sig".into(),
-                    alg: "EdDSA".into(),
-                    kid,
-                    crv: "Ed25519".into(),
-                    x: URL_SAFE_NO_PAD.encode(public_key),
+                .map(|(kid, public_key)| {
+                    let alg = public_key.algorithm().as_str().into();
+                    match public_key {
+                        // RFC 8037 §2.
+                        IssuerPublicKey::Ed25519(x) => JsonWebKey {
+                            kty: "OKP".into(),
+                            r#use: "sig".into(),
+                            alg,
+                            kid,
+                            crv: Some("Ed25519".into()),
+                            x: Some(URL_SAFE_NO_PAD.encode(x)),
+                            ..Default::default()
+                        },
+                        // RFC 7518 §6.3.1.
+                        IssuerPublicKey::Rsa { modulus, exponent } => JsonWebKey {
+                            kty: "RSA".into(),
+                            r#use: "sig".into(),
+                            alg,
+                            kid,
+                            n: Some(URL_SAFE_NO_PAD.encode(modulus)),
+                            e: Some(URL_SAFE_NO_PAD.encode(exponent)),
+                            ..Default::default()
+                        },
+                    }
                 })
                 .collect(),
         })

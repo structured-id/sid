@@ -850,6 +850,7 @@ fn test_client_with_acr(
         token_endpoint_auth_method: sid_core::models::TokenEndpointAuthMethod::None,
         response_types: vec![],
         subject_type: sid_core::models::SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: Timestamp::now(),

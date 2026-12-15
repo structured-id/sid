@@ -105,15 +105,20 @@ async fn projects(storage: Arc<dyn StorageBackend>) -> Projects {
     let organization = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
         .await
         .unwrap();
+    let keys = keys();
     let issuer = sid_authn::issuer::ensure_local_issuer(
         storage.as_ref(),
-        keys().as_ref(),
+        keys.as_ref(),
         &url::Url::parse("https://sid.example.com").unwrap(),
         organization.id,
     )
     .await
     .unwrap();
-    Projects::new(storage, issuer)
+    let signers = Arc::new(sid_authn::issuer::IssuerRegistry::new(
+        storage.clone(),
+        keys,
+    ));
+    Projects::new(storage, issuer, signers)
 }
 
 /// A new command's context under `period`.

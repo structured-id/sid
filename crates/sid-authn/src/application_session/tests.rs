@@ -30,7 +30,7 @@ const LONG: Duration = Duration::from_secs(3600);
 struct Key {
     kid: String,
     encoding: jsonwebtoken::EncodingKey,
-    public: [u8; 32],
+    public: sid_core::models::IssuerPublicKey,
 }
 
 fn key(kid: &str, seed: u8) -> Key {
@@ -40,15 +40,33 @@ fn key(kid: &str, seed: u8) -> Key {
         encoding: jsonwebtoken::EncodingKey::from_ed_der(
             signing.to_pkcs8_der().unwrap().as_bytes(),
         ),
-        public: signing.verifying_key().to_bytes(),
+        public: sid_core::models::IssuerPublicKey::Ed25519(signing.verifying_key().to_bytes()),
+    }
+}
+
+fn rsa_key(kid: &str) -> Key {
+    let generated = sid_crypto::rsa_key::generate_rsa_2048().unwrap();
+    Key {
+        kid: kid.into(),
+        encoding: jsonwebtoken::EncodingKey::from_rsa_der(
+            &sid_crypto::rsa_key::rsa_pkcs1_der(&generated.pkcs8_der).unwrap(),
+        ),
+        public: sid_core::models::IssuerPublicKey::Rsa {
+            modulus: generated.modulus,
+            exponent: generated.exponent,
+        },
     }
 }
 
 /// The registry's view of the issuer: the keys it publishes, the one it signs
-/// with, and whether the registry answers at all.
+/// with, and whether the registry answers at all. Its RSA key signs the ID
+/// tokens, as the issuer does for a client registered for RS256, unless the
+/// test makes it sign them with its Ed25519 key.
 struct Registry {
     keys: Mutex<Vec<Key>>,
     signer: AtomicUsize,
+    rsa: Key,
+    eddsa_id_tokens: AtomicBool,
     down: AtomicBool,
 }
 
@@ -59,6 +77,8 @@ impl Registry {
         Arc::new(Self {
             keys: Mutex::new(vec![key("k1", 1), key("k2", 2)]),
             signer: AtomicUsize::new(0),
+            rsa: rsa_key("r1"),
+            eddsa_id_tokens: AtomicBool::new(false),
             down: AtomicBool::new(false),
         })
     }
@@ -76,6 +96,24 @@ impl Registry {
         header.typ = Some(typ.into());
         jsonwebtoken::encode(&header, claims, &key.encoding).unwrap()
     }
+
+    /// An ID token: RS256 with the issuer's RSA key, or EdDSA once the test
+    /// asked for it.
+    fn sign_id_token(&self, claims: &impl serde::Serialize) -> String {
+        self.sign_as_agreed("JWT", claims)
+    }
+
+    /// A token of `typ` in the algorithm the client agreed for its ID tokens,
+    /// as ID tokens and logout tokens are (Back-Channel Logout 1.0 §2.6).
+    fn sign_as_agreed(&self, typ: &str, claims: &impl serde::Serialize) -> String {
+        if self.eddsa_id_tokens.load(Ordering::SeqCst) {
+            return self.sign(typ, claims);
+        }
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(self.rsa.kid.clone());
+        header.typ = Some(typ.into());
+        jsonwebtoken::encode(&header, claims, &self.rsa.encoding).unwrap()
+    }
 }
 
 #[async_trait::async_trait]
@@ -91,7 +129,8 @@ impl IssuerSource for Registry {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|key| (key.kid.clone(), key.public))
+                .chain(std::iter::once(&self.rsa))
+                .map(|key| (key.kid.clone(), key.public.clone()))
                 .collect(),
         }))
     }
@@ -214,21 +253,18 @@ impl ApplicationClient for Client {
             .remove(&code)
             .ok_or_else(|| GrantFailure::Refused("invalid_grant".into()))?;
         let now = jiff::Timestamp::now().as_second();
-        let id_token = self.registry.sign(
-            "JWT",
-            &serde_json::json!({
-                "iss": ISSUER,
-                "sub": "subject-1",
-                "aud": CLIENT,
-                "exp": now + 300,
-                "iat": now,
-                "auth_time": now,
-                "acr": "urn:sid:acr:basic",
-                "sid": "issuer-session-1",
-                "nonce": nonce,
-                "email": "user@sid.example.com",
-            }),
-        );
+        let id_token = self.registry.sign_id_token(&serde_json::json!({
+            "iss": ISSUER,
+            "sub": "subject-1",
+            "aud": CLIENT,
+            "exp": now + 300,
+            "iat": now,
+            "auth_time": now,
+            "acr": "urn:sid:acr:basic",
+            "sid": "issuer-session-1",
+            "nonce": nonce,
+            "email": "user@sid.example.com",
+        }));
         Ok(IssuedTokens {
             access_token: self.access_token(&audience, 300),
             refresh_token: Some(self.refresh_token()),
@@ -276,6 +312,7 @@ fn connection() -> Connection {
         redirect_uri: format!("{ORIGIN}/auth/callback"),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec![],
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
     })
     .unwrap()
 }
@@ -409,7 +446,7 @@ async fn a_sign_in_completes_across_replicas() {
 /// The issuer's logout of an issuer session, as its back channel posts it.
 fn logout_of(world: &World, sid: &str) -> Vec<u8> {
     let now = jiff::Timestamp::now().as_second();
-    let token = world.registry.sign(
+    let token = world.registry.sign_as_agreed(
         "logout+jwt",
         &serde_json::json!({
             "iss": ISSUER,
@@ -758,6 +795,27 @@ async fn a_token_for_another_resource_makes_no_session() {
         .unwrap_err();
     assert!(
         matches!(refused, SignInFailure::IssuerFailed(_)),
+        "{refused:?}"
+    );
+}
+
+/// The BFF's client agreed RS256 for its ID tokens: an otherwise valid ID
+/// token the same issuer signed with its published Ed25519 key is refused at
+/// code redemption and makes no session.
+/// Bug prevented: a BFF accepting whichever algorithm a token names, so a
+/// registration's algorithm guarded nothing.
+#[tokio::test]
+async fn an_id_token_in_another_algorithm_makes_no_session() {
+    let world = World::new();
+    let replica = world.replica();
+    let start = replica.start_sign_in("/").await.unwrap();
+    world.registry.eddsa_id_tokens.store(true, Ordering::SeqCst);
+    let refused = replica
+        .complete_sign_in(Some(&start.browser_secret), answered(&world, &start))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, SignInFailure::IssuerFailed(why) if why.contains("ID token")),
         "{refused:?}"
     );
 }

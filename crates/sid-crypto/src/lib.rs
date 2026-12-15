@@ -22,3 +22,5 @@ pub use symmetric::rustcrypto::RustCryptoPrimitives;
 pub mod jwt;
 #[cfg(feature = "aws-lc")]
 pub use symmetric::aws_lc::AwsLcPrimitives;
+#[cfg(feature = "alloc")]
+pub mod rsa_key;
