@@ -1270,7 +1270,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let required_receivers =
         required_receivers(&nats_mode, setting("SID_EVENT_RECEIVERS")?.as_deref())?;
 
-    let identity_svc = Arc::new(IdentityServiceImpl::new(
+    let identity_svc = IdentityServiceImpl::new(
         storage.clone(),
         tokens.clone(),
         revocation_cache.clone(),
@@ -1278,7 +1278,12 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         cascade_service.clone(),
         closure_service.clone(),
         data_export,
-    ));
+    );
+    // The passkey prompt follows the login policy the sign-ins follow.
+    let identity_svc = Arc::new(match host.login_policy.clone() {
+        Some(source) => identity_svc.with_login_policy(source),
+        None => identity_svc,
+    });
 
     let otp_service = Arc::new(OtpService::new(
         storage.clone(),
