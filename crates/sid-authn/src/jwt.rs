@@ -743,10 +743,12 @@ impl JwtService {
     ) -> SidResult<String> {
         self.issuance.id_token_signed_by(
             self,
-            SigningAlgorithm::EdDSA,
+            IdTokenRecipient {
+                client_id,
+                algorithm: SigningAlgorithm::EdDSA,
+            },
             sub,
             session,
-            client_id,
             nonce,
             None,
         )
@@ -922,10 +924,9 @@ impl TokenIssuance {
     pub fn id_token_signed_by<S: TokenSigner, O>(
         &self,
         signer: &S,
-        algorithm: SigningAlgorithm,
+        recipient: IdTokenRecipient<'_>,
         sub: &str,
         session: &Session<O>,
-        client_id: &str,
         nonce: Option<&str>,
         presentation: Option<&serde_json::Value>,
     ) -> SidResult<String> {
@@ -935,7 +936,7 @@ impl TokenIssuance {
         let claims = IdTokenClaims {
             sub: sub.to_string(),
             iss: signer.iss().to_owned(),
-            aud: client_id.to_string(),
+            aud: recipient.client_id.to_string(),
             exp: exp.as_second(),
             iat: now.as_second(),
             auth_time: session.authenticated_at.as_second(),
@@ -949,8 +950,17 @@ impl TokenIssuance {
             binding_presentation: presentation.cloned(),
         };
 
-        signer.sign_claims_as(algorithm, None, &claims)
+        signer.sign_claims_as(recipient.algorithm, None, &claims)
     }
+}
+
+/// The client an ID token is for (its `aud`) and the algorithm that client
+/// agreed for its ID tokens (OIDC Registration 1.0 §2): always taken
+/// together, so a token is never signed in another client's agreement.
+#[derive(Debug, Clone, Copy)]
+pub struct IdTokenRecipient<'a> {
+    pub client_id: &'a str,
+    pub algorithm: SigningAlgorithm,
 }
 
 impl JwtService {

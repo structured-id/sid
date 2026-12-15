@@ -6183,11 +6183,13 @@ impl Browser {
             .issuance()
             .id_token_signed_by(
                 signer.as_ref(),
-                // The test client agreed the registration default.
-                sid_core::models::SigningAlgorithm::Rs256,
+                sid_authn::jwt::IdTokenRecipient {
+                    client_id: "test-client",
+                    // The test client agreed the registration default.
+                    algorithm: sid_core::models::SigningAlgorithm::Rs256,
+                },
                 &self.user.profile.id.to_string(),
                 &session,
-                "test-client",
                 None,
                 None,
             )
