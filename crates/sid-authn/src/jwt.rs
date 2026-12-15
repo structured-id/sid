@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sid_core::{
     Error as SidError, Result as SidResult,
-    models::{Session, dpop::DPopBinding},
+    models::{Session, SigningAlgorithm, dpop::DPopBinding},
 };
 
 /// Lifetime of a back-channel logout token. It covers the delivery retries
@@ -33,6 +33,14 @@ pub trait TokenSigner {
     fn iss(&self) -> &str;
     /// Sign `claims`, naming the key in `kid`; `typ` sets the JWS type.
     fn sign_claims<T: Serialize>(&self, typ: Option<&str>, claims: &T) -> SidResult<String>;
+    /// [`Self::sign_claims`] with a key of `algorithm`; without one nothing
+    /// is signed, never in another algorithm.
+    fn sign_claims_as<T: Serialize>(
+        &self,
+        algorithm: SigningAlgorithm,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> SidResult<String>;
 }
 
 impl TokenSigner for JwtService {
@@ -48,6 +56,21 @@ impl TokenSigner for JwtService {
         }
         encode(&header, claims, &self.encoding_key)
             .map_err(|e| SidError::Internal(format!("JWT encoding failed: {}", e)))
+    }
+
+    /// The installation key is Ed25519 only.
+    fn sign_claims_as<T: Serialize>(
+        &self,
+        algorithm: SigningAlgorithm,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> SidResult<String> {
+        match algorithm {
+            SigningAlgorithm::EdDSA => self.sign_claims(typ, claims),
+            SigningAlgorithm::Rs256 => Err(SidError::Internal(
+                "the installation key does not sign RS256".into(),
+            )),
+        }
     }
 }
 
@@ -469,17 +492,41 @@ pub struct JwkSet {
     pub keys: Vec<Jwk>,
 }
 
-/// Single JWK entry (EdDSA = Ed25519, OKP key type).
+/// One public key of a JWKS, by its `kty`: an Ed25519 key (OKP, RFC 8037 §2)
+/// or an RSA key (RFC 7518 §6.3.1). Members are base64url without padding.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Jwk {
-    pub kty: String,
-    #[serde(rename = "use")]
-    pub use_field: String,
-    pub alg: String,
-    pub kid: String,
-    pub crv: String,
-    /// Base64url-encoded public key (32 bytes for Ed25519)
-    pub x: String,
+#[serde(tag = "kty")]
+pub enum Jwk {
+    #[serde(rename = "OKP")]
+    Okp {
+        #[serde(rename = "use")]
+        use_field: String,
+        alg: String,
+        kid: String,
+        crv: String,
+        /// The 32-byte Ed25519 public key.
+        x: String,
+    },
+    #[serde(rename = "RSA")]
+    Rsa {
+        #[serde(rename = "use")]
+        use_field: String,
+        alg: String,
+        kid: String,
+        /// Modulus, big-endian without leading zeros.
+        n: String,
+        /// Public exponent, big-endian without leading zeros.
+        e: String,
+    },
+}
+
+impl Jwk {
+    /// The key's `kid`.
+    pub fn kid(&self) -> &str {
+        match self {
+            Self::Okp { kid, .. } | Self::Rsa { kid, .. } => kid,
+        }
+    }
 }
 
 /// Lifetime of an access token: short, to limit the exposure of a stolen one.
@@ -694,8 +741,15 @@ impl JwtService {
         client_id: &str,
         nonce: Option<&str>,
     ) -> SidResult<String> {
-        self.issuance
-            .id_token_signed_by(self, sub, session, client_id, nonce, None)
+        self.issuance.id_token_signed_by(
+            self,
+            SigningAlgorithm::EdDSA,
+            sub,
+            session,
+            client_id,
+            nonce,
+            None,
+        )
     }
 }
 
@@ -868,6 +922,7 @@ impl TokenIssuance {
     pub fn id_token_signed_by<S: TokenSigner, O>(
         &self,
         signer: &S,
+        algorithm: SigningAlgorithm,
         sub: &str,
         session: &Session<O>,
         client_id: &str,
@@ -894,7 +949,7 @@ impl TokenIssuance {
             binding_presentation: presentation.cloned(),
         };
 
-        signer.sign_claims(None, &claims)
+        signer.sign_claims_as(algorithm, None, &claims)
     }
 }
 
@@ -902,8 +957,7 @@ impl JwtService {
     /// Get JWK Set for `/.well-known/jwks.json`.
     pub fn jwks(&self) -> JwkSet {
         JwkSet {
-            keys: vec![Jwk {
-                kty: "OKP".to_string(),
+            keys: vec![Jwk::Okp {
                 use_field: "sig".to_string(),
                 alg: "EdDSA".to_string(),
                 kid: self.key_id.clone(),

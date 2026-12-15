@@ -598,6 +598,8 @@ CREATE TABLE IF NOT EXISTS oauth2_clients (
     token_endpoint_auth_method          TEXT NOT NULL DEFAULT 'client_secret_basic',
     response_types                      TEXT NOT NULL DEFAULT 'code',
     subject_type                        TEXT NOT NULL DEFAULT 'public',
+    id_token_signed_response_alg        TEXT NOT NULL
+        CHECK (id_token_signed_response_alg IN ('EdDSA', 'RS256')),
     sector_identifier_uri               TEXT,
     -- Contact addresses: a JSON array of strings.
     contacts                            TEXT NOT NULL DEFAULT '[]',

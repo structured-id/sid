@@ -5,8 +5,9 @@
 use sid_authn::issuer_directory::{
     IssuerRecord, IssuerSource, RegistryUnavailable, ResourceRecord,
 };
+use sid_core::models::IssuerPublicKey;
 use sid_proto::sid::v1::oidc_issuer_service_client::OidcIssuerServiceClient;
-use sid_proto::sid::v1::{GetOidcIssuerRequest, GetProtectedResourceRequest};
+use sid_proto::sid::v1::{GetOidcIssuerRequest, GetProtectedResourceRequest, issuer_public_key};
 
 use crate::deadline::{IssuerChannel, IssuerService};
 
@@ -39,9 +40,21 @@ impl<C: IssuerService> IssuerSource for GrpcIssuerSource<C> {
             .keys
             .into_iter()
             .map(|key| {
-                let public_key: [u8; 32] = key.public_key.as_slice().try_into().map_err(|_| {
-                    RegistryUnavailable("the registry answered a key that is not Ed25519".into())
-                })?;
+                let malformed =
+                    |why: &str| RegistryUnavailable(format!("the registry answered {why}"));
+                let public_key = match key.key {
+                    Some(issuer_public_key::Key::Ed25519(bytes)) => IssuerPublicKey::Ed25519(
+                        bytes
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| malformed("an Ed25519 key that is not 32 bytes"))?,
+                    ),
+                    Some(issuer_public_key::Key::Rsa(rsa)) => IssuerPublicKey::Rsa {
+                        modulus: rsa.modulus,
+                        exponent: rsa.exponent,
+                    },
+                    None => return Err(malformed("a key without its public half")),
+                };
                 Ok((key.key_id, public_key))
             })
             .collect::<Result<_, RegistryUnavailable>>()?;

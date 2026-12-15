@@ -51,6 +51,7 @@ const CLIENT: &str = "c.client_id AS client_id, c.project_id AS project_id,
     c.grant_types AS grant_types, c.client_name AS client_name, c.logo_uri AS logo_uri,
     c.active AS active, c.token_endpoint_auth_method AS token_endpoint_auth_method,
     c.response_types AS response_types, c.subject_type AS subject_type,
+    c.id_token_signed_response_alg AS id_token_signed_response_alg,
     c.sector_identifier_uri AS sector_identifier_uri, c.contacts AS contacts,
     c.client_id_issued_at AS client_id_issued_at,
     c.client_secret_expires_at AS client_secret_expires_at,
@@ -537,6 +538,7 @@ fn client(row: &Row) -> SidResult<OAuth2Client> {
         token_endpoint_auth_method: get_parsed(row, "token_endpoint_auth_method")?,
         response_types: get_texts(row, "response_types")?,
         subject_type: get_parsed(row, "subject_type")?,
+        id_token_signed_response_alg: get_parsed(row, "id_token_signed_response_alg")?,
         sector_identifier_uri: get_opt_text(row, "sector_identifier_uri")?,
         contacts: get_texts(row, "contacts")?,
         client_id_issued_at: get_time(row, "client_id_issued_at")?,
@@ -626,6 +628,10 @@ fn client_params(client: &OAuth2Client) -> SidResult<Params> {
         )
         .with("response_types", texts(&client.response_types))
         .with("subject_type", text(client.subject_type.as_str()))
+        .with(
+            "id_token_signed_response_alg",
+            text(client.id_token_signed_response_alg.as_str()),
+        )
         .with(
             "sector_identifier_uri",
             opt_text(client.sector_identifier_uri.as_deref()),
@@ -728,6 +734,7 @@ const CLIENT_SET: &str = "c.client_secret_hash = $client_secret_hash,
     c.logo_uri = $logo_uri,
     c.token_endpoint_auth_method = $token_endpoint_auth_method,
     c.response_types = $response_types, c.subject_type = $subject_type,
+    c.id_token_signed_response_alg = $id_token_signed_response_alg,
     c.sector_identifier_uri = $sector_identifier_uri, c.contacts = $contacts,
     c.client_secret_expires_at = $client_secret_expires_at,
     c.registration_access_token_hash = $registration_access_token_hash,
@@ -808,6 +815,7 @@ pub(super) fn insert_client(
             grant_types: $grant_types, client_name: $client_name, logo_uri: $logo_uri,
             active: $active, token_endpoint_auth_method: $token_endpoint_auth_method,
             response_types: $response_types, subject_type: $subject_type,
+            id_token_signed_response_alg: $id_token_signed_response_alg,
             sector_identifier_uri: $sector_identifier_uri, contacts: $contacts,
             client_id_issued_at: $client_id_issued_at,
             client_secret_expires_at: $client_secret_expires_at,

@@ -101,12 +101,15 @@ parse_stored!(IssuerAuthority, "issuer authority", [Local]);
 
 /// The JWS algorithm an issuer signing key signs with, fixed when the key is
 /// created. Each algorithm has its own Active key in an issuer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SigningAlgorithm {
     /// Ed25519 (RFC 8037).
     EdDSA,
     /// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 7518 §3.3), the ID token
-    /// algorithm every ordinary OIDC client may expect (OIDC Core §15.1).
+    /// algorithm every ordinary OIDC client may expect (OIDC Core §15.1) and
+    /// the one a client registration that names none agrees (OIDC
+    /// Registration 1.0 §2).
+    #[default]
     Rs256,
 }
 

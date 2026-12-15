@@ -44,11 +44,11 @@ pub fn issuer_endpoint(path: &str) -> Option<&str> {
 pub struct RegistryUnavailable(pub String);
 
 /// An issuer as the registry describes it: its exact identifier and its
-/// public keys as (`kid`, Ed25519 key), newest first.
+/// public keys as (`kid`, key), newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuerRecord {
     pub issuer: String,
-    pub keys: Vec<(String, [u8; 32])>,
+    pub keys: Vec<(String, sid_core::models::IssuerPublicKey)>,
 }
 
 /// A registered protected resource as the registry describes it.
@@ -311,19 +311,21 @@ impl IssuerDirectory {
     }
 
     /// The ID token `issuer` returned with a code redemption of `client_id`
-    /// (OIDC Core 1.0 §3.1.3.7): that issuer's exact `iss` and keys only, for
-    /// that client, carrying the `nonce` its sign-in sent.
+    /// (OIDC Core 1.0 §3.1.3.7): that issuer's exact `iss` and keys only, in
+    /// the `algorithm` agreed at the client's registration, for that client,
+    /// carrying the `nonce` its sign-in sent.
     pub async fn issued_id_token(
         &self,
         issuer: &str,
         client_id: &str,
         nonce: &str,
+        algorithm: sid_core::models::SigningAlgorithm,
         token: &str,
     ) -> Result<IdTokenClaims, IssuedTokenRefusal> {
         self.signer_of(issuer, token)
             .await?
             .verifier
-            .validate_id_token(token, client_id, nonce)
+            .validate_id_token(token, client_id, nonce, algorithm)
             .map_err(|e| IssuedTokenRefusal::Invalid(e.to_string()))
     }
 

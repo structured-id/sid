@@ -393,6 +393,9 @@ fn new_integration(
         token_endpoint_auth_method: TokenEndpointAuthMethod::PrivateKeyJwt,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
+        // What the BFF's connection verifies.
+        id_token_signed_response_alg:
+            crate::client_connection::ClientConnection::ID_TOKEN_ALGORITHM,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: now,

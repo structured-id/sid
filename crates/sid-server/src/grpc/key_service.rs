@@ -19,7 +19,7 @@ use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
 use sid_infra::authn::own_token::authenticate_service;
 use sid_infra::grpc_error::refuse::{
-    dependency_unavailable, missing_field, not_found, storage_failure,
+    dependency_unavailable, invalid_field, missing_field, not_found, storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus};
 use sid_plugin::storage::StorageBackend;
@@ -35,6 +35,9 @@ fn refusal(e: SigningKeyError) -> Status {
         SigningKeyError::Operation(e) => e.into_status(),
         SigningKeyError::Store(e) => storage_failure(e),
         SigningKeyError::MissingField(field) => missing_field(field),
+        SigningKeyError::UnsupportedAlgorithm => {
+            invalid_field("algorithm", "supported values: EdDSA, RS256")
+        }
         // The handle and key ID are the caller's own input; not repeated.
         SigningKeyError::IssuerNotFound => {
             not_found(ErrorReason::OidcIssuerNotFound, "OidcIssuer", "")

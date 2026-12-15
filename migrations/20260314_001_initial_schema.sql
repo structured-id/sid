@@ -1775,6 +1775,7 @@ CREATE TABLE oauth2_clients (
     federation_timeout_ms integer DEFAULT 500 NOT NULL,
     unified_input boolean DEFAULT false NOT NULL,
     subject_type character varying(20) DEFAULT 'public'::character varying NOT NULL,
+    id_token_signed_response_alg text NOT NULL CHECK (id_token_signed_response_alg IN ('EdDSA', 'RS256')),
     sector_identifier_uri text,
     token_endpoint_auth_method character varying(32) DEFAULT 'client_secret_post'::character varying NOT NULL,
     response_types text DEFAULT 'code'::text NOT NULL,

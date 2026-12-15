@@ -97,6 +97,11 @@ pub(super) fn client_to_proto(c: &OAuth2Client, issuer: &str) -> proto::OAuthCli
         backchannel_logout_retries: c.backchannel_logout_retries.get(),
         backchannel_logout_uri: c.backchannel_logout_uri.clone(),
         backchannel_logout_session_required: c.backchannel_logout_session_required,
+        id_token_signed_response_alg: match c.id_token_signed_response_alg {
+            sid_core::models::SigningAlgorithm::Rs256 => proto::IdTokenSigningAlgorithm::Rs256,
+            sid_core::models::SigningAlgorithm::EdDSA => proto::IdTokenSigningAlgorithm::Eddsa,
+        }
+        .into(),
     }
 }
 

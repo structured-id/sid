@@ -33,14 +33,14 @@ pub async fn instance_issuer(backend: &dyn StorageBackend) -> IssuerId {
         issuer_id: id,
         generation: 1,
         key_id: format!("kid-{id}"),
-        public_key: [7; 32],
+        public_key: sid_core::models::IssuerPublicKey::Ed25519([7; 32]),
         sealed_private_key: vec![1, 2, 3],
         created_at: now,
         published_at: Some(now),
         activated_at: Some(now),
     };
     backend
-        .insert_oidc_issuer(&issuer, &key, test_audit())
+        .insert_oidc_issuer(&issuer, &[key], test_audit())
         .await
         .unwrap();
     backend

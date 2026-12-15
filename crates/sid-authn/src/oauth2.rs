@@ -605,6 +605,7 @@ impl OAuth2Server {
                 .ok_or_else(|| sid_core::Error::Internal("an ID token needs its account".into()))?;
             Some(self.issuance.id_token_signed_by(
                 issuer,
+                client.id_token_signed_response_alg,
                 sub,
                 session,
                 &client.client_id,

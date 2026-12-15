@@ -458,6 +458,7 @@ impl<C: ApplicationClient> BrowserSessions<C> {
                 &connection.issuer,
                 &connection.client_id,
                 &pending.nonce,
+                crate::client_connection::ClientConnection::ID_TOKEN_ALGORITHM,
                 id_token,
             )
             .await

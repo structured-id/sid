@@ -8,7 +8,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sid_authn::resource::{self, Scheme, SenderError};
 use sid_core::Error as SidError;
-use sid_core::models::{OidcIssuer, SessionId};
+use sid_core::models::{IssuerPublicKey, OidcIssuer, SessionId};
 use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata, UserInfo};
 
 use super::OAuth;
@@ -86,8 +86,10 @@ pub fn metadata(issuer: &str) -> ProviderMetadata {
         // client of the organization gets the same permitted subject for a
         // user; other organizations and contours are other issuers.
         subject_types_supported: strings(&["public"]),
-        // Signed with the issuer's own Ed25519 key.
-        id_token_signing_alg_values_supported: strings(&["EdDSA"]),
+        // An ID token is signed in the algorithm agreed at its client's
+        // registration, RS256 unless the client named EdDSA; RS256 is listed
+        // as OIDC Discovery 1.0 §3 requires.
+        id_token_signing_alg_values_supported: strings(&["RS256", "EdDSA"]),
         scopes_supported: strings(&["openid", "profile", "email", "offline_access"]),
         token_endpoint_auth_methods_supported: strings(&[
             "client_secret_basic",
@@ -200,13 +202,30 @@ impl OAuth {
         Ok(JsonWebKeySet {
             keys: keys
                 .into_iter()
-                .map(|(kid, public_key)| JsonWebKey {
-                    kty: "OKP".into(),
-                    r#use: "sig".into(),
-                    alg: "EdDSA".into(),
-                    kid,
-                    crv: "Ed25519".into(),
-                    x: URL_SAFE_NO_PAD.encode(public_key),
+                .map(|(kid, public_key)| {
+                    let alg = public_key.algorithm().as_str().into();
+                    match public_key {
+                        // RFC 8037 §2.
+                        IssuerPublicKey::Ed25519(x) => JsonWebKey {
+                            kty: "OKP".into(),
+                            r#use: "sig".into(),
+                            alg,
+                            kid,
+                            crv: "Ed25519".into(),
+                            x: URL_SAFE_NO_PAD.encode(x),
+                            ..Default::default()
+                        },
+                        // RFC 7518 §6.3.1.
+                        IssuerPublicKey::Rsa { modulus, exponent } => JsonWebKey {
+                            kty: "RSA".into(),
+                            r#use: "sig".into(),
+                            alg,
+                            kid,
+                            n: URL_SAFE_NO_PAD.encode(modulus),
+                            e: URL_SAFE_NO_PAD.encode(exponent),
+                            ..Default::default()
+                        },
+                    }
                 })
                 .collect(),
         })
