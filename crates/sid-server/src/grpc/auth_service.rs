@@ -58,6 +58,7 @@ use refusal::{
     session_provisional, step_up_required, totp_already_enrolled,
 };
 use sid::second_factor::{Enroller, FactorCaller, PendingOutcome};
+use sid_infra::authn::access::PendingSignInStep;
 
 /// The answer to a verified factor whose sign-in still owes a passkey
 /// registration: verified, no session yet, and the registration as the one
@@ -415,6 +416,13 @@ fn passkey_refusal(e: sid::passkey::PasskeyError) -> Status {
         E::Expired(ceremony) => ceremony_expired(ceremony),
         E::AuthenticationFailed => authentication_failed(),
         E::Enrollment(e) => e.into_status(),
+        // The pending sign-in owes another factor first, or nothing more: a
+        // registration is not its next step.
+        E::RegistrationNotOwed => ApiError::new(
+            ErrorReason::InvalidState,
+            "the sign-in does not owe a passkey registration now",
+        )
+        .into(),
         E::SignIn(e) => sign_in_refusal(e),
         E::Store(e) => storage_failure(e),
         E::Internal => ApiError::internal().into(),
@@ -1078,6 +1086,25 @@ impl AuthServiceImpl {
             return Ok(Enroller::SignIn(Box::new(pending)));
         }
         Ok(Enroller::Session(self.caller_claims(request).await?.caller))
+    }
+
+    /// The live pending sign-in a passkey registration start of `request`
+    /// proves, as a second factor of it would; any other caller, a completed
+    /// context included, is refused as signed out.
+    async fn pending_registration_context<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<(sid_core::models::Session, CeremonyClient), Status> {
+        match self
+            .second_factor_request(
+                request,
+                "/sid.v1.authn.AuthService/WebAuthnRegistrationStart",
+            )
+            .await?
+        {
+            Ok((FactorCaller::Pending(pending, client), _)) => Ok((pending, client)),
+            _ => Err(session_ended()),
+        }
     }
 
     /// The caller's verified access token and the caller it stands for
@@ -1895,6 +1922,17 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationStartRequest>,
     ) -> Result<Response<WebAuthnRegistrationStartResponse>, Status> {
+        // A step of a pending sign-in that owes the passkey: only the live
+        // pending context the call proves, never a completed or other one.
+        if request.extensions().get::<PendingSignInStep>().is_some() {
+            let pending = self.pending_registration_context(&request).await?.0;
+            return self
+                .passkeys
+                .pending_registration_start(&self.sign_ins, self.oauth.login_policy(), &pending)
+                .await
+                .map(Response::new)
+                .map_err(passkey_refusal);
+        }
         // Profile from the verified token, never a client-sent profile_id
         let caller = self.caller_claims(&request).await?.caller;
         self.passkeys
@@ -1910,6 +1948,55 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationFinishRequest>,
     ) -> Result<Response<WebAuthnRegistrationFinishResponse>, Status> {
+        // A step of a pending sign-in: the registration that leaves nothing
+        // owed completes it, delivered as a second-factor completion is.
+        if request.extensions().get::<PendingSignInStep>().is_some() {
+            let (caller, native_key) = match self
+                .second_factor_request(
+                    &request,
+                    "/sid.v1.authn.AuthService/WebAuthnRegistrationFinish",
+                )
+                .await?
+            {
+                Ok(verifying) => verifying,
+                // The browser's completion already installed its session.
+                Err(_) => return Err(session_ended()),
+            };
+            let (pending, client) = match caller {
+                FactorCaller::Pending(pending, client) => (pending, client),
+                // A lost answer: the same session, delivered again; the
+                // passkey is not registered twice.
+                FactorCaller::Completed(completed) => {
+                    let signed_in = self
+                        .sign_ins
+                        .redeliver_second_factor(self.oauth.login_policy(), &completed)
+                        .await
+                        .map_err(sign_in_refusal)?
+                        .ok_or_else(session_ended)?;
+                    return signed_in.respond(|session_id, expires_in| {
+                        WebAuthnRegistrationFinishResponse {
+                            credential_id: None,
+                            session_id: Some(session_id.into()),
+                            expires_in: Some(expires_in),
+                        }
+                    });
+                }
+                FactorCaller::StepUp(_) => return Err(session_ended()),
+            };
+            let (answer, signed_in) = self
+                .passkeys
+                .pending_registration_finish(
+                    &self.sign_ins,
+                    self.oauth.login_policy(),
+                    pending,
+                    client,
+                    native_key.as_deref(),
+                    request.into_inner(),
+                )
+                .await
+                .map_err(passkey_refusal)?;
+            return signed_in.respond(|_, _| answer);
+        }
         // Profile from the verified token, never a client-sent profile_id
         let caller = self.caller_claims(&request).await?.caller;
         self.passkeys

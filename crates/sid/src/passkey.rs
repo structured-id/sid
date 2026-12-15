@@ -10,14 +10,15 @@ use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
-use sid_authn::sign_in_delivery::CeremonyClient;
+use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::webauthn::{
     DiscoverableAssertionResponse, RegisteredPasskey, RegistrationResponse, VerifiedAssertion,
     WebAuthnServer,
 };
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, Credential, CredentialFence, CredentialType, Profile, ProfileId, WebAuthnUserHandle,
+    AuditEntry, Credential, CredentialFence, CredentialType, Profile, ProfileId, Session,
+    SessionId, WebAuthnUserHandle,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
@@ -51,6 +52,10 @@ pub enum PasskeyError {
     /// The caller's session may not bind a passkey now.
     #[error(transparent)]
     Enrollment(#[from] EnrollmentError),
+    /// The pending sign-in does not owe a passkey registration now: it owes
+    /// another factor first, or nothing more.
+    #[error("the sign-in does not owe a passkey registration now")]
+    RegistrationNotOwed,
     /// The sign-in rules, its counters or its kept state refused.
     #[error(transparent)]
     SignIn(#[from] SignInError),
@@ -64,6 +69,14 @@ pub enum PasskeyError {
 fn internal(operation: &'static str, cause: impl std::fmt::Display) -> PasskeyError {
     tracing::error!(operation, error = %cause, "internal failure");
     PasskeyError::Internal
+}
+
+/// The registration response `credential` carries, or the refusal naming it.
+fn registration_response(credential: &[u8]) -> Result<RegistrationResponse, PasskeyError> {
+    RegistrationResponse::parse(credential).map_err(|_| PasskeyError::InvalidField {
+        field: "credential",
+        reason: "not a WebAuthn registration response",
+    })
 }
 
 /// The profile's passkeys that may still sign in (revoked ones never do).
@@ -132,6 +145,10 @@ pub struct Passkeys {
     /// The login each started sign-in was given, or none: a named sign-in
     /// finishes only for the account that login resolves to.
     sign_ins: ChallengeStore<Option<String>>,
+    /// The account and the pending sign-in each started registration of an
+    /// owed passkey belongs to: only that pending context may finish it,
+    /// for that account.
+    pending_bindings: ChallengeStore<(ProfileId, SessionId)>,
 }
 
 /// How long a started ceremony may be finished.
@@ -156,6 +173,12 @@ impl Passkeys {
                 ceremonies.clone(),
                 keys.clone(),
                 "webauthn-sign-in",
+                CEREMONY_TTL,
+            ),
+            pending_bindings: ChallengeStore::new(
+                ceremonies.clone(),
+                keys.clone(),
+                "webauthn-pending-binding",
                 CEREMONY_TTL,
             ),
             ceremonies: ChallengeStore::new(ceremonies, keys, "webauthn-binding", CEREMONY_TTL),
@@ -266,8 +289,97 @@ impl Passkeys {
         caller: &Caller,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
         self.binding_authority(sign_in, caller).await?;
+        let result = self.creation_options(sign_in, caller.profile_id).await?;
+        // Only the profile that started the ceremony may finish it.
+        self.ceremonies
+            .insert(&result.state_key, &caller.profile_id)
+            .await
+            .map_err(SignInError::from)?;
+        Ok(WebAuthnRegistrationStartResponse {
+            challenge: result.state_key.into_bytes(),
+            options: result.options,
+        })
+    }
+
+    /// Start registering the passkey the pending sign-in `pending` owes:
+    /// only while its authentication so far meets everything but that
+    /// registration, under the requirements `login_policy` states. The
+    /// ceremony is bound to that pending context and its account.
+    pub async fn pending_registration_start(
+        &self,
+        sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
+        pending: &Session,
+    ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
+        if !sign_in.may_register_passkey(login_policy, pending).await? {
+            return Err(PasskeyError::RegistrationNotOwed);
+        }
+        let result = self.creation_options(sign_in, pending.profile_id).await?;
+        self.pending_bindings
+            .insert(&result.state_key, &(pending.profile_id, pending.id))
+            .await
+            .map_err(SignInError::from)?;
+        Ok(WebAuthnRegistrationStartResponse {
+            challenge: result.state_key.into_bytes(),
+            options: result.options,
+        })
+    }
+
+    /// Finish registering the passkey the pending sign-in `pending` owes,
+    /// then complete that sign-in under the requirements in force, delivered
+    /// to `client` (the refresh generation bound to `native_key` when a
+    /// native client proved one). The ceremony must be this context's own,
+    /// and the registration must still be owed.
+    pub async fn pending_registration_finish(
+        &self,
+        sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
+        pending: Session,
+        client: CeremonyClient,
+        native_key: Option<&str>,
+        request: WebAuthnRegistrationFinishRequest,
+    ) -> Result<(WebAuthnRegistrationFinishResponse, SignedIn), PasskeyError> {
+        let credential = registration_response(&request.credential)?;
+        let expired = || PasskeyError::Expired("passkey registration");
+        let state_key = credential.state_key().map_err(|_| expired())?;
+        let started_by = self
+            .pending_bindings
+            .take(&state_key)
+            .await
+            .map_err(SignInError::from)?
+            .ok_or_else(expired)?;
+        // Another context's or another account's ceremony reads as expired.
+        if started_by != (pending.profile_id, pending.id) {
+            return Err(expired());
+        }
+        if !sign_in.may_register_passkey(login_policy, &pending).await? {
+            return Err(PasskeyError::RegistrationNotOwed);
+        }
+        let stored = self
+            .bind(sign_in, pending.profile_id, &credential, request.label)
+            .await?;
+        let signed_in = sign_in
+            .complete_registration(login_policy, pending, client, native_key)
+            .await?;
+        Ok((
+            WebAuthnRegistrationFinishResponse {
+                credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored)
+                    .map_err(|e| internal("stored identifier", e))?,
+                session_id: Some(signed_in.session_id.into()),
+                expires_in: Some(signed_in.expires_in),
+            },
+            signed_in,
+        ))
+    }
+
+    /// Creation options for a new passkey of `profile_id`, excluding its
+    /// passkeys so one authenticator does not register twice.
+    async fn creation_options(
+        &self,
+        sign_in: &SignIn,
+        profile_id: ProfileId,
+    ) -> Result<sid_authn::webauthn::CeremonyStart, PasskeyError> {
         let storage = sign_in.storage();
-        let profile_id = caller.profile_id;
         let profile = storage
             .get_profile(profile_id)
             .await?
@@ -289,60 +401,28 @@ impl Passkeys {
                 .into(),
             )
             .await?;
-        let result = self
-            .webauthn
+        self.webauthn
             .registration_start(
                 user_handle,
                 profile.username.as_deref().unwrap_or(""),
                 &existing,
             )
             .await
-            .map_err(|e| internal("start passkey registration", e))?;
-
-        // Only the profile that started the ceremony may finish it.
-        self.ceremonies
-            .insert(&result.state_key, &profile.id)
-            .await
-            .map_err(SignInError::from)?;
-        Ok(WebAuthnRegistrationStartResponse {
-            challenge: result.state_key.into_bytes(),
-            options: result.options,
-        })
+            .map_err(|e| internal("start passkey registration", e))
     }
 
-    /// Finish binding the passkey `request` registers to `caller`'s account:
-    /// the ceremony must be the caller's own, and the session's authority is
-    /// checked again (the account may have changed since the start).
-    pub async fn registration_finish(
+    /// Verify the registration `credential` and store its passkey for
+    /// `profile_id` with `label`: the stored credential's id.
+    async fn bind(
         &self,
         sign_in: &SignIn,
-        caller: &Caller,
-        request: WebAuthnRegistrationFinishRequest,
-    ) -> Result<WebAuthnRegistrationFinishResponse, PasskeyError> {
-        let profile_id = caller.profile_id;
-        let credential = RegistrationResponse::parse(&request.credential).map_err(|_| {
-            PasskeyError::InvalidField {
-                field: "credential",
-                reason: "not a WebAuthn registration response",
-            }
-        })?;
-        // Another profile's pending ceremony reads as expired.
-        let expired = || PasskeyError::Expired("passkey registration");
-        let state_key = credential.state_key().map_err(|_| expired())?;
-        let started_by = self
-            .ceremonies
-            .take(&state_key)
-            .await
-            .map_err(SignInError::from)?
-            .ok_or_else(expired)?;
-        if started_by != profile_id {
-            return Err(expired());
-        }
-        self.binding_authority(sign_in, caller).await?;
-
+        profile_id: ProfileId,
+        credential: &RegistrationResponse,
+        label: Option<String>,
+    ) -> Result<uuid::Uuid, PasskeyError> {
         let passkey = self
             .webauthn
-            .registration_finish(&credential)
+            .registration_finish(credential)
             .await
             .map_err(|e| match e {
                 SidError::AuthenticationFailed(_) => {
@@ -354,12 +434,11 @@ impl Passkeys {
                 }
                 other => internal("finish passkey registration", other),
             })?;
-        let label = request.label.unwrap_or_else(|| "Passkey".to_string());
         let stored = Credential::new(
             profile_id,
             CredentialType::WebAuthn,
             passkey.data,
-            Some(label),
+            Some(label.unwrap_or_else(|| "Passkey".to_string())),
         );
         sign_in
             .storage()
@@ -377,8 +456,38 @@ impl Passkeys {
             "Registered passkey {} for profile {}",
             stored.id.0, profile_id
         );
+        Ok(stored.id.0)
+    }
+
+    /// Finish binding the passkey `request` registers to `caller`'s account:
+    /// the ceremony must be the caller's own, and the session's authority is
+    /// checked again (the account may have changed since the start).
+    pub async fn registration_finish(
+        &self,
+        sign_in: &SignIn,
+        caller: &Caller,
+        request: WebAuthnRegistrationFinishRequest,
+    ) -> Result<WebAuthnRegistrationFinishResponse, PasskeyError> {
+        let profile_id = caller.profile_id;
+        let credential = registration_response(&request.credential)?;
+        // Another profile's pending ceremony reads as expired.
+        let expired = || PasskeyError::Expired("passkey registration");
+        let state_key = credential.state_key().map_err(|_| expired())?;
+        let started_by = self
+            .ceremonies
+            .take(&state_key)
+            .await
+            .map_err(SignInError::from)?
+            .ok_or_else(expired)?;
+        if started_by != profile_id {
+            return Err(expired());
+        }
+        self.binding_authority(sign_in, caller).await?;
+        let stored = self
+            .bind(sign_in, profile_id, &credential, request.label)
+            .await?;
         Ok(WebAuthnRegistrationFinishResponse {
-            credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored.id.0)
+            credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored)
                 .map_err(|e| internal("stored identifier", e))?,
             // A registration in the account's own session changes no session.
             session_id: None,

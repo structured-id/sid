@@ -1285,6 +1285,38 @@ impl SignIn {
         .await
     }
 
+    /// Whether the pending sign-in `pending` may register the passkey it
+    /// owes now, under the requirements `login_policy` states.
+    pub async fn may_register_passkey(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::may_register_passkey(
+            &self.pending_host(login_policy),
+            pending,
+        )
+        .await
+    }
+
+    /// Complete the pending sign-in `pending` once it registered the passkey
+    /// it owed, delivered to `client` as a second-factor completion is.
+    pub async fn complete_registration(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: Session,
+        client: CeremonyClient,
+        native_key: Option<&str>,
+    ) -> Result<SignedIn, SignInError> {
+        sid_authn::second_factor::pending::complete_registration(
+            &self.pending_host(login_policy),
+            pending,
+            client,
+            native_key,
+        )
+        .await
+    }
+
     /// The sign-in the second factor of `completed` already completed,
     /// delivered again to that context after a lost response: the same
     /// session and credential (and, for a native client, the same first

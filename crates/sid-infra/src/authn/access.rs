@@ -44,6 +44,20 @@ pub use maintenance::{MaintenanceProjection, MaintenancePurpose};
 /// The method option holding a method's access rule.
 const ACCESS: &str = "sid.v1.common.access";
 
+/// The protected methods that are also a step of a pending sign-in: the
+/// registration of the passkey a sign-in's policy requires the account to
+/// hold (auth.proto, WebAuthnRegistrationStart).
+const PENDING_SIGN_IN_STEPS: [&str; 2] = [
+    "/sid.v1.authn.AuthService/WebAuthnRegistrationStart",
+    "/sid.v1.authn.AuthService/WebAuthnRegistrationFinish",
+];
+
+/// Marks a call of one of [`PENDING_SIGN_IN_STEPS`] its declared rule did
+/// not authenticate: it is served only as a step of the pending sign-in the
+/// call itself proves.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingSignInStep;
+
 /// A kind of credential a method admits (`sid.v1.common.CredentialKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -508,9 +522,32 @@ impl Access {
         })
     }
 
+    /// Admit a call of `path` as its declared rule admits it. A call of a
+    /// passkey registration method that rule finds unauthenticated goes on
+    /// marked [`PendingSignInStep`]: the handler serves it only as a step of
+    /// a live pending sign-in it proves (its pending token or sign-in page
+    /// cookie, CSRF token and origin) and refuses it otherwise.
+    async fn admit(
+        &self,
+        path: &str,
+        headers: &http::HeaderMap,
+        extensions: &mut http::Extensions,
+    ) -> Result<(), Status> {
+        match self.admit_declared(path, headers, extensions).await {
+            Err(refused)
+                if refused.code() == tonic::Code::Unauthenticated
+                    && PENDING_SIGN_IN_STEPS.contains(&path) =>
+            {
+                extensions.insert(PendingSignInStep);
+                Ok(())
+            }
+            admitted => admitted,
+        }
+    }
+
     /// Admit a call of `path` with the `authorization` header value
     /// `presented`, recording the verified credential in `extensions`.
-    async fn admit(
+    async fn admit_declared(
         &self,
         path: &str,
         headers: &http::HeaderMap,
