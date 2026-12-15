@@ -71,7 +71,7 @@ telemetry = ["dep:opentelemetry", "sid-authn/telemetry"]
 test-support = []
 
 [dev-dependencies]
-sid-crypto = { workspace = true, features = ["primitives", "jwt", "tls-aws-lc"] }
+sid-crypto = { workspace = true, features = ["primitives", "aws-lc", "jwt", "tls-aws-lc"] }
 # The client half of a password sign-in.
 sid-opaque-ke = { workspace = true }
 sid-pake-core = { workspace = true }

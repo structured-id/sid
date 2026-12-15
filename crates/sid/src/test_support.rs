@@ -16,12 +16,24 @@ pub(crate) async fn storage() -> Arc<sid_storage::sqlite::SqliteBackend> {
     )
 }
 
+/// Keys over the server's default selection, aws-lc, which also generates
+/// the issuers' RSA keys.
 pub(crate) fn keys() -> Arc<dyn sid_keys::KeyManager> {
+    keys_over(Arc::new(sid_crypto::AwsLcPrimitives::new()))
+}
+
+/// Keys over the RustCrypto selection, which generates no RSA key: a host
+/// whose issuers sign EdDSA only.
+pub(crate) fn rustcrypto_keys() -> Arc<dyn sid_keys::KeyManager> {
+    keys_over(Arc::new(sid_crypto::RustCryptoPrimitives::new()))
+}
+
+fn keys_over(crypto: Arc<dyn sid_crypto::CryptoPrimitives>) -> Arc<dyn sid_keys::KeyManager> {
     Arc::new(
         sid_keys::SoftwareKeyManager::new(
             secrecy::SecretBox::new(Box::new([0x5Au8; 32])),
             vec![sid_keys::KeyVersionParams::new(1, vec![0x01; 32], "key-v1")],
-            Arc::new(sid_crypto::RustCryptoPrimitives::new()),
+            crypto,
         )
         .unwrap(),
     )

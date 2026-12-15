@@ -1164,7 +1164,10 @@ impl Served {
             storage.as_ref(),
             &self.installation.issuer,
             ISSUER,
-            &sid_authn::system_integration::AccountSettings::new(PAGES, keys)?,
+            // The host's RustCrypto JWT provider signs no RS256: its cabinet
+            // client agrees EdDSA, which its BFF then verifies exactly.
+            &sid_authn::system_integration::AccountSettings::new(PAGES, keys)?
+                .with_id_token_algorithm(sid_core::models::SigningAlgorithm::EdDSA),
         )
         .await?;
 
@@ -2208,6 +2211,10 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
                 client: Some(sid_proto::sid::v1::ClientRoleSettings {
                     r#type: sid_proto::sid::v1::ApplicationType::Spa as i32,
                     redirect_uris: vec![REDIRECT.into()],
+                    // This host selects RustCrypto, whose JWT provider signs
+                    // no RS256: the client agrees EdDSA for its ID tokens.
+                    id_token_signed_response_alg:
+                        sid_proto::sid::v1::IdTokenSigningAlgorithm::Eddsa.into(),
                     ..Default::default()
                 }),
                 resource: Some(sid_proto::sid::v1::ResourceRoleSettings {
@@ -2261,13 +2268,24 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
     )?;
     let id_token = redeemed.id_token.as_deref().ok_or("an ID token")?;
     // The client's own validation (OIDC Core §3.1.3.7): the issuer's
-    // signature and `iss`, an ID token, for this client, with its nonce.
+    // signature in the algorithm the client agreed (never the token
+    // header's), `iss`, an ID token, for this client, with its nonce.
+    check(
+        app.id_token_signed_response_alg
+            == i32::from(sid_proto::sid::v1::IdTokenSigningAlgorithm::Eddsa),
+        "the client keeps the EdDSA it agreed",
+    )?;
     let id_claims = served
         .installation
         .issuers
         .verifier(&served.installation.issuer)
         .await?
-        .validate_id_token(id_token, &app.client_id, &nonce)?;
+        .validate_id_token(
+            id_token,
+            &app.client_id,
+            &nonce,
+            sid_core::models::SigningAlgorithm::EdDSA,
+        )?;
     check(
         id_claims.sub == access.sub,
         "the ID token validates for the client with its nonce and the access token's subject",
