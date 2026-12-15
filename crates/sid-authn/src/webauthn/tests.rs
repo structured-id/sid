@@ -373,6 +373,44 @@ async fn test_registration_checks_origin_and_rp() {
     }
 }
 
+/// What is tested: a registration whose attestation is in a format CE does
+/// not verify (here `tpm`, with no statement) is refused, never stored as
+/// unattested. Bug prevented: an attestation the server cannot check
+/// relabelled as `none` and the passkey registered as if none had been
+/// offered (auth/webauthn.md, Server library and migration).
+#[tokio::test]
+async fn test_an_unverified_attestation_format_is_refused() {
+    let server = server();
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let start = server
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&key.register(&start.options)).unwrap();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let object = b64
+        .decode(json["response"]["attestationObject"].as_str().unwrap())
+        .unwrap();
+    // CBOR text "none" (0x64 n o n e) becomes "tpm" (0x63 t p m): the map
+    // stays well formed, its format is one CE does not verify.
+    let none = [0x64, b'n', b'o', b'n', b'e'];
+    let at = object
+        .windows(none.len())
+        .position(|w| w == none)
+        .expect("a none attestation");
+    let mut changed = object[..at].to_vec();
+    changed.extend_from_slice(&[0x63, b't', b'p', b'm']);
+    changed.extend_from_slice(&object[at + none.len()..]);
+    json["response"]["attestationObject"] = b64.encode(changed).into();
+    let response = RegistrationResponse::parse(&serde_json::to_vec(&json).unwrap())
+        .expect("still a registration response");
+    assert!(matches!(
+        server.registration_finish(&response).await,
+        Err(SidError::AuthenticationFailed(_))
+    ));
+}
+
 /// Responses are Level 3 JSON: one without `clientExtensionResults` is not
 /// a WebAuthn response.
 #[tokio::test]
