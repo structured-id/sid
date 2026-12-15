@@ -103,16 +103,28 @@ async fn sign_in(svc: &TestServices) -> Result<Response<OpaqueLoginFinishRespons
 async fn guarded(
     svc: &TestServices,
 ) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
+    guarded_at(svc, None).await
+}
+
+/// [`guarded`], admitting calls by the maintenance level `projection` holds.
+async fn guarded_at(
+    svc: &TestServices,
+    projection: Option<Arc<sid_infra::authn::access::MaintenanceProjection>>,
+) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
     use sid_infra::authn::access::{Access, AccessRules};
     use sid_proto::sid::v1::auth_service_server::AuthServiceServer;
     let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
-    let access = Arc::new(Access::new(
+    let access = Access::new(
         Arc::new(rules),
         svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         svc.storage.clone(),
         svc.revocation_cache.clone(),
-    ));
+    );
+    let access = Arc::new(match projection {
+        Some(projection) => access.with_maintenance(projection),
+        None => access,
+    });
     let service = access
         .guard(AuthServiceServer::from_arc(svc.auth.clone()))
         .unwrap();
@@ -272,6 +284,69 @@ async fn a_sign_in_owing_no_passkey_registers_none_within_it() {
         Some("INVALID_STATE".to_string())
     );
     assert_eq!(passkeys(&svc, profile).await, 0);
+}
+
+/// Under a backup's maintenance the registration a pending sign-in owes is a
+/// step of signing in at both phases and at its commit: it registers the
+/// passkey and completes the sign-in. The same registration from the
+/// account's own session is a change, refused as maintenance before any
+/// effect. Bug prevented: a sign-in the policy leads to its required
+/// registration stalled by a backup, or an account change let through it.
+#[tokio::test]
+async fn a_backup_keeps_the_sign_in_s_registration_and_refuses_the_account_s() {
+    use sid_core::models::{MaintenanceLevel, MaintenanceTransition};
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let mut verify = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_current_totp(&seed),
+    });
+    verify.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {pending_token}").parse().unwrap(),
+    );
+    svc.auth
+        .verify_totp(verify)
+        .await
+        .expect("the code is verified");
+
+    let current = svc.storage.maintenance_state().await.unwrap();
+    let moved = svc
+        .storage
+        .set_maintenance_state(
+            MaintenanceLevel::Backup,
+            current.revision,
+            None,
+            AuditEntry::system("test", "maintenance").into(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(moved, MaintenanceTransition::Set(_)));
+    let projection = sid_infra::authn::access::MaintenanceProjection::load(svc.storage.as_ref())
+        .await
+        .unwrap();
+    let mut client = guarded_at(&svc, Some(projection)).await;
+
+    let owner = svc.storage.get_profile(profile).await.unwrap().unwrap();
+    let session = common::fresh_token(&svc, &owner).await;
+    let refused = client
+        .web_authn_registration_start(pending_step(&session, Default::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert_eq!(
+        refused.get_details_error_info().map(|i| i.reason),
+        Some("SERVICE_MAINTENANCE".to_string())
+    );
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let completed = register_within(&mut client, &pending_token, &mut key)
+        .await
+        .expect("the sign-in's registration goes on under the backup")
+        .into_inner();
+    assert!(completed.session_id.is_some());
+    assert_eq!(passkeys(&svc, profile).await, 1);
 }
 
 /// The pending context is a step of the two registration methods that
