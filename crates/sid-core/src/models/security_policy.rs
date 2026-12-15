@@ -275,8 +275,9 @@ pub enum PasskeyPromptShowAfter {
     /// A session whose sign-in used a password (`amr` `pwd`).
     #[default]
     Password,
-    /// A session signed in with a one-time code and no password (`amr`
-    /// `otp` without `pwd`): an email code sign-in, not a password's TOTP.
+    /// A session signed in by a mailed code or link and no password: its
+    /// mailbox proved over a second channel (`amr` `mca`, RFC 8176 §2)
+    /// without `pwd`, which a password's recovery code would carry with it.
     Otp,
     /// Any session.
     Any,
@@ -289,7 +290,7 @@ impl PasskeyPromptShowAfter {
         let has = |method: &str| amr.iter().any(|m| m == method);
         match self {
             Self::Password => has("pwd"),
-            Self::Otp => has("otp") && !has("pwd"),
+            Self::Otp => has("mca") && !has("pwd"),
             Self::Any => true,
         }
     }
@@ -1000,10 +1001,14 @@ mod tests {
     #[test]
     fn test_passkey_prompt_show_after_reads_the_sign_in_methods() {
         let amr = |methods: &[&str]| methods.iter().map(|m| m.to_string()).collect::<Vec<_>>();
-        let (password, password_totp, email_code, passkey) = (
+        // As the sessions record them: an email code or link sign-in proves
+        // the mailbox over a second channel, `mca`; a password's recovery
+        // code adds `mca` to `pwd`.
+        let (password, password_totp, password_recovery, email_code, passkey) = (
             amr(&["pwd"]),
             amr(&["pwd", "otp"]),
-            amr(&["otp"]),
+            amr(&["pwd", "mca"]),
+            amr(&["mca"]),
             amr(&["hwk", "user"]),
         );
         let after = PasskeyPromptShowAfter::Password;
@@ -1012,6 +1017,7 @@ mod tests {
         let after = PasskeyPromptShowAfter::Otp;
         assert!(after.admits(&email_code));
         assert!(!after.admits(&password_totp) && !after.admits(&password));
+        assert!(!after.admits(&password_recovery) && !after.admits(&passkey));
         let after = PasskeyPromptShowAfter::Any;
         assert!(after.admits(&passkey) && after.admits(&[]));
     }

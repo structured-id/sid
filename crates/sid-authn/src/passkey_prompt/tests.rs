@@ -67,7 +67,8 @@ fn test_decide_mode_required_first_time_returns_banner() {
 /// `show_after` says.
 #[test]
 fn test_decide_shows_only_after_the_named_sign_in() {
-    let email_code = vec!["otp".to_string()];
+    // As an email code sign-in records it: the mailbox proved, `mca`.
+    let email_code = vec!["mca".to_string()];
     let config = default_config();
     assert_eq!(
         decide(&config, None, false, &password()),
