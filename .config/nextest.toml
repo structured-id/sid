@@ -63,6 +63,7 @@ binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_dec
 | binary_id(sid-server::first_factor_enrollment_pg) | binary_id(sid-server::installation_work_pg)
 | binary_id(sid-server::security_service_pg) | binary_id(sid-server::shared_database_replicas)
 | binary_id(sid-server::reported_sessions)
+| (binary_id(sid-server::passkey_replicas) & test(/_on_postgres_replicas$/))
 | (binary_id(sid-server::backchannel_logout) & test(/_on_postgres$/))
 | (binary_id(sid-storage::maintenance_barrier) & test(/^postgres::/))
 | (binary_id(sid-server::maintenance_sign_in) & test(/_on_postgres$/))

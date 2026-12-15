@@ -16,6 +16,12 @@ fn server() -> WebAuthnServer {
     server_on(Arc::new(InProcessCeremonyState::new()))
 }
 
+/// A relying party on `RP` serving `origin`, over `ceremonies`.
+fn server_at(origin: &str, ceremonies: Arc<dyn CeremonyStateStore>) -> WebAuthnServer {
+    WebAuthnServer::new(RP, &Url::parse(origin).unwrap(), ceremonies, key_manager())
+        .expect("WebAuthn server creation should succeed")
+}
+
 /// An account with no passkeys yet.
 const NO_PASSKEYS: &[Credential] = &[];
 
@@ -272,6 +278,134 @@ async fn test_ceremony_is_single_use_and_bound_to_its_purpose() {
     ));
 }
 
+/// A ceremony finishes only at the origin it was started for.
+#[tokio::test]
+async fn test_a_ceremony_finishes_only_at_the_origin_it_started() {
+    // What is tested: two relying parties of one RP ID share ceremony state
+    // and keys but serve origins A and B. A ceremony started at A cannot be
+    // finished at B with a response signed for B, for registration and for a
+    // sign-in alike; the start's origin binds the ceremony. Bug prevented:
+    // the finish checked only the
+    // origin its own server serves, so a ceremony started for A completed at
+    // any other origin admitted on the same store.
+    const A: &str = "https://a.sid.example.com";
+    const B: &str = "https://b.sid.example.com";
+    let ceremonies: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
+    let (a, b) = (server_at(A, ceremonies.clone()), server_at(B, ceremonies));
+
+    let mut for_b = SoftAuthenticator::new(B, RP);
+    let start = a
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&for_b.register(&start.options)).unwrap();
+    assert!(
+        matches!(
+            b.registration_finish(&response).await,
+            Err(SidError::AuthenticationFailed(_))
+        ),
+        "a registration started at A finished at B"
+    );
+
+    let shared: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
+    let (a, b) = (server_at(A, shared.clone()), server_at(B, shared));
+    let mut key = SoftAuthenticator::new(A, RP);
+    let start = a
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&key.register(&start.options)).unwrap();
+    let passkey = stored(
+        ProfileId::generate(),
+        a.registration_finish(&response).await.unwrap().data,
+    );
+    let passkeys = std::slice::from_ref(&passkey);
+    let start = a
+        .authentication_start(AssertionPurpose::SignIn, passkeys)
+        .await
+        .unwrap();
+    key.behavior.origin = B.into();
+    let response = AssertionResponse::parse(&key.assert(&start.options)).unwrap();
+    assert!(
+        is_auth_failure(
+            &b.authentication_finish(AssertionPurpose::SignIn, &response, passkeys)
+                .await
+        ),
+        "a sign-in started at A finished at B"
+    );
+}
+
+/// What is tested: one origin, `https://login.example.com`, is valid for RP
+/// IDs `login.example.com` and `example.com`. A ceremony started under the
+/// first cannot be finished by a relying party of the second sharing the
+/// store and keys, even with a response correct for the second: the start's
+/// RP ID binds the ceremony, for registration and for a sign-in. Bug
+/// prevented: the library keeps no RP ID in its server state, so a finish
+/// under another RP ID of the same origin verified the response against its
+/// own RP ID and completed the ceremony.
+#[tokio::test]
+async fn test_a_ceremony_finishes_only_under_the_rp_id_it_started() {
+    const ORIGIN: &str = "https://login.example.com";
+    let relying_party = |rp: &str, store: Arc<dyn CeremonyStateStore>| {
+        WebAuthnServer::new(rp, &Url::parse(ORIGIN).unwrap(), store, key_manager())
+            .expect("WebAuthn server creation should succeed")
+    };
+    let store: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
+    let (narrow, wide) = (
+        relying_party("login.example.com", store.clone()),
+        relying_party("example.com", store),
+    );
+
+    // Registration: started under login.example.com, answered for example.com.
+    let mut for_wide = SoftAuthenticator::new(ORIGIN, "example.com");
+    let start = narrow
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&for_wide.register(&start.options)).unwrap();
+    assert!(
+        matches!(
+            wide.registration_finish(&response).await,
+            Err(SidError::AuthenticationFailed(_))
+        ),
+        "a registration started under one RP ID finished under another"
+    );
+
+    // Sign-in: a passkey of example.com, the ceremony started under
+    // login.example.com and finished under example.com.
+    let mut key = SoftAuthenticator::new(ORIGIN, "example.com");
+    let start = wide
+        .registration_start(handle(2), "bob", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&key.register(&start.options)).unwrap();
+    let passkey = stored(
+        ProfileId::generate(),
+        wide.registration_finish(&response).await.unwrap().data,
+    );
+    let passkeys = std::slice::from_ref(&passkey);
+    let start = narrow
+        .authentication_start(AssertionPurpose::SignIn, passkeys)
+        .await
+        .unwrap();
+    // The client answers the challenge as a request of example.com.
+    let mut options: serde_json::Value = serde_json::from_slice(&start.options).unwrap();
+    let request = options
+        .get_mut("publicKey")
+        .unwrap_or_else(|| panic!("options carry publicKey"));
+    request["rpId"] = "example.com".into();
+    let response =
+        AssertionResponse::parse(&key.assert(&serde_json::to_vec(&options).unwrap())).unwrap();
+    assert!(
+        is_auth_failure(
+            &wide
+                .authentication_finish(AssertionPurpose::SignIn, &response, passkeys)
+                .await
+        ),
+        "a sign-in started under one RP ID finished under another"
+    );
+}
+
 /// A ceremony started on one replica finishes on another sharing the store.
 #[tokio::test]
 async fn test_ceremony_finishes_on_another_replica() {
@@ -308,6 +442,44 @@ async fn test_registration_checks_origin_and_rp() {
             Err(SidError::AuthenticationFailed(_))
         ));
     }
+}
+
+/// What is tested: a registration whose attestation is in a format CE does
+/// not verify (here `tpm`, with no statement) is refused, never stored as
+/// unattested. Bug prevented: an attestation the server cannot check
+/// relabelled as `none` and the passkey registered as if none had been
+/// offered.
+#[tokio::test]
+async fn test_an_unverified_attestation_format_is_refused() {
+    let server = server();
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let start = server
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&key.register(&start.options)).unwrap();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let object = b64
+        .decode(json["response"]["attestationObject"].as_str().unwrap())
+        .unwrap();
+    // CBOR text "none" (0x64 n o n e) becomes "tpm" (0x63 t p m): the map
+    // stays well formed, its format is one CE does not verify.
+    let none = [0x64, b'n', b'o', b'n', b'e'];
+    let at = object
+        .windows(none.len())
+        .position(|w| w == none)
+        .expect("a none attestation");
+    let mut changed = object[..at].to_vec();
+    changed.extend_from_slice(&[0x63, b't', b'p', b'm']);
+    changed.extend_from_slice(&object[at + none.len()..]);
+    json["response"]["attestationObject"] = b64.encode(changed).into();
+    let response = RegistrationResponse::parse(&serde_json::to_vec(&json).unwrap())
+        .expect("still a registration response");
+    assert!(matches!(
+        server.registration_finish(&response).await,
+        Err(SidError::AuthenticationFailed(_))
+    ));
 }
 
 /// Responses are Level 3 JSON: one without `clientExtensionResults` is not

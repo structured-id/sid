@@ -88,10 +88,16 @@ impl From<AssertionPurpose> for Purpose {
     }
 }
 
-/// A ceremony's server state as the shared store keeps it.
+/// A ceremony's server state as the shared store keeps it, bound to the
+/// purpose, origin and RP ID it was started for. The library's server state
+/// keeps neither the origin nor the RP ID, and one origin is valid for
+/// several RP IDs (its host and each parent domain), so a relying party
+/// sharing the store under another origin or RP ID must find no state.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     purpose: Purpose,
+    origin: String,
+    rp_id: String,
     state: Vec<u8>,
 }
 
@@ -240,17 +246,28 @@ impl WebAuthnServer {
     }
 
     async fn store(&self, key: &str, purpose: Purpose, state: Vec<u8>) -> SidResult<()> {
-        self.ceremonies
-            .insert(key, &Pending { purpose, state })
-            .await?;
+        let pending = Pending {
+            purpose,
+            origin: self.origin.clone(),
+            rp_id: self.rp_id().to_owned(),
+            state,
+        };
+        self.ceremonies.insert(key, &pending).await?;
         Ok(())
     }
 
-    /// Take the state stored under `key` for `purpose`. Missing, expired,
-    /// already taken or of another purpose: the ceremony fails.
+    /// Take the state stored under `key` for `purpose` at this origin and
+    /// RP ID. Missing, expired, already taken, of another purpose or started
+    /// for another origin or RP ID: the ceremony fails.
     async fn take(&self, key: &str, purpose: Purpose) -> SidResult<Vec<u8>> {
         match self.ceremonies.take(key).await? {
-            Some(pending) if pending.purpose == purpose => Ok(pending.state),
+            Some(pending)
+                if pending.purpose == purpose
+                    && pending.origin == self.origin
+                    && pending.rp_id == self.rp_id() =>
+            {
+                Ok(pending.state)
+            }
             _ => Err(SidError::AuthenticationFailed(
                 "WebAuthn ceremony expired or not found".into(),
             )),
