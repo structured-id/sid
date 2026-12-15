@@ -575,11 +575,12 @@ impl Identity {
 
         // A failed read fails the call: answering "no passkey" would prompt,
         // or under Required demand, a passkey the profile already has.
-        let has_passkey = !self
-            .storage
-            .get_credentials_by_profile(profile_id, Some(CoreCredType::WebAuthn))
-            .await?
-            .is_empty();
+        let has_passkey = holds_passkey(
+            &self
+                .storage
+                .get_credentials_by_profile(profile_id, Some(CoreCredType::WebAuthn))
+                .await?,
+        );
         let decision =
             passkey_prompt::decide(config, stored_state.as_ref(), has_passkey, signed_in_with);
         let mode = match config.mode {
@@ -1946,6 +1947,12 @@ impl Identity {
             .map_err(CommandError::refusal)?;
         Ok(device_to_proto(&device))
     }
+}
+
+/// Whether a profile holding `passkeys` (its WebAuthn credentials, revoked
+/// ones included as every store lists them) has an active one.
+fn holds_passkey(passkeys: &[sid_core::models::Credential]) -> bool {
+    passkeys.iter().any(|passkey| passkey.status.is_active())
 }
 
 #[cfg(test)]
