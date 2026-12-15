@@ -150,13 +150,11 @@ async fn sign_in_start(r: &Replica, email: &str) -> Vec<u8> {
 
 async fn sign_in_finish(
     r: &Replica,
-    email: &str,
     assertion: Vec<u8>,
 ) -> Result<WebAuthnAuthenticationFinishResponse, tonic::Status> {
     r.auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: assertion,
-            principal: Some(email.into()),
         }))
         .await
         .map(|r| r.into_inner())
@@ -243,7 +241,7 @@ async fn a_sign_in_outlives_its_replica(db: &Database) {
     key.behavior.counter = Some(5);
     let assertion = key.assert(&options);
     let b = replica(db).await;
-    sign_in_finish(&b, &email, assertion.clone())
+    sign_in_finish(&b, assertion.clone())
         .await
         .expect("B finishes A's sign-in");
     drop(b);
@@ -251,7 +249,7 @@ async fn a_sign_in_outlives_its_replica(db: &Database) {
     let c = replica(db).await;
     assert_eq!(
         refused(
-            sign_in_finish(&c, &email, assertion).await,
+            sign_in_finish(&c, assertion).await,
             "the challenge is spent"
         ),
         CEREMONY_SPENT
@@ -267,14 +265,14 @@ async fn a_sign_in_outlives_its_replica(db: &Database) {
     let options = sign_in_start(&d, &email).await;
     assert_eq!(
         refused(
-            sign_in_finish(&d, &email, key.assert(&options)).await,
+            sign_in_finish(&d, key.assert(&options)).await,
             "the recorded counter, signed again"
         ),
         NOT_VERIFIED
     );
     key.behavior.counter = Some(6);
     let options = sign_in_start(&d, &email).await;
-    sign_in_finish(&d, &email, key.assert(&options))
+    sign_in_finish(&d, key.assert(&options))
         .await
         .expect("a counter above the recorded one signs in after a restart");
 }
@@ -309,7 +307,7 @@ async fn a_revocation_holds_on_every_replica(db: &Database) {
 
     assert_eq!(
         refused(
-            sign_in_finish(&a, &email, first.assert(&started)).await,
+            sign_in_finish(&a, first.assert(&started)).await,
             "a ceremony started before the revocation"
         ),
         NOT_VERIFIED
@@ -329,7 +327,7 @@ async fn a_revocation_holds_on_every_replica(db: &Database) {
             .all(|c| c["id"] != revoked_id),
         "a new ceremony offers no revoked passkey"
     );
-    sign_in_finish(&c, &email, second.assert(&options))
+    sign_in_finish(&c, second.assert(&options))
         .await
         .expect("the passkey that remains signs in");
 }
@@ -352,10 +350,7 @@ async fn racing_assertions_record_one(db: &Database) {
     );
     key.behavior.counter = Some(7);
     let (one, two) = (key.assert(&one), key.assert(&two));
-    let (x, y) = tokio::join!(
-        sign_in_finish(&a, &email, one),
-        sign_in_finish(&b, &email, two)
-    );
+    let (x, y) = tokio::join!(sign_in_finish(&a, one), sign_in_finish(&b, two));
     let loser = match (x, y) {
         (Ok(_), Err(lost)) | (Err(lost), Ok(_)) => lost,
         both => panic!("exactly one of two racing assertions signs in: {both:?}"),

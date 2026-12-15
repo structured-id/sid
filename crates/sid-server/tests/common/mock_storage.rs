@@ -3181,6 +3181,13 @@ impl StorageBackend for MockStorage {
                 .credentials
                 .insert(credential.id.0, credential.clone());
         }
+        // The first passkey's account handle at its RP, as the real backends
+        // store it in the same commit.
+        if let Some(ref user_handle) = registration.webauthn_user_handle {
+            inner
+                .webauthn_user_handles
+                .insert((profile.id, user_handle.rp_id.clone()), user_handle.handle);
+        }
         if let Some(ref history) = registration.history
             && !inner.apply_history(history)?
         {

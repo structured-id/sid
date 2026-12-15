@@ -601,7 +601,6 @@ async fn signed_in_profile_claims_with_an_email_code_and_a_passkey() {
         .auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal: Some(address.to_string()),
         }))
         .await
         .expect("the first passkey signs in")

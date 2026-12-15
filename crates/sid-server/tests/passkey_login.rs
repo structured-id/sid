@@ -81,7 +81,6 @@ async fn login(
     svc.auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal: Some(EMAIL.to_string()),
         }))
         .await
         .map(|r| r.into_inner())
@@ -103,7 +102,6 @@ async fn discoverable_login(
     svc.auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            ..Default::default()
         }))
         .await
         .map(|r| r.into_inner())
@@ -148,14 +146,13 @@ async fn a_passkey_sign_in_proving_its_key_gets_a_refresh_generation() {
         let start = svc
             .auth
             .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
-                principal: principal.clone(),
+                principal,
             }))
             .await
             .unwrap()
             .into_inner();
         let finish = WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal,
         };
         let finish_with = |reference: &[u8]| {
             with_proof(
@@ -407,7 +404,6 @@ async fn a_passkey_revoked_before_the_second_factor_signs_nobody_in() {
         .auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal: Some(EMAIL.to_string()),
         }))
         .await
         .expect("the pending context");
@@ -539,11 +535,11 @@ async fn a_public_start_reveals_nothing_about_the_login() {
 }
 
 /// What is tested: a sign-in started for one login finishes only for that
-/// login's account. Another account's valid passkey is refused, whether the
-/// finish repeats the original login, omits it or names the other account,
-/// and that account gets no session. Bug prevented: the finish chose the
-/// account from the login sent with it, so a request without it signed in
-/// whoever the asserting key belonged to.
+/// login's account. Another account's real assertion, which the browser
+/// offers for the discoverable request, is refused like an invalid proof and
+/// that account gets no session. Bug prevented: the finish chose the account
+/// from a login sent with it, so a request without one signed in whoever the
+/// asserting key belonged to.
 #[tokio::test]
 async fn a_named_sign_in_finishes_only_for_its_login() {
     let (svc, _profile, _key) = account_with_passkey().await;
@@ -553,27 +549,19 @@ async fn a_named_sign_in_finishes_only_for_its_login() {
     register(&svc, &other, &mut other_key).await;
     let before = svc.storage.list_sessions(&other.id).await.unwrap().len();
 
-    for echo in [Some(EMAIL), None, Some(other_email)] {
-        let mut options = named_start(&svc, EMAIL).await.unwrap();
-        // The browser offers any passkey of this RP for a discoverable request.
-        options["publicKey"]
-            .as_object_mut()
-            .unwrap()
-            .remove("allowCredentials");
-        let refused = svc
-            .auth
-            .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
-                credential: other_key.assert(&serde_json::to_vec(&options).unwrap()),
-                principal: echo.map(str::to_string),
-            }))
-            .await
-            .expect_err("another account's key for this login");
-        assert_eq!(
-            common::error_reason(&refused).as_deref(),
-            Some("AUTHENTICATION_FAILED"),
-            "echo {echo:?}: {refused:?}"
-        );
-    }
+    let options = named_start(&svc, EMAIL).await.unwrap();
+    let refused = svc
+        .auth
+        .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
+            credential: other_key.assert(&serde_json::to_vec(&options).unwrap()),
+        }))
+        .await
+        .expect_err("another account's key for this login");
+    assert_eq!(
+        common::error_reason(&refused).as_deref(),
+        Some("AUTHENTICATION_FAILED"),
+        "{refused:?}"
+    );
     assert_eq!(
         svc.storage.list_sessions(&other.id).await.unwrap().len(),
         before,
