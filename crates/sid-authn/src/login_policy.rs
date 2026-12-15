@@ -247,7 +247,10 @@ impl LoginRequirements {
             acr,
             amr,
             max_authentication_age,
-            passkey_enrollment: self.passkey_enrollment,
+            // A sign-in another issuer's evidence admitted registers no key
+            // here: the recipient gets the admitted sign-in's result.
+            passkey_enrollment: self.passkey_enrollment
+                && session.external_sign_in != Some(sid_core::models::ExternalSignIn::Federated),
         }
     }
 

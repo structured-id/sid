@@ -52,6 +52,31 @@ fn a_required_passkey_is_owed_until_the_account_holds_one() {
     assert!(unmet.only_enrollment());
 }
 
+/// What is tested: a sign-in another issuer's evidence admitted owes no
+/// passkey registration here: the recipient gets the result of the admitted
+/// sign-in, and the source account registers no key at it. Its methods and
+/// level are still required. Bug prevented: an own Profile's federated
+/// return refused under a policy requiring a passkey, with no step that
+/// could meet it.
+#[test]
+fn an_admitted_sign_in_owes_no_passkey_registration() {
+    let mut r = requirements(AuthLevel::Basic, EnforcementMode::Hard);
+    r.passkey_enrollment = true;
+    let mut admitted = session(AuthLevel::Basic, &["pwd"], SignedDuration::ZERO);
+    admitted.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
+    let decision = r.decide(&admitted, Timestamp::now());
+    assert!(
+        matches!(decision, LoginDecision::Allow { .. }),
+        "{decision:?}"
+    );
+    r.required_amr.insert("otp".to_string());
+    let LoginDecision::StepUp(unmet) = r.decide(&admitted, Timestamp::now()) else {
+        panic!("the admitted sign-in still owes its methods");
+    };
+    assert_eq!(unmet.amr, ["otp"]);
+    assert!(!unmet.passkey_enrollment);
+}
+
 /// What is tested: the account's active passkey meets the enrollment
 /// requirement and a revoked one does not; the fixed source requires it
 /// only under the `required` prompt mode.

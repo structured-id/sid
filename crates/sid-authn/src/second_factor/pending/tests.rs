@@ -36,6 +36,8 @@ struct Host {
     policy_writes: Mutex<u32>,
     /// A method the policy written before a commit requires from then on.
     written_requirement: Mutex<Option<String>>,
+    /// Whether the policy requires the account to hold a passkey.
+    passkey: Mutex<bool>,
 }
 
 impl Host {
@@ -94,7 +96,7 @@ impl PendingSignInHost for Host {
             mfa: MfaEnforcement::Required,
             passkey_satisfies_mfa: false,
             account_protection: AuthLevel::Basic,
-            passkey_enrollment: false,
+            passkey_enrollment: *self.passkey.lock().unwrap(),
         };
         Ok(requirements
             .for_account(&self.store, owner)
@@ -212,6 +214,7 @@ async fn host() -> Host {
         completed: Mutex::default(),
         policy_writes: Mutex::default(),
         written_requirement: Mutex::default(),
+        passkey: Mutex::default(),
     }
 }
 
@@ -550,6 +553,77 @@ async fn a_completion_decided_again_spends_its_recovery_code_once() {
         1
     );
     assert_eq!(signed_in_sessions(&h, pending.profile_id).await, 1);
+}
+
+/// A recovery code verified while the sign-in still owes its passkey is kept
+/// with the context before it is spent, and counts only once spent: a stop
+/// between the two writes leaves the code unspent and the context proving
+/// nothing more, and the same code then verifies again into the
+/// registration step, spent once. Bug prevented: a code spent while the
+/// context kept nothing, refused on retry and counted as a failed sign-in.
+#[tokio::test]
+async fn a_recovery_code_kept_before_its_spend_counts_only_once_spent() {
+    let h = host().await;
+    *h.passkey.lock().unwrap() = true;
+    let (pending, _) = pending(&h).await;
+    let hashes: Vec<String> = ["AAAA-1111", "BBBB-2222"]
+        .iter()
+        .map(|code| crate::hash_code(&crate::normalize_code(code)))
+        .collect();
+    let set = Credential::new(
+        pending.profile_id,
+        CredentialType::Recovery,
+        CredentialData::new(serde_json::to_vec(&hashes).unwrap()),
+        None,
+    );
+    h.store.create_credential(&set, ctx()).await.unwrap();
+    let ceremonies = crate::second_factor::FactorCeremonies::<ProfileId>::new(
+        "https://sid.example.com".to_string(),
+        "profile",
+        Arc::new(InProcessCeremonyState::new()),
+        h.keys.clone(),
+    );
+    let spend = || async {
+        ceremonies
+            .recovery_spend(&h.store, pending.profile_id, "AAAA-1111")
+            .await
+            .unwrap()
+            .0
+    };
+
+    // The process stops after the factor is kept, before the spend commits.
+    let factor = CompletingFactor::from(crate::second_factor::RECOVERY_CODE_AMR);
+    let first = spend().await;
+    assert!(
+        h.proofs
+            .keep_factor(&pending, &factor, Some(&first))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !may_register_passkey(&h, &pending).await.unwrap(),
+        "an unspent code proves nothing"
+    );
+
+    // The retry with the same code verifies, spends it and owes the passkey.
+    let outcome = complete_second_factor(
+        &h,
+        pending.clone(),
+        crate::second_factor::RECOVERY_CODE_AMR,
+        CeremonyClient::Browser,
+        None,
+        Some(spend().await),
+    )
+    .await
+    .expect("the same code verifies again");
+    assert!(matches!(outcome, PendingOutcome::RegisterPasskey));
+    assert!(may_register_passkey(&h, &pending).await.unwrap());
+    assert_eq!(
+        crate::second_factor::codes_left(&h.store, pending.profile_id)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 /// A policy written again before the second commit is not chased further:

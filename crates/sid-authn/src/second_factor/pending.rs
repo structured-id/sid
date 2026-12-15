@@ -109,11 +109,56 @@ impl FirstFactorFence {
 
 /// A further factor verified for a pending context whose sign-in still owed
 /// a registration then: kept with the context so its completion counts it
-/// and the factor is not asked again.
+/// and the factor is not asked again. A factor a recovery code pays for is
+/// kept before the code is spent and counts only once it is.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct KeptFactor {
     methods: Vec<String>,
     level: AuthLevel,
+    paid_by: Option<PaidBy>,
+}
+
+/// The recovery code a kept factor is paid with: its set and the hash the
+/// set loses when the code is spent.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PaidBy {
+    set: uuid::Uuid,
+    code: String,
+}
+
+impl PaidBy {
+    /// What `spend` pays with: the hash its set keeps before and not after.
+    fn of(spend: &FactorSpend) -> Result<Self, PendingError> {
+        let hashes = |data: &[u8]| {
+            serde_json::from_slice::<Vec<String>>(data)
+                .map_err(|e| PendingError::Internal(format!("read recovery code set: {e}")))
+        };
+        let left = hashes(&spend.spend.left)?;
+        let code = hashes(&spend.spend.read)?
+            .into_iter()
+            .find(|h| !left.contains(h))
+            .ok_or_else(|| PendingError::Internal("the spend spends no code".into()))?;
+        Ok(Self {
+            set: spend.spend.credential.0,
+            code,
+        })
+    }
+
+    /// Whether the code is spent: its set no longer keeps it.
+    async fn spent<O: Send + Sync>(
+        &self,
+        credentials: &dyn CredentialStore<Owner = O>,
+    ) -> Result<bool, PendingError> {
+        let Some(set) = credentials
+            .get_credential(sid_core::models::CredentialId(self.set))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let kept: Vec<String> = serde_json::from_slice(set.data.expose())
+            .map_err(|e| PendingError::Internal(format!("read recovery code set: {e}")))?;
+        Ok(!kept.contains(&self.code))
+    }
 }
 
 /// What each pending context's first factor proved, keyed by the context:
@@ -141,16 +186,20 @@ impl FirstFactorProofs {
         }
     }
 
-    /// Keep `factor`, verified for `pending`, for as long as the context
-    /// lives; `false` when it could not be kept.
+    /// Keep `factor`, verified for `pending` and paid by `spend` when a code
+    /// pays for it, for as long as the context lives; `false` when it could
+    /// not be kept. Kept before the spend commits: the two stores share no
+    /// transaction, and a factor whose code is not spent counts for nothing.
     pub async fn keep_factor<O>(
         &self,
         pending: &Session<O>,
         factor: &CompletingFactor<'_>,
+        spend: Option<&FactorSpend>,
     ) -> Result<bool, PendingError> {
         let kept = KeptFactor {
             methods: factor.methods.iter().map(|m| (*m).to_owned()).collect(),
             level: factor.level,
+            paid_by: spend.map(PaidBy::of).transpose()?,
         };
         Ok(self
             .factors
@@ -159,16 +208,25 @@ impl FirstFactorProofs {
     }
 
     /// `pending`'s authentication with the further factor kept for it, if
-    /// any: what the context has proved so far.
-    pub async fn proved<O: Clone>(&self, pending: &Session<O>) -> Result<Session<O>, PendingError> {
-        Ok(match self.factors.read(&pending.id.to_string()).await? {
-            Some(kept) => CompletingFactor {
-                methods: kept.methods.iter().map(String::as_str).collect(),
-                level: kept.level,
-            }
-            .completes(pending),
-            None => pending.clone(),
-        })
+    /// any and paid for: what the context has proved so far.
+    pub async fn proved<O: Clone + Send + Sync>(
+        &self,
+        credentials: &dyn CredentialStore<Owner = O>,
+        pending: &Session<O>,
+    ) -> Result<Session<O>, PendingError> {
+        let Some(kept) = self.factors.read(&pending.id.to_string()).await? else {
+            return Ok(pending.clone());
+        };
+        if let Some(paid_by) = &kept.paid_by
+            && !paid_by.spent(credentials).await?
+        {
+            return Ok(pending.clone());
+        }
+        Ok(CompletingFactor {
+            methods: kept.methods.iter().map(String::as_str).collect(),
+            level: kept.level,
+        }
+        .completes(pending))
     }
 
     /// Keep the credential `pending`'s first factor proved (none for a
@@ -572,13 +630,21 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     // A factor that meets the authentication of an account that still owes
     // a passkey is kept with the context: the registration is the next
     // step, and the factor is not asked again. A code it spends is spent
-    // now, with the evidence it pays for.
+    // now, after the evidence it pays for is kept: a stop between the two
+    // leaves the code unspent and the evidence counting for nothing.
     let now = Timestamp::now();
     let requirements = host.requirements(owner).await?;
     let completed_by = factor.completes(&pending);
     if !factor.meets(&requirements, &pending, now)
         && only_registration_left(&requirements, &completed_by, now)
     {
+        if !host
+            .proofs()
+            .keep_factor(&pending, &factor, spend.as_ref())
+            .await?
+        {
+            return Err(PendingError::Internal("keep the verified factor".into()).into());
+        }
         if let Some(spend) = spend {
             let ctx = MutationContext::from(AuditEntry::user(
                 owner.to_string(),
@@ -595,9 +661,6 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
             if !spent {
                 return Err(PendingError::AuthenticationFailed.into());
             }
-        }
-        if !host.proofs().keep_factor(&pending, &factor).await? {
-            return Err(PendingError::Internal("keep the verified factor".into()).into());
         }
         return Ok(PendingOutcome::RegisterPasskey);
     }
@@ -678,7 +741,7 @@ pub async fn may_register_passkey<H: PendingSignInHost>(
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
     let requirements = host.requirements(pending.profile_id).await?;
-    let proved = host.proofs().proved(pending).await?;
+    let proved = host.proofs().proved(host.credentials(), pending).await?;
     Ok(only_registration_left(
         &requirements,
         &proved,
@@ -707,7 +770,7 @@ pub async fn complete_registration<H: PendingSignInHost>(
     let mut decided_again = false;
     loop {
         let requirements = host.requirements(owner).await?;
-        let proved = host.proofs().proved(&pending).await?;
+        let proved = host.proofs().proved(host.credentials(), &pending).await?;
         if let LoginDecision::StepUp(unmet) = requirements.decide(&proved, Timestamp::now()) {
             return Err(PendingError::StepUp(unmet).into());
         }

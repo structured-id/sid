@@ -470,6 +470,8 @@ async fn judge<H: SignInSecurityHost>(
             );
             probe.elevation = accepted.elevation;
             probe.authenticated_at = accepted.authenticated_at;
+            // As the admitted session records it.
+            probe.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
             probe
         }
     };
