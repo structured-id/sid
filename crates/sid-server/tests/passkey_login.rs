@@ -476,6 +476,111 @@ async fn test_discoverable_login_refuses_unknown_or_other_handles() {
     assert_eq!(refused.code(), tonic::Code::Unauthenticated);
 }
 
+/// A second account on `svc` signing in by `email`, without a passkey.
+async fn keyless_account(svc: &TestServices, username: &str, email: &str) -> Profile {
+    let profile = Profile::new(Some(username));
+    svc.storage
+        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .await
+        .unwrap();
+    svc.storage
+        .save_principal(
+            &Principal::new(profile.id, PrincipalType::Email, email),
+            AuditEntry::system("test", "principal").into(),
+        )
+        .await
+        .unwrap();
+    profile
+}
+
+/// The public request options of a named start, without the challenge.
+async fn named_start(svc: &TestServices, login: &str) -> Result<serde_json::Value, Status> {
+    let start = svc
+        .auth
+        .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
+            principal: Some(login.to_string()),
+        }))
+        .await?
+        .into_inner();
+    Ok(serde_json::from_slice(&start.options).unwrap())
+}
+
+/// What is tested: a public start for a login with a passkey, a login whose
+/// account has none and a login no account holds answers alike: discoverable
+/// request options with a fresh challenge and no credential list. Bug
+/// prevented: the start looked the login up, listed the account's passkeys
+/// and refused the other two, telling anyone which logins exist and which
+/// have keys before any proof.
+#[tokio::test]
+async fn a_public_start_reveals_nothing_about_the_login() {
+    let (svc, _profile, _key) = account_with_passkey().await;
+    let keyless = "keyless@sid.example.com";
+    keyless_account(&svc, "keyless_user", keyless).await;
+    let mut challenges = std::collections::HashSet::new();
+    let mut shapes = Vec::new();
+    for login in [EMAIL, keyless, "nobody@sid.example.com"] {
+        let mut options = named_start(&svc, login)
+            .await
+            .unwrap_or_else(|e| panic!("start for {login}: {e:?}"));
+        let request = &mut options["publicKey"];
+        let listed = request
+            .get("allowCredentials")
+            .and_then(|l| l.as_array())
+            .map_or(0, Vec::len);
+        assert_eq!(listed, 0, "credentials listed for {login}");
+        let challenge = request["challenge"].take();
+        assert!(
+            challenges.insert(challenge.to_string()),
+            "a fresh challenge"
+        );
+        shapes.push(options);
+    }
+    assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{shapes:?}");
+}
+
+/// What is tested: a sign-in started for one login finishes only for that
+/// login's account. Another account's valid passkey is refused, whether the
+/// finish repeats the original login, omits it or names the other account,
+/// and that account gets no session. Bug prevented: the finish chose the
+/// account from the login sent with it, so a request without it signed in
+/// whoever the asserting key belonged to.
+#[tokio::test]
+async fn a_named_sign_in_finishes_only_for_its_login() {
+    let (svc, _profile, _key) = account_with_passkey().await;
+    let other_email = "other@sid.example.com";
+    let other = keyless_account(&svc, "other_user", other_email).await;
+    let mut other_key = SoftAuthenticator::new(ORIGIN, RP);
+    register(&svc, &other, &mut other_key).await;
+    let before = svc.storage.list_sessions(&other.id).await.unwrap().len();
+
+    for echo in [Some(EMAIL), None, Some(other_email)] {
+        let mut options = named_start(&svc, EMAIL).await.unwrap();
+        // The browser offers any passkey of this RP for a discoverable request.
+        options["publicKey"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allowCredentials");
+        let refused = svc
+            .auth
+            .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
+                credential: other_key.assert(&serde_json::to_vec(&options).unwrap()),
+                principal: echo.map(str::to_string),
+            }))
+            .await
+            .expect_err("another account's key for this login");
+        assert_eq!(
+            common::error_reason(&refused).as_deref(),
+            Some("AUTHENTICATION_FAILED"),
+            "echo {echo:?}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        svc.storage.list_sessions(&other.id).await.unwrap().len(),
+        before,
+        "the other account signed in"
+    );
+}
+
 /// Every passkey of a profile carries the same user handle, and two
 /// profiles never share one.
 #[tokio::test]
