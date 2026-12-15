@@ -14,7 +14,107 @@ fn requirements(min_acr: AuthLevel, enforcement: EnforcementMode) -> LoginRequir
         mfa: MfaEnforcement::Optional,
         passkey_satisfies_mfa: true,
         account_protection: AuthLevel::Basic,
+        passkey_enrollment: false,
     }
+}
+
+/// What is tested: a policy requiring a passkey asks every authentication
+/// of an account without an active one to register it, whatever the
+/// authentication: the requirement is the account's, so a further factor
+/// does not meet it and `only_enrollment` names it as the one left.
+/// Bug prevented: a password plus TOTP sign-in reaching a full session
+/// although the policy requires the account to hold a passkey first.
+#[test]
+fn a_required_passkey_is_owed_until_the_account_holds_one() {
+    let mut r = requirements(AuthLevel::Basic, EnforcementMode::Hard);
+    r.passkey_enrollment = true;
+    let password = session(AuthLevel::Basic, &["pwd"], SignedDuration::ZERO);
+    let decision = r.decide(&password, Timestamp::now());
+    let LoginDecision::StepUp(unmet) = decision else {
+        panic!("{decision:?}");
+    };
+    assert!(unmet.only_enrollment() && !unmet.is_empty());
+    // A factor is weighed on the authentication only: TOTP stays offered,
+    // so the sign-in is not left without a step that leads to the
+    // enrollment.
+    assert!(r.met_with(&password, AuthLevel::Standard, "otp", Timestamp::now()));
+    // With MFA required too, a password owes both, and TOTP leaves only the
+    // enrollment.
+    r.mfa = MfaEnforcement::Required;
+    let LoginDecision::StepUp(unmet) = r.decide(&password, Timestamp::now()) else {
+        panic!("a password meets no MFA");
+    };
+    assert!(!unmet.only_enrollment());
+    let with_otp = session(AuthLevel::Standard, &["pwd", "otp"], SignedDuration::ZERO);
+    let LoginDecision::StepUp(unmet) = r.decide(&with_otp, Timestamp::now()) else {
+        panic!("TOTP registers no passkey");
+    };
+    assert!(unmet.only_enrollment());
+}
+
+/// What is tested: the account's active passkey meets the enrollment
+/// requirement and a revoked one does not; the fixed source requires it
+/// only under the `required` prompt mode.
+/// Bug prevented: a revoked passkey letting an account without a working
+/// one through a policy that requires one.
+#[tokio::test]
+async fn an_active_passkey_meets_the_enrollment_requirement() {
+    use sid_core::models::credential::CredentialStatus;
+    use sid_core::models::{AuditEntry, Credential, CredentialType, MutationContext, Profile};
+    use sid_plugin::StorageBackend as _;
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let ctx = || -> MutationContext { AuditEntry::system("test", "login_policy").into() };
+    let profile = Profile::new(Some("alice"));
+    storage.create_profile(&profile, ctx()).await.unwrap();
+    let owner = profile.id;
+    let mut r = requirements(AuthLevel::Basic, EnforcementMode::Hard);
+    r.passkey_enrollment = true;
+    assert!(
+        r.clone()
+            .for_account(&storage, owner)
+            .await
+            .unwrap()
+            .passkey_enrollment
+    );
+
+    let mut revoked = Credential::new(owner, CredentialType::WebAuthn, vec![1u8], None);
+    revoked.status = CredentialStatus::Revoked;
+    storage.create_credential(&revoked, ctx()).await.unwrap();
+    assert!(
+        r.clone()
+            .for_account(&storage, owner)
+            .await
+            .unwrap()
+            .passkey_enrollment
+    );
+
+    let active = Credential::new(owner, CredentialType::WebAuthn, vec![2u8], None);
+    storage.create_credential(&active, ctx()).await.unwrap();
+    assert!(
+        !r.for_account(&storage, owner)
+            .await
+            .unwrap()
+            .passkey_enrollment
+    );
+
+    let mut policy = SecurityPolicy::ce_default();
+    assert!(
+        !FixedLoginPolicy::of(&policy)
+            .requirements(None)
+            .await
+            .unwrap()
+            .passkey_enrollment
+    );
+    policy.passkey_prompt.mode = sid_core::models::security_policy::PasskeyPromptMode::Required;
+    assert!(
+        FixedLoginPolicy::of(&policy)
+            .requirements(None)
+            .await
+            .unwrap()
+            .passkey_enrollment
+    );
 }
 
 // Regression: a policy requiring MFA asks a password-only authentication to

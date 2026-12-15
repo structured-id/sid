@@ -51,6 +51,11 @@ pub struct LoginRequirements {
     /// voluntary, not the enabled protection skippable, and audit
     /// enforcement does not waive it.
     pub account_protection: AuthLevel,
+    /// Whether the credential owner must hold an active passkey before a
+    /// full session (passkey prompt mode `required`). A requirement on the
+    /// account, not on the sign-in: [`Self::for_account`] clears it once the
+    /// owner holds one, and no sign-in has to present that key for it.
+    pub passkey_enrollment: bool,
 }
 
 /// The source could not state the requirements: nothing is admitted under
@@ -107,6 +112,8 @@ impl FixedLoginPolicy {
             mfa: policy.auth.mfa_enforcement,
             passkey_satisfies_mfa: policy.auth.passkey_satisfies_mfa,
             account_protection: AuthLevel::Basic,
+            passkey_enrollment: policy.passkey_prompt.mode
+                == sid_core::models::security_policy::PasskeyPromptMode::Required,
         })
     }
 }
@@ -130,11 +137,26 @@ pub struct Unmet {
     pub amr: Vec<String>,
     /// The authentication age it must not exceed, when it is older.
     pub max_authentication_age: Option<Duration>,
+    /// Whether the account must still register a passkey: no further
+    /// authentication meets this, only an enrollment.
+    pub passkey_enrollment: bool,
 }
 
 impl Unmet {
     pub fn is_empty(&self) -> bool {
-        self.acr.is_none() && self.amr.is_empty() && self.max_authentication_age.is_none()
+        self.acr.is_none()
+            && self.amr.is_empty()
+            && self.max_authentication_age.is_none()
+            && !self.passkey_enrollment
+    }
+
+    /// Whether only the passkey enrollment is left: the authentication
+    /// itself meets every requirement.
+    pub fn only_enrollment(&self) -> bool {
+        self.passkey_enrollment
+            && self.acr.is_none()
+            && self.amr.is_empty()
+            && self.max_authentication_age.is_none()
     }
 }
 
@@ -185,6 +207,14 @@ impl LoginRequirements {
             self.passkey_satisfies_mfa,
         );
         self.account_protection = self.account_protection.max(established);
+        // An active passkey meets the enrollment requirement; a revoked one,
+        // which stores still list, does not.
+        if active
+            .iter()
+            .any(|c| c.credential_type == sid_core::models::CredentialType::WebAuthn)
+        {
+            self.passkey_enrollment = false;
+        }
         Ok(self)
     }
 
@@ -217,14 +247,17 @@ impl LoginRequirements {
             acr,
             amr,
             max_authentication_age,
+            passkey_enrollment: self.passkey_enrollment,
         }
     }
 
     /// Whether `session`'s authentication, completed by a further factor
-    /// that reaches `level` and uses `method` (RFC 8176), is admitted at
-    /// `now` by the same decision as [`Self::decide`]: audit enforcement
-    /// lets the policy's unmet part pass once the account's protection is
-    /// met.
+    /// that reaches `level` and uses `method` (RFC 8176), meets the
+    /// authentication requirements at `now` by the same decision as
+    /// [`Self::decide`]: audit enforcement lets the policy's unmet part pass
+    /// once the account's protection is met. An owed passkey enrollment is
+    /// not weighed: no factor meets it, so a factor that meets the rest is
+    /// still offered and the enrollment follows it.
     pub fn met_with<O: Clone>(
         &self,
         session: &Session<O>,
@@ -237,7 +270,14 @@ impl LoginRequirements {
         if !completed.amr.iter().any(|m| m == method) {
             completed.amr.push(method.to_string());
         }
-        matches!(self.decide(&completed, now), LoginDecision::Allow { .. })
+        let authentication = Self {
+            passkey_enrollment: false,
+            ..self.clone()
+        };
+        matches!(
+            authentication.decide(&completed, now),
+            LoginDecision::Allow { .. }
+        )
     }
 
     /// The decision on `session` at `now`: met is allowed; unmet is a step-up

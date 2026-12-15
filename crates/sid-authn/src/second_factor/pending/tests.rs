@@ -94,6 +94,7 @@ impl PendingSignInHost for Host {
             mfa: MfaEnforcement::Required,
             passkey_satisfies_mfa: false,
             account_protection: AuthLevel::Basic,
+            passkey_enrollment: false,
         };
         Ok(requirements
             .for_account(&self.store, owner)
@@ -583,6 +584,7 @@ fn a_factor_completes_at_the_level_it_reaches() {
         mfa: MfaEnforcement::Optional,
         passkey_satisfies_mfa: true,
         account_protection: AuthLevel::Basic,
+        passkey_enrollment: false,
     };
     let now = Timestamp::now();
     let passkey = CompletingFactor {

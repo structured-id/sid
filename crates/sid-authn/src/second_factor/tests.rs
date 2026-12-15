@@ -270,6 +270,7 @@ fn requirements(mfa: sid_core::models::MfaEnforcement) -> LoginRequirements {
         mfa,
         passkey_satisfies_mfa: false,
         account_protection: AuthLevel::Basic,
+        passkey_enrollment: false,
     }
 }
 
