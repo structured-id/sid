@@ -58,7 +58,7 @@ use refusal::{
     session_provisional, step_up_required, totp_already_enrolled,
 };
 use sid::second_factor::{Enroller, FactorCaller, PendingOutcome};
-use sid_infra::authn::access::PendingSignInStep;
+use sid_infra::authn::access::SignInStepCall;
 
 /// The answer to a verified factor whose sign-in still owes a passkey
 /// registration: verified, no session yet, and the registration as the one
@@ -1922,9 +1922,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationStartRequest>,
     ) -> Result<Response<WebAuthnRegistrationStartResponse>, Status> {
-        // A step of a pending sign-in that owes the passkey: only the live
-        // pending context the call proves, never a completed or other one.
-        if request.extensions().get::<PendingSignInStep>().is_some() {
+        // A step of a pending sign-in that owes the passkey, as the guard
+        // admitted it: only the live pending context the call proves, never
+        // a completed or other one.
+        if request.extensions().get::<SignInStepCall>().is_some() {
             let pending = self.pending_registration_context(&request).await?.0;
             return self
                 .passkeys
@@ -1933,8 +1934,9 @@ impl AuthService for AuthServiceImpl {
                 .map(Response::new)
                 .map_err(passkey_refusal);
         }
-        // Profile from the verified token, never a client-sent profile_id
-        let caller = self.caller_claims(&request).await?.caller;
+        // The account's own caller the guard admitted (its session's cookie
+        // or its token), never a client-sent profile_id.
+        let caller = self.caller(&request).await?;
         self.passkeys
             .registration_start(&self.sign_ins, &caller)
             .await
@@ -1950,7 +1952,7 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<WebAuthnRegistrationFinishResponse>, Status> {
         // A step of a pending sign-in: the registration that leaves nothing
         // owed completes it, delivered as a second-factor completion is.
-        if request.extensions().get::<PendingSignInStep>().is_some() {
+        if request.extensions().get::<SignInStepCall>().is_some() {
             let (caller, native_key) = match self
                 .second_factor_request(
                     &request,
@@ -1997,8 +1999,9 @@ impl AuthService for AuthServiceImpl {
                 .map_err(passkey_refusal)?;
             return signed_in.respond(|_, _| answer);
         }
-        // Profile from the verified token, never a client-sent profile_id
-        let caller = self.caller_claims(&request).await?.caller;
+        // The account's own caller the guard admitted (its session's cookie
+        // or its token), never a client-sent profile_id.
+        let caller = self.caller(&request).await?;
         self.passkeys
             .registration_finish(&self.sign_ins, &caller, request.into_inner())
             .await

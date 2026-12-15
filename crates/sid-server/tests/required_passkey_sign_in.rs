@@ -18,7 +18,6 @@ use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
 use sid_core::models::security_policy::EnforcementMode;
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{AuditEntry, Credential, CredentialData, CredentialType, ProfileId};
-use sid_infra::authn::access::PendingSignInStep;
 use sid_proto::sid::v1::auth_service_server::AuthService;
 use sid_proto::sid::v1::*;
 use tonic::{Code, Request, Response, Status};
@@ -99,29 +98,60 @@ async fn sign_in(svc: &TestServices) -> Result<Response<OpaqueLoginFinishRespons
     svc.auth.opaque_login_finish(Request::new(finish)).await
 }
 
-/// `message` presenting the pending context `token`, as a step of that
-/// pending sign-in the access guard did not authenticate.
+/// The auth service behind the access guard as the server runs it, on a
+/// loopback port, and a client of it: every call here passes the guard.
+async fn guarded(
+    svc: &TestServices,
+) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
+    use sid_infra::authn::access::{Access, AccessRules};
+    use sid_proto::sid::v1::auth_service_server::AuthServiceServer;
+    let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
+    let access = Arc::new(Access::new(
+        Arc::new(rules),
+        svc.jwt.shared_verifier(),
+        svc.revocation_cache.clone(),
+        svc.storage.clone(),
+        svc.revocation_cache.clone(),
+    ));
+    let service = access
+        .guard(AuthServiceServer::from_arc(svc.auth.clone()))
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    sid_proto::sid::v1::auth_service_client::AuthServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
+}
+
+type Client = sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel>;
+
+/// `message` presenting the pending context `token`, nothing else: the
+/// guard decides it is a step of that pending sign-in.
 fn pending_step<T>(token: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);
     request
         .metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    request.extensions_mut().insert(PendingSignInStep);
     request
 }
 
-/// Register a passkey on `key` within the pending sign-in `token`.
+/// Register a passkey on `key` within the pending sign-in `token`, through
+/// the guard.
 async fn register_within(
-    svc: &TestServices,
+    client: &mut Client,
     token: &str,
     key: &mut SoftAuthenticator,
 ) -> Result<Response<WebAuthnRegistrationFinishResponse>, Status> {
-    let start = svc
-        .auth
+    let start = client
         .web_authn_registration_start(pending_step(token, Default::default()))
         .await?
         .into_inner();
-    svc.auth
+    client
         .web_authn_registration_finish(pending_step(
             token,
             WebAuthnRegistrationFinishRequest {
@@ -151,6 +181,7 @@ async fn passkeys(svc: &TestServices, profile: ProfileId) -> usize {
 async fn the_required_factor_comes_first_and_the_registration_completes() {
     let seed = sid_authn::generate_secret();
     let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
 
     let first = sign_in(&svc).await.expect("pending context");
     let pending_token = bearer(&first);
@@ -161,8 +192,7 @@ async fn the_required_factor_comes_first_and_the_registration_completes() {
 
     // The registration is not owed yet: the factor is.
     let mut key = SoftAuthenticator::new(ORIGIN, RP);
-    let early = svc
-        .auth
+    let early = client
         .web_authn_registration_start(pending_step(&pending_token, Default::default()))
         .await
         .unwrap_err();
@@ -188,7 +218,7 @@ async fn the_required_factor_comes_first_and_the_registration_completes() {
     );
     assert_eq!(verified.enrollable_factors, [StepUpMethod::Webauthn as i32]);
 
-    let completed = register_within(&svc, &pending_token, &mut key)
+    let completed = register_within(&mut client, &pending_token, &mut key)
         .await
         .expect("the registration completes the sign-in")
         .into_inner();
@@ -203,8 +233,7 @@ async fn the_required_factor_comes_first_and_the_registration_completes() {
 
     // The same Finish again, its answer lost: the same session, and no
     // second passkey.
-    let again = svc
-        .auth
+    let again = client
         .web_authn_registration_finish(pending_step(
             &pending_token,
             WebAuthnRegistrationFinishRequest {
@@ -229,11 +258,11 @@ async fn the_required_factor_comes_first_and_the_registration_completes() {
 async fn a_sign_in_owing_no_passkey_registers_none_within_it() {
     let seed = sid_authn::generate_secret();
     let (svc, _policy, profile) = services(requiring(&["otp"], false), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
     let first = sign_in(&svc).await.expect("pending context");
     let pending_token = bearer(&first);
 
-    let refused = svc
-        .auth
+    let refused = client
         .web_authn_registration_start(pending_step(&pending_token, Default::default()))
         .await
         .unwrap_err();
@@ -243,4 +272,23 @@ async fn a_sign_in_owing_no_passkey_registers_none_within_it() {
         Some("INVALID_STATE".to_string())
     );
     assert_eq!(passkeys(&svc, profile).await, 0);
+}
+
+/// The pending context is a step of the two registration methods that
+/// declare it, and no credential of any other protected method: the guard
+/// refuses it there before the handler. Bug prevented: a pending sign-in
+/// admitted to the account API as if it were the account's session.
+#[tokio::test]
+async fn a_pending_sign_in_reaches_no_other_protected_method() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+
+    let refused = client
+        .get_password_change_requirement(pending_step(&pending_token, ()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated);
 }

@@ -44,19 +44,34 @@ pub use maintenance::{MaintenanceProjection, MaintenancePurpose};
 /// The method option holding a method's access rule.
 const ACCESS: &str = "sid.v1.common.access";
 
-/// The protected methods that are also a step of a pending sign-in: the
-/// registration of the passkey a sign-in's policy requires the account to
-/// hold (auth.proto, WebAuthnRegistrationStart).
-const PENDING_SIGN_IN_STEPS: [&str; 2] = [
-    "/sid.v1.authn.AuthService/WebAuthnRegistrationStart",
-    "/sid.v1.authn.AuthService/WebAuthnRegistrationFinish",
-];
+/// What a protected method does for a pending sign-in, as it declares it
+/// (`sid.v1.common.SignInStep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInStep {
+    /// Advances the pending sign-in and completes nothing.
+    Advances,
+    /// May complete the pending sign-in and set its session.
+    Completes,
+}
 
-/// Marks a call of one of [`PENDING_SIGN_IN_STEPS`] its declared rule did
-/// not authenticate: it is served only as a step of the pending sign-in the
-/// call itself proves.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingSignInStep;
+impl SignInStep {
+    fn from_wire(number: i32) -> Result<Option<Self>, &'static str> {
+        match number {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Advances)),
+            2 => Ok(Some(Self::Completes)),
+            _ => Err("an unknown sign-in step"),
+        }
+    }
+}
+
+/// A call the guard admitted as the declared step of the pending sign-in it
+/// presents (its pending token, or the sign-in cookie of a pending or just
+/// completed sign-in), not with a credential of the method's declared kinds:
+/// the handler serves it only as that step, after its own check of the
+/// sign-in, and serves the call under the sign-in maintenance purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInStepCall(pub SignInStep);
 
 /// A kind of credential a method admits (`sid.v1.common.CredentialKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +116,9 @@ pub enum AccessRule {
         /// What a receiver asks its issuer before the call takes effect;
         /// `None` where the service's own handlers decide.
         permission: Option<Permission>,
+        /// The pending sign-in step the method also is; `None` when it is
+        /// not one.
+        sign_in_step: Option<SignInStep>,
     },
 }
 
@@ -147,6 +165,23 @@ impl AccessRule {
             kinds: kinds.iter().fold(0, |bits, kind| bits | kind.bit()),
             scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
             permission,
+            sign_in_step: None,
+        }
+    }
+
+    /// This protected rule, its method also the pending sign-in `step`.
+    pub fn with_sign_in_step(mut self, step: SignInStep) -> Self {
+        if let Self::Protected { sign_in_step, .. } = &mut self {
+            *sign_in_step = Some(step);
+        }
+        self
+    }
+
+    /// The pending sign-in step the method also is.
+    pub fn sign_in_step(&self) -> Option<SignInStep> {
+        match self {
+            Self::Protected { sign_in_step, .. } => *sign_in_step,
+            Self::Open => None,
         }
     }
 
@@ -338,10 +373,15 @@ fn rule_of(
                 }
                 _ => None,
             };
+            let sign_in_step = match protected.get_field_by_name("sign_in_step") {
+                Some(value) => SignInStep::from_wire(value.as_enum_number().unwrap_or_default())?,
+                None => None,
+            };
             Ok(AccessRule::Protected {
                 kinds,
                 scopes,
                 permission,
+                sign_in_step,
             })
         }
         _ => Err("the access rule is `open` or `protected`".into()),
@@ -522,27 +562,78 @@ impl Access {
         })
     }
 
-    /// Admit a call of `path` as its declared rule admits it. A call of a
-    /// passkey registration method that rule finds unauthenticated goes on
-    /// marked [`PendingSignInStep`]: the handler serves it only as a step of
-    /// a live pending sign-in it proves (its pending token or sign-in page
-    /// cookie, CSRF token and origin) and refuses it otherwise.
+    /// Admit a call of `path`. A method that is also a pending sign-in step
+    /// serves a call presenting a pending sign-in as that step, under the
+    /// sign-in maintenance purpose, marked [`SignInStepCall`] for its handler;
+    /// every other call is admitted by the method's maintenance purpose and
+    /// its declared credentials.
     async fn admit(
         &self,
         path: &str,
         headers: &http::HeaderMap,
         extensions: &mut http::Extensions,
     ) -> Result<(), Status> {
-        match self.admit_declared(path, headers, extensions).await {
-            Err(refused)
-                if refused.code() == tonic::Code::Unauthenticated
-                    && PENDING_SIGN_IN_STEPS.contains(&path) =>
+        if let Some(step) = self.rules.rule(path).and_then(AccessRule::sign_in_step)
+            && self.presents_sign_in(step, headers).await?
+        {
+            if let Some(projection) = &self.maintenance
+                && !MaintenancePurpose::SignIn.admitted_at(projection.level())
             {
-                extensions.insert(PendingSignInStep);
-                Ok(())
+                return Err(crate::grpc_error::refuse::maintenance());
             }
-            admitted => admitted,
+            extensions.insert(SignInStepCall(step));
+            return Ok(());
         }
+        self.admit_maintenance(path)?;
+        self.admit_declared(path, headers, extensions).await
+    }
+
+    /// Whether the call with `headers` presents a pending sign-in the step
+    /// `step` serves: its pending token or the sign-in cookie of a pending
+    /// sign-in, or, for a step that may complete one, of a sign-in its
+    /// completion already ended (to receive that result again). A session's
+    /// own token or cookie is not one. The sign-in itself, its page and its
+    /// proof are checked by the handler as for every step of a sign-in.
+    async fn presents_sign_in(
+        &self,
+        step: SignInStep,
+        headers: &http::HeaderMap,
+    ) -> Result<bool, Status> {
+        use sid_authn::caller::{FactorToken, authenticate_factor_token};
+        let presented = headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if let Some(token) = bearer(presented) {
+            return Ok(
+                match authenticate_factor_token(token, &self.tokens, self.current.as_ref()).await {
+                    Ok(FactorToken::Pending(_)) => true,
+                    Ok(FactorToken::Ended(_)) => step == SignInStep::Completes,
+                    // A session's token, or none that verifies: the declared
+                    // credentials decide.
+                    Ok(FactorToken::Session(_)) | Err(_) => false,
+                },
+            );
+        }
+        let Some(browser) = &self.browser else {
+            return Ok(false);
+        };
+        let cookies = headers
+            .get_all(http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>();
+        if browser.cookie.secret(cookies).is_none() {
+            return Ok(false);
+        }
+        use crate::authn::second_factor::{BrowserFactor, browser_factor};
+        let metadata = tonic::metadata::MetadataMap::from_headers(headers.clone());
+        Ok(
+            match browser_factor(&metadata, &browser.cookie, self.storage.as_ref()).await? {
+                BrowserFactor::Pending(_) => true,
+                BrowserFactor::Completed(_) => step == SignInStep::Completes,
+                BrowserFactor::SignedIn(_) => false,
+            },
+        )
     }
 
     /// Admit a call of `path` with the `authorization` header value
@@ -707,10 +798,9 @@ where
         let access = self.access.clone();
         Box::pin(async move {
             let (mut parts, body) = request.into_parts();
-            // Maintenance first: a refused call is not worth authenticating.
-            if let Err(status) = access.admit_maintenance(parts.uri.path()) {
-                return Ok(status.into_http());
-            }
+            // The call's maintenance purpose is admitted before its
+            // credential is authenticated: the method's own, or the sign-in's
+            // for a step of a pending sign-in.
             if let Err(status) = access
                 .admit(parts.uri.path(), &parts.headers, &mut parts.extensions)
                 .await

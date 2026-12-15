@@ -294,7 +294,8 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
         _ => match api_method(endpoint) {
             Some(method)
                 if PENDING_COMPLETING_METHODS.contains(&method)
-                    || method == STEP_UP_COMPLETING_METHOD =>
+                    || method == STEP_UP_COMPLETING_METHOD
+                    || completes_sign_in(method) =>
             {
                 Some(SessionCookieUse::ReadAndIssue)
             }
@@ -389,6 +390,55 @@ static OWN_SESSION_METHODS: std::sync::LazyLock<std::collections::HashSet<String
                     })
                     .unwrap_or(false);
                 if admits && rule.has_field_by_name("protected") {
+                    methods.insert(format!("/{}/{}", service.full_name(), method.name()));
+                }
+            }
+        }
+        methods
+    });
+
+/// Whether the browser RPC `method` (its gRPC path) declares that it may
+/// complete a pending sign-in (`sid.v1.common.ProtectedRule.sign_in_step`,
+/// `SIGN_IN_STEP_COMPLETES`): its answer may set the completed session's
+/// cookie, as a sign-in's completion does. Read from the methods' own
+/// declarations.
+#[cfg(feature = "issuer-routes")]
+pub fn completes_sign_in(method: &str) -> bool {
+    SIGN_IN_COMPLETING_METHODS.contains(method)
+}
+
+/// The gRPC paths of every method declaring that it may complete a pending
+/// sign-in, read once from the built-in descriptor set.
+#[cfg(feature = "issuer-routes")]
+static SIGN_IN_COMPLETING_METHODS: std::sync::LazyLock<std::collections::HashSet<String>> =
+    std::sync::LazyLock::new(|| {
+        use prost_reflect::{DescriptorPool, Value};
+        /// `sid.v1.common.SignInStep.SIGN_IN_STEP_COMPLETES`.
+        const COMPLETES: i32 = 2;
+        let pool = DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
+            .expect("the built-in descriptor set decodes");
+        let access = pool
+            .get_extension_by_name("sid.v1.common.access")
+            .expect("sid/v1/common carries the access option");
+        let mut methods = std::collections::HashSet::new();
+        for service in pool.services() {
+            for method in service.methods() {
+                let options = method.options();
+                if !options.has_extension(&access) {
+                    continue;
+                }
+                let Value::Message(rule) = options.get_extension(&access).into_owned() else {
+                    continue;
+                };
+                let completes = rule.has_field_by_name("protected")
+                    && rule.get_field_by_name("protected").and_then(|protected| {
+                        protected.as_message().and_then(|protected| {
+                            protected
+                                .get_field_by_name("sign_in_step")
+                                .and_then(|step| step.as_enum_number())
+                        })
+                    }) == Some(COMPLETES);
+                if completes {
                     methods.insert(format!("/{}/{}", service.full_name(), method.name()));
                 }
             }

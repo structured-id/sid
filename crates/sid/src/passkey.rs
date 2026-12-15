@@ -17,8 +17,8 @@ use sid_authn::webauthn::{
 };
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, Credential, CredentialFence, CredentialType, Profile, ProfileId, Session,
-    SessionId, WebAuthnUserHandle,
+    AuditEntry, Credential, CredentialFence, CredentialType, MutationContext, MutationPurpose,
+    Profile, ProfileId, Session, SessionId, WebAuthnUserHandle,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
@@ -289,7 +289,9 @@ impl Passkeys {
         caller: &Caller,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
         self.binding_authority(sign_in, caller).await?;
-        let result = self.creation_options(sign_in, caller.profile_id).await?;
+        let result = self
+            .creation_options(sign_in, caller.profile_id, MutationPurpose::Change)
+            .await?;
         // Only the profile that started the ceremony may finish it.
         self.ceremonies
             .insert(&result.state_key, &caller.profile_id)
@@ -314,7 +316,9 @@ impl Passkeys {
         if !sign_in.may_register_passkey(login_policy, pending).await? {
             return Err(PasskeyError::RegistrationNotOwed);
         }
-        let result = self.creation_options(sign_in, pending.profile_id).await?;
+        let result = self
+            .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
+            .await?;
         self.pending_bindings
             .insert(&result.state_key, &(pending.profile_id, pending.id))
             .await
@@ -356,7 +360,13 @@ impl Passkeys {
             return Err(PasskeyError::RegistrationNotOwed);
         }
         let stored = self
-            .bind(sign_in, pending.profile_id, &credential, request.label)
+            .bind(
+                sign_in,
+                pending.profile_id,
+                &credential,
+                request.label,
+                MutationPurpose::SignIn,
+            )
             .await?;
         let signed_in = sign_in
             .complete_registration(login_policy, pending, client, native_key)
@@ -373,11 +383,13 @@ impl Passkeys {
     }
 
     /// Creation options for a new passkey of `profile_id`, excluding its
-    /// passkeys so one authenticator does not register twice.
+    /// passkeys so one authenticator does not register twice; the account
+    /// handle a first registration creates is written under `purpose`.
     async fn creation_options(
         &self,
         sign_in: &SignIn,
         profile_id: ProfileId,
+        purpose: MutationPurpose,
     ) -> Result<sid_authn::webauthn::CeremonyStart, PasskeyError> {
         let storage = sign_in.storage();
         let profile = storage
@@ -393,12 +405,12 @@ impl Passkeys {
                 profile.id,
                 self.webauthn.rp_id(),
                 WebAuthnUserHandle(rand::random()),
-                AuditEntry::user(
+                MutationContext::from(AuditEntry::user(
                     profile.id.to_string(),
                     "webauthn.user_handle",
                     profile.id.to_string(),
-                )
-                .into(),
+                ))
+                .for_purpose(purpose),
             )
             .await?;
         self.webauthn
@@ -412,13 +424,16 @@ impl Passkeys {
     }
 
     /// Verify the registration `credential` and store its passkey for
-    /// `profile_id` with `label`: the stored credential's id.
+    /// `profile_id` with `label`, under `purpose`: a change of the account
+    /// in its own session, a step of signing in for a verified pending
+    /// sign-in. The stored credential's id.
     async fn bind(
         &self,
         sign_in: &SignIn,
         profile_id: ProfileId,
         credential: &RegistrationResponse,
         label: Option<String>,
+        purpose: MutationPurpose,
     ) -> Result<uuid::Uuid, PasskeyError> {
         let passkey = self
             .webauthn
@@ -444,12 +459,12 @@ impl Passkeys {
             .storage()
             .create_credential(
                 &stored,
-                AuditEntry::user(
+                MutationContext::from(AuditEntry::user(
                     profile_id.to_string(),
                     "credential.save",
                     stored.id.0.to_string(),
-                )
-                .into(),
+                ))
+                .for_purpose(purpose),
             )
             .await?;
         info!(
@@ -484,7 +499,13 @@ impl Passkeys {
         }
         self.binding_authority(sign_in, caller).await?;
         let stored = self
-            .bind(sign_in, profile_id, &credential, request.label)
+            .bind(
+                sign_in,
+                profile_id,
+                &credential,
+                request.label,
+                MutationPurpose::Change,
+            )
             .await?;
         Ok(WebAuthnRegistrationFinishResponse {
             credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored)
