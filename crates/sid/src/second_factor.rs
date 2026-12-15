@@ -1117,21 +1117,24 @@ impl SecondFactors {
         }
     }
 
-    /// Complete the sign-in page's pending admitted sign-in `pending` (a
+    /// Complete the pending sign-in `pending` that continues by a step-up (a
     /// federated return of the account's own Profile, kept for one of the
-    /// account's own factors) with the step-up proof `request` carries: the
+    /// account's own factors, or a sign-in whose account holds the passkey
+    /// its policy required) with the step-up proof `request` carries: the
     /// proof is judged as a step-up of that context, then the context
     /// completes as every pending sign-in does, under the requirements
     /// `login_policy` states now and while the assignment it resolved still
-    /// holds. The session's cookie is delivered in the response metadata.
+    /// holds, delivered to `client` (the refresh generation bound to
+    /// `native_key` when a native client proved one).
     /// A proof spends the account's sign-in budget as every second factor of
     /// a pending sign-in does: a locked-out account completes nothing, and a
     /// wrong proof is counted against `client_ip`.
-    pub async fn admitted_step_up_complete(
+    pub async fn pending_step_up_complete(
         &self,
         sign_in: &SignIn,
         login_policy: &dyn LoginPolicySource,
         pending: Session,
+        (client, native_key): (CeremonyClient, Option<&str>),
         request: CompleteStepUpRequest,
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
@@ -1156,14 +1159,7 @@ impl SecondFactors {
             level,
         };
         let signed_in = match sign_in
-            .complete_second_factor(
-                login_policy,
-                pending,
-                factor,
-                CeremonyClient::Browser,
-                None,
-                spend,
-            )
+            .complete_second_factor(login_policy, pending, factor, client, native_key, spend)
             .await?
         {
             PendingOutcome::SignedIn(signed_in) => signed_in,
@@ -1180,8 +1176,8 @@ impl SecondFactors {
     }
 
     /// A completed pending sign-in that `completed` names, delivered again
-    /// after a lost response as [`Self::admitted_step_up_complete`] answered.
-    pub async fn admitted_step_up_redeliver(
+    /// after a lost response as [`Self::pending_step_up_complete`] answered.
+    pub async fn pending_step_up_redeliver(
         &self,
         sign_in: &SignIn,
         login_policy: &dyn LoginPolicySource,

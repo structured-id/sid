@@ -1217,13 +1217,12 @@ impl AuthServiceImpl {
         match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
             BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
             BrowserFactor::Pending(session) => {
-                let admitted = self
+                let continues = self
                     .sign_ins
-                    .admitted_continuation(&session)
+                    .continues_by_step_up(self.oauth.login_policy(), &session)
                     .await
-                    .map_err(sign_in_refusal)?
-                    .is_some();
-                if admitted {
+                    .map_err(sign_in_refusal)?;
+                if continues {
                     Ok(BrowserStepUp::Pending(Box::new(session)))
                 } else {
                     Err(second_factor_refusal(
@@ -1236,6 +1235,47 @@ impl AuthServiceImpl {
             ) => Ok(BrowserStepUp::Completed { secret, csrf }),
             BrowserFactor::Completed(_) => Err(session_ended()),
         }
+    }
+
+    /// The pending sign-in a native step-up of `request` to `rpc` continues,
+    /// by the pending token it presents (with the native proof the sign-in's
+    /// key binds), or the completed context of that token; `None` for a
+    /// request presenting no pending sign-in's token, which steps up a
+    /// session as before. A pending sign-in that does not continue by a
+    /// step-up completes with its second factor instead and is refused here.
+    async fn native_step_up_pending<T>(
+        &self,
+        request: &Request<T>,
+        rpc: &str,
+    ) -> Result<Option<(FactorCaller, Option<String>)>, Status> {
+        use sid_authn::caller::FactorToken;
+        if !matches!(
+            sid_infra::authn::caller::verify_factor_request(
+                request,
+                &self.tokens,
+                &self.revocation_cache
+            )
+            .await,
+            Ok(FactorToken::Pending(_) | FactorToken::Ended(_))
+        ) {
+            return Ok(None);
+        }
+        let (caller, native_key) = match self.second_factor_request(request, rpc).await? {
+            Ok(found) => found,
+            Err(_) => return Err(session_ended()),
+        };
+        if let FactorCaller::Pending(pending, _) = &caller
+            && !self
+                .sign_ins
+                .continues_by_step_up(self.oauth.login_policy(), pending)
+                .await
+                .map_err(sign_in_refusal)?
+        {
+            return Err(second_factor_refusal(
+                sid::second_factor::SecondFactorError::SessionProvisional(pending.id),
+            ));
+        }
+        Ok(Some((caller, native_key)))
     }
 
     /// The live session, or the pending admitted sign-in, the exact sign-in
@@ -2992,6 +3032,26 @@ impl AuthService for AuthServiceImpl {
                 .map(Response::new)
                 .map_err(second_factor_refusal);
         }
+        // A native pending sign-in continuing by its own step-up: its methods
+        // and passkey challenge are that context's own.
+        if let Some((caller, _)) = self
+            .native_step_up_pending(&request, "/sid.v1.authn.AuthService/RequestStepUp")
+            .await?
+        {
+            let FactorCaller::Pending(pending, _) = caller else {
+                return Err(session_ended());
+            };
+            return self
+                .second_factors
+                .step_up_request(
+                    &self.sign_ins,
+                    sid::second_factor::StepUpCaller::Browser(Box::new(pending)),
+                    request.into_inner().method,
+                )
+                .await
+                .map(Response::new)
+                .map_err(second_factor_refusal);
+        }
         let verified = self.caller_claims(&request).await?;
         self.second_factors
             .step_up_request(
@@ -3028,10 +3088,11 @@ impl AuthService for AuthServiceImpl {
                 BrowserStepUp::Pending(pending) => {
                     let client_ip = self.client_ip(&request)?;
                     self.second_factors
-                        .admitted_step_up_complete(
+                        .pending_step_up_complete(
                             &self.sign_ins,
                             self.oauth.login_policy(),
                             *pending,
+                            (CeremonyClient::Browser, None),
                             request.into_inner(),
                             client_ip,
                         )
@@ -3050,7 +3111,7 @@ impl AuthService for AuthServiceImpl {
                     Some(completed) => completed,
                     None => self
                         .second_factors
-                        .admitted_step_up_redeliver(
+                        .pending_step_up_redeliver(
                             &self.sign_ins,
                             self.oauth.login_policy(),
                             &sid_authn::second_factor::pending::CompletedContext::Browser {
@@ -3061,6 +3122,41 @@ impl AuthService for AuthServiceImpl {
                         .await
                         .map_err(second_factor_refusal)?,
                 },
+            };
+            return respond(completed);
+        }
+        // A native pending sign-in continuing by its own step-up completes
+        // into its session, delivered as its second factor would be; a
+        // completed one receives that result again.
+        if let Some((caller, native_key)) = self
+            .native_step_up_pending(&request, "/sid.v1.authn.AuthService/CompleteStepUp")
+            .await?
+        {
+            let completed = match caller {
+                FactorCaller::Pending(pending, client) => {
+                    let client_ip = self.client_ip(&request)?;
+                    self.second_factors
+                        .pending_step_up_complete(
+                            &self.sign_ins,
+                            self.oauth.login_policy(),
+                            pending,
+                            (client, native_key.as_deref()),
+                            request.into_inner(),
+                            client_ip,
+                        )
+                        .await
+                        .map_err(second_factor_refusal)?
+                }
+                FactorCaller::Completed(completed) => self
+                    .second_factors
+                    .pending_step_up_redeliver(
+                        &self.sign_ins,
+                        self.oauth.login_policy(),
+                        &completed,
+                    )
+                    .await
+                    .map_err(second_factor_refusal)?,
+                FactorCaller::StepUp(_) => return Err(session_ended()),
             };
             return respond(completed);
         }

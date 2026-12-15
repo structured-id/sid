@@ -332,8 +332,11 @@ impl Passkeys {
     /// Finish registering the passkey the pending sign-in `pending` owes,
     /// then complete that sign-in under the requirements in force, delivered
     /// to `client` (the refresh generation bound to `native_key` when a
-    /// native client proved one). The ceremony must be this context's own,
-    /// and the registration must still be owed.
+    /// native client proved one). The ceremony must be this context's own.
+    /// A sign-in that owes no registration (its passkey stored by an earlier
+    /// Finish whose answer was lost, or a factor owed first) registers
+    /// nothing more: it completes when its evidence suffices, and otherwise
+    /// is answered with the step it still owes.
     pub async fn pending_registration_finish(
         &self,
         sign_in: &SignIn,
@@ -343,6 +346,19 @@ impl Passkeys {
         native_key: Option<&str>,
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<(WebAuthnRegistrationFinishResponse, SignedIn), PasskeyError> {
+        if !sign_in.may_register_passkey(login_policy, &pending).await? {
+            let signed_in = sign_in
+                .complete_registration(login_policy, pending, client, native_key)
+                .await?;
+            return Ok((
+                WebAuthnRegistrationFinishResponse {
+                    credential_id: None,
+                    session_id: Some(signed_in.session_id.into()),
+                    expires_in: Some(signed_in.expires_in),
+                },
+                signed_in,
+            ));
+        }
         let credential = registration_response(&request.credential)?;
         let expired = || PasskeyError::Expired("passkey registration");
         let state_key = credential.state_key().map_err(|_| expired())?;
@@ -355,9 +371,6 @@ impl Passkeys {
         // Another context's or another account's ceremony reads as expired.
         if started_by != (pending.profile_id, pending.id) {
             return Err(expired());
-        }
-        if !sign_in.may_register_passkey(login_policy, &pending).await? {
-            return Err(PasskeyError::RegistrationNotOwed);
         }
         let stored = self
             .bind(

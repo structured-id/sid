@@ -286,6 +286,107 @@ async fn a_sign_in_owing_no_passkey_registers_none_within_it() {
     assert_eq!(passkeys(&svc, profile).await, 0);
 }
 
+/// A password sign-in of an account without a passkey registers the passkey
+/// its policy requires; the passkey raises the account's protection above the
+/// password, so the registration does not complete the sign-in: it is
+/// answered with the step still owed, and the passkey is stored. The same
+/// Finish again, its answer lost, registers nothing more and names that step
+/// again. The same pending sign-in then learns its methods and completes by a
+/// real assertion of the new passkey (RequestStepUp, CompleteStepUp), into a
+/// session with the passkey's evidence. Bug prevented: a sign-in left with a
+/// stored passkey and no way to complete, or completed on a registration's
+/// strength alone.
+#[tokio::test]
+async fn a_password_sign_in_registers_then_asserts_the_required_passkey() {
+    use sid_proto::sid::v1::{
+        CompleteStepUpRequest, RequestStepUpRequest, complete_step_up_request, step_up_challenge,
+    };
+    let (svc, _policy, profile) = services(requiring(&[], true), None).await;
+    let mut client = guarded(&svc).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let body = first.into_inner();
+    assert!(body.second_factors.is_empty());
+    assert_eq!(body.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let owed = register_within(&mut client, &pending_token, &mut key)
+        .await
+        .expect_err("the password alone does not meet the passkey's protection");
+    assert_eq!(owed.code(), Code::FailedPrecondition, "{owed:?}");
+    assert_eq!(
+        owed.get_details_error_info().map(|i| i.reason),
+        Some("STEP_UP_REQUIRED".to_string())
+    );
+    assert_eq!(passkeys(&svc, profile).await, 1, "the passkey is stored");
+
+    // The answer lost: the same Finish registers nothing and names the step.
+    let again = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: Vec::new(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        again.get_details_error_info().map(|i| i.reason),
+        Some("STEP_UP_REQUIRED".to_string())
+    );
+    assert_eq!(passkeys(&svc, profile).await, 1);
+
+    let methods = client
+        .request_step_up(pending_step(
+            &pending_token,
+            RequestStepUpRequest {
+                method: StepUpMethod::Unspecified as i32,
+            },
+        ))
+        .await
+        .expect("the pending sign-in's methods")
+        .into_inner();
+    assert!(
+        methods
+            .allowed_methods
+            .contains(&(StepUpMethod::Webauthn as i32)),
+        "{methods:?}"
+    );
+    let challenge = client
+        .request_step_up(pending_step(
+            &pending_token,
+            RequestStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+            },
+        ))
+        .await
+        .expect("a passkey challenge for the pending sign-in")
+        .into_inner();
+    let Some(step_up_challenge::Challenge::WebauthnOptions(options)) = challenge.challenge else {
+        panic!("a passkey challenge");
+    };
+    let completed = client
+        .complete_step_up(pending_step(
+            &pending_token,
+            CompleteStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+                challenge_id: challenge.challenge_id,
+                proof: Some(complete_step_up_request::Proof::WebauthnAssertion(
+                    key.assert(&options),
+                )),
+            },
+        ))
+        .await
+        .expect("the assertion completes the pending sign-in");
+    let token = bearer(&completed);
+    assert_ne!(token, pending_token);
+    let claims = svc.jwt.validate_access_token(&token).unwrap();
+    assert!(claims.amr.iter().any(|m| m == "pwd"), "{:?}", claims.amr);
+    assert!(claims.amr.iter().any(|m| m == "mfa"), "{:?}", claims.amr);
+    assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+}
+
 /// Under a backup's maintenance the registration a pending sign-in owes is a
 /// step of signing in at both phases and at its commit: it registers the
 /// passkey and completes the sign-in. The same registration from the
