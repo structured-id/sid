@@ -66,8 +66,11 @@ const CLIENT_ASSERTION_ALGORITHMS: &[&str] = &[
     "EdDSA", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
 ];
 
-/// The metadata of the issuer at `issuer`: every endpoint under its URL.
-pub fn metadata(issuer: &str) -> ProviderMetadata {
+/// The metadata of the issuer at `issuer`, which signs ID tokens with
+/// `id_token_algorithms`: every endpoint under its URL. Only
+/// [`OAuth::provider_metadata`] answers with it, after checking what the
+/// issuer's signer can sign, so discovery has one answer.
+fn metadata(issuer: &str, id_token_algorithms: Vec<String>) -> ProviderMetadata {
     ProviderMetadata {
         issuer: issuer.to_string(),
         authorization_endpoint: format!("{issuer}/oauth2/authorize"),
@@ -91,9 +94,8 @@ pub fn metadata(issuer: &str) -> ProviderMetadata {
         // user; other organizations and contours are other issuers.
         subject_types_supported: strings(&["public"]),
         // An ID token is signed in the algorithm agreed at its client's
-        // registration, RS256 unless the client named EdDSA; RS256 is listed
-        // as OIDC Discovery 1.0 §3 requires.
-        id_token_signing_alg_values_supported: strings(&["RS256", "EdDSA"]),
+        // registration, RS256 unless the client named EdDSA.
+        id_token_signing_alg_values_supported: id_token_algorithms,
         scopes_supported: strings(&["openid", "profile", "email", "offline_access"]),
         token_endpoint_auth_methods_supported: strings(&[
             "client_secret_basic",
@@ -201,14 +203,14 @@ impl OAuth {
         if !signer.signs(SigningAlgorithm::Rs256) {
             return Err(ProviderError::NoRs256);
         }
-        let mut published = metadata(&issuer.canonical_url);
-        published.id_token_signing_alg_values_supported =
+        Ok(metadata(
+            &issuer.canonical_url,
             [SigningAlgorithm::Rs256, SigningAlgorithm::EdDSA]
                 .into_iter()
                 .filter(|algorithm| signer.signs(*algorithm))
                 .map(|algorithm| algorithm.as_str().to_owned())
-                .collect();
-        Ok(published)
+                .collect(),
+        ))
     }
 
     /// The public keys of the issuer `handle` names, newest generation

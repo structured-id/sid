@@ -320,22 +320,26 @@ impl Projects {
     /// it agreed (OIDC Registration 1.0 §2): the host's provider makes no
     /// key of it or signs none with it. No other algorithm stands in.
     async fn agreed_algorithm_signed(&self, client: &OAuth2Client) -> Result<(), ProjectError> {
+        if !client.receives_id_tokens() {
+            return Ok(());
+        }
         let Some(issuer) = self.client_issuer(client).await? else {
             warn!(client_id = %client.client_id, "application without an issuer here");
             return Err(ProjectError::Internal);
         };
-        self.issuer_signs(&issuer, client.id_token_signed_response_alg)
-            .await
+        self.issuer_signs(&issuer, client).await
     }
 
-    /// Refuse `algorithm` as an ID token agreement unless `issuer` signs ID
-    /// tokens with it.
+    /// Refuse `client`'s ID token agreement unless `issuer` signs ID tokens
+    /// in that algorithm. A client that is never issued an ID token, one not
+    /// allowed `openid`, agrees nothing that needs signing.
     async fn issuer_signs(
         &self,
         issuer: &model::OidcIssuer,
-        algorithm: model::SigningAlgorithm,
+        client: &OAuth2Client,
     ) -> Result<(), ProjectError> {
-        if self.signers.signer(issuer).await?.signs(algorithm) {
+        let algorithm = client.id_token_signed_response_alg;
+        if !client.receives_id_tokens() || self.signers.signer(issuer).await?.signs(algorithm) {
             return Ok(());
         }
         Err(metadata_refusal(
@@ -1585,10 +1589,6 @@ impl Projects {
             .map_err(|e| dcr_refusal(e, RegistrationCheck::Metadata))?;
         let id_token_signed_response_alg =
             requested_id_token_algorithm(req.id_token_signed_response_alg)?;
-        // Left out, RS256 all the same: an issuer that signs none refuses the
-        // registration rather than agreeing another (OIDC Registration 1.0 §2).
-        self.issuer_signs(&self.issuer, id_token_signed_response_alg)
-            .await?;
 
         // Validate IAT constraints
         dcr::validate_iat_constraints(&iat, &dcr_req)
@@ -1693,6 +1693,10 @@ impl Projects {
         if let Some(problem) = client.credential_problem() {
             return Err(metadata_refusal("token_endpoint_auth_method", problem));
         }
+        // An OpenID client's algorithm left out is RS256 all the same: an
+        // issuer that signs none refuses the registration rather than agree
+        // another (OIDC Registration 1.0 §2).
+        self.issuer_signs(&self.issuer, &client).await?;
 
         // One transaction: the token's use is counted under a lock and the
         // client inserted, so concurrent registrations cannot exceed the limit

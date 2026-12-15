@@ -503,6 +503,13 @@ impl OAuth2Client {
             .cloned()
             .collect()
     }
+
+    /// Whether this client can be issued an ID token: only a request
+    /// granted `openid` carries one (OIDC Core 1.0 §3.1.2.1), and a client
+    /// is granted no scope it is not allowed.
+    pub fn receives_id_tokens(&self) -> bool {
+        self.allowed_scopes.iter().any(|s| s == "openid")
+    }
 }
 
 /// The loopback IP literal and what follows its port, when `uri` is a plain

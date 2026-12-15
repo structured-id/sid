@@ -177,9 +177,11 @@ fn web_client(algorithm: v1::IdTokenSigningAlgorithm) -> ClientRoleSettings {
 
 /// On a host whose provider makes no RSA key, a client role that names no
 /// algorithm agrees RS256 all the same and is refused, nothing created; one
-/// that agrees EdDSA is created with it. On the default host both agree.
-/// Bug prevented: a client silently given EdDSA for an RS256 default, or
-/// promised RS256 by an issuer that cannot sign it.
+/// that agrees EdDSA is created with it, and an OAuth client allowed no
+/// `openid` is created with the default it never uses. On the default host
+/// both agree. Bug prevented: a client silently given EdDSA for an RS256
+/// default, promised RS256 by an issuer that cannot sign it, or an OAuth-only
+/// client refused for an ID token it is never issued.
 #[tokio::test]
 async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
     use crate::test_support::operation;
@@ -229,6 +231,26 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
         .and_then(|app| app.client)
         .expect("the client role");
     assert_eq!(client.id_token_signed_response_alg, i32::from(Alg::Eddsa));
+
+    // An OAuth client allowed no `openid` is never issued an ID token: the
+    // RS256 default needs no signing key, so it is created all the same.
+    let oauth_only = projects
+        .create_application(
+            &admin,
+            operation(storage.as_ref(), "oauth-only").await,
+            CreateApplicationRequest {
+                project_id: project.clone(),
+                name: "oauth-only".into(),
+                client: Some(ClientRoleSettings {
+                    allowed_scopes: vec!["orders.read".into()],
+                    ..web_client(Alg::Unspecified)
+                }),
+                resource: None,
+                org_id: None,
+            },
+        )
+        .await;
+    assert!(oauth_only.is_ok(), "an OAuth-only client is created");
 
     let (projects, admin, project, storage) = installation_over(crate::test_support::keys()).await;
     let created = projects

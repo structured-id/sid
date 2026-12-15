@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn test_metadata_endpoints_are_under_the_issuer() {
     let issuer = "https://sid.example.com/auth/i/0123456789abcdef0123456789abcdef";
-    let m = metadata(issuer);
+    let m = metadata(issuer, strings(&["RS256"]));
     assert_eq!(m.issuer, issuer);
     let optional = [
         ("userinfo", &m.userinfo_endpoint),
@@ -36,7 +36,7 @@ fn test_metadata_endpoints_are_under_the_issuer() {
 /// DPoP algorithms are the ones proofs are verified with.
 #[test]
 fn test_metadata_advertises_what_is_served() {
-    let m = metadata("https://sid.example.com/i/x");
+    let m = metadata("https://sid.example.com/i/x", strings(&["RS256"]));
     assert_eq!(m.response_types_supported, ["code"]);
     assert_eq!(m.code_challenge_methods_supported, ["S256"]);
     assert_eq!(m.subject_types_supported, ["public"]);

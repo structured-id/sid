@@ -1799,6 +1799,12 @@ async fn registration_agrees_only_an_algorithm_the_issuer_signs() {
         "{body}"
     );
 
+    // A client registering no `openid` is never issued an ID token, so the
+    // RS256 default it never uses refuses nothing.
+    let mut oauth_only = metadata();
+    oauth_only["scope"] = json!("profile");
+    assert_eq!(register(oauth_only).await.status(), 201);
+
     let mut eddsa = metadata();
     eddsa["id_token_signed_response_alg"] = json!("EdDSA");
     let created = register(eddsa).await;
