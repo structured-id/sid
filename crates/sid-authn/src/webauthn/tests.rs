@@ -16,6 +16,12 @@ fn server() -> WebAuthnServer {
     server_on(Arc::new(InProcessCeremonyState::new()))
 }
 
+/// A relying party on `RP` serving `origin`, over `ceremonies`.
+fn server_at(origin: &str, ceremonies: Arc<dyn CeremonyStateStore>) -> WebAuthnServer {
+    WebAuthnServer::new(RP, &Url::parse(origin).unwrap(), ceremonies, key_manager())
+        .expect("WebAuthn server creation should succeed")
+}
+
 /// An account with no passkeys yet.
 const NO_PASSKEYS: &[Credential] = &[];
 
@@ -270,6 +276,63 @@ async fn test_ceremony_is_single_use_and_bound_to_its_purpose() {
             .authentication_finish(AssertionPurpose::SignIn, &response, passkeys)
             .await
     ));
+}
+
+/// A ceremony finishes only at the origin it was started for.
+#[tokio::test]
+async fn test_a_ceremony_finishes_only_at_the_origin_it_started() {
+    // What is tested: two relying parties of one RP ID share ceremony state
+    // and keys but serve origins A and B. A ceremony started at A cannot be
+    // finished at B with a response signed for B, for registration and for a
+    // sign-in alike; the start's origin binds the ceremony (auth/webauthn.md,
+    // Authority and lifecycle). Bug prevented: the finish checked only the
+    // origin its own server serves, so a ceremony started for A completed at
+    // any other origin admitted on the same store.
+    const A: &str = "https://a.sid.example.com";
+    const B: &str = "https://b.sid.example.com";
+    let ceremonies: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
+    let (a, b) = (server_at(A, ceremonies.clone()), server_at(B, ceremonies));
+
+    let mut for_b = SoftAuthenticator::new(B, RP);
+    let start = a
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&for_b.register(&start.options)).unwrap();
+    assert!(
+        matches!(
+            b.registration_finish(&response).await,
+            Err(SidError::AuthenticationFailed(_))
+        ),
+        "a registration started at A finished at B"
+    );
+
+    let shared: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
+    let (a, b) = (server_at(A, shared.clone()), server_at(B, shared));
+    let mut key = SoftAuthenticator::new(A, RP);
+    let start = a
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&key.register(&start.options)).unwrap();
+    let passkey = stored(
+        ProfileId::generate(),
+        a.registration_finish(&response).await.unwrap().data,
+    );
+    let passkeys = std::slice::from_ref(&passkey);
+    let start = a
+        .authentication_start(AssertionPurpose::SignIn, passkeys)
+        .await
+        .unwrap();
+    key.behavior.origin = B.into();
+    let response = AssertionResponse::parse(&key.assert(&start.options)).unwrap();
+    assert!(
+        is_auth_failure(
+            &b.authentication_finish(AssertionPurpose::SignIn, &response, passkeys)
+                .await
+        ),
+        "a sign-in started at A finished at B"
+    );
 }
 
 /// A ceremony started on one replica finishes on another sharing the store.

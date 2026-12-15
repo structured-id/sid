@@ -88,10 +88,14 @@ impl From<AssertionPurpose> for Purpose {
     }
 }
 
-/// A ceremony's server state as the shared store keeps it.
+/// A ceremony's server state as the shared store keeps it, bound to the
+/// purpose and the origin it was started for: a finish at another origin
+/// sharing the store finds no state (auth/webauthn.md, Authority and
+/// lifecycle).
 #[derive(Serialize, Deserialize)]
 struct Pending {
     purpose: Purpose,
+    origin: String,
     state: Vec<u8>,
 }
 
@@ -240,17 +244,23 @@ impl WebAuthnServer {
     }
 
     async fn store(&self, key: &str, purpose: Purpose, state: Vec<u8>) -> SidResult<()> {
-        self.ceremonies
-            .insert(key, &Pending { purpose, state })
-            .await?;
+        let pending = Pending {
+            purpose,
+            origin: self.origin.clone(),
+            state,
+        };
+        self.ceremonies.insert(key, &pending).await?;
         Ok(())
     }
 
-    /// Take the state stored under `key` for `purpose`. Missing, expired,
-    /// already taken or of another purpose: the ceremony fails.
+    /// Take the state stored under `key` for `purpose` at this origin.
+    /// Missing, expired, already taken, of another purpose or started for
+    /// another origin: the ceremony fails.
     async fn take(&self, key: &str, purpose: Purpose) -> SidResult<Vec<u8>> {
         match self.ceremonies.take(key).await? {
-            Some(pending) if pending.purpose == purpose => Ok(pending.state),
+            Some(pending) if pending.purpose == purpose && pending.origin == self.origin => {
+                Ok(pending.state)
+            }
             _ => Err(SidError::AuthenticationFailed(
                 "WebAuthn ceremony expired or not found".into(),
             )),
