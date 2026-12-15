@@ -158,20 +158,30 @@ async fn test_legacy_migration_guesses_reach_the_lockout() {
 
 /// Regression: an account without passkeys was answered NOT_FOUND at the
 /// start of a passkey sign-in, an unknown account AUTHENTICATION_FAILED, so
-/// the answer told the account exists. Both now read the same.
+/// the answer told the account exists. The start now looks up no account:
+/// an existing login and an unknown one get the same discoverable request,
+/// naming no credential of anyone.
 #[tokio::test]
 async fn test_passkey_sign_in_start_answers_alike_without_passkeys() {
     let profile = test_profile();
     let svc = TestServices::new(MockStorage::new().with_login_profile(profile.clone()));
 
     for principal in ["alice", "nobody"] {
-        let err = svc
+        let started = svc
             .auth
             .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
                 principal: Some(principal.to_string()),
             }))
             .await
-            .unwrap_err();
-        assert_authentication_failed(&err);
+            .unwrap()
+            .into_inner();
+        let options: serde_json::Value = serde_json::from_slice(&started.options).unwrap();
+        let request = &options["publicKey"];
+        assert_eq!(
+            request["allowCredentials"],
+            serde_json::json!([]),
+            "{principal}"
+        );
+        assert_eq!(request["userVerification"], "required", "{principal}");
     }
 }
