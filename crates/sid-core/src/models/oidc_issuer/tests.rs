@@ -79,7 +79,7 @@ fn activated(issuer_id: IssuerId, generation: u32, when: jiff::Timestamp) -> Iss
         issuer_id,
         generation,
         key_id: format!("kid-{generation}"),
-        public_key: [7; 32],
+        public_key: IssuerPublicKey::Ed25519([7; 32]),
         sealed_private_key: vec![1],
         created_at: when,
         published_at: Some(when),
@@ -114,13 +114,86 @@ fn the_latest_activation_signs() {
     let second = activated(id, 2, at(300));
     let fourth = standby(id, 4, Some(at(150)));
     let keys = [first.clone(), second.clone(), third.clone(), fourth.clone()];
-    assert_eq!(IssuerSigningKey::active(&keys).unwrap().generation, 2);
+    assert_eq!(
+        IssuerSigningKey::active(&keys, SigningAlgorithm::EdDSA)
+            .unwrap()
+            .generation,
+        2
+    );
     assert_eq!(first.state(&keys), KeyState::Retiring);
     assert_eq!(third.state(&keys), KeyState::Retiring);
     assert_eq!(second.state(&keys), KeyState::Active);
     let lower_standby = standby(id, 2, Some(at(150)));
     let keys = [first, lower_standby.clone(), third, fourth];
     assert_eq!(lower_standby.state(&keys), KeyState::Standby);
+}
+
+/// An RSA key with `generation`, activated at `when` when given.
+fn rsa(issuer_id: IssuerId, generation: u32, when: Option<jiff::Timestamp>) -> IssuerSigningKey {
+    IssuerSigningKey {
+        public_key: IssuerPublicKey::Rsa {
+            modulus: vec![0xC5; 256],
+            exponent: vec![1, 0, 1],
+        },
+        published_at: Some(at(50)),
+        activated_at: when,
+        ..key_for(issuer_id, generation)
+    }
+}
+
+/// What is tested: each algorithm has its own Active key. Activating an RSA
+/// key leaves the Ed25519 key Active, and a later Ed25519 activation leaves
+/// the RSA key Active. Bug prevented: one Active key per issuer, so the
+/// latest activation of either algorithm stopped the other from signing.
+#[test]
+fn each_algorithm_has_its_own_active_key() {
+    let id = IssuerId::generate();
+    let ed = activated(id, 1, at(100));
+    let rs = rsa(id, 2, Some(at(200)));
+    let keys = [ed.clone(), rs.clone()];
+    assert_eq!(ed.state(&keys), KeyState::Active);
+    assert_eq!(rs.state(&keys), KeyState::Active);
+    assert_eq!(
+        IssuerSigningKey::active(&keys, SigningAlgorithm::EdDSA).map(|k| k.generation),
+        Some(1)
+    );
+    assert_eq!(
+        IssuerSigningKey::active(&keys, SigningAlgorithm::Rs256).map(|k| k.generation),
+        Some(2)
+    );
+
+    let rotated = activated(id, 3, at(300));
+    let keys = [ed.clone(), rs.clone(), rotated.clone()];
+    assert_eq!(ed.state(&keys), KeyState::Retiring);
+    assert_eq!(rotated.state(&keys), KeyState::Active);
+    assert_eq!(
+        rs.state(&keys),
+        KeyState::Active,
+        "an Ed25519 rotation retired RSA"
+    );
+}
+
+/// A history may hold both algorithms, but the first key of each signs from
+/// creation: an issuer whose only RSA key waits as Standby has none to sign
+/// RS256 ID tokens with.
+#[test]
+fn the_first_key_of_each_algorithm_is_active() {
+    let issuer = some_issuer();
+    let both = [key_for(issuer.id, 1), rsa(issuer.id, 2, Some(at(100)))];
+    assert!(issuer.check_keys(&both).is_ok());
+    let waiting = [key_for(issuer.id, 1), rsa(issuer.id, 2, None)];
+    assert!(issuer.check_keys(&waiting).is_err());
+}
+
+#[test]
+fn signing_algorithm_round_trips_its_jose_name() {
+    for algorithm in [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256] {
+        assert_eq!(
+            algorithm.as_str().parse::<SigningAlgorithm>(),
+            Ok(algorithm)
+        );
+    }
+    assert!("ES256".parse::<SigningAlgorithm>().is_err());
 }
 
 /// An activation is stamped after the latest one even when the clock reads
@@ -231,7 +304,7 @@ fn signing_key_debug_hides_the_sealed_key() {
         issuer_id: IssuerId::parse("01a12a66-9149-75ab-be43-171a898242a2").unwrap(),
         generation: 1,
         key_id: "kid".into(),
-        public_key: [7; 32],
+        public_key: IssuerPublicKey::Ed25519([7; 32]),
         sealed_private_key: vec![0xAB; 48],
         // A fixed time: the current one can itself contain "171".
         created_at: jiff::Timestamp::UNIX_EPOCH,
