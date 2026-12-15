@@ -132,7 +132,7 @@ async fn served() -> Served {
             feature_flags: flags.clone(),
             magic_link: None,
             zkpp: None,
-            issuers,
+            issuers: issuers.clone(),
             org,
             cascade: Arc::new(
                 sid_authn::revocation_cascade::RevocationCascadeService::new(
@@ -152,6 +152,7 @@ async fn served() -> Served {
         jwt.shared_verifier(),
         revocation,
         issuer.clone(),
+        issuers,
         None,
     ));
     let provider = OidcProviderServiceImpl::new(auth.clone(), project, Arc::new(None::<url::Url>));

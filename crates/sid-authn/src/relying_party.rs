@@ -36,6 +36,9 @@ pub struct Connection {
     /// compares redirect URIs as strings, so a normalized spelling would be
     /// another callback.
     pub redirect_uri: String,
+    /// The algorithm agreed at the client's registration for its ID tokens:
+    /// one in any other is refused at code redemption.
+    pub id_token_signed_response_alg: sid_core::models::SigningAlgorithm,
 }
 
 impl Connection {
@@ -103,6 +106,7 @@ impl Connection {
             resource: bundle.resource,
             scopes,
             redirect_uri: bundle.redirect_uri,
+            id_token_signed_response_alg: bundle.id_token_signed_response_alg,
         })
     }
 

@@ -121,11 +121,16 @@ impl Installation {
             self.cache.clone(),
         ));
         let revocations = revocation.listen().await;
+        let issuers = Arc::new(IssuerRegistry::new(
+            self.storage.clone(),
+            common::test_key_manager(),
+        ));
         let project = ProjectServiceImpl::new(
             self.storage.clone(),
             common::test_jwt().shared_verifier(),
             revocation.clone(),
             self.issuer.clone(),
+            issuers.clone(),
             None,
         );
         let periods: Arc<dyn sid_plugin::OperationResultStore> = self.storage.clone();
@@ -134,10 +139,6 @@ impl Installation {
                 periods,
             )),
         );
-        let issuers = Arc::new(IssuerRegistry::new(
-            self.storage.clone(),
-            common::test_key_manager(),
-        ));
         Replica {
             base: serve(routes, issuers, sign_in).await,
             revocation,
@@ -582,20 +583,27 @@ async fn create_in_process(
             .await
             .expect("the administrator's token")
             .caller;
-    let project =
-        sid::projects::Projects::new(installation.storage.clone(), installation.issuer.clone())
-            .create_project(
-                &caller,
-                // Each attempt of the command carries its own copy of the
-                // one context the caller made.
-                command.context.clone(),
-                CreateProjectRequest {
-                    name: name.to_string(),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("the in-process creation answers");
+    let signers = Arc::new(IssuerRegistry::new(
+        installation.storage.clone(),
+        common::test_key_manager(),
+    ));
+    let project = sid::projects::Projects::new(
+        installation.storage.clone(),
+        installation.issuer.clone(),
+        signers,
+    )
+    .create_project(
+        &caller,
+        // Each attempt of the command carries its own copy of the
+        // one context the caller made.
+        command.context.clone(),
+        CreateProjectRequest {
+            name: name.to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the in-process creation answers");
     project_id(&project)
 }
 

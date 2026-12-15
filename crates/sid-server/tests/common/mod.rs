@@ -2091,6 +2091,7 @@ impl TestServices {
             tokens.clone(),
             revocation_cache.clone(),
             issuer.clone(),
+            issuers.clone(),
             // This harness verifies no federation evidence; registering a
             // federation site is covered where a recipient is set up.
             None,

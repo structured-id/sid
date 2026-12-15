@@ -978,6 +978,180 @@ async fn an_id_token_is_the_clients_own() {
     }
 }
 
+/// A host whose selected operations generate no RSA key (RustCrypto) opens
+/// its installation all the same: the issuer gets its EdDSA key only, signs
+/// EdDSA and no RS256, and a request for an RS256 key is refused alone.
+/// Bug prevented: an embedded engine that cannot open without aws-lc, or an
+/// issuer that claims RS256 with no key to sign it.
+#[tokio::test]
+async fn a_host_without_rsa_generation_signs_eddsa_only() {
+    let (storage, org) = installation().await;
+    let keys = crate::test_support::rustcrypto_key_manager();
+    let issuer = ensure_local_issuer(&storage, keys.as_ref(), &base(), org)
+        .await
+        .expect("the installation opens without RSA generation");
+    let stored = storage.oidc_issuer_signing_keys(issuer.id).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(IssuerSigningKey::algorithm)
+            .collect::<Vec<_>>(),
+        [SigningAlgorithm::EdDSA]
+    );
+    let registry = IssuerRegistry::new(Arc::new(storage), keys);
+    let signer = registry.signer(&issuer).await.unwrap();
+    assert!(signer.signs(SigningAlgorithm::EdDSA));
+    assert!(!signer.signs(SigningAlgorithm::Rs256));
+    let refused = registry
+        .create_key_with(&issuer, SigningAlgorithm::Rs256, |_| {
+            sid_core::models::MutationContext::from(AuditEntry::system("test", "key"))
+        })
+        .await
+        .expect_err("no RSA key without the host's generation");
+    assert!(matches!(refused, SidError::Validation(_)), "{refused:?}");
+}
+
+/// The host's aws-lc selection gives a new issuer both keys, and its signer
+/// signs both algorithms.
+#[tokio::test]
+async fn a_host_with_rsa_generation_signs_both() {
+    let (storage, org) = installation().await;
+    let keys = key_manager();
+    let issuer = ensure_local_issuer(&storage, keys.as_ref(), &base(), org)
+        .await
+        .unwrap();
+    let signer = IssuerRegistry::new(Arc::new(storage), keys)
+        .signer(&issuer)
+        .await
+        .unwrap();
+    assert!(signer.signs(SigningAlgorithm::EdDSA));
+    assert!(signer.signs(SigningAlgorithm::Rs256));
+}
+
+/// A key manager whose RSA generation fails, around a working one.
+struct FailingRsa(Arc<dyn KeyManager>);
+
+struct Refuses;
+
+impl sid_crypto::rsa_key::RsaKeyGeneration for Refuses {
+    fn generate_rsa_2048(
+        &self,
+    ) -> Result<sid_crypto::rsa_key::GeneratedRsaKey, sid_crypto::CryptoError> {
+        Err(sid_crypto::CryptoError::Entropy)
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyManager for FailingRsa {
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<sid_keys::EncryptedField> {
+        self.0.encrypt(plaintext, context).await
+    }
+    async fn decrypt(
+        &self,
+        field: &sid_keys::EncryptedField,
+        context: &str,
+    ) -> sid_keys::KeyManagerResult<Vec<u8>> {
+        self.0.decrypt(field, context).await
+    }
+    fn current_key_version(&self) -> u32 {
+        self.0.current_key_version()
+    }
+    fn rsa_key_generation(&self) -> Option<&dyn sid_crypto::rsa_key::RsaKeyGeneration> {
+        Some(&Refuses)
+    }
+}
+
+/// A generation the host's operation attempts and fails fails the issuer's
+/// creation: it is that operation's error, never taken for RSA being off,
+/// and nothing is stored. Bug prevented: an entropy failure quietly creating
+/// an issuer without RS256.
+#[tokio::test]
+async fn a_failed_rsa_generation_is_an_error_not_its_absence() {
+    let (storage, org) = installation().await;
+    let keys = FailingRsa(key_manager());
+    ensure_local_issuer(&storage, &keys, &base(), org)
+        .await
+        .expect_err("the failed generation fails the creation");
+    assert!(
+        storage
+            .oidc_issuer_for(IssuerAuthority::Local, org)
+            .await
+            .unwrap()
+            .is_none(),
+        "no issuer stored"
+    );
+}
+
+/// A stored RSA key whose public modulus and exponent match but whose
+/// private part is damaged is refused when its signer is opened: the host's
+/// provider reads the whole key, not only the components DER names. Bug
+/// prevented: an issuer taking a key that cannot sign as its RS256 key.
+#[tokio::test]
+async fn an_rsa_key_with_a_damaged_private_part_is_refused_at_opening() {
+    let (storage, org) = installation().await;
+    let keys = key_manager();
+    let handle = IssuerHandle::generate();
+    let issuer = OidcIssuer {
+        id: sid_core::models::IssuerId::generate(),
+        canonical_url: issuer_url(&base(), &handle).unwrap(),
+        handle,
+        authority: IssuerAuthority::Local,
+        recipient_org: org,
+        created_at: jiff::Timestamp::now(),
+    };
+    let eddsa = new_signing_key(keys.as_ref(), &issuer, 1, SigningAlgorithm::EdDSA, true)
+        .await
+        .unwrap();
+    let generated = sid_crypto::rsa_key::generate_rsa_2048().unwrap();
+    // The last octet belongs to the CRT coefficient: the structure and the
+    // public components stay as they were.
+    let mut damaged = generated.pkcs8_der.to_vec();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x01;
+    assert_eq!(
+        sid_crypto::rsa_key::rsa_public_components(&damaged).unwrap(),
+        (generated.modulus.clone(), generated.exponent.clone())
+    );
+    let public_key = IssuerPublicKey::Rsa {
+        modulus: generated.modulus,
+        exponent: generated.exponent,
+    };
+    let created_at = stored_instant(jiff::Timestamp::now());
+    let rsa = IssuerSigningKey {
+        issuer_id: issuer.id,
+        generation: 2,
+        key_id: key_id(&public_key),
+        public_key,
+        sealed_private_key: crate::sealed_secret::seal(
+            keys.as_ref(),
+            &IssuerSigningKey::sealing_context(issuer.id, 2),
+            &damaged,
+        )
+        .await
+        .unwrap(),
+        created_at,
+        published_at: Some(created_at),
+        activated_at: Some(created_at),
+    };
+    storage
+        .insert_oidc_issuer(
+            &issuer,
+            &[eddsa, rsa],
+            AuditEntry::system("oidc_issuer.created", issuer.id.to_string()).into(),
+        )
+        .await
+        .unwrap();
+    let refused = IssuerRegistry::new(Arc::new(storage), keys)
+        .signer(&issuer)
+        .await
+        .expect_err("a damaged private key is no key of the issuer");
+    assert!(matches!(refused, SidError::Internal(_)), "{refused:?}");
+}
+
 /// The private key is never stored in the clear.
 #[tokio::test]
 async fn the_stored_private_key_is_sealed() {

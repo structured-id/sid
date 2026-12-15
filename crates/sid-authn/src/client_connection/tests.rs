@@ -251,19 +251,25 @@ async fn a_client_that_is_not_web_is_refused() {
     }
 }
 
-/// The BFF verifies RS256 ID tokens only: the account integration registers
-/// its client so, and a client registered for EdDSA gets no connection.
-/// Bug prevented: a BFF connected to a client whose ID tokens it refuses at
-/// every sign-in.
+/// The connection carries exactly the algorithm agreed at the client's
+/// registration: RS256 by default, EdDSA where the host agreed it, so the
+/// BFF verifies each client's ID tokens in its own agreement and no other.
+/// Bug prevented: every BFF bound to one fixed algorithm, refusing a client
+/// that agreed another at every sign-in.
 #[tokio::test]
-async fn a_client_whose_id_tokens_are_not_rs256_is_refused() {
-    let mut r = registration().await;
+async fn the_connection_carries_the_agreed_id_token_algorithm() {
+    use sid_core::models::SigningAlgorithm;
+    let r = registration().await;
     assert_eq!(
-        r.client.id_token_signed_response_alg,
-        ClientConnection::ID_TOKEN_ALGORITHM
+        r.connection().unwrap().id_token_signed_response_alg,
+        SigningAlgorithm::Rs256
     );
-    r.client.id_token_signed_response_alg = sid_core::models::SigningAlgorithm::EdDSA;
-    assert!(refused(r.connection()));
+    let mut r = registration().await;
+    r.client.id_token_signed_response_alg = SigningAlgorithm::EdDSA;
+    assert_eq!(
+        r.connection().unwrap().id_token_signed_response_alg,
+        SigningAlgorithm::EdDSA
+    );
 }
 
 /// A callback a web client could not register (a custom scheme, plain HTTP

@@ -140,6 +140,12 @@ pub trait KeyManager: Send + Sync {
     fn needs_rotation(&self, field: &EncryptedField) -> bool {
         field.key_version < self.current_key_version()
     }
+
+    /// The host's generation of RSA signing keys, from the cryptographic
+    /// operations it selected; `None` when they generate none.
+    fn rsa_key_generation(&self) -> Option<&dyn sid_crypto::rsa_key::RsaKeyGeneration> {
+        None
+    }
 }
 
 /// Key manager for software-held keys.
@@ -231,6 +237,10 @@ impl SoftwareKeyManager {
 
 #[async_trait]
 impl KeyManager for SoftwareKeyManager {
+    fn rsa_key_generation(&self) -> Option<&dyn sid_crypto::rsa_key::RsaKeyGeneration> {
+        self.crypto.rsa_key_generation()
+    }
+
     async fn encrypt(&self, plaintext: &[u8], context: &str) -> KeyManagerResult<EncryptedField> {
         let version = self.current;
         let key = self.get_key(version)?;

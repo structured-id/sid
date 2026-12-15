@@ -2930,6 +2930,8 @@ fn client_settings(kind: ApplicationType) -> ClientRoleSettings {
         backchannel_logout_retries: None,
         // No back-channel logout endpoint.
         backchannel_logout: None,
+        // No ID token algorithm named: the registration default, RS256.
+        id_token_signed_response_alg: 0,
     }
 }
 
@@ -5429,6 +5431,7 @@ async fn test_e2e_admin_project_and_application_flow() {
                     claim_mappings: vec![],
                     backchannel_logout_retries: None,
                     backchannel_logout: None,
+                    id_token_signed_response_alg: 0,
                 }),
                 resource: None,
                 org_id: None,

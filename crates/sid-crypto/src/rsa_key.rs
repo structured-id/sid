@@ -32,6 +32,13 @@ impl core::fmt::Debug for GeneratedRsaKey {
     }
 }
 
+/// A provider's generation of RSA signing keys, which the host selects with
+/// its other operations ([`crate::CryptoPrimitives::rsa_key_generation`]).
+pub trait RsaKeyGeneration: Send + Sync {
+    /// A fresh 2048-bit RSA key (RFC 7518 §3.3 requires at least 2048 bits).
+    fn generate_rsa_2048(&self) -> Result<GeneratedRsaKey, CryptoError>;
+}
+
 /// A fresh 2048-bit RSA key (RFC 7518 §3.3 requires at least 2048 bits).
 #[cfg(feature = "aws-lc")]
 pub fn generate_rsa_2048() -> Result<GeneratedRsaKey, CryptoError> {

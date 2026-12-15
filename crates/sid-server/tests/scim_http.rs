@@ -207,6 +207,7 @@ impl Installation {
             jwt.shared_verifier(),
             revocation.clone(),
             self.issuer.clone(),
+            issuers.clone(),
             None,
         ));
         let provider = OidcProviderServiceImpl::new(auth, project, Arc::new(None::<url::Url>));

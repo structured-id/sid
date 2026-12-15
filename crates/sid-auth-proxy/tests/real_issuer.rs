@@ -133,6 +133,7 @@ fn connection(issuer: &TestIssuer, kid: &str) -> Connection {
         redirect_uri: CALLBACK.into(),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec![kid.to_owned()],
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
     })
     .unwrap()
 }

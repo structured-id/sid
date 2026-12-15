@@ -34,15 +34,13 @@ pub struct ClientConnection {
     /// finds the key that verifies a client assertion by its `kid`, so a
     /// BFF whose key is not among them cannot authenticate as this client.
     pub key_ids: Vec<String>,
+    /// The algorithm agreed at the client's registration for its ID tokens
+    /// (OIDC Registration 1.0 §2 `id_token_signed_response_alg`): the BFF
+    /// refuses an ID token in any other at code redemption.
+    pub id_token_signed_response_alg: SigningAlgorithm,
 }
 
 impl ClientConnection {
-    /// The algorithm a BFF's ID tokens are signed with: the one an ordinary
-    /// registration agrees when it names none (OIDC Registration 1.0 §2). A
-    /// connection exists only for a client registered with it, and the BFF
-    /// refuses an ID token in any other algorithm at code redemption.
-    pub const ID_TOKEN_ALGORITHM: SigningAlgorithm = SigningAlgorithm::Rs256;
-
     /// The connection of `client` under `issuer` for `resource`, which it
     /// reaches through `access`, as stored. It asks for `sign_in`, the
     /// scopes the client signs users in with (`openid` among them), and the
@@ -80,10 +78,6 @@ impl ClientConnection {
         // to it.
         if client.application_type != ApplicationType::Web {
             return unusable("the client is not a web client");
-        }
-        // The BFF verifies only the ID tokens it expects.
-        if client.id_token_signed_response_alg != Self::ID_TOKEN_ALGORITHM {
-            return unusable("the client's ID tokens are not signed with RS256");
         }
         // The BFF's callback needs an ID token, issued only for `openid`
         // (OIDC Core 1.0 §3.1.2.1).
@@ -160,6 +154,7 @@ impl ClientConnection {
             redirect_uri,
             token_endpoint_auth_method: client.token_endpoint_auth_method.to_string(),
             key_ids,
+            id_token_signed_response_alg: client.id_token_signed_response_alg,
         })
     }
 }

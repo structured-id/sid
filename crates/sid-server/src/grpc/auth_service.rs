@@ -1148,6 +1148,8 @@ impl AuthServiceImpl {
             expires_in: Some(expires_in),
             redirect_to: None,
             remaining_codes,
+            // A signed-in session owes no registration.
+            enrollable_factors: vec![],
         }))
     }
 
@@ -2469,6 +2471,8 @@ impl AuthService for AuthServiceImpl {
                 expires_in: Some(expires_in),
                 redirect_to: None,
                 remaining_codes: None,
+                // The verified code completed the sign-in: nothing owed.
+                enrollable_factors: vec![],
             })
     }
 
@@ -2538,6 +2542,7 @@ impl AuthService for AuthServiceImpl {
                 expires_in: Some(expires_in),
                 redirect_to: None,
                 remaining_codes: Some(remaining),
+                enrollable_factors: vec![],
             }),
             None => Ok(Response::new(MfaVerifyResponse {
                 verified: true,
@@ -2545,6 +2550,7 @@ impl AuthService for AuthServiceImpl {
                 expires_in: None,
                 redirect_to: None,
                 remaining_codes: Some(remaining),
+                enrollable_factors: vec![],
             })),
         }
     }

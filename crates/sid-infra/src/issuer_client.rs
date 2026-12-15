@@ -51,8 +51,21 @@ pub fn load_connection(path: &Path, kid: &str) -> Result<Connection, RpClientErr
 /// issuer answers only a proof signed by `kid` that verifies against the
 /// client's registered keys, so that key is the one registered key the
 /// answer names.
-fn answered(answer: AccountConnection, kid: &str) -> ClientConnection {
-    ClientConnection {
+fn answered(answer: AccountConnection, kid: &str) -> Result<ClientConnection, ConnectionError> {
+    use sid_core::models::SigningAlgorithm;
+    use sid_proto::sid::v1::IdTokenSigningAlgorithm as Wire;
+    // A registered client always has its agreement; none named is no
+    // connection this adapter can verify ID tokens under.
+    let id_token_signed_response_alg = match answer.id_token_signed_response_alg() {
+        Wire::Rs256 => SigningAlgorithm::Rs256,
+        Wire::Eddsa => SigningAlgorithm::EdDSA,
+        Wire::Unspecified => {
+            return Err(ConnectionError(
+                "the connection names no ID token algorithm".into(),
+            ));
+        }
+    };
+    Ok(ClientConnection {
         issuer: answer.issuer,
         client_id: answer.client_id,
         resource: answer.resource,
@@ -60,7 +73,8 @@ fn answered(answer: AccountConnection, kid: &str) -> ClientConnection {
         redirect_uri: answer.redirect_uri,
         token_endpoint_auth_method: answer.token_endpoint_auth_method,
         key_ids: vec![kid.to_owned()],
-    }
+        id_token_signed_response_alg,
+    })
 }
 
 /// The adapter as its web client: its key, the issuer's services it calls
@@ -155,7 +169,7 @@ impl<C: IssuerService> RpClient<C> {
                     .get_account_connection(GetAccountConnectionRequest { proof })
                     .await?
                     .into_inner();
-                Ok(Connection::accept(answered(answer, &self.kid))?)
+                Ok(Connection::accept(answered(answer, &self.kid)?)?)
             })
             .await
     }

@@ -9,8 +9,8 @@
 use sid_core::models::{
     Application, ApplicationId, ApplicationType, AuditEntry, ClientKeySet, DpopPolicy,
     EnforcementMode, LoginStrategy, OAuth2Client, OidcIssuer, ProjectId, ProtectedResource,
-    ResourceAccess, ResourceId, ResourceIndicator, ResourceState, SubjectType, SystemIntegration,
-    TokenEndpointAuthMethod,
+    ResourceAccess, ResourceId, ResourceIndicator, ResourceState, SigningAlgorithm, SubjectType,
+    SystemIntegration, TokenEndpointAuthMethod,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::storage::StorageBackend;
@@ -141,6 +141,10 @@ pub struct AccountSettings {
     pages: AccountPages,
     application: url::Url,
     keys: ClientKeySet,
+    /// The algorithm the cabinet client's ID tokens are agreed in when it is
+    /// registered: RS256, the registration default, unless the host agrees
+    /// another ([`Self::with_id_token_algorithm`]).
+    id_token_algorithm: SigningAlgorithm,
 }
 
 impl AccountSettings {
@@ -156,7 +160,17 @@ impl AccountSettings {
             pages,
             application,
             keys,
+            id_token_algorithm: SigningAlgorithm::default(),
         })
+    }
+
+    /// The same settings, the cabinet client agreeing `algorithm` for its ID
+    /// tokens at registration, as a host whose JWT provider signs no RS256
+    /// agrees EdDSA. A client registered before keeps its agreement.
+    #[must_use]
+    pub fn with_id_token_algorithm(mut self, algorithm: SigningAlgorithm) -> Self {
+        self.id_token_algorithm = algorithm;
+        self
     }
 
     /// Settings whose account cabinet client is served apart from the pages
@@ -172,6 +186,7 @@ impl AccountSettings {
             pages: AccountPages::new(account_url)?,
             application: trusted_url("account client URL", application_url)?,
             keys,
+            id_token_algorithm: SigningAlgorithm::default(),
         })
     }
 
@@ -393,9 +408,8 @@ fn new_integration(
         token_endpoint_auth_method: TokenEndpointAuthMethod::PrivateKeyJwt,
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
-        // What the BFF's connection verifies.
-        id_token_signed_response_alg:
-            crate::client_connection::ClientConnection::ID_TOKEN_ALGORITHM,
+        // As the host agrees it; the BFF's connection verifies exactly this.
+        id_token_signed_response_alg: settings.id_token_algorithm,
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: now,

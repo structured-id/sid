@@ -16,6 +16,7 @@ fn bundle() -> ClientConnection {
         redirect_uri: "https://account.sid.example.com/auth/callback".into(),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec!["previous-key".into(), KID.into()],
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
     }
 }
 

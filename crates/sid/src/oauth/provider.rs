@@ -8,7 +8,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sid_authn::resource::{self, Scheme, SenderError};
 use sid_core::Error as SidError;
-use sid_core::models::{IssuerPublicKey, OidcIssuer, SessionId};
+use sid_core::models::{IssuerPublicKey, OidcIssuer, SessionId, SigningAlgorithm};
 use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata, UserInfo};
 
 use super::OAuth;
@@ -38,6 +38,10 @@ pub enum ProviderError {
     /// A dependency the decision needs cannot answer now; the client retries.
     #[error("{what} unavailable: {cause}")]
     Unavailable { what: &'static str, cause: String },
+    /// The issuer signs no RS256 ID token (the host's provider makes or
+    /// signs no RSA key), so it publishes no ordinary OIDC discovery.
+    #[error("the issuer signs no RS256 ID token, which OIDC discovery requires")]
+    NoRs256,
     #[error("store: {0}")]
     Store(#[from] SidError),
 }
@@ -186,11 +190,25 @@ impl OAuth {
             .ok_or_else(|| ProviderError::IssuerNotFound(handle.to_string()))
     }
 
-    /// The discovery metadata of the issuer `handle` names.
+    /// The discovery metadata of the issuer `handle` names, listing the ID
+    /// token algorithms it signs with. An issuer that signs no RS256 ID token
+    /// publishes no ordinary OIDC discovery: OIDC Discovery 1.0 §3 requires
+    /// RS256 among them, and listing it unsigned would promise what issuance
+    /// then refuses.
     pub async fn provider_metadata(&self, handle: &str) -> Result<ProviderMetadata, ProviderError> {
-        Ok(metadata(
-            &self.issuer_by_handle(handle).await?.canonical_url,
-        ))
+        let issuer = self.issuer_by_handle(handle).await?;
+        let signer = self.issuers.signer(&issuer).await?;
+        if !signer.signs(SigningAlgorithm::Rs256) {
+            return Err(ProviderError::NoRs256);
+        }
+        let mut published = metadata(&issuer.canonical_url);
+        published.id_token_signing_alg_values_supported =
+            [SigningAlgorithm::Rs256, SigningAlgorithm::EdDSA]
+                .into_iter()
+                .filter(|algorithm| signer.signs(*algorithm))
+                .map(|algorithm| algorithm.as_str().to_owned())
+                .collect();
+        Ok(published)
     }
 
     /// The public keys of the issuer `handle` names, newest generation

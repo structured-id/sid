@@ -1529,6 +1529,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         tokens.clone(),
         revocation_cache.clone(),
         local_issuer.clone(),
+        issuers.clone(),
         Some(sid::projects::SiteRegistrar {
             identities: identities.clone(),
             keys: key_manager.clone(),

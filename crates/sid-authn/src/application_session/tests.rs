@@ -306,6 +306,7 @@ fn connection() -> Connection {
         redirect_uri: format!("{ORIGIN}/auth/callback"),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec![],
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
     })
     .unwrap()
 }

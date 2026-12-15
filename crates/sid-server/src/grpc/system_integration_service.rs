@@ -117,6 +117,15 @@ impl SystemIntegrationService for SystemIntegrationServiceImpl {
             scopes: connection.scopes,
             redirect_uri: connection.redirect_uri,
             token_endpoint_auth_method: connection.token_endpoint_auth_method,
+            id_token_signed_response_alg: match connection.id_token_signed_response_alg {
+                sid_core::models::SigningAlgorithm::Rs256 => {
+                    sid_proto::sid::v1::IdTokenSigningAlgorithm::Rs256
+                }
+                sid_core::models::SigningAlgorithm::EdDSA => {
+                    sid_proto::sid::v1::IdTokenSigningAlgorithm::Eddsa
+                }
+            }
+            .into(),
         }))
     }
 }

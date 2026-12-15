@@ -188,11 +188,14 @@ async fn ensure_issuer(
         created_at: jiff::Timestamp::now(),
     };
     // The first key of each algorithm signs from the start: EdDSA for the
-    // issuer's own tokens, RS256 for ID tokens of clients that expect it.
-    let first_keys = [
-        new_signing_key(keys, &issuer, 1, SigningAlgorithm::EdDSA, true).await?,
-        new_signing_key(keys, &issuer, 2, SigningAlgorithm::Rs256, true).await?,
-    ];
+    // issuer's own tokens, RS256 for ID tokens of clients that expect it,
+    // when the host's selected operations generate RSA keys. A generation
+    // that fails fails the issuer's creation; it is not taken for its absence.
+    let mut first_keys =
+        vec![new_signing_key(keys, &issuer, 1, SigningAlgorithm::EdDSA, true).await?];
+    if keys.rsa_key_generation().is_some() {
+        first_keys.push(new_signing_key(keys, &issuer, 2, SigningAlgorithm::Rs256, true).await?);
+    }
     // Replicas starting together race here: the first insert is kept and
     // every one of them reads that one back below.
     storage
@@ -535,7 +538,15 @@ async fn new_signing_key(
             )
         }
         SigningAlgorithm::Rs256 => {
-            let generated = sid_crypto::rsa_key::generate_rsa_2048()
+            // The host's selected operations generate it; without them this
+            // installation makes no RSA key, which only this request needs.
+            let generation = keys.rsa_key_generation().ok_or_else(|| {
+                SidError::Validation(
+                    "the host's cryptographic provider generates no RSA signing key".into(),
+                )
+            })?;
+            let generated = generation
+                .generate_rsa_2048()
                 .map_err(|e| SidError::Internal(format!("generating issuer RSA key: {e}")))?;
             (
                 IssuerPublicKey::Rsa {
@@ -615,8 +626,12 @@ struct ActiveKey {
 /// token needs, and publishes the issuer's public keys.
 pub struct IssuerSigner {
     issuer: OidcIssuer,
-    /// The Active key of each algorithm the issuer has one for.
+    /// The Active key of each algorithm the issuer has one for and the host's
+    /// provider signs with.
     active: Vec<ActiveKey>,
+    /// The Active generation of each algorithm it was opened from, signing
+    /// or not, to tell whether it still matches the store.
+    opened_from: Vec<(SigningAlgorithm, u32)>,
     jwks: JwkSet,
 }
 
@@ -637,12 +652,13 @@ impl std::fmt::Debug for IssuerSigner {
 }
 
 /// Open the Active `key` of `issuer` under `keys` for signing, checking the
-/// private key against its stored public key.
+/// private key against its stored public key; `None` for an RSA key the
+/// host's JWT provider signs nothing with.
 async fn open_active(
     keys: &dyn KeyManager,
     issuer: &OidcIssuer,
     key: &IssuerSigningKey,
-) -> SidResult<ActiveKey> {
+) -> SidResult<Option<ActiveKey>> {
     let opened = sealed_secret::open(
         keys,
         &IssuerSigningKey::sealing_context(issuer.id, key.generation),
@@ -688,15 +704,38 @@ async fn open_active(
             // The signer takes the PKCS#1 key inside the stored PKCS#8.
             let pkcs1 =
                 sid_crypto::rsa_key::rsa_pkcs1_der(&opened.secret).map_err(|_| mismatch())?;
-            EncodingKey::from_rsa_der(&pkcs1)
+            let encoding_key = EncodingKey::from_rsa_der(&pkcs1);
+            // The host's JWT provider reads the whole private key as it builds
+            // a signer: a key it refuses is no key of this issuer, and a
+            // provider that signs no RS256 leaves the key unused for signing.
+            let provider = jsonwebtoken::crypto::CryptoProvider::try_get_default()
+                .ok_or_else(|| SidError::Internal("no JWT provider is selected".into()))?;
+            let signer = match (provider.signer_factory)(&Algorithm::RS256, &encoding_key) {
+                Ok(signer) => signer,
+                Err(e) if *e.kind() == jsonwebtoken::errors::ErrorKind::InvalidAlgorithm => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(mismatch()),
+            };
+            // A key can parse and still not sign: a signature it makes must
+            // verify under the stored public key, both by the same provider.
+            const PROBE: &[u8] = b"sid issuer RS256 key check";
+            let signature = jsonwebtoken::signature::Signer::try_sign(signer.as_ref(), PROBE)
+                .map_err(|_| mismatch())?;
+            let public = DecodingKey::from_rsa_raw_components(modulus, exponent);
+            let verifier =
+                (provider.verifier_factory)(&Algorithm::RS256, &public).map_err(|_| mismatch())?;
+            jsonwebtoken::signature::Verifier::verify(verifier.as_ref(), PROBE, &signature)
+                .map_err(|_| mismatch())?;
+            encoding_key
         }
     };
-    Ok(ActiveKey {
+    Ok(Some(ActiveKey {
         algorithm: key.algorithm(),
         generation: key.generation,
         key_id: key.key_id.clone(),
         encoding_key,
-    })
+    }))
 }
 
 impl IssuerSigner {
@@ -730,13 +769,18 @@ impl IssuerSigner {
             )));
         }
         let mut active = Vec::new();
+        let mut opened_from = Vec::new();
         for algorithm in [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256] {
             if let Some(key) = IssuerSigningKey::active(stored, algorithm) {
-                active.push(open_active(keys, &issuer, key).await?);
+                opened_from.push((algorithm, key.generation));
+                if let Some(opened) = open_active(keys, &issuer, key).await? {
+                    active.push(opened);
+                }
             }
         }
         Ok(Self {
             active,
+            opened_from,
             jwks: JwkSet {
                 keys: stored.iter().map(public_jwk).collect(),
             },
@@ -747,14 +791,17 @@ impl IssuerSigner {
     /// The Active generation of each algorithm, to tell whether a cached
     /// signer still matches the store.
     fn active_generations(&self) -> Vec<(SigningAlgorithm, u32)> {
-        self.active
-            .iter()
-            .map(|key| (key.algorithm, key.generation))
-            .collect()
+        self.opened_from.clone()
     }
 
     pub fn issuer(&self) -> &OidcIssuer {
         &self.issuer
+    }
+
+    /// Whether this issuer signs ID tokens with `algorithm`: it holds an
+    /// Active key of it that the host's provider signs with.
+    pub fn signs(&self, algorithm: SigningAlgorithm) -> bool {
+        self.active.iter().any(|key| key.algorithm == algorithm)
     }
 
     /// The issuer's public keys, every generation, for its JWKS endpoint.
