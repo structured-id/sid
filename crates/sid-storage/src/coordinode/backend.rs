@@ -100,10 +100,10 @@ impl IssuerStore for CoordinodeBackend {
     async fn insert_oidc_issuer(
         &self,
         issuer: &OidcIssuer,
-        first_key: &IssuerSigningKey,
+        first_keys: &[IssuerSigningKey],
         ctx: MutationContext,
     ) -> Result<bool> {
-        CoordinodeBackend::insert_oidc_issuer(self, issuer, first_key, ctx).await
+        CoordinodeBackend::insert_oidc_issuer(self, issuer, first_keys, ctx).await
     }
 
     async fn oidc_issuer_signing_keys(&self, issuer: IssuerId) -> Result<Vec<IssuerSigningKey>> {

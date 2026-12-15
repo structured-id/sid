@@ -140,6 +140,39 @@ impl IssuerPublicKey {
             Self::Rsa { .. } => SigningAlgorithm::Rs256,
         }
     }
+
+    /// The key as stores keep it: the Ed25519 key or the RSA modulus, and
+    /// the RSA exponent apart.
+    pub fn stored(&self) -> (&[u8], Option<&[u8]>) {
+        match self {
+            Self::Ed25519(key) => (key, None),
+            Self::Rsa { modulus, exponent } => (modulus, Some(exponent)),
+        }
+    }
+
+    /// The key a store kept as `algorithm`, `key` and `exponent`.
+    pub fn from_stored(
+        algorithm: SigningAlgorithm,
+        key: Vec<u8>,
+        exponent: Option<Vec<u8>>,
+    ) -> crate::Result<Self> {
+        let invalid = |why: &str| crate::Error::Storage(format!("issuer signing key: {why}"));
+        match (algorithm, exponent) {
+            (SigningAlgorithm::EdDSA, None) => key
+                .try_into()
+                .map(Self::Ed25519)
+                .map_err(|_| invalid("an Ed25519 key is not 32 bytes")),
+            (SigningAlgorithm::Rs256, Some(exponent))
+                if !key.is_empty() && !exponent.is_empty() =>
+            {
+                Ok(Self::Rsa {
+                    modulus: key,
+                    exponent,
+                })
+            }
+            _ => Err(invalid("the stored key does not fit its algorithm")),
+        }
+    }
 }
 
 impl fmt::Debug for IssuerPublicKey {

@@ -2165,10 +2165,10 @@ impl IssuerStore for PostgresBackend {
     async fn insert_oidc_issuer(
         &self,
         issuer: &sid_core::models::OidcIssuer,
-        first_key: &sid_core::models::IssuerSigningKey,
+        first_keys: &[sid_core::models::IssuerSigningKey],
         audit: MutationContext,
     ) -> SidResult<bool> {
-        issuer.check_first_key(first_key)?;
+        issuer.check_keys(first_keys)?;
         let mut tx = self
             .pool
             .begin()
@@ -2191,7 +2191,9 @@ impl IssuerStore for PostgresBackend {
         .rows_affected()
             == 1;
         if inserted {
-            insert_signing_key(&mut tx, first_key).await?;
+            for key in first_keys {
+                insert_signing_key(&mut tx, key).await?;
+            }
             Self::audit_in_tx(&mut tx, &format!("oidc_issuer:{}", issuer.id), audit).await?;
         }
         tx.commit()
@@ -2403,15 +2405,17 @@ async fn signing_keys_in<'e, E: sqlx::PgExecutor<'e>>(
         sid_core::models::IssuerId,
         i32,
         String,
+        String,
         Vec<u8>,
+        Option<Vec<u8>>,
         Vec<u8>,
         PgTime,
         Option<PgTime>,
         Option<PgTime>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
-                published_at, activated_at
+        "SELECT issuer_id, generation, key_id, algorithm, public_key, public_exponent,
+                sealed_private_key, created_at, published_at, activated_at
              FROM oidc_issuer_signing_keys WHERE issuer_id = $1 ORDER BY generation",
     )
     .bind(issuer)
@@ -2424,7 +2428,9 @@ async fn signing_keys_in<'e, E: sqlx::PgExecutor<'e>>(
                 issuer_id,
                 generation,
                 key_id,
+                algorithm,
                 public_key,
+                public_exponent,
                 sealed_private_key,
                 created_at,
                 published_at,
@@ -2438,9 +2444,11 @@ async fn signing_keys_in<'e, E: sqlx::PgExecutor<'e>>(
                     generation: u32::try_from(generation)
                         .map_err(|_| stored("negative generation"))?,
                     key_id,
-                    public_key: public_key
-                        .try_into()
-                        .map_err(|_| stored("public key is not 32 bytes"))?,
+                    public_key: sid_core::models::IssuerPublicKey::from_stored(
+                        algorithm.parse().map_err(|e: String| stored(&e))?,
+                        public_key,
+                        public_exponent,
+                    )?,
                     sealed_private_key,
                     created_at: created_at.jiff(),
                     published_at: published_at.map(|at| at.jiff()),
@@ -2456,16 +2464,19 @@ async fn insert_signing_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key: &sid_core::models::IssuerSigningKey,
 ) -> SidResult<()> {
+    let (public_key, public_exponent) = key.public_key.stored();
     sqlx::query(
         "INSERT INTO oidc_issuer_signing_keys
-             (issuer_id, generation, key_id, public_key, sealed_private_key, created_at,
-              published_at, activated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (issuer_id, generation, key_id, algorithm, public_key, public_exponent,
+              sealed_private_key, created_at, published_at, activated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(key.issuer_id)
     .bind(key_generation(key.generation)?)
     .bind(&key.key_id)
-    .bind(key.public_key.as_slice())
+    .bind(key.algorithm().as_str())
+    .bind(public_key)
+    .bind(public_exponent)
     .bind(&key.sealed_private_key)
     .bind(key.created_at.pg())
     .bind(key.published_at.map(|at| at.pg()))

@@ -551,10 +551,11 @@ impl IssuerStore for SqliteBackend {
     async fn insert_oidc_issuer(
         &self,
         issuer: &sid_core::models::OidcIssuer,
-        first_key: &sid_core::models::IssuerSigningKey,
+        first_keys: &[sid_core::models::IssuerSigningKey],
         audit: MutationContext,
     ) -> SidResult<bool> {
-        self.insert_oidc_issuer_impl(issuer, first_key, audit).await
+        self.insert_oidc_issuer_impl(issuer, first_keys, audit)
+            .await
     }
 
     async fn oidc_issuer_signing_keys(

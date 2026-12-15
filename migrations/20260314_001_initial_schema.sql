@@ -1389,14 +1389,16 @@ CREATE TABLE oidc_issuer_signing_keys (
     issuer_id uuid NOT NULL,
     generation integer NOT NULL,
     key_id text NOT NULL,
+    algorithm text NOT NULL,
     public_key bytea NOT NULL,
+    public_exponent bytea,
     sealed_private_key bytea NOT NULL,
     created_at timestamp with time zone NOT NULL,
     published_at timestamp with time zone,
     activated_at timestamp with time zone,
     CONSTRAINT oidc_issuer_signing_keys_generation_check CHECK ((generation >= 1)),
     CONSTRAINT oidc_issuer_signing_keys_first_active_check CHECK (((generation > 1) OR (activated_at IS NOT NULL))),
-    CONSTRAINT oidc_issuer_signing_keys_public_key_check CHECK ((octet_length(public_key) = 32)),
+    CONSTRAINT oidc_issuer_signing_keys_public_key_check CHECK ((((algorithm = 'EdDSA'::text) AND (octet_length(public_key) = 32) AND (public_exponent IS NULL)) OR ((algorithm = 'RS256'::text) AND (octet_length(public_key) >= 256) AND (octet_length(public_exponent) BETWEEN 1 AND 8)))),
     CONSTRAINT oidc_issuer_signing_keys_pkey PRIMARY KEY (issuer_id, generation),
     CONSTRAINT oidc_issuer_signing_keys_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id)
 );
