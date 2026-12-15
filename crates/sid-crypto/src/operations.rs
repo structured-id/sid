@@ -89,6 +89,7 @@ pub trait CryptoPrimitives: Send + Sync {
     /// The selected provider's generation of RSA signing keys, or `None` when
     /// it generates none. A generation that fails is that operation's error,
     /// never its absence.
+    #[cfg(feature = "alloc")]
     fn rsa_key_generation(&self) -> Option<&dyn crate::rsa_key::RsaKeyGeneration> {
         None
     }
