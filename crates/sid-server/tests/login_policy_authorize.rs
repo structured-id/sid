@@ -61,6 +61,7 @@ fn baseline() -> LoginRequirements {
         mfa: sid_core::models::security_policy::MfaEnforcement::Optional,
         passkey_satisfies_mfa: true,
         account_protection: AuthLevel::Basic,
+        passkey_enrollment: false,
     }
 }
 

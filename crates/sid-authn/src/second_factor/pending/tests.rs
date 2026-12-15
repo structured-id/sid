@@ -257,6 +257,14 @@ fn cookie_secret(signed_in: &SignedIn) -> String {
     }
 }
 
+/// The sign-in an `outcome` completed; these accounts owe no passkey.
+fn finished_sign_in(outcome: PendingOutcome) -> SignedIn {
+    match outcome {
+        PendingOutcome::SignedIn(signed_in) => signed_in,
+        PendingOutcome::RegisterPasskey => panic!("no passkey registration is owed"),
+    }
+}
+
 /// A completion ends the pending context once: the session it commits has
 /// the factor's method at standard assurance, and a retry of the same
 /// context after a lost reply, or a concurrent completion that lost, gets
@@ -265,16 +273,18 @@ fn cookie_secret(signed_in: &SignedIn) -> String {
 async fn a_completion_commits_once_and_a_lost_reply_is_answered_again() {
     let h = host().await;
     let (pending, _) = pending(&h).await;
-    let signed_in = complete_second_factor(
-        &h,
-        pending.clone(),
-        "otp",
-        CeremonyClient::Browser,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let signed_in = finished_sign_in(
+        complete_second_factor(
+            &h,
+            pending.clone(),
+            "otp",
+            CeremonyClient::Browser,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
     let session = h
         .store
         .get_session(signed_in.session_id)
@@ -297,9 +307,11 @@ async fn a_completion_commits_once_and_a_lost_reply_is_answered_again() {
     assert_eq!(again.session_id, signed_in.session_id);
     assert_eq!(cookie_secret(&again), cookie_secret(&signed_in));
 
-    let lost = complete_second_factor(&h, pending, "otp", CeremonyClient::Browser, None, None)
-        .await
-        .unwrap();
+    let lost = finished_sign_in(
+        complete_second_factor(&h, pending, "otp", CeremonyClient::Browser, None, None)
+            .await
+            .unwrap(),
+    );
     assert_eq!(lost.session_id, signed_in.session_id);
 }
 
@@ -435,16 +447,18 @@ async fn a_policy_written_before_the_commit_decides_the_completion_again() {
     h.write_policy().await;
     let (pending, _) = pending(&h).await;
     *h.policy_writes.lock().unwrap() = 1;
-    let signed_in = complete_second_factor(
-        &h,
-        pending.clone(),
-        "otp",
-        CeremonyClient::Browser,
-        None,
-        None,
-    )
-    .await
-    .expect("the completion is decided again under the policy written");
+    let signed_in = finished_sign_in(
+        complete_second_factor(
+            &h,
+            pending.clone(),
+            "otp",
+            CeremonyClient::Browser,
+            None,
+            None,
+        )
+        .await
+        .expect("the completion is decided again under the policy written"),
+    );
     assert!(
         h.store
             .get_session(signed_in.session_id)

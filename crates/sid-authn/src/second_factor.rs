@@ -660,9 +660,9 @@ pub async fn offered_factors<O: Copy + Send + Sync>(
     now: jiff::Timestamp,
 ) -> Result<Vec<StepUpMethod>, FactorError> {
     let mut factors = Vec::new();
-    // An authentication that meets the requirements needs no further
-    // factor: only an owed enrollment is left, the one next step.
-    if requirements.authentication_met(first, now) {
+    // An authentication that meets the requirements of an account owing a
+    // passkey needs no further factor: the registration is the one next step.
+    if requirements.passkey_enrollment && requirements.authentication_met(first, now) {
         return Ok(factors);
     }
     if requirements.met_with(first, AuthLevel::Standard, TOTP_AMR, now)
@@ -704,12 +704,8 @@ pub async fn enrollable_factors<O: Clone + Send + Sync>(
     passkey_satisfies_mfa: bool,
     now: jiff::Timestamp,
 ) -> Result<Vec<StepUpMethod>, FactorError> {
-    if requirements.authentication_met(first, now) {
-        return Ok(if requirements.passkey_enrollment {
-            vec![StepUpMethod::Webauthn]
-        } else {
-            Vec::new()
-        });
+    if requirements.passkey_enrollment && requirements.authentication_met(first, now) {
+        return Ok(vec![StepUpMethod::Webauthn]);
     }
     if !requirements.met_with(first, AuthLevel::Standard, TOTP_AMR, now) {
         return Ok(Vec::new());

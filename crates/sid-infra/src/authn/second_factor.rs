@@ -48,6 +48,11 @@ pub fn step_up_required(unmet: &Unmet) -> ApiError {
             "authenticate again, no longer ago than this many seconds",
         );
     }
+    // The account holds no passkey and the policy requires one before a
+    // full session: register it within this sign-in.
+    if unmet.passkey_enrollment {
+        err = err.with_precondition("MFA_ENROLLMENT", "WEBAUTHN", "register a passkey first");
+    }
     err
 }
 

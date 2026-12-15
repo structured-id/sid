@@ -644,6 +644,21 @@ impl SignIn {
         let now = Timestamp::now();
         let first = sid_authn::login_policy::local_authentication(profile_id, assurance, amr, now);
         let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
+        // An anomaly asks a second factor whatever the requirements: that
+        // factor comes first, and an owed passkey registration after it.
+        let factor_first;
+        let requirements = if matches!(
+            owed,
+            SignInError::Rules(SignInRefusal::StepUpAfterAnomaly(_))
+        ) && requirements.passkey_enrollment
+        {
+            let mut without = requirements.clone();
+            without.passkey_enrollment = false;
+            factor_first = without;
+            &factor_first
+        } else {
+            requirements
+        };
         let factors = sid_authn::second_factor::offered_factors(
             credentials,
             profile_id,
