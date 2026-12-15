@@ -1,11 +1,18 @@
 use super::*;
+use sid_core::models::security_policy::PasskeyPromptShowAfter;
 
 fn default_config() -> PasskeyPromptConfig {
     PasskeyPromptConfig {
         mode: PasskeyPromptMode::Encouraged,
         skip_limit: 5,
         skip_cooldown_days: 14,
+        show_after: PasskeyPromptShowAfter::Password,
     }
+}
+
+/// The `amr` of a password sign-in.
+fn password() -> Vec<String> {
+    vec!["pwd".into()]
 }
 
 // ── decide() tests ──────────────────────────────────────────
@@ -13,33 +20,86 @@ fn default_config() -> PasskeyPromptConfig {
 #[test]
 fn test_decide_no_passkey_first_time_returns_banner() {
     let config = default_config();
-    assert_eq!(decide(&config, None, false), PromptDecision::Banner);
+    assert_eq!(
+        decide(&config, None, false, &password()),
+        PromptDecision::Banner
+    );
 }
 
 #[test]
 fn test_decide_has_passkey_returns_none() {
     let config = default_config();
-    assert_eq!(decide(&config, None, true), PromptDecision::None);
+    assert_eq!(
+        decide(&config, None, true, &password()),
+        PromptDecision::None
+    );
 }
 
 #[test]
 fn test_decide_mode_none_returns_none() {
     let config = PasskeyPromptConfig {
         mode: PasskeyPromptMode::None,
-        skip_limit: 5,
-        skip_cooldown_days: 14,
+        ..default_config()
     };
-    assert_eq!(decide(&config, None, false), PromptDecision::None);
+    assert_eq!(
+        decide(&config, None, false, &password()),
+        PromptDecision::None
+    );
 }
 
 #[test]
 fn test_decide_mode_required_first_time_returns_banner() {
     let config = PasskeyPromptConfig {
         mode: PasskeyPromptMode::Required,
-        skip_limit: 5,
-        skip_cooldown_days: 14,
+        ..default_config()
     };
-    assert_eq!(decide(&config, None, false), PromptDecision::Banner);
+    assert_eq!(
+        decide(&config, None, false, &password()),
+        PromptDecision::Banner
+    );
+}
+
+/// What is tested: the prompt is shown only after the sign-in the policy
+/// names. Under the CE `show_after: password` a session signed in with an
+/// email code or a passkey of another account gets none; with `otp` an email
+/// code session gets it and a password one does not; with `any` both do.
+/// Bug prevented: the prompt appearing after every sign-in whatever
+/// `show_after` says.
+#[test]
+fn test_decide_shows_only_after_the_named_sign_in() {
+    let email_code = vec!["otp".to_string()];
+    let config = default_config();
+    assert_eq!(
+        decide(&config, None, false, &password()),
+        PromptDecision::Banner
+    );
+    assert_eq!(
+        decide(&config, None, false, &email_code),
+        PromptDecision::None
+    );
+    assert_eq!(decide(&config, None, false, &[]), PromptDecision::None);
+
+    let otp = PasskeyPromptConfig {
+        show_after: PasskeyPromptShowAfter::Otp,
+        ..default_config()
+    };
+    assert_eq!(
+        decide(&otp, None, false, &email_code),
+        PromptDecision::Banner
+    );
+    assert_eq!(decide(&otp, None, false, &password()), PromptDecision::None);
+
+    let any = PasskeyPromptConfig {
+        show_after: PasskeyPromptShowAfter::Any,
+        ..default_config()
+    };
+    for amr in [password(), email_code, Vec::new()] {
+        assert_eq!(
+            decide(&any, None, false, &amr),
+            PromptDecision::Banner,
+            "{amr:?}"
+        );
+    }
 }
 
 #[test]
@@ -52,7 +112,7 @@ fn test_decide_skips_0_to_2_returns_banner() {
             last_skipped_at: Some(Timestamp::now()),
         };
         assert_eq!(
-            decide(&config, Some(&state), false),
+            decide(&config, Some(&state), false, &password()),
             PromptDecision::Banner,
             "skip_count={} should return Banner",
             count
@@ -70,7 +130,7 @@ fn test_decide_skips_3_plus_returns_modal() {
             last_skipped_at: Some(Timestamp::now()),
         };
         assert_eq!(
-            decide(&config, Some(&state), false),
+            decide(&config, Some(&state), false, &password()),
             PromptDecision::Modal,
             "skip_count={} should return Modal",
             count
@@ -86,7 +146,10 @@ fn test_decide_skip_limit_exhausted_returns_none() {
         first_skipped_at: Some(Timestamp::now()),
         last_skipped_at: Some(Timestamp::now()),
     };
-    assert_eq!(decide(&config, Some(&state), false), PromptDecision::None);
+    assert_eq!(
+        decide(&config, Some(&state), false, &password()),
+        PromptDecision::None
+    );
 }
 
 #[test]
@@ -98,7 +161,10 @@ fn test_decide_cooldown_reset_returns_banner() {
         last_skipped_at: Some(Timestamp::now() - days(15)),
     };
     // Last skip was 15 days ago, cooldown is 14 → reset → banner.
-    assert_eq!(decide(&config, Some(&state), false), PromptDecision::Banner);
+    assert_eq!(
+        decide(&config, Some(&state), false, &password()),
+        PromptDecision::Banner
+    );
 }
 
 #[test]
@@ -110,7 +176,10 @@ fn test_decide_within_cooldown_keeps_escalation() {
         last_skipped_at: Some(Timestamp::now() - days(5)),
     };
     // Last skip was 5 days ago, cooldown is 14 → still active → modal.
-    assert_eq!(decide(&config, Some(&state), false), PromptDecision::Modal);
+    assert_eq!(
+        decide(&config, Some(&state), false, &password()),
+        PromptDecision::Modal
+    );
 }
 
 // ── record_dismissal() tests ────────────────────────────────
@@ -161,10 +230,16 @@ fn test_a_dismissal_after_the_cooldown_starts_counting_again() {
         first_skipped_at: Some(last),
         last_skipped_at: Some(last),
     };
-    assert_eq!(decide(&config, Some(&state), false), PromptDecision::Banner);
+    assert_eq!(
+        decide(&config, Some(&state), false, &password()),
+        PromptDecision::Banner
+    );
     let after = record_dismissal(Some(state), config.skip_cooldown_days);
     assert_eq!(after.skip_count, 1);
-    assert_eq!(decide(&config, Some(&after), false), PromptDecision::Banner);
+    assert_eq!(
+        decide(&config, Some(&after), false, &password()),
+        PromptDecision::Banner
+    );
 }
 
 // ── Serde tests ─────────────────────────────────────────────

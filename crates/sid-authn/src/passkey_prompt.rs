@@ -64,11 +64,13 @@ impl PromptDecision {
     }
 }
 
-/// Decide what prompt to show based on policy, state, and credentials.
+/// Decide what prompt to show based on policy, state, credentials and the
+/// `amr` the current session's sign-in recorded.
 pub fn decide(
     config: &PasskeyPromptConfig,
     state: Option<&PasskeyPromptState>,
     has_passkey: bool,
+    signed_in_with: &[String],
 ) -> PromptDecision {
     // Already has passkey — no prompt needed.
     if has_passkey {
@@ -77,6 +79,11 @@ pub fn decide(
 
     // Mode = none — voluntary only.
     if config.mode == PasskeyPromptMode::None {
+        return PromptDecision::None;
+    }
+
+    // Shown only after the sign-in the policy names (`show_after`).
+    if !config.show_after.admits(signed_in_with) {
         return PromptDecision::None;
     }
 

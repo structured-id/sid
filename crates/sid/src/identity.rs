@@ -547,11 +547,27 @@ impl Identity {
             }))
     }
 
-    /// The prompt as `stored_state` leaves it for `profile_id`.
+    /// The `amr` the caller's session recorded at sign-in: what `show_after`
+    /// is weighed against. A token of no stored session signed in with none.
+    async fn signed_in_with(&self, caller: &Caller) -> Result<Vec<String>, IdentityError> {
+        let Ok(id) = SessionId::parse(&caller.session_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .storage
+            .get_session(id)
+            .await?
+            .map(|session| session.amr)
+            .unwrap_or_default())
+    }
+
+    /// The prompt as `stored_state` leaves it for `profile_id`, signed in
+    /// with `signed_in_with`.
     async fn passkey_prompt_state(
         &self,
         profile_id: ProfileId,
         stored_state: Option<passkey_prompt::PasskeyPromptState>,
+        signed_in_with: &[String],
     ) -> Result<sid_proto::sid::v1::PasskeyPromptState, IdentityError> {
         use sid_core::models::security_policy::PasskeyPromptMode as Mode;
         let policy = SecurityPolicy::ce_default();
@@ -564,7 +580,8 @@ impl Identity {
             .get_credentials_by_profile(profile_id, Some(CoreCredType::WebAuthn))
             .await?
             .is_empty();
-        let decision = passkey_prompt::decide(config, stored_state.as_ref(), has_passkey);
+        let decision =
+            passkey_prompt::decide(config, stored_state.as_ref(), has_passkey, signed_in_with);
         let mode = match config.mode {
             Mode::Encouraged => sid_proto::sid::v1::PasskeyPromptMode::Encouraged,
             Mode::Required => sid_proto::sid::v1::PasskeyPromptMode::Required,
@@ -1355,8 +1372,12 @@ impl Identity {
         caller: &Caller,
     ) -> Result<GetPasskeyPromptStateResponse, IdentityError> {
         let stored = self.stored_passkey_prompt(caller.profile_id).await?;
+        let signed_in_with = self.signed_in_with(caller).await?;
         Ok(GetPasskeyPromptStateResponse {
-            state: Some(self.passkey_prompt_state(caller.profile_id, stored).await?),
+            state: Some(
+                self.passkey_prompt_state(caller.profile_id, stored, &signed_in_with)
+                    .await?,
+            ),
         })
     }
 
@@ -1368,6 +1389,7 @@ impl Identity {
     ) -> Result<RecordPasskeyPromptDismissalResponse, IdentityError> {
         let profile_id = caller.profile_id;
         let policy = SecurityPolicy::ce_default();
+        let signed_in_with = self.signed_in_with(caller).await?;
         // One dismissal per operation key: a retry answers with the prompt as
         // the first commit left it and counts no second skip.
         let command = KeyedCommand::by_profile::<keyed::RecordPasskeyPromptDismissal>(
@@ -1386,7 +1408,10 @@ impl Identity {
                         .map_err(|e| internal("serialize passkey prompt state", e))?,
                 );
                 let response = RecordPasskeyPromptDismissalResponse {
-                    state: Some(self.passkey_prompt_state(profile_id, Some(updated)).await?),
+                    state: Some(
+                        self.passkey_prompt_state(profile_id, Some(updated), &signed_in_with)
+                            .await?,
+                    ),
                 };
                 let ctx = MutationContext::from(AuditEntry::user(
                     profile_id.to_string(),
