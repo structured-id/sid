@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A sign-in under a policy requiring the account to hold a passkey before a
+//! full session: an account without one registers it within the pending
+//! sign-in, after the factors the requirements ask, and that registration
+//! completes the sign-in once. The registration is never a level of its own.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use common::TestServices;
+use common::mock_storage::MockStorage;
+use common::opaque_client::{bearer, register, start_login};
+use sid_authn::login_policy::{LoginPolicySource, LoginPolicyUnavailable, LoginRequirements};
+use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+use sid_core::models::security_policy::EnforcementMode;
+use sid_core::models::session::AuthLevel;
+use sid_core::models::{AuditEntry, Credential, CredentialData, CredentialType, ProfileId};
+use sid_infra::authn::access::PendingSignInStep;
+use sid_proto::sid::v1::auth_service_server::AuthService;
+use sid_proto::sid::v1::*;
+use tonic::{Code, Request, Response, Status};
+use tonic_types::StatusExt;
+
+const PRINCIPAL: &str = "required-passkey@sid.example.com";
+const PASSWORD: &[u8] = b"required-passkey-password-2026";
+const ORIGIN: &str = "https://sid.example.com";
+const RP: &str = "sid.example.com";
+
+/// The host policy, changed by the test.
+struct HostPolicy(Mutex<LoginRequirements>);
+
+#[async_trait]
+impl LoginPolicySource for HostPolicy {
+    async fn requirements(
+        &self,
+        _client_id: Option<&str>,
+    ) -> Result<LoginRequirements, LoginPolicyUnavailable> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// Requirements of a basic level with `amr`, owing a passkey when `passkey`.
+fn requiring(amr: &[&str], passkey: bool) -> LoginRequirements {
+    LoginRequirements {
+        min_acr: AuthLevel::Basic,
+        required_amr: amr
+            .iter()
+            .map(|m| (*m).to_string())
+            .collect::<BTreeSet<_>>(),
+        max_authentication_age: None,
+        enforcement: EnforcementMode::Hard,
+        new_device: sid_authn::anomaly::RuleReaction::StepUp,
+        fence: None,
+        mfa: sid_core::models::security_policy::MfaEnforcement::Optional,
+        passkey_satisfies_mfa: true,
+        account_protection: AuthLevel::Basic,
+        passkey_enrollment: passkey,
+    }
+}
+
+/// Services with one registered account under `requirements`; with `totp`,
+/// the account has an enrolled authenticator of that seed.
+async fn services(
+    requirements: LoginRequirements,
+    totp: Option<&[u8]>,
+) -> (TestServices, Arc<HostPolicy>, ProfileId) {
+    let policy = Arc::new(HostPolicy(Mutex::new(requiring(&[], false))));
+    let svc = TestServices::with_login_policy(MockStorage::new(), policy.clone());
+    register(&svc, &svc, PRINCIPAL, PASSWORD).await;
+    let profile = svc
+        .storage
+        .get_profile_by_email(PRINCIPAL)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    if let Some(seed) = totp {
+        let credential = Credential::new(
+            profile,
+            CredentialType::Totp,
+            CredentialData::new(common::sealed_totp_seed(profile, seed).await),
+            None,
+        );
+        svc.storage
+            .create_credential(&credential, AuditEntry::system("test", "totp").into())
+            .await
+            .unwrap();
+    }
+    *policy.0.lock().unwrap() = requirements;
+    (svc, policy, profile)
+}
+
+/// A native password sign-in.
+async fn sign_in(svc: &TestServices) -> Result<Response<OpaqueLoginFinishResponse>, Status> {
+    let finish = start_login(svc, PRINCIPAL, PASSWORD).await;
+    svc.auth.opaque_login_finish(Request::new(finish)).await
+}
+
+/// `message` presenting the pending context `token`, as a step of that
+/// pending sign-in the access guard did not authenticate.
+fn pending_step<T>(token: &str, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request.extensions_mut().insert(PendingSignInStep);
+    request
+}
+
+/// Register a passkey on `key` within the pending sign-in `token`.
+async fn register_within(
+    svc: &TestServices,
+    token: &str,
+    key: &mut SoftAuthenticator,
+) -> Result<Response<WebAuthnRegistrationFinishResponse>, Status> {
+    let start = svc
+        .auth
+        .web_authn_registration_start(pending_step(token, Default::default()))
+        .await?
+        .into_inner();
+    svc.auth
+        .web_authn_registration_finish(pending_step(
+            token,
+            WebAuthnRegistrationFinishRequest {
+                credential: key.register(&start.options),
+                ..Default::default()
+            },
+        ))
+        .await
+}
+
+/// The account's active passkeys.
+async fn passkeys(svc: &TestServices, profile: ProfileId) -> usize {
+    svc.storage
+        .get_credentials_by_profile(profile, Some(CredentialType::WebAuthn))
+        .await
+        .unwrap()
+        .iter()
+        .filter(|c| c.status.is_active())
+        .count()
+}
+
+/// A policy asking a second factor too: the factor comes first and answers
+/// with the registration as the next step, its proof kept; the registration
+/// then completes the sign-in at the factor's level, without the factor
+/// given again.
+#[tokio::test]
+async fn the_required_factor_comes_first_and_the_registration_completes() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    assert_eq!(
+        first.into_inner().second_factors,
+        [StepUpMethod::Totp as i32]
+    );
+
+    // The registration is not owed yet: the factor is.
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let early = svc
+        .auth
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(early.code(), Code::FailedPrecondition);
+
+    let mut verify = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_current_totp(&seed),
+    });
+    verify.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {pending_token}").parse().unwrap(),
+    );
+    let verified = svc
+        .auth
+        .verify_totp(verify)
+        .await
+        .expect("the code is verified")
+        .into_inner();
+    assert!(verified.verified);
+    assert!(
+        verified.session_id.is_none(),
+        "no session before the passkey"
+    );
+    assert_eq!(verified.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+
+    let completed = register_within(&svc, &pending_token, &mut key)
+        .await
+        .expect("the registration completes the sign-in")
+        .into_inner();
+    let session_id = sid_ids_proto::required(completed.session_id.as_ref()).unwrap();
+    let session = svc.storage.get_session(session_id).await.unwrap().unwrap();
+    // The registration adds no method and no level of its own.
+    assert_eq!(session.amr, vec!["pwd".to_string(), "otp".to_string()]);
+    assert_eq!(session.assurance_level, AuthLevel::Standard);
+    assert!(completed.expires_in.is_some());
+    assert_eq!(passkeys(&svc, profile).await, 1);
+    assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+
+    // The same Finish again, its answer lost: the same session, and no
+    // second passkey.
+    let again = svc
+        .auth
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: Vec::new(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("the completed sign-in is delivered again")
+        .into_inner();
+    assert_eq!(
+        sid_ids_proto::required(again.session_id.as_ref()).unwrap(),
+        session_id
+    );
+    assert!(again.credential_id.is_none());
+    assert_eq!(passkeys(&svc, profile).await, 1);
+}
+
+/// A pending sign-in owing no passkey registers none through it: the step is
+/// refused, and nothing is stored.
+#[tokio::test]
+async fn a_sign_in_owing_no_passkey_registers_none_within_it() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&["otp"], false), Some(&seed)).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+
+    let refused = svc
+        .auth
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(
+        refused.get_details_error_info().map(|i| i.reason),
+        Some("INVALID_STATE".to_string())
+    );
+    assert_eq!(passkeys(&svc, profile).await, 0);
+}
