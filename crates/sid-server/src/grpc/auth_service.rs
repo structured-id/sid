@@ -57,7 +57,21 @@ use refusal::{
     mfa_not_enrolled, recovery_codes_issued, registration_restricted, session_ended,
     session_provisional, step_up_required, totp_already_enrolled,
 };
-use sid::second_factor::{Enroller, FactorCaller};
+use sid::second_factor::{Enroller, FactorCaller, PendingOutcome};
+
+/// The answer to a verified factor whose sign-in still owes a passkey
+/// registration: verified, no session yet, and the registration as the one
+/// next step under the same pending sign-in.
+fn register_passkey_next(remaining_codes: Option<i32>) -> MfaVerifyResponse {
+    MfaVerifyResponse {
+        verified: true,
+        session_id: None,
+        expires_in: None,
+        redirect_to: None,
+        remaining_codes,
+        enrollable_factors: vec![StepUpMethod::Webauthn as i32],
+    }
+}
 use sid_authn::second_factor::pending::CompletedContext;
 
 /// What a second-factor verification presents: who verifies the factor,
@@ -1149,7 +1163,7 @@ impl AuthServiceImpl {
             redirect_to: None,
             remaining_codes,
             // A signed-in session owes no registration.
-            enrollable_factors: vec![],
+            enrollable_factors: Vec::new(),
         }))
     }
 
@@ -2453,8 +2467,10 @@ impl AuthService for AuthServiceImpl {
         let client_ip = self.client_ip(&request)?;
 
         // A completed sign-in and a step-up both answer with the session's
-        // new credential.
-        self.second_factors
+        // new credential; a sign-in that still owes a passkey registration
+        // names it as the next step and delivers nothing yet.
+        match self
+            .second_factors
             .verify_totp(
                 &self.sign_ins,
                 self.oauth.login_policy(),
@@ -2465,15 +2481,19 @@ impl AuthService for AuthServiceImpl {
             )
             .await
             .map_err(second_factor_refusal)?
-            .respond(|session_id, expires_in| MfaVerifyResponse {
-                verified: true,
-                session_id: Some(session_id.into()),
-                expires_in: Some(expires_in),
-                redirect_to: None,
-                remaining_codes: None,
-                // The verified code completed the sign-in: nothing owed.
-                enrollable_factors: vec![],
-            })
+        {
+            PendingOutcome::SignedIn(signed_in) => {
+                signed_in.respond(|session_id, expires_in| MfaVerifyResponse {
+                    verified: true,
+                    session_id: Some(session_id.into()),
+                    expires_in: Some(expires_in),
+                    redirect_to: None,
+                    remaining_codes: None,
+                    enrollable_factors: Vec::new(),
+                })
+            }
+            PendingOutcome::RegisterPasskey => Ok(Response::new(register_passkey_next(None))),
+        }
     }
 
     // ── MFA: SMS ──
@@ -2535,6 +2555,9 @@ impl AuthService for AuthServiceImpl {
             .await
             .map_err(second_factor_refusal)?;
         let remaining = spent.remaining;
+        if spent.register_passkey {
+            return Ok(Response::new(register_passkey_next(Some(remaining))));
+        }
         match spent.signed_in {
             Some(signed_in) => signed_in.respond(|session_id, expires_in| MfaVerifyResponse {
                 verified: true,
@@ -2542,7 +2565,7 @@ impl AuthService for AuthServiceImpl {
                 expires_in: Some(expires_in),
                 redirect_to: None,
                 remaining_codes: Some(remaining),
-                enrollable_factors: vec![],
+                enrollable_factors: Vec::new(),
             }),
             None => Ok(Response::new(MfaVerifyResponse {
                 verified: true,
@@ -2550,7 +2573,7 @@ impl AuthService for AuthServiceImpl {
                 expires_in: None,
                 redirect_to: None,
                 remaining_codes: Some(remaining),
-                enrollable_factors: vec![],
+                enrollable_factors: Vec::new(),
             })),
         }
     }

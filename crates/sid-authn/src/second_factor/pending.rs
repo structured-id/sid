@@ -499,8 +499,12 @@ pub async fn second_factor_requirements<H: PendingSignInHost>(
 ) -> Result<LoginRequirements, H::Error> {
     let now = Timestamp::now();
     let requirements = host.requirements(pending.profile_id).await?;
-    if !factor.meets(&requirements, pending, now) {
-        let completed = factor.completes(pending);
+    let completed = factor.completes(pending);
+    // A factor that leaves only an owed passkey registration is accepted:
+    // it is kept and the registration follows it.
+    if !factor.meets(&requirements, pending, now)
+        && !only_registration_left(&requirements, &completed, now)
+    {
         return Err(PendingError::StepUp(requirements.unmet(&completed, now)).into());
     }
     Ok(requirements)

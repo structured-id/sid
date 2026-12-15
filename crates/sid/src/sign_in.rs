@@ -1273,7 +1273,7 @@ impl SignIn {
         client: CeremonyClient,
         native_key: Option<&str>,
         spend: Option<FactorSpend>,
-    ) -> Result<SignedIn, SignInError> {
+    ) -> Result<sid_authn::second_factor::pending::PendingOutcome, SignInError> {
         sid_authn::second_factor::pending::complete_second_factor(
             &self.pending_host(login_policy),
             pending,

@@ -12,6 +12,7 @@ use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::{LoginPolicySource, Unmet};
 use sid_authn::operation::{CommandError, Effect, OperationError};
 use sid_authn::second_factor::pending::CompletedContext;
+pub use sid_authn::second_factor::pending::PendingOutcome;
 use sid_authn::second_factor::{
     FactorCeremonies, FactorError, FactorSpend, RECOVERY_CODE_AMR, TOTP_AMR,
 };
@@ -369,11 +370,14 @@ async fn live_caller(
 }
 
 /// A spent recovery code: the session it authenticated, the codes left
-/// and, for a completed sign-in, its delivery.
+/// and, for a completed sign-in, its delivery. A pending sign-in that still
+/// owes a passkey registration after it has neither: `register_passkey`
+/// names that next step, and `session_id` is the pending context.
 pub struct RecoveryCodeSpent {
     pub session_id: SessionId,
     pub remaining: i32,
     pub signed_in: Option<SignedIn>,
+    pub register_passkey: bool,
 }
 
 /// How long a started step-up may be finished.
@@ -657,13 +661,17 @@ impl SecondFactors {
         client_ip: Option<std::net::IpAddr>,
         native_key: Option<&str>,
         code: &str,
-    ) -> Result<SignedIn, SecondFactorError> {
+    ) -> Result<PendingOutcome, SecondFactorError> {
         require_totp_code_format(code)?;
         // A context whose completion committed receives that sign-in again,
         // and the code is not judged a second time.
         let caller = match live_caller(sign_in, caller, native_key).await? {
             Ok(live) => live,
-            Err(completed) => return redelivered(sign_in, login_policy, &completed).await,
+            Err(completed) => {
+                return redelivered(sign_in, login_policy, &completed)
+                    .await
+                    .map(PendingOutcome::SignedIn);
+            }
         };
         // Verifying the code spends its TOTP step: a delivery this host cannot
         // make (a bearer step-up or a native completion without a token
@@ -694,7 +702,7 @@ impl SecondFactors {
 
         let session_id = match caller {
             LiveCaller::Pending(pending, client) => {
-                let signed_in = sign_in
+                let outcome = sign_in
                     .complete_second_factor(
                         login_policy,
                         pending,
@@ -704,8 +712,8 @@ impl SecondFactors {
                         None,
                     )
                     .await?;
-                info!("TOTP completed the sign-in of profile {}", profile_id);
-                return Ok(signed_in);
+                info!("TOTP verified in the sign-in of profile {}", profile_id);
+                return Ok(outcome);
             }
             LiveCaller::StepUp(session) => session.id,
         };
@@ -750,11 +758,11 @@ impl SecondFactors {
         info!("TOTP step-up verified for profile {}", profile_id);
         // The caller presented the session's token, so the elevated one goes
         // back the same way, whoever it is (a native client or a BFF).
-        Ok(SignedIn {
+        Ok(PendingOutcome::SignedIn(SignedIn {
             session_id,
             expires_in: jwt.issuance().access_token_ttl_secs(),
             delivery: Delivery::bearer(access_token.into()),
-        })
+        }))
     }
 
     /// Issue `caller` a new set of recovery codes in place of the old one.
@@ -820,6 +828,7 @@ impl SecondFactors {
                     session_id: signed_in.session_id,
                     remaining: self.codes_left(sign_in, &signed_in).await?,
                     signed_in: Some(signed_in),
+                    register_passkey: false,
                 });
             }
         };
@@ -848,6 +857,7 @@ impl SecondFactors {
                     session_id: session.id,
                     remaining,
                     signed_in: None,
+                    register_passkey: false,
                 });
             }
         };
@@ -869,9 +879,27 @@ impl SecondFactors {
             }
             Err(e) => return Err(e),
         };
-        let signed_in = sign_in
+        let pending_id = pending.id;
+        let signed_in = match sign_in
             .complete_second_factor(login_policy, pending, amr, client, native_key, Some(spend))
-            .await?;
+            .await?
+        {
+            PendingOutcome::SignedIn(signed_in) => signed_in,
+            // The code is spent and kept with the context; the passkey
+            // registration it still owes is the next step.
+            PendingOutcome::RegisterPasskey => {
+                info!(
+                    "A recovery code was verified in the sign-in of profile {} ({} remaining); a passkey registration is owed",
+                    profile_id, remaining
+                );
+                return Ok(RecoveryCodeSpent {
+                    session_id: pending_id,
+                    remaining,
+                    signed_in: None,
+                    register_passkey: true,
+                });
+            }
+        };
         // A concurrent completion that committed first answers instead of
         // this one, and this code stays unspent: the count is the store's.
         let remaining = match self.codes_left(sign_in, &signed_in).await {
@@ -886,6 +914,7 @@ impl SecondFactors {
             session_id: signed_in.session_id,
             remaining,
             signed_in: Some(signed_in),
+            register_passkey: false,
         })
     }
 
@@ -1126,7 +1155,7 @@ impl SecondFactors {
             methods: amr_methods,
             level,
         };
-        let signed_in = sign_in
+        let signed_in = match sign_in
             .complete_second_factor(
                 login_policy,
                 pending,
@@ -1135,7 +1164,18 @@ impl SecondFactors {
                 None,
                 spend,
             )
-            .await?;
+            .await?
+        {
+            PendingOutcome::SignedIn(signed_in) => signed_in,
+            // The proof is kept with the context; the registration it still
+            // owes is named, never skipped.
+            PendingOutcome::RegisterPasskey => {
+                return Err(SecondFactorError::StepUpRequired(Unmet {
+                    passkey_enrollment: true,
+                    ..Unmet::default()
+                }));
+            }
+        };
         self.step_up_completed(sign_in, signed_in).await
     }
 
