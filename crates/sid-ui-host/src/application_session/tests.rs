@@ -143,7 +143,9 @@ fn connection() -> Connection {
         redirect_uri: "https://ops.sid.example.com/auth/callback".into(),
         token_endpoint_auth_method: "private_key_jwt".into(),
         key_ids: vec![],
-        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::Rs256,
+        // The test issuer holds an Ed25519 key only, so its client agreed
+        // EdDSA; its logout tokens are validated in that algorithm.
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
     })
     .unwrap()
 }
