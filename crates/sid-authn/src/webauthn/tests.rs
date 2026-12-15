@@ -284,8 +284,8 @@ async fn test_a_ceremony_finishes_only_at_the_origin_it_started() {
     // What is tested: two relying parties of one RP ID share ceremony state
     // and keys but serve origins A and B. A ceremony started at A cannot be
     // finished at B with a response signed for B, for registration and for a
-    // sign-in alike; the start's origin binds the ceremony (auth/webauthn.md,
-    // Authority and lifecycle). Bug prevented: the finish checked only the
+    // sign-in alike; the start's origin binds the ceremony. Bug prevented:
+    // the finish checked only the
     // origin its own server serves, so a ceremony started for A completed at
     // any other origin admitted on the same store.
     const A: &str = "https://a.sid.example.com";
@@ -335,6 +335,77 @@ async fn test_a_ceremony_finishes_only_at_the_origin_it_started() {
     );
 }
 
+/// What is tested: one origin, `https://login.example.com`, is valid for RP
+/// IDs `login.example.com` and `example.com`. A ceremony started under the
+/// first cannot be finished by a relying party of the second sharing the
+/// store and keys, even with a response correct for the second: the start's
+/// RP ID binds the ceremony, for registration and for a sign-in. Bug
+/// prevented: the library keeps no RP ID in its server state, so a finish
+/// under another RP ID of the same origin verified the response against its
+/// own RP ID and completed the ceremony.
+#[tokio::test]
+async fn test_a_ceremony_finishes_only_under_the_rp_id_it_started() {
+    const ORIGIN: &str = "https://login.example.com";
+    let relying_party = |rp: &str, store: Arc<dyn CeremonyStateStore>| {
+        WebAuthnServer::new(rp, &Url::parse(ORIGIN).unwrap(), store, key_manager())
+            .expect("WebAuthn server creation should succeed")
+    };
+    let store: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
+    let (narrow, wide) = (
+        relying_party("login.example.com", store.clone()),
+        relying_party("example.com", store),
+    );
+
+    // Registration: started under login.example.com, answered for example.com.
+    let mut for_wide = SoftAuthenticator::new(ORIGIN, "example.com");
+    let start = narrow
+        .registration_start(handle(1), "alice", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&for_wide.register(&start.options)).unwrap();
+    assert!(
+        matches!(
+            wide.registration_finish(&response).await,
+            Err(SidError::AuthenticationFailed(_))
+        ),
+        "a registration started under one RP ID finished under another"
+    );
+
+    // Sign-in: a passkey of example.com, the ceremony started under
+    // login.example.com and finished under example.com.
+    let mut key = SoftAuthenticator::new(ORIGIN, "example.com");
+    let start = wide
+        .registration_start(handle(2), "bob", NO_PASSKEYS)
+        .await
+        .unwrap();
+    let response = RegistrationResponse::parse(&key.register(&start.options)).unwrap();
+    let passkey = stored(
+        ProfileId::generate(),
+        wide.registration_finish(&response).await.unwrap().data,
+    );
+    let passkeys = std::slice::from_ref(&passkey);
+    let start = narrow
+        .authentication_start(AssertionPurpose::SignIn, passkeys)
+        .await
+        .unwrap();
+    // The client answers the challenge as a request of example.com.
+    let mut options: serde_json::Value = serde_json::from_slice(&start.options).unwrap();
+    let request = options
+        .get_mut("publicKey")
+        .unwrap_or_else(|| panic!("options carry publicKey"));
+    request["rpId"] = "example.com".into();
+    let response =
+        AssertionResponse::parse(&key.assert(&serde_json::to_vec(&options).unwrap())).unwrap();
+    assert!(
+        is_auth_failure(
+            &wide
+                .authentication_finish(AssertionPurpose::SignIn, &response, passkeys)
+                .await
+        ),
+        "a sign-in started under one RP ID finished under another"
+    );
+}
+
 /// A ceremony started on one replica finishes on another sharing the store.
 #[tokio::test]
 async fn test_ceremony_finishes_on_another_replica() {
@@ -377,7 +448,7 @@ async fn test_registration_checks_origin_and_rp() {
 /// not verify (here `tpm`, with no statement) is refused, never stored as
 /// unattested. Bug prevented: an attestation the server cannot check
 /// relabelled as `none` and the passkey registered as if none had been
-/// offered (auth/webauthn.md, Server library and migration).
+/// offered.
 #[tokio::test]
 async fn test_an_unverified_attestation_format_is_refused() {
     let server = server();
