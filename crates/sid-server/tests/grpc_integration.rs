@@ -877,6 +877,9 @@ async fn test_password_change_finish_no_bearer() {
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
 }
 
+/// A passkey sign-in starts without looking up the login: an unknown user
+/// gets a discoverable request naming no credential, the answer every login
+/// gets, so the start tells nothing about which accounts exist.
 #[tokio::test]
 async fn test_webauthn_authenticate_start_unknown_user() {
     let svc = TestServices::new(MockStorage::new());
@@ -884,18 +887,18 @@ async fn test_webauthn_authenticate_start_unknown_user() {
         principal: Some("nonexistent@sid.example.com".to_string()),
     });
 
-    let err = svc
+    let started = svc
         .auth
         .web_authn_authentication_start(req)
         .await
-        .unwrap_err();
-    // WebAuthn uses timing-safe error for unknown users
-    assert!(
-        err.code() == tonic::Code::Unauthenticated || err.code() == tonic::Code::NotFound,
-        "expected error for unknown user, got {:?}: {}",
-        err.code(),
-        err.message()
+        .unwrap()
+        .into_inner();
+    let options: serde_json::Value = serde_json::from_slice(&started.options).unwrap();
+    assert_eq!(
+        options["publicKey"]["allowCredentials"],
+        serde_json::json!([])
     );
+    assert!(!started.challenge.is_empty());
 }
 
 // ═══════════════════════════════════════════════════════════════════

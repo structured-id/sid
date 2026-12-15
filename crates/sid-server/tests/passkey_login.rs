@@ -81,7 +81,6 @@ async fn login(
     svc.auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal: Some(EMAIL.to_string()),
         }))
         .await
         .map(|r| r.into_inner())
@@ -103,7 +102,6 @@ async fn discoverable_login(
     svc.auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            ..Default::default()
         }))
         .await
         .map(|r| r.into_inner())
@@ -148,14 +146,13 @@ async fn a_passkey_sign_in_proving_its_key_gets_a_refresh_generation() {
         let start = svc
             .auth
             .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
-                principal: principal.clone(),
+                principal,
             }))
             .await
             .unwrap()
             .into_inner();
         let finish = WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal,
         };
         let finish_with = |reference: &[u8]| {
             with_proof(
@@ -407,7 +404,6 @@ async fn a_passkey_revoked_before_the_second_factor_signs_nobody_in() {
         .auth
         .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
             credential: key.assert(&start.options),
-            principal: Some(EMAIL.to_string()),
         }))
         .await
         .expect("the pending context");
@@ -474,6 +470,103 @@ async fn test_discoverable_login_refuses_unknown_or_other_handles() {
     key.behavior.user_handle = Some(other_key.credentials[0].user_handle.clone());
     let refused = discoverable_login(&svc, &mut key).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+}
+
+/// A second account on `svc` signing in by `email`, without a passkey.
+async fn keyless_account(svc: &TestServices, username: &str, email: &str) -> Profile {
+    let profile = Profile::new(Some(username));
+    svc.storage
+        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .await
+        .unwrap();
+    svc.storage
+        .save_principal(
+            &Principal::new(profile.id, PrincipalType::Email, email),
+            AuditEntry::system("test", "principal").into(),
+        )
+        .await
+        .unwrap();
+    profile
+}
+
+/// The public request options of a named start, without the challenge.
+async fn named_start(svc: &TestServices, login: &str) -> Result<serde_json::Value, Status> {
+    let start = svc
+        .auth
+        .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
+            principal: Some(login.to_string()),
+        }))
+        .await?
+        .into_inner();
+    Ok(serde_json::from_slice(&start.options).unwrap())
+}
+
+/// What is tested: a public start for a login with a passkey, a login whose
+/// account has none and a login no account holds answers alike: discoverable
+/// request options with a fresh challenge and no credential list. Bug
+/// prevented: the start looked the login up, listed the account's passkeys
+/// and refused the other two, telling anyone which logins exist and which
+/// have keys before any proof.
+#[tokio::test]
+async fn a_public_start_reveals_nothing_about_the_login() {
+    let (svc, _profile, _key) = account_with_passkey().await;
+    let keyless = "keyless@sid.example.com";
+    keyless_account(&svc, "keyless_user", keyless).await;
+    let mut challenges = std::collections::HashSet::new();
+    let mut shapes = Vec::new();
+    for login in [EMAIL, keyless, "nobody@sid.example.com"] {
+        let mut options = named_start(&svc, login)
+            .await
+            .unwrap_or_else(|e| panic!("start for {login}: {e:?}"));
+        let request = &mut options["publicKey"];
+        let listed = request
+            .get("allowCredentials")
+            .and_then(|l| l.as_array())
+            .map_or(0, Vec::len);
+        assert_eq!(listed, 0, "credentials listed for {login}");
+        let challenge = request["challenge"].take();
+        assert!(
+            challenges.insert(challenge.to_string()),
+            "a fresh challenge"
+        );
+        shapes.push(options);
+    }
+    assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{shapes:?}");
+}
+
+/// What is tested: a sign-in started for one login finishes only for that
+/// login's account. Another account's real assertion, which the browser
+/// offers for the discoverable request, is refused like an invalid proof and
+/// that account gets no session. Bug prevented: the finish chose the account
+/// from a login sent with it, so a request without one signed in whoever the
+/// asserting key belonged to.
+#[tokio::test]
+async fn a_named_sign_in_finishes_only_for_its_login() {
+    let (svc, _profile, _key) = account_with_passkey().await;
+    let other_email = "other@sid.example.com";
+    let other = keyless_account(&svc, "other_user", other_email).await;
+    let mut other_key = SoftAuthenticator::new(ORIGIN, RP);
+    register(&svc, &other, &mut other_key).await;
+    let before = svc.storage.list_sessions(&other.id).await.unwrap().len();
+
+    let options = named_start(&svc, EMAIL).await.unwrap();
+    let refused = svc
+        .auth
+        .web_authn_authentication_finish(Request::new(WebAuthnAuthenticationFinishRequest {
+            credential: other_key.assert(&serde_json::to_vec(&options).unwrap()),
+        }))
+        .await
+        .expect_err("another account's key for this login");
+    assert_eq!(
+        common::error_reason(&refused).as_deref(),
+        Some("AUTHENTICATION_FAILED"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        svc.storage.list_sessions(&other.id).await.unwrap().len(),
+        before,
+        "the other account signed in"
+    );
 }
 
 /// Every passkey of a profile carries the same user handle, and two

@@ -4,7 +4,7 @@ use sid_core::models::AuditEntry;
 use sid_plugin::storage::StorageBackend;
 
 use super::*;
-use crate::test_support::{keys, sign_in, storage, stored_credential, stored_profile};
+use crate::test_support::{keys, storage, stored_credential, stored_profile};
 
 fn passkeys(storage: Arc<dyn StorageBackend>) -> Passkeys {
     let origin = url::Url::parse("https://sid.example.com").unwrap();
@@ -36,42 +36,40 @@ async fn active_passkeys_leave_out_revoked_and_other_types() {
     assert_eq!(ids, vec![kept.id]);
 }
 
-/// A sign-in for an unknown account and for an account without passkeys
-/// starts alike as a failed authentication, so the start tells nothing about
-/// which accounts exist or what they enrolled.
+/// A sign-in started for an unknown account, for an account without
+/// passkeys, or with no login at all gets the same request options but for
+/// its fresh challenge, so the start tells nothing about which accounts
+/// exist or what they enrolled.
 #[tokio::test]
 async fn sign_in_start_tells_nothing_about_the_account() {
     let backend = storage().await;
     let storage: Arc<dyn StorageBackend> = backend;
-    let sign_in = sign_in(storage.clone());
     let passkeys = passkeys(storage.clone());
     stored_profile(storage.as_ref(), "alice").await;
-    for principal in ["nobody", "alice"] {
-        assert!(matches!(
-            passkeys
-                .authentication_start(
-                    &sign_in,
-                    WebAuthnAuthenticationStartRequest {
-                        principal: Some(principal.to_string()),
-                    },
-                )
-                .await,
-            Err(PasskeyError::AuthenticationFailed)
-        ));
+    let mut shapes = Vec::new();
+    for principal in [Some("nobody"), Some("alice"), None] {
+        let started = passkeys
+            .authentication_start(WebAuthnAuthenticationStartRequest {
+                principal: principal.map(str::to_string),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("start for {principal:?}: {e:?}"));
+        let mut options: serde_json::Value = serde_json::from_slice(&started.options).unwrap();
+        options["publicKey"]["challenge"].take();
+        shapes.push(options);
     }
+    assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{shapes:?}");
 }
 
 /// Bytes that are no WebAuthn response are refused on their field before
 /// any ceremony is looked up or consumed.
 #[test]
 fn malformed_assertion_is_refused_on_its_field() {
-    for principal in [Some("alice".to_string()), None] {
-        assert!(matches!(
-            Assertion::parse(principal, b"not json"),
-            Err(PasskeyError::InvalidField {
-                field: "credential",
-                ..
-            })
-        ));
-    }
+    assert!(matches!(
+        Assertion::parse(b"not json"),
+        Err(PasskeyError::InvalidField {
+            field: "credential",
+            ..
+        })
+    ));
 }

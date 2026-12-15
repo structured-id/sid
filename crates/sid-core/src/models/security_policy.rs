@@ -267,6 +267,35 @@ impl std::fmt::Display for PasskeyPromptMode {
     }
 }
 
+/// After which sign-in the passkey prompt is shown (site passkey policy
+/// `show_after`); `Password` when the policy names none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyPromptShowAfter {
+    /// A session whose sign-in used a password (`amr` `pwd`).
+    #[default]
+    Password,
+    /// A session signed in by a mailed code or link and no password: its
+    /// mailbox proved over a second channel (`amr` `mca`, RFC 8176 §2)
+    /// without `pwd`, which a password's recovery code would carry with it.
+    Otp,
+    /// Any session.
+    Any,
+}
+
+impl PasskeyPromptShowAfter {
+    /// Whether a session whose sign-in recorded `amr` (RFC 8176) is one
+    /// the prompt is shown after.
+    pub fn admits(self, amr: &[String]) -> bool {
+        let has = |method: &str| amr.iter().any(|m| m == method);
+        match self {
+            Self::Password => has("pwd"),
+            Self::Otp => has("mca") && !has("pwd"),
+            Self::Any => true,
+        }
+    }
+}
+
 /// Passkey prompt configuration.
 ///
 /// Defines how the system prompts users to register passkeys
@@ -281,6 +310,11 @@ pub struct PasskeyPromptConfig {
 
     /// Days after last skip before counter resets.
     pub skip_cooldown_days: u32,
+
+    /// After which sign-in the prompt is shown; the documented default
+    /// `password` when a stored policy names none.
+    #[serde(default)]
+    pub show_after: PasskeyPromptShowAfter,
 }
 
 /// Configuration for the invite system.
@@ -719,6 +753,7 @@ impl SecurityPolicy {
                 mode: CE_PASSKEY_PROMPT_MODE,
                 skip_limit: CE_PASSKEY_PROMPT_SKIP_LIMIT,
                 skip_cooldown_days: CE_PASSKEY_PROMPT_SKIP_COOLDOWN_DAYS,
+                show_after: PasskeyPromptShowAfter::Password,
             },
             enforcement: EnforcementConfig {
                 mode: EnforcementMode::Hard,
@@ -945,12 +980,46 @@ mod tests {
             mode: PasskeyPromptMode::Encouraged,
             skip_limit: 5,
             skip_cooldown_days: 14,
+            show_after: PasskeyPromptShowAfter::Otp,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: PasskeyPromptConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.mode, PasskeyPromptMode::Encouraged);
         assert_eq!(parsed.skip_limit, 5);
         assert_eq!(parsed.skip_cooldown_days, 14);
+        assert_eq!(parsed.show_after, PasskeyPromptShowAfter::Otp);
+        // A policy naming no `show_after` shows the prompt after a password.
+        let unnamed: PasskeyPromptConfig =
+            serde_json::from_str(r#"{"mode":"encouraged","skip_limit":5,"skip_cooldown_days":14}"#)
+                .unwrap();
+        assert_eq!(unnamed.show_after, PasskeyPromptShowAfter::Password);
+    }
+
+    /// `show_after` selects sessions by the methods their sign-in recorded:
+    /// a password's, an email code's (a password session's TOTP is not one),
+    /// or any.
+    #[test]
+    fn test_passkey_prompt_show_after_reads_the_sign_in_methods() {
+        let amr = |methods: &[&str]| methods.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        // As the sessions record them: an email code or link sign-in proves
+        // the mailbox over a second channel, `mca`; a password's recovery
+        // code adds `mca` to `pwd`.
+        let (password, password_totp, password_recovery, email_code, passkey) = (
+            amr(&["pwd"]),
+            amr(&["pwd", "otp"]),
+            amr(&["pwd", "mca"]),
+            amr(&["mca"]),
+            amr(&["hwk", "user"]),
+        );
+        let after = PasskeyPromptShowAfter::Password;
+        assert!(after.admits(&password) && after.admits(&password_totp));
+        assert!(!after.admits(&email_code) && !after.admits(&passkey));
+        let after = PasskeyPromptShowAfter::Otp;
+        assert!(after.admits(&email_code));
+        assert!(!after.admits(&password_totp) && !after.admits(&password));
+        assert!(!after.admits(&password_recovery) && !after.admits(&passkey));
+        let after = PasskeyPromptShowAfter::Any;
+        assert!(after.admits(&passkey) && after.admits(&[]));
     }
 
     #[test]

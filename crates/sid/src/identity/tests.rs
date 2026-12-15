@@ -185,6 +185,23 @@ fn account_effects_leave_commit_outcomes_to_the_command() {
     ));
 }
 
+/// What is tested: only an active passkey counts as one the profile holds;
+/// a revoked one, which every store still lists, does not.
+/// Bug prevented: a profile whose only passkey was revoked never prompted
+/// to register another, and under `required` let through without one.
+#[test]
+fn a_revoked_passkey_is_not_held() {
+    use sid_core::models::Credential;
+    use sid_core::models::credential::CredentialStatus;
+    let owner = ProfileId::generate();
+    let passkey = || Credential::new(owner, CoreCredType::WebAuthn, vec![1u8], None);
+    let mut revoked = passkey();
+    revoked.status = CredentialStatus::Revoked;
+    assert!(!holds_passkey(&[]));
+    assert!(!holds_passkey(std::slice::from_ref(&revoked)));
+    assert!(holds_passkey(&[revoked, passkey()]));
+}
+
 /// A deferring operation refuses a missing context only when it reaches it.
 #[test]
 fn a_missing_context_is_required_when_reached() {

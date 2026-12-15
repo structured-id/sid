@@ -1912,7 +1912,7 @@ impl AuthService for AuthServiceImpl {
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         self.passkeys
-            .authentication_start(&self.sign_ins, request.into_inner())
+            .authentication_start(request.into_inner())
             .await
             .map(Response::new)
             .map_err(passkey_refusal)
@@ -1940,8 +1940,7 @@ impl AuthService for AuthServiceImpl {
             "/sid.v1.authn.AuthService/WebAuthnAuthenticationFinish",
         )?;
         let req = request.into_inner();
-        let assertion = sid::passkey::Assertion::parse(req.principal, &req.credential)
-            .map_err(passkey_refusal)?;
+        let assertion = sid::passkey::Assertion::parse(&req.credential).map_err(passkey_refusal)?;
         // The key is bound to the ceremony the assertion answers, checked
         // before that ceremony is consumed.
         let ceremony = assertion.ceremony().map_err(passkey_refusal)?;

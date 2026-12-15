@@ -290,7 +290,7 @@ impl Installation {
             let start = self
                 .auth
                 .web_authn_authentication_start(Request::new(WebAuthnAuthenticationStartRequest {
-                    principal: named.clone(),
+                    principal: named,
                 }))
                 .await
                 .expect("a passkey sign-in starts")
@@ -300,7 +300,6 @@ impl Installation {
                 .web_authn_authentication_finish(Request::new(
                     WebAuthnAuthenticationFinishRequest {
                         credential: key.assert(&start.options),
-                        principal: named,
                     },
                 ))
                 .await

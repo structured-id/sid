@@ -150,6 +150,16 @@ fn the_last_primary_credential_is_refused() {
             .map_err(refusal)
             .unwrap_err();
     assert_eq!(refused.code(), Code::FailedPrecondition);
+    // INVALID_STATE is shared by several refusals; the precondition type is
+    // what tells a client this one is the last way to sign in.
+    let violation = tonic_types::StatusExt::get_details_precondition_failure(&refused)
+        .expect("PreconditionFailure")
+        .violations
+        .into_iter()
+        .next()
+        .expect("one violation");
+    assert_eq!(violation.r#type, "LAST_PRIMARY_CREDENTIAL");
+    assert_eq!(violation.subject, id.0.to_string());
     assert!(
         sid::identity::last_primary(sid_core::models::CredentialRevocation::Revoked, id).is_ok()
     );

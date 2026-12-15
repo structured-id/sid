@@ -12,8 +12,8 @@ use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
 use sid_authn::sign_in_delivery::CeremonyClient;
 use sid_authn::webauthn::{
-    AssertionPurpose, AssertionResponse, DiscoverableAssertionResponse, RegisteredPasskey,
-    RegistrationResponse, VerifiedAssertion, WebAuthnServer,
+    DiscoverableAssertionResponse, RegisteredPasskey, RegistrationResponse, VerifiedAssertion,
+    WebAuthnServer,
 };
 use sid_core::Error as SidError;
 use sid_core::models::{
@@ -94,42 +94,28 @@ pub async fn record_use(
         .ok_or(PasskeyError::AuthenticationFailed)
 }
 
-/// A passkey sign-in's assertion, parsed: for the account an identifier
-/// names, or a discoverable credential naming its account by user handle.
-pub enum Assertion {
-    Identified {
-        principal: String,
-        response: AssertionResponse,
-    },
-    Discoverable(DiscoverableAssertionResponse),
-}
+/// A passkey sign-in's assertion, parsed: a discoverable credential naming
+/// its account by user handle. Which login it must belong to, if any, is
+/// bound to its ceremony at start.
+pub struct Assertion(DiscoverableAssertionResponse);
 
 impl Assertion {
-    /// The assertion `credential` carries, for `principal` when one is given.
-    pub fn parse(principal: Option<String>, credential: &[u8]) -> Result<Self, PasskeyError> {
-        let not_an_assertion = || PasskeyError::InvalidField {
-            field: "credential",
-            reason: "not a WebAuthn assertion",
-        };
-        Ok(match principal {
-            Some(principal) => Self::Identified {
-                principal,
-                response: AssertionResponse::parse(credential).map_err(|_| not_an_assertion())?,
-            },
-            None => Self::Discoverable(
-                DiscoverableAssertionResponse::parse(credential).map_err(|_| not_an_assertion())?,
-            ),
-        })
+    /// The assertion `credential` carries.
+    pub fn parse(credential: &[u8]) -> Result<Self, PasskeyError> {
+        DiscoverableAssertionResponse::parse(credential)
+            .map(Self)
+            .map_err(|_| PasskeyError::InvalidField {
+                field: "credential",
+                reason: "not a WebAuthn assertion",
+            })
     }
 
     /// The ceremony the assertion answers: its start's `challenge`, taken
     /// from the assertion's own challenge.
     pub fn ceremony(&self) -> Result<String, PasskeyError> {
-        match self {
-            Self::Identified { response, .. } => response.state_key(),
-            Self::Discoverable(response) => response.state_key(),
-        }
-        .map_err(|_| PasskeyError::Expired("passkey sign-in"))
+        self.0
+            .state_key()
+            .map_err(|_| PasskeyError::Expired("passkey sign-in"))
     }
 }
 
@@ -143,6 +129,9 @@ pub struct Passkeys {
     /// The registration context each started first-passkey ceremony
     /// belongs to: only that registration may finish it.
     first_passkeys: ChallengeStore<String>,
+    /// The login each started sign-in was given, or none: a named sign-in
+    /// finishes only for the account that login resolves to.
+    sign_ins: ChallengeStore<Option<String>>,
 }
 
 /// How long a started ceremony may be finished.
@@ -161,6 +150,12 @@ impl Passkeys {
                 ceremonies.clone(),
                 keys.clone(),
                 "webauthn-first-passkey",
+                CEREMONY_TTL,
+            ),
+            sign_ins: ChallengeStore::new(
+                ceremonies.clone(),
+                keys.clone(),
+                "webauthn-sign-in",
                 CEREMONY_TTL,
             ),
             ceremonies: ChallengeStore::new(ceremonies, keys, "webauthn-binding", CEREMONY_TTL),
@@ -388,43 +383,28 @@ impl Passkeys {
         })
     }
 
-    /// Start a passkey sign-in: for the account `request`'s identifier
-    /// names, against its passkeys, or, without one, a discoverable
-    /// credential that names its account at finish. An account without
-    /// passkeys is answered like an unknown one.
+    /// Start a public passkey sign-in: discoverable request options with a
+    /// fresh challenge, the same for any login and for none. No account is
+    /// looked up and none of its passkeys is listed, so the answer tells
+    /// nothing about the login before a proof (WebAuthn L3 §14.6.2). The
+    /// login as entered, or its absence, is bound to the ceremony and
+    /// resolved at finish.
     pub async fn authentication_start(
         &self,
-        sign_in: &SignIn,
         request: WebAuthnAuthenticationStartRequest,
     ) -> Result<WebAuthnAuthenticationStartResponse, PasskeyError> {
-        let result = if let Some(identifier) = &request.principal {
-            let profile = resolve(sign_in, identifier).await?;
-            let passkeys = active(sign_in.storage().as_ref(), profile.id).await?;
-            if passkeys.is_empty() {
-                return Err(PasskeyError::AuthenticationFailed);
-            }
-            let started = self
-                .webauthn
-                .authentication_start(AssertionPurpose::SignIn, &passkeys)
-                .await
-                .map_err(|e| internal("start passkey sign-in", e))?;
-            // The ceremony signs in this profile only.
-            self.ceremonies
-                .insert(&started.state_key, &profile.id)
-                .await
-                .map_err(SignInError::from)?;
-            started
-        } else {
-            // Conditional UI: the profile comes from the authenticator's user
-            // handle at finish; the ceremony state itself is single-use.
-            self.webauthn
-                .discoverable_authentication_start()
-                .await
-                .map_err(|e| internal("start discoverable passkey sign-in", e))?
-        };
+        let started = self
+            .webauthn
+            .discoverable_authentication_start()
+            .await
+            .map_err(|e| internal("start passkey sign-in", e))?;
+        self.sign_ins
+            .insert(&started.state_key, &request.principal)
+            .await
+            .map_err(SignInError::from)?;
         Ok(WebAuthnAuthenticationStartResponse {
-            challenge: result.state_key.into_bytes(),
-            options: result.options,
+            challenge: started.state_key.into_bytes(),
+            options: started.options,
         })
     }
 
@@ -447,54 +427,48 @@ impl Passkeys {
         context: AttemptContext<'_>,
         native_key: Option<&str>,
     ) -> Result<FirstFactorSignedIn, PasskeyError> {
-        let expired = || PasskeyError::Expired("passkey sign-in");
         let storage = sign_in.storage();
         let state_key = assertion.ceremony()?;
-        let (profile, passkeys, finished) = match assertion {
-            Assertion::Identified {
-                principal,
-                response,
-            } => {
-                let profile = resolve(sign_in, &principal).await?;
-                // The ceremony the assertion answers, started for this profile.
-                let started_for = self
-                    .ceremonies
-                    .take(&state_key)
-                    .await
-                    .map_err(SignInError::from)?
-                    .ok_or_else(expired)?;
-                if started_for != profile.id {
-                    return Err(expired());
+        // The login the ceremony was started with, or none; consumed here
+        // (single use). Nothing the finish request carries replaces it.
+        let login = self
+            .sign_ins
+            .take(&state_key)
+            .await
+            .map_err(SignInError::from)?
+            .ok_or(PasskeyError::Expired("passkey sign-in"))?;
+        let response = assertion.0;
+        // The returned handle names an account only through the stored
+        // association at this RP; an unknown one authenticates nobody and
+        // creates nothing.
+        let user_handle = response.user_handle();
+        let asserted = storage
+            .get_profile_by_webauthn_user_handle(self.webauthn.rp_id(), user_handle)
+            .await?;
+        let profile = match login {
+            // A named sign-in finishes only for the account its login
+            // resolves to now; a key of another account is refused like an
+            // invalid proof for this one.
+            Some(login) => {
+                let named = resolve(sign_in, &login).await?;
+                if asserted != Some(named.id) {
+                    sign_in
+                        .record_failed_login(&named.id.to_string(), client_ip)
+                        .await?;
+                    return Err(PasskeyError::AuthenticationFailed);
                 }
-                let passkeys = active(storage.as_ref(), profile.id).await?;
-                let finished = self
-                    .webauthn
-                    .authentication_finish(AssertionPurpose::SignIn, &response, &passkeys)
-                    .await;
-                (profile, passkeys, finished)
+                named
             }
-            Assertion::Discoverable(response) => {
-                // The returned handle names an account only through the
-                // stored association at this RP; an unknown one authenticates
-                // nobody and creates nothing. The finish consumes the
-                // ceremony state (single use).
-                let user_handle = response.user_handle();
-                let profile_id = storage
-                    .get_profile_by_webauthn_user_handle(self.webauthn.rp_id(), user_handle)
-                    .await?
-                    .ok_or(PasskeyError::AuthenticationFailed)?;
-                let profile = storage
-                    .get_profile(profile_id)
-                    .await?
-                    .ok_or(PasskeyError::AuthenticationFailed)?;
-                let passkeys = active(storage.as_ref(), profile.id).await?;
-                let finished = self
-                    .webauthn
-                    .discoverable_authentication_finish(&response, user_handle, &passkeys)
-                    .await;
-                (profile, passkeys, finished)
-            }
+            None => storage
+                .get_profile(asserted.ok_or(PasskeyError::AuthenticationFailed)?)
+                .await?
+                .ok_or(PasskeyError::AuthenticationFailed)?,
         };
+        let passkeys = active(storage.as_ref(), profile.id).await?;
+        let finished = self
+            .webauthn
+            .discoverable_authentication_finish(&response, user_handle, &passkeys)
+            .await;
         let verified = match finished {
             Ok(verified) => verified,
             Err(SidError::AuthenticationFailed(why)) => {
