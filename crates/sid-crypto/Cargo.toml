@@ -19,7 +19,7 @@ alloc = ["pki-types?/alloc", "aead?/alloc", "ed25519-dalek?/alloc"]
 std = ["alloc", "thiserror/std", "pki-types?/std", "rustls?/std"]
 # Explicit RustCrypto symmetric alternative to the default aws-lc adapter.
 primitives = ["alloc", "dep:aes-gcm", "dep:hmac", "dep:hkdf", "dep:pbkdf2", "dep:sha2", "dep:getrandom"]
-aws-lc = ["std", "dep:aws-lc-rs"]
+aws-lc = ["std", "dep:aws-lc-rs", "dep:zeroize"]
 fips = ["aws-lc", "aws-lc-rs/fips", "rustls?/fips"]
 # The host explicitly installs the aws-lc JWT provider through this capability.
 jwt = ["std", "dep:jsonwebtoken", "jsonwebtoken/aws_lc_rs"]
