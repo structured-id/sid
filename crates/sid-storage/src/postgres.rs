@@ -2169,7 +2169,7 @@ impl IssuerStore for PostgresBackend {
         first_keys: &[sid_core::models::IssuerSigningKey],
         audit: MutationContext,
     ) -> SidResult<bool> {
-        issuer.check_keys(first_keys)?;
+        issuer.check_provisioned_keys(first_keys)?;
         let mut tx = self
             .pool
             .begin()

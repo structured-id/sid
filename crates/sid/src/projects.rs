@@ -2241,6 +2241,9 @@ impl Projects {
         // would accept; a change of activity alone is not held to it.
         if edits_settings {
             check_registered_metadata(&client)?;
+            // Allowing `openid` makes it a client of ID tokens in its
+            // agreed algorithm, which its issuer must sign.
+            self.agreed_algorithm_signed(&client).await?;
         }
 
         // The application as this edit leaves it: the store applies the edit

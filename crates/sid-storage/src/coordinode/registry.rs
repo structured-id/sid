@@ -951,7 +951,7 @@ impl CoordinodeBackend {
         first_keys: &[IssuerSigningKey],
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        stored.check_keys(first_keys)?;
+        stored.check_provisioned_keys(first_keys)?;
         let (stored, first_keys) = (stored.clone(), first_keys.to_vec());
         self.transaction(move |tx| {
             hold_org(tx, stored.recipient_org)?;

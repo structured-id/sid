@@ -1312,7 +1312,7 @@ impl sid_plugin::IssuerStore for MockStorage {
         first_keys: &[sid_core::models::IssuerSigningKey],
         _ctx: MutationContext,
     ) -> SidResult<bool> {
-        issuer.check_keys(first_keys)?;
+        issuer.check_provisioned_keys(first_keys)?;
         let mut inner = self.inner.lock().unwrap();
         if inner
             .oidc_issuers

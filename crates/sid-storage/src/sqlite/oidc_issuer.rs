@@ -67,7 +67,7 @@ impl SqliteBackend {
         first_keys: &[IssuerSigningKey],
         audit: MutationContext,
     ) -> SidResult<bool> {
-        issuer.check_keys(first_keys)?;
+        issuer.check_provisioned_keys(first_keys)?;
         let mut tx = self.begin_write().await?;
         let inserted = sqlx::query(
             "INSERT INTO oidc_issuers (id, handle, canonical_url, authority, recipient_org, created_at)

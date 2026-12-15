@@ -231,9 +231,29 @@ impl OidcIssuer {
         Ok(())
     }
 
+    /// Whether `keys` may be the keys this issuer is provisioned with: a key
+    /// history whose first key of every algorithm is active, as each signs
+    /// from creation.
+    pub fn check_provisioned_keys(&self, keys: &[IssuerSigningKey]) -> crate::Result<()> {
+        self.check_keys(keys)?;
+        for algorithm in [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256] {
+            let first = keys.iter().find(|key| key.algorithm() == algorithm);
+            if first.is_some_and(|key| key.activated_at.is_none()) {
+                return Err(crate::Error::Validation(format!(
+                    "first {} signing key of issuer {} is not active",
+                    algorithm.as_str(),
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `keys` may be this issuer's complete key history: all its
-    /// own, generations 1, 2, … in order without a gap, the first active, and
-    /// the first key of every algorithm active (each signs from creation).
+    /// own, generations 1, 2, … in order without a gap, the first active.
+    /// An algorithm added later may wait with a Standby key: an issuer
+    /// provisioned with EdDSA alone, whose host later generates RSA, adds its
+    /// first RSA key as Standby until its publication window has passed.
     pub fn check_keys(&self, keys: &[IssuerSigningKey]) -> crate::Result<()> {
         let Some(first) = keys.first() else {
             return Err(crate::Error::Validation(format!(
@@ -246,16 +266,6 @@ impl OidcIssuer {
             if key.issuer_id != self.id || key.generation != expected {
                 return Err(crate::Error::Validation(format!(
                     "signing keys of issuer {} are not its generations in order",
-                    self.id
-                )));
-            }
-        }
-        for algorithm in [SigningAlgorithm::EdDSA, SigningAlgorithm::Rs256] {
-            let first = keys.iter().find(|key| key.algorithm() == algorithm);
-            if first.is_some_and(|key| key.activated_at.is_none()) {
-                return Err(crate::Error::Validation(format!(
-                    "first {} signing key of issuer {} is not active",
-                    algorithm.as_str(),
                     self.id
                 )));
             }

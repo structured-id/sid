@@ -250,7 +250,38 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
             },
         )
         .await;
-    assert!(oauth_only.is_ok(), "an OAuth-only client is created");
+    let oauth_only = oauth_only
+        .expect("an OAuth-only client is created")
+        .response
+        .application
+        .and_then(|app| app.client)
+        .expect("its client role");
+    // Allowing it `openid` afterwards makes it an OpenID client of the RS256
+    // default, refused on this issuer like a new one.
+    let Err(edited) = projects
+        .update_client_role(
+            &admin,
+            operation(storage.as_ref(), "add-openid").await,
+            UpdateClientRoleRequest {
+                client_id: oauth_only.client_id,
+                allowed_scopes: vec!["openid".into(), "orders.read".into()],
+                ..UpdateClientRoleRequest::default()
+            },
+        )
+        .await
+    else {
+        panic!("openid added on an issuer that signs no RS256");
+    };
+    assert!(
+        matches!(
+            edited,
+            ProjectError::Metadata {
+                field: "id_token_signed_response_alg",
+                ..
+            }
+        ),
+        "{edited:?}"
+    );
 
     let (projects, admin, project, storage) = installation_over(crate::test_support::keys()).await;
     let created = projects

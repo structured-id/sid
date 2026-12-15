@@ -173,16 +173,23 @@ fn each_algorithm_has_its_own_active_key() {
     );
 }
 
-/// A history may hold both algorithms, but the first key of each signs from
-/// creation: an issuer whose only RSA key waits as Standby has none to sign
-/// RS256 ID tokens with.
+/// The keys an issuer is provisioned with each sign from creation: one whose
+/// only RSA key waits as Standby has none to sign RS256 ID tokens with. A
+/// stored history may hold such a key, though: an issuer provisioned with
+/// EdDSA alone, whose host later generates RSA, adds its first RSA key as
+/// Standby until its publication window has passed, and that history stays
+/// valid for snapshots and restore.
+/// Bug prevented: adding a first RSA key making the installation
+/// unexportable until the key is activated.
 #[test]
-fn the_first_key_of_each_algorithm_is_active() {
+fn the_first_key_of_each_algorithm_is_active_when_provisioned() {
     let issuer = some_issuer();
     let both = [key_for(issuer.id, 1), rsa(issuer.id, 2, Some(at(100)))];
+    assert!(issuer.check_provisioned_keys(&both).is_ok());
     assert!(issuer.check_keys(&both).is_ok());
     let waiting = [key_for(issuer.id, 1), rsa(issuer.id, 2, None)];
-    assert!(issuer.check_keys(&waiting).is_err());
+    assert!(issuer.check_provisioned_keys(&waiting).is_err());
+    assert!(issuer.check_keys(&waiting).is_ok());
 }
 
 #[test]
