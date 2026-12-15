@@ -173,6 +173,12 @@ impl AccountSettings {
         self
     }
 
+    /// The algorithm a client registered from these settings agrees for its
+    /// ID tokens, which its BFF then verifies.
+    pub fn id_token_algorithm(&self) -> SigningAlgorithm {
+        self.id_token_algorithm
+    }
+
     /// Settings whose account cabinet client is served apart from the pages
     /// at `account_url`: by a UI host at `application_url`, under whose path
     /// its sign-in endpoints are mounted, signing with `keys`. The pages stay
@@ -409,7 +415,7 @@ fn new_integration(
         response_types: vec!["code".into()],
         subject_type: SubjectType::Public,
         // As the host agrees it; the BFF's connection verifies exactly this.
-        id_token_signed_response_alg: settings.id_token_algorithm,
+        id_token_signed_response_alg: settings.id_token_algorithm(),
         sector_identifier_uri: None,
         contacts: vec![],
         client_id_issued_at: now,
