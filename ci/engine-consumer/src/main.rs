@@ -932,15 +932,13 @@ impl Served {
     ) -> Result<sid::sign_in::FirstFactorSignedIn, PasskeyError> {
         let started = self
             .passkeys
-            .authentication_start(
-                &self.sign_in,
-                sid_proto::sid::v1::WebAuthnAuthenticationStartRequest {
-                    principal: principal.map(str::to_owned),
-                },
-            )
+            .authentication_start(sid_proto::sid::v1::WebAuthnAuthenticationStartRequest {
+                principal: principal.map(str::to_owned),
+            })
             .await?;
-        let assertion =
-            Assertion::parse(principal.map(str::to_owned), &key.assert(&started.options))?;
+        // The login is bound to the ceremony at start; the assertion carries
+        // only the authenticator's answer.
+        let assertion = Assertion::parse(&key.assert(&started.options))?;
         self.passkeys
             .authentication_finish(
                 &self.sign_in,
