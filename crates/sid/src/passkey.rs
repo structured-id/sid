@@ -17,8 +17,8 @@ use sid_authn::webauthn::{
 };
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, Credential, CredentialFence, CredentialType, MutationContext, MutationPurpose,
-    Profile, ProfileId, Session, SessionId, WebAuthnUserHandle,
+    ActorFence, AuditEntry, Credential, CredentialFence, CredentialType, MutationContext,
+    MutationPurpose, Profile, ProfileId, Session, SessionId, WebAuthnUserHandle,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
@@ -316,6 +316,8 @@ impl Passkeys {
         if !sign_in.may_register_passkey(login_policy, pending).await? {
             return Err(PasskeyError::RegistrationNotOwed);
         }
+        // A password replaced since the first factor binds nothing.
+        sign_in.first_factor_fence(pending).await?;
         let result = self
             .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
             .await?;
@@ -333,10 +335,12 @@ impl Passkeys {
     /// then complete that sign-in under the requirements in force, delivered
     /// to `client` (the refresh generation bound to `native_key` when a
     /// native client proved one). The ceremony must be this context's own.
-    /// A sign-in that owes no registration (its passkey stored by an earlier
-    /// Finish whose answer was lost, or a factor owed first) registers
-    /// nothing more: it completes when its evidence suffices, and otherwise
-    /// is answered with the step it still owes.
+    /// A sign-in whose passkey an earlier Finish of it already stored (its
+    /// answer lost) registers nothing more: it completes when its evidence
+    /// suffices, and otherwise is answered with the step it still owes. A
+    /// sign-in that registered none and owes none (a factor owed first, or
+    /// the second factor an anomaly asks) is refused: not owing a
+    /// registration never lets a pending sign-in complete.
     pub async fn pending_registration_finish(
         &self,
         sign_in: &SignIn,
@@ -347,6 +351,14 @@ impl Passkeys {
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<(WebAuthnRegistrationFinishResponse, SignedIn), PasskeyError> {
         if !sign_in.may_register_passkey(login_policy, &pending).await? {
+            // Only a passkey this sign-in registered lets it go on here.
+            let registered_within = active(sign_in.storage().as_ref(), pending.profile_id)
+                .await?
+                .iter()
+                .any(|passkey| passkey.created_at >= pending.created_at);
+            if !registered_within {
+                return Err(PasskeyError::RegistrationNotOwed);
+            }
             let signed_in = sign_in
                 .complete_registration(login_policy, pending, client, native_key)
                 .await?;
@@ -372,6 +384,10 @@ impl Passkeys {
         if started_by != (pending.profile_id, pending.id) {
             return Err(expired());
         }
+        // A password replaced since the first factor binds nothing: a passkey
+        // it chose would stay a way into the account. The write holds only
+        // while the pending sign-in is still live.
+        sign_in.first_factor_fence(&pending).await?;
         let stored = self
             .bind(
                 sign_in,
@@ -379,6 +395,11 @@ impl Passkeys {
                 &credential,
                 request.label,
                 MutationPurpose::SignIn,
+                Some(ActorFence::Session {
+                    session: pending.id,
+                    profile: pending.profile_id,
+                    fresh_until: None,
+                }),
             )
             .await?;
         let signed_in = sign_in
@@ -447,6 +468,7 @@ impl Passkeys {
         credential: &RegistrationResponse,
         label: Option<String>,
         purpose: MutationPurpose,
+        fence: Option<ActorFence>,
     ) -> Result<uuid::Uuid, PasskeyError> {
         let passkey = self
             .webauthn
@@ -468,18 +490,17 @@ impl Passkeys {
             passkey.data,
             Some(label.unwrap_or_else(|| "Passkey".to_string())),
         );
-        sign_in
-            .storage()
-            .create_credential(
-                &stored,
-                MutationContext::from(AuditEntry::user(
-                    profile_id.to_string(),
-                    "credential.save",
-                    stored.id.0.to_string(),
-                ))
-                .for_purpose(purpose),
-            )
-            .await?;
+        let ctx = MutationContext::from(AuditEntry::user(
+            profile_id.to_string(),
+            "credential.save",
+            stored.id.0.to_string(),
+        ))
+        .for_purpose(purpose);
+        let ctx = match fence {
+            Some(fence) => ctx.fenced_by(fence),
+            None => ctx,
+        };
+        sign_in.storage().create_credential(&stored, ctx).await?;
         info!(
             "Registered passkey {} for profile {}",
             stored.id.0, profile_id
@@ -518,6 +539,7 @@ impl Passkeys {
                 &credential,
                 request.label,
                 MutationPurpose::Change,
+                None,
             )
             .await?;
         Ok(WebAuthnRegistrationFinishResponse {

@@ -407,6 +407,12 @@ pub fn completes_sign_in(method: &str) -> bool {
     SIGN_IN_COMPLETING_METHODS.contains(method)
 }
 
+/// Without the route declarations no method is classified so.
+#[cfg(not(feature = "issuer-routes"))]
+pub fn completes_sign_in(_: &str) -> bool {
+    false
+}
+
 /// The gRPC paths of every method declaring that it may complete a pending
 /// sign-in, read once from the built-in descriptor set.
 #[cfg(feature = "issuer-routes")]

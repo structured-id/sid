@@ -373,6 +373,38 @@ async fn a_refused_finish_keeps_the_enrollment() {
     assert_eq!(enrolled.recovery_codes.len(), 10);
 }
 
+/// A live session owing a passkey registration is offered no step-up: no
+/// factor registers the passkey, so a step-up would leave the requirement
+/// unmet and the authorization would offer it again. The same factors are
+/// offered when only the methods are unmet. Bug prevented: an authorization
+/// looping through step-ups that never meet the enrollment.
+#[test]
+fn an_owed_passkey_registration_is_met_by_no_step_up() {
+    let methods_only = Unmet {
+        amr: vec![TOTP_AMR.to_string()],
+        ..Unmet::default()
+    };
+    assert!(step_up_can_meet(StepUpMethod::Totp, &methods_only, &[]));
+    for unmet in [
+        Unmet {
+            passkey_enrollment: true,
+            ..Unmet::default()
+        },
+        Unmet {
+            passkey_enrollment: true,
+            ..methods_only.clone()
+        },
+    ] {
+        for method in [
+            StepUpMethod::Totp,
+            StepUpMethod::RecoveryCode,
+            StepUpMethod::Webauthn,
+        ] {
+            assert!(!step_up_can_meet(method, &unmet, &[]), "{method:?}");
+        }
+    }
+}
+
 /// A step-up's passkey ceremony is kept under its session and challenge, so
 /// a completion on another session never consumes it.
 #[test]

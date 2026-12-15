@@ -279,6 +279,144 @@ async fn the_required_factor_comes_first_and_the_registration_completes() {
     assert_eq!(passkeys(&svc, profile).await, 1);
 }
 
+/// `message` arriving from `ip` on the device `user_agent` names.
+fn from_device<T>(ip: &str, user_agent: &str, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .extensions_mut()
+        .insert(tonic::transport::server::TcpConnectInfo {
+            local_addr: None,
+            remote_addr: Some(std::net::SocketAddr::new(ip.parse().unwrap(), 40000)),
+        });
+    request
+        .metadata_mut()
+        .insert("user-agent", user_agent.parse().unwrap());
+    request
+}
+
+/// A new device asks a second factor whatever the requirements; an account
+/// without one gets a pending context offering its first enrollment. A
+/// registration Finish within that context, with no passkey owed and none
+/// registered in it, completes nothing: the anomaly's factor is still owed.
+/// Bug prevented: a pending sign-in completed by a registration Finish that
+/// registered nothing, skipping the factor the anomaly asked.
+#[tokio::test]
+async fn a_finish_registering_nothing_skips_no_factor_an_anomaly_asks() {
+    let (svc, _policy, profile) = services(requiring(&[], false), None).await;
+    let mut client = guarded(&svc).await;
+    let known = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    svc.auth
+        .opaque_login_finish(from_device("198.51.100.23", "known-device", known))
+        .await
+        .expect("the first device signs in");
+    let sessions = svc.mock_storage.sessions_of(profile);
+
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let first = svc
+        .auth
+        .opaque_login_finish(from_device("203.0.113.45", "another-device", finish))
+        .await
+        .expect("a pending context for the new device");
+    let pending_token = bearer(&first);
+    assert_eq!(
+        first.into_inner().enrollable_factors,
+        [StepUpMethod::Totp as i32]
+    );
+
+    let refused = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: Vec::new(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("nothing registered completes nothing");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    assert_eq!(svc.mock_storage.sessions_of(profile), sessions + 1);
+    assert_eq!(passkeys(&svc, profile).await, 0);
+}
+
+/// A verification whose answer was lost, repeated with the same code, gets
+/// the same next step (the registration) and judges no code again: the
+/// factor was kept with the context, a TOTP step is used once, and a retry
+/// must not count as a failed sign-in. Bug prevented: a client retrying a
+/// successful verification refused and pushed towards lockout.
+#[tokio::test]
+async fn a_repeated_verification_gets_the_registration_step_again() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let code = sid_authn::generate_current_totp(&seed);
+    let verify = |code: String| {
+        let mut request = Request::new(VerifyTotpRequest { code });
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {pending_token}").parse().unwrap(),
+        );
+        svc.auth.verify_totp(request)
+    };
+
+    let verified = verify(code.clone()).await.expect("verified").into_inner();
+    assert_eq!(verified.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+    let again = verify(code)
+        .await
+        .expect("the same next step after a lost answer")
+        .into_inner();
+    assert!(again.verified && again.session_id.is_none());
+    assert_eq!(again.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+}
+
+/// A sign-in begun with a password replaced since registers no passkey, at
+/// the start or the finish of the ceremony: its proof no longer holds, and a
+/// passkey of its choosing would stay a way into the account after the
+/// password that authorized it was replaced. Bug prevented: a passkey stored
+/// by a pending sign-in whose completion is then refused.
+#[tokio::test]
+async fn a_replaced_password_registers_no_passkey_from_its_older_sign_in() {
+    let (svc, _policy, profile) = services(requiring(&[], true), None).await;
+    let mut client = guarded(&svc).await;
+    let replace_password = || async {
+        let mut password = svc
+            .storage
+            .get_credentials_by_profile(profile, Some(CredentialType::Opaque))
+            .await
+            .unwrap()
+            .remove(0);
+        password.data = CredentialData::new(b"the password file of a later change".to_vec());
+        svc.mock_storage.set_credential(&password);
+    };
+
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let start = client
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .expect("the proof holds at the start")
+        .into_inner();
+    replace_password().await;
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let refused = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: key.register(&start.options),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("the proof no longer holds at the finish");
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    client
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .expect_err("nor at a new start");
+    assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
+}
+
 /// A pending sign-in owing no passkey registers none through it: the step is
 /// refused, and nothing is stored.
 #[tokio::test]

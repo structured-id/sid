@@ -264,6 +264,11 @@ pub struct StepUpCompleted {
 /// passkeys' `passkey_keys` is it. Its freshness is met by any, since a
 /// step-up is a new authentication.
 fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) -> bool {
+    // No step-up registers a passkey: an owed registration takes a full
+    // sign-in, whose pending context registers it.
+    if unmet.passkey_enrollment {
+        return false;
+    }
     let reaches = match method {
         // A user-verifying passkey reaches Elevated.
         StepUpMethod::Webauthn => AuthLevel::Elevated,
@@ -673,6 +678,14 @@ impl SecondFactors {
                     .map(PendingOutcome::SignedIn);
             }
         };
+        // A context whose verified factor is kept owes only the passkey
+        // registration: a repeat after a lost answer gets that step again,
+        // and no code is judged (nor counted) a second time.
+        if let LiveCaller::Pending(pending, _) = &caller
+            && sign_in.may_register_passkey(login_policy, pending).await?
+        {
+            return Ok(PendingOutcome::RegisterPasskey);
+        }
         // Verifying the code spends its TOTP step: a delivery this host cannot
         // make (a bearer step-up or a native completion without a token
         // signer) is refused before it.
@@ -861,6 +874,18 @@ impl SecondFactors {
                 });
             }
         };
+        // A context whose verified factor is kept owes only the passkey
+        // registration: a repeat after a lost answer gets that step again,
+        // and no code is judged or spent a second time.
+        if sign_in.may_register_passkey(login_policy, &pending).await? {
+            return Ok(RecoveryCodeSpent {
+                session_id: pending.id,
+                remaining: sid_authn::second_factor::codes_left(credentials(sign_in), profile_id)
+                    .await?,
+                signed_in: None,
+                register_passkey: true,
+            });
+        }
         let identity = profile_id.to_string();
         sign_in.refuse_if_locked(&identity).await?;
         // The code is spent only in the commit that completes the sign-in:
