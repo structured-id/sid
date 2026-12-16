@@ -450,11 +450,21 @@ impl SignIn {
         if factors.is_empty() {
             return Err(owed);
         }
-        // Kept for as long as the context lives; a completion that finds none
-        // completes nothing.
+        // Kept for as long as the context lives, with the step-up the
+        // decision owes when an anomaly rule asked it; a completion that
+        // finds none completes nothing.
+        let requires_anomaly_step_up = matches!(
+            owed,
+            SignInError::Rules(SignInRefusal::StepUpAfterAnomaly(_))
+        );
         if !self
             .first_factor_proofs
-            .keep_admitted(&pending, assignment, completion.continuation)
+            .keep_admitted(
+                &pending,
+                assignment,
+                completion.continuation,
+                requires_anomaly_step_up,
+            )
             .await?
         {
             return Err(SignInError::Expired);

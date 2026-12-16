@@ -935,6 +935,7 @@ impl SignIn {
                 factors,
                 enrollable,
                 fence,
+                requires_anomaly_step_up,
             } => {
                 let mut session = Session::new_awaiting_second_factor(
                     profile.id,
@@ -944,9 +945,13 @@ impl SignIn {
                 );
                 session.user_agent_fingerprint = device_id;
                 session.external_sign_in = method.external_sign_in();
-                // Kept for as long as the context lives; a completion that
-                // finds none completes nothing.
-                let kept = self.first_factor_proofs.keep(&session, proved_by).await?;
+                // Kept for as long as the context lives, with the step-up the
+                // decision owes; a completion that finds none completes
+                // nothing.
+                let kept = self
+                    .first_factor_proofs
+                    .keep(&session, proved_by, requires_anomaly_step_up)
+                    .await?;
                 if !kept {
                     return Err(SignInError::Expired);
                 }

@@ -80,6 +80,16 @@ enum FirstFactorProof {
     },
 }
 
+/// What a pending context's first factor established: what it proved (none
+/// for a first factor that proved no credential of the account), and whether
+/// the decision that kept the context owes an anomaly rule's step-up. Both
+/// belong to this context and live as long as it does.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptFirstFactor {
+    proof: Option<FirstFactorProof>,
+    requires_anomaly_step_up: bool,
+}
+
 /// Whether `credential` is the one `(id, digest)` names, holding the same
 /// data.
 fn proves<O>((id, digest): (uuid::Uuid, [u8; 32]), credential: &Credential<O>) -> bool {
@@ -155,7 +165,7 @@ fn with_spend_receipt<O>(
 /// its completion commits only while that proof still holds. With it, the
 /// further factor a context verified before it owed only a registration.
 pub struct FirstFactorProofs {
-    proofs: ChallengeStore<Option<FirstFactorProof>>,
+    proofs: ChallengeStore<KeptFirstFactor>,
     factors: ChallengeStore<KeptFactor>,
 }
 
@@ -224,21 +234,23 @@ impl FirstFactorProofs {
     }
 
     /// Keep the credential `pending`'s first factor proved (none for a
-    /// first factor that proved no credential of the account) for as long as
-    /// the context lives; `false` when it could not be kept, and the context
+    /// first factor that proved no credential of the account), and whether
+    /// the decision owes an anomaly rule's step-up, for as long as the
+    /// context lives; `false` when it could not be kept, and the context
     /// must not be delivered (a completion that finds none completes
     /// nothing).
     pub async fn keep<O>(
         &self,
         pending: &Session<O>,
         proved_by: Option<&CredentialFence>,
+        requires_anomaly_step_up: bool,
     ) -> Result<bool, PendingError> {
         use sha2::Digest;
         let proof = proved_by.map(|fence| FirstFactorProof::Credential {
             credential: fence.id.0,
             digest: sha2::Sha256::digest(fence.data.expose()).into(),
         });
-        self.insert(pending, &proof).await
+        self.insert(pending, proof, requires_anomaly_step_up).await
     }
 
     /// Keep `assignment`, which an admitted sign-in returning to
@@ -249,23 +261,44 @@ impl FirstFactorProofs {
         pending: &Session<O>,
         assignment: PrincipalAssignmentFence,
         continuation: &str,
+        requires_anomaly_step_up: bool,
     ) -> Result<bool, PendingError> {
         let proof = Some(FirstFactorProof::Assignment {
             assignment,
             continuation: continuation.to_owned(),
         });
-        self.insert(pending, &proof).await
+        self.insert(pending, proof, requires_anomaly_step_up).await
     }
 
     async fn insert<O>(
         &self,
         pending: &Session<O>,
-        proof: &Option<FirstFactorProof>,
+        proof: Option<FirstFactorProof>,
+        requires_anomaly_step_up: bool,
+    ) -> Result<bool, PendingError> {
+        let kept = KeptFirstFactor {
+            proof,
+            requires_anomaly_step_up,
+        };
+        Ok(self
+            .proofs
+            .insert_until(&pending.id.to_string(), &kept, pending.expires_at)
+            .await?)
+    }
+
+    /// Whether the decision that kept `pending` owes an anomaly rule's
+    /// step-up. A context whose record is gone has ended: nothing continues
+    /// it.
+    pub async fn requires_anomaly_step_up<O>(
+        &self,
+        pending: &Session<O>,
     ) -> Result<bool, PendingError> {
         Ok(self
             .proofs
-            .insert_until(&pending.id.to_string(), proof, pending.expires_at)
-            .await?)
+            .read(&pending.id.to_string())
+            .await?
+            .ok_or(PendingError::SessionEnded)?
+            .requires_anomaly_step_up)
     }
 
     /// The continuation `pending`'s admitted sign-in was returning to;
@@ -275,7 +308,10 @@ impl FirstFactorProofs {
         pending: &Session<O>,
     ) -> Result<Option<String>, PendingError> {
         Ok(match self.proofs.read(&pending.id.to_string()).await? {
-            Some(Some(FirstFactorProof::Assignment { continuation, .. })) => Some(continuation),
+            Some(KeptFirstFactor {
+                proof: Some(FirstFactorProof::Assignment { continuation, .. }),
+                ..
+            }) => Some(continuation),
             _ => None,
         })
     }
@@ -295,7 +331,8 @@ impl FirstFactorProofs {
             .proofs
             .read(&pending.id.to_string())
             .await?
-            .ok_or(PendingError::SessionEnded)?;
+            .ok_or(PendingError::SessionEnded)?
+            .proof;
         let (id, digest) = match proof {
             None => return Ok(None),
             Some(FirstFactorProof::Assignment { assignment, .. }) => {
@@ -629,6 +666,11 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     let now = Timestamp::now();
     let requirements = host.requirements(owner).await?;
     let completed_by = factor.completes(&pending);
+    // A factor too weak for the step-up the decision owes completes nothing,
+    // whatever the policy alone would accept.
+    if !owed_step_up_answered(host, &pending, &completed_by).await? {
+        return Err(PendingError::StepUp(owed_step_up()).into());
+    }
     if !factor.meets(&requirements, &pending, now)
         && only_registration_left(&requirements, &completed_by, now)
     {
@@ -735,21 +777,42 @@ fn only_registration_left<O>(
         && requirements.unmet(session, now).only_enrollment()
 }
 
+/// Whether `proved`, what `pending` has proved so far, answers the anomaly
+/// rule's step-up its decision owes, if it owes one: by the same criterion
+/// the rules apply, the multi-factor level. A registration adds no level, so
+/// it never answers it.
+async fn owed_step_up_answered<H: PendingSignInHost>(
+    host: &H,
+    pending: &Session<H::Owner>,
+    proved: &Session<H::Owner>,
+) -> Result<bool, H::Error> {
+    Ok(!host.proofs().requires_anomaly_step_up(pending).await?
+        || crate::sign_in_security::answers_anomaly_step_up(proved.assurance_level))
+}
+
+/// The step-up an anomaly rule's step-up still owed asks: a second factor.
+fn owed_step_up() -> crate::login_policy::Unmet {
+    crate::login_policy::Unmet {
+        amr: vec!["mfa".to_owned()],
+        ..Default::default()
+    }
+}
+
 /// Whether `pending` may register the passkey its sign-in owes now: its
 /// authentication so far (with a factor kept for it) meets everything but
-/// that registration. A registration may not stand in for a factor the
-/// account's protection or the policy still asks first.
+/// that registration, and answers an anomaly rule's step-up its decision
+/// owes. A registration may not stand in for a factor the account's
+/// protection, the policy or the rules still ask first.
 pub async fn may_register_passkey<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
     let requirements = host.requirements(pending.profile_id).await?;
     let proved = host.proofs().proved(host.operations(), pending).await?;
-    Ok(only_registration_left(
-        &requirements,
-        &proved,
-        Timestamp::now(),
-    ))
+    Ok(
+        only_registration_left(&requirements, &proved, Timestamp::now())
+            && owed_step_up_answered(host, pending, &proved).await?,
+    )
 }
 
 /// Complete `pending` once it registered the passkey its sign-in owed: the
@@ -776,6 +839,11 @@ pub async fn complete_registration<H: PendingSignInHost>(
         let proved = host.proofs().proved(host.operations(), &pending).await?;
         if let LoginDecision::StepUp(unmet) = requirements.decide(&proved, Timestamp::now()) {
             return Err(PendingError::StepUp(unmet).into());
+        }
+        // The registration proved nothing: a step-up the decision owes is
+        // answered only by what the context proved before it.
+        if !owed_step_up_answered(host, &pending, &proved).await? {
+            return Err(PendingError::StepUp(owed_step_up()).into());
         }
         match commit_completion(
             host,

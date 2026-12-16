@@ -338,6 +338,89 @@ async fn a_finish_registering_nothing_skips_no_factor_an_anomaly_asks() {
     assert_eq!(passkeys(&svc, profile).await, 0);
 }
 
+/// A sign-in from a new device, under a policy that a password meets but that
+/// requires a passkey (one that does not count as a second factor), owes the
+/// anomaly rule's step-up first: the passkey registration is refused until a
+/// factor answers it, and no session is given. The same sign-in then enrolls
+/// and gives its first factor, registers the passkey and completes once, at
+/// that factor's level. Bug prevented: a sign-in whose decision owed a
+/// step-up registering the passkey straight away, the registration standing
+/// in for the factor the rule asked.
+#[tokio::test]
+async fn an_anomaly_step_up_comes_before_the_required_passkey() {
+    let (svc, policy, profile) = services(requiring(&[], false), None).await;
+    let mut client = guarded(&svc).await;
+    let known = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    svc.auth
+        .opaque_login_finish(from_device("198.51.100.23", "known-device", known))
+        .await
+        .expect("the first device signs in");
+    *policy.0.lock().unwrap() = LoginRequirements {
+        passkey_satisfies_mfa: false,
+        ..requiring(&[], true)
+    };
+    let sessions = svc.mock_storage.sessions_of(profile);
+
+    let finish = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let first = svc
+        .auth
+        .opaque_login_finish(from_device("203.0.113.45", "another-device", finish))
+        .await
+        .expect("a pending context for the new device");
+    let pending_token = bearer(&first);
+    assert!(first.into_inner().second_factors.is_empty());
+
+    let early = client
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .expect_err("the step-up comes before the registration");
+    assert_eq!(early.code(), Code::FailedPrecondition, "{early:?}");
+    assert_eq!(passkeys(&svc, profile).await, 0);
+    assert_eq!(svc.mock_storage.sessions_of(profile), sessions + 1);
+
+    // The first factor, enrolled and given within the same sign-in.
+    let seed = svc
+        .auth
+        .start_totp_enrollment(pending_step(&pending_token, StartTotpEnrollmentRequest {}))
+        .await
+        .expect("the first enrollment starts")
+        .into_inner()
+        .shared_secret;
+    svc.auth
+        .finish_totp_enrollment(pending_step(
+            &pending_token,
+            FinishTotpEnrollmentRequest {
+                code: sid_authn::generate_current_totp(&seed),
+            },
+        ))
+        .await
+        .expect("the first enrollment commits");
+    let verified = svc
+        .auth
+        .verify_totp(pending_step(
+            &pending_token,
+            VerifyTotpRequest {
+                code: sid_authn::generate_next_totp(&seed),
+            },
+        ))
+        .await
+        .expect("the factor answers the step-up")
+        .into_inner();
+    assert!(verified.verified && verified.session_id.is_none());
+    assert_eq!(verified.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let completed = register_within(&mut client, &pending_token, &mut key)
+        .await
+        .expect("the registration completes the same sign-in")
+        .into_inner();
+    let session_id = sid_ids_proto::required(completed.session_id.as_ref()).unwrap();
+    let session = svc.storage.get_session(session_id).await.unwrap().unwrap();
+    assert!(!session.is_provisional);
+    assert_eq!(session.assurance_level, AuthLevel::Standard);
+    assert_eq!(passkeys(&svc, profile).await, 1);
+}
+
 /// A verification whose answer was lost, repeated with the same code, gets
 /// the same next step (the registration) and judges no code again: the
 /// factor was kept with the context, a TOTP step is used once, and a retry

@@ -225,6 +225,15 @@ fn ctx() -> MutationContext {
 /// A browser sign-in of a new account whose password proved its first
 /// factor and now awaits its second: the stored context and its password.
 async fn pending(h: &Host) -> (Session<ProfileId>, CredentialFence) {
+    pending_kept(h, false).await
+}
+
+/// [`pending`], its decision owing an anomaly rule's step-up when
+/// `requires_anomaly_step_up`.
+async fn pending_kept(
+    h: &Host,
+    requires_anomaly_step_up: bool,
+) -> (Session<ProfileId>, CredentialFence) {
     let profile = Profile::new(Some("alice"));
     h.store.create_profile(&profile, ctx()).await.unwrap();
     let password = Credential::new(
@@ -245,7 +254,12 @@ async fn pending(h: &Host) -> (Session<ProfileId>, CredentialFence) {
         vec!["pwd".to_string()],
     );
     BrowserCredential::bind(&mut session);
-    assert!(h.proofs.keep(&session, Some(&fence)).await.unwrap());
+    assert!(
+        h.proofs
+            .keep(&session, Some(&fence), requires_anomaly_step_up)
+            .await
+            .unwrap()
+    );
     h.store
         .create_session_atomic(&session, 0, None, ctx())
         .await

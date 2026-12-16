@@ -79,8 +79,16 @@ impl AttemptAuthentication<'_> {
             Self::Local { assurance, .. } => *assurance,
             Self::Accepted(evidence) => evidence.assurance_level,
         };
-        level >= AuthLevel::Standard
+        answers_anomaly_step_up(level)
     }
+}
+
+/// Whether an authentication established at `level` is the stronger sign-in
+/// an anomaly rule's step-up asks for: the multi-factor level, whatever
+/// methods reached it. One criterion for the rules and for a pending sign-in
+/// that still owes that step-up.
+pub fn answers_anomaly_step_up(level: AuthLevel) -> bool {
+    level >= AuthLevel::Standard
 }
 
 /// One verified sign-in as the rules see it.
@@ -289,6 +297,10 @@ pub enum FirstFactor {
         factors: Vec<sid_proto::sid::v1::StepUpMethod>,
         enrollable: Vec<sid_proto::sid::v1::StepUpMethod>,
         fence: Option<sid_core::models::ActorFence>,
+        /// Whether an anomaly rule's step-up owes the factor: the pending
+        /// context keeps this, so no continuation (a passkey registration
+        /// among them) completes it before a confirmation answers it.
+        requires_anomaly_step_up: bool,
     },
 }
 
@@ -386,6 +398,7 @@ where
             factors,
             enrollable,
             fence: requirements.fence,
+            requires_anomaly_step_up: matches!(owed, SignInRefusal::StepUpAfterAnomaly(_)),
         },
         admission,
     ))
