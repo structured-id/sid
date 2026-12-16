@@ -196,6 +196,70 @@ async fn an_issuer_without_rs256_publishes_no_discovery() {
     assert_eq!(id_token_algorithms(&signer), Err(NoRs256));
 }
 
+/// The holder's grants: `given_name` and `email` shared with their reviewed
+/// values (the email unverified when approved), and a `family_name` grant
+/// recorded without a reviewed value.
+fn approved() -> Vec<ClaimGrant> {
+    use sid_core::models::{ConsentMode, DisclosedValue};
+    let mut consent =
+        sid_core::models::ConsentRecord::new(sid_core::models::ProfileId::generate(), "rp");
+    consent.grant_claim("given_name", ClaimType::Data, ConsentMode::Static);
+    consent.grant_claim("email", ClaimType::Data, ConsentMode::Static);
+    consent.grant_claim("family_name", ClaimType::Data, ConsentMode::Static);
+    consent.grants[0].disclosed = Some(DisclosedValue {
+        value: "Alice".into(),
+        verified: None,
+    });
+    consent.grants[1].disclosed = Some(DisclosedValue {
+        value: "alice@sid.example.com".into(),
+        verified: Some(false),
+    });
+    consent.grants
+}
+
+/// An email the holder approved is released only to a token whose scopes
+/// ask for it: for `openid profile` UserInfo carries the approved name and
+/// no email, even when the client registered a SID requirement for the email
+/// (that affects the review and the SID result, not this endpoint;
+/// auth/consent-flow.md, UserInfo for the identity already selected). Bug
+/// prevented: UserInfo widened by the client's current registration.
+#[test]
+fn an_approved_email_is_released_only_to_its_scope() {
+    let grants = approved();
+    let profile = released("s".into(), "openid profile", &grants);
+    assert_eq!(profile.given_name.as_deref(), Some("Alice"));
+    assert_eq!((profile.email, profile.email_verified), (None, None));
+
+    let email = released("s".into(), "openid email", &grants);
+    assert_eq!(email.email.as_deref(), Some("alice@sid.example.com"));
+    assert_eq!(email.email_verified, Some(false));
+    assert_eq!(email.given_name, None);
+}
+
+/// UserInfo delivers only what the holder approved, for the claims the
+/// token's scopes ask for (OIDC Core 1.0 §5.4): `openid` alone asks for
+/// none, a grant without a reviewed value is left out, and with nothing
+/// shared the answer is the `sub` alone.
+#[test]
+fn userinfo_releases_the_approved_values_only() {
+    let grants = approved();
+    let none = released("s".into(), "openid", &grants);
+    assert_eq!(none.sub, "s");
+    assert!(none.given_name.is_none() && none.email.is_none());
+
+    let all = released("s".into(), "openid profile email phone", &grants);
+    assert_eq!(all.given_name.as_deref(), Some("Alice"));
+    assert!(
+        all.family_name.is_none(),
+        "granted without a reviewed value"
+    );
+    assert!(all.preferred_username.is_none() && all.phone_number.is_none());
+
+    let nothing = released("s".into(), "openid profile email", &[]);
+    assert_eq!(nothing.sub, "s");
+    assert!(nothing.given_name.is_none() && nothing.email.is_none());
+}
+
 /// The JWK Set is read from the stored public keys: an issuer whose signing
 /// keys this installation cannot open (a restore without its master key)
 /// still publishes every key, newest first, so relying parties keep

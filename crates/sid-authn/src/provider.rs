@@ -7,10 +7,16 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sid_core::Result as SidResult;
-use sid_core::models::{IssuerPublicKey, IssuerSigningKey, OidcIssuer, SigningAlgorithm};
-use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata};
+use sid_core::models::{
+    ClaimGrant, ClaimType, IssuerPublicKey, IssuerSigningKey, OidcIssuer, Session, SessionId,
+    SigningAlgorithm,
+};
+use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata, UserInfo};
 
-use crate::issuer::{IssuerRegistry, IssuerSigner};
+use crate::dpop::{DPopError, DPopValidator};
+use crate::issuer::{IssuerRegistry, IssuerSigner, IssuerVerifier};
+use crate::jwt::AccessTokenClaims;
+use crate::resource::{self, Scheme, SenderError};
 
 /// The asymmetric algorithms a registered client key verifies, wherever a
 /// client authenticates with `private_key_jwt` (RFC 7523 §3).
@@ -181,6 +187,195 @@ pub async fn published_key_set(
     issuer: &OidcIssuer,
 ) -> SidResult<JsonWebKeySet> {
     Ok(key_set(registry.keys(issuer).await?))
+}
+
+/// What a UserInfo request presented: the token under its scheme, its
+/// sender proofs, and the request they must name as it was received.
+pub struct Presented<'a> {
+    pub scheme: Scheme,
+    pub token: &'a str,
+    pub proofs: &'a [&'a str],
+    pub method: &'a str,
+    pub uri: &'a str,
+}
+
+/// Why UserInfo is refused or failed (RFC 6750 §3.1, RFC 9449 §7.1).
+#[derive(Debug, thiserror::Error)]
+pub enum UserInfoRefusal {
+    /// No access token was presented.
+    #[error("an access token is required")]
+    NoToken,
+    /// The token presented under the scheme is not valid here: another
+    /// issuer's or resource's, revoked, of an ended session, or of a subject
+    /// that no longer stands for this grant.
+    #[error("the access token is not valid")]
+    InvalidToken(Scheme),
+    /// The proof of possession does not hold; `challenge` says what the
+    /// client must send.
+    #[error("the proof of possession is not valid")]
+    Proof { challenge: String },
+    /// A valid token not issued for UserInfo: it lacks `openid`
+    /// (`insufficient_scope`).
+    #[error("the access token lacks the openid scope")]
+    InsufficientScope(Scheme),
+    /// A dependency the decision needs cannot answer now; the client retries.
+    #[error("{what} unavailable: {cause}")]
+    Unavailable { what: &'static str, cause: String },
+    #[error("store: {0}")]
+    Store(#[from] sid_core::Error),
+}
+
+/// The issuing authority's side of UserInfo: its sessions, its revocation of
+/// access tokens where it has one, and the subject and effective disclosure
+/// of a grant (auth/consent-flow.md, UserInfo for the identity already
+/// selected). How it represents the subject stays private to it.
+#[async_trait::async_trait]
+pub trait UserInfoSource: Send + Sync {
+    /// The authenticated account a session belongs to.
+    type Owner: Send + Sync;
+
+    /// The session `id`, if it is stored.
+    async fn session(&self, id: SessionId) -> SidResult<Option<Session<Self::Owner>>>;
+
+    /// Whether the token was revoked by its `jti` or its session, where the
+    /// issuer revokes access tokens; the cause when that cannot be told now.
+    async fn revoked(&self, claims: &AccessTokenClaims) -> Result<bool, String>;
+
+    /// The effective disclosure of the subject `owner` was issued as
+    /// `claims.sub` for `claims`' client: `None` when that subject no longer
+    /// stands for this grant, empty when it stands and shares nothing. It is
+    /// the subject already issued: nothing is selected or allocated here.
+    async fn disclosure(
+        &self,
+        owner: &Self::Owner,
+        claims: &AccessTokenClaims,
+    ) -> SidResult<Option<Vec<ClaimGrant>>>;
+}
+
+/// UserInfo at the issuer `verifier` verifies for (OIDC Core 1.0 §5.3): the
+/// token must be one it signed for its UserInfo resource, unrevoked, sent
+/// under its key binding when it has one (with `dpop` the issuer's proof
+/// validator; without one only unbound Bearer tokens are served), for the
+/// `openid` scope, of a session that still exists, whose subject still
+/// stands. The answer carries the token's `sub` and the disclosed values the
+/// token's scopes ask for.
+pub async fn user_info<S: UserInfoSource + ?Sized>(
+    source: &S,
+    verifier: &IssuerVerifier,
+    dpop: Option<&DPopValidator>,
+    presented: Option<Presented<'_>>,
+) -> Result<UserInfo, UserInfoRefusal> {
+    let presented = presented.ok_or(UserInfoRefusal::NoToken)?;
+    let scheme = presented.scheme;
+    let invalid = || UserInfoRefusal::InvalidToken(scheme);
+    // Only this issuer's tokens for its UserInfo resource: a sibling issuer's
+    // or a sign-in token names another `iss` or key, and a token for another
+    // resource another `aud` (RFC 9068 §4).
+    let endpoint = crate::issuer::userinfo_endpoint(verifier.issuer());
+    let claims = verifier
+        .validate_access_token_for(presented.token, &endpoint)
+        .map_err(|_| invalid())?;
+    match source.revoked(&claims).await {
+        Ok(false) => {}
+        Ok(true) => return Err(invalid()),
+        Err(cause) => {
+            return Err(UserInfoRefusal::Unavailable {
+                what: "token revocation state",
+                cause,
+            });
+        }
+    }
+    let bound = claims.cnf.as_ref().map(|cnf| cnf.jkt.as_str());
+    match dpop {
+        // A key-bound token needs its proof for this request (RFC 9449 §7.1),
+        // naming it as it was received.
+        Some(dpop) => resource::check_sender(
+            dpop,
+            scheme,
+            presented.token,
+            bound,
+            presented.proofs,
+            presented.method,
+            Some(presented.uri),
+        )
+        .await
+        .map_err(|e| match e {
+            // An unreachable replay record cannot rule out a replay; the
+            // client retries the same request with a new proof.
+            SenderError::Proof(DPopError::ReplayStoreUnavailable) => UserInfoRefusal::Unavailable {
+                what: "DPoP replay record",
+                cause: "replay store unreachable".to_owned(),
+            },
+            other => {
+                tracing::debug!(error = %other, "UserInfo: sender constraint not met");
+                UserInfoRefusal::Proof {
+                    challenge: other.challenge().to_string(),
+                }
+            }
+        })?,
+        // An issuer without proofs serves only unbound Bearer tokens.
+        None if scheme != Scheme::Bearer || bound.is_some() => return Err(invalid()),
+        None => {}
+    }
+    // RFC 6750 §3.1: a token without `openid` was not issued for UserInfo.
+    if !claims.scope.split_whitespace().any(|s| s == "openid") {
+        return Err(UserInfoRefusal::InsufficientScope(scheme));
+    }
+    let session_id = SessionId::parse(&claims.sid).map_err(|_| invalid())?;
+    let session = source
+        .session(session_id)
+        .await?
+        .filter(|session| !session.is_expired())
+        .ok_or_else(invalid)?;
+    let disclosed = source
+        .disclosure(&session.profile_id, &claims)
+        .await?
+        .ok_or_else(invalid)?;
+    // `sub` as the token carries it: the ID token of this client under the
+    // same hop carried the same value (OIDC Core 1.0 §5.3.2).
+    Ok(released(claims.sub, &claims.scope, &disclosed))
+}
+
+/// The UserInfo of `sub`: the active `disclosed` grants the token's `scopes`
+/// ask for (OIDC Core 1.0 §5.4), each as approved, with its verification
+/// where the approval recorded one. A claim not shared, or not asked for by
+/// these scopes, is left out: a registered SID requirement affects review
+/// and the SID result, not this endpoint (auth/consent-flow.md, OIDC scope
+/// requests). An attestation releases only its verification.
+pub fn released(sub: String, scopes: &str, disclosed: &[ClaimGrant]) -> UserInfo {
+    let scopes: Vec<String> = scopes.split_whitespace().map(str::to_owned).collect();
+    let asked = sid_core::models::consent::scope_claims(&scopes);
+    let mut info = UserInfo {
+        sub,
+        ..UserInfo::default()
+    };
+    for grant in disclosed.iter().filter(|g| g.is_active()) {
+        let Some(approved) = grant
+            .disclosed
+            .as_ref()
+            .filter(|_| asked.contains(&grant.claim_name.as_str()))
+        else {
+            continue;
+        };
+        let value = (grant.claim_type == ClaimType::Data).then(|| approved.value.clone());
+        match grant.claim_name.as_str() {
+            "name" => info.name = value,
+            "given_name" => info.given_name = value,
+            "family_name" => info.family_name = value,
+            "middle_name" => info.middle_name = value,
+            "preferred_username" => info.preferred_username = value,
+            "email" => {
+                info.email = value;
+                info.email_verified = approved.verified;
+            }
+            "phone_number" => {
+                info.phone_number = value;
+                info.phone_number_verified = approved.verified;
+            }
+            _ => {}
+        }
+    }
+    info
 }
 
 #[cfg(test)]
