@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use sid_authn::auth_mail::{
-    AuthMailDelivery, AuthMessage, OwedMail, dispatch as send, link, minutes_left,
+    AuthMailDelivery, AuthMessage, OwedMail, dispatch as send, minutes_left,
 };
 use sid_authn::magic_link::{MagicLinkError, MagicLinkService};
 use sid_authn::otp::{OTP_EMAIL_KIND, OtpError, OtpPurpose, OtpService};
@@ -110,15 +110,16 @@ impl WorkHandler for MagicLinkMail {
             Err(e @ MagicLinkError::Sealed(_)) => return WorkOutcome::Permanent(e.to_string()),
             Err(e) => return WorkOutcome::Retry(format!("read the link: {e}")),
         };
-        let link = link(&self.page, id, pending.token.expose_secret());
         send(
             self.delivery.as_ref(),
-            OwedMail {
-                message: AuthMessage::MagicLink,
-                destination: pending.destination,
-                secret: SecretString::from(link.to_string()),
-                expires_minutes: minutes_left(pending.expires_at),
-            },
+            OwedMail::link(
+                AuthMessage::MagicLink,
+                &self.page,
+                id,
+                pending.token.expose_secret(),
+                pending.destination,
+                pending.expires_at,
+            ),
         )
         .await
     }
@@ -245,15 +246,16 @@ impl WorkHandler for ResetMail {
             Err(e @ PasswordResetError::Sealed(_)) => return WorkOutcome::Permanent(e.to_string()),
             Err(e) => return WorkOutcome::Retry(format!("read the reset: {e}")),
         };
-        let link = link(&self.page, id, pending.token.expose_secret());
         send(
             self.delivery.as_ref(),
-            OwedMail {
-                message: AuthMessage::PasswordReset,
-                destination: pending.destination,
-                secret: SecretString::from(link.to_string()),
-                expires_minutes: minutes_left(pending.expires_at),
-            },
+            OwedMail::link(
+                AuthMessage::PasswordReset,
+                &self.page,
+                id,
+                pending.token.expose_secret(),
+                pending.destination,
+                pending.expires_at,
+            ),
         )
         .await
     }
