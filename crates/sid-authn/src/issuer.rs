@@ -412,12 +412,15 @@ pub async fn ensure_issuer_resource(
         Ok(()) | Err(SidError::Conflict(_)) => {}
         Err(e) => return Err(e),
     }
-    storage
+    // The registration read back may be another replica's, of an earlier
+    // release: it is reconciled as a stored one is.
+    let stored = storage
         .protected_resource_by_indicator(issuer.id, &indicator)
         .await?
         .ok_or_else(|| {
             SidError::Storage(format!("{name} resource missing right after it was stored"))
-        })
+        })?;
+    with_actions(storage, issuer, &indicator, stored, scopes, name).await
 }
 
 /// `stored`, the registered resource of an issuer API, holding every action
