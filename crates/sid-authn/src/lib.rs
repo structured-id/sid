@@ -79,6 +79,8 @@ pub mod principal_contest;
 #[cfg(feature = "oidc-provider")]
 pub mod provider;
 pub(crate) mod recovery;
+#[cfg(feature = "oidc-provider")]
+pub mod registered_client;
 pub mod relying_party;
 pub mod resource;
 pub mod resource_token;

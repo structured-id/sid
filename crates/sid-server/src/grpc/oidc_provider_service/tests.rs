@@ -114,7 +114,7 @@ fn test_form_authorize_request() {
             "response_type=code&client_id=app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&prompt=login&max_age=60&nonce=n&extra=1",
             None,
         ),
-        form_authorize_request,
+        oauth_http::authorize_request,
     )
     .unwrap_or_else(|_| panic!("a form"));
     let request = typed.into_inner().unwrap();
@@ -137,7 +137,7 @@ fn test_form_authorize_request_refuses_a_malformed_max_age() {
             "client_id=app&max_age=",
             None,
         ),
-        form_authorize_request,
+        oauth_http::authorize_request,
     )
     .unwrap_or_else(|_| panic!("a form"));
     assert_eq!(typed.into_inner().unwrap().max_age, None);
@@ -148,7 +148,7 @@ fn test_form_authorize_request_refuses_a_malformed_max_age() {
                 &format!("client_id=app&max_age={max_age}"),
                 None,
             ),
-            form_authorize_request,
+            oauth_http::authorize_request,
         )
         .unwrap_or_else(|_| panic!("a form"));
         assert!(typed.into_inner().is_err(), "{max_age:?}");

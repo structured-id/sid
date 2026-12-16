@@ -365,42 +365,6 @@ fn continuation(issuer_url: &str, client_id: &str, reference: &str) -> Option<ur
     Some(url)
 }
 
-/// The authorization request a POSTed form makes (OIDC Core 1.0 §3.1.2.1);
-/// parameters the endpoint does not know are ignored (RFC 6749 §3.1). A
-/// `max_age` that is not a count of seconds refuses the form.
-fn form_authorize_request(
-    form: &mut Form,
-    issuer_handle: String,
-) -> Result<OAuth2AuthorizeRequest, ()> {
-    let max_age = form
-        .take("max_age")
-        .map(|value| value.parse::<u32>())
-        .transpose()
-        .map_err(|_| ())?;
-    Ok(OAuth2AuthorizeRequest {
-        client_id: form.take("client_id").unwrap_or_default(),
-        redirect_uri: form.take("redirect_uri").unwrap_or_default(),
-        response_type: form.take("response_type").unwrap_or_default(),
-        scope: form.take("scope"),
-        state: form.take("state"),
-        code_challenge: form.take("code_challenge"),
-        code_challenge_method: form.take("code_challenge_method"),
-        nonce: form.take("nonce"),
-        acr_values: form.take("acr_values"),
-        issuer_handle,
-        resource: form.take_all("resource"),
-        prompt: form.take("prompt"),
-        max_age,
-        request_uri: form.take("request_uri"),
-        // By its name, as the GET form carries it; a value this issuer does
-        // not know states no choice.
-        sign_in: form
-            .take("sign_in")
-            .and_then(|value| sid_proto::sid::v1::SignInEntry::from_str_name(&value))
-            .map(|entry| entry as i32),
-    })
-}
-
 impl OidcProviderServiceImpl {
     /// The issuer whose endpoint the route with `handle` reached (the root
     /// route has none; see [`sid::oauth::OAuth::routed_issuer`]); `None` for
@@ -597,7 +561,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
         request: Request<ProtocolRequest>,
     ) -> Result<Response<HttpBody>, Status> {
         let refused = || oauth_http::page(400, "Authorization request refused: invalid_request");
-        match form_request(request, form_authorize_request) {
+        match form_request(request, oauth_http::authorize_request) {
             Ok((typed, _)) => {
                 let (metadata, extensions, parsed) = typed.into_parts();
                 match parsed {
@@ -608,7 +572,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
                         )
                         .await
                     }
-                    Err(()) => Ok(refused()),
+                    Err(oauth_http::MalformedMaxAge) => Ok(refused()),
                 }
             }
             Err(_) => Ok(refused()),

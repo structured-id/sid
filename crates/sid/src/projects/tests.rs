@@ -85,7 +85,7 @@ fn test_application_type_mapping_roundtrip() {
         ApplicationType::Api,
         ApplicationType::Spa,
     ] {
-        let proto_type = view::application_type_to_proto(app_type);
+        let proto_type = sid_authn::registered_client::application_type_to_proto(app_type);
         let back = proto_to_app_type(proto_type.into());
         assert_eq!(back, app_type);
     }

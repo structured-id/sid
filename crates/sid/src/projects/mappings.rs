@@ -55,27 +55,3 @@ fn transform_from_wire(wire: common::ClaimTransform) -> Option<ClaimTransform> {
         Kind::Join(separator) => ClaimTransform::Join(separator),
     })
 }
-
-/// The wire form of a stored mapping.
-pub(super) fn claim_mapping_to_wire(mapping: &ClaimMapping) -> common::ClaimMapping {
-    use common::claim_transform::Kind;
-    common::ClaimMapping {
-        source: mapping.source.clone(),
-        target: mapping.target.clone(),
-        transform: mapping
-            .transform
-            .as_ref()
-            .map(|transform| common::ClaimTransform {
-                kind: Some(match transform {
-                    ClaimTransform::Uppercase => Kind::Uppercase(()),
-                    ClaimTransform::Lowercase => Kind::Lowercase(()),
-                    ClaimTransform::NamesOnly => Kind::NamesOnly(()),
-                    ClaimTransform::IdsOnly => Kind::IdsOnly(()),
-                    ClaimTransform::Flatten => Kind::Flatten(()),
-                    ClaimTransform::Prefix(prefix) => Kind::Prefix(prefix.clone()),
-                    ClaimTransform::Join(separator) => Kind::Join(separator.clone()),
-                }),
-            }),
-        when: mapping.condition.clone(),
-    }
-}
