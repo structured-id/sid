@@ -35,22 +35,21 @@ impl IntoStatus for CallerError {
 /// sender constraint (RFC 9449 §7.1).
 #[allow(clippy::result_large_err)]
 pub fn bearer_token<T>(request: &Request<T>) -> Result<&str, Status> {
-    let unauthenticated = || CallerError::Unauthenticated.into_status();
-    let header = request
-        .metadata()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(unauthenticated)?;
-    let (scheme, token) = header.split_once(' ').ok_or_else(unauthenticated)?;
-    // RFC 7235 §2.1: the auth-scheme is case-insensitive.
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return Err(unauthenticated());
-    }
+    presented_bearer(request.metadata()).ok_or_else(|| CallerError::Unauthenticated.into_status())
+}
+
+/// The bearer token `metadata` presents (RFC 6750 §2.1), read as every
+/// endpoint reads it: the scheme case-insensitive (RFC 7235 §2.1), the
+/// token without surrounding whitespace and not empty; any other value
+/// presents none.
+pub fn presented_bearer(metadata: &tonic::metadata::MetadataMap) -> Option<&str> {
+    let (scheme, token) = metadata
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
     let token = token.trim();
-    if token.is_empty() {
-        return Err(unauthenticated());
-    }
-    Ok(token)
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }
 
 /// Verify the bearer access token of `request` (see [`authenticate_token`]);

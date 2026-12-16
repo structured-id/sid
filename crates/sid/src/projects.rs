@@ -12,10 +12,6 @@
 
 use std::sync::Arc;
 
-use argon2::{
-    Argon2,
-    password_hash::{PasswordHasher, phc::PasswordHash},
-};
 use prost::Message;
 use secrecy::{ExposeSecret, SecretBox};
 use sid_authn::caller::{Caller, CallerError};
@@ -2689,9 +2685,10 @@ fn generate_client_secret() -> SecretBox<String> {
     SecretBox::new(Box::new(hex))
 }
 
+/// The stored hash of a client secret, as the token endpoint's verifier
+/// reads it ([`sid_authn::oauth2::OAuth2Server::hash_client_secret`]).
 fn hash_secret(secret: &str) -> Result<String, ProjectError> {
-    PasswordHasher::<PasswordHash>::hash_password(&Argon2::default(), secret.as_bytes())
-        .map(|h| h.to_string())
+    sid_authn::oauth2::OAuth2Server::hash_client_secret(secret)
         .map_err(|e| internal("hash client secret", e))
 }
 
