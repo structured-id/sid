@@ -5,11 +5,11 @@
 //! issuer the handle names; there is no issuer-less endpoint and no fallback
 //! to another issuer.
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sid_authn::provider::{self, AuthenticatedEndpoint, NoRs256, Served};
 use sid_authn::resource::{self, Scheme, SenderError};
 use sid_core::Error as SidError;
-use sid_core::models::{IssuerPublicKey, OidcIssuer, SessionId, SigningAlgorithm};
-use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata, UserInfo};
+use sid_core::models::{OidcIssuer, SessionId};
+use sid_proto::sid::v1::{JsonWebKeySet, ProviderMetadata, UserInfo};
 
 use super::OAuth;
 
@@ -56,83 +56,44 @@ pub struct Presented<'a> {
     pub uri: &'a str,
 }
 
-fn strings(values: &[&str]) -> Vec<String> {
-    values.iter().map(|v| (*v).to_string()).collect()
-}
-
-/// The asymmetric algorithms a registered client key verifies, wherever a
-/// client authenticates with `private_key_jwt`.
-const CLIENT_ASSERTION_ALGORITHMS: &[&str] = &[
-    "EdDSA", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+/// Client authentication at the token and revocation endpoints: a public
+/// client names itself (RFC 7009 §2.1).
+const CLIENT_AUTH_METHODS: &[&str] = &[
+    "client_secret_basic",
+    "client_secret_post",
+    "private_key_jwt",
+    "none",
 ];
 
-/// The metadata of the issuer at `issuer`, which signs ID tokens with
-/// `id_token_algorithms`: every endpoint under its URL. Only
-/// [`OAuth::provider_metadata`] answers with it, after checking what the
-/// issuer's signer can sign, so discovery has one answer.
-fn metadata(issuer: &str, id_token_algorithms: Vec<String>) -> ProviderMetadata {
-    ProviderMetadata {
-        issuer: issuer.to_string(),
-        authorization_endpoint: format!("{issuer}/oauth2/authorize"),
-        token_endpoint: format!("{issuer}/oauth2/token"),
-        userinfo_endpoint: Some(sid_authn::issuer::userinfo_endpoint(issuer)),
-        jwks_uri: format!("{issuer}/jwks"),
-        end_session_endpoint: Some(format!("{issuer}/oauth2/end-session")),
-        introspection_endpoint: Some(format!("{issuer}/oauth2/introspect")),
-        revocation_endpoint: Some(format!("{issuer}/oauth2/revoke")),
-        device_authorization_endpoint: Some(format!("{issuer}/oauth2/device")),
-        response_types_supported: strings(&["code"]),
-        grant_types_supported: strings(&[
-            "authorization_code",
-            "refresh_token",
-            "client_credentials",
-            "urn:ietf:params:oauth:grant-type:device_code",
-            "urn:ietf:params:oauth:grant-type:token-exchange",
-        ]),
-        // OIDC Core §8: `public` is issuer-relative. Within this issuer every
-        // client of the organization gets the same permitted subject for a
-        // user; other organizations and contours are other issuers.
-        subject_types_supported: strings(&["public"]),
-        // An ID token is signed in the algorithm agreed at its client's
-        // registration, RS256 unless the client named EdDSA.
-        id_token_signing_alg_values_supported: id_token_algorithms,
-        scopes_supported: strings(&["openid", "profile", "email", "offline_access"]),
-        token_endpoint_auth_methods_supported: strings(&[
+/// Every endpoint and capability the CE engine serves for its issuers.
+const SERVED: Served<'static> = Served {
+    grant_types: &[
+        "authorization_code",
+        "refresh_token",
+        "client_credentials",
+        "urn:ietf:params:oauth:grant-type:device_code",
+        "urn:ietf:params:oauth:grant-type:token-exchange",
+    ],
+    scopes: &["openid", "profile", "email", "offline_access"],
+    token_auth_methods: CLIENT_AUTH_METHODS,
+    userinfo: true,
+    end_session: true,
+    // Only an authenticated caller introspects (RFC 7662 §2.1, §4).
+    introspection: Some(AuthenticatedEndpoint {
+        auth_methods: &[
             "client_secret_basic",
             "client_secret_post",
             "private_key_jwt",
-            "none",
-        ]),
-        token_endpoint_auth_signing_alg_values_supported: strings(CLIENT_ASSERTION_ALGORITHMS),
-        // Revocation authenticates a client as the token endpoint does
-        // (RFC 7009 §2.1), a public one by naming itself.
-        revocation_endpoint_auth_methods_supported: strings(&[
-            "client_secret_basic",
-            "client_secret_post",
-            "private_key_jwt",
-            "none",
-        ]),
-        revocation_endpoint_auth_signing_alg_values_supported: strings(CLIENT_ASSERTION_ALGORITHMS),
-        // Only an authenticated caller introspects (RFC 7662 §2.1, §4).
-        introspection_endpoint_auth_methods_supported: strings(&[
-            "client_secret_basic",
-            "client_secret_post",
-            "private_key_jwt",
-        ]),
-        introspection_endpoint_auth_signing_alg_values_supported: strings(
-            CLIENT_ASSERTION_ALGORITHMS,
-        ),
-        code_challenge_methods_supported: strings(&["S256"]),
-        dpop_signing_alg_values_supported: strings(
-            sid_core::models::dpop::DPopProof::SIGNING_ALGORITHMS,
-        ),
-        backchannel_logout_supported: true,
-        backchannel_logout_session_supported: true,
-        // RFC 9207 §3: every authorization response names its issuer.
-        authorization_response_iss_parameter_supported: true,
-        registration_endpoint: Some(format!("{issuer}/oauth2/register")),
-    }
-}
+        ],
+    }),
+    revocation: Some(AuthenticatedEndpoint {
+        auth_methods: CLIENT_AUTH_METHODS,
+    }),
+    device_authorization: true,
+    registration: true,
+    dpop: true,
+    backchannel_logout: true,
+};
 
 /// The UserInfo of subject `sub`: the values `held`, the holder's consent to
 /// the token's client, discloses for the claims the token's `scopes` ask
@@ -200,55 +161,14 @@ impl OAuth {
     pub async fn provider_metadata(&self, handle: &str) -> Result<ProviderMetadata, ProviderError> {
         let issuer = self.issuer_by_handle(handle).await?;
         let signer = self.issuers.signer(&issuer).await?;
-        if !signer.signs(SigningAlgorithm::Rs256) {
-            return Err(ProviderError::NoRs256);
-        }
-        Ok(metadata(
-            &issuer.canonical_url,
-            [SigningAlgorithm::Rs256, SigningAlgorithm::EdDSA]
-                .into_iter()
-                .filter(|algorithm| signer.signs(*algorithm))
-                .map(|algorithm| algorithm.as_str().to_owned())
-                .collect(),
-        ))
+        provider::metadata(&signer, &SERVED).map_err(|NoRs256| ProviderError::NoRs256)
     }
 
     /// The public keys of the issuer `handle` names, newest generation
-    /// first, as the contract lists them.
+    /// first, as the contract lists them; none of them is opened.
     pub async fn jwks(&self, handle: &str) -> Result<JsonWebKeySet, ProviderError> {
         let issuer = self.issuer_by_handle(handle).await?;
-        let mut keys = self.issuers.public_keys(&issuer).await?;
-        keys.reverse();
-        Ok(JsonWebKeySet {
-            keys: keys
-                .into_iter()
-                .map(|(kid, public_key)| {
-                    let alg = public_key.algorithm().as_str().into();
-                    match public_key {
-                        // RFC 8037 §2.
-                        IssuerPublicKey::Ed25519(x) => JsonWebKey {
-                            kty: "OKP".into(),
-                            r#use: "sig".into(),
-                            alg,
-                            kid,
-                            crv: Some("Ed25519".into()),
-                            x: Some(URL_SAFE_NO_PAD.encode(x)),
-                            ..Default::default()
-                        },
-                        // RFC 7518 §6.3.1.
-                        IssuerPublicKey::Rsa { modulus, exponent } => JsonWebKey {
-                            kty: "RSA".into(),
-                            r#use: "sig".into(),
-                            alg,
-                            kid,
-                            n: Some(URL_SAFE_NO_PAD.encode(modulus)),
-                            e: Some(URL_SAFE_NO_PAD.encode(exponent)),
-                            ..Default::default()
-                        },
-                    }
-                })
-                .collect(),
-        })
+        Ok(provider::published_key_set(&self.issuers, &issuer).await?)
     }
 
     /// UserInfo at the issuer `handle` names: the token must be one this

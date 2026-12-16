@@ -1,53 +1,5 @@
 use super::*;
 
-/// Every endpoint this server serves is advertised, under the issuer URL
-/// whatever its path depth, and the issuer is copied byte for byte (no
-/// trailing slash added or removed).
-#[test]
-fn test_metadata_endpoints_are_under_the_issuer() {
-    let issuer = "https://sid.example.com/auth/i/0123456789abcdef0123456789abcdef";
-    let m = metadata(issuer, strings(&["RS256"]));
-    assert_eq!(m.issuer, issuer);
-    let optional = [
-        ("userinfo", &m.userinfo_endpoint),
-        ("end_session", &m.end_session_endpoint),
-        ("introspection", &m.introspection_endpoint),
-        ("revocation", &m.revocation_endpoint),
-        ("device_authorization", &m.device_authorization_endpoint),
-        ("registration", &m.registration_endpoint),
-    ]
-    .map(|(name, endpoint)| {
-        endpoint
-            .as_ref()
-            .unwrap_or_else(|| panic!("the served {name} endpoint is advertised"))
-    });
-    for endpoint in [&m.authorization_endpoint, &m.token_endpoint, &m.jwks_uri]
-        .into_iter()
-        .chain(optional)
-    {
-        assert!(
-            endpoint.starts_with(&format!("{issuer}/")),
-            "{endpoint} is not under {issuer}"
-        );
-    }
-}
-
-/// Only the code flow, S256 PKCE and public subjects are advertised, and the
-/// DPoP algorithms are the ones proofs are verified with.
-#[test]
-fn test_metadata_advertises_what_is_served() {
-    let m = metadata("https://sid.example.com/i/x", strings(&["RS256"]));
-    assert_eq!(m.response_types_supported, ["code"]);
-    assert_eq!(m.code_challenge_methods_supported, ["S256"]);
-    assert_eq!(m.subject_types_supported, ["public"]);
-    assert_eq!(
-        m.dpop_signing_alg_values_supported,
-        strings(sid_core::models::dpop::DPopProof::SIGNING_ALGORITHMS)
-    );
-    assert!(m.backchannel_logout_supported);
-    assert!(m.backchannel_logout_session_supported);
-}
-
 /// The holder's consent sharing `given_name` and `email` with their
 /// reviewed values, `phone_number` not shared, and a `family_name` grant
 /// recorded without a reviewed value.
@@ -96,10 +48,4 @@ fn test_userinfo_discloses_the_approved_values_only() {
 
     let without_consent = disclosed_claims("s".into(), "openid profile email", &[], None);
     assert!(without_consent.given_name.is_none() && without_consent.email.is_none());
-}
-
-#[test]
-fn test_strings_keeps_order() {
-    assert_eq!(strings(&["b", "a"]), ["b".to_string(), "a".to_string()]);
-    assert!(strings(&[]).is_empty());
 }

@@ -615,22 +615,13 @@ impl OidcProviderService for OidcProviderServiceImpl {
         let handle = self
             .provider_handle(&request.into_inner().issuer_handle)
             .await?;
-        let mut response = Response::new(
-            self.auth
-                .oauth()
-                .jwks(&handle)
-                .await
-                .map_err(provider_refusal)?,
-        );
-        // The same policy decides when a Standby key may sign.
-        let cache = sid_authn::issuer::JwksCachePolicy::DEFAULT.header();
-        response.metadata_mut().insert(
-            "cache-control",
-            cache
-                .parse()
-                .map_err(|_| Status::internal("JWKS cache header"))?,
-        );
-        Ok(response)
+        let keys = self
+            .auth
+            .oauth()
+            .jwks(&handle)
+            .await
+            .map_err(provider_refusal)?;
+        Ok(sid_infra::authn::provider::jwks_response(keys))
     }
 
     async fn get_user_info(

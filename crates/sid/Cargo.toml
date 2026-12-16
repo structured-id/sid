@@ -12,7 +12,7 @@ authors.workspace = true
 name = "sid"
 
 [dependencies]
-sid-authn = { workspace = true, features = ["keyed", "password-operation"] }
+sid-authn = { workspace = true, features = ["keyed", "password-operation", "oidc-provider"] }
 # The fixed CE built-in roles; no transport.
 sid-authz = { path = "../sid-authz", version = "0.2", default-features = false }
 sid-core = { workspace = true }
