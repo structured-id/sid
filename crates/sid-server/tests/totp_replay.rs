@@ -62,7 +62,9 @@ async fn verify(svc: &TestServices, bearer: &str, code: &str) -> Result<(), toni
         .map(|_| ())
 }
 
-/// The same code verifies once.
+/// The same code verifies once. The step-up it made is received again by
+/// the same request with the token it stopped, judging the code no second
+/// time; the code presented again with the elevated token is refused.
 #[tokio::test]
 async fn code_is_accepted_once() {
     let profile = test_profile();
@@ -71,8 +73,20 @@ async fn code_is_accepted_once() {
     let (bearer, _) = enrolled(&svc, &profile, &seed).await;
     let code = sid_authn::generate_current_totp(&seed);
 
-    verify(&svc, &bearer, &code).await.expect("first use");
-    let err = verify(&svc, &bearer, &code)
+    let first = svc
+        .auth
+        .verify_totp(authed(VerifyTotpRequest { code: code.clone() }, &bearer))
+        .await
+        .expect("first use");
+    let elevated = common::opaque_client::bearer(&first);
+    let again = svc
+        .auth
+        .verify_totp(authed(VerifyTotpRequest { code: code.clone() }, &bearer))
+        .await
+        .expect("the committed step-up, received again");
+    assert_eq!(common::opaque_client::bearer(&again), elevated);
+
+    let err = verify(&svc, &elevated, &code)
         .await
         .expect_err("a code was accepted twice");
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
