@@ -883,15 +883,18 @@ impl OidcProviderService for OidcProviderServiceImpl {
             Ok(parsed) => parsed,
             Err(invalid) => return Ok(invalid_metadata(&invalid)),
         };
-        // The body's client_id as the body has it: the shared update entry
-        // decides it after access, never filled in from the address.
-        let named = parsed.client_id.clone();
+        // The metadata's own client_id as the metadata has it: the shared
+        // update entry decides it after access, never filled in from the
+        // address.
+        let metadata_client_id = parsed.client_id.clone();
         let typed = parsed.into_update(managed.client_id, handle);
         match self
             .project
             .update_registration(
                 Request::from_parts(metadata, extensions, typed),
-                sid_authn::registered_client::NamedClient::Body(named.as_deref()),
+                sid_authn::registered_client::UpdateClientId::SeparateMetadataId(
+                    metadata_client_id.as_deref(),
+                ),
             )
             .await
         {

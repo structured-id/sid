@@ -168,18 +168,18 @@ fn registered() -> (OAuth2Client, &'static str) {
 #[test]
 fn only_its_registration_access_token_manages_a_client() {
     let (client, token) = registered();
-    assert!(managed_by(Some(client.clone()), token).is_some());
-    assert!(managed_by(Some(client.clone()), "another-token").is_none());
+    assert!(verify_registration_access_token(Some(client.clone()), token).is_some());
+    assert!(verify_registration_access_token(Some(client.clone()), "another-token").is_none());
     let mut created = client;
     created.registration_iat = None;
-    assert!(managed_by(Some(created), token).is_none());
-    assert!(managed_by(None, token).is_none());
+    assert!(verify_registration_access_token(Some(created), token).is_none());
+    assert!(verify_registration_access_token(None, token).is_none());
 }
 
-/// After access, the body must name the managed client and a secret sent
-/// back must be the issued one (RFC 7592 §2.2); naming it with no secret
-/// is admitted. Bug prevented: the order and the refusals differing by
-/// composition.
+/// After access, a separate metadata ID must name the managed client and a
+/// secret sent back must be the issued one (RFC 7592 §2.2); naming it with
+/// no secret is admitted. Bug prevented: the order and the refusals
+/// differing by composition.
 #[test]
 fn an_update_names_its_client_and_sends_back_only_the_issued_secret() {
     let (mut client, token) = registered();
@@ -191,8 +191,8 @@ fn an_update_names_its_client_and_sends_back_only_the_issued_secret() {
     );
     let id = client.client_id.clone();
     // Only a token check yields what an update is admitted on.
-    let managed = managed_by(Some(client), token).expect("its own token");
-    let body = |named| NamedClient::Body(named);
+    let managed = verify_registration_access_token(Some(client), token).expect("its own token");
+    let body = |named| UpdateClientId::SeparateMetadataId(named);
     assert_eq!(managed.admit_update(body(Some(&id)), None), Ok(()));
     assert_eq!(
         managed.admit_update(body(Some(&id)), Some(&issued.to_owned().into())),
@@ -205,16 +205,17 @@ fn an_update_names_its_client_and_sends_back_only_the_issued_secret() {
     assert_eq!(
         managed.admit_update(body(None), None),
         Err(UpdateRefusal::OtherClient),
-        "a body leaving client_id out is not filled in from the address"
+        "metadata leaving client_id out is not filled in from the address"
     );
     assert_eq!(
         managed.admit_update(body(Some(&id)), Some(&"wrong".to_owned().into())),
         Err(UpdateRefusal::SecretMismatch)
     );
-    // A typed call names its client by its one ID; its secret still counts.
-    assert_eq!(managed.admit_update(NamedClient::Address, None), Ok(()));
+    // A single-ID request names its client by that ID; its secret still
+    // counts.
+    assert_eq!(managed.admit_update(UpdateClientId::SingleId, None), Ok(()));
     assert_eq!(
-        managed.admit_update(NamedClient::Address, Some(&"wrong".to_owned().into())),
+        managed.admit_update(UpdateClientId::SingleId, Some(&"wrong".to_owned().into())),
         Err(UpdateRefusal::SecretMismatch)
     );
 }

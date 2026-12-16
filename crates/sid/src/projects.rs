@@ -1736,47 +1736,34 @@ impl Projects {
         req: GetRegisteredClientRequest,
     ) -> Result<OAuthClient, ProjectError> {
         let managed = self
-            .verify_rat(rat, &req.client_id, &req.issuer_handle)
+            .verify_registration_access_token(rat, &req.client_id, &req.issuer_handle)
             .await?;
         self.client_view(managed.client()).await
     }
 
     /// Replace the metadata of the client its registration access token
-    /// `rat` manages (RFC 7592 §2.2).
+    /// `rat` manages (RFC 7592 §2.2), the one update every entry shares: the
+    /// client at the address (`req.client_id`) is loaded under its issuer and
+    /// its token verified; then the shared admission decides the client ID
+    /// the request carries (`client_id`: the single ID of
+    /// `UpdateRegisteredClientRequest`, or the separate metadata ID of
+    /// `RegistrationRequest`, absent or not) and a secret sent back; then the new
+    /// metadata is checked and committed.
     pub async fn update_registered_client(
         &self,
         rat: &str,
         req: UpdateRegisteredClientRequest,
-    ) -> Result<OAuthClient, ProjectError> {
-        self.update_registered_client_named(
-            rat,
-            req,
-            sid_authn::registered_client::NamedClient::Address,
-        )
-        .await
-    }
-
-    /// The update every entry shares: the client at the address
-    /// (`req.client_id`) is loaded under its issuer and its registration
-    /// access token checked; then the shared admission decides what the
-    /// request names (`named`: the typed call's one ID, or an RFC 7592 body's
-    /// `client_id` as the body has it) and a secret sent back; then the new
-    /// metadata is checked and committed.
-    pub async fn update_registered_client_named(
-        &self,
-        rat: &str,
-        req: UpdateRegisteredClientRequest,
-        named: sid_authn::registered_client::NamedClient<'_>,
+        client_id: sid_authn::registered_client::UpdateClientId<'_>,
     ) -> Result<OAuthClient, ProjectError> {
         let managed = self
-            .verify_rat(rat, &req.client_id, &req.issuer_handle)
+            .verify_registration_access_token(rat, &req.client_id, &req.issuer_handle)
             .await?;
         let sent_secret = req
             .client_secret
             .as_deref()
             .map(secrecy::SecretString::from);
         managed
-            .admit_update(named, sent_secret.as_ref())
+            .admit_update(client_id, sent_secret.as_ref())
             .map_err(|refusal| match refusal {
                 sid_authn::registered_client::UpdateRefusal::OtherClient => {
                     metadata_refusal("client_id", refusal.to_string())
@@ -1863,7 +1850,7 @@ impl Projects {
         req: DeleteRegisteredClientRequest,
     ) -> Result<(), ProjectError> {
         let client = self
-            .verify_rat(rat, &req.client_id, &req.issuer_handle)
+            .verify_registration_access_token(rat, &req.client_id, &req.issuer_handle)
             .await?
             .into_client();
 
@@ -2475,12 +2462,12 @@ impl Projects {
     /// administrator), one of an organization this issuer does not serve and
     /// a wrong token are refused alike, so the answer does not reveal which
     /// clients exist (RFC 7592 §2.1).
-    async fn verify_rat(
+    async fn verify_registration_access_token(
         &self,
         rat: &str,
         client_id: &str,
         issuer_handle: &str,
-    ) -> Result<sid_authn::registered_client::ManagedClient, ProjectError> {
+    ) -> Result<sid_authn::registered_client::VerifiedRegistration, ProjectError> {
         let issuer = self.registering_issuer(issuer_handle)?;
         if client_id.is_empty() {
             return Err(ProjectError::MissingField("client_id"));
@@ -2491,7 +2478,8 @@ impl Projects {
             .get_oauth2_client(client_id)
             .await?
             .filter(|client| issuer.serves(client.org_id));
-        sid_authn::registered_client::managed_by(client, rat).ok_or(ProjectError::RatInvalid)
+        sid_authn::registered_client::verify_registration_access_token(client, rat)
+            .ok_or(ProjectError::RatInvalid)
     }
 }
 

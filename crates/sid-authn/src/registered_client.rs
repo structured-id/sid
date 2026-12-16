@@ -194,7 +194,10 @@ pub fn client_view(c: &OAuth2Client, issuer: &str) -> proto::OAuthClient {
 /// administrator created and a wrong token are all none, so the answer does
 /// not tell which clients exist (RFC 7592 §2.1). Where to look the client
 /// up, and which issuer or record it must belong to, stays the caller's.
-pub fn managed_by(client: Option<OAuth2Client>, presented: &str) -> Option<ManagedClient> {
+pub fn verify_registration_access_token(
+    client: Option<OAuth2Client>,
+    presented: &str,
+) -> Option<VerifiedRegistration> {
     use sha2::Digest as _;
     let presented = sha2::Sha256::digest(presented.as_bytes());
     client
@@ -207,16 +210,17 @@ pub fn managed_by(client: Option<OAuth2Client>, presented: &str) -> Option<Manag
                     subtle::ConstantTimeEq::ct_eq(stored.as_slice(), presented.as_slice()).into()
                 })
         })
-        .map(ManagedClient)
+        .map(VerifiedRegistration)
 }
 
-/// A client its registration access token was shown to manage: made only by
-/// [`managed_by`], so an update is admitted ([`Self::admit_update`]) only
-/// after that check, for that same client.
+/// A registration its registration access token was verified to manage:
+/// made only by [`verify_registration_access_token`], so an update is
+/// admitted ([`Self::admit_update`]) only after that check, for that same
+/// client.
 #[derive(Debug, Clone)]
-pub struct ManagedClient(OAuth2Client);
+pub struct VerifiedRegistration(OAuth2Client);
 
-impl ManagedClient {
+impl VerifiedRegistration {
     /// The managed client as stored.
     pub fn client(&self) -> &OAuth2Client {
         &self.0
@@ -239,29 +243,30 @@ pub enum UpdateRefusal {
     SecretMismatch,
 }
 
-/// Which client an update request names besides the address it is sent to.
+/// The client IDs an update request carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NamedClient<'a> {
-    /// A typed call: its one client ID is both the address and the client
-    /// it updates; there is no separate body.
-    Address,
-    /// An RFC 7592 §2.2 body: the `client_id` it carries, absent when the
-    /// body left it out. Absence is never filled in from the address.
-    Body(Option<&'a str>),
+pub enum UpdateClientId<'a> {
+    /// One ID (`UpdateRegisteredClientRequest`): it is both the address
+    /// and the client the update is of.
+    SingleId,
+    /// The address and a separate `client_id` in the registration metadata
+    /// (`RegistrationRequest`, RFC 7592 §2.2), `None` when the metadata left
+    /// that required ID out. Absence is never filled in from the address.
+    SeparateMetadataId(Option<&'a str>),
 }
 
-impl ManagedClient {
+impl VerifiedRegistration {
     /// This client's update admitted as RFC 7592 §2.2 has it, access being
-    /// decided already: a body names this client in `client_id`, and a
-    /// client secret sent back is the issued one. Both are metadata
-    /// refusals that change nothing.
+    /// verified already: a separate metadata ID names this client, and a
+    /// client secret sent back is the issued one. Both are metadata refusals
+    /// that change nothing.
     pub fn admit_update(
         &self,
-        named: NamedClient<'_>,
+        client_id: UpdateClientId<'_>,
         sent_secret: Option<&secrecy::SecretString>,
     ) -> Result<(), UpdateRefusal> {
         let managed = &self.0;
-        if let NamedClient::Body(named) = named
+        if let UpdateClientId::SeparateMetadataId(named) = client_id
             && named != Some(managed.client_id.as_str())
         {
             return Err(UpdateRefusal::OtherClient);
