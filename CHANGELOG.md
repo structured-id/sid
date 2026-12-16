@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.92](https://github.com/structured-id/sid/compare/v0.2.91...v0.2.92) - 2026-12-16
+
+### Added
+
+- *(authn)* require a passkey and register it within the pending sign-in ([#1125](https://github.com/structured-id/sid/pull/1125))
+- *(authn)* sign ID tokens with RS256 as agreed at client registration ([#1123](https://github.com/structured-id/sid/pull/1123))
+
+### Fixed
+
+- *(oauth)* shared issuer paths aligned with their contracts ([#1139](https://github.com/structured-id/sid/pull/1139))
+- passkey sign-in reveals nothing at start and the prompt follows the policy ([#1121](https://github.com/structured-id/sid/pull/1121))
+- *(authn)* bind WebAuthn ceremonies to their origin and RP ID ([#1119](https://github.com/structured-id/sid/pull/1119))
+- *(server)* serve MachineUserService ([#1116](https://github.com/structured-id/sid/pull/1116))
+
+### Other
+
+- *(oauth)* one sequence for issuer resources, link mail and client management ([#1143](https://github.com/structured-id/sid/pull/1143))
+- *(oauth)* one sequence for the token endpoint's common decisions ([#1141](https://github.com/structured-id/sid/pull/1141))
+- *(oauth)* shared resource reconciliation, authorize form and client view ([#1133](https://github.com/structured-id/sid/pull/1133))
+- *(oauth)* one UserInfo path over the issuer's subject source ([#1131](https://github.com/structured-id/sid/pull/1131))
+- *(oauth)* one implementation of provider documents ([#1127](https://github.com/structured-id/sid/pull/1127))
+- *(oauth)* shared ID token agreement, secret check and revoked grant ([#1135](https://github.com/structured-id/sid/pull/1135))
+- *(authn)* one link and outcome for authentication mail ([#1129](https://github.com/structured-id/sid/pull/1129))
+- *(access)* shared reading of served methods' maintenance purposes ([#1137](https://github.com/structured-id/sid/pull/1137))
+
 ## [0.2.91](https://github.com/structured-id/sid/compare/v0.2.90...v0.2.91) - 2026-12-14
 
 ### Added
