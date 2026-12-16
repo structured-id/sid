@@ -426,24 +426,77 @@ impl CompletedContext {
         }
     }
 
-    /// The key of the completion this context names.
-    fn key(&self) -> Result<OperationKey, PendingError> {
+    /// The key of the completion this context names at `issuer`: a browser
+    /// context's by its operation's CSRF token, so the page finds its result
+    /// whichever cookie it holds after a lost answer.
+    fn key(&self, issuer: &str) -> Result<OperationKey, PendingError> {
         let key = match self {
-            Self::Browser { secret, .. } => format!("browser:{}", hex::encode(secret.as_bytes())),
+            Self::Browser { csrf, .. } => browser_completion_key(issuer, csrf),
             Self::Native { pending, .. } => format!("native:{pending}"),
         };
         OperationKey::parse(&key)
             .map_err(|e| PendingError::Internal(format!("name a second-factor completion: {e}")))
     }
 
-    /// What a retry must present again: the CSRF token a browser context
-    /// was given, the application key a native client proved.
+    /// What a retry must present again: the pending context's own cookie
+    /// for a browser (its CSRF token names the record), the application key
+    /// a native client proved.
     fn inputs(&self) -> Vec<u8> {
         match self {
-            Self::Browser { csrf, .. } => csrf.as_bytes().to_vec(),
+            Self::Browser { secret, .. } => secret.as_bytes().to_vec(),
             Self::Native { key, .. } => key.as_deref().unwrap_or_default().as_bytes().to_vec(),
         }
     }
+}
+
+/// The key of a browser completion at `issuer` whose pending context the
+/// page held with the CSRF token `csrf`: a domain-separated fingerprint of
+/// that token. It names the record only; the record still answers only the
+/// cookie it binds or the one its own commit installed.
+fn browser_completion_key(issuer: &str, csrf: &str) -> String {
+    use sha2::Digest;
+    let mut fingerprint = sha2::Sha256::new();
+    fingerprint.update(b"sid second-factor completion csrf\0");
+    fingerprint.update(issuer.as_bytes());
+    fingerprint.update(b"\0");
+    fingerprint.update(csrf.as_bytes());
+    format!("browser:{}", hex::encode(fingerprint.finalize()))
+}
+
+/// Whether `session`, a full session whose cookie a browser presents with
+/// the CSRF token `csrf` of a pending context, is the one that context's
+/// completion at this issuer installed: its retained result names
+/// `session` and the cookie it delivered is the one `session` holds. Only
+/// that result may then be answered again (with no cookie set and no
+/// effect); any other session, or none, answers nothing.
+pub async fn installed_by_completion<H: PendingSignInHost>(
+    host: &H,
+    csrf: &str,
+    session: &Session<H::Owner>,
+) -> Result<bool, H::Error> {
+    let completed = CompletedContext::Browser {
+        secret: match session.browser_secret_hash {
+            Some(secret) => secret,
+            None => return Ok(false),
+        },
+        csrf: csrf.to_owned(),
+    };
+    let Some(record) = host
+        .operations()
+        .get_operation_result(SECOND_FACTOR_NAMESPACE, &completed.key(host.issuer())?)
+        .await
+        .map_err(PendingError::from)?
+    else {
+        return Ok(false);
+    };
+    let delivery = RetainedDelivery::open(
+        host.keys(),
+        &sealing_context(host.issuer(), &completed)?,
+        &record.completion.result,
+    )
+    .await
+    .map_err(PendingError::from)?;
+    Ok(delivery.deadline > Timestamp::now() && delivery.installed(session))
 }
 
 /// The keyed completion a session commits with: its delivery sealed for a
@@ -674,7 +727,7 @@ fn sealing_context(issuer: &str, completed: &CompletedContext) -> Result<String,
     Ok(format!(
         "second-factor-sign-in:{}:{}",
         issuer,
-        completed.key()?.as_str()
+        completed.key(issuer)?.as_str()
     ))
 }
 
@@ -976,7 +1029,7 @@ async fn commit_completion<H: PendingSignInHost>(
         Some(completed) => Some(RetainedCompletion {
             namespace: SECOND_FACTOR_NAMESPACE,
             method: SECOND_FACTOR_METHOD,
-            completion_key: completed.key()?,
+            completion_key: completed.key(host.issuer())?,
             context: sealing_context(host.issuer(), completed)?,
             deadline: pending.expires_at.min(session.expires_at),
             inputs: completed.inputs(),
@@ -1020,14 +1073,15 @@ pub async fn redeliver_second_factor<H: PendingSignInHost>(
 ) -> Result<Option<SignedIn>, H::Error> {
     let Some(record) = host
         .operations()
-        .get_operation_result(SECOND_FACTOR_NAMESPACE, &completed.key()?)
+        .get_operation_result(SECOND_FACTOR_NAMESPACE, &completed.key(host.issuer())?)
         .await
         .map_err(PendingError::from)?
     else {
         return Ok(None);
     };
-    // A completion of this context presented with another CSRF token or
-    // proved by another key is not this client's.
+    // A completion of this operation presented with another cookie than
+    // the pending context's own, or proved by another key, is not this
+    // client's.
     if !record.matches(SECOND_FACTOR_METHOD, &completed.inputs(), None) {
         return Err(PendingError::AuthenticationFailed.into());
     }

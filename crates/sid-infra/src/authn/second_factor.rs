@@ -180,9 +180,27 @@ pub enum BrowserFactor<O> {
     /// any more, with the CSRF token it was given, which the completion's
     /// record checks. It may only receive that sign-in again.
     Completed(CompletedContext),
-    /// The browser's own session a completion already installed before its
-    /// response was lost, its CSRF token matched.
+    /// The browser's live session, its own CSRF token matched.
     SignedIn(Session<O>),
+    /// A live session's cookie presented with another single CSRF token
+    /// than its own: possibly the pending context's, whose completion
+    /// installed this cookie before its response was lost. Nothing is
+    /// authorized by it; only that completion's own result may be answered,
+    /// once its owner confirms the cookie is the one that completion
+    /// installed.
+    Installed { session: Session<O>, csrf: String },
+}
+
+impl<O> BrowserFactor<O> {
+    /// A live session's own cookie and CSRF token only: the token another
+    /// context was given authorizes no action of the session.
+    #[allow(clippy::result_large_err)]
+    pub fn session_action(self) -> Result<Self, Status> {
+        match self {
+            Self::Installed { .. } => Err(csrf_invalid()),
+            other => Ok(other),
+        }
+    }
 }
 
 /// CSRF_TOKEN_INVALID: the sign-in's CSRF token is missing or wrong.
@@ -229,7 +247,17 @@ pub async fn browser_factor<O: Send + Sync>(
     };
     let csrf = session.browser_csrf.as_ref().ok_or_else(session_ended)?;
     if !BrowserCsrf::matches(values(CSRF_HEADER), csrf) {
-        return Err(csrf_invalid());
+        // A full session's cookie with one other token: the page whose
+        // completion installed this cookie holds only its pending
+        // context's token. A pending context accepts its own token only.
+        let mut tokens = values(CSRF_HEADER);
+        return match (session.awaits_second_factor(), tokens.next(), tokens.next()) {
+            (false, Some(presented), None) => Ok(BrowserFactor::Installed {
+                session,
+                csrf: presented.to_owned(),
+            }),
+            _ => Err(csrf_invalid()),
+        };
     }
     Ok(if session.awaits_second_factor() {
         BrowserFactor::Pending(session)

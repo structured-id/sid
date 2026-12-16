@@ -626,6 +626,11 @@ impl Access {
             match browser_factor(&metadata, &browser.cookie, self.storage.as_ref()).await? {
                 BrowserFactor::Pending(_) => true,
                 BrowserFactor::Completed(_) => step == SignInStep::Completes,
+                // A cookie a completion may have installed, with that
+                // operation's token: only a completing step may ask for its
+                // result, which the handler answers once the completion
+                // confirms it installed this cookie.
+                BrowserFactor::Installed { .. } => step == SignInStep::Completes,
                 BrowserFactor::SignedIn(_) => false,
             },
         )

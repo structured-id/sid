@@ -297,10 +297,6 @@ struct Completing<'a> {
     end: &'a SessionEnd,
     spend: Option<FactorSpend>,
     binds: Option<sid_core::models::Credential>,
-    /// The CSRF token the sign-in page holds for the context: the session
-    /// completing it keeps it, the only one that page has (the completion's
-    /// answer carries none).
-    csrf: Option<sid_core::models::BrowserCsrfToken>,
 }
 
 /// Signing users in for one authority.
@@ -1129,7 +1125,6 @@ impl SignIn {
                     end,
                     spend,
                     binds,
-                    csrf: pending.browser_csrf,
                 }),
                 retained,
             )
@@ -1281,6 +1276,23 @@ impl SignIn {
         Ok(())
     }
 
+    /// Whether `session`'s cookie, presented with a pending context's CSRF
+    /// token `csrf`, is the one that context's completion installed: only
+    /// that completion's result may then be answered again.
+    pub async fn installed_by_completion(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        csrf: &str,
+        session: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::installed_by_completion(
+            &self.pending_host(login_policy),
+            csrf,
+            session,
+        )
+        .await
+    }
+
     /// Whether `pending`'s own registration bound the passkey it named.
     pub async fn registered_own_passkey(
         &self,
@@ -1426,10 +1438,10 @@ impl SignIn {
         };
         match client {
             CeremonyClient::Browser => {
+                // The new cookie comes with its own CSRF token: the pending
+                // context's token proves only that operation, to receive its
+                // result again, never an action of the new session.
                 let credential = BrowserCredential::bind(&mut session);
-                if let Some(kept) = pending.as_ref().and_then(|p| p.csrf) {
-                    session.browser_csrf = Some(kept);
-                }
                 let csrf = session.browser_csrf.as_ref().map(BrowserCsrf::encode);
                 let retained = match retained {
                     Some(retained) => {

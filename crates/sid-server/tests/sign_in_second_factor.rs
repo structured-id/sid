@@ -659,9 +659,8 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
     let foreign = recover(&pending_cookie, "not-the-token").await.unwrap_err();
     assert_eq!(foreign.code(), Code::Unauthenticated, "{foreign:?}");
 
-    // The cookie arrived, the body did not: the page asks with the session
-    // cookie it now holds and the only CSRF token it has, the one the
-    // pending context gave it, which the session keeps.
+    // The new session has its own CSRF token: the pending context's proves
+    // only this operation.
     let secret = BrowserCookie::default()
         .secret([session_cookie.as_str()])
         .unwrap();
@@ -671,10 +670,15 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
         .await
         .unwrap()
         .expect("the installed cookie names the session");
-    assert_eq!(
+    assert_ne!(
         sid_authn::browser_session::BrowserCsrf::encode(session.browser_csrf.as_ref().unwrap()),
-        csrf
+        csrf,
+        "the new session's token is its own"
     );
+    // The cookie arrived, the body did not: the page asks with the session
+    // cookie it now holds and the only CSRF token it has, the operation's.
+    // Its completion installed this very cookie, so it gets that result
+    // again, with no cookie set and no effect.
     let installed = recover(&session_cookie, &csrf)
         .await
         .expect("answered with the installed session");
@@ -682,6 +686,58 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
     assert_eq!(installed.into_inner().session_id, session_id);
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
     assert_eq!(codes_left(&svc, profile).await, 0);
+
+    // Another tab's session, signed in afterwards, is no result of this
+    // operation, whatever token comes with it.
+    let other = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let other = common::opaque_client::finish_with_origins(&svc, other, &[SIGN_IN_ORIGIN])
+        .await
+        .expect("another pending sign-in");
+    let other_cookie = cookie_of(&other);
+    let other_csrf = other.into_inner().browser_csrf.expect("its CSRF token");
+    let other_session = verify_totp_by_cookie(&svc, &seed, &other_cookie, &other_csrf).await;
+    let foreign = recover(&other_session, &csrf).await.unwrap_err();
+    assert_eq!(foreign.code(), Code::Unauthenticated, "{foreign:?}");
+
+    // The operation's token authorizes no ordinary action of the session it
+    // installed: a step-up with it is refused (only the operation's result
+    // may be asked for).
+    let step_up = {
+        let mut request = Request::new(sid_proto::sid::v1::RequestStepUpRequest {
+            method: StepUpMethod::Unspecified as i32,
+        });
+        let metadata = request.metadata_mut();
+        metadata.insert("origin", SIGN_IN_ORIGIN.parse().unwrap());
+        metadata.insert("cookie", session_cookie.parse().unwrap());
+        metadata.insert("x-csrf-token", csrf.parse().unwrap());
+        svc.auth.request_step_up(request).await
+    };
+    let refused = step_up.unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+}
+
+/// The sign-in page completes the pending context `cookie` names with its
+/// CSRF token `csrf` and the current TOTP of `seed`: the session cookie it
+/// installs.
+async fn verify_totp_by_cookie(
+    svc: &TestServices,
+    seed: &[u8],
+    cookie: &str,
+    csrf: &str,
+) -> String {
+    let mut request = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_next_totp(seed),
+    });
+    let metadata = request.metadata_mut();
+    metadata.insert("origin", SIGN_IN_ORIGIN.parse().unwrap());
+    metadata.insert("cookie", cookie.parse().unwrap());
+    metadata.insert("x-csrf-token", csrf.parse().unwrap());
+    let completed = svc
+        .auth
+        .verify_totp(request)
+        .await
+        .expect("the other tab signs in");
+    cookie_of(&completed)
 }
 
 /// A native client that proved its application key at completion receives

@@ -115,6 +115,11 @@ enum BrowserStepUp {
         secret: sid_core::models::BrowserSecretHash,
         csrf: String,
     },
+    /// The session a pending sign-in's completion installed before its
+    /// response body was lost, presented with that operation's CSRF token
+    /// and confirmed by its result: only that result is answered again,
+    /// with no cookie set and no effect.
+    Installed(Box<sid_core::models::Session>),
 }
 use sign_in_security::sign_in_refusal;
 
@@ -1194,6 +1199,22 @@ impl AuthServiceImpl {
                 self.admit_local_branch(metadata, addressed).await?;
                 Ok(BrowserStepUp::Live(Box::new(session)))
             }
+            // Another context's token steps no session up; it may only ask
+            // for the result of the completion that installed this cookie.
+            BrowserFactor::Installed { session, csrf } => {
+                if self
+                    .sign_ins
+                    .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
+                    .await
+                    .map_err(sign_in_refusal)?
+                {
+                    Ok(BrowserStepUp::Installed(Box::new(session)))
+                } else {
+                    BrowserFactor::Installed { session, csrf }
+                        .session_action()
+                        .and(Err(session_ended()))
+                }
+            }
             BrowserFactor::Pending(session) => {
                 if session.external_sign_in.is_none() {
                     self.admit_local_branch(metadata, addressed).await?;
@@ -1358,7 +1379,23 @@ impl AuthServiceImpl {
                     BrowserFactor::Completed(completed) => {
                         FactorRequest::Caller(FactorCaller::Completed(completed))
                     }
-                    BrowserFactor::SignedIn(session) => FactorRequest::SignedIn(session),
+                    // The cookie the pending context's completion installed
+                    // before its body was lost, with that operation's token:
+                    // only that completion's result, answered with no cookie
+                    // set and no effect. Another session, or a session's own
+                    // token, is no completion of this operation.
+                    BrowserFactor::Installed { session, csrf } => {
+                        if !self
+                            .sign_ins
+                            .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
+                            .await
+                            .map_err(sign_in_refusal)?
+                        {
+                            return Err(session_ended());
+                        }
+                        FactorRequest::SignedIn(session)
+                    }
+                    BrowserFactor::SignedIn(_) => return Err(session_ended()),
                 },
             );
         }
@@ -1984,8 +2021,20 @@ impl AuthService for AuthServiceImpl {
                 .await?
             {
                 Ok(verifying) => verifying,
-                // The browser's completion already installed its session.
-                Err(_) => return Err(session_ended()),
+                // This operation's completion installed the session's cookie
+                // before its body was lost: its result again, no effect.
+                Err(installed) => {
+                    let expires_in = self
+                        .sign_ins
+                        .current_sign_in(self.oauth.login_policy(), &installed)
+                        .await
+                        .map_err(sign_in_refusal)?;
+                    return Ok(Response::new(WebAuthnRegistrationFinishResponse {
+                        credential_id: None,
+                        session_id: Some(installed.id.into()),
+                        expires_in: Some(expires_in),
+                    }));
+                }
             };
             let (pending, client) = match caller {
                 FactorCaller::Pending(pending, client) => (pending, client),
@@ -3033,7 +3082,9 @@ impl AuthService for AuthServiceImpl {
             // methods and passkey challenge are that context's own.
             let session = match self.browser_step_up_session(&request).await? {
                 BrowserStepUp::Live(session) | BrowserStepUp::Pending(session) => session,
-                BrowserStepUp::Completed { .. } => return Err(session_ended()),
+                BrowserStepUp::Completed { .. } | BrowserStepUp::Installed(_) => {
+                    return Err(session_ended());
+                }
             };
             return self
                 .second_factors
@@ -3139,6 +3190,22 @@ impl AuthService for AuthServiceImpl {
                         .await
                         .map_err(second_factor_refusal)?,
                 },
+                // The session that completion installed, its cookie already
+                // set: its result again, checked as it stands now, with no
+                // cookie and no effect.
+                BrowserStepUp::Installed(session) => {
+                    self.sign_ins
+                        .current_sign_in(self.oauth.login_policy(), &session)
+                        .await
+                        .map_err(sign_in_refusal)?;
+                    return Ok(Response::new(CompleteStepUpResponse {
+                        acr: session
+                            .assurance_at(jiff::Timestamp::now())
+                            .acr_value()
+                            .to_string(),
+                        amr: session.amr.clone(),
+                    }));
+                }
             };
             return respond(completed);
         }

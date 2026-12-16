@@ -337,8 +337,9 @@ async fn a_completion_commits_once_and_a_lost_reply_is_answered_again() {
     assert_eq!(lost.session_id, signed_in.session_id);
 }
 
-/// A completion of the same context presented with another CSRF token is not
-/// that client's: nothing is delivered.
+/// A completion is delivered again only to its own context: the pending
+/// cookie with another CSRF token names no completion, and the operation's
+/// token with another cookie is refused. Nothing is delivered either way.
 #[tokio::test]
 async fn a_redelivery_needs_the_same_contexts_token() {
     let h = host().await;
@@ -353,17 +354,25 @@ async fn a_redelivery_needs_the_same_contexts_token() {
     )
     .await
     .unwrap();
-    let Some(CompletedContext::Browser { secret, .. }) =
+    let Some(CompletedContext::Browser { secret, csrf }) =
         CompletedContext::of(&pending, CeremonyClient::Browser, None)
     else {
         panic!("a browser context");
     };
-    let forged = CompletedContext::Browser {
+    let another_token = CompletedContext::Browser {
         secret,
         csrf: "another".into(),
     };
     assert!(matches!(
-        redeliver_second_factor(&h, &forged).await,
+        redeliver_second_factor(&h, &another_token).await,
+        Ok(None)
+    ));
+    let another_cookie = CompletedContext::Browser {
+        secret: BrowserSecretHash::from_bytes([7; 32]),
+        csrf,
+    };
+    assert!(matches!(
+        redeliver_second_factor(&h, &another_cookie).await,
         Err(HostError(PendingError::AuthenticationFailed))
     ));
 }
