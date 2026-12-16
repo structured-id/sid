@@ -45,6 +45,37 @@ fn purposes_read_from_the_wire() {
     assert_eq!(MaintenancePurpose::from_wire(5), None);
 }
 
+/// The purposes of named services are read from the schema, and a served
+/// service whose method declares none, or a service the schema lacks, is
+/// refused. Bug prevented: a served method admitted under maintenance by a
+/// guessed purpose.
+#[test]
+fn service_purposes_require_every_method_to_declare_one() {
+    let pool = DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET).expect("decodes");
+    let purposes = service_purposes(&pool, &["sid.v1.account.AccountService"]).expect("declared");
+    assert_eq!(
+        purposes.get("/sid.v1.account.AccountService/ListConsents"),
+        Some(&MaintenancePurpose::Read)
+    );
+    assert_eq!(
+        purposes.get("/sid.v1.account.AccountService/UpdateClaimConsent"),
+        Some(&MaintenancePurpose::Change)
+    );
+    let account = pool
+        .get_service_by_name("sid.v1.account.AccountService")
+        .expect("declared");
+    assert_eq!(purposes.len(), account.methods().len());
+
+    let Err(why) = service_purposes(&pool, &["sid.v1.admin.WebhookService"]) else {
+        panic!("a method without a purpose is refused");
+    };
+    assert!(why.contains("declares no maintenance purpose"), "{why}");
+    let Err(why) = service_purposes(&pool, &["sid.v1.absent.Service"]) else {
+        panic!("an absent service is refused");
+    };
+    assert!(why.contains("no service"), "{why}");
+}
+
 /// A newer revision replaces the level; an older read never restores the
 /// level it saw. Bug prevented: a refresh that read before a transition
 /// overwriting the transition's level read after it.

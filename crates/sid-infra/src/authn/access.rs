@@ -39,7 +39,7 @@ use crate::grpc_error::{ApiError, ErrorReason, IntoStatus};
 pub mod installation;
 pub mod maintenance;
 
-pub use maintenance::{MaintenanceProjection, MaintenancePurpose};
+pub use maintenance::{MaintenanceProjection, MaintenancePurpose, service_purposes};
 
 /// The method option holding a method's access rule.
 const ACCESS: &str = "sid.v1.common.access";
@@ -254,13 +254,8 @@ impl AccessRules {
                 let options = method.options();
                 let rule = rule_of(&options, &access).map_err(|why| format!("{path}: {why}"))?;
                 if let Some(extension) = maintenance.as_ref()
-                    && options.has_extension(extension)
+                    && let Some(purpose) = maintenance::declared_purpose(&method, extension)?
                 {
-                    let purpose = options
-                        .get_extension(extension)
-                        .as_enum_number()
-                        .and_then(MaintenancePurpose::from_wire)
-                        .ok_or_else(|| format!("{path}: an unknown maintenance purpose"))?;
                     self.purposes.insert(path.clone(), purpose);
                 }
                 if options

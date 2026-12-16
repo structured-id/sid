@@ -6,10 +6,12 @@
 //! a change still meets the commit barrier of the store, which is the
 //! authority.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use prost_reflect::{DescriptorPool, ExtensionDescriptor, MethodDescriptor};
 use sid_core::models::{MaintenanceLevel, MaintenanceState};
 use sid_plugin::StorageBackend;
 
@@ -50,6 +52,56 @@ impl MaintenancePurpose {
             MaintenanceLevel::Full => self == Self::IssuedCredential,
         }
     }
+}
+
+/// The maintenance purpose `method` declares through `option`: none when it
+/// declares none, an error for a number the schema does not define.
+pub(crate) fn declared_purpose(
+    method: &MethodDescriptor,
+    option: &ExtensionDescriptor,
+) -> Result<Option<MaintenancePurpose>, String> {
+    let options = method.options();
+    if !options.has_extension(option) {
+        return Ok(None);
+    }
+    options
+        .get_extension(option)
+        .as_enum_number()
+        .and_then(MaintenancePurpose::from_wire)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "/{}/{}: an unknown maintenance purpose",
+                method.parent_service().full_name(),
+                method.name()
+            )
+        })
+}
+
+/// Every method's maintenance purpose of the `services` (full names) in
+/// `pool`, by gRPC path. A service the pool lacks, or a method declaring no
+/// purpose or an unknown one, is an error: no call of a served method is
+/// admitted by a guessed purpose.
+pub fn service_purposes(
+    pool: &DescriptorPool,
+    services: &[&str],
+) -> Result<HashMap<String, MaintenancePurpose>, String> {
+    let option = pool
+        .get_extension_by_name(MAINTENANCE)
+        .ok_or_else(|| format!("the descriptors define no {MAINTENANCE}"))?;
+    let mut purposes = HashMap::new();
+    for name in services {
+        let service = pool
+            .get_service_by_name(name)
+            .ok_or_else(|| format!("the descriptors define no service {name}"))?;
+        for method in service.methods() {
+            let path = format!("/{}/{}", service.full_name(), method.name());
+            let purpose = declared_purpose(&method, &option)?
+                .ok_or_else(|| format!("{path} declares no maintenance purpose"))?;
+            purposes.insert(path, purpose);
+        }
+    }
+    Ok(purposes)
 }
 
 /// The installation's maintenance level as this process last read it: the
