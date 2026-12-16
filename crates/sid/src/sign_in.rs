@@ -568,7 +568,9 @@ impl SignIn {
             &profile_id,
             attempt(client_ip, authentication, context),
             requirements,
-            self.policy.auth.passkey_satisfies_mfa,
+            // Whether a passkey counts as two factors is the policy's in
+            // force for this decision, not the installation's starting one.
+            requirements.passkey_satisfies_mfa,
             judged,
         )
         .await
@@ -907,7 +909,7 @@ impl SignIn {
     pub async fn complete_first_factor(
         &self,
         profile: &Profile,
-        method: LoginMethod,
+        (method, assurance): (LoginMethod, AuthLevel),
         device_id: Option<uuid::Uuid>,
         client_ip: Option<IpAddr>,
         client: CeremonyClient,
@@ -918,7 +920,14 @@ impl SignIn {
         match admission {
             FirstFactor::Admitted(policy) => Ok(FirstFactorSignedIn::signed_in(
                 self.sign_in_by(
-                    profile, method, device_id, client_ip, client, native_key, proved_by, policy,
+                    profile,
+                    (method, assurance),
+                    device_id,
+                    client_ip,
+                    client,
+                    native_key,
+                    proved_by,
+                    policy,
                 )
                 .await?,
             )),
@@ -930,7 +939,7 @@ impl SignIn {
                 let mut session = Session::new_awaiting_second_factor(
                     profile.id,
                     client_ip,
-                    method.auth_level(self.policy.auth.passkey_satisfies_mfa),
+                    assurance,
                     method.amr(),
                 );
                 session.user_agent_fingerprint = device_id;
@@ -962,15 +971,15 @@ impl SignIn {
         }
     }
 
-    /// Sign `profile` in with a full session authenticated by `method`, at
-    /// the level and with the `amr` it establishes, recording the client's
-    /// address and device: the history the new-device rule compares later
-    /// sign-ins with.
+    /// Sign `profile` in with a full session authenticated by `method` at
+    /// `assurance`, the level the policy it was admitted under gives it, with
+    /// the `amr` it establishes, recording the client's address and device:
+    /// the history the new-device rule compares later sign-ins with.
     #[allow(clippy::too_many_arguments)]
     pub async fn sign_in_by(
         &self,
         profile: &Profile,
-        method: LoginMethod,
+        (method, assurance): (LoginMethod, AuthLevel),
         device_id: Option<uuid::Uuid>,
         client_ip: Option<IpAddr>,
         client: CeremonyClient,
@@ -980,7 +989,7 @@ impl SignIn {
     ) -> Result<SignedIn, SignInError> {
         let mut session = self.new_session(profile.id, client_ip);
         session.user_agent_fingerprint = device_id;
-        session.assurance_level = method.auth_level(self.policy.auth.passkey_satisfies_mfa);
+        session.assurance_level = assurance;
         session.amr = method.amr();
         session.external_sign_in = method.external_sign_in();
         self.sign_in(

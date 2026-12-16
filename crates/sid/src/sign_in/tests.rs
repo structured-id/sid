@@ -689,7 +689,7 @@ async fn pending_context_keeps_first_factor_proof() {
     let signed = sign_in
         .complete_first_factor(
             &profile,
-            LoginMethod::Password,
+            (LoginMethod::Password, AuthLevel::Basic),
             None,
             None,
             CeremonyClient::Native,

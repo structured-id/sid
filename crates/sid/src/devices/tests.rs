@@ -324,7 +324,10 @@ async fn native_sign_in(f: &Fixture, sign_in: &crate::sign_in::SignIn, key: &Key
     let signed = sign_in
         .sign_in_by(
             &profile,
-            crate::sign_in::LoginMethod::Password,
+            (
+                crate::sign_in::LoginMethod::Password,
+                sid_core::models::session::AuthLevel::Basic,
+            ),
             Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
             None,
             sid_authn::sign_in_delivery::CeremonyClient::Native,
@@ -361,7 +364,10 @@ async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
     let strangers = sign_in
         .sign_in_by(
             &stranger,
-            crate::sign_in::LoginMethod::Password,
+            (
+                crate::sign_in::LoginMethod::Password,
+                sid_core::models::session::AuthLevel::Basic,
+            ),
             None,
             None,
             sid_authn::sign_in_delivery::CeremonyClient::Native,
@@ -375,7 +381,10 @@ async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
     let browser = sign_in
         .sign_in_by(
             &profile,
-            crate::sign_in::LoginMethod::Password,
+            (
+                crate::sign_in::LoginMethod::Password,
+                sid_core::models::session::AuthLevel::Basic,
+            ),
             Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
             None,
             sid_authn::sign_in_delivery::CeremonyClient::Browser,
@@ -394,7 +403,10 @@ async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
             sign_in
                 .sign_in_by(
                     &profile,
-                    crate::sign_in::LoginMethod::Password,
+                    (
+                        crate::sign_in::LoginMethod::Password,
+                        sid_core::models::session::AuthLevel::Basic,
+                    ),
                     None,
                     None,
                     sid_authn::sign_in_delivery::CeremonyClient::Native,
@@ -524,7 +536,10 @@ async fn removing_an_enrolled_device_ends_the_sessions_its_key_signed_in() {
     let browser = sign_in
         .sign_in_by(
             &profile,
-            crate::sign_in::LoginMethod::Password,
+            (
+                crate::sign_in::LoginMethod::Password,
+                sid_core::models::session::AuthLevel::Basic,
+            ),
             Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
             None,
             sid_authn::sign_in_delivery::CeremonyClient::Browser,

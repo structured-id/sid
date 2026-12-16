@@ -98,19 +98,19 @@ impl SignIn {
         proved_by: Option<&CredentialFence>,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         let amr = method.amr();
-        let factor = (
-            method.name(),
-            method.auth_level(self.policy.auth.passkey_satisfies_mfa),
-            amr.as_slice(),
-        );
+        let amr = amr.as_slice();
         sid_authn::sign_in_security::decide_and_commit(
             organization_requirements(login_policy).await?,
             move |requirements, judged| async move {
+                // The level this proof reaches is the one the policy deciding
+                // it gives: a passkey counts as two factors only where that
+                // policy says so, also after it changed before the commit.
+                let assurance = method.auth_level(requirements.passkey_satisfies_mfa);
                 let (admission, admitted) = self
                     .judge_first_factor(
                         profile.id,
                         completer.client_ip,
-                        factor,
+                        (method.name(), assurance, amr),
                         completer.context,
                         &requirements,
                         judged,
@@ -119,7 +119,7 @@ impl SignIn {
                 let committed = match self
                     .complete_first_factor(
                         profile,
-                        method,
+                        (method, assurance),
                         completer.context.user_agent.map(device_id),
                         completer.client_ip,
                         completer.client,

@@ -905,18 +905,25 @@ impl<'a> PasswordResets<'a> {
             }
         }
 
-        // The reset proved only the mailbox. An account protected by more
-        // than a password is not signed in by it: the new password still has
-        // to pass the account's second factor at sign-in.
-        let passkey_satisfies_mfa = self.sign_in().policy().auth.passkey_satisfies_mfa;
+        // The reset proved only the mailbox. The password is already
+        // replaced; whether that proof also signs the user in is decided as
+        // every sign-in is, under the organization's requirements now.
+        let Some(requirements) = self.reset_requirements(profile_id).await else {
+            return Ok(None);
+        };
+        // An account protected by more than a password is not signed in by
+        // it: the new password still has to pass the account's second factor
+        // at sign-in.
         let active: Vec<Credential> = storage
             .get_credentials_by_profile(profile_id, None)
             .await?
             .into_iter()
             .filter(|c| c.status.is_active())
             .collect();
-        let established =
-            sid_authn::credential_enrollment::established_assurance(&active, passkey_satisfies_mfa);
+        let established = sid_authn::credential_enrollment::established_assurance(
+            &active,
+            requirements.passkey_satisfies_mfa,
+        );
         if established > sid_core::models::session::AuthLevel::Basic {
             info!(
                 "Password reset completed for profile {}; sign-in left to its second factor",
@@ -925,23 +932,41 @@ impl<'a> PasswordResets<'a> {
             return Ok(None);
         }
 
-        // The reset's sign-in is a sign-in like any other: its session
-        // records the client's device and address, and the organization's
-        // login requirements admit it. The password is already replaced: a
-        // sign-in the requirements do not admit (or cannot state) leaves the
-        // reset successful, with no session, as an account with a second
-        // factor is left.
+        // The reset's sign-in is a sign-in like any other: the sign-in rules
+        // (lockout, anomalies, address) and the login requirements judge it,
+        // and its session records the client's device and address. One they
+        // do not admit, or cannot judge, leaves the reset successful with no
+        // session, as an account with a second factor is left.
         let method = LoginMethod::Password;
-        let Some(policy) = self
-            .admitted(
+        let assurance = method.auth_level(requirements.passkey_satisfies_mfa);
+        let amr = method.amr();
+        if let Err(refused) = self
+            .sign_in()
+            .evaluate(
                 profile_id,
-                method.auth_level(passkey_satisfies_mfa),
-                &method.amr(),
+                client_ip,
+                (
+                    sid_authn::sign_in_security::AttemptAuthentication::Local {
+                        method: method.name(),
+                        assurance,
+                        amr: &amr,
+                    },
+                    crate::sign_in::AttemptContext {
+                        captcha_pass: None,
+                        user_agent,
+                    },
+                ),
+                &requirements,
             )
             .await
-        else {
+        {
+            info!(
+                "Password reset completed for profile {}; sign-in not admitted: {}",
+                profile_id, refused
+            );
             return Ok(None);
-        };
+        }
+        let policy = requirements.fence;
         let profile = storage
             .get_profile(profile_id)
             .await?
@@ -951,7 +976,7 @@ impl<'a> PasswordResets<'a> {
             .sign_in()
             .sign_in_by(
                 &profile,
-                method,
+                (method, assurance),
                 user_agent.map(sid_authn::sign_in_security::device_id),
                 client_ip,
                 client,
@@ -968,49 +993,19 @@ impl<'a> PasswordResets<'a> {
         Ok(Some(signed_in))
     }
 
-    /// The policy fence a reset's sign-in of `profile_id` at `assurance`
-    /// with `amr` commits under, when the organization's login requirements
-    /// admit it; `None` when they ask for more or cannot be read.
-    async fn admitted(
+    /// The organization's login requirements a reset's sign-in of
+    /// `profile_id` is judged under now; `None` when they cannot be read,
+    /// which leaves the reset without a sign-in.
+    async fn reset_requirements(
         &self,
         profile_id: ProfileId,
-        assurance: sid_core::models::session::AuthLevel,
-        amr: &[String],
-    ) -> Option<Option<sid_core::models::ActorFence>> {
-        use sid_authn::login_policy::LoginDecision;
-        let requirements = match self.login_policy.requirements(None).await {
-            Ok(requirements) => requirements,
+    ) -> Option<sid_authn::login_policy::LoginRequirements> {
+        match self.login_policy.requirements(None).await {
+            Ok(requirements) => Some(requirements),
             Err(e) => {
                 info!(
                     "Password reset completed for profile {}; sign-in not admitted: {}",
                     profile_id, e
-                );
-                return None;
-            }
-        };
-        // A reset proves the mailbox, not an enabled second factor: an account
-        // with established protection is not signed in by it.
-        let requirements = match requirements
-            .for_account(self.sign_in().storage().as_ref(), profile_id)
-            .await
-        {
-            Ok(requirements) => requirements,
-            Err(e) => {
-                info!(
-                    "Password reset completed for profile {}; sign-in not admitted: {}",
-                    profile_id, e
-                );
-                return None;
-            }
-        };
-        let now = jiff::Timestamp::now();
-        let probe = sid_authn::login_policy::local_authentication(profile_id, assurance, amr, now);
-        match requirements.decide(&probe, now) {
-            LoginDecision::Allow { .. } => Some(requirements.fence),
-            LoginDecision::StepUp(unmet) => {
-                info!(
-                    "Password reset completed for profile {}; sign-in not admitted: step-up {:?}",
-                    profile_id, unmet
                 );
                 None
             }
