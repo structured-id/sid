@@ -1027,6 +1027,17 @@ impl SignIn {
             .await?)
     }
 
+    /// Whether everything `pending` proved so far still holds (its first
+    /// factor and the further factor kept for it): checked before the
+    /// registration it owes binds anything.
+    pub async fn proofs_hold(&self, pending: &Session) -> Result<(), SignInError> {
+        self.first_factor_fence(pending).await?;
+        Ok(self
+            .first_factor_proofs
+            .kept_factor_holds(self.storage.as_ref(), pending)
+            .await?)
+    }
+
     /// The continuation `pending`'s admitted sign-in returns to; `None` for
     /// a context its own first factor started.
     pub async fn admitted_continuation(

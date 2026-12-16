@@ -279,6 +279,56 @@ async fn the_required_factor_comes_first_and_the_registration_completes() {
     assert_eq!(passkeys(&svc, profile).await, 1);
 }
 
+/// A factor verified and kept with the context proves the sign-in only while
+/// it still holds: the authenticator removed before the registration that
+/// completes the sign-in leaves no session and no passkey from it.
+/// Bug prevented: a sign-in completed on a second factor the account no
+/// longer held, minutes after its verification.
+#[tokio::test]
+async fn a_kept_factor_revoked_before_the_registration_completes_nothing() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
+
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let mut verify = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_current_totp(&seed),
+    });
+    verify.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {pending_token}").parse().unwrap(),
+    );
+    let verified = svc
+        .auth
+        .verify_totp(verify)
+        .await
+        .expect("the code is verified")
+        .into_inner();
+    assert!(verified.session_id.is_none(), "the passkey is owed");
+
+    // The authenticator is removed while the registration is under way.
+    let mut totp = svc
+        .storage
+        .get_credentials_by_profile(profile, Some(CredentialType::Totp))
+        .await
+        .unwrap()
+        .remove(0);
+    totp.status = sid_core::models::credential::CredentialStatus::Revoked;
+    svc.mock_storage.set_credential(&totp);
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let refused = register_within(&mut client, &pending_token, &mut key)
+        .await
+        .expect_err("the kept factor no longer holds");
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    // Only the pending context itself: no session came of it.
+    let sessions = svc.storage.list_sessions(&profile).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].awaits_second_factor());
+    assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
+}
+
 /// `message` arriving from `ip` on the device `user_agent` names.
 fn from_device<T>(ip: &str, user_agent: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);

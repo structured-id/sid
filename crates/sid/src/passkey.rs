@@ -324,8 +324,9 @@ impl Passkeys {
         if !sign_in.may_register_passkey(login_policy, pending).await? {
             return Err(PasskeyError::RegistrationNotOwed);
         }
-        // A password replaced since the first factor binds nothing.
-        sign_in.first_factor_fence(pending).await?;
+        // A password replaced since the first factor, or a factor kept for
+        // the context and revoked since, binds nothing.
+        sign_in.proofs_hold(pending).await?;
         let result = self
             .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
             .await?;
@@ -393,10 +394,11 @@ impl Passkeys {
         if started_by != (pending.profile_id, pending.id) {
             return Err(expired());
         }
-        // A password replaced since the first factor binds nothing: a passkey
-        // it chose would stay a way into the account. The write holds only
-        // while the pending sign-in is still live.
-        sign_in.first_factor_fence(&pending).await?;
+        // A password replaced since the first factor, or a factor kept for
+        // the context and revoked since, binds nothing: a passkey it chose
+        // would stay a way into the account. The write holds only while the
+        // pending sign-in is still live.
+        sign_in.proofs_hold(&pending).await?;
         let passkey = self
             .verified_passkey(pending.profile_id, &credential, request.label)
             .await?;

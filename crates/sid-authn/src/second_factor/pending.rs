@@ -242,6 +242,40 @@ impl FirstFactorProofs {
         ))
     }
 
+    /// Whether the further factor kept for `pending`, if any, still holds in
+    /// `credentials`: its credential active and as it was when it proved. A
+    /// factor revoked or replaced since lets the context register nothing,
+    /// and its completion commits nothing.
+    pub async fn kept_factor_holds<O: Copy + Send + Sync>(
+        &self,
+        credentials: &dyn CredentialStore<Owner = O>,
+        pending: &Session<O>,
+    ) -> Result<(), PendingError> {
+        let Some(spend) = self
+            .factors
+            .read(&pending.id.to_string())
+            .await?
+            .and_then(|kept| kept.spend)
+        else {
+            return Ok(());
+        };
+        let holds = credentials
+            .get_credential(spend.spend.credential)
+            .await?
+            .is_some_and(|c| {
+                c.status.is_active()
+                    && bool::from(subtle::ConstantTimeEq::ct_eq(
+                        c.data.expose(),
+                        spend.spend.read.as_slice(),
+                    ))
+            });
+        if holds {
+            Ok(())
+        } else {
+            Err(PendingError::Fenced)
+        }
+    }
+
     /// Keep the credential `pending`'s first factor proved (none for a
     /// first factor that proved no credential of the account), and whether
     /// the decision owes an anomaly rule's step-up, for as long as the
@@ -920,7 +954,12 @@ pub async fn registration_paid_by_code<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
-    Ok(host.proofs().proved(pending).await?.1.is_some())
+    Ok(host
+        .proofs()
+        .proved(pending)
+        .await?
+        .1
+        .is_some_and(|kept| kept.consumes()))
 }
 
 /// Complete `pending` once it registered the passkey its sign-in owed: the

@@ -21,8 +21,8 @@ use sid_authn::webauthn::{AssertionPurpose, AssertionResponse, WebAuthnServer};
 use sid_core::Error as SidError;
 use sid_core::models::session::{AuthLevel, SessionDecayLevel};
 use sid_core::models::{
-    AuditEntry, Credential, CredentialId, CredentialType, MutationContext, OperationContext,
-    ProfileId, Session, SessionId,
+    AuditEntry, Credential, CredentialFence, CredentialId, CredentialType, MutationContext,
+    OperationContext, ProfileId, Session, SessionId,
 };
 use sid_plugin::CredentialStore;
 use sid_proto::sid::v1::{
@@ -716,8 +716,9 @@ impl SecondFactors {
         };
         let profile_id = pending.profile_id;
         // The active TOTP credential only, its use recorded only while it is
-        // still active; a wrong code counts against the sign-in budget.
-        Self::judged_within_budget(sign_in, profile_id, client_ip, async {
+        // still active; a wrong code counts against the sign-in budget. The
+        // sign-in commits only while the authenticator is still held.
+        let held = Self::judged_within_budget(sign_in, profile_id, client_ip, async {
             self.ceremonies
                 .verify_totp(credentials(sign_in), sign_in.keys(), profile_id, code)
                 .await
@@ -725,7 +726,14 @@ impl SecondFactors {
         })
         .await?;
         let outcome = sign_in
-            .complete_second_factor(login_policy, pending, TOTP_AMR, client, native_key, None)
+            .complete_second_factor(
+                login_policy,
+                pending,
+                TOTP_AMR,
+                client,
+                native_key,
+                Some(held),
+            )
             .await?;
         info!("TOTP verified in the sign-in of profile {}", profile_id);
         Ok(outcome)
@@ -1249,19 +1257,23 @@ impl SecondFactors {
             ));
         }
         let profile_id = session.profile_id;
-        let mut spend = None;
-        let (amr_methods, target_level) = match method {
+        let (amr_methods, target_level, spend) = match method {
             StepUpMethod::Totp => {
                 let Some(complete_step_up_request::Proof::TotpCode(code)) = request.proof else {
                     return Err(SecondFactorError::MissingField("totp_code"));
                 };
                 require_totp_code_format(&code)?;
-                let (_, secret) = self
+                let (totp, secret) = self
                     .active_totp_seed(sign_in, profile_id)
                     .await?
                     .ok_or(SecondFactorError::NotEnrolled("TOTP authenticator"))?;
                 self.accept_totp(profile_id, &secret.secret, &code).await?;
-                (vec![TOTP_AMR], AuthLevel::Standard)
+                // The elevation commits only while the authenticator is held.
+                let held = FactorSpend::still_held(CredentialFence {
+                    id: totp.id,
+                    data: totp.data,
+                });
+                (vec![TOTP_AMR], AuthLevel::Standard, held)
             }
             StepUpMethod::RecoveryCode => {
                 let Some(complete_step_up_request::Proof::RecoveryCode(code)) = request.proof
@@ -1271,8 +1283,8 @@ impl SecondFactors {
                 // The code is spent in the commit storing the elevation: an
                 // elevation not stored spends nothing, and a spent code
                 // never stays reusable.
-                spend = Some(self.recovery_spend(sign_in, profile_id, &code).await?.0);
-                (vec![RECOVERY_CODE_AMR], AuthLevel::Standard)
+                let spend = self.recovery_spend(sign_in, profile_id, &code).await?.0;
+                (vec![RECOVERY_CODE_AMR], AuthLevel::Standard, spend)
             }
             StepUpMethod::Webauthn => {
                 let Some(complete_step_up_request::Proof::WebauthnAssertion(assertion)) =
@@ -1312,7 +1324,7 @@ impl SecondFactors {
                         }
                         other => internal("finish passkey step-up", other),
                     })?;
-                let (key_amr, _) =
+                let (key_amr, fence) =
                     crate::passkey::record_use(storage.as_ref(), &passkeys, &asserted)
                         .await
                         .map_err(|e| match e {
@@ -1329,11 +1341,14 @@ impl SecondFactors {
                 (
                     sid_authn::webauthn::passkey_amr(key_amr, asserted.user_verified),
                     target,
+                    // The elevation commits only while the passkey is held
+                    // as it asserted.
+                    FactorSpend::still_held(fence),
                 )
             }
             StepUpMethod::Unspecified => return Err(SecondFactorError::MissingField("method")),
         };
-        Ok((amr_methods, target_level, spend))
+        Ok((amr_methods, target_level, Some(spend)))
     }
 
     /// A step-up of the installation session the token `verified` stands

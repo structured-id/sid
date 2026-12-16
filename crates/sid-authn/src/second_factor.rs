@@ -118,19 +118,46 @@ pub fn require_totp_code_format(code: &str) -> Result<(), FactorError> {
     }
 }
 
-/// A single-use secret a second factor spends (a recovery code): spent in
-/// the commit of the effect it pays for, with the work its spend owes, or
-/// not at all. Kept sealed with a pending sign-in until that commit.
+/// What a second factor's credential must still hold when the effect it
+/// proved commits: a recovery code's set less that code, with the work the
+/// spend owes, or, for a factor that spends nothing (a TOTP authenticator, a
+/// passkey), the credential exactly as it proved. A factor revoked or
+/// replaced meanwhile commits nothing. Kept sealed with a pending sign-in
+/// until that commit.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FactorSpend {
     pub spend: CredentialSpend,
-    pub owes: NewWork,
+    pub owes: Option<NewWork>,
 }
 
 impl FactorSpend {
+    /// The factor `fence` names, which spends nothing: the commit holds only
+    /// while its credential is still active and unchanged.
+    pub fn still_held(fence: sid_core::models::CredentialFence) -> Self {
+        let data = fence.data.into_inner();
+        Self {
+            spend: CredentialSpend {
+                credential: fence.id,
+                read: data.clone(),
+                left: data,
+            },
+            owes: None,
+        }
+    }
+
+    /// Whether the commit consumes the factor (a single-use code), rather
+    /// than only finding it still held.
+    pub fn consumes(&self) -> bool {
+        self.spend.read != self.spend.left
+    }
+
     /// `ctx`, also spending this.
     pub fn into_context(self, ctx: MutationContext) -> MutationContext {
-        ctx.spending(self.spend).with_work(self.owes)
+        let ctx = ctx.spending(self.spend);
+        match self.owes {
+            Some(work) => ctx.with_work(work),
+            None => ctx,
+        }
     }
 }
 
@@ -372,14 +399,15 @@ impl<O: FactorOwner> FactorCeremonies<O> {
 
     /// Verify `code` against `owner`'s active TOTP authenticator and record
     /// its use: a revoked one never verifies, and one revoked since it was
-    /// read neither verifies nor comes back.
+    /// read neither verifies nor comes back. The answer is what the effect
+    /// the code proves must find still held when it commits.
     pub async fn verify_totp(
         &self,
         credentials: &dyn CredentialStore<Owner = O>,
         keys: &dyn KeyManager,
         owner: O,
         code: &str,
-    ) -> Result<(), FactorError> {
+    ) -> Result<FactorSpend, FactorError> {
         let (totp, secret) = self
             .active_totp_seed(credentials, keys, owner)
             .await?
@@ -397,7 +425,10 @@ impl<O: FactorOwner> FactorCeremonies<O> {
             )
             .await?;
         if used {
-            Ok(())
+            Ok(FactorSpend::still_held(sid_core::models::CredentialFence {
+                id: totp.id,
+                data: totp.data,
+            }))
         } else {
             Err(FactorError::AuthenticationFailed)
         }
@@ -451,7 +482,7 @@ impl<O: FactorOwner> FactorCeremonies<O> {
                     read: set.data.expose().to_vec(),
                     left,
                 },
-                owes: used.relay(),
+                owes: Some(used.relay()),
             },
             count(hashes.len())?,
         ))
