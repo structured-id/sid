@@ -1147,6 +1147,33 @@ impl AuthServiceImpl {
         Ok(Ok((caller, native_key)))
     }
 
+    /// The step-up a token's own step-up committed and stopped it with,
+    /// before its response arrived: the token, still signed by this issuer,
+    /// receives only what that step-up committed, with the session it names.
+    /// `None` when the request's token committed no step-up.
+    async fn committed_token_step_up<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<Option<(SessionId, sid::second_factor::StepUpCompleted)>, Status> {
+        let Some(claims) = sid_infra::authn::caller::bearer_token(request)
+            .ok()
+            .and_then(|token| self.tokens.validate_access_token(token).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(completed) = self
+            .second_factors
+            .step_up_redeliver(&self.sign_ins, &claims)
+            .await
+            .map_err(second_factor_refusal)?
+        else {
+            return Ok(None);
+        };
+        let session = SessionId::parse(&claims.sid)
+            .map_err(|e| internal("read session id of a verified token", e))?;
+        Ok(Some((session, completed)))
+    }
+
     /// The answer to a second-factor verification from a browser whose
     /// completion already installed `session`'s cookie: that session, with
     /// no effect and no new credential.
@@ -2613,10 +2640,34 @@ impl AuthService for AuthServiceImpl {
         // context is completed into its session instead.
         let (caller, native_key) = match self
             .second_factor_request(&request, "/sid.v1.authn.AuthService/VerifyTotp")
-            .await?
+            .await
         {
-            Ok(verifying) => verifying,
-            Err(signed_in) => return self.already_signed_in(&signed_in, None).await,
+            Ok(Ok(verifying)) => verifying,
+            Ok(Err(signed_in)) => return self.already_signed_in(&signed_in, None).await,
+            // A session's TOTP step-up that committed and stopped this token
+            // before its response arrived: its result again, as CompleteStepUp
+            // gives it, judging no code twice.
+            Err(refused) => {
+                use sid_infra::authn::ceremony::Deliver;
+                let Some((session_id, completed)) = self.committed_token_step_up(&request).await?
+                else {
+                    return Err(refused);
+                };
+                let expires_in = self
+                    .sign_ins
+                    .access_token_lifetime()
+                    .map_err(sign_in_refusal)?;
+                let mut response = Response::new(MfaVerifyResponse {
+                    verified: true,
+                    session_id: Some(session_id.into()),
+                    expires_in: Some(expires_in),
+                    redirect_to: None,
+                    remaining_codes: None,
+                    enrollable_factors: Vec::new(),
+                });
+                completed.delivery.deliver(response.metadata_mut())?;
+                return Ok(response);
+            }
         };
         let client_ip = self.client_ip(&request)?;
 
@@ -3253,23 +3304,9 @@ impl AuthService for AuthServiceImpl {
         }
         let verified = match self.caller_claims(&request).await {
             Ok(verified) => verified,
-            // The step-up of this token committed and stopped it before its
-            // response arrived: the token, still signed by this issuer,
-            // receives only what that step-up committed.
             Err(refused) => {
-                let committed = match sid_infra::authn::caller::bearer_token(&request)
-                    .ok()
-                    .and_then(|token| self.tokens.validate_access_token(token).ok())
-                {
-                    Some(claims) => self
-                        .second_factors
-                        .step_up_redeliver(&self.sign_ins, &claims)
-                        .await
-                        .map_err(second_factor_refusal)?,
-                    None => None,
-                };
-                return match committed {
-                    Some(committed) => respond(committed),
+                return match self.committed_token_step_up(&request).await? {
+                    Some((_, committed)) => respond(committed),
                     None => Err(refused),
                 };
             }

@@ -164,6 +164,33 @@ async fn a_password_sign_in_owing_otp_is_completed_by_totp() {
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
 }
 
+/// Regression: a session's step-up by VerifyTotp commits its new token and
+/// stops the one it came with; when its response is lost, the retry with the
+/// stopped token was refused before the committed step-up could be read, so
+/// the client lost its only usable token. The retry now receives the same
+/// new token, judging no code again.
+#[tokio::test]
+async fn a_lost_totp_step_up_response_is_delivered_again() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _profile) = services(Some(&seed)).await;
+    let pending = bearer(&native_sign_in(&svc).await.expect("pending context"));
+    let session = bearer(
+        &verify_with_token(&svc, &pending, sid_authn::generate_current_totp(&seed))
+            .await
+            .expect("TOTP completes the sign-in"),
+    );
+
+    let code = sid_authn::generate_next_totp(&seed);
+    let lost = verify_with_token(&svc, &session, code.clone())
+        .await
+        .expect("the step-up commits");
+    let again = verify_with_token(&svc, &session, code)
+        .await
+        .expect("the committed step-up, delivered again");
+    assert_ne!(bearer(&lost), session);
+    assert_eq!(bearer(&again), bearer(&lost));
+}
+
 /// A pending context is never renewable: the first factor's proved key gets
 /// it no generation. The TOTP completion proving the key over the pending
 /// context it presents gets the completed session's first generation; a
