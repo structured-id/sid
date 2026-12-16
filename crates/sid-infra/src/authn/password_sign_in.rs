@@ -34,6 +34,14 @@ impl From<sid_authn::second_factor::pending::PendingError> for SignInStatus {
     }
 }
 
+/// A sign-in rule's refusal (a lockout, an unavailable rule state), for a
+/// host that answers with a status.
+impl From<sid_authn::sign_in_security::SignInRefusal> for SignInStatus {
+    fn from(e: sid_authn::sign_in_security::SignInRefusal) -> Self {
+        Self(e.into_status())
+    }
+}
+
 impl From<SignInStatus> for Status {
     fn from(e: SignInStatus) -> Self {
         e.0
