@@ -266,6 +266,7 @@ fn probe<O>(
 }
 
 /// How a first factor's sign-in is judged.
+#[cfg(feature = "keyed")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Judged {
     /// Its first judgement: an admitted sign-in is recorded as evidence.
@@ -277,6 +278,7 @@ pub enum Judged {
 }
 
 /// What the rules decide about a first-factor sign-in.
+#[cfg(feature = "keyed")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirstFactor {
     /// Admitted: the session commits under this policy fence.
@@ -292,6 +294,7 @@ pub enum FirstFactor {
 }
 
 /// Why a first factor's sign-in was not decided.
+#[cfg(feature = "keyed")]
 #[derive(Debug)]
 pub enum FirstFactorRefusal {
     /// The rules refused it, or owe a step-up no factor of the account answers.
@@ -300,6 +303,7 @@ pub enum FirstFactorRefusal {
     Factors(crate::second_factor::FactorError),
 }
 
+#[cfg(feature = "keyed")]
 impl From<SignInRefusal> for FirstFactorRefusal {
     fn from(refusal: SignInRefusal) -> Self {
         Self::Rules(refusal)
@@ -313,6 +317,7 @@ impl From<SignInRefusal> for FirstFactorRefusal {
 /// factor from `credentials` that answers it; with what admitted it (nothing
 /// known for a sign-in that owes its second factor). Every authority's
 /// password and passkey sign-in is decided here.
+#[cfg(feature = "keyed")]
 pub async fn first_factor<H>(
     host: &H,
     credentials: &dyn sid_plugin::CredentialStore<Owner = H::Owner>,
