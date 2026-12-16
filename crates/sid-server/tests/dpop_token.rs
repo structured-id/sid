@@ -200,6 +200,77 @@ async fn proof_for_the_root_endpoint_is_refused_at_the_issuers() {
     assert_eq!(err.code(), Code::InvalidArgument);
 }
 
+/// The issuer's own native `Token` RPC as a gRPC client calls it: the `htu`
+/// a proof sent there names.
+fn provider_token_rpc() -> String {
+    format!("{ORIGIN}/sid.v1.authn.OidcProviderService/Token")
+}
+
+/// The code exchange of `code` as the form the issuer's `Token` RPC takes,
+/// called natively with `proof` in its `dpop` metadata.
+async fn native_provider_token(
+    svc: &TestServices,
+    code: &str,
+    proof: &str,
+) -> Result<serde_json::Value, String> {
+    use sid_proto::sid::v1::oidc_provider_service_server::OidcProviderService;
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", code)
+        .append_pair("redirect_uri", common::oauth_client::REDIRECT_URI)
+        .append_pair("client_id", "test-client")
+        .append_pair("code_verifier", common::oauth_client::CODE_VERIFIER)
+        .finish();
+    let mut request = Request::new(ProtocolRequest {
+        issuer_handle: svc.issuer.handle.to_string(),
+        body: Some(sid_proto::google::api::HttpBody {
+            content_type: "application/x-www-form-urlencoded".into(),
+            data: form.into_bytes(),
+            extensions: vec![],
+        }),
+    });
+    request
+        .metadata_mut()
+        .append("dpop", proof.parse().unwrap());
+    let provider = sid_server::grpc::oidc_provider_service::OidcProviderServiceImpl::new(
+        svc.auth.clone(),
+        svc.project.clone(),
+        std::sync::Arc::new(None),
+    );
+    let answered = provider.token(request).await.map_err(|s| s.to_string())?;
+    let body: serde_json::Value = serde_json::from_slice(&answered.get_ref().data).unwrap();
+    match body.get("access_token") {
+        Some(_) => Ok(body),
+        None => Err(body.to_string()),
+    }
+}
+
+// What is tested: a proof sent to the issuer's native `Token` RPC names
+// that RPC, the request its entry received (RFC 9449 §4.3 `htu`), not the
+// shared token handler it is passed on to; a proof naming that handler's
+// RPC is a proof for another request.
+// Bug prevented: the target taken from the internal handler's name, so a
+// client naming the RPC it called was refused and one naming another RPC
+// was accepted.
+#[tokio::test]
+async fn a_native_issuer_token_call_is_named_by_its_own_rpc() {
+    let (svc, code) = services().await;
+    let issued = native_provider_token(&svc, &code, &proof(&provider_token_rpc()))
+        .await
+        .expect("a proof naming the RPC called");
+    assert_eq!(issued["token_type"], "DPoP");
+    assert_eq!(
+        claims(issued["access_token"].as_str().unwrap())["cnf"]["jkt"],
+        TEST_JKT
+    );
+
+    let (svc, code) = services().await;
+    let refused = native_provider_token(&svc, &code, &proof(&token_rpc()))
+        .await
+        .expect_err("a proof naming another RPC");
+    assert!(refused.contains("invalid_dpop_proof"), "{refused}");
+}
+
 /// A client that states nothing about DPoP sends no proof and gets a Bearer
 /// token bound to no key: the proof is its choice on each request.
 #[tokio::test]

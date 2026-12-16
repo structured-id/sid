@@ -12,10 +12,6 @@
 
 use std::sync::Arc;
 
-use argon2::{
-    Argon2,
-    password_hash::{PasswordHasher, phc::PasswordHash},
-};
 use prost::Message;
 use secrecy::{ExposeSecret, SecretBox};
 use sid_authn::caller::{Caller, CallerError};
@@ -1739,34 +1735,44 @@ impl Projects {
         rat: &str,
         req: GetRegisteredClientRequest,
     ) -> Result<OAuthClient, ProjectError> {
-        let client = self
-            .verify_rat(rat, &req.client_id, &req.issuer_handle)
+        let managed = self
+            .verify_registration_access_token(rat, &req.client_id, &req.issuer_handle)
             .await?;
-        self.client_view(&client).await
+        self.client_view(managed.client()).await
     }
 
     /// Replace the metadata of the client its registration access token
-    /// `rat` manages (RFC 7592 §2.2).
+    /// `rat` manages (RFC 7592 §2.2), the one update every entry shares: the
+    /// client at the address (`req.client_id`) is loaded under its issuer and
+    /// its token verified; then the shared admission decides the client ID
+    /// the request carries (`client_id`: the single ID of
+    /// `UpdateRegisteredClientRequest`, or the separate metadata ID of
+    /// `RegistrationRequest`, absent or not) and a secret sent back; then the new
+    /// metadata is checked and committed.
     pub async fn update_registered_client(
         &self,
         rat: &str,
         req: UpdateRegisteredClientRequest,
+        client_id: sid_authn::registered_client::UpdateClientId<'_>,
     ) -> Result<OAuthClient, ProjectError> {
-        let current = self
-            .verify_rat(rat, &req.client_id, &req.issuer_handle)
+        let managed = self
+            .verify_registration_access_token(rat, &req.client_id, &req.issuer_handle)
             .await?;
-        // RFC 7592 §2.2: a secret sent back must be the issued one.
-        if let Some(secret) = &req.client_secret
-            && !sid_authn::oauth2::OAuth2Server::client_secret_matches(
-                &current,
-                &secrecy::SecretString::from(secret.as_str()),
-            )
-        {
-            return Err(metadata_refusal(
-                "client_secret",
-                "client_secret does not match the issued secret",
-            ));
-        }
+        let sent_secret = req
+            .client_secret
+            .as_deref()
+            .map(secrecy::SecretString::from);
+        managed
+            .admit_update(client_id, sent_secret.as_ref())
+            .map_err(|refusal| match refusal {
+                sid_authn::registered_client::UpdateRefusal::OtherClient => {
+                    metadata_refusal("client_id", refusal.to_string())
+                }
+                sid_authn::registered_client::UpdateRefusal::SecretMismatch => {
+                    metadata_refusal("client_secret", refusal.to_string())
+                }
+            })?;
+        let current = managed.into_client();
 
         // Subject metadata the request sets is checked first: an incompatible
         // value refuses the whole update (RFC 7592 §2.2), valid edits included.
@@ -1844,8 +1850,9 @@ impl Projects {
         req: DeleteRegisteredClientRequest,
     ) -> Result<(), ProjectError> {
         let client = self
-            .verify_rat(rat, &req.client_id, &req.issuer_handle)
-            .await?;
+            .verify_registration_access_token(rat, &req.client_id, &req.issuer_handle)
+            .await?
+            .into_client();
 
         self.storage
             .delete_oauth2_client(
@@ -2455,12 +2462,12 @@ impl Projects {
     /// administrator), one of an organization this issuer does not serve and
     /// a wrong token are refused alike, so the answer does not reveal which
     /// clients exist (RFC 7592 §2.1).
-    async fn verify_rat(
+    async fn verify_registration_access_token(
         &self,
         rat: &str,
         client_id: &str,
         issuer_handle: &str,
-    ) -> Result<OAuth2Client, ProjectError> {
+    ) -> Result<sid_authn::registered_client::VerifiedRegistration, ProjectError> {
         let issuer = self.registering_issuer(issuer_handle)?;
         if client_id.is_empty() {
             return Err(ProjectError::MissingField("client_id"));
@@ -2470,22 +2477,9 @@ impl Projects {
             .storage
             .get_oauth2_client(client_id)
             .await?
-            .filter(|client| client.registration_iat.is_some() && issuer.serves(client.org_id));
-
-        let rat_hash = sha256_hash(rat.as_bytes());
-        match client {
-            Some(client)
-                if client
-                    .registration_access_token_hash
-                    .as_ref()
-                    .is_some_and(|stored| {
-                        subtle::ConstantTimeEq::ct_eq(stored.as_slice(), rat_hash.as_slice()).into()
-                    }) =>
-            {
-                Ok(client)
-            }
-            _ => Err(ProjectError::RatInvalid),
-        }
+            .filter(|client| issuer.serves(client.org_id));
+        sid_authn::registered_client::verify_registration_access_token(client, rat)
+            .ok_or(ProjectError::RatInvalid)
     }
 }
 
@@ -2689,9 +2683,10 @@ fn generate_client_secret() -> SecretBox<String> {
     SecretBox::new(Box::new(hex))
 }
 
+/// The stored hash of a client secret, as the token endpoint's verifier
+/// reads it ([`sid_authn::oauth2::OAuth2Server::hash_client_secret`]).
 fn hash_secret(secret: &str) -> Result<String, ProjectError> {
-    PasswordHasher::<PasswordHash>::hash_password(&Argon2::default(), secret.as_bytes())
-        .map(|h| h.to_string())
+    sid_authn::oauth2::OAuth2Server::hash_client_secret(secret)
         .map_err(|e| internal("hash client secret", e))
 }
 

@@ -53,9 +53,9 @@ use authorize::authorization_refusal;
 pub(crate) use authorize::{BrowserAuthorization, PendingAuthorization, REQUEST_URI_PREFIX};
 pub(crate) use end_session::{EndSession, LogoutRequest};
 use refusal::{
-    anomaly_unavailable, authentication_failed, ceremony_expired, credential_not_found,
-    mfa_not_enrolled, recovery_codes_issued, registration_restricted, session_ended,
-    session_provisional, step_up_required, totp_already_enrolled,
+    authentication_failed, ceremony_expired, credential_not_found, mfa_not_enrolled,
+    recovery_codes_issued, registration_restricted, session_ended, session_provisional,
+    step_up_required, totp_already_enrolled,
 };
 use sid::second_factor::{Enroller, FactorCaller, PendingOutcome};
 use sid_infra::authn::access::SignInStepCall;
@@ -118,34 +118,14 @@ enum BrowserStepUp {
 }
 use sign_in_security::sign_in_refusal;
 
-/// Extract User-Agent from gRPC metadata.
-///
-/// Checks `user-agent` header (standard HTTP) and `x-user-agent` (proxy-forwarded).
+/// The client's User-Agent, as every authority reads it.
 fn extract_user_agent(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
-    // x-user-agent (forwarded by proxy, takes priority)
-    if let Some(ua) = metadata.get("x-user-agent")
-        && let Ok(val) = ua.to_str()
-        && !val.is_empty()
-    {
-        return Some(val.to_string());
-    }
-    // Standard user-agent header
-    if let Some(ua) = metadata.get("user-agent")
-        && let Ok(val) = ua.to_str()
-        && !val.is_empty()
-    {
-        return Some(val.to_string());
-    }
-    None
+    sid_infra::authn::caller::user_agent(metadata).map(str::to_owned)
 }
 
-/// The CAPTCHA pass a sign-in retry carries in `captcha-pass` metadata.
+/// The CAPTCHA pass a sign-in retry carries, as every authority reads it.
 fn extract_captcha_pass(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
-    metadata
-        .get("captcha-pass")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
+    sid_infra::authn::caller::captcha_pass(metadata).map(str::to_owned)
 }
 
 /// `ALREADY_EXISTS` with the error-model reason for the identifier kind.
@@ -273,18 +253,6 @@ fn email_registration_refusal(e: sid::email_registration::EmailRegistrationError
         .into(),
         E::Passkey(e) => passkey_refusal(e),
         E::Store(e) => storage_failure(e),
-        E::Internal => ApiError::internal().into(),
-    }
-}
-
-/// The answer to a CAPTCHA solution that earned no pass.
-fn captcha_refusal(e: sid::sign_in::captcha::CaptchaSolveError) -> Status {
-    use sid::sign_in::captcha::CaptchaSolveError as E;
-    match e {
-        E::Rejected => invalid_field("token", "the CAPTCHA solution was not accepted"),
-        E::Expired => ceremony_expired("CAPTCHA"),
-        E::ProviderUnavailable(cause) => dependency_unavailable("CAPTCHA provider", cause),
-        E::GateUnavailable(cause) => anomaly_unavailable(cause),
         E::Internal => ApiError::internal().into(),
     }
 }
@@ -2206,38 +2174,13 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OAuth2TokenRequest>,
     ) -> Result<Response<OAuth2TokenResponse>, Status> {
-        let client_ip = self.client_ip(&request)?;
         // The request a DPoP proof must name: as received, over REST or gRPC.
         let proof_target = sid_infra::authn::resource::request_target(
             &request,
             &self.public_origin,
             OAUTH2_TOKEN_RPC,
         );
-        let (metadata, _, req) = request.into_parts();
-        // RFC 9449 §4.1, §4.3: the proof travels in exactly one `DPoP` HTTP
-        // header (gRPC metadata `dpop`); the message has no field for it.
-        let mut proofs = metadata.get_all("dpop").iter();
-        let proof = match (proofs.next(), proofs.next()) {
-            (None, _) => None,
-            (Some(value), None) => Some(
-                value
-                    .to_str()
-                    .map_err(|_| dpop_refusal("header is not ASCII"))?,
-            ),
-            (Some(_), Some(_)) => return Err(dpop_refusal("more than one DPoP header")),
-        };
-
-        self.oauth
-            .token(
-                &req,
-                authorization(&metadata),
-                client_ip,
-                proof,
-                &proof_target,
-            )
-            .await
-            .map(Response::new)
-            .map_err(oauth_refusal)
+        self.token_received_as(request, proof_target).await
     }
 
     #[tracing::instrument(skip_all, fields(rpc = "o_auth2_introspect"))]
@@ -2983,7 +2926,7 @@ impl AuthService for AuthServiceImpl {
             .sign_ins
             .solve_captcha(&req.challenge_id, &req.token, remote_ip)
             .await
-            .map_err(captcha_refusal)?;
+            .map_err(IntoStatus::into_status)?;
         Ok(Response::new(VerifyCaptchaResponse {
             verified: true,
             redirect_to: None,
@@ -3309,6 +3252,43 @@ impl AuthService for AuthServiceImpl {
 
 /// The token endpoint's RPC, as a native gRPC client calls it.
 const OAUTH2_TOKEN_RPC: &str = "/sid.v1.authn.AuthService/OAuth2Token";
+
+impl AuthServiceImpl {
+    /// The token endpoint for `request`, received as `proof_target`: the
+    /// request its DPoP proof must name, as the entry that received it saw
+    /// it (RFC 9449 §4.3), never the name of this shared handler.
+    pub(crate) async fn token_received_as(
+        &self,
+        request: Request<OAuth2TokenRequest>,
+        proof_target: sid_authn::resource::RequestTarget,
+    ) -> Result<Response<OAuth2TokenResponse>, Status> {
+        let client_ip = self.client_ip(&request)?;
+        let (metadata, _, req) = request.into_parts();
+        // RFC 9449 §4.1, §4.3: the proof travels in exactly one `DPoP` HTTP
+        // header (gRPC metadata `dpop`); the message has no field for it.
+        let mut proofs = metadata.get_all("dpop").iter();
+        let proof = match (proofs.next(), proofs.next()) {
+            (None, _) => None,
+            (Some(value), None) => Some(
+                value
+                    .to_str()
+                    .map_err(|_| dpop_refusal("header is not ASCII"))?,
+            ),
+            (Some(_), Some(_)) => return Err(dpop_refusal("more than one DPoP header")),
+        };
+        self.oauth
+            .token(
+                &req,
+                authorization(&metadata),
+                client_ip,
+                proof,
+                &proof_target,
+            )
+            .await
+            .map(Response::new)
+            .map_err(oauth_refusal)
+    }
+}
 
 /// The request's `Authorization` value (HTTP Basic client authentication);
 /// a value that is not ASCII is no credential.

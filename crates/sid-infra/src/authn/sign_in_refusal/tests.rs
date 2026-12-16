@@ -49,6 +49,53 @@ fn unreadable_anomaly_state_is_unavailable() {
     assert!(!status.message().contains("cache down"));
 }
 
+/// An anomaly step-up asks for a second factor as STEP_UP_REQUIRED with an
+/// `amr` precondition; the rule that fired stays out of the response.
+#[test]
+fn step_up_after_anomaly_names_the_need_not_the_rule() {
+    use tonic_types::StatusExt;
+    let status = SignInRefusal::StepUpAfterAnomaly("new_device_ip").into_status();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let details = status.get_error_details();
+    assert_eq!(details.error_info().unwrap().reason, "STEP_UP_REQUIRED");
+    let violations = &details.precondition_failure().unwrap().violations;
+    assert_eq!(violations[0].r#type, "amr");
+    assert_eq!(violations[0].subject, "mfa");
+    assert!(!status.message().contains("new_device_ip"));
+}
+
+/// A provider the proto has no kind for is an internal error, not a
+/// challenge the client could never solve.
+#[test]
+fn captcha_from_unknown_provider_is_internal() {
+    let challenge = IssuedChallenge {
+        challenge_id: "c".into(),
+        provider: "unheard_of".into(),
+        site_key: None,
+        difficulty: None,
+    };
+    let refused = captcha_required(&challenge);
+    assert_eq!(reason(&refused), reason(&ApiError::internal().into()));
+}
+
+/// A rule's refusal outright names no rule; an asked CAPTCHA carries its
+/// challenge for the client to solve.
+#[test]
+fn rule_refusals_name_what_the_client_does() {
+    let refused = SignInRefusal::Refused.into_status();
+    assert_eq!(reason(&refused), "SIGN_IN_REFUSED");
+    let captcha = SignInRefusal::CaptchaRequired(IssuedChallenge {
+        challenge_id: "c".into(),
+        provider: "sid_pow".into(),
+        site_key: None,
+        difficulty: Some(4),
+    })
+    .into_status();
+    assert_eq!(reason(&captcha), "CAPTCHA_REQUIRED");
+    let solved_twice = CaptchaSolveError::Expired.into_status();
+    assert_eq!(reason(&solved_twice), "INVALID_STATE");
+}
+
 /// Each engine outcome is answered as its refusal.
 #[test]
 fn engine_errors_map_to_their_refusals() {

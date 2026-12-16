@@ -43,6 +43,7 @@ const NO_ISSUER: &str = "-";
 /// The UserInfo RPCs, as a native gRPC client calls them.
 const GET_USER_INFO_RPC: &str = "/sid.v1.authn.OidcProviderService/GetUserInfo";
 const POST_USER_INFO_RPC: &str = "/sid.v1.authn.OidcProviderService/PostUserInfo";
+const TOKEN_RPC: &str = "/sid.v1.authn.OidcProviderService/Token";
 
 /// Where the authorization endpoint sends a user who must sign in or review
 /// a request, asked each time one must: a host's interactive branch can open
@@ -655,6 +656,10 @@ impl OidcProviderService for OidcProviderServiceImpl {
     /// `dpop` metadata only (RFC 9449 §4.1), never from the form.
     async fn token(&self, request: Request<ProtocolRequest>) -> Result<Response<HttpBody>, Status> {
         let request = self.routed(request).await?;
+        // The request a DPoP proof must name, as this entry received it: the
+        // transcoded HTTP request, or this RPC called natively.
+        let proof_target =
+            presented_request::request_target(&request, self.auth.public_origin(), TOKEN_RPC);
         let parsed = endpoint_request(request, "grant_type", |form, issuer_handle, grant_type| {
             OAuth2TokenRequest {
                 grant_type,
@@ -681,7 +686,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
             Err(answer) => return Ok(answer),
         };
         let realm = typed.get_ref().issuer_handle.clone();
-        match self.auth.o_auth2_token(typed).await {
+        match self.auth.token_received_as(typed, proof_target).await {
             Ok(response) => {
                 let issued = response.into_inner();
                 // RFC 6749 §5.1: `expires_in` is a JSON number.
@@ -879,15 +884,23 @@ impl OidcProviderService for OidcProviderServiceImpl {
         let (metadata, extensions, managed) = request.into_parts();
         let presented = bearer_presented(&metadata);
         let handle = self.routed_handle(&managed.issuer_handle).await?;
-        let typed = match client_metadata::Metadata::parse(managed.body.as_ref())
-            .and_then(|parsed| parsed.into_update(managed.client_id, handle))
-        {
-            Ok(typed) => typed,
+        let parsed = match client_metadata::Metadata::parse(managed.body.as_ref()) {
+            Ok(parsed) => parsed,
             Err(invalid) => return Ok(invalid_metadata(&invalid)),
         };
+        // The metadata's own client_id as the metadata has it: the shared
+        // update entry decides it after access, never filled in from the
+        // address.
+        let metadata_client_id = parsed.client_id.clone();
+        let typed = parsed.into_update(managed.client_id, handle);
         match self
             .project
-            .update_registered_client(Request::from_parts(metadata, extensions, typed))
+            .update_registration(
+                Request::from_parts(metadata, extensions, typed),
+                sid_authn::registered_client::UpdateClientId::SeparateMetadataId(
+                    metadata_client_id.as_deref(),
+                ),
+            )
             .await
         {
             Ok(application) => Ok(oauth_http::json(
@@ -920,13 +933,10 @@ impl OidcProviderService for OidcProviderServiceImpl {
     }
 }
 
-/// Whether the request presents a bearer token (RFC 6750 §2.1).
+/// Whether the request presents a bearer token, read by the shared rule
+/// ([`sid_infra::authn::caller::presented_bearer`]).
 fn bearer_presented(metadata: &MetadataMap) -> bool {
-    metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+    sid_infra::authn::caller::presented_bearer(metadata).is_some()
 }
 
 /// The 400 answer to a body that is not readable client metadata

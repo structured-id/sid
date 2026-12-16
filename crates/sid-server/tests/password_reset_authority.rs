@@ -322,6 +322,63 @@ async fn a_reset_the_login_policy_does_not_admit_succeeds_without_a_session() {
     }
 }
 
+// What is tested: the reset's sign-in is judged by the sign-in rules, not
+// only by the login requirements. The address the reset comes from has made
+// more failed sign-ins than its credential-stuffing limit: every sign-in from
+// it is asked a CAPTCHA first, so the reset replaces the password and issues
+// no session.
+// Bug prevented: the reset signing the account in past the anomaly rules
+// (and the lockout and address checks), which every other sign-in passes.
+#[tokio::test]
+async fn a_reset_the_sign_in_rules_refuse_succeeds_without_a_session() {
+    let profile = test_profile();
+    let svc = TestServices::new(MockStorage::new().with_profile(profile.clone()));
+    // Guesses at accounts nobody holds, one each so that no account's own
+    // lockout answers first, from the reset's address.
+    for guess in 0..=10 {
+        let principal = format!("nobody{guess}@sid.example.com");
+        let login =
+            ClientLogin::<PallasCipherSuite>::start(&mut UnwrapErr(SysRng), b"guess").unwrap();
+        let started = svc
+            .auth
+            .opaque_login_start(from_device(OpaqueLoginStartRequest {
+                principal: principal.clone(),
+                credential_request: login.message.serialize().to_vec(),
+            }))
+            .await
+            .expect("a start is answered for any principal")
+            .into_inner();
+        let refused = svc
+            .auth
+            .opaque_login_finish(from_device(OpaqueLoginFinishRequest {
+                principal,
+                credential_finalization: vec![0u8; 64],
+                login_id: started.login_id,
+            }))
+            .await;
+        assert!(refused.is_err(), "a guess signs nobody in");
+    }
+
+    let done = complete_as(&svc, &profile, true).await;
+
+    assert!(done.metadata().get("authorization").is_none());
+    let done = done.into_inner();
+    assert_eq!(done.session_id, None, "the rules asked a CAPTCHA first");
+    assert!(
+        svc.storage
+            .list_sessions(&profile.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let passwords = svc
+        .storage
+        .get_credentials_by_profile(profile.id, Some(CredentialType::Opaque))
+        .await
+        .unwrap();
+    assert_eq!(passwords.len(), 1, "the password was not replaced");
+}
+
 /// A password-only account keeps its email reset path: it is signed in with
 /// the new password.
 #[tokio::test]

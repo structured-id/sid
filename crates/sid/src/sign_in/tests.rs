@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use sid_authn::login_policy::{FixedLoginPolicy, LoginPolicySource};
 use sid_core::models::{AuditEntry, Credential, CredentialData, CredentialFence, CredentialType};
+use sid_proto::sid::v1::StepUpMethod;
 
 use super::*;
 
@@ -688,7 +689,7 @@ async fn pending_context_keeps_first_factor_proof() {
     let signed = sign_in
         .complete_first_factor(
             &profile,
-            LoginMethod::Password,
+            (LoginMethod::Password, AuthLevel::Basic),
             None,
             None,
             CeremonyClient::Native,

@@ -37,6 +37,28 @@ pub struct OwedMail {
     pub expires_minutes: i64,
 }
 
+impl OwedMail {
+    /// The mail carrying session `id`'s link with its `token` on `page`
+    /// ([`link`]) to the mailbox `destination` bound at the request, telling
+    /// the minutes left until `expires_at`: what the owner's stored session
+    /// gives, assembled as every sender assembles it.
+    pub fn link(
+        message: AuthMessage,
+        page: &url::Url,
+        id: uuid::Uuid,
+        token: &str,
+        destination: String,
+        expires_at: Timestamp,
+    ) -> Self {
+        Self {
+            message,
+            destination,
+            secret: SecretString::from(link(page, id, token).to_string()),
+            expires_minutes: minutes_left(expires_at),
+        }
+    }
+}
+
 /// Why a mail did not go out.
 #[derive(Debug, thiserror::Error)]
 pub enum MailError {

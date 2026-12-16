@@ -98,25 +98,24 @@ fn refuses_invalid_values() {
     }
 }
 
-/// An update names the client it updates (RFC 7592 §2.2); another or no
-/// `client_id` is refused. The returned secret travels to the check.
+/// An update is of the client at its address; the body's own `client_id`
+/// is kept as the body has it for the update to decide after access, and
+/// the returned secret travels to the check.
 #[test]
-fn an_update_names_its_client() {
+fn an_update_is_of_the_addressed_client() {
     let parse = |value| Metadata::parse(Some(&body(value))).unwrap();
     let update = parse(json!({"client_id": "dyn_1", "client_secret": "s"}))
-        .into_update("dyn_1".into(), "h".into())
-        .unwrap();
+        .into_update("dyn_1".into(), "h".into());
+    assert_eq!(update.client_id, "dyn_1");
     assert_eq!(update.client_secret.as_deref(), Some("s"));
     assert_eq!(update.subject_type, None);
-    for value in [json!({"client_id": "dyn_2"}), json!({})] {
-        assert_eq!(
-            parse(value)
-                .into_update("dyn_1".into(), "h".into())
-                .unwrap_err()
-                .field,
-            Some("client_id")
-        );
-    }
+    let other = parse(json!({"client_id": "dyn_2"}));
+    assert_eq!(other.client_id.as_deref(), Some("dyn_2"));
+    assert_eq!(
+        other.into_update("dyn_1".into(), "h".into()).client_id,
+        "dyn_1"
+    );
+    assert_eq!(parse(json!({})).client_id, None);
 }
 
 fn application() -> OAuthClient {
@@ -195,8 +194,7 @@ fn the_dpop_declaration_is_a_boolean() {
     }
     let update = parse(json!({ "client_id": "dyn_1", "dpop_bound_access_tokens": true }))
         .unwrap()
-        .into_update("dyn_1".into(), "h".into())
-        .unwrap();
+        .into_update("dyn_1".into(), "h".into());
     assert_eq!(update.dpop_bound_access_tokens, Some(true));
     for wrong in [json!("true"), json!(1), json!([true])] {
         assert_eq!(
@@ -248,8 +246,7 @@ fn the_id_token_algorithm_is_read_or_refused() {
         "client_id": "dyn_1", "id_token_signed_response_alg": "EdDSA",
     }))
     .unwrap()
-    .into_update("dyn_1".into(), "h".into())
-    .unwrap();
+    .into_update("dyn_1".into(), "h".into());
     assert_eq!(
         update.id_token_signed_response_alg,
         i32::from(IdTokenSigningAlgorithm::Eddsa)

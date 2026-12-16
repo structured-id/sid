@@ -12,8 +12,8 @@ use sid_authn::account_closure::AccountClosureService;
 use sid_authn::data_export::DataExportService;
 use sid_authn::geoip::build_geoip_chain_from_env;
 use sid_authn::ip_intelligence::{
-    AllowlistProvider, CloudRangeProvider, FireholProvider, IpIntelligenceAggregator,
-    IpIntelligenceProvider, SelfLearnedReputationProvider, TorExitProvider,
+    AllowlistProvider, IpIntelligenceAggregator, IpIntelligenceProvider,
+    SelfLearnedReputationProvider,
 };
 use sid_authn::jwt::{JwtService, TokenIssuance, TokenVerifier};
 use sid_authn::magic_link::MagicLinkService;
@@ -509,13 +509,9 @@ pub(crate) fn setting(
 /// self_learned, allowlist): all of them when unset, none for an empty list
 /// or `none`. Air-gapped deployments name `self_learned,allowlist`.
 pub(crate) fn enabled_ip_providers(settings: &Settings) -> anyhow::Result<Vec<String>> {
-    Ok(settings
-        .get("SID_IPINTEL_PROVIDERS")?
-        .unwrap_or_else(|| "tor,cloud,firehol,self_learned,allowlist".to_string())
-        .split(',')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty() && s != "none")
-        .collect())
+    Ok(sid_authn::ip_intelligence::enabled_providers(
+        settings.get("SID_IPINTEL_PROVIDERS")?.as_deref(),
+    ))
 }
 
 /// The environment setting `name`, as [`setting`] reads it.
@@ -688,26 +684,11 @@ impl SharedParts {
     /// `SID_IPINTEL_AZURE_URL`), started from what the replicas already
     /// published and refreshed hourly, the GeoIP chain and the metrics.
     pub async fn build(settings: &Settings, cache: Arc<dyn CacheBackend>) -> anyhow::Result<Self> {
-        let enabled = enabled_ip_providers(settings)?;
-        let mut ip_feeds: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
-        if enabled.iter().any(|p| p == "tor") {
-            ip_feeds.push(Arc::new(TorExitProvider::new(cache.clone())?));
-            info!("IP intelligence: Tor exit provider enabled");
-        }
-        if enabled.iter().any(|p| p == "cloud") {
-            // Azure's list moves weekly: its URL is configured, not built in.
-            ip_feeds.push(match settings.get("SID_IPINTEL_AZURE_URL")? {
-                Some(azure_url) => {
-                    Arc::new(CloudRangeProvider::with_azure(cache.clone(), azure_url)?)
-                }
-                None => Arc::new(CloudRangeProvider::new(cache.clone())?),
-            });
-            info!("IP intelligence: Cloud range provider enabled");
-        }
-        if enabled.iter().any(|p| p == "firehol") {
-            ip_feeds.push(Arc::new(FireholProvider::new(cache.clone())?));
-            info!("IP intelligence: FireHOL provider enabled");
-        }
+        let ip_feeds = sid_authn::ip_intelligence::public_feeds(
+            &enabled_ip_providers(settings)?,
+            settings.get("SID_IPINTEL_AZURE_URL")?,
+            &cache,
+        )?;
         let mut refresh = OwnedTasks::default();
         if !ip_feeds.is_empty() {
             let refresher = Arc::new(IpIntelligenceAggregator::new(

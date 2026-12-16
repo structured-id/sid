@@ -188,5 +188,97 @@ pub fn client_view(c: &OAuth2Client, issuer: &str) -> proto::OAuthClient {
     }
 }
 
+/// `client` when `presented` is its registration access token (RFC 7592
+/// §3): a client created by dynamic registration whose stored token hash is
+/// that of `presented`, compared in constant time. An unknown client, one an
+/// administrator created and a wrong token are all none, so the answer does
+/// not tell which clients exist (RFC 7592 §2.1). Where to look the client
+/// up, and which issuer or record it must belong to, stays the caller's.
+pub fn verify_registration_access_token(
+    client: Option<OAuth2Client>,
+    presented: &str,
+) -> Option<VerifiedRegistration> {
+    use sha2::Digest as _;
+    let presented = sha2::Sha256::digest(presented.as_bytes());
+    client
+        .filter(|client| client.registration_iat.is_some())
+        .filter(|client| {
+            client
+                .registration_access_token_hash
+                .as_ref()
+                .is_some_and(|stored| {
+                    subtle::ConstantTimeEq::ct_eq(stored.as_slice(), presented.as_slice()).into()
+                })
+        })
+        .map(VerifiedRegistration)
+}
+
+/// A registration its registration access token was verified to manage:
+/// made only by [`verify_registration_access_token`], so an update is
+/// admitted ([`Self::admit_update`]) only after that check, for that same
+/// client.
+#[derive(Debug, Clone)]
+pub struct VerifiedRegistration(OAuth2Client);
+
+impl VerifiedRegistration {
+    /// The managed client as stored.
+    pub fn client(&self) -> &OAuth2Client {
+        &self.0
+    }
+
+    /// The managed client, for the caller's own record and commit.
+    pub fn into_client(self) -> OAuth2Client {
+        self.0
+    }
+}
+
+/// Why a registration access token holder's update is refused as metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UpdateRefusal {
+    /// The body names another client than the one being updated.
+    #[error("the body must name the client being updated in client_id")]
+    OtherClient,
+    /// A secret sent back is not the issued one.
+    #[error("client_secret does not match the issued secret")]
+    SecretMismatch,
+}
+
+/// The client IDs an update request carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateClientId<'a> {
+    /// One ID (`UpdateRegisteredClientRequest`): it is both the address
+    /// and the client the update is of.
+    SingleId,
+    /// The address and a separate `client_id` in the registration metadata
+    /// (`RegistrationRequest`, RFC 7592 §2.2), `None` when the metadata left
+    /// that required ID out. Absence is never filled in from the address.
+    SeparateMetadataId(Option<&'a str>),
+}
+
+impl VerifiedRegistration {
+    /// This client's update admitted as RFC 7592 §2.2 has it, access being
+    /// verified already: a separate metadata ID names this client, and a
+    /// client secret sent back is the issued one. Both are metadata refusals
+    /// that change nothing.
+    pub fn admit_update(
+        &self,
+        client_id: UpdateClientId<'_>,
+        sent_secret: Option<&secrecy::SecretString>,
+    ) -> Result<(), UpdateRefusal> {
+        let managed = &self.0;
+        if let UpdateClientId::SeparateMetadataId(named) = client_id
+            && named != Some(managed.client_id.as_str())
+        {
+            return Err(UpdateRefusal::OtherClient);
+        }
+        if let Some(secret) = sent_secret
+            && !crate::oauth2::OAuth2Server::client_secret_matches(managed, secret)
+        {
+            return Err(UpdateRefusal::SecretMismatch);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

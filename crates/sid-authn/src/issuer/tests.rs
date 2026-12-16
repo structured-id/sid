@@ -375,6 +375,77 @@ async fn a_registered_api_takes_the_actions_a_release_adds() {
     );
 }
 
+/// A replica of an earlier release registers the resource between this
+/// ensure's read and its create, which then conflicts: the resource read
+/// back is that earlier one, and it still takes this release's actions under
+/// its own id. Bug prevented: the registration read back after a create
+/// conflict returned as it was, missing the actions this release serves.
+#[tokio::test]
+async fn a_resource_another_release_created_first_takes_these_actions() {
+    use sid_core::models::{ProtectedResource, ResourceId, ResourceIndicator, ResourceState};
+    let (storage, org) = installation().await;
+    let keys = key_manager();
+    let issuer = ensure_local_issuer(&storage, keys.as_ref(), &base(), org)
+        .await
+        .unwrap();
+    let indicator =
+        ResourceIndicator::parse(&format!("{}/ee/corporate-profiles", issuer.canonical_url))
+            .unwrap();
+    let now = jiff::Timestamp::now()
+        .round(jiff::Unit::Millisecond)
+        .unwrap();
+    let earlier = ProtectedResource {
+        id: ResourceId::generate(),
+        application_id: None,
+        issuer_id: issuer.id,
+        indicator: indicator.clone(),
+        scopes: vec!["profile.provision".into()],
+        state: ResourceState::Active,
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let ensured = ensure_resource(
+        &storage,
+        &issuer,
+        &indicator,
+        &["profile.provision", "profile.confirm"],
+        "Corporate Profile API",
+        || async {
+            // The other replica's registration lands first.
+            let app = sid_core::models::Application {
+                id: sid_core::models::ApplicationId::generate(),
+                project_id: sid_core::models::ProjectId::SYSTEM,
+                name: "Corporate Profile API".into(),
+                system: None,
+                revision: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            let mut earlier = earlier.clone();
+            earlier.application_id = Some(app.id);
+            storage
+                .ensure_system_project(AuditEntry::system("test", "system").into())
+                .await
+                .unwrap();
+            storage
+                .create_application(
+                    &app,
+                    None,
+                    Some(&earlier),
+                    AuditEntry::system("test", "earlier").into(),
+                )
+                .await
+                .unwrap();
+            Err(SidError::Conflict("registered meanwhile".into()))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ensured.id, earlier.id, "the resource registered first");
+    assert_eq!(ensured.scopes, ["profile.provision", "profile.confirm"]);
+}
+
 /// OIDC Discovery 1.0 §3: an issuer is https without query or fragment;
 /// plain http only on a loopback host (local development).
 #[test]

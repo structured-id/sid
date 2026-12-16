@@ -2101,9 +2101,39 @@ async fn client_management_over_http() {
     assert_eq!(updated["client_name"], json!("Renamed"));
     assert!(updated.get("contacts").is_none(), "{updated}");
 
+    // Management access is decided first (RFC 7592 §2.2): with a wrong
+    // token a body naming another client is refused access, not told
+    // about its metadata; with this client's token it is refused as
+    // metadata and nothing changes.
+    // Each refused body asks for another name: a refusal that still wrote
+    // it would show below. A body naming another client and one leaving
+    // client_id out are both judged only after access.
+    replacement["client_name"] = json!("Must not be stored");
+    let mut unnamed_body = replacement.clone();
+    unnamed_body.as_object_mut().unwrap().remove("client_id");
     replacement["client_id"] = json!("dyn_someone_else");
-    let unnamed = json_request(reqwest::Method::PUT, &manage, Some(replacement), Some(rat)).await;
-    assert_oauth_error(unnamed, 400, "invalid_client_metadata").await;
+    for body in [replacement.clone(), unnamed_body.clone()] {
+        let forged = json_request(
+            reqwest::Method::PUT,
+            &manage,
+            Some(body.clone()),
+            Some("not-the-token"),
+        )
+        .await;
+        assert_eq!(forged.status(), 401, "management access is refused first");
+        let refused = json_request(reqwest::Method::PUT, &manage, Some(body), Some(rat)).await;
+        assert_oauth_error(refused, 400, "invalid_client_metadata").await;
+    }
+    let kept: Value = json_request(reqwest::Method::GET, &manage, None, Some(rat))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        kept["client_name"],
+        json!("Renamed"),
+        "the client is unchanged"
+    );
 
     let deleted = json_request(reqwest::Method::DELETE, &manage, None, Some(rat)).await;
     assert_eq!(deleted.status(), 204);

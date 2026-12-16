@@ -134,29 +134,6 @@ async fn reset_steps_need_a_verified_session() {
     ));
 }
 
-/// A reset's sign-in passes the organization's login requirements: under
-/// the baseline a password sign-in is admitted, with the policy's fence.
-#[tokio::test]
-async fn reset_sign_in_follows_login_requirements() {
-    let backend = storage().await;
-    let storage: Arc<dyn StorageBackend> = backend.clone();
-    let sign_in = sign_in(storage);
-    let operations = operations(&backend);
-    let policy = fixed_policy();
-    let resets = PasswordResets::new(&sign_in, &operations, &policy, None);
-    let method = LoginMethod::Password;
-    assert!(
-        resets
-            .admitted(
-                ProfileId::generate(),
-                method.auth_level(false),
-                &method.amr()
-            )
-            .await
-            .is_some()
-    );
-}
-
 /// An imported-password upgrade for a principal nobody holds answers as a
 /// wrong password and is counted like any failed guess, so the answer tells
 /// nothing about the account.
