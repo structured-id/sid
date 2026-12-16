@@ -475,6 +475,26 @@ fn form_request<T>(
     Ok((Request::from_parts(metadata, extensions, typed), basic))
 }
 
+/// The typed request `build` makes of a token, revocation or introspection
+/// form through the shared [`oauth_http::endpoint_form`] (its required
+/// parameter given to `build`), carrying the request's metadata and
+/// extensions, and whether the client used HTTP Basic; or the
+/// `invalid_request` answer every issuer gives.
+fn endpoint_request<T>(
+    request: Request<ProtocolRequest>,
+    required: &'static str,
+    build: impl FnOnce(&mut Form, String, String) -> T,
+) -> Result<(Request<T>, bool), Response<HttpBody>> {
+    let (metadata, extensions, protocol) = request.into_parts();
+    let mut parsed = oauth_http::endpoint_form(&metadata, protocol.body.as_ref(), required)
+        .map_err(|malformed| malformed.answer())?;
+    let typed = build(&mut parsed.form, protocol.issuer_handle, parsed.required);
+    Ok((
+        Request::from_parts(metadata, extensions, typed),
+        parsed.basic,
+    ))
+}
+
 /// `value` under `name` in `body` when it is set.
 fn put(body: &mut Map<String, Value>, name: &str, value: Option<impl Into<Value>>) {
     if let Some(value) = value {
@@ -635,33 +655,31 @@ impl OidcProviderService for OidcProviderServiceImpl {
     /// `dpop` metadata only (RFC 9449 §4.1), never from the form.
     async fn token(&self, request: Request<ProtocolRequest>) -> Result<Response<HttpBody>, Status> {
         let request = self.routed(request).await?;
-        let parsed = form_request(request, |form, issuer_handle| OAuth2TokenRequest {
-            grant_type: form.take("grant_type").unwrap_or_default(),
-            code: form.take("code"),
-            redirect_uri: form.take("redirect_uri"),
-            client_id: form.take("client_id"),
-            client_secret: form.take("client_secret"),
-            refresh_token: form.take("refresh_token"),
-            code_verifier: form.take("code_verifier"),
-            scope: form.take("scope"),
-            client_assertion: form.take("client_assertion"),
-            client_assertion_type: form.take("client_assertion_type"),
-            subject_token: form.take("subject_token"),
-            subject_token_type: form.take("subject_token_type"),
-            issuer_handle,
-            device_code: form.take("device_code"),
-            resource: form.take_all("resource"),
-            audience: form.take_all("audience"),
-            requested_token_type: form.take("requested_token_type"),
+        let parsed = endpoint_request(request, "grant_type", |form, issuer_handle, grant_type| {
+            OAuth2TokenRequest {
+                grant_type,
+                code: form.take("code"),
+                redirect_uri: form.take("redirect_uri"),
+                client_id: form.take("client_id"),
+                client_secret: form.take("client_secret"),
+                refresh_token: form.take("refresh_token"),
+                code_verifier: form.take("code_verifier"),
+                scope: form.take("scope"),
+                client_assertion: form.take("client_assertion"),
+                client_assertion_type: form.take("client_assertion_type"),
+                subject_token: form.take("subject_token"),
+                subject_token_type: form.take("subject_token_type"),
+                issuer_handle,
+                device_code: form.take("device_code"),
+                resource: form.take_all("resource"),
+                audience: form.take_all("audience"),
+                requested_token_type: form.take("requested_token_type"),
+            }
         });
         let (typed, basic) = match parsed {
             Ok(parsed) => parsed,
             Err(answer) => return Ok(answer),
         };
-        // RFC 6749 §4.1.3, §4.4.2, §6: grant_type is REQUIRED.
-        if typed.get_ref().grant_type.is_empty() {
-            return Ok(oauth_http::invalid_request("grant_type is required"));
-        }
         let realm = typed.get_ref().issuer_handle.clone();
         match self.auth.o_auth2_token(typed).await {
             Ok(response) => {
@@ -688,22 +706,20 @@ impl OidcProviderService for OidcProviderServiceImpl {
         request: Request<ProtocolRequest>,
     ) -> Result<Response<HttpBody>, Status> {
         let request = self.routed(request).await?;
-        let parsed = form_request(request, |form, issuer_handle| OAuth2IntrospectRequest {
-            token: form.take("token").unwrap_or_default(),
-            issuer_handle,
-            client_id: form.take("client_id"),
-            client_secret: form.take("client_secret"),
-            client_assertion: form.take("client_assertion"),
-            client_assertion_type: form.take("client_assertion_type"),
+        let parsed = endpoint_request(request, "token", |form, issuer_handle, token| {
+            OAuth2IntrospectRequest {
+                token,
+                issuer_handle,
+                client_id: form.take("client_id"),
+                client_secret: form.take("client_secret"),
+                client_assertion: form.take("client_assertion"),
+                client_assertion_type: form.take("client_assertion_type"),
+            }
         });
         let (typed, basic) = match parsed {
             Ok(parsed) => parsed,
             Err(answer) => return Ok(answer),
         };
-        // RFC 7662 §2.1: token is REQUIRED.
-        if typed.get_ref().token.is_empty() {
-            return Ok(oauth_http::invalid_request("token is required"));
-        }
         let realm = typed.get_ref().issuer_handle.clone();
         match self.auth.o_auth2_introspect(typed).await {
             Ok(response) => {
@@ -733,23 +749,21 @@ impl OidcProviderService for OidcProviderServiceImpl {
         request: Request<ProtocolRequest>,
     ) -> Result<Response<HttpBody>, Status> {
         let request = self.routed(request).await?;
-        let parsed = form_request(request, |form, issuer_handle| OAuth2RevokeRequest {
-            token: form.take("token").unwrap_or_default(),
-            token_type_hint: form.take("token_type_hint"),
-            issuer_handle,
-            client_id: form.take("client_id"),
-            client_secret: form.take("client_secret"),
-            client_assertion: form.take("client_assertion"),
-            client_assertion_type: form.take("client_assertion_type"),
+        let parsed = endpoint_request(request, "token", |form, issuer_handle, token| {
+            OAuth2RevokeRequest {
+                token,
+                token_type_hint: form.take("token_type_hint"),
+                issuer_handle,
+                client_id: form.take("client_id"),
+                client_secret: form.take("client_secret"),
+                client_assertion: form.take("client_assertion"),
+                client_assertion_type: form.take("client_assertion_type"),
+            }
         });
         let (typed, basic) = match parsed {
             Ok(parsed) => parsed,
             Err(answer) => return Ok(answer),
         };
-        // RFC 7009 §2.1: token is REQUIRED.
-        if typed.get_ref().token.is_empty() {
-            return Ok(oauth_http::invalid_request("token is required"));
-        }
         let realm = typed.get_ref().issuer_handle.clone();
         match self.auth.o_auth2_revoke(typed).await {
             Ok(_) => Ok(oauth_http::raw(200, "", Vec::new())),
