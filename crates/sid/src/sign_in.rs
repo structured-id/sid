@@ -388,6 +388,12 @@ impl SignIn {
         self.jwt.as_deref().ok_or(SignInError::BearerNotServed)
     }
 
+    /// Seconds an access token this host issues lives; refused on a host
+    /// serving browsers alone.
+    pub fn access_token_lifetime(&self) -> Result<i64, SignInError> {
+        Ok(self.jwt()?.issuance().access_token_ttl_secs())
+    }
+
     /// Whether this host delivers to `client`: a browser always, a native
     /// client only with a token signer. Checked before anything is spent or
     /// rotated: before a native refresh looks up its generation, before a

@@ -1023,6 +1023,43 @@ async fn wrong_step_up_codes_lock_the_account_out() {
     assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
 }
 
+/// A session's TOTP step-up by VerifyTotp is the same step-up CompleteStepUp
+/// makes: the session gets a new token and the one it came with stops.
+/// Bug prevented: VerifyTotp changing the session on its own path, leaving
+/// the replaced token usable beside the elevated one.
+#[tokio::test]
+async fn a_totp_step_up_stops_the_token_it_replaces() {
+    use sid_proto::sid::v1::{RequestStepUpRequest, StepUpMethod};
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _) = services(Some(&seed)).await;
+    let pending_token = bearer(&native_sign_in(&svc).await.unwrap());
+    let signed_in = verify_with_token(
+        &svc,
+        &pending_token,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect("the sign-in completes");
+    let token = bearer(&signed_in);
+
+    let stepped = verify_with_token(&svc, &token, sid_authn::generate_next_totp(&seed))
+        .await
+        .expect("the session steps up");
+    assert_ne!(bearer(&stepped), token, "a new token");
+
+    let refused = svc
+        .auth
+        .request_step_up(with_token(
+            &token,
+            RequestStepUpRequest {
+                method: StepUpMethod::Unspecified as i32,
+            },
+        ))
+        .await
+        .expect_err("the replaced token stopped");
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+}
+
 /// Wrong recovery codes a signed-in session presents count against the same
 /// sign-in budget: past it the right code is refused too. Bug prevented: a
 /// session token guessing the account's recovery codes without limit.

@@ -2564,9 +2564,49 @@ impl AuthService for AuthServiceImpl {
         };
         let client_ip = self.client_ip(&request)?;
 
-        // A completed sign-in and a step-up both answer with the session's
-        // new credential; a sign-in that still owes a passkey registration
-        // names it as the next step and delivers nothing yet.
+        // A session's step-up by its TOTP is the one step-up CompleteStepUp
+        // makes: the session's decay admits the method, the elevation and
+        // its new token commit together, and the token it came with stops.
+        if let FactorCaller::StepUp(session) = &caller {
+            use sid_infra::authn::ceremony::Deliver;
+            use sid_proto::sid::v1::{CompleteStepUpRequest, complete_step_up_request};
+            let session_id = session.id;
+            let verified = self.caller_claims(&request).await?;
+            let completed = self
+                .second_factors
+                .step_up_complete(
+                    &self.sign_ins,
+                    sid::second_factor::StepUpCaller::Token(&verified),
+                    CompleteStepUpRequest {
+                        method: sid_proto::sid::v1::StepUpMethod::Totp as i32,
+                        challenge_id: None,
+                        proof: Some(complete_step_up_request::Proof::TotpCode(
+                            request.into_inner().code,
+                        )),
+                    },
+                    client_ip,
+                )
+                .await
+                .map_err(second_factor_refusal)?;
+            let expires_in = self
+                .sign_ins
+                .access_token_lifetime()
+                .map_err(sign_in_refusal)?;
+            let mut response = Response::new(MfaVerifyResponse {
+                verified: true,
+                session_id: Some(session_id.into()),
+                expires_in: Some(expires_in),
+                redirect_to: None,
+                remaining_codes: None,
+                enrollable_factors: Vec::new(),
+            });
+            completed.delivery.deliver(response.metadata_mut())?;
+            return Ok(response);
+        }
+
+        // A completed sign-in answers with the session's new credential; a
+        // sign-in that still owes a passkey registration names it as the
+        // next step and delivers nothing yet.
         match self
             .second_factors
             .verify_totp(

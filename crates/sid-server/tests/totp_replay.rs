@@ -109,7 +109,10 @@ async fn verified_code_delivers_the_elevated_token_in_metadata() {
     assert_eq!(body.session_id, Some(session.id.into()));
 }
 
-/// A code spent on MFA verification does not also complete a step-up.
+/// A code spent on one step-up does not also complete another: the session's
+/// next step-up, made with the token the first one issued, refuses it. (The
+/// same token again is the retry of the step-up it made and receives that
+/// result, judging nothing.)
 #[tokio::test]
 async fn code_spent_on_mfa_does_not_step_up() {
     let profile = test_profile();
@@ -118,7 +121,12 @@ async fn code_spent_on_mfa_does_not_step_up() {
     let (bearer, _) = enrolled(&svc, &profile, &seed).await;
     let code = sid_authn::generate_current_totp(&seed);
 
-    verify(&svc, &bearer, &code).await.expect("first use");
+    let stepped = svc
+        .auth
+        .verify_totp(authed(VerifyTotpRequest { code: code.clone() }, &bearer))
+        .await
+        .expect("first use");
+    let elevated = common::opaque_client::bearer(&stepped);
     let err = svc
         .auth
         .complete_step_up(authed(
@@ -127,7 +135,7 @@ async fn code_spent_on_mfa_does_not_step_up() {
                 challenge_id: None,
                 proof: Some(complete_step_up_request::Proof::TotpCode(code)),
             },
-            &bearer,
+            &elevated,
         ))
         .await
         .expect_err("a spent code completed a step-up");

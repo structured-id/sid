@@ -698,12 +698,23 @@ impl SecondFactors {
         }
         // Verifying the code spends its TOTP step: a delivery this host cannot
         // make (a bearer step-up or a native completion without a token
-        // signer) is refused before it.
-        match &caller {
-            LiveCaller::StepUp(_) => sign_in.jwt().map(|_| ())?,
-            LiveCaller::Pending(_, client) => sign_in.serves(*client)?,
-        }
-        let profile_id = caller.profile_id();
+        // signer) is refused before it. A session's step-up is the one
+        // CompleteStepUp makes ([`Self::step_up_complete`]), which its host
+        // calls with the session's verified token: none is made here.
+        let (pending, client) = match caller {
+            LiveCaller::StepUp(_) => {
+                sign_in.jwt()?;
+                return Err(internal(
+                    "a session's TOTP step-up",
+                    "made by the session's CompleteStepUp",
+                ));
+            }
+            LiveCaller::Pending(pending, client) => {
+                sign_in.serves(client)?;
+                (pending, client)
+            }
+        };
+        let profile_id = pending.profile_id;
         // The active TOTP credential only, its use recorded only while it is
         // still active; a wrong code counts against the sign-in budget.
         Self::judged_within_budget(sign_in, profile_id, client_ip, async {
@@ -713,71 +724,11 @@ impl SecondFactors {
                 .map_err(SecondFactorError::from)
         })
         .await?;
-        let storage = sign_in.storage();
-
-        let session_id = match caller {
-            LiveCaller::Pending(pending, client) => {
-                let outcome = sign_in
-                    .complete_second_factor(
-                        login_policy,
-                        pending,
-                        TOTP_AMR,
-                        client,
-                        native_key,
-                        None,
-                    )
-                    .await?;
-                info!("TOTP verified in the sign-in of profile {}", profile_id);
-                return Ok(outcome);
-            }
-            LiveCaller::StepUp(session) => session.id,
-        };
-        // The step-up answers with a bearer token: a host without a token
-        // signer refuses it before the elevation commits.
-        let jwt = sign_in.jwt()?;
-
-        // A token must not claim an elevation that was not stored.
-        let session = self
-            .authenticate_session(
-                sign_in,
-                session_id,
-                AuditEntry::user(
-                    profile_id.to_string(),
-                    "session.step_up",
-                    session_id.to_string(),
-                )
-                .into(),
-                |active| {
-                    active.elevate(AuthLevel::Standard);
-                    active.add_amr(TOTP_AMR);
-                },
-            )
+        let outcome = sign_in
+            .complete_second_factor(login_policy, pending, TOTP_AMR, client, native_key, None)
             .await?;
-        let profile = storage
-            .get_profile(profile_id)
-            .await?
-            .ok_or(SecondFactorError::SessionEnded)?;
-        let sub = profile_id.to_string();
-        let roles = sid_authn::account_roles::account_roles(storage.as_ref(), &profile).await?;
-        let access_token = jwt
-            .issue_access_token(
-                &sub,
-                Some(&sub),
-                &roles,
-                &session,
-                &session.scopes,
-                None,
-                None,
-            )
-            .map_err(|e| internal("issue access token", e))?;
-        info!("TOTP step-up verified for profile {}", profile_id);
-        // The caller presented the session's token, so the elevated one goes
-        // back the same way, whoever it is (a native client or a BFF).
-        Ok(PendingOutcome::SignedIn(SignedIn {
-            session_id,
-            expires_in: jwt.issuance().access_token_ttl_secs(),
-            delivery: Delivery::bearer(access_token.into()),
-        }))
+        info!("TOTP verified in the sign-in of profile {}", profile_id);
+        Ok(outcome)
     }
 
     /// Issue `caller` a new set of recovery codes in place of the old one.
