@@ -192,6 +192,7 @@ impl GrantStore for CoordinodeBackend {
         session: &Session,
         max_sessions: u32,
         proved_by: Option<SignInProof<'_>>,
+        binds: Option<&Credential>,
         ctx: MutationContext,
     ) -> Result<Vec<SessionId>> {
         CoordinodeBackend::create_session_atomic(
@@ -199,7 +200,7 @@ impl GrantStore for CoordinodeBackend {
             session,
             max_sessions,
             proved_by,
-            Some((pending, end)),
+            Some((pending, end, binds)),
             ctx,
         )
         .await

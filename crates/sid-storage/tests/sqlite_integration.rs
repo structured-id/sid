@@ -492,6 +492,7 @@ mod grant_store {
         a_pending_context_evicts_no_session,
         a_pending_context_completes_once,
         an_expired_pending_context_completes_nothing,
+        a_pending_completion_binds_its_passkey_only_with_its_session,
         session_commits_only_under_the_current_login_policy,
         auth_code_commits_only_under_the_current_login_policy,
         a_policy_write_serializes_with_its_sessions,

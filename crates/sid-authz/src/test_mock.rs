@@ -294,6 +294,7 @@ impl sid_plugin::GrantStore for MockStorage {
         _: &Session,
         _: u32,
         _: Option<sid_core::models::SignInProof<'_>>,
+        _: Option<&sid_core::models::Credential>,
         _: MutationContext,
     ) -> Result<Vec<SessionId>> {
         unimplemented!()

@@ -290,11 +290,13 @@ pub struct SignInParts {
 const LOGIN_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The pending second-factor context a sign-in completes: it ends in the
-/// session's commit, which spends what its factor spends.
+/// session's commit, which spends what its factor spends and stores the
+/// passkey that spend let it register.
 struct Completing<'a> {
     id: SessionId,
     end: &'a SessionEnd,
     spend: Option<FactorSpend>,
+    binds: Option<sid_core::models::Credential>,
     /// The CSRF token the sign-in page holds for the context: the session
     /// completing it keeps it, the only one that page has (the completion's
     /// answer carries none).
@@ -1087,8 +1089,9 @@ impl SignIn {
     /// Sign `profile` in as [`Self::sign_in`] does with `session`, the
     /// completion of the pending second-factor context `pending`: the
     /// context ends (owing what its end names) in the session's own commit,
-    /// which applies only while the context exists and spends `spend` when
-    /// given. Its access tokens stop at once in every process.
+    /// which applies only while the context exists, spends `spend` and
+    /// stores the passkey `binds` when given. Its access tokens stop at once
+    /// in every process.
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_pending(
         &self,
@@ -1099,7 +1102,11 @@ impl SignIn {
         native_key: Option<&str>,
         proved_by: Option<SignInProof<'_>>,
         policy: Option<ActorFence>,
-        (spend, retained): (Option<FactorSpend>, Option<RetainedSignIn<'_>>),
+        (spend, binds, retained): (
+            Option<FactorSpend>,
+            Option<sid_core::models::Credential>,
+            Option<RetainedSignIn<'_>>,
+        ),
     ) -> Result<SignedIn, SignInError> {
         let limit = self.policy.session.max_concurrent_sessions;
         let (signed_in, _) = self
@@ -1115,6 +1122,7 @@ impl SignIn {
                     id: pending.id,
                     end,
                     spend,
+                    binds,
                     csrf: pending.browser_csrf,
                 }),
                 retained,
@@ -1220,19 +1228,37 @@ impl SignIn {
     }
 
     /// Complete the pending sign-in `pending` once it registered the passkey
-    /// it owed, delivered to `client` as a second-factor completion is.
+    /// it owed, delivered to `client` as a second-factor completion is; with
+    /// `binds`, the verified passkey a code-paid factor let it register,
+    /// stored by that completion's own commit.
     pub async fn complete_registration(
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
         pending: Session,
         client: CeremonyClient,
         native_key: Option<&str>,
+        binds: Option<sid_core::models::Credential>,
     ) -> Result<SignedIn, SignInError> {
         sid_authn::second_factor::pending::complete_registration(
             &self.pending_host(login_policy),
             pending,
             client,
             native_key,
+            binds,
+        )
+        .await
+    }
+
+    /// Whether the factor `pending` kept is paid by a single-use code, so
+    /// the passkey it lets register binds only with the code's spend.
+    pub async fn registration_paid_by_code(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::registration_paid_by_code(
+            &self.pending_host(login_policy),
+            pending,
         )
         .await
     }
@@ -1554,12 +1580,26 @@ impl SignIn {
         #[cfg(feature = "test-support")]
         crate::session_commit_barrier::reached().await;
         let stored = match pending {
-            Some(Completing { id, end, spend, .. }) => {
+            Some(Completing {
+                id,
+                end,
+                spend,
+                binds,
+                ..
+            }) => {
                 if let Some(spend) = spend {
                     ctx = spend.into_context(ctx);
                 }
                 self.storage
-                    .complete_pending_session(id, end, session, limit, proved_by, ctx)
+                    .complete_pending_session(
+                        id,
+                        end,
+                        session,
+                        limit,
+                        proved_by,
+                        binds.as_ref(),
+                        ctx,
+                    )
                     .await
             }
             None => {
@@ -1880,7 +1920,7 @@ impl PendingSignInHost for PendingHost<'_> {
                 completion.native_key,
                 completion.proved_by.as_ref().map(FirstFactorFence::proof),
                 completion.policy,
-                (completion.spend, retained),
+                (completion.spend, completion.binds, retained),
             )
             .await
         {

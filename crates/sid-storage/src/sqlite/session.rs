@@ -276,17 +276,29 @@ impl SqliteBackend {
     /// concurrent sign-ins; each evicted session owes its client a logout,
     /// committed with the eviction. With `pending`, the sign-in's pending
     /// second-factor context it completes ends in the same step, owing what
-    /// its end names, and must still exist. A pending context is neither
-    /// counted nor evicted.
+    /// its end names, and must still exist; the credential that completion
+    /// registers, if any, is stored in the same step. A pending context is
+    /// neither counted nor evicted.
     pub(crate) async fn create_session_atomic_impl(
         &self,
         session: &Session,
         max_sessions: u32,
         proved_by: Option<sid_core::models::SignInProof<'_>>,
-        pending: Option<(SessionId, &SessionEnd)>,
+        pending: Option<(
+            SessionId,
+            &SessionEnd,
+            Option<&sid_core::models::Credential>,
+        )>,
         mut ctx: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         let storage = |e: sqlx::Error| SidError::Storage(e.to_string());
+        if let Some((_, _, Some(credential))) = pending
+            && credential.profile_id != session.profile_id
+        {
+            return Err(SidError::Internal(
+                "a completion binds a credential of another account".into(),
+            ));
+        }
         // The write transaction excludes every other writer, a reset
         // included, until it commits: the credential read here stays current.
         let mut tx = self.begin_write().await?;
@@ -340,7 +352,7 @@ impl SqliteBackend {
             }
             None => {}
         }
-        if let Some((pending, end)) = pending {
+        if let Some((pending, end, binds)) = pending {
             let ended = end_with_dependents(&mut tx, pending).await?;
             // The claim holds only for the owner's context still within its
             // time: one that expired after its last read completes nothing.
@@ -351,6 +363,10 @@ impl SqliteBackend {
                 return Err(SidError::Fenced("the pending sign-in has ended".into()));
             }
             owe_ends(&mut tx, end, &ended, &mut ctx.work).await?;
+            // The credential the completion registers, only with its session.
+            if let Some(credential) = binds {
+                super::profile::insert_credential(&mut *tx, credential).await?;
+            }
         }
         let mut evicted = Vec::new();
         // A pending second-factor context takes no place, so it evicts nothing.

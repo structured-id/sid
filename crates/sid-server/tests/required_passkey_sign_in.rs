@@ -421,6 +421,97 @@ async fn an_anomaly_step_up_comes_before_the_required_passkey() {
     assert_eq!(passkeys(&svc, profile).await, 1);
 }
 
+/// The recovery codes `profile` holds unused.
+async fn codes_left(svc: &TestServices, profile: ProfileId) -> usize {
+    let set = svc
+        .storage
+        .get_credentials_by_profile(profile, Some(CredentialType::Recovery))
+        .await
+        .unwrap()
+        .remove(0);
+    serde_json::from_slice::<Vec<String>>(set.data.expose())
+        .unwrap()
+        .len()
+}
+
+/// A recovery code that answers the factor of a sign-in owing a passkey is
+/// verified and kept, not spent: the answer names the registration and
+/// counts the code as unused. The registration's Finish binds the passkey,
+/// spends the code and signs in, in one commit; the same Finish again, its
+/// answer lost, receives that session with no second passkey or spend. Bug
+/// prevented: a code reported (and spent) before the commit it pays for, or
+/// a passkey bound on its strength alone.
+#[tokio::test]
+async fn a_recovery_code_pays_for_the_passkey_its_completion_binds() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&[], true), Some(&seed)).await;
+    let codes: Vec<String> = ["AAAA-1111", "BBBB-2222"]
+        .iter()
+        .map(|code| sid_authn::hash_code(&sid_authn::normalize_code(code)))
+        .collect();
+    svc.storage
+        .create_credential(
+            &Credential::new(
+                profile,
+                CredentialType::Recovery,
+                CredentialData::new(serde_json::to_vec(&codes).unwrap()),
+                None,
+            ),
+            AuditEntry::system("test", "recovery").into(),
+        )
+        .await
+        .unwrap();
+    let mut client = guarded(&svc).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+
+    let verified = svc
+        .auth
+        .verify_recovery_code(pending_step(
+            &pending_token,
+            VerifyRecoveryCodeRequest {
+                code: "AAAA-1111".to_string(),
+            },
+        ))
+        .await
+        .expect("the code is verified")
+        .into_inner();
+    assert!(verified.verified && verified.session_id.is_none());
+    assert_eq!(verified.enrollable_factors, [StepUpMethod::Webauthn as i32]);
+    assert_eq!(verified.remaining_codes, Some(2), "nothing spent yet");
+    assert_eq!(codes_left(&svc, profile).await, 2);
+    assert_eq!(passkeys(&svc, profile).await, 0);
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let completed = register_within(&mut client, &pending_token, &mut key)
+        .await
+        .expect("the registration completes the sign-in")
+        .into_inner();
+    let session_id = sid_ids_proto::required(completed.session_id.as_ref()).unwrap();
+    assert_eq!(codes_left(&svc, profile).await, 1, "spent by the commit");
+    assert_eq!(passkeys(&svc, profile).await, 1);
+    assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+
+    let again = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: Vec::new(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("the completed sign-in is delivered again")
+        .into_inner();
+    assert_eq!(
+        sid_ids_proto::required(again.session_id.as_ref()).unwrap(),
+        session_id
+    );
+    assert_eq!(codes_left(&svc, profile).await, 1);
+    assert_eq!(passkeys(&svc, profile).await, 1);
+    assert_eq!(svc.mock_storage.sessions_of(profile), 1);
+}
+
 /// A verification whose answer was lost, repeated with the same code, gets
 /// the same next step (the registration) and judges no code again: the
 /// factor was kept with the context, a TOTP step is used once, and a retry

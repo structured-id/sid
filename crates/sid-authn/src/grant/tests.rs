@@ -83,8 +83,13 @@ impl GrantStore for MemoryGrants {
         session: &Session<Account>,
         _max_sessions: u32,
         _proved_by: Option<sid_core::models::SignInProof<'_>>,
+        binds: Option<&sid_core::models::Credential<Account>>,
         _ctx: MutationContext,
     ) -> sid_core::Result<Vec<SessionId>> {
+        // This store keeps no credentials: it refuses one, never drops it.
+        if binds.is_some() {
+            return Err(sid_core::Error::Fenced("no credential store here".into()));
+        }
         self.with(|g| {
             let before = g.sessions.len();
             g.sessions.retain(|s| s.id != pending);

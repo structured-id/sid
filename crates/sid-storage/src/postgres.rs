@@ -2530,8 +2530,14 @@ impl GrantStore for PostgresBackend {
         session: &Session,
         max_sessions: u32,
         proved_by: Option<sid_core::models::SignInProof<'_>>,
+        binds: Option<&Credential>,
         mut audit: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
+        if binds.is_some_and(|credential| credential.profile_id != session.profile_id) {
+            return Err(SidError::Internal(
+                "a completion binds a credential of another account".into(),
+            ));
+        }
         let mut tx = self
             .pool
             .begin()
@@ -2551,6 +2557,10 @@ impl GrantStore for PostgresBackend {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
         session::owe_ends(&mut tx, end, &ended, &mut audit.work).await?;
+        // The credential the completion registers, only with its session.
+        if let Some(credential) = binds {
+            Self::insert_credential_in_tx(&mut tx, credential).await?;
+        }
         let evicted =
             Self::store_session_in_tx(&mut tx, session, max_sessions, proved_by, &mut audit)
                 .await?;

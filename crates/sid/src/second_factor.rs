@@ -374,11 +374,13 @@ async fn live_caller(
         .map(|live| LiveCaller::Pending(live, client)))
 }
 
-/// A spent recovery code: the session it authenticated, the codes left
-/// and, for a completed sign-in, its delivery. A pending sign-in that still
-/// owes a passkey registration after it has neither: `register_passkey`
-/// names that next step, and `session_id` is the pending context.
-pub struct RecoveryCodeSpent {
+/// A verified recovery code: the session it authenticated, the account's
+/// unused codes and, for a completed sign-in, its delivery. Spent when it
+/// recorded a step-up or completed a sign-in; a pending sign-in that still
+/// owes a passkey registration after it has neither and keeps the code
+/// unspent: `register_passkey` names that next step, and `session_id` is the
+/// pending context.
+pub struct RecoveryCodeVerified {
     pub session_id: SessionId,
     pub remaining: i32,
     pub signed_in: Option<SignedIn>,
@@ -826,7 +828,7 @@ impl SecondFactors {
         client_ip: Option<std::net::IpAddr>,
         native_key: Option<&str>,
         code: &str,
-    ) -> Result<RecoveryCodeSpent, SecondFactorError> {
+    ) -> Result<RecoveryCodeVerified, SecondFactorError> {
         if code.is_empty() {
             return Err(SecondFactorError::MissingField("code"));
         }
@@ -837,7 +839,7 @@ impl SecondFactors {
             Ok(live) => live,
             Err(completed) => {
                 let signed_in = redelivered(sign_in, login_policy, &completed).await?;
-                return Ok(RecoveryCodeSpent {
+                return Ok(RecoveryCodeVerified {
                     session_id: signed_in.session_id,
                     remaining: self.codes_left(sign_in, &signed_in).await?,
                     signed_in: Some(signed_in),
@@ -866,7 +868,7 @@ impl SecondFactors {
                 )
                 .await
                 .map_err(spent_concurrently)?;
-                return Ok(RecoveryCodeSpent {
+                return Ok(RecoveryCodeVerified {
                     session_id: session.id,
                     remaining,
                     signed_in: None,
@@ -878,7 +880,7 @@ impl SecondFactors {
         // registration: a repeat after a lost answer gets that step again,
         // and no code is judged or spent a second time.
         if sign_in.may_register_passkey(login_policy, &pending).await? {
-            return Ok(RecoveryCodeSpent {
+            return Ok(RecoveryCodeVerified {
                 session_id: pending.id,
                 remaining: sid_authn::second_factor::codes_left(credentials(sign_in), profile_id)
                     .await?,
@@ -910,14 +912,18 @@ impl SecondFactors {
             .await?
         {
             PendingOutcome::SignedIn(signed_in) => signed_in,
-            // The code is spent and kept with the context; the passkey
-            // registration it still owes is the next step.
+            // The code is verified and kept, unspent, with the context: the
+            // registration it still owes is the next step, and the code is
+            // spent only by the commit that completes it. The codes left are
+            // the store's, the code still among them.
             PendingOutcome::RegisterPasskey => {
+                let remaining =
+                    sid_authn::second_factor::codes_left(credentials(sign_in), profile_id).await?;
                 info!(
-                    "A recovery code was verified in the sign-in of profile {} ({} remaining); a passkey registration is owed",
-                    profile_id, remaining
+                    "A recovery code was verified in the sign-in of profile {}; a passkey registration is owed",
+                    profile_id
                 );
-                return Ok(RecoveryCodeSpent {
+                return Ok(RecoveryCodeVerified {
                     session_id: pending_id,
                     remaining,
                     signed_in: None,
@@ -935,7 +941,7 @@ impl SecondFactors {
             "A recovery code completed the sign-in of profile {} ({} remaining)",
             profile_id, remaining
         );
-        Ok(RecoveryCodeSpent {
+        Ok(RecoveryCodeVerified {
             session_id: signed_in.session_id,
             remaining,
             signed_in: Some(signed_in),

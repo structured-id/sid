@@ -1596,16 +1596,24 @@ impl GrantStore for MockStorage {
         session: &Session,
         max_sessions: u32,
         proved_by: Option<sid_core::models::SignInProof<'_>>,
+        binds: Option<&Credential>,
         ctx: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         let mut inner = self.inner.lock().unwrap();
         if !inner
             .sessions
             .get(&pending)
-            .is_some_and(|s| s.profile_id == session.profile_id)
+            .is_some_and(|s| s.profile_id == session.profile_id && !s.is_expired())
         {
             return Err(sid_core::Error::Fenced(
                 "the pending sign-in has ended".into(),
+            ));
+        }
+        if binds.is_some_and(|c| {
+            c.profile_id != session.profile_id || inner.credentials.contains_key(&c.id.0)
+        }) {
+            return Err(sid_core::Error::Conflict(
+                "the credential a completion binds".into(),
             ));
         }
         // Atomic like a backend: a failed spend ends nothing.
@@ -1618,7 +1626,14 @@ impl GrantStore for MockStorage {
                 inner.enqueue(&owed)?;
             }
         }
-        inner.create_session(session, max_sessions, proved_by, ctx)
+        let evicted = inner.create_session(session, max_sessions, proved_by, ctx)?;
+        // The credential the completion registers, only with its session.
+        if let Some(credential) = binds {
+            inner
+                .credentials
+                .insert(credential.id.0, credential.clone());
+        }
+        Ok(evicted)
     }
 
     async fn get_session(&self, id: SessionId) -> SidResult<Option<Session>> {

@@ -1373,7 +1373,7 @@ pub async fn a_pending_context_takes_no_session_slot<H: GrantHarness>(h: &H) {
     let completed = session(owner);
     let evicted = h
         .store()
-        .complete_pending_session(first.id, &end(), &completed, 2, None, ctx())
+        .complete_pending_session(first.id, &end(), &completed, 2, None, None, ctx())
         .await
         .unwrap();
 
@@ -1421,9 +1421,9 @@ pub async fn a_pending_context_completes_once<H: GrantHarness>(h: &H) {
     let completion = end();
     let (first, second) = tokio::join!(
         h.store()
-            .complete_pending_session(pending.id, &completion, &a, 0, None, ctx()),
+            .complete_pending_session(pending.id, &completion, &a, 0, None, None, ctx()),
         h.store()
-            .complete_pending_session(pending.id, &completion, &b, 0, None, ctx()),
+            .complete_pending_session(pending.id, &completion, &b, 0, None, None, ctx()),
     );
     let stored = [
         h.store().get_session(a.id).await.unwrap().is_some(),
@@ -1445,7 +1445,7 @@ pub async fn a_pending_context_completes_once<H: GrantHarness>(h: &H) {
     let late = session(owner);
     let refused = h
         .store()
-        .complete_pending_session(ended.id, &end(), &late, 0, None, ctx())
+        .complete_pending_session(ended.id, &end(), &late, 0, None, None, ctx())
         .await;
     assert!(matches!(refused, Err(Error::Fenced(_))), "{refused:?}");
     assert!(h.store().get_session(late.id).await.unwrap().is_none());
@@ -1466,10 +1466,99 @@ pub async fn an_expired_pending_context_completes_nothing<H: GrantHarness>(h: &H
     let late = session(owner);
     let refused = h
         .store()
-        .complete_pending_session(pending.id, &end(), &late, 0, None, ctx())
+        .complete_pending_session(pending.id, &end(), &late, 0, None, None, ctx())
         .await;
     assert!(matches!(refused, Err(Error::Fenced(_))), "{refused:?}");
     assert!(h.store().get_session(late.id).await.unwrap().is_none());
+}
+
+/// A pending completion that registers a passkey paid for by a single-use
+/// code stores the passkey, spends the code and stores the session in one
+/// commit. A second context paying with the same code (spent meanwhile), or
+/// one that ended, stores none of the three. Bug prevented: a passkey bound
+/// before the spend that should pay for it, left active when that spend lost
+/// to another sign-in or the set changed.
+pub async fn a_pending_completion_binds_its_passkey_only_with_its_session<H: GrantHarness>(h: &H) {
+    use sid_core::models::{Credential, CredentialData, CredentialSpend, CredentialType};
+    let owner = h.owner().await;
+    let codes = stored_password(h, owner.clone(), b"codes:AAAA,BBBB").await;
+    let spend = CredentialSpend {
+        credential: codes.id,
+        read: b"codes:AAAA,BBBB".to_vec(),
+        left: b"codes:BBBB".to_vec(),
+    };
+    let passkey = |name: &str| {
+        Credential::new(
+            owner.clone(),
+            CredentialType::WebAuthn,
+            CredentialData::new(name.as_bytes().to_vec()),
+            Some(name.to_owned()),
+        )
+    };
+    let has = |id| holds_active(h, owner.clone(), id);
+    let first = pending_context(owner.clone());
+    let second = pending_context(owner.clone());
+    for pending in [&first, &second] {
+        h.store()
+            .create_session_atomic(pending, 0, None, ctx())
+            .await
+            .unwrap();
+    }
+
+    let (won, signed) = (passkey("won"), session(owner.clone()));
+    h.store()
+        .complete_pending_session(
+            first.id,
+            &end(),
+            &signed,
+            0,
+            None,
+            Some(&won),
+            ctx().spending(spend.clone()),
+        )
+        .await
+        .expect("the passkey, the spend and the session commit together");
+    assert!(h.store().get_session(signed.id).await.unwrap().is_some());
+    assert!(has(won.id).await);
+
+    let (lost, late) = (passkey("lost"), session(owner.clone()));
+    let refused = h
+        .store()
+        .complete_pending_session(
+            second.id,
+            &end(),
+            &late,
+            0,
+            None,
+            Some(&lost),
+            ctx().spending(spend),
+        )
+        .await;
+    assert!(matches!(refused, Err(Error::Fenced(_))), "{refused:?}");
+    assert!(h.store().get_session(late.id).await.unwrap().is_none());
+    assert!(!has(lost.id).await, "the losing context binds no passkey");
+
+    let (orphan, after) = (passkey("orphan"), session(owner.clone()));
+    let refused = h
+        .store()
+        .complete_pending_session(first.id, &end(), &after, 0, None, Some(&orphan), ctx())
+        .await;
+    assert!(matches!(refused, Err(Error::Fenced(_))), "{refused:?}");
+    assert!(!has(orphan.id).await, "an ended context binds no passkey");
+}
+
+/// Whether `owner` holds the active credential `id`.
+async fn holds_active<H: GrantHarness>(
+    h: &H,
+    owner: H::Owner,
+    id: sid_core::models::CredentialId,
+) -> bool {
+    h.credentials()
+        .get_credentials_by_profile(owner, None)
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.id == id && c.status.is_active())
 }
 
 /// A native generation of `credentials` refresh credentials for `session`,
@@ -1564,6 +1653,7 @@ pub async fn native_generation_commits_with_its_session<H: GrantHarness>(h: &H) 
             &end(),
             &late,
             0,
+            None,
             None,
             ctx().issuing(orphan.clone()),
         )

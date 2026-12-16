@@ -360,7 +360,7 @@ impl Passkeys {
                 return Err(PasskeyError::RegistrationNotOwed);
             }
             let signed_in = sign_in
-                .complete_registration(login_policy, pending, client, native_key)
+                .complete_registration(login_policy, pending, client, native_key, None)
                 .await?;
             return Ok((
                 WebAuthnRegistrationFinishResponse {
@@ -388,12 +388,23 @@ impl Passkeys {
         // it chose would stay a way into the account. The write holds only
         // while the pending sign-in is still live.
         sign_in.first_factor_fence(&pending).await?;
-        let stored = self
-            .bind(
+        let passkey = self
+            .verified_passkey(pending.profile_id, &credential, request.label)
+            .await?;
+        let stored = passkey.id.0;
+        // A registration a single-use code allowed binds only with the
+        // code's spend and the session, in one commit: a stop, a lost race
+        // for the code or a revoked set leaves no passkey. Otherwise the
+        // passkey is the account's now, whatever the sign-in still owes.
+        let binds = if sign_in
+            .registration_paid_by_code(login_policy, &pending)
+            .await?
+        {
+            Some(passkey)
+        } else {
+            self.store_passkey(
                 sign_in,
-                pending.profile_id,
-                &credential,
-                request.label,
+                &passkey,
                 MutationPurpose::SignIn,
                 Some(ActorFence::Session {
                     session: pending.id,
@@ -402,8 +413,10 @@ impl Passkeys {
                 }),
             )
             .await?;
+            None
+        };
         let signed_in = sign_in
-            .complete_registration(login_policy, pending, client, native_key)
+            .complete_registration(login_policy, pending, client, native_key, binds)
             .await?;
         Ok((
             WebAuthnRegistrationFinishResponse {
@@ -470,6 +483,46 @@ impl Passkeys {
         purpose: MutationPurpose,
         fence: Option<ActorFence>,
     ) -> Result<uuid::Uuid, PasskeyError> {
+        let passkey = self.verified_passkey(profile_id, credential, label).await?;
+        self.store_passkey(sign_in, &passkey, purpose, fence)
+            .await?;
+        Ok(passkey.id.0)
+    }
+
+    /// Store the verified `passkey` under `purpose`, while `fence` holds.
+    async fn store_passkey(
+        &self,
+        sign_in: &SignIn,
+        passkey: &Credential,
+        purpose: MutationPurpose,
+        fence: Option<ActorFence>,
+    ) -> Result<(), PasskeyError> {
+        let ctx = MutationContext::from(AuditEntry::user(
+            passkey.profile_id.to_string(),
+            "credential.save",
+            passkey.id.0.to_string(),
+        ))
+        .for_purpose(purpose);
+        let ctx = match fence {
+            Some(fence) => ctx.fenced_by(fence),
+            None => ctx,
+        };
+        sign_in.storage().create_credential(passkey, ctx).await?;
+        info!(
+            "Registered passkey {} for profile {}",
+            passkey.id.0, passkey.profile_id
+        );
+        Ok(())
+    }
+
+    /// The passkey the registration `credential` creates for `profile_id`
+    /// with `label`, verified and not yet stored.
+    async fn verified_passkey(
+        &self,
+        profile_id: ProfileId,
+        credential: &RegistrationResponse,
+        label: Option<String>,
+    ) -> Result<Credential, PasskeyError> {
         let passkey = self
             .webauthn
             .registration_finish(credential)
@@ -484,28 +537,12 @@ impl Passkeys {
                 }
                 other => internal("finish passkey registration", other),
             })?;
-        let stored = Credential::new(
+        Ok(Credential::new(
             profile_id,
             CredentialType::WebAuthn,
             passkey.data,
             Some(label.unwrap_or_else(|| "Passkey".to_string())),
-        );
-        let ctx = MutationContext::from(AuditEntry::user(
-            profile_id.to_string(),
-            "credential.save",
-            stored.id.0.to_string(),
         ))
-        .for_purpose(purpose);
-        let ctx = match fence {
-            Some(fence) => ctx.fenced_by(fence),
-            None => ctx,
-        };
-        sign_in.storage().create_credential(&stored, ctx).await?;
-        info!(
-            "Registered passkey {} for profile {}",
-            stored.id.0, profile_id
-        );
-        Ok(stored.id.0)
     }
 
     /// Finish binding the passkey `request` registers to `caller`'s account:

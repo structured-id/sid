@@ -196,26 +196,29 @@ impl LoginRequirements {
         store: &S,
         owner: S::Owner,
     ) -> sid_core::Result<Self> {
-        let active: Vec<_> = store
-            .get_credentials_by_profile(owner, None)
-            .await?
-            .into_iter()
-            .filter(|c| c.status.is_active())
-            .collect();
+        // A revoked credential, which stores still list, establishes nothing.
+        for credential in store.get_credentials_by_profile(owner, None).await? {
+            if credential.status.is_active() {
+                self = self.with_credential(&credential);
+            }
+        }
+        Ok(self)
+    }
+
+    /// These requirements with the active `credential` added to the
+    /// account's factors: the protection it establishes, and a passkey meets
+    /// the enrollment requirement. How a registration about to commit is
+    /// judged as the account will stand with it.
+    pub fn with_credential<O>(mut self, credential: &sid_core::models::Credential<O>) -> Self {
         let established = crate::credential_enrollment::established_assurance(
-            &active,
+            std::slice::from_ref(credential),
             self.passkey_satisfies_mfa,
         );
         self.account_protection = self.account_protection.max(established);
-        // An active passkey meets the enrollment requirement; a revoked one,
-        // which stores still list, does not.
-        if active
-            .iter()
-            .any(|c| c.credential_type == sid_core::models::CredentialType::WebAuthn)
-        {
+        if credential.credential_type == sid_core::models::CredentialType::WebAuthn {
             self.passkey_enrollment = false;
         }
-        Ok(self)
+        self
     }
 
     /// The assurance the policy itself requires: its minimum, and standard

@@ -44,13 +44,23 @@ pub struct MutationContext {
 
 /// A credential's data replaced as part of a mutation: a single-use secret
 /// of a set (a recovery code) is spent only by the effect it pays for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serializable so a spend prepared now commits later with that effect; its
+/// data (the set's hashes) is never printed.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CredentialSpend {
     pub credential: super::CredentialId,
     /// The data as read, which the credential must still hold.
     pub read: Vec<u8>,
     /// The data it holds after the spend.
     pub left: Vec<u8>,
+}
+
+impl std::fmt::Debug for CredentialSpend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialSpend")
+            .field("credential", &self.credential)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Ceremony state a mutation consumes: its namespace and key and the stored

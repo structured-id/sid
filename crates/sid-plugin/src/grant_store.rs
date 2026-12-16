@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use sid_core::Result;
 use sid_core::models::{
-    ApplicationSessionReport, AuthCodeRedemption, AuthorizationCode, BrowserSecretHash,
+    ApplicationSessionReport, AuthCodeRedemption, AuthorizationCode, BrowserSecretHash, Credential,
     MutationContext, NativePresented, NativeRotation, NativeRotationOutcome, RefreshToken,
     ReportOutcome, ReportedApplicationSession, Session, SessionEnd, SessionGrants, SessionId,
     SignInProof,
@@ -58,8 +58,14 @@ pub trait GrantStore: Send + Sync {
     /// completion, a reset ending the owner's sessions), `Error::Fenced` and
     /// nothing is stored.
     ///
+    /// With `binds`, the credential the completion registers (a passkey
+    /// whose binding a single-use code in `ctx` pays for) is stored in the
+    /// same transaction: the credential, the spend and the session commit
+    /// together or none of them. It must be the session owner's.
+    ///
     /// A pending context takes no place under the limit, here or in
     /// [`Self::create_session_atomic`]: it is neither counted nor evicted.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_pending_session(
         &self,
         pending: SessionId,
@@ -67,6 +73,7 @@ pub trait GrantStore: Send + Sync {
         session: &Session<Self::Owner>,
         max_sessions: u32,
         proved_by: Option<SignInProof<'_>>,
+        binds: Option<&Credential<Self::Owner>>,
         ctx: MutationContext,
     ) -> Result<Vec<SessionId>>;
 

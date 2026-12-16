@@ -647,10 +647,17 @@ impl GrantStore for SqliteBackend {
         session: &sid_core::models::Session,
         max_sessions: u32,
         proved_by: Option<sid_core::models::SignInProof<'_>>,
+        binds: Option<&sid_core::models::Credential>,
         ctx: MutationContext,
     ) -> SidResult<Vec<sid_core::models::SessionId>> {
-        self.create_session_atomic_impl(session, max_sessions, proved_by, Some((pending, end)), ctx)
-            .await
+        self.create_session_atomic_impl(
+            session,
+            max_sessions,
+            proved_by,
+            Some((pending, end, binds)),
+            ctx,
+        )
+        .await
     }
 
     async fn get_session(
