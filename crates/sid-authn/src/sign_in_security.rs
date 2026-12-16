@@ -145,6 +145,16 @@ pub trait SignInSecurityHost: Send + Sync {
 
     /// Record a successful sign-in from `ip` for its reputation.
     async fn record_ip_reputation(&self, ip: &str) -> sid_core::Result<()>;
+
+    /// Record a failed proof against `account` from `client_ip` in the
+    /// host's own records (its activity list, its address reputation),
+    /// beside the sign-in budget the rules count. A record the host must
+    /// keep and cannot write refuses the attempt.
+    async fn record_failed_sign_in(
+        &self,
+        account: &Self::Owner,
+        client_ip: Option<IpAddr>,
+    ) -> Result<(), Self::Error>;
 }
 
 /// The device a User-Agent names: the first 16 bytes of its SHA-256, shaped
@@ -715,6 +725,71 @@ pub async fn record_signed_in<H: SignInSecurityHost>(
         None => None,
     };
     record_evidence(host, owner, client_ip, geo_location.as_ref()).await;
+}
+
+/// Refuse while failed attempts against `account` hold a lockout.
+pub async fn refuse_if_locked<H: SignInSecurityHost>(
+    host: &H,
+    account: &H::Owner,
+) -> Result<(), H::Error> {
+    if host
+        .anomaly()
+        .lockout_active(&account.to_string())
+        .await
+        .map_err(unavailable::<H::Error>)?
+    {
+        return Err(SignInRefusal::TooManyAttempts(host.anomaly().lockout_duration()).into());
+    }
+    Ok(())
+}
+
+/// Count a wrong proof against `account`'s sign-in budget and against
+/// `client_ip`, and in the host's own records. An attempt that cannot be
+/// counted refuses the request: an uncounted guess would never reach the
+/// lockout.
+pub async fn record_failed_sign_in<H: SignInSecurityHost>(
+    host: &H,
+    account: &H::Owner,
+    client_ip: Option<IpAddr>,
+) -> Result<(), H::Error> {
+    host.anomaly()
+        .record_failed_attempt(&account.to_string())
+        .await
+        .map_err(unavailable::<H::Error>)?;
+    if let Some(ip) = client_ip {
+        host.anomaly()
+            .record_ip_attempt(ip)
+            .await
+            .map_err(unavailable::<H::Error>)?;
+    }
+    host.record_failed_sign_in(account, client_ip).await
+}
+
+/// `judging`, the verification of a further proof of `account` (a second
+/// factor of a pending sign-in, a step-up of a live session), within the
+/// account's sign-in budget: a locked-out account has nothing judged, and
+/// a proof `is_wrong` names is counted against the account and `client_ip`.
+/// One budget for every context a proof is given in, shared by every
+/// replica. The outer error is the budget's refusal; the inner result is
+/// the judgement's own.
+pub async fn judged_within_budget<H, T, E>(
+    host: &H,
+    account: &H::Owner,
+    client_ip: Option<IpAddr>,
+    judging: impl std::future::Future<Output = Result<T, E>>,
+    is_wrong: impl FnOnce(&E) -> bool,
+) -> Result<Result<T, E>, H::Error>
+where
+    H: SignInSecurityHost,
+{
+    refuse_if_locked(host, account).await?;
+    let judged = judging.await;
+    if let Err(e) = &judged
+        && is_wrong(e)
+    {
+        record_failed_sign_in(host, account, client_ip).await?;
+    }
+    Ok(judged)
 }
 
 /// Evidence for later sign-ins, not limits on this one: the address's

@@ -1766,7 +1766,7 @@ pub(crate) fn unavailable(cause: impl std::fmt::Display) -> SignInError {
 }
 
 /// The rules' view of a sign-in of a local Profile.
-struct Rules<'a>(&'a SignIn);
+pub(crate) struct Rules<'a>(pub(crate) &'a SignIn);
 
 #[async_trait::async_trait]
 impl SignInSecurityHost for Rules<'_> {
@@ -1807,6 +1807,25 @@ impl SignInSecurityHost for Rules<'_> {
 
     async fn record_ip_reputation(&self, ip: &str) -> sid_core::Result<()> {
         self.0.storage.record_ip_reputation_event(ip, true).await
+    }
+
+    /// The address's reputation learns of the failure; it is advisory
+    /// evidence for later scoring, not a limit, so a failed write passes.
+    async fn record_failed_sign_in(
+        &self,
+        _account: &ProfileId,
+        client_ip: Option<IpAddr>,
+    ) -> Result<(), SignInRefusal> {
+        if let Some(ip) = client_ip
+            && let Err(e) = self
+                .0
+                .storage
+                .record_ip_reputation_event(&ip.to_string(), false)
+                .await
+        {
+            warn!(error = %e, "failed to record IP reputation event");
+        }
+        Ok(())
     }
 }
 

@@ -1116,26 +1116,24 @@ impl SecondFactors {
     }
 
     /// `judging`, the verification of a second-factor proof of
-    /// `profile_id`'s account, within the account's sign-in budget: a
-    /// locked-out account has nothing judged, and a wrong proof is counted
-    /// against `client_ip`. One budget for every context a proof is given in
-    /// (a pending sign-in, a step-up of a live session), shared by every
-    /// replica.
+    /// `profile_id`'s account, within the account's sign-in budget as every
+    /// authority judges one ([`sid_authn::sign_in_security::judged_within_budget`]):
+    /// only a wrong proof is counted.
     async fn judged_within_budget<T>(
         sign_in: &SignIn,
         profile_id: ProfileId,
         client_ip: Option<std::net::IpAddr>,
         judging: impl std::future::Future<Output = Result<T, SecondFactorError>>,
     ) -> Result<T, SecondFactorError> {
-        let identity = profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
-        match judging.await {
-            Err(SecondFactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                Err(SecondFactorError::AuthenticationFailed)
-            }
-            judged => judged,
-        }
+        sid_authn::sign_in_security::judged_within_budget(
+            &crate::sign_in::Rules(sign_in),
+            &profile_id,
+            client_ip,
+            judging,
+            |e| matches!(e, SecondFactorError::AuthenticationFailed),
+        )
+        .await
+        .map_err(crate::sign_in::SignInError::from)?
     }
 
     /// Complete the pending sign-in `pending` that continues by a step-up (a

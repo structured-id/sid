@@ -100,6 +100,8 @@ struct Host {
     events: std::sync::Mutex<Vec<(String, String)>>,
     /// The sign-ins recorded as evidence (their address's reputation).
     recorded: std::sync::atomic::AtomicUsize,
+    /// The failed proofs recorded in the host's own records.
+    failed: std::sync::atomic::AtomicUsize,
 }
 
 impl Host {
@@ -123,6 +125,7 @@ impl Host {
             captcha: SidPowProvider::new([0; 32], 1, 60),
             events: Default::default(),
             recorded: Default::default(),
+            failed: Default::default(),
         };
         (host, cache)
     }
@@ -178,6 +181,11 @@ impl SignInSecurityHost for Host {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+    async fn record_failed_sign_in(&self, _: &ProfileId, _: Option<IpAddr>) -> Result<(), Refused> {
+        self.failed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// [`Host`] as [`first_factor`] takes it: refusing with the rules' own
@@ -221,6 +229,16 @@ impl SignInSecurityHost for Rules<'_> {
     }
     async fn record_ip_reputation(&self, ip: &str) -> sid_core::Result<()> {
         self.0.record_ip_reputation(ip).await
+    }
+    async fn record_failed_sign_in(
+        &self,
+        account: &ProfileId,
+        ip: Option<IpAddr>,
+    ) -> Result<(), SignInRefusal> {
+        self.0
+            .record_failed_sign_in(account, ip)
+            .await
+            .map_err(|Refused(refusal)| refusal)
     }
 }
 
@@ -569,6 +587,91 @@ async fn a_lockout_holds_whatever_the_evidence() {
         refused,
         Err(Refused(SignInRefusal::TooManyAttempts(_)))
     ));
+}
+
+// ── Second-factor budget ──────────
+
+/// A wrong further proof is counted against the account, the address and
+/// the host's own records; a right one is counted nowhere.
+#[tokio::test]
+async fn only_a_wrong_proof_spends_the_budget() {
+    let (host, _) = Host::new(Vec::new());
+    let owner = ProfileId::generate();
+    let ip: IpAddr = CLIENT.parse().unwrap();
+    let right = judged_within_budget(&host, &owner, Some(ip), async { Ok::<_, ()>(7) }, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(right, Ok(7));
+    assert_eq!(host.failed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let wrong = judged_within_budget(&host, &owner, Some(ip), async { Err::<u8, _>(()) }, |_| {
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(wrong, Err(()));
+    assert_eq!(host.failed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Every wrong one counts against the account: the limit locks it out.
+    for _ in 1..host.anomaly.config().brute_force_max_attempts {
+        judged_within_budget(&host, &owner, Some(ip), async { Err::<u8, _>(()) }, |_| {
+            true
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+    }
+    assert!(
+        host.anomaly
+            .lockout_active(&owner.to_string())
+            .await
+            .unwrap()
+    );
+}
+
+/// A failure that is no wrong proof (a store outage, a refused method)
+/// spends nothing.
+#[tokio::test]
+async fn a_refusal_that_is_no_guess_spends_nothing() {
+    let (host, _) = Host::new(Vec::new());
+    let owner = ProfileId::generate();
+    let refused =
+        judged_within_budget(&host, &owner, None, async { Err::<u8, _>("outage") }, |e| {
+            *e == "wrong"
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused, Err("outage"));
+    assert_eq!(host.failed.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A locked-out account has no proof judged at all.
+#[tokio::test]
+async fn a_locked_out_account_has_nothing_judged() {
+    let (host, _) = Host::new(Vec::new());
+    let owner = ProfileId::generate();
+    for _ in 0..host.anomaly.config().brute_force_max_attempts {
+        host.anomaly
+            .record_failed_attempt(&owner.to_string())
+            .await
+            .unwrap();
+    }
+    let judged = std::sync::atomic::AtomicBool::new(false);
+    let refused = judged_within_budget(
+        &host,
+        &owner,
+        None,
+        async {
+            judged.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, ()>(())
+        },
+        |_| true,
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(Refused(SignInRefusal::TooManyAttempts(_)))
+    ));
+    assert!(!judged.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 // ── Device fingerprint ──────────
