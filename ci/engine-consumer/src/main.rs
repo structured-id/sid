@@ -696,7 +696,9 @@ impl Served {
     ) -> Result<sid_proto::sid::v1::PasswordChangeFinishRequest, Failure> {
         use sha2::Digest;
         let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
-        let passwords = sid::password::Passwords::new(&self.sign_in, &self.passwords);
+        // The login policy in force, which the change's sign-in rules read.
+        let policy = sid_authn::login_policy::FixedLoginPolicy::of(&SecurityPolicy::ce_default());
+        let passwords = sid::password::Passwords::new(&self.sign_in, &self.passwords, &policy);
         let stored = self
             .installation
             .storage
@@ -795,7 +797,8 @@ impl Served {
         const SECOND: &[u8] = b"Correct-Horse-Battery-2";
         const THIRD: &[u8] = b"Correct-Horse-Battery-3";
         let cookie = sid_authn::browser_session::BrowserCookie::default();
-        let passwords = sid::password::Passwords::new(&self.sign_in, &self.passwords);
+        let policy = sid_authn::login_policy::FixedLoginPolicy::of(&SecurityPolicy::ce_default());
+        let passwords = sid::password::Passwords::new(&self.sign_in, &self.passwords, &policy);
         self.register(client, zkpp, OWNER, FIRST, None, true, Proof::Made)
             .await?;
 
@@ -2346,25 +2349,26 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
     // authenticator under that sign-in and receives recovery codes; from then
     // on its password alone completes no sign-in, a wrong or spent code
     // completes none, the next code does, and a recovery code is spent once.
+    // The login policy in force, which enrollment, binding and sign-in all
+    // read: the CE baseline makes MFA optional, so setup is voluntary and the
+    // enabled protection is not skippable.
+    let policy = sid_authn::login_policy::FixedLoginPolicy::of(&SecurityPolicy::ce_default());
     let (guest, guest_token) = served.password_sign_in(GUEST, PASSWORD).await?;
     let enroller = Enroller::Session(guest.clone());
     let totp = served
         .factors
-        .totp_enrollment_start(&served.sign_in, &enroller)
+        .totp_enrollment_start(&served.sign_in, &policy, &enroller)
         .await?;
     let enrollment_code = sid_authn::generate_current_totp(&totp.shared_secret);
     let enrolled = served
         .factors
-        .totp_enrollment_finish(&served.sign_in, &enroller, &enrollment_code)
+        .totp_enrollment_finish(&served.sign_in, &policy, &enroller, &enrollment_code)
         .await?;
     check(
         !enrolled.recovery_codes.is_empty(),
         "a first second factor comes with recovery codes",
     )?;
     let failed = |e: &SecondFactorError| matches!(e, SecondFactorError::AuthenticationFailed);
-    // The CE baseline makes MFA optional: setup is voluntary, the enabled
-    // protection is not skippable.
-    let policy = sid_authn::login_policy::FixedLoginPolicy::of(&SecurityPolicy::ce_default());
     let pending = served
         .password_first_factor(&policy, GUEST, PASSWORD)
         .await?;
@@ -2566,12 +2570,13 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
     let mut key = sid_authn::webauthn::soft_authenticator::SoftAuthenticator::new(ISSUER, RP_ID);
     let options = served
         .passkeys
-        .registration_start(&served.sign_in, &second_factor)
+        .registration_start(&served.sign_in, &policy, &second_factor)
         .await?;
     served
         .passkeys
         .registration_finish(
             &served.sign_in,
+            &policy,
             &second_factor,
             sid_proto::sid::v1::WebAuthnRegistrationFinishRequest {
                 credential: key.register(&options.options),
