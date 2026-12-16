@@ -4,10 +4,9 @@
 
 use sid_core::{Error as SidError, Result as SidResult, models::ProfileId};
 use sid_plugin::LoginLocation;
-use sqlx::Row;
 use std::net::IpAddr;
 
-use super::{SqliteBackend, col, fmt_dt, parse_dt};
+use super::{SqliteBackend, col, fmt_dt};
 
 fn row_to_location(row: &sqlx::sqlite::SqliteRow) -> SidResult<LoginLocation> {
     Ok(LoginLocation {
@@ -50,7 +49,7 @@ impl SqliteBackend {
             let ip: Vec<u8> = col(&row, "ip_address")?;
             Ok((
                 super::ip_from_bytes(&ip)?,
-                parse_dt(&row.get::<String, _>("created_at")),
+                super::dt_col(&row, "created_at")?,
             ))
         })
         .transpose()

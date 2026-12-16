@@ -381,12 +381,16 @@ impl SqliteBackend {
 
 // ─── Helper: parse DateTime from SQLite TEXT ───
 
-pub(crate) fn parse_dt(s: &str) -> Timestamp {
-    s.parse().unwrap_or_else(|_| Timestamp::now())
+/// The stored timestamp `raw` of column `name`. One that cannot be read is a
+/// storage failure: never the current time, never an absent value.
+pub(crate) fn stored_dt(name: &str, raw: &str) -> SidResult<Timestamp> {
+    raw.parse()
+        .map_err(|e| SidError::Storage(format!("column {name}: bad timestamp {raw}: {e}")))
 }
 
-pub(crate) fn parse_dt_opt(s: Option<String>) -> Option<Timestamp> {
-    s.and_then(|s| s.parse().ok())
+/// [`stored_dt`] for a nullable column: `None` only when nothing is stored.
+pub(crate) fn stored_dt_opt(name: &str, raw: Option<String>) -> SidResult<Option<Timestamp>> {
+    raw.map(|raw| stored_dt(name, &raw)).transpose()
 }
 
 /// A failed insert: an existing key is a `Conflict`, never an update.
@@ -457,9 +461,7 @@ pub(crate) fn uuid_col(row: &sqlx::sqlite::SqliteRow, name: &str) -> SidResult<u
 /// Decode an RFC 3339 timestamp column; a malformed value is an error, never
 /// a substitute time.
 pub(crate) fn dt_col(row: &sqlx::sqlite::SqliteRow, name: &str) -> SidResult<Timestamp> {
-    let raw: String = col(row, name)?;
-    raw.parse()
-        .map_err(|e| SidError::Storage(format!("column {name}: bad timestamp {raw}: {e}")))
+    stored_dt(name, &col::<String>(row, name)?)
 }
 
 /// [`dt_col`] for a nullable column.
@@ -467,12 +469,7 @@ pub(crate) fn dt_col_opt(
     row: &sqlx::sqlite::SqliteRow,
     name: &str,
 ) -> SidResult<Option<Timestamp>> {
-    let raw: Option<String> = col(row, name)?;
-    raw.map(|raw| {
-        raw.parse()
-            .map_err(|e| SidError::Storage(format!("column {name}: bad timestamp {raw}: {e}")))
-    })
-    .transpose()
+    stored_dt_opt(name, col(row, name)?)
 }
 
 /// Decode a text column through the type's `FromStr`; an unknown value is an

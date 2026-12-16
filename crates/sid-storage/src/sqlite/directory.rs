@@ -115,7 +115,7 @@ pub(super) fn resource(row: &sqlx::sqlite::SqliteRow) -> SidResult<DirectoryReso
         profile_id: row.try_get("profile_id").map_err(read)?,
         revision: u64::try_from(revision)
             .map_err(|e| SidError::Storage(format!("directory resource revision: {e}")))?,
-        deleted_at: super::parse_dt_opt(deleted_at),
+        deleted_at: super::stored_dt_opt("deleted_at", deleted_at)?,
         active: row.try_get("active").map_err(read)?,
     })
 }

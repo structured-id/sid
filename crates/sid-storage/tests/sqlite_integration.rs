@@ -393,6 +393,61 @@ async fn a_move_keeps_every_narrowing() {
     .await;
 }
 
+// ─── Corrupt stored dates ───
+
+/// Regression: a stored date the backend cannot read was replaced by the
+/// current time (a required one) or read as absent (an optional one), so a
+/// corrupt record looked fresh, or never verified. Reading it is a storage
+/// failure; a date that was never set still reads as absent.
+#[tokio::test]
+async fn a_corrupt_stored_date_is_a_storage_failure() {
+    use sid_core::models::{
+        AuditEntry, Credential, CredentialData, CredentialType, Principal, PrincipalType, Profile,
+    };
+    use sid_plugin::CredentialStore;
+    use sid_plugin::storage::StorageBackend;
+    let backend = setup().await;
+    let ctx = || AuditEntry::system("test", "corrupt-date").into();
+    let profile = Profile::new(Some("alice"));
+    backend.create_profile(&profile, ctx()).await.unwrap();
+    let principal = Principal::new(profile.id, PrincipalType::Email, "alice@sid.example.com");
+    backend.save_principal(&principal, ctx()).await.unwrap();
+    let credential = Credential::new(
+        profile.id,
+        CredentialType::Totp,
+        CredentialData::new(vec![1, 2, 3]),
+        None,
+    );
+    backend.create_credential(&credential, ctx()).await.unwrap();
+
+    // Never verified: absent, not an error.
+    let unverified = backend.get_principal(principal.id).await.unwrap().unwrap();
+    assert_eq!(unverified.verified_at, None);
+
+    sqlx::query("UPDATE principals SET verified_at = 'not a time' WHERE id = ?")
+        .bind(principal.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+    assert!(
+        backend.get_principal(principal.id).await.is_err(),
+        "a corrupt optional date is no absent one"
+    );
+
+    sqlx::query("UPDATE credentials SET created_at = 'not a time' WHERE id = ?")
+        .bind(credential.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .get_credentials_by_profile(profile.id, None)
+            .await
+            .is_err(),
+        "a corrupt required date is not the current time"
+    );
+}
+
 // ─── User directory query ───
 
 /// Seed plain profiles until `backend` holds at least `n`, in one
