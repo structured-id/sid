@@ -1023,6 +1023,37 @@ async fn wrong_step_up_codes_lock_the_account_out() {
     assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
 }
 
+/// Wrong recovery codes a signed-in session presents count against the same
+/// sign-in budget: past it the right code is refused too. Bug prevented: a
+/// session token guessing the account's recovery codes without limit.
+#[tokio::test]
+async fn wrong_recovery_codes_of_a_session_lock_the_account_out() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(Some(&seed)).await;
+    recovery_codes(&svc, profile, &["AAAA-1111"]).await;
+    let pending_token = bearer(&native_sign_in(&svc).await.unwrap());
+    let signed_in = verify_with_token(
+        &svc,
+        &pending_token,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect("the sign-in completes");
+    let token = bearer(&signed_in);
+
+    for _ in 0..5 {
+        let refused = recover_with_token(&svc, &token, "ZZZZ-9999")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    }
+    let locked = recover_with_token(&svc, &token, "AAAA-1111")
+        .await
+        .unwrap_err();
+    assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
+    assert_eq!(codes_left(&svc, profile).await, 1, "nothing spent");
+}
+
 /// The pending context authorizes no application grant and no account
 /// operation, and completes once only: a repeat receives the sign-in that
 /// completion committed and creates no second one.

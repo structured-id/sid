@@ -843,7 +843,15 @@ impl SecondFactors {
         let (pending, client) = match caller {
             LiveCaller::Pending(pending, client) => (pending, client),
             LiveCaller::StepUp(session) => {
-                let (spend, remaining) = self.recovery_spend(sign_in, profile_id, code).await?;
+                // A session's code spends the same sign-in budget as a
+                // pending sign-in's.
+                let (spend, remaining) = Self::judged_within_budget(
+                    sign_in,
+                    profile_id,
+                    client_ip,
+                    self.recovery_spend(sign_in, profile_id, code),
+                )
+                .await?;
                 // The code is spent in the commit recording it on the session.
                 self.authenticate_session(
                     sign_in,
