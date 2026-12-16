@@ -1277,6 +1277,39 @@ impl ClientResourceRegistry for MockStorage {
     async fn get_application(&self, id: ApplicationId) -> SidResult<Option<Application>> {
         Ok(self.inner.lock().unwrap().applications.get(&id).cloned())
     }
+
+    async fn update_protected_resource(
+        &self,
+        resource: &ProtectedResource,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        if resource.state == ResourceState::Retired {
+            return Ok(false);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(stored) = inner.resources.get(&resource.id) else {
+            return Ok(false);
+        };
+        let same = stored.revision == resource.revision
+            && stored.state != ResourceState::Retired
+            && stored.application_id == resource.application_id
+            && stored.issuer_id == resource.issuer_id
+            && stored.indicator == resource.indicator
+            && stored.created_at == resource.created_at;
+        if !same {
+            return Ok(false);
+        }
+        inner.owe(&ctx)?;
+        let stored = inner
+            .resources
+            .get_mut(&resource.id)
+            .expect("checked above");
+        stored.scopes = resource.scopes.clone();
+        stored.state = resource.state;
+        stored.updated_at = resource.updated_at;
+        stored.revision += 1;
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -4600,39 +4633,6 @@ impl StorageBackend for MockStorage {
             return Err(sid_core::Error::Conflict("protected resource".into()));
         }
         inner.resources.insert(resource.id, resource.clone());
-        Ok(true)
-    }
-
-    async fn update_protected_resource(
-        &self,
-        resource: &ProtectedResource,
-        ctx: MutationContext,
-    ) -> SidResult<bool> {
-        if resource.state == ResourceState::Retired {
-            return Ok(false);
-        }
-        let mut inner = self.inner.lock().unwrap();
-        let Some(stored) = inner.resources.get(&resource.id) else {
-            return Ok(false);
-        };
-        let same = stored.revision == resource.revision
-            && stored.state != ResourceState::Retired
-            && stored.application_id == resource.application_id
-            && stored.issuer_id == resource.issuer_id
-            && stored.indicator == resource.indicator
-            && stored.created_at == resource.created_at;
-        if !same {
-            return Ok(false);
-        }
-        inner.owe(&ctx)?;
-        let stored = inner
-            .resources
-            .get_mut(&resource.id)
-            .expect("checked above");
-        stored.scopes = resource.scopes.clone();
-        stored.state = resource.state;
-        stored.updated_at = resource.updated_at;
-        stored.revision += 1;
         Ok(true)
     }
 

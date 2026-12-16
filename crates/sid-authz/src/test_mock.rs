@@ -192,6 +192,13 @@ impl sid_plugin::ClientResourceRegistry for MockStorage {
             .find(|a| a.id == id)
             .cloned())
     }
+    async fn update_protected_resource(
+        &self,
+        _: &sid_core::models::ProtectedResource,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
 }
 
 #[async_trait::async_trait]
@@ -1493,13 +1500,6 @@ impl sid_plugin::StorageBackend for MockStorage {
         unimplemented!()
     }
     async fn import_protected_resource(
-        &self,
-        _: &sid_core::models::ProtectedResource,
-        _: MutationContext,
-    ) -> Result<bool> {
-        unimplemented!()
-    }
-    async fn update_protected_resource(
         &self,
         _: &sid_core::models::ProtectedResource,
         _: MutationContext,

@@ -3,7 +3,6 @@
 use super::*;
 use crate::test_support::{foreign_key_manager, key_manager};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use sid_plugin::ClientResourceRegistry as _;
 use sid_storage::sqlite::SqliteBackend;
 
 /// An installation: storage with its organization.

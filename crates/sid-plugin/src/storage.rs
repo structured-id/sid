@@ -956,17 +956,6 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Store `resource`'s scopes and state over the stored resource while
-    /// that is still at `resource.revision` and not retired, moving the
-    /// revision on. Application, issuer, indicator and creation time never
-    /// change and a resource is retired only with its application. False
-    /// when it did not apply.
-    async fn update_protected_resource(
-        &self,
-        resource: &sid_core::models::ProtectedResource,
-        ctx: MutationContext,
-    ) -> Result<bool>;
-
     // === RESOURCE ACCESS ===
 
     /// Give `access.client_id` access to `access.resource_id` with exactly

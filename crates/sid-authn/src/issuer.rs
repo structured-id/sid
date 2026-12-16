@@ -26,7 +26,7 @@ use sid_core::models::{
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_keys::KeyManager;
-use sid_plugin::{IssuerStore, StorageBackend};
+use sid_plugin::{ClientResourceRegistry, IssuerStore, StorageBackend};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -427,9 +427,10 @@ pub async fn ensure_issuer_resource(
 /// of an older release in a rolling update or a rollback must not strip an
 /// action newer replicas serve, and one no handler checks is inert. The
 /// update applies only at the stored revision, so replicas starting together
-/// agree; a retired resource is left as it is.
-async fn with_actions(
-    storage: &dyn StorageBackend,
+/// agree; a retired resource is left as it is. Only the resource's own
+/// capability changes: no client's access or holder's consent widens.
+pub async fn with_actions(
+    storage: &dyn ClientResourceRegistry,
     issuer: &OidcIssuer,
     indicator: &sid_core::models::ResourceIndicator,
     mut stored: sid_core::models::ProtectedResource,

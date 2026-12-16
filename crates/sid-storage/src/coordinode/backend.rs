@@ -81,6 +81,14 @@ impl ClientResourceRegistry for CoordinodeBackend {
     ) -> Result<Option<sid_core::models::Application>> {
         CoordinodeBackend::get_application(self, id).await
     }
+
+    async fn update_protected_resource(
+        &self,
+        resource: &ProtectedResource,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::update_protected_resource(self, resource, ctx).await
+    }
 }
 
 #[async_trait]
@@ -1225,14 +1233,6 @@ impl StorageBackend for CoordinodeBackend {
         ctx: MutationContext,
     ) -> Result<bool> {
         CoordinodeBackend::import_protected_resource(self, resource, ctx).await
-    }
-
-    async fn update_protected_resource(
-        &self,
-        resource: &ProtectedResource,
-        ctx: MutationContext,
-    ) -> Result<bool> {
-        CoordinodeBackend::update_protected_resource(self, resource, ctx).await
     }
 
     async fn set_resource_access(
