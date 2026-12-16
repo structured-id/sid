@@ -75,6 +75,8 @@ pub mod password_operation;
 pub mod password_reset;
 pub mod password_sign_in;
 pub mod principal_contest;
+#[cfg(feature = "oidc-provider")]
+pub mod provider;
 pub(crate) mod recovery;
 pub mod relying_party;
 pub mod resource;

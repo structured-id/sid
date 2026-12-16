@@ -127,6 +127,9 @@ password-operation = [
     "dep:sid-ids-proto",
     "dep:prost-types",
 ]
+# An issuer's Discovery metadata and JWK Set as the API's messages, for
+# every composition serving issuers.
+oidc-provider = ["dep:sid-proto"]
 # A software authenticator for tests of WebAuthn ceremonies, here and in the
 # crates that embed them.
 soft-authenticator = ["p256/ecdsa"]
