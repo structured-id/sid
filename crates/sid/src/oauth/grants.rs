@@ -8,7 +8,9 @@ use jiff::{SignedDuration as Duration, Timestamp};
 use secrecy::ExposeSecret;
 use sid_authn::client_auth::ClientAuthentication;
 use sid_authn::device_auth;
-use sid_authn::grant::{AccountClaims, CodeGrant, GrantFailure, GrantHost, IdTokenAccount};
+use sid_authn::grant::{
+    AccountClaims, GrantFailure, GrantHost, GrantRequest, GrantType, IdTokenAccount,
+};
 use sid_authn::issuer::IssuerSigner;
 use sid_authn::oauth2::{IdTokenSource, OAuth2Server, TokenError, TokenResponse};
 use sid_authn::resource::RequestTarget;
@@ -320,40 +322,30 @@ impl OAuth {
                 req.client_assertion_type.as_deref(),
             )
         };
+        // The common grants first, as every issuer selects them; then the
+        // ones this engine serves itself. Either way the grant is chosen
+        // before the client is authenticated.
+        if let Some(grant) = GrantType::of(&req.grant_type) {
+            let auth = client()?;
+            let host = ProfileGrant {
+                oauth: self,
+                request: req,
+                auth: &auth,
+                proof,
+                proof_target,
+            };
+            let request = GrantRequest {
+                code: req.code.as_deref(),
+                redirect_uri: req.redirect_uri.as_deref(),
+                code_verifier: req.code_verifier.as_deref(),
+                refresh_token: req.refresh_token.as_deref(),
+            };
+            return sid_authn::grant::issue(&host, grant, request)
+                .await
+                .map(token_response)
+                .map_err(grant_refusal);
+        }
         match req.grant_type.as_str() {
-            "authorization_code" => {
-                let auth = client()?;
-                let host = ProfileGrant {
-                    oauth: self,
-                    request: req,
-                    auth: &auth,
-                    proof,
-                    proof_target,
-                };
-                let request = CodeGrant {
-                    code: req.code.as_deref(),
-                    redirect_uri: req.redirect_uri.as_deref(),
-                    code_verifier: req.code_verifier.as_deref(),
-                };
-                sid_authn::grant::redeem_code(&host, request)
-                    .await
-                    .map(token_response)
-                    .map_err(grant_refusal)
-            }
-            "refresh_token" => {
-                let auth = client()?;
-                let host = ProfileGrant {
-                    oauth: self,
-                    request: req,
-                    auth: &auth,
-                    proof,
-                    proof_target,
-                };
-                sid_authn::grant::refresh(&host, req.refresh_token.as_deref())
-                    .await
-                    .map(token_response)
-                    .map_err(grant_refusal)
-            }
             "client_credentials" => {
                 self.client_credentials(req, &client()?, client_ip, proof, proof_target)
                     .await

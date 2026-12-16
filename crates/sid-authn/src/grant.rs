@@ -163,6 +163,67 @@ pub trait GrantHost: Send + Sync {
     ) -> Result<(), Self::Error>;
 }
 
+/// The grants every issuer serving user sign-in serves at its token endpoint
+/// (RFC 6749 §4.1.3, §6). A composition may serve more; a grant it serves
+/// neither here nor itself is `unsupported_grant_type`, decided before the
+/// client is authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantType {
+    AuthorizationCode,
+    RefreshToken,
+}
+
+impl GrantType {
+    /// The common grant `grant_type` names, if it names one.
+    pub fn of(grant_type: &str) -> Option<Self> {
+        match grant_type {
+            "authorization_code" => Some(Self::AuthorizationCode),
+            "refresh_token" => Some(Self::RefreshToken),
+            _ => None,
+        }
+    }
+
+    /// The `grant_type` value, as a client's registration lists it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AuthorizationCode => "authorization_code",
+            Self::RefreshToken => "refresh_token",
+        }
+    }
+}
+
+/// A common grant's request parameters, as the token request carries them.
+#[derive(Clone, Copy, Default)]
+pub struct GrantRequest<'a> {
+    pub code: Option<&'a str>,
+    pub redirect_uri: Option<&'a str>,
+    pub code_verifier: Option<&'a str>,
+    pub refresh_token: Option<&'a str>,
+}
+
+/// Tokens for the common `grant` of `request`, through the grant's own
+/// operation: every host issuing it runs the same checks in the same order.
+pub async fn issue<H: GrantHost>(
+    host: &H,
+    grant: GrantType,
+    request: GrantRequest<'_>,
+) -> Result<TokenResponse, GrantFailure<H::Error>> {
+    match grant {
+        GrantType::AuthorizationCode => {
+            redeem_code(
+                host,
+                CodeGrant {
+                    code: request.code,
+                    redirect_uri: request.redirect_uri,
+                    code_verifier: request.code_verifier,
+                },
+            )
+            .await
+        }
+        GrantType::RefreshToken => refresh(host, request.refresh_token).await,
+    }
+}
+
 /// The parameters of an authorization code grant request.
 #[derive(Clone, Copy)]
 pub struct CodeGrant<'a> {
@@ -196,10 +257,10 @@ fn fenced(audit: AuditEntry, fence: Option<ActorFence>) -> MutationContext {
 /// without it; a host may restrict further, never allow more.
 async fn client_allowed<H: GrantHost>(
     host: &H,
-    grant: &'static str,
+    grant: GrantType,
 ) -> Result<(OAuth2Client, OidcIssuer), GrantFailure<H::Error>> {
     let (client, issuer) = host.client().await.map_err(GrantFailure::Host)?;
-    if !client.is_grant_type_allowed(grant) {
+    if !client.is_grant_type_allowed(grant.name()) {
         return Err(GrantFailure::Refused(
             TokenError::UnauthorizedClient,
             "the client may not use this grant".into(),
@@ -246,7 +307,7 @@ pub async fn redeem_code<H: GrantHost>(
 ) -> Result<TokenResponse, GrantFailure<H::Error>> {
     let raw_code = required(request.code, "code")?;
     let redirect_uri = required(request.redirect_uri, "redirect_uri")?;
-    let (client, issuer) = client_allowed(host, "authorization_code").await?;
+    let (client, issuer) = client_allowed(host, GrantType::AuthorizationCode).await?;
 
     let code_hash = OAuth2Server::hash_token(raw_code);
     let auth_code = host
@@ -347,7 +408,7 @@ pub async fn redeem_code<H: GrantHost>(
         .map_err(GrantFailure::Issuance)?;
     // A client not allowed to refresh gets no refresh token: the family's
     // record still commits with the session, unusable without its value.
-    if !client.is_grant_type_allowed("refresh_token") {
+    if !client.is_grant_type_allowed(GrantType::RefreshToken.name()) {
         response.refresh_token = None;
     }
 
@@ -390,7 +451,7 @@ pub async fn refresh<H: GrantHost>(
     let raw_token = required(refresh_token, "refresh_token")?;
     // Checked before the token is read: a refusal for permission withdrawn
     // since neither rotates nor revokes the family.
-    let (client, issuer) = client_allowed(host, "refresh_token").await?;
+    let (client, issuer) = client_allowed(host, GrantType::RefreshToken).await?;
 
     let token_hash = OAuth2Server::hash_token(raw_token);
     let presented = host

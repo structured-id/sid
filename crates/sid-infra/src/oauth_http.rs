@@ -606,6 +606,64 @@ pub fn dpop_refusal(detail: impl std::fmt::Display) -> Status {
     .into()
 }
 
+/// The form of a request to an issuer's token, revocation or introspection
+/// endpoint, decoded as every issuer decodes it: the body is the form, its
+/// one required parameter (`grant_type`, `token`) is present and not empty,
+/// and whether the client used HTTP Basic is known for the challenge. The
+/// client's credentials stay in the form until [`Self::credentials`] takes
+/// them, after the operation decided it serves the request.
+pub struct EndpointForm {
+    pub form: Form,
+    /// The value of the endpoint's required parameter.
+    pub required: String,
+    /// Whether the client used HTTP Basic (RFC 6749 §5.2 challenge).
+    pub basic: bool,
+}
+
+/// Why a body is no endpoint form; [`Self::answer`] is the RFC 6749 §5.2
+/// `invalid_request` answer every issuer gives it.
+#[derive(Debug)]
+pub struct MalformedForm(std::borrow::Cow<'static, str>);
+
+impl MalformedForm {
+    pub fn answer(&self) -> Response<HttpBody> {
+        invalid_request(&self.0)
+    }
+}
+
+/// [`EndpointForm`] of `body`, or why it is a body that is not the form or
+/// lacks `required`: a missing parameter is answered before the client is
+/// authenticated, whatever its credentials.
+pub fn endpoint_form(
+    metadata: &MetadataMap,
+    body: Option<&HttpBody>,
+    required: &'static str,
+) -> Result<EndpointForm, MalformedForm> {
+    let mut form = Form::parse(body).map_err(|why| MalformedForm(why.into()))?;
+    let Some(value) = form.take(required).filter(|value| !value.is_empty()) else {
+        return Err(MalformedForm(format!("{required} is required").into()));
+    };
+    Ok(EndpointForm {
+        form,
+        required: value,
+        basic: uses_basic(metadata),
+    })
+}
+
+impl EndpointForm {
+    /// The client authentication the request presents: HTTP Basic in
+    /// `metadata` or the body credentials, taken from the form.
+    pub fn credentials(&mut self, metadata: &MetadataMap) -> Result<ClientAuthentication, Status> {
+        client_authentication(
+            metadata,
+            self.form.take("client_id").as_deref(),
+            self.form.take("client_secret").as_deref(),
+            self.form.take("client_assertion").as_deref(),
+            self.form.take("client_assertion_type").as_deref(),
+        )
+    }
+}
+
 /// The client authentication a request presents: HTTP Basic in its
 /// `authorization` metadata, or the given body parameters (RFC 6749 §2.3).
 /// An `authorization` value that is not ASCII is no credential.
