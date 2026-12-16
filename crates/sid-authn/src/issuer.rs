@@ -368,12 +368,6 @@ pub async fn ensure_issuer_resource(
     let indicator = ResourceIndicator::parse(endpoint).map_err(|e| {
         SidError::Internal(format!("{name} endpoint is no resource indicator: {e}"))
     })?;
-    if let Some(stored) = storage
-        .protected_resource_by_indicator(issuer.id, &indicator)
-        .await?
-    {
-        return with_actions(storage, issuer, &indicator, stored, scopes, name).await;
-    }
     let now = jiff::Timestamp::now();
     let app = Application {
         id: ApplicationId::generate(),
@@ -395,32 +389,60 @@ pub async fn ensure_issuer_resource(
         created_at: now,
         updated_at: now,
     };
-    storage
-        .ensure_system_project(AuditEntry::system("project.ensure", "system").into())
-        .await?;
-    // Replicas starting together race here: the first registration is kept
-    // and every one of them reads that one back below.
-    match storage
-        .create_application(
-            &app,
-            None,
-            Some(&resource),
-            AuditEntry::system(audit_action, issuer.id.to_string()).into(),
-        )
-        .await
-    {
-        Ok(()) | Err(SidError::Conflict(_)) => {}
-        Err(e) => return Err(e),
-    }
-    // The registration read back may be another replica's, of an earlier
-    // release: it is reconciled as a stored one is.
-    let stored = storage
-        .protected_resource_by_indicator(issuer.id, &indicator)
+    ensure_resource(storage, issuer, &indicator, scopes, name, || async {
+        storage
+            .ensure_system_project(AuditEntry::system("project.ensure", "system").into())
+            .await?;
+        storage
+            .create_application(
+                &app,
+                None,
+                Some(&resource),
+                AuditEntry::system(audit_action, issuer.id.to_string()).into(),
+            )
+            .await
+    })
+    .await
+}
+
+/// The issuer API resource `indicator` names under `issuer`, holding every
+/// one of `scopes`: the stored one, or the one `create` records when none
+/// is stored. Replicas racing to create it keep the first (`create` may
+/// answer `Conflict`), and every one reads that back. Whatever is read, up
+/// front or back, is reconciled with these scopes ([`with_actions`]); a
+/// retired one is left as it is. Only the record and its transaction are
+/// the host's.
+pub async fn ensure_resource<F, Fut>(
+    registry: &dyn ClientResourceRegistry,
+    issuer: &OidcIssuer,
+    indicator: &sid_core::models::ResourceIndicator,
+    scopes: &[&str],
+    name: &str,
+    create: F,
+) -> SidResult<sid_core::models::ProtectedResource>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SidResult<()>>,
+{
+    let stored = match registry
+        .protected_resource_by_indicator(issuer.id, indicator)
         .await?
-        .ok_or_else(|| {
-            SidError::Storage(format!("{name} resource missing right after it was stored"))
-        })?;
-    with_actions(storage, issuer, &indicator, stored, scopes, name).await
+    {
+        Some(stored) => stored,
+        None => {
+            match create().await {
+                Ok(()) | Err(SidError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
+            registry
+                .protected_resource_by_indicator(issuer.id, indicator)
+                .await?
+                .ok_or_else(|| {
+                    SidError::Storage(format!("{name} resource missing right after it was stored"))
+                })?
+        }
+    };
+    with_actions(registry, issuer, indicator, stored, scopes, name).await
 }
 
 /// `stored`, the registered resource of an issuer API, holding every action
