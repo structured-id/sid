@@ -342,9 +342,11 @@ impl SqliteBackend {
         }
         if let Some((pending, end)) = pending {
             let ended = end_with_dependents(&mut tx, pending).await?;
+            // The claim holds only for the owner's context still within its
+            // time: one that expired after its last read completes nothing.
             if !ended
                 .iter()
-                .any(|s| s.id == pending && s.profile_id == session.profile_id)
+                .any(|s| s.id == pending && s.profile_id == session.profile_id && !s.is_expired())
             {
                 return Err(SidError::Fenced("the pending sign-in has ended".into()));
             }

@@ -683,7 +683,9 @@ fn create_limited(
         let ended = end_with_dependents(tx, pending)?;
         if !ended
             .iter()
-            .any(|s| s.id == pending && s.profile_id == session.profile_id)
+            // Only the owner's context still within its time: one that
+            // expired after its last read completes nothing.
+            .any(|s| s.id == pending && s.profile_id == session.profile_id && !s.is_expired())
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }

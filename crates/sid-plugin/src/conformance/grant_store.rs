@@ -1451,6 +1451,27 @@ pub async fn a_pending_context_completes_once<H: GrantHarness>(h: &H) {
     assert!(h.store().get_session(late.id).await.unwrap().is_none());
 }
 
+/// A pending context whose time ran out before its completion commits
+/// completes nothing, whatever an earlier read saw: the commit itself checks
+/// it. Checking only on the read let a context that expired between the read
+/// and the write become a session.
+pub async fn an_expired_pending_context_completes_nothing<H: GrantHarness>(h: &H) {
+    let owner = h.owner().await;
+    let mut pending = pending_context(owner.clone());
+    pending.expires_at = ms(Timestamp::now() - jiff::SignedDuration::from_secs(1));
+    h.store()
+        .create_session_atomic(&pending, 0, None, ctx())
+        .await
+        .unwrap();
+    let late = session(owner);
+    let refused = h
+        .store()
+        .complete_pending_session(pending.id, &end(), &late, 0, None, ctx())
+        .await;
+    assert!(matches!(refused, Err(Error::Fenced(_))), "{refused:?}");
+    assert!(h.store().get_session(late.id).await.unwrap().is_none());
+}
+
 /// A native generation of `credentials` refresh credentials for `session`,
 /// bound to the key `jkt`.
 fn native_generation<O>(session: &Session<O>, jkt: &str, credentials: usize) -> NativeGeneration {
