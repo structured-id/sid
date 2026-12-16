@@ -190,6 +190,24 @@ fn fenced(audit: AuditEntry, fence: Option<ActorFence>) -> MutationContext {
     }
 }
 
+/// The client and issuer the host resolves, refused as `unauthorized_client`
+/// unless the client's current registration allows `grant` (RFC 6749 §5.2).
+/// The issuer serving a grant does not give it to a client registered
+/// without it; a host may restrict further, never allow more.
+async fn client_allowed<H: GrantHost>(
+    host: &H,
+    grant: &'static str,
+) -> Result<(OAuth2Client, OidcIssuer), GrantFailure<H::Error>> {
+    let (client, issuer) = host.client().await.map_err(GrantFailure::Host)?;
+    if !client.is_grant_type_allowed(grant) {
+        return Err(GrantFailure::Refused(
+            TokenError::UnauthorizedClient,
+            "the client may not use this grant".into(),
+        ));
+    }
+    Ok((client, issuer))
+}
+
 async fn end_compromised<H: GrantHost>(
     host: &H,
     session: Option<SessionId>,
@@ -228,7 +246,7 @@ pub async fn redeem_code<H: GrantHost>(
 ) -> Result<TokenResponse, GrantFailure<H::Error>> {
     let raw_code = required(request.code, "code")?;
     let redirect_uri = required(request.redirect_uri, "redirect_uri")?;
-    let (client, issuer) = host.client().await.map_err(GrantFailure::Host)?;
+    let (client, issuer) = client_allowed(host, "authorization_code").await?;
 
     let code_hash = OAuth2Server::hash_token(raw_code);
     let auth_code = host
@@ -310,7 +328,7 @@ pub async fn redeem_code<H: GrantHost>(
     // owes this client when it ends.
     session.issued = Some(issued_subject(&issuer, &claims.sub)?);
     let signer = host.signer(&issuer).await.map_err(GrantFailure::Host)?;
-    let (response, refresh) = host
+    let (mut response, refresh) = host
         .oauth2()
         .issue_tokens_for(
             &signer,
@@ -327,6 +345,11 @@ pub async fn redeem_code<H: GrantHost>(
             claims.id_token.as_ref().map(IdTokenAccount::source),
         )
         .map_err(GrantFailure::Issuance)?;
+    // A client not allowed to refresh gets no refresh token: the family's
+    // record still commits with the session, unusable without its value.
+    if !client.is_grant_type_allowed("refresh_token") {
+        response.refresh_token = None;
+    }
 
     // The code, the session and the refresh token commit together, while
     // the requirements that admitted them hold.
@@ -365,7 +388,9 @@ pub async fn refresh<H: GrantHost>(
     refresh_token: Option<&str>,
 ) -> Result<TokenResponse, GrantFailure<H::Error>> {
     let raw_token = required(refresh_token, "refresh_token")?;
-    let (client, issuer) = host.client().await.map_err(GrantFailure::Host)?;
+    // Checked before the token is read: a refusal for permission withdrawn
+    // since neither rotates nor revokes the family.
+    let (client, issuer) = client_allowed(host, "refresh_token").await?;
 
     let token_hash = OAuth2Server::hash_token(raw_token);
     let presented = host

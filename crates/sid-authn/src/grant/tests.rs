@@ -364,6 +364,9 @@ struct Host {
     remapped: std::sync::atomic::AtomicU64,
     /// Every subject the host allocated for a first issuance.
     allocated: Mutex<Vec<uuid::Uuid>>,
+    /// The grants the client's current registration allows, read at every
+    /// request as the host's authoritative record.
+    grant_types: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -384,7 +387,13 @@ impl Host {
             admitted: std::sync::atomic::AtomicBool::new(true),
             remapped: std::sync::atomic::AtomicU64::new(0),
             allocated: Mutex::new(vec![]),
+            grant_types: Mutex::new(vec!["authorization_code".into(), "refresh_token".into()]),
         }
+    }
+
+    /// The client's registration allows `grants` from now on.
+    fn allowing(&self, grants: &[&str]) {
+        *self.grant_types.lock().unwrap() = grants.iter().map(|g| (*g).to_owned()).collect();
     }
 
     /// The subject the host's mapping gives `account` now.
@@ -457,7 +466,9 @@ impl GrantHost for Host {
     }
 
     async fn client(&self) -> Result<(OAuth2Client, OidcIssuer), &'static str> {
-        Ok((self.client.clone(), self.issuer.clone()))
+        let mut client = self.client.clone();
+        client.grant_types = self.grant_types.lock().unwrap().clone();
+        Ok((client, self.issuer.clone()))
     }
 
     async fn resume_target(
@@ -985,6 +996,58 @@ async fn test_refresh_rotates_within_the_family() {
         assert_eq!(rotated.profile_id, Account(7));
         assert_eq!(rotated.session_id, old.session_id);
     });
+}
+
+// A client its registration allows the code grant only redeems its code, the
+// tokens carrying no refresh token it may not use, and a client allowed
+// neither redeems nothing: `unauthorized_client` (RFC 6749 §5.2), the code
+// left unused. Bug prevented: an issuer serving both grants issued them to
+// a client registered for one, the host alone deciding whether to check.
+#[tokio::test]
+async fn test_a_grant_is_issued_only_as_the_client_is_allowed() {
+    let host = Host::new().await;
+    host.allowing(&["refresh_token"]);
+    let code = host.authorize(Account(7));
+    let (error, _) = refused(redeem_code(&host, code_grant(&code)).await.unwrap_err());
+    assert_eq!(error, TokenError::UnauthorizedClient);
+    host.grants
+        .with(|g| assert!(!g.codes[0].used, "the code stays unused"));
+
+    host.allowing(&["authorization_code"]);
+    let issued = redeem_code(&host, code_grant(&code)).await.unwrap();
+    assert!(issued.refresh_token.is_none(), "no refresh token to use");
+    let stored = host.grants.with(|g| g.refresh.len());
+    host.allowing(&["authorization_code"]);
+    let (error, _) = refused(refresh(&host, Some("any")).await.unwrap_err());
+    assert_eq!(error, TokenError::UnauthorizedClient);
+    host.grants.with(|g| assert_eq!(g.refresh.len(), stored));
+}
+
+// Refresh permission withdrawn from the client's registration before a
+// renewal refuses that renewal as `unauthorized_client` and leaves the
+// family as it was: no rotation and no revocation. Allowed again, the same
+// token renews. Bug prevented: a refusal for a withdrawn permission that
+// rotated or revoked the family the client still holds.
+#[tokio::test]
+async fn test_a_withdrawn_refresh_permission_keeps_the_family() {
+    let host = Host::new().await;
+    let code = host.authorize(Account(7));
+    let first = redeem_code(&host, code_grant(&code)).await.unwrap();
+    let presented = first.refresh_token.unwrap();
+
+    host.allowing(&["authorization_code"]);
+    let (error, _) = refused(refresh(&host, Some(&presented)).await.unwrap_err());
+    assert_eq!(error, TokenError::UnauthorizedClient);
+    host.grants.with(|g| {
+        assert_eq!(g.refresh.len(), 1, "nothing rotated");
+        assert!(!g.refresh[0].revoked, "the family stands");
+    });
+    assert!(host.ended().is_empty());
+
+    host.allowing(&["authorization_code", "refresh_token"]);
+    refresh(&host, Some(&presented))
+        .await
+        .expect("the same token renews once allowed again");
 }
 
 // A rotated token presented after its grace window revokes its whole family
