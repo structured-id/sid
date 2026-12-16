@@ -721,6 +721,46 @@ pub async fn second_factor_requirements<H: PendingSignInHost>(
     Ok(requirements)
 }
 
+/// `judging`, the verification of a single-use code offered as the factor
+/// `factor` completing `pending`, in the order every authority keeps: a
+/// locked-out account has nothing judged and learns nothing of the
+/// requirements; the requirements in force must accept the code's method
+/// and the first factor must still hold, both before the code is judged, so
+/// no spend is prepared that its completion cannot commit; then the code is
+/// judged within the account's sign-in budget, a wrong one (`is_wrong`)
+/// counted against the account and `client_ip`. Nothing is spent here: the
+/// spend commits with the completion, which checks all of it again. The
+/// outer error is the host's refusal; the inner result is the judgement's.
+pub async fn judge_single_use_code<H, R, T, E>(
+    host: &H,
+    rules: &R,
+    pending: &Session<H::Owner>,
+    factor: &CompletingFactor<'_>,
+    client_ip: Option<std::net::IpAddr>,
+    judging: impl std::future::Future<Output = Result<T, E>>,
+    is_wrong: impl FnOnce(&E) -> bool,
+) -> Result<Result<T, E>, H::Error>
+where
+    H: PendingSignInHost,
+    R: crate::sign_in_security::SignInSecurityHost<
+            Owner = H::Owner,
+            Error = crate::sign_in_security::SignInRefusal,
+        >,
+    H::Error: From<crate::sign_in_security::SignInRefusal>,
+{
+    crate::sign_in_security::refuse_if_locked(rules, &pending.profile_id).await?;
+    second_factor_requirements(host, pending, factor).await?;
+    first_factor_fence(host, pending).await?;
+    Ok(crate::sign_in_security::judged_within_budget(
+        rules,
+        &pending.profile_id,
+        client_ip,
+        judging,
+        is_wrong,
+    )
+    .await?)
+}
+
 /// What `pending`'s first factor proved, while it still holds.
 pub async fn first_factor_fence<H: PendingSignInHost>(
     host: &H,

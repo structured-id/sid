@@ -1168,6 +1168,31 @@ impl SignIn {
         .await
     }
 
+    /// `judging`, a single-use code offered with the method `method` to
+    /// complete `pending`, judged in the order every authority keeps
+    /// ([`sid_authn::second_factor::pending::judge_single_use_code`]) under
+    /// the requirements `login_policy` states now.
+    pub async fn judge_single_use_code<T, E>(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+        method: &str,
+        client_ip: Option<IpAddr>,
+        judging: impl std::future::Future<Output = Result<T, E>>,
+        is_wrong: impl FnOnce(&E) -> bool,
+    ) -> Result<Result<T, E>, SignInError> {
+        sid_authn::second_factor::pending::judge_single_use_code(
+            &self.pending_host(login_policy),
+            &Rules(self),
+            pending,
+            &method.into(),
+            client_ip,
+            judging,
+            is_wrong,
+        )
+        .await
+    }
+
     /// `pending` as it stands now when it is still a live context of its
     /// account; otherwise the context `client` proves (with `native_key`),
     /// which may only receive again the sign-in its completion committed.

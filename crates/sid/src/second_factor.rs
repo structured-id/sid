@@ -863,19 +863,18 @@ impl SecondFactors {
         // The code is spent only in the commit that completes the sign-in:
         // a completion refused (the pending context ended, the policy or the
         // first factor changed) or lost to a concurrent one spends nothing.
-        // The checks here answer early; the commit makes them again.
-        sign_in.refuse_if_locked(&profile_id.to_string()).await?;
-        sign_in
-            .second_factor_requirements(login_policy, &pending, amr)
-            .await?;
-        sign_in.first_factor_fence(&pending).await?;
-        let (spend, remaining) = Self::judged_within_budget(
-            sign_in,
-            profile_id,
-            client_ip,
-            self.recovery_spend(sign_in, profile_id, code),
-        )
-        .await?;
+        // The checks before it are every authority's, in one order; the
+        // commit makes them again.
+        let (spend, remaining) = sign_in
+            .judge_single_use_code(
+                login_policy,
+                &pending,
+                amr,
+                client_ip,
+                self.recovery_spend(sign_in, profile_id, code),
+                |e| matches!(e, SecondFactorError::AuthenticationFailed),
+            )
+            .await??;
         let pending_id = pending.id;
         let signed_in = match sign_in
             .complete_second_factor(login_policy, pending, amr, client, native_key, Some(spend))
