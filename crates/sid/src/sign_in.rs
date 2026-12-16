@@ -1896,9 +1896,16 @@ impl PendingSignInHost for PendingHost<'_> {
         &self.sign_in.issuer
     }
 
-    async fn requirements(&self, owner: ProfileId) -> Result<LoginRequirements, SignInError> {
+    async fn requirements(
+        &self,
+        owner: ProfileId,
+        client_id: Option<&str>,
+    ) -> Result<LoginRequirements, SignInError> {
         self.sign_in
-            .for_account(&organization_requirements(self.login_policy).await?, owner)
+            .for_account(
+                &requirements_for(self.login_policy, client_id).await?,
+                owner,
+            )
             .await
     }
 

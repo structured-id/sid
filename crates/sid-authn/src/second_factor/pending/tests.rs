@@ -79,7 +79,11 @@ impl PendingSignInHost for Host {
     fn issuer(&self) -> &str {
         "https://sid.example.com"
     }
-    async fn requirements(&self, owner: ProfileId) -> Result<LoginRequirements, HostError> {
+    async fn requirements(
+        &self,
+        owner: ProfileId,
+        _client_id: Option<&str>,
+    ) -> Result<LoginRequirements, HostError> {
         // The epoch first: a policy written after it fences what is decided.
         let fence = SqliteBackend::login_policy_epoch(self.store.pool())
             .await

@@ -462,7 +462,7 @@ impl SignIn {
             .keep_admitted(
                 &pending,
                 assignment,
-                completion.continuation,
+                (completion.continuation, client_id),
                 requires_anomaly_step_up,
             )
             .await?

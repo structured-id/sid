@@ -80,13 +80,16 @@ enum FirstFactorProof {
 }
 
 /// What a pending context's first factor established: what it proved (none
-/// for a first factor that proved no credential of the account), and whether
-/// the decision that kept the context owes an anomaly rule's step-up. Both
-/// belong to this context and live as long as it does.
+/// for a first factor that proved no credential of the account), whether
+/// the decision that kept the context owes an anomaly rule's step-up, and
+/// the application whose requirements made that decision (none: the
+/// organization's), which every later reading of the requirements for this
+/// context uses. All belong to this context and live as long as it does.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct KeptFirstFactor {
     proof: Option<FirstFactorProof>,
     requires_anomaly_step_up: bool,
+    client_id: Option<String>,
 }
 
 /// Whether `credential` is the one `(id, digest)` names, holding the same
@@ -256,24 +259,32 @@ impl FirstFactorProofs {
             credential: fence.id.0,
             digest: sha2::Sha256::digest(fence.data.expose()).into(),
         });
-        self.insert(pending, proof, requires_anomaly_step_up).await
+        self.insert(pending, proof, requires_anomaly_step_up, None)
+            .await
     }
 
     /// Keep `assignment`, which an admitted sign-in returning to
-    /// `continuation` resolved `pending`'s account by, as
+    /// `continuation` for the application `client_id` (none: under the
+    /// organization's requirements) resolved `pending`'s account by, as
     /// [`Self::keep`] keeps a credential.
     pub async fn keep_admitted<O>(
         &self,
         pending: &Session<O>,
         assignment: PrincipalAssignmentFence,
-        continuation: &str,
+        (continuation, client_id): (&str, Option<&str>),
         requires_anomaly_step_up: bool,
     ) -> Result<bool, PendingError> {
         let proof = Some(FirstFactorProof::Assignment {
             assignment,
             continuation: continuation.to_owned(),
         });
-        self.insert(pending, proof, requires_anomaly_step_up).await
+        self.insert(
+            pending,
+            proof,
+            requires_anomaly_step_up,
+            client_id.map(str::to_owned),
+        )
+        .await
     }
 
     async fn insert<O>(
@@ -281,10 +292,12 @@ impl FirstFactorProofs {
         pending: &Session<O>,
         proof: Option<FirstFactorProof>,
         requires_anomaly_step_up: bool,
+        client_id: Option<String>,
     ) -> Result<bool, PendingError> {
         let kept = KeptFirstFactor {
             proof,
             requires_anomaly_step_up,
+            client_id,
         };
         Ok(self
             .proofs
@@ -305,6 +318,20 @@ impl FirstFactorProofs {
             .await?
             .ok_or(PendingError::SessionEnded)?
             .requires_anomaly_step_up)
+    }
+
+    /// The application whose requirements decided `pending` (none: the
+    /// organization's). A context whose record is gone has ended.
+    pub async fn deciding_client<O>(
+        &self,
+        pending: &Session<O>,
+    ) -> Result<Option<String>, PendingError> {
+        Ok(self
+            .proofs
+            .read(&pending.id.to_string())
+            .await?
+            .ok_or(PendingError::SessionEnded)?
+            .client_id)
     }
 
     /// The continuation `pending`'s admitted sign-in was returning to;
@@ -484,7 +511,13 @@ pub trait PendingSignInHost: Send + Sync {
 
     /// The login requirements in force for `owner` now, with the protection
     /// its credentials establish.
-    async fn requirements(&self, owner: Self::Owner) -> Result<LoginRequirements, Self::Error>;
+    /// `client_id` names the application whose requirements apply (none:
+    /// the organization's).
+    async fn requirements(
+        &self,
+        owner: Self::Owner,
+        client_id: Option<&str>,
+    ) -> Result<LoginRequirements, Self::Error>;
 
     /// Whether `owner` may still sign in.
     async fn can_sign_in(&self, owner: Self::Owner) -> Result<bool, Self::Error>;
@@ -595,7 +628,7 @@ pub async fn second_factor_requirements<H: PendingSignInHost>(
     factor: &CompletingFactor<'_>,
 ) -> Result<LoginRequirements, H::Error> {
     let now = Timestamp::now();
-    let requirements = host.requirements(pending.profile_id).await?;
+    let requirements = current_requirements(host, pending).await?;
     let completed = factor.completes(pending);
     // A factor that leaves only an owed passkey registration is accepted:
     // it is kept and the registration follows it.
@@ -672,7 +705,7 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
     // now: its spend is kept with the factor and commits with the context's
     // completion, so a stop before that leaves the code unspent.
     let now = Timestamp::now();
-    let requirements = host.requirements(owner).await?;
+    let requirements = current_requirements(host, &pending).await?;
     let completed_by = factor.completes(&pending);
     // A factor too weak for the step-up the decision owes completes nothing,
     // whatever the policy alone would accept.
@@ -732,13 +765,27 @@ pub async fn complete_second_factor<H: PendingSignInHost>(
                 // A policy written after the decision fenced the commit: the
                 // completion is decided once more under the policy in force
                 // now, which refuses it with its own reason or fences it again.
-                if decided_again || host.requirements(owner).await?.fence == requirements.fence {
+                if decided_again
+                    || current_requirements(host, &pending).await?.fence == requirements.fence
+                {
                     return Err(PendingError::Fenced.into());
                 }
                 decided_again = true;
             }
         }
     }
+}
+
+/// The requirements in force now for `pending`, read for the application
+/// whose requirements decided it (none: the organization's), with the
+/// protection the account's credentials establish.
+async fn current_requirements<H: PendingSignInHost>(
+    host: &H,
+    pending: &Session<H::Owner>,
+) -> Result<LoginRequirements, H::Error> {
+    let client = host.proofs().deciding_client(pending).await?;
+    host.requirements(pending.profile_id, client.as_deref())
+        .await
 }
 
 /// What a pending context's verified factor led to: its sign-in completed,
@@ -789,7 +836,7 @@ pub async fn may_register_passkey<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
-    let requirements = host.requirements(pending.profile_id).await?;
+    let requirements = current_requirements(host, pending).await?;
     let (proved, _) = host.proofs().proved(pending).await?;
     Ok(
         only_registration_left(&requirements, &proved, Timestamp::now())
@@ -849,7 +896,7 @@ pub async fn complete_registration<H: PendingSignInHost>(
     let completed = CompletedContext::of(&pending, client, native_key);
     let mut decided_again = false;
     loop {
-        let requirements = host.requirements(owner).await?;
+        let requirements = current_requirements(host, &pending).await?;
         let requirements = match &binds {
             Some(passkey) => requirements.with_credential(passkey),
             None => requirements,
@@ -885,7 +932,9 @@ pub async fn complete_registration<H: PendingSignInHost>(
                 {
                     return Ok(signed_in);
                 }
-                if decided_again || host.requirements(owner).await?.fence == requirements.fence {
+                if decided_again
+                    || current_requirements(host, &pending).await?.fence == requirements.fence
+                {
                     return Err(PendingError::Fenced.into());
                 }
                 decided_again = true;
@@ -1003,7 +1052,9 @@ pub async fn redeliver_second_factor<H: PendingSignInHost>(
     if !host.can_sign_in(session.profile_id).await? {
         return Err(ended());
     }
-    let requirements = host.requirements(session.profile_id).await?;
+    // The organization's requirements: an application's own are checked
+    // again where its authorization continues.
+    let requirements = host.requirements(session.profile_id, None).await?;
     if let LoginDecision::StepUp(unmet) = requirements.decide(&session, Timestamp::now()) {
         return Err(PendingError::StepUp(unmet).into());
     }
