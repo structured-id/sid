@@ -84,7 +84,7 @@ fn test_form_request_refuses_another_body() {
     )
     .unwrap_or_else(|_| panic!("a form"));
     assert!(!basic);
-    assert!(!uses_basic(&MetadataMap::new()));
+    assert!(!oauth_http::uses_basic(&MetadataMap::new()));
 }
 
 /// The URL that continues a kept request is this issuer's authorization

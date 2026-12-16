@@ -16,7 +16,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
-use sid_authn::auth_mail::{link, outcome_of};
+use sid_authn::auth_mail::{
+    AuthMailDelivery, AuthMessage, OwedMail, dispatch as send, link, minutes_left,
+};
 use sid_authn::magic_link::{MagicLinkError, MagicLinkService};
 use sid_authn::otp::{OTP_EMAIL_KIND, OtpError, OtpPurpose, OtpService};
 use sid_authn::password_reset::{PasswordResetError, PasswordResetService};
@@ -25,8 +27,6 @@ use sid_core::models::{
     ClaimedWork, MAGIC_LINK_EMAIL_KIND, NewWork, PASSWORD_RESET_EMAIL_KIND, ResetSessionId,
     WorkKind,
 };
-use sid_plugin::notification::DeliveryError;
-
 /// Delays between attempts of an authentication mail, inside its secret's
 /// lifetime (the work expires with it).
 const RETRIES: RetrySchedule = RetrySchedule::new(&[
@@ -36,68 +36,6 @@ const RETRIES: RetrySchedule = RetrySchedule::new(&[
     std::time::Duration::from_secs(120),
     std::time::Duration::from_secs(300),
 ]);
-
-/// Which authentication message a mail carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthMessage {
-    /// A sign-in link; the secret is the link.
-    MagicLink,
-    /// A sign-in code; the secret is the code.
-    SignInCode,
-    /// A code confirming a new registration's address; the secret is the
-    /// code.
-    RegistrationCode,
-    /// A password reset link; the secret is the link.
-    PasswordReset,
-}
-
-/// One owed authentication mail, as an attempt sends it.
-pub struct OwedMail {
-    pub message: AuthMessage,
-    /// The mailbox bound at the request.
-    pub destination: String,
-    /// The link or code; it exists only for this attempt.
-    pub secret: SecretString,
-    /// Whole minutes the secret stays usable, at least one.
-    pub expires_minutes: i64,
-}
-
-/// Why a mail did not go out.
-#[derive(Debug, thiserror::Error)]
-pub enum MailError {
-    /// No usable email provider now: the mail waits for one.
-    #[error("{0}")]
-    Unavailable(String),
-    /// The message could not be rendered: no attempt can send it.
-    #[error("render the mail: {0}")]
-    Render(String),
-    /// The provider's answer.
-    #[error(transparent)]
-    Delivery(#[from] DeliveryError),
-}
-
-/// The host's rendering and sending of an authentication mail.
-#[async_trait]
-pub trait AuthMailDelivery: Send + Sync {
-    /// Render `mail` and send it; the provider's message id.
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError>;
-}
-
-/// Whole minutes until `expires_at`, at least one: what a mail tells about
-/// the secret it carries.
-fn minutes_left(expires_at: Timestamp) -> i64 {
-    (expires_at.duration_since(Timestamp::now()).as_secs() / 60).max(1)
-}
-
-/// Hand `mail` to the host and settle the work by its answer.
-async fn send(delivery: &dyn AuthMailDelivery, mail: OwedMail) -> WorkOutcome {
-    match delivery.deliver(&mail).await {
-        Ok(message_id) => WorkOutcome::Done(Some(message_id)),
-        Err(MailError::Unavailable(e)) => WorkOutcome::Retry(e),
-        Err(e @ MailError::Render(_)) => WorkOutcome::Permanent(e.to_string()),
-        Err(MailError::Delivery(e)) => outcome_of(e),
-    }
-}
 
 /// How long an ended authentication mail keeps its record (its outcome, a
 /// failure to review): the record holds only session and issue ids, and its

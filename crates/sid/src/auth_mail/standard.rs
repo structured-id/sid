@@ -12,7 +12,7 @@ use sid_plugin::notification::{
     NotificationChannel, NotificationPriority, Recipient, RenderedMessage,
 };
 
-use super::{AuthMailDelivery, AuthMessage, MailError, OwedMail};
+use sid_authn::auth_mail::{AuthMailDelivery, AuthMessage, MailError, OwedMail};
 
 /// The channel a mail goes out on, asked at every attempt: a provider the
 /// host changes applies to the next attempt.
