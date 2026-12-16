@@ -1249,6 +1249,32 @@ impl SignIn {
         .await
     }
 
+    /// Name `passkey` as the one `pending`'s own registration binds, before
+    /// it is bound.
+    pub async fn registers(
+        &self,
+        pending: &Session,
+        passkey: sid_core::models::CredentialId,
+    ) -> Result<(), SignInError> {
+        if !self.first_factor_proofs.registers(pending, passkey).await? {
+            return Err(SignInError::Expired);
+        }
+        Ok(())
+    }
+
+    /// Whether `pending`'s own registration bound the passkey it named.
+    pub async fn registered_own_passkey(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::registered_own_passkey(
+            &self.pending_host(login_policy),
+            pending,
+        )
+        .await
+    }
+
     /// Whether the factor `pending` kept is paid by a single-use code, so
     /// the passkey it lets register binds only with the code's spend.
     pub async fn registration_paid_by_code(

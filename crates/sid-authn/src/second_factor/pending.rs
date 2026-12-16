@@ -136,6 +136,10 @@ struct KeptFactor {
 pub struct FirstFactorProofs {
     proofs: ChallengeStore<KeptFirstFactor>,
     factors: ChallengeStore<KeptFactor>,
+    /// The passkey each context's own registration binds, named before it
+    /// is bound: a repeated Finish of that context finds its own passkey,
+    /// never one another context registered for the account.
+    registrations: ChallengeStore<sid_core::models::CredentialId>,
 }
 
 impl FirstFactorProofs {
@@ -151,8 +155,45 @@ impl FirstFactorProofs {
                 "first-factor-proof",
                 ttl,
             ),
-            factors: ChallengeStore::new(ceremonies, keys, "pending-verified-factor", ttl),
+            factors: ChallengeStore::new(
+                ceremonies.clone(),
+                keys.clone(),
+                "pending-verified-factor",
+                ttl,
+            ),
+            registrations: ChallengeStore::new(ceremonies, keys, "pending-registration", ttl),
         }
+    }
+
+    /// Name `passkey` as the one `pending`'s own registration binds, before
+    /// it is bound; `false` when it could not be kept, and nothing may be
+    /// bound then. A stop between the two leaves a name of a passkey that
+    /// does not exist, which completes nothing.
+    pub async fn registers<O>(
+        &self,
+        pending: &Session<O>,
+        passkey: sid_core::models::CredentialId,
+    ) -> Result<bool, PendingError> {
+        Ok(self
+            .registrations
+            .insert_until(&pending.id.to_string(), &passkey, pending.expires_at)
+            .await?)
+    }
+
+    /// Whether `pending`'s own registration bound its passkey: the one it
+    /// named is an active credential of its account in `credentials`.
+    pub async fn registered<O: PartialEq + Copy + Send + Sync>(
+        &self,
+        credentials: &dyn CredentialStore<Owner = O>,
+        pending: &Session<O>,
+    ) -> Result<bool, PendingError> {
+        let Some(named) = self.registrations.read(&pending.id.to_string()).await? else {
+            return Ok(false);
+        };
+        Ok(credentials
+            .get_credential(named)
+            .await?
+            .is_some_and(|c| c.profile_id == pending.profile_id && c.status.is_active()))
     }
 
     /// Keep `factor`, verified for `pending`, with the spend of the code that
@@ -754,6 +795,22 @@ pub async fn may_register_passkey<H: PendingSignInHost>(
         only_registration_left(&requirements, &proved, Timestamp::now())
             && owed_step_up_answered(host, pending, &proved).await?,
     )
+}
+
+/// Whether `pending`'s own registration bound the passkey it named: a
+/// repeated Finish of that context, its answer lost, may then complete it;
+/// a passkey another context registered for the account may not.
+pub async fn registered_own_passkey<H: PendingSignInHost>(
+    host: &H,
+    pending: &Session<H::Owner>,
+) -> Result<bool, H::Error>
+where
+    H::Owner: PartialEq + Copy,
+{
+    Ok(host
+        .proofs()
+        .registered(host.credentials(), pending)
+        .await?)
 }
 
 /// Whether the factor `pending` kept is paid by a single-use code: the

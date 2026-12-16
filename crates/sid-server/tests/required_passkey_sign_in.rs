@@ -338,6 +338,57 @@ async fn a_finish_registering_nothing_skips_no_factor_an_anomaly_asks() {
     assert_eq!(passkeys(&svc, profile).await, 0);
 }
 
+/// A passkey registered for the account in another context after this
+/// sign-in began is not this sign-in's registration: a Finish that
+/// registers nothing completes nothing, under a policy a password meets that
+/// only owed the passkey. Bug prevented: a pending sign-in completed by
+/// another context's registration, taken for its own lost Finish.
+#[tokio::test]
+async fn another_contexts_passkey_completes_no_pending_sign_in() {
+    let (svc, _policy, profile) = services(
+        LoginRequirements {
+            passkey_satisfies_mfa: false,
+            ..requiring(&[], true)
+        },
+        None,
+    )
+    .await;
+    let mut client = guarded(&svc).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+
+    // The account's own session elsewhere registers a passkey meanwhile.
+    svc.storage
+        .create_credential(
+            &Credential::new(
+                profile,
+                CredentialType::WebAuthn,
+                CredentialData::new(b"another context's passkey".to_vec()),
+                Some("Elsewhere".into()),
+            ),
+            AuditEntry::system("test", "passkey").into(),
+        )
+        .await
+        .unwrap();
+
+    let refused = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: Vec::new(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("another context's passkey is no registration of this sign-in");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    assert_eq!(
+        svc.mock_storage.sessions_of(profile),
+        1,
+        "only the pending context"
+    );
+}
+
 /// A sign-in from a new device, under a policy that a password meets but that
 /// requires a passkey (one that does not count as a second factor), owes the
 /// anomaly rule's step-up first: the passkey registration is refused until a

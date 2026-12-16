@@ -351,12 +351,13 @@ impl Passkeys {
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<(WebAuthnRegistrationFinishResponse, SignedIn), PasskeyError> {
         if !sign_in.may_register_passkey(login_policy, &pending).await? {
-            // Only a passkey this sign-in registered lets it go on here.
-            let registered_within = active(sign_in.storage().as_ref(), pending.profile_id)
+            // Only the passkey this sign-in's own registration named and
+            // bound lets it go on here: one another context registered for
+            // the account is no answer of this sign-in.
+            if !sign_in
+                .registered_own_passkey(login_policy, &pending)
                 .await?
-                .iter()
-                .any(|passkey| passkey.created_at >= pending.created_at);
-            if !registered_within {
+            {
                 return Err(PasskeyError::RegistrationNotOwed);
             }
             let signed_in = sign_in
@@ -402,6 +403,9 @@ impl Passkeys {
         {
             Some(passkey)
         } else {
+            // Named before it is bound, so a repeated Finish of this context
+            // finds its own passkey and no other.
+            sign_in.registers(&pending, passkey.id).await?;
             self.store_passkey(
                 sign_in,
                 &passkey,
