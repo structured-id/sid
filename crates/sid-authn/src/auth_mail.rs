@@ -78,11 +78,20 @@ pub async fn dispatch(delivery: &dyn AuthMailDelivery, mail: OwedMail) -> WorkOu
 }
 
 /// The link of session `id` with its `token`, on `page`: the page's own
-/// path and query kept, `session` and `token` added and encoded, as the
-/// reset and sign-in pages read them (auth/key-recovery.md, phase 1).
+/// path and its other query pairs kept in order, then exactly one `session`
+/// and one `token`, encoded, as the reset and sign-in pages read them
+/// (auth/key-recovery.md, phase 1); a `session` or `token` the page was
+/// configured with is replaced, never left beside them.
 pub fn link(page: &url::Url, id: uuid::Uuid, token: &str) -> url::Url {
+    let kept: Vec<(String, String)> = page
+        .query_pairs()
+        .into_owned()
+        .filter(|(name, _)| name != "session" && name != "token")
+        .collect();
     let mut link = page.clone();
     link.query_pairs_mut()
+        .clear()
+        .extend_pairs(&kept)
         .append_pair("session", &id.to_string())
         .append_pair("token", token);
     link
