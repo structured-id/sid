@@ -883,33 +883,16 @@ impl OidcProviderService for OidcProviderServiceImpl {
             Ok(parsed) => parsed,
             Err(invalid) => return Ok(invalid_metadata(&invalid)),
         };
-        // RFC 7592 §2.2: management access is decided before the body is:
-        // a body naming another client is refused as metadata only to the
-        // holder of this client's registration access token; anyone else
-        // is refused access, as for any other request.
-        if parsed.client_id.as_deref() != Some(managed.client_id.as_str()) {
-            let authorized = self
-                .project
-                .get_registered_client(Request::from_parts(
-                    metadata.clone(),
-                    tonic::Extensions::default(),
-                    sid_proto::sid::v1::GetRegisteredClientRequest {
-                        client_id: managed.client_id.clone(),
-                        issuer_handle: handle.clone(),
-                    },
-                ))
-                .await;
-            if let Err(status) = authorized {
-                return Ok(oauth_http::registration_refusal(&status, presented));
-            }
-        }
-        let typed = match parsed.into_update(managed.client_id, handle) {
-            Ok(typed) => typed,
-            Err(invalid) => return Ok(invalid_metadata(&invalid)),
-        };
+        // The body's client_id as the body has it: the shared update entry
+        // decides it after access, never filled in from the address.
+        let named = parsed.client_id.clone();
+        let typed = parsed.into_update(managed.client_id, handle);
         match self
             .project
-            .update_registered_client(Request::from_parts(metadata, extensions, typed))
+            .update_registration(
+                Request::from_parts(metadata, extensions, typed),
+                sid_authn::registered_client::NamedClient::Body(named.as_deref()),
+            )
             .await
         {
             Ok(application) => Ok(oauth_http::json(

@@ -1748,21 +1748,43 @@ impl Projects {
         rat: &str,
         req: UpdateRegisteredClientRequest,
     ) -> Result<OAuthClient, ProjectError> {
+        self.update_registered_client_named(
+            rat,
+            req,
+            sid_authn::registered_client::NamedClient::Address,
+        )
+        .await
+    }
+
+    /// The update every entry shares: the client at the address
+    /// (`req.client_id`) is loaded under its issuer and its registration
+    /// access token checked; then the shared admission decides what the
+    /// request names (`named`: the typed call's one ID, or an RFC 7592 body's
+    /// `client_id` as the body has it) and a secret sent back; then the new
+    /// metadata is checked and committed.
+    pub async fn update_registered_client_named(
+        &self,
+        rat: &str,
+        req: UpdateRegisteredClientRequest,
+        named: sid_authn::registered_client::NamedClient<'_>,
+    ) -> Result<OAuthClient, ProjectError> {
         let current = self
             .verify_rat(rat, &req.client_id, &req.issuer_handle)
             .await?;
-        // RFC 7592 §2.2: a secret sent back must be the issued one.
-        if let Some(secret) = &req.client_secret
-            && !sid_authn::oauth2::OAuth2Server::client_secret_matches(
-                &current,
-                &secrecy::SecretString::from(secret.as_str()),
-            )
-        {
-            return Err(metadata_refusal(
-                "client_secret",
-                "client_secret does not match the issued secret",
-            ));
-        }
+        let sent_secret = req
+            .client_secret
+            .as_deref()
+            .map(secrecy::SecretString::from);
+        sid_authn::registered_client::admit_update(&current, named, sent_secret.as_ref()).map_err(
+            |refusal| match refusal {
+                sid_authn::registered_client::UpdateRefusal::OtherClient => {
+                    metadata_refusal("client_id", refusal.to_string())
+                }
+                sid_authn::registered_client::UpdateRefusal::SecretMismatch => {
+                    metadata_refusal("client_secret", refusal.to_string())
+                }
+            },
+        )?;
 
         // Subject metadata the request sets is checked first: an incompatible
         // value refuses the whole update (RFC 7592 §2.2), valid edits included.
@@ -2466,22 +2488,8 @@ impl Projects {
             .storage
             .get_oauth2_client(client_id)
             .await?
-            .filter(|client| client.registration_iat.is_some() && issuer.serves(client.org_id));
-
-        let rat_hash = sha256_hash(rat.as_bytes());
-        match client {
-            Some(client)
-                if client
-                    .registration_access_token_hash
-                    .as_ref()
-                    .is_some_and(|stored| {
-                        subtle::ConstantTimeEq::ct_eq(stored.as_slice(), rat_hash.as_slice()).into()
-                    }) =>
-            {
-                Ok(client)
-            }
-            _ => Err(ProjectError::RatInvalid),
-        }
+            .filter(|client| issuer.serves(client.org_id));
+        sid_authn::registered_client::managed_by(client, rat).ok_or(ProjectError::RatInvalid)
     }
 }
 

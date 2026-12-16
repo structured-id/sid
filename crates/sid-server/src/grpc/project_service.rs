@@ -59,6 +59,23 @@ impl ProjectServiceImpl {
         caller.require_admin().or_status()?;
         Ok(caller)
     }
+
+    /// The one entry of a registration update (RFC 7592 §2.2), shared by
+    /// the typed RPC (`named` is the address) and the HTTP form (`named` is
+    /// the body's `client_id`, as the body has it); the registration access
+    /// token comes from the request's metadata.
+    pub async fn update_registration(
+        &self,
+        request: Request<UpdateRegisteredClientRequest>,
+        named: sid_authn::registered_client::NamedClient<'_>,
+    ) -> Result<Response<OAuthClient>, Status> {
+        let rat = bearer(&request)?;
+        answer(
+            self.projects
+                .update_registered_client_named(&rat, request.into_inner(), named)
+                .await,
+        )
+    }
 }
 
 /// The Registration Access Token (RFC 7592 §3) or initial access token sent
@@ -614,12 +631,8 @@ impl ProjectService for ProjectServiceImpl {
         &self,
         request: Request<UpdateRegisteredClientRequest>,
     ) -> Result<Response<OAuthClient>, Status> {
-        let rat = bearer(&request)?;
-        answer(
-            self.projects
-                .update_registered_client(&rat, request.into_inner())
-                .await,
-        )
+        self.update_registration(request, sid_authn::registered_client::NamedClient::Address)
+            .await
     }
 
     #[tracing::instrument(skip_all, fields(rpc = "delete_registered_client"))]

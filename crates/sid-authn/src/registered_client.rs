@@ -188,5 +188,71 @@ pub fn client_view(c: &OAuth2Client, issuer: &str) -> proto::OAuthClient {
     }
 }
 
+/// `client` when `presented` is its registration access token (RFC 7592
+/// §3): a client created by dynamic registration whose stored token hash is
+/// that of `presented`, compared in constant time. An unknown client, one an
+/// administrator created and a wrong token are all none, so the answer does
+/// not tell which clients exist (RFC 7592 §2.1). Where to look the client
+/// up, and which issuer or record it must belong to, stays the caller's.
+pub fn managed_by(client: Option<OAuth2Client>, presented: &str) -> Option<OAuth2Client> {
+    use sha2::Digest as _;
+    let presented = sha2::Sha256::digest(presented.as_bytes());
+    client
+        .filter(|client| client.registration_iat.is_some())
+        .filter(|client| {
+            client
+                .registration_access_token_hash
+                .as_ref()
+                .is_some_and(|stored| {
+                    subtle::ConstantTimeEq::ct_eq(stored.as_slice(), presented.as_slice()).into()
+                })
+        })
+}
+
+/// Why a registration access token holder's update is refused as metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UpdateRefusal {
+    /// The body names another client than the one being updated.
+    #[error("the body must name the client being updated in client_id")]
+    OtherClient,
+    /// A secret sent back is not the issued one.
+    #[error("client_secret does not match the issued secret")]
+    SecretMismatch,
+}
+
+/// Which client an update request names besides the address it is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedClient<'a> {
+    /// A typed call: its one client ID is both the address and the client
+    /// it updates; there is no separate body.
+    Address,
+    /// An RFC 7592 §2.2 body: the `client_id` it carries, absent when the
+    /// body left it out. Absence is never filled in from the address.
+    Body(Option<&'a str>),
+}
+
+/// The update of `managed`, whose registration access token was already
+/// verified ([`managed_by`]), admitted as RFC 7592 §2.2 has it: a body names
+/// `managed` in `client_id`, and a client secret sent back is the issued
+/// one. Both are metadata refusals that change nothing; access was decided
+/// before them.
+pub fn admit_update(
+    managed: &OAuth2Client,
+    named: NamedClient<'_>,
+    sent_secret: Option<&secrecy::SecretString>,
+) -> Result<(), UpdateRefusal> {
+    if let NamedClient::Body(named) = named
+        && named != Some(managed.client_id.as_str())
+    {
+        return Err(UpdateRefusal::OtherClient);
+    }
+    if let Some(secret) = sent_secret
+        && !crate::oauth2::OAuth2Server::client_secret_matches(managed, secret)
+    {
+        return Err(UpdateRefusal::SecretMismatch);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

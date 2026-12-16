@@ -145,20 +145,16 @@ impl Metadata {
         }
     }
 
-    /// The update of `client_id` this metadata asks for (RFC 7592 §2.2): the
-    /// body must name that client in `client_id`.
+    /// The update this metadata asks for of the client at the address
+    /// `client_id` (RFC 7592 §2.2). Whether the body names that client is
+    /// the update's own decision once access is
+    /// (`sid_authn::registered_client::admit_update`), not this mapping's.
     pub fn into_update(
         self,
         client_id: String,
         issuer_handle: String,
-    ) -> Result<UpdateRegisteredClientRequest, Invalid> {
-        if self.client_id.as_deref() != Some(client_id.as_str()) {
-            return Err(Invalid::field(
-                "client_id",
-                "the body must name the client being updated in client_id",
-            ));
-        }
-        Ok(UpdateRegisteredClientRequest {
+    ) -> UpdateRegisteredClientRequest {
+        UpdateRegisteredClientRequest {
             client_id,
             client_name: self.client_name,
             redirect_uris: self.redirect_uris,
@@ -178,7 +174,7 @@ impl Metadata {
             post_logout_redirect_uris: self.post_logout_redirect_uris,
             dpop_bound_access_tokens: self.dpop_bound_access_tokens,
             id_token_signed_response_alg: self.id_token_signed_response_alg.into(),
-        })
+        }
     }
 }
 

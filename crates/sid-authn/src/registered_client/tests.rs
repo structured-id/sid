@@ -151,6 +151,76 @@ fn the_requested_id_token_algorithm_defaults_to_rs256_only_when_omitted() {
     );
 }
 
+/// A dynamically registered client and the raw registration access token
+/// it was issued with.
+fn registered() -> (OAuth2Client, &'static str) {
+    use sha2::Digest as _;
+    let token = "rat-of-the-client";
+    let mut client = client(ApplicationType::Web);
+    client.registration_iat = Some(sid_core::models::InitialAccessTokenId::generate());
+    client.registration_access_token_hash = Some(sha2::Sha256::digest(token).to_vec());
+    (client, token)
+}
+
+/// Only the token a client was registered with manages it: another token,
+/// an administrator-created client and no client are refused alike (RFC 7592
+/// §2.1). Bug prevented: each composition checking the token its own way.
+#[test]
+fn only_its_registration_access_token_manages_a_client() {
+    let (client, token) = registered();
+    assert!(managed_by(Some(client.clone()), token).is_some());
+    assert!(managed_by(Some(client.clone()), "another-token").is_none());
+    let mut created = client;
+    created.registration_iat = None;
+    assert!(managed_by(Some(created), token).is_none());
+    assert!(managed_by(None, token).is_none());
+}
+
+/// After access, the body must name the managed client and a secret sent
+/// back must be the issued one (RFC 7592 §2.2); naming it with no secret
+/// is admitted. Bug prevented: the order and the refusals differing by
+/// composition.
+#[test]
+fn an_update_names_its_client_and_sends_back_only_the_issued_secret() {
+    let (mut client, _) = registered();
+    let issued = "issued-secret";
+    client.client_secret_hash = Some(
+        crate::oauth2::OAuth2Server::hash_client_secret(issued)
+            .unwrap()
+            .into_bytes(),
+    );
+    let id = client.client_id.clone();
+    let body = |named| NamedClient::Body(named);
+    assert_eq!(admit_update(&client, body(Some(&id)), None), Ok(()));
+    assert_eq!(
+        admit_update(&client, body(Some(&id)), Some(&issued.to_owned().into())),
+        Ok(())
+    );
+    assert_eq!(
+        admit_update(&client, body(Some("another-client")), None),
+        Err(UpdateRefusal::OtherClient)
+    );
+    assert_eq!(
+        admit_update(&client, body(None), None),
+        Err(UpdateRefusal::OtherClient),
+        "a body leaving client_id out is not filled in from the address"
+    );
+    assert_eq!(
+        admit_update(&client, body(Some(&id)), Some(&"wrong".to_owned().into())),
+        Err(UpdateRefusal::SecretMismatch)
+    );
+    // A typed call names its client by its one ID; its secret still counts.
+    assert_eq!(admit_update(&client, NamedClient::Address, None), Ok(()));
+    assert_eq!(
+        admit_update(
+            &client,
+            NamedClient::Address,
+            Some(&"wrong".to_owned().into())
+        ),
+        Err(UpdateRefusal::SecretMismatch)
+    );
+}
+
 #[test]
 fn every_application_type_has_its_wire_form() {
     for (kind, expected) in [
