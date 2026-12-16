@@ -37,7 +37,8 @@ async fn change_reaches_only_own_active_password() {
     let storage: Arc<dyn StorageBackend> = backend.clone();
     let sign_in = sign_in(storage.clone());
     let operations = operations(&backend);
-    let passwords = Passwords::new(&sign_in, &operations);
+    let policy = crate::test_support::fixed_policy();
+    let passwords = Passwords::new(&sign_in, &operations, &policy);
     let alice = stored_profile(storage.as_ref(), "alice").await;
     let bob = stored_profile(storage.as_ref(), "bob").await;
 

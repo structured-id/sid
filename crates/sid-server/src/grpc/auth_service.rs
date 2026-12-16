@@ -909,7 +909,11 @@ impl AuthServiceImpl {
 
     /// Password replacement over this service's sign-ins and operations.
     fn passwords(&self) -> sid::password::Passwords<'_> {
-        sid::password::Passwords::new(&self.sign_ins, &self.password_ops)
+        sid::password::Passwords::new(
+            &self.sign_ins,
+            &self.password_ops,
+            self.oauth.login_policy(),
+        )
     }
 
     /// Resets of forgotten passwords, where this service mails their links.
@@ -1957,7 +1961,7 @@ impl AuthService for AuthServiceImpl {
         // or its token), never a client-sent profile_id.
         let caller = self.caller(&request).await?;
         self.passkeys
-            .registration_start(&self.sign_ins, &caller)
+            .registration_start(&self.sign_ins, self.oauth.login_policy(), &caller)
             .await
             .map(Response::new)
             .map_err(passkey_refusal)
@@ -2022,7 +2026,12 @@ impl AuthService for AuthServiceImpl {
         // or its token), never a client-sent profile_id.
         let caller = self.caller(&request).await?;
         self.passkeys
-            .registration_finish(&self.sign_ins, &caller, request.into_inner())
+            .registration_finish(
+                &self.sign_ins,
+                self.oauth.login_policy(),
+                &caller,
+                request.into_inner(),
+            )
             .await
             .map(Response::new)
             .map_err(passkey_refusal)
@@ -2611,7 +2620,13 @@ impl AuthService for AuthServiceImpl {
         let (context, refused) = deferred_context(&request);
         deferred_second_factor(
             self.second_factors
-                .generate_recovery_codes(&self.sign_ins, &caller, context, request.get_ref())
+                .generate_recovery_codes(
+                    &self.sign_ins,
+                    self.oauth.login_policy(),
+                    &caller,
+                    context,
+                    request.get_ref(),
+                )
                 .await,
             refused,
         )

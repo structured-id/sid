@@ -787,6 +787,7 @@ impl SecondFactors {
     pub async fn generate_recovery_codes(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
         operation: Option<OperationContext>,
         request: &GenerateRecoveryCodesRequest,
@@ -797,7 +798,9 @@ impl SecondFactors {
             storage.as_ref(),
             caller,
             CredentialType::Recovery,
-            sign_in.policy().auth.passkey_satisfies_mfa,
+            crate::sign_in::organization_requirements(login_policy)
+                .await?
+                .passkey_satisfies_mfa,
         )
         .await?;
         let operation = operation.ok_or(SecondFactorError::ContextRequired)?;

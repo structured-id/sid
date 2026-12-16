@@ -1175,11 +1175,19 @@ impl Identity {
                 // otherwise a weaker session revokes the strong factor, then
                 // adds its own.
                 if caller.profile_id == credential.profile_id {
+                    // Whether a passkey is a second factor, by the policy in
+                    // force, as every sign-in judges it.
+                    let passkey_satisfies_mfa = self
+                        .login_policy
+                        .requirements(None)
+                        .await
+                        .map_err(IdentityError::from)?
+                        .passkey_satisfies_mfa;
                     sid_authn::credential_enrollment::authorize(
                         self.storage.as_ref(),
                         caller,
                         credential.credential_type,
-                        self.policy.auth.passkey_satisfies_mfa,
+                        passkey_satisfies_mfa,
                     )
                     .await
                     .map_err(IdentityError::from)?;

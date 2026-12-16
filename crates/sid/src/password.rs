@@ -174,25 +174,35 @@ struct ReadyChange {
 pub struct Passwords<'a> {
     sign_in: &'a SignIn,
     operations: &'a PasswordOperations,
+    /// The login policy in force, which says whether a passkey counts as a
+    /// second factor of the account.
+    login_policy: &'a dyn LoginPolicySource,
 }
 
 impl<'a> Passwords<'a> {
-    pub fn new(sign_in: &'a SignIn, operations: &'a PasswordOperations) -> Self {
+    pub fn new(
+        sign_in: &'a SignIn,
+        operations: &'a PasswordOperations,
+        login_policy: &'a dyn LoginPolicySource,
+    ) -> Self {
         Self {
             sign_in,
             operations,
+            login_policy,
         }
     }
 
     /// Refuse unless `caller` may change its own password now; answer
     /// whether the change must prove the current password.
     async fn change_authority(&self, caller: &Caller) -> Result<bool, PasswordError> {
-        let policy = self.sign_in.policy();
+        let passkey_satisfies_mfa = crate::sign_in::organization_requirements(self.login_policy)
+            .await?
+            .passkey_satisfies_mfa;
         Ok(sid_authn::credential_enrollment::password_change_authority(
             self.sign_in.storage().as_ref(),
             caller,
-            policy.auth.passkey_satisfies_mfa,
-            policy.password.change_current_password,
+            passkey_satisfies_mfa,
+            self.sign_in.policy().password.change_current_password,
         )
         .await?)
     }
@@ -629,7 +639,7 @@ impl<'a> PasswordResets<'a> {
         resets: Option<&'a PasswordResetService>,
     ) -> Self {
         Self {
-            passwords: Passwords::new(sign_in, operations),
+            passwords: Passwords::new(sign_in, operations, login_policy),
             login_policy,
             resets,
         }

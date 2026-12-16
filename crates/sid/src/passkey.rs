@@ -266,17 +266,23 @@ impl Passkeys {
     }
 
     /// Refuse unless `caller`'s own interactive session may bind a passkey
-    /// now, against the stored session and the account's credentials.
+    /// now, against the stored session and the account's credentials, with
+    /// a passkey counted as a second factor as the policy `login_policy`
+    /// states it.
     async fn binding_authority(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
     ) -> Result<(), PasskeyError> {
+        let passkey_satisfies_mfa = crate::sign_in::organization_requirements(login_policy)
+            .await?
+            .passkey_satisfies_mfa;
         Ok(sid_authn::credential_enrollment::authorize(
             sign_in.storage().as_ref(),
             caller,
             CredentialType::WebAuthn,
-            sign_in.policy().auth.passkey_satisfies_mfa,
+            passkey_satisfies_mfa,
         )
         .await?)
     }
@@ -286,9 +292,11 @@ impl Passkeys {
     pub async fn registration_start(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
-        self.binding_authority(sign_in, caller).await?;
+        self.binding_authority(sign_in, login_policy, caller)
+            .await?;
         let result = self
             .creation_options(sign_in, caller.profile_id, MutationPurpose::Change)
             .await?;
@@ -555,6 +563,7 @@ impl Passkeys {
     pub async fn registration_finish(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<WebAuthnRegistrationFinishResponse, PasskeyError> {
@@ -572,7 +581,8 @@ impl Passkeys {
         if started_by != profile_id {
             return Err(expired());
         }
-        self.binding_authority(sign_in, caller).await?;
+        self.binding_authority(sign_in, login_policy, caller)
+            .await?;
         let stored = self
             .bind(
                 sign_in,
