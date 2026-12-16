@@ -151,6 +151,19 @@ pub fn invalid_request(description: &str) -> Response<HttpBody> {
     error_json(400, "invalid_request", description)
 }
 
+/// Whether the request authenticates its client with HTTP Basic (RFC 7617),
+/// whatever its credentials: such a client is challenged when refused
+/// (RFC 6749 §5.2). An endpoint answers a form missing a required parameter
+/// `invalid_request` before it authenticates the client, so one request
+/// gets one answer at every issuer.
+pub fn uses_basic(metadata: &tonic::metadata::MetadataMap) -> bool {
+    metadata
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+}
+
 /// The RFC answer to a refusal of the typed endpoint. Its `error` is the
 /// code in ErrorInfo `oauthError` (RFC 6749 §5.2, RFC 8628 §3.5), status
 /// 400, except `invalid_client` for a client that used HTTP Basic: 401 with
