@@ -338,6 +338,48 @@ async fn a_finish_registering_nothing_skips_no_factor_an_anomaly_asks() {
     assert_eq!(passkeys(&svc, profile).await, 0);
 }
 
+/// Whether a pending sign-in may enroll the account's first TOTP is judged
+/// by the policy in force, not the installation's built-in setting: under a
+/// policy where a passkey is no second factor, an account holding only a
+/// passkey has no factor that answers the owed one, and its password
+/// sign-in enrolls the TOTP. Bug prevented: the built-in "a passkey
+/// satisfies MFA" counting the passkey as the account's protection, so the
+/// enrollment the policy owed was refused and the sign-in could not finish.
+#[tokio::test]
+async fn first_enrollment_follows_the_passkey_rule_in_force() {
+    let (svc, _policy, profile) = services(
+        LoginRequirements {
+            passkey_satisfies_mfa: false,
+            ..requiring(&["otp"], false)
+        },
+        None,
+    )
+    .await;
+    svc.storage
+        .create_credential(
+            &Credential::new(
+                profile,
+                CredentialType::WebAuthn,
+                CredentialData::new(b"the account's passkey".to_vec()),
+                Some("Passkey".into()),
+            ),
+            AuditEntry::system("test", "passkey").into(),
+        )
+        .await
+        .unwrap();
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    assert_eq!(
+        first.into_inner().enrollable_factors,
+        [StepUpMethod::Totp as i32]
+    );
+
+    svc.auth
+        .start_totp_enrollment(pending_step(&pending_token, StartTotpEnrollmentRequest {}))
+        .await
+        .expect("the owed factor's first enrollment starts");
+}
+
 /// A passkey registered for the account in another context after this
 /// sign-in began is not this sign-in's registration: a Finish that
 /// registers nothing completes nothing, under a policy a password meets that

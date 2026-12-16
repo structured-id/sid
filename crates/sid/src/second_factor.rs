@@ -437,14 +437,20 @@ impl SecondFactors {
             .await?)
     }
 
-    /// Refuse unless `enroller` may bind a new TOTP authenticator now.
+    /// Refuse unless `enroller` may bind a new TOTP authenticator now, by
+    /// whether a passkey counts as a second factor under the policy
+    /// `login_policy` states, as the sign-in that offered the enrollment
+    /// judged it.
     async fn totp_authority(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         enroller: &Enroller,
     ) -> Result<(), SecondFactorError> {
         let storage = sign_in.storage().as_ref();
-        let passkey_satisfies_mfa = sign_in.policy().auth.passkey_satisfies_mfa;
+        let passkey_satisfies_mfa = crate::sign_in::organization_requirements(login_policy)
+            .await?
+            .passkey_satisfies_mfa;
         match enroller {
             Enroller::Session(caller) => Ok(sid_authn::credential_enrollment::authorize(
                 storage,
@@ -596,10 +602,11 @@ impl SecondFactors {
     pub async fn totp_enrollment_start(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         enroller: &Enroller,
     ) -> Result<TotpEnrollmentChallenge, SecondFactorError> {
         let profile_id = enroller.profile_id();
-        self.totp_authority(sign_in, enroller).await?;
+        self.totp_authority(sign_in, login_policy, enroller).await?;
         let storage = sign_in.storage();
         // The account name of the otpauth URI: email, else username.
         let profile = storage
@@ -624,6 +631,7 @@ impl SecondFactors {
     pub async fn totp_enrollment_finish(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         enroller: &Enroller,
         code: &str,
     ) -> Result<FinishTotpEnrollmentResponse, SecondFactorError> {
@@ -632,7 +640,7 @@ impl SecondFactors {
         // The account may have changed since the start. Checked before the
         // single-use enrollment is taken, so a refused caller leaves it for
         // the authorized one.
-        self.totp_authority(sign_in, enroller).await?;
+        self.totp_authority(sign_in, login_policy, enroller).await?;
         let secret = self.ceremonies.take_totp_enrollment(profile_id).await?;
         let enrolled = self
             .ceremonies

@@ -2516,7 +2516,7 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<TotpEnrollmentChallenge>, Status> {
         let enroller = self.enroller(&request).await?;
         self.second_factors
-            .totp_enrollment_start(&self.sign_ins, &enroller)
+            .totp_enrollment_start(&self.sign_ins, self.oauth.login_policy(), &enroller)
             .await
             .map(Response::new)
             .map_err(second_factor_refusal)
@@ -2528,7 +2528,12 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<FinishTotpEnrollmentResponse>, Status> {
         let enroller = self.enroller(&request).await?;
         self.second_factors
-            .totp_enrollment_finish(&self.sign_ins, &enroller, &request.into_inner().code)
+            .totp_enrollment_finish(
+                &self.sign_ins,
+                self.oauth.login_policy(),
+                &enroller,
+                &request.into_inner().code,
+            )
             .await
             .map(Response::new)
             .map_err(second_factor_refusal)

@@ -1215,6 +1215,19 @@ impl SignIn {
 
     /// Whether the pending sign-in `pending` may register the passkey it
     /// owes now, under the requirements `login_policy` states.
+    /// Keep what `pending`'s first factor established, as a first factor
+    /// keeps it before the context is delivered: for a test that stores a
+    /// pending context itself.
+    #[cfg(test)]
+    pub(crate) async fn keep_first_factor(&self, pending: &Session) {
+        assert!(
+            self.first_factor_proofs
+                .keep(pending, None, false)
+                .await
+                .unwrap()
+        );
+    }
+
     pub async fn may_register_passkey(
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
