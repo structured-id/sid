@@ -98,6 +98,8 @@ struct Host {
     captcha: SidPowProvider,
     /// The rule and reaction of each security event.
     events: std::sync::Mutex<Vec<(String, String)>>,
+    /// The sign-ins recorded as evidence (their address's reputation).
+    recorded: std::sync::atomic::AtomicUsize,
 }
 
 impl Host {
@@ -120,6 +122,7 @@ impl Host {
             ),
             captcha: SidPowProvider::new([0; 32], 1, 60),
             events: Default::default(),
+            recorded: Default::default(),
         };
         (host, cache)
     }
@@ -171,7 +174,53 @@ impl SignInSecurityHost for Host {
             .push((rule.to_owned(), reaction.to_owned()));
     }
     async fn record_ip_reputation(&self, _: &str) -> sid_core::Result<()> {
+        self.recorded
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// [`Host`] as [`first_factor`] takes it: refusing with the rules' own
+/// refusal.
+struct Rules<'a>(&'a Host);
+
+#[async_trait]
+impl SignInSecurityHost for Rules<'_> {
+    type Owner = ProfileId;
+    type Error = SignInRefusal;
+
+    fn history(&self) -> &dyn SignInHistoryStore<Owner = ProfileId> {
+        self.0.history()
+    }
+    fn anomaly(&self) -> &AnomalyDetector {
+        self.0.anomaly()
+    }
+    fn ip_intelligence(&self) -> &IpIntelligenceAggregator {
+        self.0.ip_intelligence()
+    }
+    fn geoip(&self) -> &GeoIpChain {
+        self.0.geoip()
+    }
+    fn captcha_gate(&self) -> &CaptchaGate {
+        self.0.captcha_gate()
+    }
+    fn captcha_provider(&self) -> &dyn CaptchaProvider {
+        self.0.captcha_provider()
+    }
+    async fn security_event(
+        &self,
+        account: &str,
+        rule: &str,
+        reaction: &str,
+        reason: &str,
+        ip: Option<IpAddr>,
+    ) {
+        self.0
+            .security_event(account, rule, reaction, reason, ip)
+            .await;
+    }
+    async fn record_ip_reputation(&self, ip: &str) -> sid_core::Result<()> {
+        self.0.record_ip_reputation(ip).await
     }
 }
 
@@ -547,4 +596,189 @@ fn test_compute_device_id_valid_uuid() {
     let id = super::device_id("test-agent");
     // Should be a valid UUID v4 format
     assert_eq!(id.get_version(), Some(uuid::Version::Random));
+}
+
+// ── Recording, CAPTCHA and the decision after a fence ──────────
+
+/// Requirements that ask a sign-in from a new device and address for a
+/// CAPTCHA and owe every password sign-in a second factor.
+async fn captcha_then_factor() -> LoginRequirements {
+    let mut requirements = FixedLoginPolicy::of(&SecurityPolicy::ce_default())
+        .requirements(None)
+        .await
+        .unwrap();
+    requirements.new_device = RuleReaction::RequireCaptcha;
+    requirements.mfa = sid_core::models::MfaEnforcement::Required;
+    requirements
+}
+
+/// A pass earned for `owner`'s sign-in from [`CLIENT`].
+async fn pass_for(host: &Host, owner: ProfileId) -> String {
+    let challenge = host.captcha.create_challenge();
+    let subject = CaptchaSubject {
+        account: owner.to_string(),
+        client_ip: CLIENT.parse().ok(),
+    };
+    host.gate
+        .asked(&challenge.challenge_id, &subject)
+        .await
+        .unwrap();
+    host.gate
+        .solved(&challenge.challenge_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+// What is tested: the rules record nothing; a sign-in becomes evidence once
+// its full session commits, through `record_signed_in`, once.
+// Bug prevented: an admitted sign-in recorded before its commit, so one the
+// commit then refused (a changed credential) still left a successful
+// sign-in's trace, and one owing a factor was recorded twice.
+#[tokio::test]
+async fn the_rules_record_nothing_and_a_committed_sign_in_once() {
+    let (host, _) = Host::new(Vec::new());
+    let owner = ProfileId::generate();
+    let admitted = judged(
+        &host,
+        owner,
+        AttemptAuthentication::Accepted(&accepted(AuthLevel::Standard, &["pwd", "otp"])),
+    )
+    .await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+    let refused = judged(
+        &host,
+        owner,
+        AttemptAuthentication::Local {
+            method: "opaque",
+            assurance: AuthLevel::Basic,
+            amr: &["pwd".to_owned()],
+        },
+    )
+    .await;
+    assert!(refused.is_err(), "a new device owes a step-up");
+    assert_eq!(host.recorded.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    record_signed_in(&host, &owner, CLIENT.parse().ok()).await;
+    assert_eq!(host.recorded.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// What is tested: a CAPTCHA the attempt passed stays passed when the rules
+// then owe a second factor, so the same sign-in decided again after a policy
+// change is not asked a CAPTCHA its spent pass can no longer answer; one
+// first asked is still asked.
+// Bug prevented: the owed factor's outcome carrying an empty admission,
+// losing the passed CAPTCHA across the policy change.
+#[cfg(feature = "keyed")]
+#[tokio::test]
+async fn a_passed_captcha_stays_passed_when_a_factor_is_owed() {
+    let (host, _) = Host::new(Vec::new());
+    let store = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let owner = ProfileId::generate();
+    let requirements = captcha_then_factor().await;
+    let amr = vec!["pwd".to_owned()];
+    let pass = pass_for(&host, owner).await;
+    let attempt = |captcha_pass| SignInAttempt {
+        client_ip: CLIENT.parse().ok(),
+        authentication: AttemptAuthentication::Local {
+            method: "opaque",
+            assurance: AuthLevel::Basic,
+            amr: &amr,
+        },
+        captcha_pass,
+        user_agent: Some("a new browser"),
+    };
+    let rules = Rules(&host);
+    let decide = |captcha_pass, judged| {
+        first_factor(
+            &rules,
+            &store,
+            &owner,
+            attempt(captcha_pass),
+            &requirements,
+            false,
+            judged,
+        )
+    };
+
+    let (owed, admission) = decide(Some(pass.as_str()), Judged::Fresh)
+        .await
+        .expect("the CAPTCHA passed, a factor owed");
+    assert!(matches!(owed, FirstFactor::AwaitsSecondFactor { .. }));
+    assert!(admission.captcha_answered, "the passed CAPTCHA is kept");
+
+    // Decided again after a policy change: the pass is spent by now.
+    let (again, _) = decide(Some(pass.as_str()), Judged::Again(admission))
+        .await
+        .expect("the passed CAPTCHA still answers it");
+    assert!(matches!(again, FirstFactor::AwaitsSecondFactor { .. }));
+
+    // A sign-in that never passed one is still asked it.
+    let asked = decide(None, Judged::Fresh).await;
+    assert!(
+        matches!(
+            asked,
+            Err(FirstFactorRefusal::Rules(SignInRefusal::CaptchaRequired(_)))
+        ),
+        "{asked:?}"
+    );
+}
+
+// What is tested: after a fenced commit the shared decision reads the policy
+// once: a changed policy decides the sign-in once more, judged again with
+// what admitted it; an unchanged one, or a second fence, refuses it.
+// Bug prevented: each host deciding by itself whether and how often to
+// decide again.
+#[cfg(feature = "keyed")]
+#[tokio::test]
+async fn a_fenced_commit_is_decided_once_more_only_under_a_changed_policy() {
+    let base = FixedLoginPolicy::of(&SecurityPolicy::ce_default())
+        .requirements(None)
+        .await
+        .unwrap();
+    let requirements = |epoch| {
+        let mut requirements = base.clone();
+        requirements.fence = Some(sid_core::models::ActorFence::LoginPolicy { epoch });
+        requirements
+    };
+    let passed = Admission {
+        captcha_answered: true,
+    };
+    for (now, fences, expected) in [
+        (2, 1, Ok("committed")),
+        (1, 1, Err("fenced")),
+        (2, 2, Err("fenced")),
+    ] {
+        let mut judgements = Vec::new();
+        let outcome = decide_and_commit(
+            requirements(1),
+            |requirements: LoginRequirements, judged| {
+                judgements.push((requirements.fence, judged));
+                let committed = if judgements.len() <= fences {
+                    Committed::Fenced
+                } else {
+                    Committed::Done("committed")
+                };
+                async move { Ok::<_, &str>((committed, passed)) }
+            },
+            || async { Ok(requirements(now)) },
+            || "fenced",
+        )
+        .await;
+        assert_eq!(outcome, expected, "policy now {now}, fences {fences}");
+        let again: Vec<_> = judgements.iter().skip(1).collect();
+        match now {
+            1 => assert!(
+                again.is_empty(),
+                "an unchanged policy decides nothing again"
+            ),
+            _ => assert_eq!(
+                again,
+                [&(requirements(now).fence, Judged::Again(passed))],
+                "decided once more, judged again with what admitted it"
+            ),
+        }
+    }
 }

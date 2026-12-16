@@ -12,7 +12,7 @@ use sid_authn::dpop::DPopValidator;
 use sid_authn::login_policy::{LoginDecision, LoginPolicySource};
 use sid_authn::native_session::{NativePolicy, RefreshRequest};
 use sid_authn::sign_in_delivery::{CeremonyClient, RetainedDelivery, SignedIn};
-use sid_authn::sign_in_security::{AttemptAuthentication, SignInRefusal, device_id};
+use sid_authn::sign_in_security::{AttemptAuthentication, Committed, SignInRefusal, device_id};
 use sid_core::models::session::SessionAuthentication;
 use sid_core::models::{
     ActorFence, OperationKey, PrincipalAssignmentFence, Profile, ProfileId, Session, SignInProof,
@@ -23,7 +23,7 @@ use sid_proto::sid::v1::authn::StepUpMethod;
 use sid_core::models::CredentialFence;
 
 use super::{
-    ADMITTED_METHOD, ADMITTED_NAMESPACE, AttemptContext, FirstFactorSignedIn, Judged, LoginMethod,
+    ADMITTED_METHOD, ADMITTED_NAMESPACE, AttemptContext, FirstFactorSignedIn, LoginMethod,
     RetainedSignIn, SignIn, SignInError, admitted_inputs, internal, organization_requirements,
     requirements_for,
 };
@@ -103,43 +103,41 @@ impl SignIn {
             method.auth_level(self.policy.auth.passkey_satisfies_mfa),
             amr.as_slice(),
         );
-        let mut requirements = organization_requirements(login_policy).await?;
-        let decided = requirements.fence;
-        let mut judged = Judged::Fresh;
-        loop {
-            let (admission, admitted) = self
-                .judge_first_factor(
-                    profile.id,
-                    completer.client_ip,
-                    factor,
-                    completer.context,
-                    &requirements,
-                    judged,
-                )
-                .await?;
-            match self
-                .complete_first_factor(
-                    profile,
-                    method,
-                    completer.context.user_agent.map(device_id),
-                    completer.client_ip,
-                    completer.client,
-                    native_key,
-                    proved_by,
-                    admission,
-                )
-                .await
-            {
-                Err(SignInError::Fenced) if judged == Judged::Fresh => {}
-                done => return done,
-            }
-            let current = organization_requirements(login_policy).await?;
-            if current.fence == decided {
-                return Err(SignInError::Fenced);
-            }
-            requirements = current;
-            judged = Judged::Again(admitted);
-        }
+        sid_authn::sign_in_security::decide_and_commit(
+            organization_requirements(login_policy).await?,
+            move |requirements, judged| async move {
+                let (admission, admitted) = self
+                    .judge_first_factor(
+                        profile.id,
+                        completer.client_ip,
+                        factor,
+                        completer.context,
+                        &requirements,
+                        judged,
+                    )
+                    .await?;
+                let committed = match self
+                    .complete_first_factor(
+                        profile,
+                        method,
+                        completer.context.user_agent.map(device_id),
+                        completer.client_ip,
+                        completer.client,
+                        native_key,
+                        proved_by,
+                        admission,
+                    )
+                    .await
+                {
+                    Err(SignInError::Fenced) => Committed::Fenced,
+                    done => Committed::Done(done?),
+                };
+                Ok((committed, admitted))
+            },
+            || organization_requirements(login_policy),
+            || SignInError::Fenced,
+        )
+        .await
     }
 
     /// Finish the password sign-in `login` with the client's credential

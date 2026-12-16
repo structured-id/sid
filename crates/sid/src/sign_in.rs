@@ -578,11 +578,11 @@ impl SignIn {
         })
     }
 
-    /// Record `profile_id`'s sign-in completed from `client_ip`, the address
-    /// the rules judged at its first factor, as evidence for later sign-ins.
+    /// Record `profile_id`'s sign-in from `client_ip`, the address the rules
+    /// judged at its first factor, as evidence for later sign-ins once its
+    /// full session committed.
     pub async fn record_completed(&self, profile_id: ProfileId, client_ip: Option<IpAddr>) {
-        sid_authn::sign_in_security::record_completed_sign_in(&Rules(self), &profile_id, client_ip)
-            .await;
+        sid_authn::sign_in_security::record_signed_in(&Rules(self), &profile_id, client_ip).await;
     }
 
     /// Refuse a sign-in attempt while `identity` is locked out. Checked before
@@ -1053,11 +1053,21 @@ impl SignIn {
         retained: Option<RetainedSignIn<'_>>,
     ) -> Result<SignedIn, SignInError> {
         let limit = self.policy.session.max_concurrent_sessions;
-        self.deliver(
-            profile, session, client, native_key, proved_by, policy, limit, None, retained,
-        )
-        .await
-        .map(|(signed_in, _)| signed_in)
+        let (owner, client_ip) = (session.profile_id, session.ip_address);
+        // A provisional session only continues a sign-in: it is no completed
+        // one and becomes no evidence.
+        let full = !session.is_provisional;
+        let (signed_in, _) = self
+            .deliver(
+                profile, session, client, native_key, proved_by, policy, limit, None, retained,
+            )
+            .await?;
+        // The full session committed: only now is the sign-in evidence for
+        // later ones (a refused or fenced commit records nothing).
+        if full {
+            self.record_completed(owner, client_ip).await;
+        }
+        Ok(signed_in)
     }
 
     /// Sign `profile` in as [`Self::sign_in`] does with `session`, the
