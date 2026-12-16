@@ -52,9 +52,10 @@ use crate::wire::{FieldError, wire_id};
 mod mappings;
 mod view;
 
+use sid_authn::registered_client::client_view as client_to_proto;
 use view::{
-    access_to_proto, application_to_proto, client_to_proto, iat_to_proto, project_to_proto,
-    resource_to_proto, role_to_proto,
+    access_to_proto, application_to_proto, iat_to_proto, project_to_proto, resource_to_proto,
+    role_to_proto,
 };
 
 /// Which check a refused registration or self-service update failed: the

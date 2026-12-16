@@ -9,6 +9,63 @@ fn body(content_type: &str, data: &str) -> HttpBody {
     }
 }
 
+/// A POSTed authorization form gives the request its GET form gives, field
+/// for field: `acr_values`, `request_uri` and the sign-in entry included,
+/// every `resource` value in order, and a `sign_in` this issuer does not
+/// know as no choice. Bug prevented: one issuer dropping parameters its GET
+/// form carries, so the same request behaves differently by method.
+#[test]
+fn a_posted_authorization_form_is_the_get_request() {
+    let mut form = Form::parse(Some(&body(
+        "application/x-www-form-urlencoded",
+        "response_type=code&client_id=app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb\
+         &scope=openid&state=s&code_challenge=c&code_challenge_method=S256&nonce=n\
+         &acr_values=urn%3Asid%3Aacr%3Astandard&resource=https%3A%2F%2Fa.example\
+         &resource=https%3A%2F%2Fb.example&prompt=login&max_age=60\
+         &request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aref&sign_in=SIGN_IN_ENTRY_AUTHORITY",
+    )))
+    .unwrap();
+    let request = authorize_request(&mut form, "h".into()).unwrap();
+    assert_eq!(
+        request,
+        sid_proto::sid::v1::OAuth2AuthorizeRequest {
+            client_id: "app".into(),
+            redirect_uri: "https://app.example.com/cb".into(),
+            response_type: "code".into(),
+            scope: Some("openid".into()),
+            state: Some("s".into()),
+            code_challenge: Some("c".into()),
+            code_challenge_method: Some("S256".into()),
+            nonce: Some("n".into()),
+            acr_values: Some("urn:sid:acr:standard".into()),
+            issuer_handle: "h".into(),
+            resource: vec!["https://a.example".into(), "https://b.example".into()],
+            prompt: Some("login".into()),
+            max_age: Some(60),
+            request_uri: Some("urn:ietf:params:oauth:request_uri:ref".into()),
+            sign_in: Some(sid_proto::sid::v1::SignInEntry::Authority as i32),
+        }
+    );
+    let mut unknown = Form::parse(Some(&body(
+        "application/x-www-form-urlencoded",
+        "client_id=app&sign_in=SOMEWHERE",
+    )))
+    .unwrap();
+    assert_eq!(
+        authorize_request(&mut unknown, "h".into()).unwrap().sign_in,
+        None
+    );
+    let mut malformed = Form::parse(Some(&body(
+        "application/x-www-form-urlencoded",
+        "client_id=app&max_age=ten",
+    )))
+    .unwrap();
+    assert_eq!(
+        authorize_request(&mut malformed, "h".into()),
+        Err(MalformedMaxAge)
+    );
+}
+
 fn status_code(response: &Response<HttpBody>) -> &str {
     response
         .metadata()

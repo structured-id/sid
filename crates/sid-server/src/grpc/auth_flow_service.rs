@@ -6,9 +6,8 @@
 
 use std::sync::Arc;
 
-use sid::oauth::consent::{
-    ConsentReview, FlowView, Submission, SubmittedDecision, claim_request_to_wire, level_to_wire,
-};
+use sid::oauth::consent::{ConsentReview, FlowView, Submission, SubmittedDecision};
+use sid_authn::registered_client::{claim_request_to_wire, level_to_wire};
 use sid_core::models::consent::allowed_sharing;
 use sid_core::models::{
     AuthorizationOperationId, AuthorizationStatus, ClaimSharing as Sharing, ClaimType,

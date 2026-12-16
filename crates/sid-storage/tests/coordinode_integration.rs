@@ -449,6 +449,7 @@ capability!(client_registry:
     client_found_by_id,
     resource_found_by_id_and_indicator,
     retired_resource_still_found,
+    resource_updated_only_at_its_read_revision,
     resource_access_exact,
 );
 

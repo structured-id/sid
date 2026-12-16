@@ -76,6 +76,48 @@ impl Form {
     }
 }
 
+/// A `max_age` that is not a non-negative number of seconds (OIDC Core 1.0
+/// §3.1.2.1): nothing about the request's client is established yet, so it
+/// is shown, not redirected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalformedMaxAge;
+
+/// The authorization request a POST form carries (OIDC Core 1.0 §3.1.2.1):
+/// the same request, parameter for parameter, as the GET form of the same
+/// endpoint carries in its query, for the issuer `issuer_handle` names. A
+/// `sign_in` value this issuer does not know states no choice. Which of
+/// these the serving issuer admits stays its own decision.
+pub fn authorize_request(
+    form: &mut Form,
+    issuer_handle: String,
+) -> Result<sid_proto::sid::v1::OAuth2AuthorizeRequest, MalformedMaxAge> {
+    let max_age = form
+        .take("max_age")
+        .map(|value| value.parse::<u32>())
+        .transpose()
+        .map_err(|_| MalformedMaxAge)?;
+    Ok(sid_proto::sid::v1::OAuth2AuthorizeRequest {
+        client_id: form.take("client_id").unwrap_or_default(),
+        redirect_uri: form.take("redirect_uri").unwrap_or_default(),
+        response_type: form.take("response_type").unwrap_or_default(),
+        scope: form.take("scope"),
+        state: form.take("state"),
+        code_challenge: form.take("code_challenge"),
+        code_challenge_method: form.take("code_challenge_method"),
+        nonce: form.take("nonce"),
+        acr_values: form.take("acr_values"),
+        issuer_handle,
+        resource: form.take_all("resource"),
+        prompt: form.take("prompt"),
+        max_age,
+        request_uri: form.take("request_uri"),
+        sign_in: form
+            .take("sign_in")
+            .and_then(|value| sid_proto::sid::v1::SignInEntry::from_str_name(&value))
+            .map(|entry| entry as i32),
+    })
+}
+
 /// An answer with `status`, a JSON `body`, and the `cache-control: no-store`
 /// every OAuth answer carrying or refusing a credential needs (RFC 6749 §5.1,
 /// §5.2).

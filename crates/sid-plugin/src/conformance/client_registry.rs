@@ -274,6 +274,101 @@ pub async fn retired_resource_still_found<H: RegistryHarness>(h: &H) {
     assert_eq!(by_indicator.state, ResourceState::Retired);
 }
 
+/// A resource's scopes change only over the revision they were read at:
+/// a write at that revision applies once and moves the revision on, a
+/// stale one and one over a retired resource apply nothing, and of two
+/// writers racing from one read exactly one applies. Bug prevented: an
+/// older replica's reconciliation overwriting a newer one's actions, or a
+/// retired resource revived.
+pub async fn resource_updated_only_at_its_read_revision<H: RegistryHarness>(h: &H) {
+    use sid_core::models::{AuditEntry, MutationContext};
+    let ctx = || MutationContext::from(AuditEntry::system("conformance.resource", "update"));
+    let issuer = h.issuer().await;
+    let registered = resource(issuer);
+    h.register_resource(&registered).await;
+    let registry = h.registry();
+    let read = registry
+        .get_protected_resource(registered.id)
+        .await
+        .unwrap()
+        .expect("registered");
+
+    let mut first = read.clone();
+    first.scopes.push("orders.export".into());
+    let mut second = read.clone();
+    second.scopes.push("orders.audit".into());
+    let (a, b) = tokio::join!(
+        registry.update_protected_resource(&first, ctx()),
+        registry.update_protected_resource(&second, ctx()),
+    );
+    assert_eq!(
+        [a.unwrap(), b.unwrap()]
+            .iter()
+            .filter(|applied| **applied)
+            .count(),
+        1,
+        "one of two writers from one read applies"
+    );
+    let now = registry
+        .get_protected_resource(registered.id)
+        .await
+        .unwrap()
+        .expect("still found");
+    assert_eq!(now.revision, read.revision + 1);
+    assert!(now.scopes == first.scopes || now.scopes == second.scopes);
+
+    // Written at the revision read before the update: stale, nothing applies.
+    let mut stale = read.clone();
+    stale.scopes = vec!["orders.read".into()];
+    assert!(
+        !registry
+            .update_protected_resource(&stale, ctx())
+            .await
+            .unwrap()
+    );
+    let mut current = now.clone();
+    current.scopes.push("orders.refund".into());
+    assert!(
+        registry
+            .update_protected_resource(&current, ctx())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        registry
+            .get_protected_resource(registered.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .scopes,
+        current.scopes
+    );
+
+    h.retire_resource(registered.id).await;
+    let retired = registry
+        .get_protected_resource(registered.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut revived = retired.clone();
+    revived.state = ResourceState::Active;
+    assert!(
+        !registry
+            .update_protected_resource(&revived, ctx())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        registry
+            .get_protected_resource(registered.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ResourceState::Retired
+    );
+}
+
 /// Access is exact to its client and resource: read back with its scopes,
 /// and absent for another client or another resource.
 pub async fn resource_access_exact<H: RegistryHarness>(h: &H) {

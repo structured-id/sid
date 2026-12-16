@@ -1,7 +1,8 @@
 use super::*;
 use jiff::Timestamp;
 use sid_core::models::{
-    ApplicationId, InitialAccessTokenId, IssuerId, ProjectId, ResourceId, ResourceIndicator,
+    ApplicationId, ApplicationType, InitialAccessTokenId, IssuerId, OAuth2Client, ProjectId,
+    ResourceId, ResourceIndicator, SubjectType, TokenEndpointAuthMethod,
 };
 
 const ISSUER: &str = "https://sid.example.com/i/0123456789abcdef0123456789abcdef";
@@ -55,94 +56,6 @@ fn client(kind: ApplicationType) -> OAuth2Client {
     }
 }
 
-/// The client role carries its application, issuer, default resource and
-/// revision: what a relying party configures and an administrator manages.
-#[test]
-fn test_client_to_proto() {
-    let c = client(ApplicationType::Web);
-    let proto = client_to_proto(&c, ISSUER);
-    assert_eq!(proto.client_id, "sid_test123");
-    assert_eq!(proto.application_id, Some(c.application_id.into()));
-    assert_eq!(proto.issuer, ISSUER);
-    assert_eq!(proto.name, "Test App");
-    assert_eq!(proto.r#type, i32::from(proto::ApplicationType::Web));
-    assert_eq!(
-        proto.default_resource_id,
-        c.default_resource.map(Into::into)
-    );
-    assert_eq!(proto.revision, 3);
-    assert!(proto.active);
-    assert!(!proto.dynamically_registered);
-    assert_eq!(
-        proto.post_logout_redirect_uris,
-        ["https://app.sid.example.com/signed-out"]
-    );
-    // The algorithm the client agreed, never unspecified.
-    assert_eq!(
-        proto.id_token_signed_response_alg,
-        i32::from(proto::IdTokenSigningAlgorithm::Eddsa)
-    );
-}
-
-/// The view shows the issuer's settings as stored and the boolean in effect:
-/// true when the issuer requires a proof or the client registered it, without
-/// telling which, and never an unspecified mode.
-#[test]
-fn test_client_dpop_view() {
-    use sid_core::models::DpopPolicy;
-    let shown = |dpop: DpopPolicy| {
-        let mut c = client(ApplicationType::Web);
-        c.dpop = dpop;
-        let proto = client_to_proto(&c, ISSUER);
-        let settings = proto.dpop.expect("the settings are always shown");
-        (
-            settings.mode,
-            settings.proof_max_age_seconds,
-            proto.dpop_bound_access_tokens,
-        )
-    };
-    assert_eq!(
-        shown(DpopPolicy::default()),
-        (i32::from(proto::DpopMode::Accepted), None, false)
-    );
-    assert_eq!(
-        shown(DpopPolicy {
-            mode: DpopMode::Required,
-            proof_max_age: Some(20.try_into().unwrap()),
-            client_bound: false,
-        }),
-        (i32::from(proto::DpopMode::Required), Some(20), true)
-    );
-    // The client's own declaration shows only in the boolean: the issuer's
-    // mode stays what the issuer set.
-    assert_eq!(
-        shown(DpopPolicy {
-            client_bound: true,
-            ..DpopPolicy::default()
-        }),
-        (i32::from(proto::DpopMode::Accepted), None, true)
-    );
-    assert_eq!(
-        shown(DpopPolicy {
-            mode: DpopMode::Off,
-            ..DpopPolicy::default()
-        }),
-        (i32::from(proto::DpopMode::Off), None, false)
-    );
-}
-
-#[test]
-fn test_application_type_mapping() {
-    for (kind, expected) in [
-        (ApplicationType::Web, proto::ApplicationType::Web),
-        (ApplicationType::Native, proto::ApplicationType::Native),
-        (ApplicationType::Api, proto::ApplicationType::Api),
-        (ApplicationType::Spa, proto::ApplicationType::Spa),
-    ] {
-        assert_eq!(application_type_to_proto(kind), expected);
-    }
-}
-
 /// A resource shows its indicator (the audience), issuer and state; a retired
 /// one has no application.
 #[test]
@@ -190,7 +103,11 @@ fn test_application_to_proto_carries_its_roles() {
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };
-    let proto = application_to_proto(&app, Some(client_to_proto(&c, ISSUER)), None);
+    let proto = application_to_proto(
+        &app,
+        Some(sid_authn::registered_client::client_view(&c, ISSUER)),
+        None,
+    );
     assert_eq!(proto.id, Some(app.id.into()));
     assert_eq!(proto.name, "Orders");
     assert_eq!(proto.client.unwrap().client_id, c.client_id);

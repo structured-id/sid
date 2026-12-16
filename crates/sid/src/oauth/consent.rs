@@ -113,35 +113,6 @@ pub struct Submission {
     pub decision: SubmittedDecision,
 }
 
-/// The wire form of a claim's request level.
-pub fn level_to_wire(level: ClaimLevel) -> common::ClaimRequestLevel {
-    match level {
-        ClaimLevel::Required => common::ClaimRequestLevel::Required,
-        ClaimLevel::Demanded => common::ClaimRequestLevel::Demanded,
-        ClaimLevel::Optional => common::ClaimRequestLevel::Optional,
-    }
-}
-
-/// The wire form of a client's claim request.
-pub fn claim_request_to_wire(request: &ClaimRequest) -> common::ClaimRequest {
-    common::ClaimRequest {
-        name: request.claim_name.clone(),
-        level: level_to_wire(request.level).into(),
-        subscription: match request.subscription {
-            ClaimSubscription::Required => common::ClaimSubscription::Required,
-            ClaimSubscription::Preferred => common::ClaimSubscription::Preferred,
-            ClaimSubscription::None => common::ClaimSubscription::None,
-        }
-        .into(),
-        r#type: match request.claim_type {
-            ClaimType::Data => common::ClaimType::Data,
-            ClaimType::Attestation => common::ClaimType::Attestation,
-        }
-        .into(),
-        justification: request.justification.clone(),
-    }
-}
-
 /// A client's claim requests as registered: each named once, with a known
 /// level, subscription and type, a demanded one with its justification.
 /// The refusal says which request and why.

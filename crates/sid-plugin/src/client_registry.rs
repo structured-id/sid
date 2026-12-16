@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 use sid_core::Result;
 use sid_core::models::{
-    Application, ApplicationId, IssuerId, OAuth2Client, ProtectedResource, ResourceAccess,
-    ResourceId, ResourceIndicator,
+    Application, ApplicationId, IssuerId, MutationContext, OAuth2Client, ProtectedResource,
+    ResourceAccess, ResourceId, ResourceIndicator,
 };
 
 #[async_trait]
@@ -37,4 +37,15 @@ pub trait ClientResourceRegistry: Send + Sync {
     /// belongs to, telling whether it is one of the installation's own
     /// integrations.
     async fn get_application(&self, id: ApplicationId) -> Result<Option<Application>>;
+
+    /// Store `resource`'s scopes and state over the stored resource while
+    /// that is still at `resource.revision` and not retired, moving the
+    /// revision on. Application, issuer, indicator and creation time never
+    /// change and a resource is retired only with its application. False
+    /// when it did not apply.
+    async fn update_protected_resource(
+        &self,
+        resource: &ProtectedResource,
+        ctx: MutationContext,
+    ) -> Result<bool>;
 }

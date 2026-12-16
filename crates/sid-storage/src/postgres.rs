@@ -2127,6 +2127,14 @@ impl ClientResourceRegistry for PostgresBackend {
     ) -> SidResult<Option<sid_core::models::Application>> {
         self.get_application_impl(id).await
     }
+
+    async fn update_protected_resource(
+        &self,
+        resource: &sid_core::models::ProtectedResource,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.update_protected_resource_impl(resource, ctx).await
+    }
 }
 
 #[async_trait]
@@ -4678,14 +4686,6 @@ impl StorageBackend for PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.import_protected_resource_impl(resource, ctx).await
-    }
-
-    async fn update_protected_resource(
-        &self,
-        resource: &sid_core::models::ProtectedResource,
-        ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.update_protected_resource_impl(resource, ctx).await
     }
 
     // === RESOURCE ACCESS ===

@@ -527,6 +527,14 @@ impl ClientResourceRegistry for SqliteBackend {
     ) -> SidResult<Option<sid_core::models::Application>> {
         self.get_application_impl(id).await
     }
+
+    async fn update_protected_resource(
+        &self,
+        resource: &sid_core::models::ProtectedResource,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.update_protected_resource_impl(resource, ctx).await
+    }
 }
 
 // ─── IssuerStore impl — see oidc_issuer.rs ───
@@ -1918,14 +1926,6 @@ impl StorageBackend for SqliteBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.import_protected_resource_impl(resource, ctx).await
-    }
-
-    async fn update_protected_resource(
-        &self,
-        resource: &sid_core::models::ProtectedResource,
-        ctx: MutationContext,
-    ) -> SidResult<bool> {
-        self.update_protected_resource_impl(resource, ctx).await
     }
 
     async fn set_resource_access(
