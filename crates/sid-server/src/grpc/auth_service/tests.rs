@@ -427,21 +427,6 @@ fn test_verify_totp_function_reexported() {
     assert!(!sid_authn::verify_totp(&secret, "000000"));
 }
 
-/// An anomaly step-up asks for a second factor as STEP_UP_REQUIRED with an
-/// `amr` precondition; the rule that fired stays out of the response.
-#[test]
-fn step_up_after_anomaly_names_the_need_not_the_rule() {
-    use tonic_types::StatusExt;
-    let status: Status = super::refusal::step_up_after_anomaly("new_device_ip").into();
-    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    let details = status.get_error_details();
-    assert_eq!(details.error_info().unwrap().reason, "STEP_UP_REQUIRED");
-    let violations = &details.precondition_failure().unwrap().violations;
-    assert_eq!(violations[0].r#type, "amr");
-    assert_eq!(violations[0].subject, "mfa");
-    assert!(!status.message().contains("new_device_ip"));
-}
-
 /// Bug prevented: a sign-in that owes only a passkey registration was
 /// refused as a step-up naming nothing, so no client could tell what to do.
 /// The owed registration is named as an enrollment precondition.
@@ -493,20 +478,6 @@ fn a_step_up_names_every_unmet_requirement() {
             ("max_age".to_string(), "300".to_string()),
         ]
     );
-}
-
-/// A provider the proto has no kind for is an internal error, not a
-/// challenge the client could never solve.
-#[test]
-fn captcha_from_unknown_provider_is_internal() {
-    let challenge = sid_authn::captcha::CaptchaChallenge {
-        challenge_id: "c".into(),
-        provider: "unheard_of".into(),
-        site_key: None,
-        difficulty: None,
-    };
-    let err = super::refusal::captcha_required(&challenge).unwrap_err();
-    assert_eq!(err.reason(), ErrorReason::InternalError);
 }
 
 // ── GeoIP + Anomaly pipeline integration tests ────────

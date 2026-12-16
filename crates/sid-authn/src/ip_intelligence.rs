@@ -1197,6 +1197,50 @@ impl IpIntelligenceProvider for AllowlistProvider {
     }
 }
 
+// ── Provider selection ───────────────────────────────────────────
+
+/// The address intelligence providers a `SID_IPINTEL_PROVIDERS` value
+/// enables (comma-separated: tor, cloud, firehol, self_learned, allowlist):
+/// all of them when unset, none for an empty list or `none`. Air-gapped
+/// deployments name `self_learned,allowlist`.
+pub fn enabled_providers(setting: Option<&str>) -> Vec<String> {
+    setting
+        .unwrap_or("tor,cloud,firehol,self_learned,allowlist")
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "none")
+        .collect()
+}
+
+/// The public feeds among `enabled` over `cache`, every authority's alike:
+/// Tor exits, cloud ranges (Azure's from `azure_url`, since its list moves
+/// weekly) and FireHOL. An authority's own data (learned reputation, an
+/// allowlist) is its own provider, not a feed.
+pub fn public_feeds(
+    enabled: &[String],
+    azure_url: Option<String>,
+    cache: &Arc<dyn CacheBackend>,
+) -> Result<Vec<Arc<dyn IpIntelligenceProvider>>, sid_plugin::http::HttpClientError> {
+    let on = |name: &str| enabled.iter().any(|p| p == name);
+    let mut feeds: Vec<Arc<dyn IpIntelligenceProvider>> = Vec::new();
+    if on("tor") {
+        feeds.push(Arc::new(TorExitProvider::new(cache.clone())?));
+        info!("IP intelligence: Tor exit provider enabled");
+    }
+    if on("cloud") {
+        feeds.push(match azure_url {
+            Some(azure_url) => Arc::new(CloudRangeProvider::with_azure(cache.clone(), azure_url)?),
+            None => Arc::new(CloudRangeProvider::new(cache.clone())?),
+        });
+        info!("IP intelligence: Cloud range provider enabled");
+    }
+    if on("firehol") {
+        feeds.push(Arc::new(FireholProvider::new(cache.clone())?));
+        info!("IP intelligence: FireHOL provider enabled");
+    }
+    Ok(feeds)
+}
+
 // ── Background refresh task ──────────────────────────────────────
 
 /// Spawn a background task that refreshes all providers on an interval.

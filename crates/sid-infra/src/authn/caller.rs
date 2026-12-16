@@ -52,6 +52,23 @@ pub fn presented_bearer(metadata: &tonic::metadata::MetadataMap) -> Option<&str>
     (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }
 
+/// The client's User-Agent `metadata` carries: the one a proxy forwarded in
+/// `x-user-agent` first, else the standard `user-agent`; empty is none.
+pub fn user_agent(metadata: &tonic::metadata::MetadataMap) -> Option<&str> {
+    ["x-user-agent", "user-agent"]
+        .into_iter()
+        .find_map(|name| metadata.get(name)?.to_str().ok().filter(|v| !v.is_empty()))
+}
+
+/// The CAPTCHA pass a sign-in retry carries in `captcha-pass` metadata.
+pub fn captcha_pass(metadata: &tonic::metadata::MetadataMap) -> Option<&str> {
+    metadata
+        .get("captcha-pass")?
+        .to_str()
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
 /// Verify the bearer access token of `request` (see [`authenticate_token`]);
 /// a token the access guard already verified for this request is taken as
 /// it verified it.

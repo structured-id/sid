@@ -105,7 +105,7 @@ impl SignIn {
         );
         let mut requirements = organization_requirements(login_policy).await?;
         let decided = requirements.fence;
-        let mut judged = Judged::Recorded;
+        let mut judged = Judged::Fresh;
         loop {
             let (admission, admitted) = self
                 .judge_first_factor(
@@ -130,7 +130,7 @@ impl SignIn {
                 )
                 .await
             {
-                Err(SignInError::Fenced) if judged == Judged::Recorded => {}
+                Err(SignInError::Fenced) if judged == Judged::Fresh => {}
                 done => return done,
             }
             let current = organization_requirements(login_policy).await?;

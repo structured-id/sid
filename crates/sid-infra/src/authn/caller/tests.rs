@@ -8,6 +8,26 @@ use tonic::Code;
 use super::*;
 use crate::grpc_error::extract_error_info;
 
+// What is tested: the sign-in rules weigh the User-Agent a proxy forwarded
+// before the one the proxy itself sent, and an empty value is none.
+// Bug prevented: an authority reading the proxy's own agent, so every
+// sign-in through it looks like one device to the new-device rule.
+#[test]
+fn the_forwarded_user_agent_comes_first() {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert("user-agent", "proxy/1".parse().unwrap());
+    assert_eq!(user_agent(&metadata), Some("proxy/1"));
+    metadata.insert("x-user-agent", "browser/2".parse().unwrap());
+    assert_eq!(user_agent(&metadata), Some("browser/2"));
+    metadata.insert("x-user-agent", "".parse().unwrap());
+    assert_eq!(user_agent(&metadata), Some("proxy/1"));
+    assert_eq!(captcha_pass(&metadata), None);
+    metadata.insert("captcha-pass", "".parse().unwrap());
+    assert_eq!(captcha_pass(&metadata), None);
+    metadata.insert("captcha-pass", "pass".parse().unwrap());
+    assert_eq!(captcha_pass(&metadata), Some("pass"));
+}
+
 #[test]
 fn refusals_keep_their_status() {
     let unauthenticated = CallerError::Unauthenticated.into_status();

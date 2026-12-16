@@ -520,6 +520,26 @@ pub struct CaptchaGate {
     passes: ChallengeStore<CaptchaSubject>,
 }
 
+/// Why a CAPTCHA solution earns no pass.
+#[derive(Debug, thiserror::Error)]
+pub enum CaptchaSolveError {
+    /// The provider did not accept the solution; its reason stays in the log.
+    #[error("the CAPTCHA solution was not accepted")]
+    Rejected,
+    /// The challenge expired, was already used, or no sign-in asked it.
+    #[error("the CAPTCHA challenge expired")]
+    Expired,
+    /// The provider cannot answer now; the client retries.
+    #[error("CAPTCHA provider unavailable: {0}")]
+    ProviderUnavailable(String),
+    /// The gate that issued the challenge cannot answer now.
+    #[error("CAPTCHA gate unavailable: {0}")]
+    GateUnavailable(String),
+    /// A failure of this authority; its cause is in the log.
+    #[error("internal error")]
+    Internal,
+}
+
 /// How long a solved challenge may wait for the sign-in it was asked for.
 pub const CAPTCHA_PASS_TTL: Duration = Duration::from_secs(60);
 
@@ -557,6 +577,40 @@ impl CaptchaGate {
         let pass = hex::encode(rand::random::<[u8; 32]>());
         self.passes.insert(&key_of(&pass), &subject).await?;
         Ok(Some(pass))
+    }
+
+    /// The pass for the sign-in that was asked `challenge_id`, once
+    /// `provider` accepts `token` as its solution from `client_ip`. A
+    /// solution counts once, and only for a challenge a sign-in was asked.
+    pub async fn solve(
+        &self,
+        provider: &dyn CaptchaProvider,
+        challenge_id: &str,
+        token: &str,
+        client_ip: Option<IpAddr>,
+    ) -> Result<String, CaptchaSolveError> {
+        let result = provider
+            .verify(challenge_id, token, client_ip.as_ref())
+            .await
+            .map_err(|e| match e {
+                CaptchaError::Expired => CaptchaSolveError::Expired,
+                CaptchaError::ProviderError(e) => CaptchaSolveError::ProviderUnavailable(e),
+                CaptchaError::NotConfigured => {
+                    tracing::error!(operation = "verify CAPTCHA", "provider not configured");
+                    CaptchaSolveError::Internal
+                }
+                e => {
+                    tracing::warn!(error = %e, "CAPTCHA solution rejected");
+                    CaptchaSolveError::Rejected
+                }
+            })?;
+        if !result.success {
+            return Err(CaptchaSolveError::Rejected);
+        }
+        self.solved(challenge_id)
+            .await
+            .map_err(|e| CaptchaSolveError::GateUnavailable(e.to_string()))?
+            .ok_or(CaptchaSolveError::Expired)
     }
 
     /// Spend `pass` for `subject`. A pass is spent even when presented for

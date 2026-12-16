@@ -32,8 +32,8 @@ use sid_authn::second_factor::pending::{
 use sid_authn::second_factor::{FactorError, FactorSpend};
 use sid_authn::sign_in_delivery::{BrowserCredential, CeremonyClient, Delivery, SignedIn};
 use sid_authn::sign_in_security::{
-    Admission, AttemptAuthentication, SignInAttempt, SignInRefusal, SignInSecurityHost,
-    implied_auth_level,
+    Admission, AttemptAuthentication, FirstFactor, FirstFactorRefusal, Judged, SignInAttempt,
+    SignInRefusal, SignInSecurityHost, implied_auth_level,
 };
 use sid_core::Error as SidError;
 use sid_core::models::event::{Event, event_types};
@@ -49,7 +49,6 @@ use sid_plugin::CredentialStore;
 use sid_plugin::SignInHistoryStore;
 use sid_plugin::crypto::StoredCredential;
 use sid_plugin::storage::StorageBackend;
-use sid_proto::sid::v1::StepUpMethod;
 use sid_proto::sid::v1::authn::NativeCredentialSet;
 use tracing::{info, warn};
 
@@ -145,20 +144,6 @@ pub struct AttemptContext<'a> {
     pub user_agent: Option<&'a str>,
 }
 
-/// What the rules decide about a local first-factor sign-in.
-pub enum FirstFactor {
-    /// Admitted: the session commits under this policy fence.
-    Admitted(Option<ActorFence>),
-    /// A second factor is owed, one of `factors` the account has enrolled or,
-    /// with none ever enrolled, one of `enrollable` it enrolls first: the
-    /// sign-in gets its pending context, under this fence.
-    AwaitsSecondFactor {
-        factors: Vec<StepUpMethod>,
-        enrollable: Vec<StepUpMethod>,
-        fence: Option<ActorFence>,
-    },
-}
-
 /// How a full sign-in authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginMethod {
@@ -172,17 +157,6 @@ pub enum LoginMethod {
     /// An upstream identity provider verified the user: SID verified no
     /// method itself.
     Upstream,
-}
-
-/// How a first factor's sign-in is judged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Judged {
-    /// Its first judgement: an admitted sign-in is recorded as evidence.
-    Recorded,
-    /// Decided again after its commit was fenced, under what its first
-    /// judgement admitted: already recorded, judged by the rules of its own
-    /// request without recording it twice.
-    Again(Admission),
 }
 
 impl LoginMethod {
@@ -505,30 +479,6 @@ impl SignIn {
         )
     }
 
-    /// The same rules again for a sign-in `admitted` admitted whose commit a
-    /// policy written meanwhile fenced, under `requirements`, the policy in
-    /// force now, recording nothing (see
-    /// [`sid_authn::sign_in_security::redecide`]).
-    async fn redecide(
-        &self,
-        profile_id: ProfileId,
-        client_ip: Option<IpAddr>,
-        (authentication, context): (AttemptAuthentication<'_>, AttemptContext<'_>),
-        requirements: &LoginRequirements,
-        admitted: Admission,
-    ) -> Result<Admission, SignInError> {
-        let requirements = self.for_account(requirements, profile_id).await?;
-        let attempt = attempt(client_ip, authentication, context);
-        Ok(sid_authn::sign_in_security::redecide(
-            &Rules(self),
-            &profile_id,
-            attempt,
-            &requirements,
-            admitted,
-        )
-        .await?)
-    }
-
     /// `requirements` for a sign-in of `profile_id`, with the protection its
     /// active credentials establish here, the credential owner.
     pub async fn for_account(
@@ -584,7 +534,7 @@ impl SignIn {
             (method, assurance, amr),
             context,
             requirements,
-            Judged::Recorded,
+            Judged::Fresh,
         )
         .await
         .map(|(admission, _)| admission)
@@ -611,90 +561,21 @@ impl SignIn {
             assurance,
             amr,
         };
-        let judgement = match judged {
-            Judged::Recorded => {
-                self.evaluate(
-                    profile_id,
-                    client_ip,
-                    (authentication, context),
-                    requirements,
-                )
-                .await
-            }
-            Judged::Again(admitted) => {
-                self.redecide(
-                    profile_id,
-                    client_ip,
-                    (authentication, context),
-                    requirements,
-                    admitted,
-                )
-                .await
-            }
-        };
-        let owed = match judgement {
-            Ok(admission) => return Ok((FirstFactor::Admitted(requirements.fence), admission)),
-            Err(
-                owed @ SignInError::Rules(
-                    SignInRefusal::StepUp(_) | SignInRefusal::StepUpAfterAnomaly(_),
-                ),
-            ) => owed,
-            Err(refused) => return Err(refused),
-        };
-        let now = Timestamp::now();
-        let first = sid_authn::login_policy::local_authentication(profile_id, assurance, amr, now);
         let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
-        // An anomaly asks a second factor whatever the requirements: that
-        // factor comes first, and an owed passkey registration after it.
-        let factor_first;
-        let requirements = if matches!(
-            owed,
-            SignInError::Rules(SignInRefusal::StepUpAfterAnomaly(_))
-        ) && requirements.passkey_enrollment
-        {
-            let mut without = requirements.clone();
-            without.passkey_enrollment = false;
-            factor_first = without;
-            &factor_first
-        } else {
-            requirements
-        };
-        let factors = sid_authn::second_factor::offered_factors(
+        sid_authn::sign_in_security::first_factor(
+            &Rules(self),
             credentials,
-            profile_id,
+            &profile_id,
+            attempt(client_ip, authentication, context),
             requirements,
-            &first,
-            now,
+            self.policy.auth.passkey_satisfies_mfa,
+            judged,
         )
         .await
-        .map_err(factor_failure)?;
-        let enrollable = if factors.is_empty() {
-            sid_authn::second_factor::enrollable_factors(
-                credentials,
-                profile_id,
-                requirements,
-                &first,
-                self.policy.auth.passkey_satisfies_mfa,
-                now,
-            )
-            .await
-            .map_err(factor_failure)?
-        } else {
-            Vec::new()
-        };
-        if factors.is_empty() && enrollable.is_empty() {
-            return Err(owed);
-        }
-        // The refusal that left the rules carries no admission: a CAPTCHA
-        // they took is not counted when the sign-in is decided again.
-        Ok((
-            FirstFactor::AwaitsSecondFactor {
-                factors,
-                enrollable,
-                fence: requirements.fence,
-            },
-            Admission::default(),
-        ))
+        .map_err(|refusal| match refusal {
+            FirstFactorRefusal::Rules(refusal) => refusal.into(),
+            FirstFactorRefusal::Factors(e) => factor_failure(e),
+        })
     }
 
     /// Record `profile_id`'s sign-in completed from `client_ip`, the address

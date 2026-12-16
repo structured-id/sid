@@ -236,6 +236,154 @@ pub async fn check<H: SignInSecurityHost>(
     .map(|_| ())
 }
 
+/// The session `owner`'s sign-in authenticated by `authentication` would
+/// create, as the requirements see it at `now` before it exists.
+fn probe<O>(
+    owner: O,
+    authentication: AttemptAuthentication<'_>,
+    now: jiff::Timestamp,
+) -> sid_core::models::Session<O> {
+    match authentication {
+        AttemptAuthentication::Local { assurance, amr, .. } => {
+            crate::login_policy::local_authentication(owner, assurance, amr, now)
+        }
+        // An accepted authentication keeps the time and elevation its issuer
+        // stated.
+        AttemptAuthentication::Accepted(accepted) => {
+            let mut probe = crate::login_policy::local_authentication(
+                owner,
+                accepted.assurance_level,
+                &accepted.amr,
+                now,
+            );
+            probe.elevation = accepted.elevation;
+            probe.authenticated_at = accepted.authenticated_at;
+            // As the admitted session records it.
+            probe.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
+            probe
+        }
+    }
+}
+
+/// How a first factor's sign-in is judged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judged {
+    /// Its first judgement: an admitted sign-in is recorded as evidence.
+    Fresh,
+    /// Decided again after its commit was fenced, under what its first
+    /// judgement admitted: already recorded, judged by the rules of its own
+    /// request without recording it twice.
+    Again(Admission),
+}
+
+/// What the rules decide about a first-factor sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstFactor {
+    /// Admitted: the session commits under this policy fence.
+    Admitted(Option<sid_core::models::ActorFence>),
+    /// A second factor is owed, one of `factors` the account has enrolled or,
+    /// with none ever enrolled, one of `enrollable` it enrolls first: the
+    /// sign-in gets its pending context, under this fence.
+    AwaitsSecondFactor {
+        factors: Vec<sid_proto::sid::v1::StepUpMethod>,
+        enrollable: Vec<sid_proto::sid::v1::StepUpMethod>,
+        fence: Option<sid_core::models::ActorFence>,
+    },
+}
+
+/// Why a first factor's sign-in was not decided.
+#[derive(Debug)]
+pub enum FirstFactorRefusal {
+    /// The rules refused it, or owe a step-up no factor of the account answers.
+    Rules(SignInRefusal),
+    /// The account's second factors could not be read.
+    Factors(crate::second_factor::FactorError),
+}
+
+impl From<SignInRefusal> for FirstFactorRefusal {
+    fn from(refusal: SignInRefusal) -> Self {
+        Self::Rules(refusal)
+    }
+}
+
+/// Decide `owner`'s sign-in whose first factor `attempt` verified, under
+/// `requirements` (with the account's protection): the rules of
+/// [`evaluate`] (or [`redecide`] when `judged` is [`Judged::Again`]), then,
+/// when they owe the requirements or an anomaly rule's step-up, the second
+/// factor from `credentials` that answers it; with what admitted it (nothing
+/// known for a sign-in that owes its second factor). Every authority's
+/// password and passkey sign-in is decided here.
+pub async fn first_factor<H>(
+    host: &H,
+    credentials: &dyn sid_plugin::CredentialStore<Owner = H::Owner>,
+    owner: &H::Owner,
+    attempt: SignInAttempt<'_>,
+    requirements: &LoginRequirements,
+    passkey_satisfies_mfa: bool,
+    judged: Judged,
+) -> Result<(FirstFactor, Admission), FirstFactorRefusal>
+where
+    H: SignInSecurityHost<Error = SignInRefusal>,
+    H::Owner: Copy,
+{
+    let authentication = attempt.authentication;
+    let judgement = match judged {
+        Judged::Fresh => evaluate(host, owner, attempt, requirements).await,
+        Judged::Again(admitted) => redecide(host, owner, attempt, requirements, admitted).await,
+    };
+    let owed = match judgement {
+        Ok(admission) => return Ok((FirstFactor::Admitted(requirements.fence), admission)),
+        Err(owed @ (SignInRefusal::StepUp(_) | SignInRefusal::StepUpAfterAnomaly(_))) => owed,
+        Err(refused) => return Err(refused.into()),
+    };
+    let now = jiff::Timestamp::now();
+    let first = probe(*owner, authentication, now);
+    // An anomaly asks a second factor whatever the requirements: that factor
+    // comes first, and an owed passkey registration after it.
+    let factor_first;
+    let requirements = if matches!(owed, SignInRefusal::StepUpAfterAnomaly(_))
+        && requirements.passkey_enrollment
+    {
+        let mut without = requirements.clone();
+        without.passkey_enrollment = false;
+        factor_first = without;
+        &factor_first
+    } else {
+        requirements
+    };
+    let factors =
+        crate::second_factor::offered_factors(credentials, *owner, requirements, &first, now)
+            .await
+            .map_err(FirstFactorRefusal::Factors)?;
+    let enrollable = if factors.is_empty() {
+        crate::second_factor::enrollable_factors(
+            credentials,
+            *owner,
+            requirements,
+            &first,
+            passkey_satisfies_mfa,
+            now,
+        )
+        .await
+        .map_err(FirstFactorRefusal::Factors)?
+    } else {
+        Vec::new()
+    };
+    if factors.is_empty() && enrollable.is_empty() {
+        return Err(owed.into());
+    }
+    // The refusal that left the rules carries no admission: a CAPTCHA they
+    // took is not counted when the sign-in is decided again.
+    Ok((
+        FirstFactor::AwaitsSecondFactor {
+            factors,
+            enrollable,
+            fence: requirements.fence,
+        },
+        Admission::default(),
+    ))
+}
+
 /// The rules themselves, weighed against `prior`; the client's location when
 /// it was resolved, and what admitted the sign-in.
 async fn judge<H: SignInSecurityHost>(
@@ -455,26 +603,7 @@ async fn judge<H: SignInSecurityHost>(
     // The login requirements, checked on a probe of the session the sign-in
     // would create: the real one does not exist yet.
     let now = jiff::Timestamp::now();
-    let probe = match attempt.authentication {
-        AttemptAuthentication::Local { assurance, amr, .. } => {
-            crate::login_policy::local_authentication(owner.clone(), assurance, amr, now)
-        }
-        // An accepted authentication keeps the time and elevation its issuer
-        // stated.
-        AttemptAuthentication::Accepted(accepted) => {
-            let mut probe = crate::login_policy::local_authentication(
-                owner.clone(),
-                accepted.assurance_level,
-                &accepted.amr,
-                now,
-            );
-            probe.elevation = accepted.elevation;
-            probe.authenticated_at = accepted.authenticated_at;
-            // As the admitted session records it.
-            probe.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
-            probe
-        }
-    };
+    let probe = probe(owner.clone(), attempt.authentication, now);
     let method = attempt.authentication.method();
     match requirements.decide(&probe, now) {
         LoginDecision::Allow { audited } if !audited.is_empty() => {

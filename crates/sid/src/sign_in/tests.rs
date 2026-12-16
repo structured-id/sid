@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use sid_authn::login_policy::{FixedLoginPolicy, LoginPolicySource};
 use sid_core::models::{AuditEntry, Credential, CredentialData, CredentialFence, CredentialType};
+use sid_proto::sid::v1::StepUpMethod;
 
 use super::*;
 
