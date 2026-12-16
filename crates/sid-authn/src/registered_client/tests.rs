@@ -182,7 +182,7 @@ fn only_its_registration_access_token_manages_a_client() {
 /// composition.
 #[test]
 fn an_update_names_its_client_and_sends_back_only_the_issued_secret() {
-    let (mut client, _) = registered();
+    let (mut client, token) = registered();
     let issued = "issued-secret";
     client.client_secret_hash = Some(
         crate::oauth2::OAuth2Server::hash_client_secret(issued)
@@ -190,33 +190,31 @@ fn an_update_names_its_client_and_sends_back_only_the_issued_secret() {
             .into_bytes(),
     );
     let id = client.client_id.clone();
+    // Only a token check yields what an update is admitted on.
+    let managed = managed_by(Some(client), token).expect("its own token");
     let body = |named| NamedClient::Body(named);
-    assert_eq!(admit_update(&client, body(Some(&id)), None), Ok(()));
+    assert_eq!(managed.admit_update(body(Some(&id)), None), Ok(()));
     assert_eq!(
-        admit_update(&client, body(Some(&id)), Some(&issued.to_owned().into())),
+        managed.admit_update(body(Some(&id)), Some(&issued.to_owned().into())),
         Ok(())
     );
     assert_eq!(
-        admit_update(&client, body(Some("another-client")), None),
+        managed.admit_update(body(Some("another-client")), None),
         Err(UpdateRefusal::OtherClient)
     );
     assert_eq!(
-        admit_update(&client, body(None), None),
+        managed.admit_update(body(None), None),
         Err(UpdateRefusal::OtherClient),
         "a body leaving client_id out is not filled in from the address"
     );
     assert_eq!(
-        admit_update(&client, body(Some(&id)), Some(&"wrong".to_owned().into())),
+        managed.admit_update(body(Some(&id)), Some(&"wrong".to_owned().into())),
         Err(UpdateRefusal::SecretMismatch)
     );
     // A typed call names its client by its one ID; its secret still counts.
-    assert_eq!(admit_update(&client, NamedClient::Address, None), Ok(()));
+    assert_eq!(managed.admit_update(NamedClient::Address, None), Ok(()));
     assert_eq!(
-        admit_update(
-            &client,
-            NamedClient::Address,
-            Some(&"wrong".to_owned().into())
-        ),
+        managed.admit_update(NamedClient::Address, Some(&"wrong".to_owned().into())),
         Err(UpdateRefusal::SecretMismatch)
     );
 }

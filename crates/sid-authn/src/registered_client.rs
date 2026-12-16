@@ -194,7 +194,7 @@ pub fn client_view(c: &OAuth2Client, issuer: &str) -> proto::OAuthClient {
 /// administrator created and a wrong token are all none, so the answer does
 /// not tell which clients exist (RFC 7592 §2.1). Where to look the client
 /// up, and which issuer or record it must belong to, stays the caller's.
-pub fn managed_by(client: Option<OAuth2Client>, presented: &str) -> Option<OAuth2Client> {
+pub fn managed_by(client: Option<OAuth2Client>, presented: &str) -> Option<ManagedClient> {
     use sha2::Digest as _;
     let presented = sha2::Sha256::digest(presented.as_bytes());
     client
@@ -207,6 +207,25 @@ pub fn managed_by(client: Option<OAuth2Client>, presented: &str) -> Option<OAuth
                     subtle::ConstantTimeEq::ct_eq(stored.as_slice(), presented.as_slice()).into()
                 })
         })
+        .map(ManagedClient)
+}
+
+/// A client its registration access token was shown to manage: made only by
+/// [`managed_by`], so an update is admitted ([`Self::admit_update`]) only
+/// after that check, for that same client.
+#[derive(Debug, Clone)]
+pub struct ManagedClient(OAuth2Client);
+
+impl ManagedClient {
+    /// The managed client as stored.
+    pub fn client(&self) -> &OAuth2Client {
+        &self.0
+    }
+
+    /// The managed client, for the caller's own record and commit.
+    pub fn into_client(self) -> OAuth2Client {
+        self.0
+    }
 }
 
 /// Why a registration access token holder's update is refused as metadata.
@@ -231,27 +250,29 @@ pub enum NamedClient<'a> {
     Body(Option<&'a str>),
 }
 
-/// The update of `managed`, whose registration access token was already
-/// verified ([`managed_by`]), admitted as RFC 7592 §2.2 has it: a body names
-/// `managed` in `client_id`, and a client secret sent back is the issued
-/// one. Both are metadata refusals that change nothing; access was decided
-/// before them.
-pub fn admit_update(
-    managed: &OAuth2Client,
-    named: NamedClient<'_>,
-    sent_secret: Option<&secrecy::SecretString>,
-) -> Result<(), UpdateRefusal> {
-    if let NamedClient::Body(named) = named
-        && named != Some(managed.client_id.as_str())
-    {
-        return Err(UpdateRefusal::OtherClient);
+impl ManagedClient {
+    /// This client's update admitted as RFC 7592 §2.2 has it, access being
+    /// decided already: a body names this client in `client_id`, and a
+    /// client secret sent back is the issued one. Both are metadata
+    /// refusals that change nothing.
+    pub fn admit_update(
+        &self,
+        named: NamedClient<'_>,
+        sent_secret: Option<&secrecy::SecretString>,
+    ) -> Result<(), UpdateRefusal> {
+        let managed = &self.0;
+        if let NamedClient::Body(named) = named
+            && named != Some(managed.client_id.as_str())
+        {
+            return Err(UpdateRefusal::OtherClient);
+        }
+        if let Some(secret) = sent_secret
+            && !crate::oauth2::OAuth2Server::client_secret_matches(managed, secret)
+        {
+            return Err(UpdateRefusal::SecretMismatch);
+        }
+        Ok(())
     }
-    if let Some(secret) = sent_secret
-        && !crate::oauth2::OAuth2Server::client_secret_matches(managed, secret)
-    {
-        return Err(UpdateRefusal::SecretMismatch);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

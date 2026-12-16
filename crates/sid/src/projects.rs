@@ -1735,10 +1735,10 @@ impl Projects {
         rat: &str,
         req: GetRegisteredClientRequest,
     ) -> Result<OAuthClient, ProjectError> {
-        let client = self
+        let managed = self
             .verify_rat(rat, &req.client_id, &req.issuer_handle)
             .await?;
-        self.client_view(&client).await
+        self.client_view(managed.client()).await
     }
 
     /// Replace the metadata of the client its registration access token
@@ -1768,23 +1768,24 @@ impl Projects {
         req: UpdateRegisteredClientRequest,
         named: sid_authn::registered_client::NamedClient<'_>,
     ) -> Result<OAuthClient, ProjectError> {
-        let current = self
+        let managed = self
             .verify_rat(rat, &req.client_id, &req.issuer_handle)
             .await?;
         let sent_secret = req
             .client_secret
             .as_deref()
             .map(secrecy::SecretString::from);
-        sid_authn::registered_client::admit_update(&current, named, sent_secret.as_ref()).map_err(
-            |refusal| match refusal {
+        managed
+            .admit_update(named, sent_secret.as_ref())
+            .map_err(|refusal| match refusal {
                 sid_authn::registered_client::UpdateRefusal::OtherClient => {
                     metadata_refusal("client_id", refusal.to_string())
                 }
                 sid_authn::registered_client::UpdateRefusal::SecretMismatch => {
                     metadata_refusal("client_secret", refusal.to_string())
                 }
-            },
-        )?;
+            })?;
+        let current = managed.into_client();
 
         // Subject metadata the request sets is checked first: an incompatible
         // value refuses the whole update (RFC 7592 §2.2), valid edits included.
@@ -1863,7 +1864,8 @@ impl Projects {
     ) -> Result<(), ProjectError> {
         let client = self
             .verify_rat(rat, &req.client_id, &req.issuer_handle)
-            .await?;
+            .await?
+            .into_client();
 
         self.storage
             .delete_oauth2_client(
@@ -2478,7 +2480,7 @@ impl Projects {
         rat: &str,
         client_id: &str,
         issuer_handle: &str,
-    ) -> Result<OAuth2Client, ProjectError> {
+    ) -> Result<sid_authn::registered_client::ManagedClient, ProjectError> {
         let issuer = self.registering_issuer(issuer_handle)?;
         if client_id.is_empty() {
             return Err(ProjectError::MissingField("client_id"));
