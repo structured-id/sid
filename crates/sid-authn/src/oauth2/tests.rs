@@ -140,6 +140,34 @@ fn oidc_request() -> AuthorizeRequest {
     }
 }
 
+/// A registration's management checks a sent-back secret as the token
+/// endpoint does: the issued secret matches, another does not, and a client
+/// without a secret (public) matches none. Bug prevented: a management path
+/// with its own looser comparison.
+#[test]
+fn a_sent_back_secret_matches_only_the_issued_one() {
+    let mut client = create_test_client();
+    client.client_secret_hash = Some(
+        OAuth2Server::hash_client_secret("s3cret")
+            .unwrap()
+            .into_bytes(),
+    );
+    let secret = |s: &str| secrecy::SecretString::from(s);
+    assert!(OAuth2Server::client_secret_matches(
+        &client,
+        &secret("s3cret")
+    ));
+    assert!(!OAuth2Server::client_secret_matches(
+        &client,
+        &secret("other")
+    ));
+    client.client_secret_hash = None;
+    assert!(!OAuth2Server::client_secret_matches(
+        &client,
+        &secret("s3cret")
+    ));
+}
+
 #[test]
 fn test_validate_authorize_request() {
     let server = OAuth2Server::new(TokenIssuance::default());

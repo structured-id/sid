@@ -128,6 +128,29 @@ fn the_view_shows_dpop_as_stored() {
     );
 }
 
+/// Omission is RS256 (OIDC Registration 1.0 §2), an explicit EdDSA is
+/// kept, and a value outside the enum is refused instead of read as the
+/// default. Bug prevented: an unknown algorithm silently agreed as RS256.
+#[test]
+fn the_requested_id_token_algorithm_defaults_to_rs256_only_when_omitted() {
+    assert_eq!(
+        requested_id_token_algorithm(proto::IdTokenSigningAlgorithm::Unspecified as i32),
+        Ok(SigningAlgorithm::Rs256)
+    );
+    assert_eq!(
+        requested_id_token_algorithm(proto::IdTokenSigningAlgorithm::Rs256 as i32),
+        Ok(SigningAlgorithm::Rs256)
+    );
+    assert_eq!(
+        requested_id_token_algorithm(proto::IdTokenSigningAlgorithm::Eddsa as i32),
+        Ok(SigningAlgorithm::EdDSA)
+    );
+    assert_eq!(
+        requested_id_token_algorithm(99),
+        Err(UnsupportedIdTokenAlgorithm)
+    );
+}
+
 #[test]
 fn every_application_type_has_its_wire_form() {
     for (kind, expected) in [

@@ -88,6 +88,49 @@ pub fn claim_mapping_to_wire(mapping: &ClaimMapping) -> common::ClaimMapping {
     }
 }
 
+/// An `id_token_signed_response_alg` outside the algorithms SID signs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("id_token_signed_response_alg is not supported. Supported values: 'RS256', 'EdDSA'.")]
+pub struct UnsupportedIdTokenAlgorithm;
+
+/// The ID token algorithm a registration or update asks for in its wire
+/// form (OIDC Registration 1.0 §2 `id_token_signed_response_alg`):
+/// unspecified is that section's default, RS256; a value outside the enum
+/// is refused, never read as the default.
+pub fn requested_id_token_algorithm(
+    wire: i32,
+) -> Result<SigningAlgorithm, UnsupportedIdTokenAlgorithm> {
+    match proto::IdTokenSigningAlgorithm::try_from(wire) {
+        Ok(proto::IdTokenSigningAlgorithm::Unspecified | proto::IdTokenSigningAlgorithm::Rs256) => {
+            Ok(SigningAlgorithm::Rs256)
+        }
+        Ok(proto::IdTokenSigningAlgorithm::Eddsa) => Ok(SigningAlgorithm::EdDSA),
+        Err(_) => Err(UnsupportedIdTokenAlgorithm),
+    }
+}
+
+/// The issuer signs no ID token in the algorithm the client agreed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the issuer signs no ID token with {}", .0.as_str())]
+pub struct UnsignedIdTokenAlgorithm(pub SigningAlgorithm);
+
+/// Whether `issuer` signs the ID tokens `client` agreed to (OIDC Registration
+/// 1.0 §2): a client never issued an ID token, one not allowed `openid`,
+/// agrees nothing that needs a key; otherwise the issuer must hold an
+/// Active key of that algorithm its provider signs with. No other algorithm
+/// stands in. Client authentication algorithms are a separate decision.
+pub async fn id_token_agreement(
+    registry: &crate::issuer::IssuerRegistry,
+    issuer: &sid_core::models::OidcIssuer,
+    client: &OAuth2Client,
+) -> sid_core::Result<Result<(), UnsignedIdTokenAlgorithm>> {
+    let algorithm = client.id_token_signed_response_alg;
+    if !client.receives_id_tokens() || registry.signer(issuer).await?.signs(algorithm) {
+        return Ok(Ok(()));
+    }
+    Ok(Err(UnsignedIdTokenAlgorithm(algorithm)))
+}
+
 /// The client `c`, registered under `issuer`, with its registered metadata
 /// as stored: the ID token algorithm agreed at registration among them.
 pub fn client_view(c: &OAuth2Client, issuer: &str) -> proto::OAuthClient {
