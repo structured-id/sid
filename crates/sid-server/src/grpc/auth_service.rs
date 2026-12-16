@@ -1178,13 +1178,22 @@ impl AuthServiceImpl {
         if self.page_client(metadata, addressed).await? != CeremonyClient::Browser {
             return Err(session_ended());
         }
-        // A step-up is the issuer's own ceremony: only a page that may take
-        // the local sign-in now performs it, the configured page included.
-        self.admit_local_branch(metadata, addressed).await?;
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
         match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
-            BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
+            // A step-up of a live session, or of a sign-in the issuer's own
+            // ceremony began, is the issuer's local ceremony: only a page
+            // that may take the local sign-in now performs it, the
+            // configured page included. The continuation of a return the
+            // issuer admitted is no local start, and a committed result is
+            // only returned.
+            BrowserFactor::SignedIn(session) => {
+                self.admit_local_branch(metadata, addressed).await?;
+                Ok(BrowserStepUp::Live(Box::new(session)))
+            }
             BrowserFactor::Pending(session) => {
+                if session.external_sign_in.is_none() {
+                    self.admit_local_branch(metadata, addressed).await?;
+                }
                 let continues = self
                     .sign_ins
                     .continues_by_step_up(self.oauth.login_policy(), &session)
@@ -1263,11 +1272,6 @@ impl AuthServiceImpl {
         ) {
             return Ok(None);
         }
-        // Its step-up is offered only to a page that may take the local
-        // sign-in now, the configured page included.
-        if self.admit_local_branch(metadata, addressed).await.is_err() {
-            return Ok(None);
-        }
         let Some(secret) = self.sign_ins.cookie().secret(
             metadata
                 .get_all("cookie")
@@ -1285,7 +1289,14 @@ impl AuthServiceImpl {
         else {
             return Ok(None);
         };
+        // A live session's step-up is the issuer's local ceremony: offered
+        // only to a page that may take the local sign-in now, the
+        // configured page included. An admitted return's continuation is
+        // offered whatever the local branch.
         if !session.awaits_second_factor() {
+            if self.admit_local_branch(metadata, addressed).await.is_err() {
+                return Ok(None);
+            }
             return Ok(Some(PageSession::Live(session)));
         }
         let admitted = self
@@ -1328,11 +1339,11 @@ impl AuthServiceImpl {
                 {
                     BrowserFactor::Pending(session) => {
                         // A pending sign-in whose first factor was the
-                        // issuer's own ceremony (it recorded what SID
-                        // verified) completes only while the page may
-                        // still take the local sign-in; an upstream
-                        // sign-in records none and is not local.
-                        if !session.amr.is_empty() {
+                        // issuer's own ceremony completes only while the
+                        // page may still take the local sign-in; the
+                        // continuation of a return or upstream sign-in the
+                        // issuer admitted is no local start.
+                        if session.external_sign_in.is_none() {
                             self.admit_local_branch(metadata, addressed).await?;
                         }
                         FactorRequest::Caller(FactorCaller::Pending(

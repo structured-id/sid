@@ -1264,6 +1264,63 @@ async fn an_admitted_page_completes_its_local_sign_in() {
     assert_ne!(cookie_of(&completed), pending_cookie);
 }
 
+/// An accepted return of the account's own Work, pending for its factor,
+/// completes on the sign-in page although the local sign-in is closed
+/// there: it is the continuation of a return the issuer admitted, not a
+/// local start. Bug prevented: the closed local branch refusing the
+/// returned sign-in's factor, so the user was sent back to Central.
+#[tokio::test]
+async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
+    let seed = sid_authn::generate_secret();
+    let admission = Arc::new(AdmittedAt {
+        origin: SIGN_IN_ORIGIN,
+        admitted: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (svc, _policy, profile_id) = admitting_services(&seed, admission).await;
+    let profile = svc.storage.get_profile(profile_id).await.unwrap().unwrap();
+    let assignment = common::federated_assignment(svc.storage.as_ref(), profile_id).await;
+    let pending = svc
+        .auth
+        .complete_admitted_sign_in(
+            &Request::new(()),
+            &profile,
+            assignment,
+            None,
+            &sid_core::models::session::SessionAuthentication {
+                assurance_level: AuthLevel::Basic,
+                elevation: None,
+                authenticated_at: jiff::Timestamp::now(),
+                amr: vec!["pwd".to_string()],
+            },
+            None,
+            Some(sid_server::grpc::auth_service::AdmittedCompletion {
+                operation: "own-return-1",
+                deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+                continuation: "https://sid.example.com/oauth2/authorize?request=1",
+                own_profile: true,
+            }),
+        )
+        .await
+        .expect("the return is kept pending for the account's TOTP");
+    let sid_authn::sign_in_delivery::Delivery::Cookie(set) = &pending.signed_in.delivery else {
+        panic!("the browser gets the pending sign-in's cookie");
+    };
+    let pending_cookie = set.split(';').next().unwrap().to_owned();
+    let csrf = pending.browser_csrf.expect("the continuation's CSRF token");
+
+    let verify = browser_verify(
+        sid_authn::generate_current_totp(&seed),
+        &pending_cookie,
+        Some(&csrf),
+    );
+    let completed = svc
+        .auth
+        .verify_totp(addressed(&svc, verify, SIGN_IN_ORIGIN))
+        .await
+        .expect("the accepted return completes");
+    assert_ne!(cookie_of(&completed), pending_cookie);
+}
+
 /// A pending local sign-in completes only while its page may still take the
 /// local sign-in: withdrawn after the password, the second factor is
 /// refused as a sign-in refusal and no session is installed. Bug prevented:
