@@ -1746,8 +1746,10 @@ fn totp_step_up(code: String) -> CompleteStepUpRequest {
 /// Set-Cookie and never in the message or `authorization` metadata. The
 /// cookie that asked no longer names the session; asked again with its CSRF
 /// token after a lost response it receives the same new cookie, without the
-/// token nothing, and the old token opens nothing under the new cookie.
-/// Without the token, or from another origin, nothing is elevated. Bug
+/// token nothing. With only the body lost, the new cookie and the step-up's
+/// token receive that step-up's result, no cookie set, but no ordinary
+/// action, and another session nothing. Without the token, or from another
+/// origin, nothing is elevated. Bug
 /// prevented: an elevation the old cookie (perhaps stolen before it) also
 /// gains, or a step-up the page cannot finish without a whole new sign-in.
 #[tokio::test]
@@ -1839,12 +1841,45 @@ async fn the_sign_in_page_steps_its_live_session_up() {
             .is_err(),
         "the old cookie without its token receives nothing"
     );
-    let refused = svc
+    // Only the body was lost: the page holds the new cookie and the step-up's
+    // own token. It receives that step-up's result again, with no cookie set
+    // and nothing elevated or spent a second time.
+    let installed = svc
         .auth
-        .complete_step_up(from_sign_in_page(totp_step_up(code), &rotated, Some(&csrf)))
+        .complete_step_up(from_sign_in_page(
+            totp_step_up(code.clone()),
+            &rotated,
+            Some(&csrf),
+        ))
+        .await
+        .expect("the installed cookie receives its step-up's result");
+    assert!(installed.metadata().get("set-cookie").is_none());
+    assert_eq!(installed.into_inner(), body);
+    assert_eq!(
+        session_named(&svc, &rotated).await.unwrap().amr,
+        elevated.amr
+    );
+    // The step-up's token authorizes no ordinary action of the session.
+    let ordinary = svc
+        .auth
+        .request_step_up(from_sign_in_page(
+            RequestStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+            },
+            &rotated,
+            Some(&csrf),
+        ))
         .await
         .unwrap_err();
-    assert_eq!(reason(&refused).as_deref(), Some("CSRF_TOKEN_INVALID"));
+    assert_eq!(ordinary.code(), Code::Unauthenticated, "{ordinary:?}");
+    // Another live session presented with that token is no result of it.
+    let (other, _, _) = live_browser_session(&svc, profile, jiff::SignedDuration::ZERO).await;
+    let foreign = svc
+        .auth
+        .complete_step_up(from_sign_in_page(totp_step_up(code), &other, Some(&csrf)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&foreign).as_deref(), Some("CSRF_TOKEN_INVALID"));
 }
 
 /// A page on an origin the host admits for the local sign-in steps the

@@ -5548,6 +5548,78 @@ async fn a_released_assignment_completes_no_pending_own_return() {
     );
 }
 
+/// The assignment released after the step-up's challenge was issued and
+/// before its answer: the answer, a valid assertion over that challenge,
+/// still issues no session. Bug prevented: only the challenge request
+/// checked the association, so an assertion finished after the release
+/// completed the own return.
+#[tokio::test]
+async fn an_assignment_released_after_the_challenge_completes_nothing() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{
+        CompleteStepUpRequest, RequestStepUpRequest, StepUpMethod, complete_step_up_request,
+        step_up_challenge,
+    };
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let (browser, cookie, rd, assignment) = own_return_owing_passkey(&mut key).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    let csrf = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("offered")
+        .browser_csrf;
+    let challenge = svc
+        .auth
+        .request_step_up(page_call(
+            &browser,
+            RequestStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+            },
+            &cookie,
+            Some(&csrf),
+        ))
+        .await
+        .expect("the challenge is issued while the assignment holds")
+        .into_inner();
+    let Some(step_up_challenge::Challenge::WebauthnOptions(options)) = challenge.challenge else {
+        panic!("a passkey challenge");
+    };
+    assert!(
+        svc.storage
+            .unbind_principal(
+                assignment.principal,
+                profile,
+                sid_core::models::AuditEntry::system("principal.release", "test").into()
+            )
+            .await
+            .unwrap()
+    );
+
+    let before = full_sessions(svc, profile).await;
+    let refused = svc
+        .auth
+        .complete_step_up(page_call(
+            &browser,
+            CompleteStepUpRequest {
+                method: StepUpMethod::Webauthn as i32,
+                challenge_id: challenge.challenge_id,
+                proof: Some(complete_step_up_request::Proof::WebauthnAssertion(
+                    key.assert(&options),
+                )),
+            },
+            &cookie,
+            Some(&csrf),
+        ))
+        .await
+        .expect_err("a released assignment issues no session");
+    assert!(
+        refused.metadata().get("set-cookie").is_none(),
+        "{refused:?}"
+    );
+    assert_eq!(full_sessions(svc, profile).await, before, "no session");
+}
+
 /// A request that does not match what the issuer kept is refused before the
 /// page asks for anything, as an invalid `authorization_request`: a forged or
 /// missing reference, another client, another issuer's handle or host, a call

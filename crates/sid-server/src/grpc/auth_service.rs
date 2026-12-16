@@ -1199,15 +1199,22 @@ impl AuthServiceImpl {
                 self.admit_local_branch(metadata, addressed).await?;
                 Ok(BrowserStepUp::Live(Box::new(session)))
             }
-            // Another context's token steps no session up; it may only ask
-            // for the result of the completion that installed this cookie.
+            // Another operation's token steps no session up; it may only ask
+            // for the result of the operation that installed this cookie: a
+            // pending sign-in's completion or this session's own step-up,
+            // its body lost after the cookie arrived.
             BrowserFactor::Installed { session, csrf } => {
-                if self
+                let installed = self
                     .sign_ins
                     .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
                     .await
                     .map_err(sign_in_refusal)?
-                {
+                    || self
+                        .second_factors
+                        .installed_by_step_up(&self.sign_ins, &csrf, &session)
+                        .await
+                        .map_err(second_factor_refusal)?;
+                if installed {
                     Ok(BrowserStepUp::Installed(Box::new(session)))
                 } else {
                     BrowserFactor::Installed { session, csrf }

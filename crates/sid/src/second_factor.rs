@@ -313,15 +313,17 @@ fn decay_name(decay: SessionDecayLevel) -> &'static str {
     }
 }
 
-/// The key of the browser step-up the cookie whose secret hashes to
-/// `replaced` asked for: that cookie no longer names its session once the
-/// step-up commits, so it names the one step-up.
+/// The key of the browser step-up at `issuer` that the page holding the CSRF
+/// token `csrf` asked for. The cookie that asked no longer names the session
+/// once the step-up commits, and the page may already hold the new one: the
+/// step-up's token is what both kinds of retry still present. The record
+/// answers only the cookie it replaced or the one its own commit installed.
 fn browser_step_up_key(
-    replaced: &sid_core::models::BrowserSecretHash,
+    issuer: &str,
+    csrf: &str,
 ) -> Result<sid_core::models::OperationKey, SecondFactorError> {
-    sid_core::models::OperationKey::parse(&format!(
-        "step-up-browser:{}",
-        hex::encode(replaced.as_bytes())
+    sid_core::models::OperationKey::parse(&sid_authn::browser_session::BrowserCsrf::operation_key(
+        "step-up", issuer, csrf,
     ))
     .map_err(|e| internal("name a browser step-up", e))
 }
@@ -1531,10 +1533,11 @@ impl SecondFactors {
         // Kept for a lost response no longer than a ceremony lasts, nor past
         // the session it names.
         let deadline = (jiff::Timestamp::now() + CEREMONY_TTL).min(elevated.expires_at);
+        let encoded = sid_authn::browser_session::BrowserCsrf::encode(&csrf);
         let sealed = credential
             .retain(
                 sign_in.keys(),
-                &self.browser_step_up_context(&replaced),
+                &self.browser_step_up_context(&encoded),
                 &elevated,
                 deadline,
             )
@@ -1548,9 +1551,9 @@ impl SecondFactors {
         .with_operation(
             sid_core::models::OperationCompletion::new(
                 STEP_UP_NAMESPACE,
-                browser_step_up_key(&replaced)?,
+                browser_step_up_key(&self.issuer, &encoded)?,
                 STEP_UP_METHOD,
-                sid_authn::browser_session::BrowserCsrf::encode(&csrf).as_bytes(),
+                replaced.as_bytes(),
                 sealed,
             )
             .retained_until(deadline),
@@ -1565,7 +1568,6 @@ impl SecondFactors {
             Ok(stored) => stored,
             // Another attempt of this step-up committed first: its cookie.
             Err(SecondFactorError::Store(SidError::OperationCompleted(_))) => {
-                let encoded = sid_authn::browser_session::BrowserCsrf::encode(&csrf);
                 return self
                     .browser_step_up_redeliver(sign_in, &replaced, &encoded)
                     .await?
@@ -1604,17 +1606,18 @@ impl SecondFactors {
     ) -> Result<Option<StepUpCompleted>, SecondFactorError> {
         let storage = sign_in.storage();
         let Some(record) = storage
-            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(replaced)?)
+            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(&self.issuer, csrf)?)
             .await?
         else {
             return Ok(None);
         };
-        if !record.matches(STEP_UP_METHOD, csrf.as_bytes(), None) {
+        // Only the cookie that asked receives the new one again.
+        if !record.matches(STEP_UP_METHOD, replaced.as_bytes(), None) {
             return Err(SecondFactorError::AuthenticationFailed);
         }
         let delivery = sid_authn::sign_in_delivery::RetainedDelivery::open(
             sign_in.keys(),
-            &self.browser_step_up_context(replaced),
+            &self.browser_step_up_context(csrf),
             &record.completion.result,
         )
         .await
@@ -1647,13 +1650,40 @@ impl SecondFactors {
             }))
     }
 
-    /// The sealing context of the browser step-up the cookie whose secret
-    /// hashes to `replaced` asked for.
-    fn browser_step_up_context(&self, replaced: &sid_core::models::BrowserSecretHash) -> String {
+    /// Whether `session`, a live session whose cookie a browser presents with
+    /// the CSRF token `csrf` of a browser step-up, holds the cookie that
+    /// step-up installed: its body was lost after the cookie arrived. Only
+    /// that step-up's result may then be answered again, with no cookie set
+    /// and no effect; any other session answers nothing.
+    pub async fn installed_by_step_up(
+        &self,
+        sign_in: &SignIn,
+        csrf: &str,
+        session: &Session,
+    ) -> Result<bool, SecondFactorError> {
+        let Some(record) = sign_in
+            .storage()
+            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(&self.issuer, csrf)?)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let delivery = sid_authn::sign_in_delivery::RetainedDelivery::open(
+            sign_in.keys(),
+            &self.browser_step_up_context(csrf),
+            &record.completion.result,
+        )
+        .await
+        .map_err(|e| internal("open the stepped-up cookie", e))?;
+        Ok(delivery.deadline > jiff::Timestamp::now() && delivery.installed(session))
+    }
+
+    /// The sealing context of the browser step-up the page holding the CSRF
+    /// token `csrf` asked for.
+    fn browser_step_up_context(&self, csrf: &str) -> String {
         format!(
-            "step-up-browser:{}:{}",
-            self.issuer,
-            hex::encode(replaced.as_bytes())
+            "step-up-{}",
+            sid_authn::browser_session::BrowserCsrf::operation_key("step-up", &self.issuer, csrf)
         )
     }
 

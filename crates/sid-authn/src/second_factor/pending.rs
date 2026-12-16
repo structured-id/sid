@@ -484,17 +484,11 @@ impl CompletedContext {
 }
 
 /// The key of a browser completion at `issuer` whose pending context the
-/// page held with the CSRF token `csrf`: a domain-separated fingerprint of
-/// that token. It names the record only; the record still answers only the
-/// cookie it binds or the one its own commit installed.
+/// page held with the CSRF token `csrf`. It names the record only; the
+/// record still answers only the cookie it binds or the one its own commit
+/// installed.
 fn browser_completion_key(issuer: &str, csrf: &str) -> String {
-    use sha2::Digest;
-    let mut fingerprint = sha2::Sha256::new();
-    fingerprint.update(b"sid second-factor completion csrf\0");
-    fingerprint.update(issuer.as_bytes());
-    fingerprint.update(b"\0");
-    fingerprint.update(csrf.as_bytes());
-    format!("browser:{}", hex::encode(fingerprint.finalize()))
+    crate::browser_session::BrowserCsrf::operation_key("second-factor completion", issuer, csrf)
 }
 
 /// Whether `session`, a full session whose cookie a browser presents with
