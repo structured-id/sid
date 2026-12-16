@@ -352,6 +352,7 @@ impl sid_authn::login_policy::LoginPolicySource for RequiresOtp {
             mfa: sid_core::models::security_policy::MfaEnforcement::Optional,
             passkey_satisfies_mfa: true,
             account_protection: sid_core::models::AuthLevel::Basic,
+            passkey_enrollment: false,
         })
     }
 }

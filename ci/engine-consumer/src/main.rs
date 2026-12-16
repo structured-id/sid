@@ -2446,6 +2446,10 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
             &sid_authn::generate_next_totp(&totp.shared_secret),
         )
         .await?;
+    // This policy requires no passkey, so the code completes the sign-in.
+    let sid::second_factor::PendingOutcome::SignedIn(completed) = completed else {
+        return Err("a TOTP code owing no passkey completes the sign-in".into());
+    };
     let (second_factor, second_token) = served.bearer(completed.delivery)?;
     let second_claims = served
         .jwt

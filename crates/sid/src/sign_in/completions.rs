@@ -549,6 +549,32 @@ impl SignIn {
         )
     }
 
+    /// Whether the pending sign-in `pending` continues by a step-up of its
+    /// own (RequestStepUp, CompleteStepUp): an admitted sign-in returning from
+    /// another issuer, or a sign-in whose account holds a passkey that meets
+    /// the requirements `login_policy` states now, as after it registered the
+    /// passkey its policy required. The method offered is the policy's choice
+    /// among the account's factors, never a particular credential.
+    pub async fn continues_by_step_up(
+        &self,
+        login_policy: &dyn LoginPolicySource,
+        pending: &Session,
+    ) -> Result<bool, SignInError> {
+        if self.admitted_continuation(pending).await?.is_some() {
+            return Ok(true);
+        }
+        let requirements = self
+            .for_account(
+                &requirements_for(login_policy, None).await?,
+                pending.profile_id,
+            )
+            .await?;
+        Ok(self
+            .admitted_factors(pending.profile_id, &requirements, pending)
+            .await?
+            .contains(&StepUpMethod::Webauthn))
+    }
+
     /// The enrolled factors of `owner` that complete `first` under
     /// `requirements`: a registered passkey whose key method meets them, and
     /// the second factors a local first factor is offered. None is enrolled

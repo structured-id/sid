@@ -632,6 +632,109 @@ fn guarded_identity(
         .unwrap()
 }
 
+/// The auth service behind the same guard, on a loopback port.
+async fn guarded_auth(
+    svc: &TestServices,
+) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
+    use sid_infra::authn::access::{Access, AccessRules};
+    use sid_proto::sid::v1::auth_service_server::AuthServiceServer;
+    let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
+    let access = std::sync::Arc::new(Access::new(
+        std::sync::Arc::new(rules),
+        svc.jwt.shared_verifier(),
+        svc.revocation_cache.clone(),
+        svc.storage.clone(),
+        svc.revocation_cache.clone(),
+    ));
+    let service = access
+        .guard(AuthServiceServer::from_arc(svc.auth.clone()))
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    sid_proto::sid::v1::auth_service_client::AuthServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
+}
+
+/// The account registers a passkey with the account API's token that grants
+/// account.write, at both phases, through the guard; a read-only account
+/// token is refused both phases before the service and registers nothing.
+/// Bug prevented: the passkey registration's declared account access lost
+/// when the method became a sign-in step as well.
+#[tokio::test]
+async fn the_account_api_registers_a_passkey_only_with_account_write() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_proto::sid::v1::WebAuthnRegistrationFinishRequest;
+    let profile = common::test_profile();
+    let svc = provisioned_over(
+        MockStorage::new()
+            .with_system_project()
+            .with_profile(profile.clone()),
+    )
+    .await;
+    let t = tokens(&svc, &profile).await;
+    let mut client = guarded_auth(&svc).await;
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let passkeys = || async {
+        svc.storage
+            .get_credentials_by_profile(
+                profile.id,
+                Some(sid_core::models::CredentialType::WebAuthn),
+            )
+            .await
+            .unwrap()
+            .len()
+    };
+
+    let refused = client
+        .web_authn_registration_start(bearer(Default::default(), &t.read))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+
+    let start = client
+        .web_authn_registration_start(bearer(Default::default(), &t.write))
+        .await
+        .expect("account.write starts the registration")
+        .into_inner();
+    let credential = key.register(&start.options);
+    let refused = client
+        .web_authn_registration_finish(bearer(
+            WebAuthnRegistrationFinishRequest {
+                credential: credential.clone(),
+                ..Default::default()
+            },
+            &t.read,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+    assert_eq!(passkeys().await, 0, "nothing registered for the read token");
+
+    let finished = client
+        .web_authn_registration_finish(bearer(
+            WebAuthnRegistrationFinishRequest {
+                credential,
+                ..Default::default()
+            },
+            &t.write,
+        ))
+        .await
+        .expect("account.write finishes the registration")
+        .into_inner();
+    assert!(finished.credential_id.is_some());
+    assert!(
+        finished.session_id.is_none(),
+        "the account's session is left alone"
+    );
+    assert_eq!(passkeys().await, 1);
+}
+
 /// The tokens the guard tests present, for `profile`: a read-only and a
 /// read-write account API token, an impersonation token carrying both
 /// scopes, and an administrator's own session.

@@ -442,6 +442,27 @@ fn step_up_after_anomaly_names_the_need_not_the_rule() {
     assert!(!status.message().contains("new_device_ip"));
 }
 
+/// Bug prevented: a sign-in that owes only a passkey registration was
+/// refused as a step-up naming nothing, so no client could tell what to do.
+/// The owed registration is named as an enrollment precondition.
+#[test]
+fn a_step_up_names_an_owed_passkey_registration() {
+    use tonic_types::StatusExt;
+    let status: Status = super::refusal::step_up_required(&sid_authn::login_policy::Unmet {
+        acr: None,
+        amr: Vec::new(),
+        max_authentication_age: None,
+        passkey_enrollment: true,
+    })
+    .into();
+    let details = status.get_error_details();
+    assert_eq!(details.error_info().unwrap().reason, "STEP_UP_REQUIRED");
+    let violations = &details.precondition_failure().unwrap().violations;
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].r#type, "MFA_ENROLLMENT");
+    assert_eq!(violations[0].subject, "WEBAUTHN");
+}
+
 /// Every unmet requirement is its own violation by kind (the level, each
 /// missing method, the authentication age), so a client can act on each.
 #[test]
@@ -451,6 +472,7 @@ fn a_step_up_names_every_unmet_requirement() {
         acr: Some(sid_core::models::session::AuthLevel::Standard),
         amr: vec!["hwk".into(), "mfa".into()],
         max_authentication_age: Some(std::time::Duration::from_secs(300)),
+        passkey_enrollment: false,
     })
     .into();
     let details = status.get_error_details();

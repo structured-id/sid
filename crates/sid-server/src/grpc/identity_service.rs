@@ -15,8 +15,8 @@ use sid_core::models::{OperationContext, PrincipalType};
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
 use sid_infra::grpc_error::refuse::{
-    changed_concurrently, invalid_field, missing_field, not_configured, not_found,
-    not_in_this_build, storage_failure,
+    changed_concurrently, dependency_unavailable, invalid_field, missing_field, not_configured,
+    not_found, not_in_this_build, storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus, OrStatus};
 use sid_plugin::storage::StorageBackend;
@@ -34,6 +34,7 @@ pub(crate) fn refusal(e: IdentityError) -> Status {
         E::Enrollment(e) => e.into_status(),
         E::Operation(e) => e.into_status(),
         E::Store(e) => storage_failure(e),
+        E::PolicyUnavailable(e) => dependency_unavailable("login policy", e),
         // A deferring operation's adapter answers with the context's own
         // refusal (see [`deferred`]); reaching here is a broken invariant.
         E::Internal | E::ContextRequired => ApiError::internal().into(),
@@ -203,6 +204,22 @@ impl IdentityServiceImpl {
             revocation_cache,
             feature_flags,
         }
+    }
+
+    /// Follow `policy`, as the installation's sign-ins do.
+    pub fn with_security_policy(mut self, policy: sid_core::models::SecurityPolicy) -> Self {
+        self.identity.set_security_policy(policy);
+        self
+    }
+
+    /// Read the login requirements from `source`, the host's policy, as the
+    /// installation's sign-ins do.
+    pub fn with_login_policy(
+        mut self,
+        source: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+    ) -> Self {
+        self.identity.set_login_policy(source);
+        self
     }
 
     /// The authenticated caller of `request`.

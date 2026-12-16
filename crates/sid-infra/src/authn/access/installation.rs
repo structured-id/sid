@@ -211,6 +211,7 @@ fn protected<'a>(
             kinds,
             scopes,
             permission,
+            ..
         }) => Ok((*kinds, scopes, permission.as_ref())),
     }
 }

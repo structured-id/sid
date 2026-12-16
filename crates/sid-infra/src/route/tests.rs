@@ -134,6 +134,22 @@ fn a_recovery_code_completes_the_pending_sign_in() {
     assert!(cookies.receives_session() && cookies.sets_session());
 }
 
+/// The passkey registration a sign-in owes reads the pending sign-in's
+/// cookie at both phases, and its Finish, declared able to complete the
+/// sign-in, may set the completed session's cookie; its Start sets none.
+/// Bug prevented: the edge in front of several issuers stripping the session
+/// cookie the registration's Finish sets, so a sign-in completed by its
+/// passkey registration delivered no session to the browser.
+#[test]
+fn a_passkey_registration_may_complete_the_pending_sign_in() {
+    let finish = issuer_cookies("/api/sid.v1.authn.AuthService/WebAuthnRegistrationFinish");
+    assert_eq!(finish.session, Some(SessionCookieUse::ReadAndIssue));
+    assert!(finish.receives_session() && finish.sets_session());
+    let start = issuer_cookies("/api/sid.v1.authn.AuthService/WebAuthnRegistrationStart");
+    assert_eq!(start.session, Some(SessionCookieUse::Read));
+    assert!(start.receives_session() && !start.sets_session());
+}
+
 /// A sign-in page enrolls the first factor a pending sign-in is offered from
 /// that context's cookie: both steps receive the session cookie, and neither
 /// sets it, since the enrolled factor completes the sign-in afterwards.

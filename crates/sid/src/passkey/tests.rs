@@ -61,6 +61,50 @@ async fn sign_in_start_tells_nothing_about_the_account() {
     assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{shapes:?}");
 }
 
+/// Under a backup's maintenance a registration's first write (the account's
+/// handle at this RP) commits as a step of signing in, and is refused as a
+/// change of the account. Bug prevented: the registration a pending sign-in
+/// owes refused at its commit by the backup the guard let it through, or an
+/// account's own registration let through it.
+#[tokio::test]
+async fn a_sign_in_s_registration_commits_under_a_backup_and_a_change_does_not() {
+    use sid_core::models::{MaintenanceLevel, MaintenanceTransition};
+    let backend = storage().await;
+    let storage: Arc<dyn StorageBackend> = backend;
+    let passkeys = passkeys(storage.clone());
+    let sign_in = crate::test_support::sign_in(storage.clone());
+    let changing = stored_profile(storage.as_ref(), "changing").await;
+    let signing_in = stored_profile(storage.as_ref(), "signing_in").await;
+    let current = storage.maintenance_state().await.unwrap();
+    let moved = storage
+        .set_maintenance_state(
+            MaintenanceLevel::Backup,
+            current.revision,
+            None,
+            AuditEntry::system("test", "maintenance").into(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(moved, MaintenanceTransition::Set(_)));
+
+    let refused = passkeys
+        .creation_options(&sign_in, changing, MutationPurpose::Change)
+        .await
+        .err();
+    assert!(
+        matches!(&refused, Some(PasskeyError::Store(_))),
+        "a change under a backup: {refused:?}"
+    );
+    let admitted = passkeys
+        .creation_options(&sign_in, signing_in, MutationPurpose::SignIn)
+        .await
+        .err();
+    assert!(
+        admitted.is_none(),
+        "a sign-in step commits under a backup: {admitted:?}"
+    );
+}
+
 /// Bytes that are no WebAuthn response are refused on their field before
 /// any ceremony is looked up or consumed.
 #[test]

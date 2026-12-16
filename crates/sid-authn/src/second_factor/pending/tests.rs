@@ -36,6 +36,8 @@ struct Host {
     policy_writes: Mutex<u32>,
     /// A method the policy written before a commit requires from then on.
     written_requirement: Mutex<Option<String>>,
+    /// Whether the policy requires the account to hold a passkey.
+    passkey: Mutex<bool>,
 }
 
 impl Host {
@@ -94,6 +96,7 @@ impl PendingSignInHost for Host {
             mfa: MfaEnforcement::Required,
             passkey_satisfies_mfa: false,
             account_protection: AuthLevel::Basic,
+            passkey_enrollment: *self.passkey.lock().unwrap(),
         };
         Ok(requirements
             .for_account(&self.store, owner)
@@ -211,6 +214,7 @@ async fn host() -> Host {
         completed: Mutex::default(),
         policy_writes: Mutex::default(),
         written_requirement: Mutex::default(),
+        passkey: Mutex::default(),
     }
 }
 
@@ -256,6 +260,14 @@ fn cookie_secret(signed_in: &SignedIn) -> String {
     }
 }
 
+/// The sign-in an `outcome` completed; these accounts owe no passkey.
+fn finished_sign_in(outcome: PendingOutcome) -> SignedIn {
+    match outcome {
+        PendingOutcome::SignedIn(signed_in) => signed_in,
+        PendingOutcome::RegisterPasskey => panic!("no passkey registration is owed"),
+    }
+}
+
 /// A completion ends the pending context once: the session it commits has
 /// the factor's method at standard assurance, and a retry of the same
 /// context after a lost reply, or a concurrent completion that lost, gets
@@ -264,16 +276,18 @@ fn cookie_secret(signed_in: &SignedIn) -> String {
 async fn a_completion_commits_once_and_a_lost_reply_is_answered_again() {
     let h = host().await;
     let (pending, _) = pending(&h).await;
-    let signed_in = complete_second_factor(
-        &h,
-        pending.clone(),
-        "otp",
-        CeremonyClient::Browser,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let signed_in = finished_sign_in(
+        complete_second_factor(
+            &h,
+            pending.clone(),
+            "otp",
+            CeremonyClient::Browser,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
     let session = h
         .store
         .get_session(signed_in.session_id)
@@ -296,9 +310,11 @@ async fn a_completion_commits_once_and_a_lost_reply_is_answered_again() {
     assert_eq!(again.session_id, signed_in.session_id);
     assert_eq!(cookie_secret(&again), cookie_secret(&signed_in));
 
-    let lost = complete_second_factor(&h, pending, "otp", CeremonyClient::Browser, None, None)
-        .await
-        .unwrap();
+    let lost = finished_sign_in(
+        complete_second_factor(&h, pending, "otp", CeremonyClient::Browser, None, None)
+            .await
+            .unwrap(),
+    );
     assert_eq!(lost.session_id, signed_in.session_id);
 }
 
@@ -434,16 +450,18 @@ async fn a_policy_written_before_the_commit_decides_the_completion_again() {
     h.write_policy().await;
     let (pending, _) = pending(&h).await;
     *h.policy_writes.lock().unwrap() = 1;
-    let signed_in = complete_second_factor(
-        &h,
-        pending.clone(),
-        "otp",
-        CeremonyClient::Browser,
-        None,
-        None,
-    )
-    .await
-    .expect("the completion is decided again under the policy written");
+    let signed_in = finished_sign_in(
+        complete_second_factor(
+            &h,
+            pending.clone(),
+            "otp",
+            CeremonyClient::Browser,
+            None,
+            None,
+        )
+        .await
+        .expect("the completion is decided again under the policy written"),
+    );
     assert!(
         h.store
             .get_session(signed_in.session_id)
@@ -537,6 +555,150 @@ async fn a_completion_decided_again_spends_its_recovery_code_once() {
     assert_eq!(signed_in_sessions(&h, pending.profile_id).await, 1);
 }
 
+/// A recovery code verified while the sign-in still owes its passkey is kept
+/// with the context before it is spent, and counts only once spent: a stop
+/// between the two writes leaves the code unspent and the context proving
+/// nothing more, and the same code then verifies again into the
+/// registration step, spent once. Bug prevented: a code spent while the
+/// context kept nothing, refused on retry and counted as a failed sign-in.
+#[tokio::test]
+async fn a_recovery_code_kept_before_its_spend_counts_only_once_spent() {
+    let h = host().await;
+    *h.passkey.lock().unwrap() = true;
+    let (pending, _) = pending(&h).await;
+    let hashes: Vec<String> = ["AAAA-1111", "BBBB-2222"]
+        .iter()
+        .map(|code| crate::hash_code(&crate::normalize_code(code)))
+        .collect();
+    let set = Credential::new(
+        pending.profile_id,
+        CredentialType::Recovery,
+        CredentialData::new(serde_json::to_vec(&hashes).unwrap()),
+        None,
+    );
+    h.store.create_credential(&set, ctx()).await.unwrap();
+    let ceremonies = crate::second_factor::FactorCeremonies::<ProfileId>::new(
+        "https://sid.example.com".to_string(),
+        "profile",
+        Arc::new(InProcessCeremonyState::new()),
+        h.keys.clone(),
+    );
+    let spend = || async {
+        ceremonies
+            .recovery_spend(&h.store, pending.profile_id, "AAAA-1111")
+            .await
+            .unwrap()
+            .0
+    };
+
+    // The process stops after the factor is kept, before the spend commits.
+    let factor = CompletingFactor::from(crate::second_factor::RECOVERY_CODE_AMR);
+    assert!(h.proofs.keep_factor(&pending, &factor, true).await.unwrap());
+    assert!(
+        !may_register_passkey(&h, &pending).await.unwrap(),
+        "an unspent code proves nothing"
+    );
+
+    // The retry with the same code verifies, spends it and owes the passkey.
+    let outcome = complete_second_factor(
+        &h,
+        pending.clone(),
+        crate::second_factor::RECOVERY_CODE_AMR,
+        CeremonyClient::Browser,
+        None,
+        Some(spend().await),
+    )
+    .await
+    .expect("the same code verifies again");
+    assert!(matches!(outcome, PendingOutcome::RegisterPasskey));
+    assert!(may_register_passkey(&h, &pending).await.unwrap());
+    assert_eq!(
+        crate::second_factor::codes_left(&h.store, pending.profile_id)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// Two pending sign-ins verify the same recovery code at once while each
+/// still owes its passkey: one spend commits, and only that context counts
+/// the code. The other, whose spend lost, proves nothing more. Bug
+/// prevented: one single-use code completing two sign-ins, the loser taking
+/// the winner's spend as its own.
+#[tokio::test]
+async fn a_recovery_code_counts_only_for_the_context_that_spent_it() {
+    let h = host().await;
+    *h.passkey.lock().unwrap() = true;
+    let (first, _) = pending(&h).await;
+    let mut second = Session::new_awaiting_second_factor(
+        first.profile_id,
+        None,
+        AuthLevel::Basic,
+        vec!["pwd".to_string()],
+    );
+    BrowserCredential::bind(&mut second);
+    let hashes: Vec<String> = ["AAAA-1111", "BBBB-2222"]
+        .iter()
+        .map(|code| crate::hash_code(&crate::normalize_code(code)))
+        .collect();
+    let set = Credential::new(
+        first.profile_id,
+        CredentialType::Recovery,
+        CredentialData::new(serde_json::to_vec(&hashes).unwrap()),
+        None,
+    );
+    h.store.create_credential(&set, ctx()).await.unwrap();
+    let ceremonies = crate::second_factor::FactorCeremonies::<ProfileId>::new(
+        "https://sid.example.com".to_string(),
+        "profile",
+        Arc::new(InProcessCeremonyState::new()),
+        h.keys.clone(),
+    );
+    // Both read the set before either spends.
+    let spend = || async {
+        ceremonies
+            .recovery_spend(&h.store, first.profile_id, "AAAA-1111")
+            .await
+            .unwrap()
+            .0
+    };
+    let for_first = spend().await;
+    // The second's spend, read before the first committed, then loses.
+    let for_second = spend().await;
+    let factor = CompletingFactor::from(crate::second_factor::RECOVERY_CODE_AMR);
+    // The second keeps its evidence first and is then outrun by the first.
+    assert!(h.proofs.keep_factor(&second, &factor, true).await.unwrap());
+    let won = complete_second_factor(
+        &h,
+        first.clone(),
+        crate::second_factor::RECOVERY_CODE_AMR,
+        CeremonyClient::Browser,
+        None,
+        Some(for_first),
+    )
+    .await
+    .expect("the first spend commits");
+    assert!(matches!(won, PendingOutcome::RegisterPasskey));
+    assert!(may_register_passkey(&h, &first).await.unwrap());
+    // The second's spend of the code already spent commits nothing.
+    assert!(
+        complete_second_factor(
+            &h,
+            second.clone(),
+            crate::second_factor::RECOVERY_CODE_AMR,
+            CeremonyClient::Browser,
+            None,
+            Some(for_second),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        !may_register_passkey(&h, &second).await.unwrap(),
+        "the code paid for the first context only"
+    );
+}
+
 /// A policy written again before the second commit is not chased further:
 /// the completion is fenced, nothing commits and the context stays pending.
 #[tokio::test]
@@ -583,6 +745,7 @@ fn a_factor_completes_at_the_level_it_reaches() {
         mfa: MfaEnforcement::Optional,
         passkey_satisfies_mfa: true,
         account_protection: AuthLevel::Basic,
+        passkey_enrollment: false,
     };
     let now = Timestamp::now();
     let passkey = CompletingFactor {

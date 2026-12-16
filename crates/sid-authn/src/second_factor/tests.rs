@@ -270,6 +270,7 @@ fn requirements(mfa: sid_core::models::MfaEnforcement) -> LoginRequirements {
         mfa,
         passkey_satisfies_mfa: false,
         account_protection: AuthLevel::Basic,
+        passkey_enrollment: false,
     }
 }
 
@@ -323,6 +324,90 @@ async fn offered_and_enrollable_factors_follow_the_accounts_protection() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// What is tested: under a policy requiring a passkey, the next step of a
+/// password sign-in is exactly one. Without MFA owed the authentication is
+/// met, so only the passkey registration is offered and no TOTP is asked.
+/// With MFA owed and no factor yet, TOTP enrollment comes first (registering
+/// a key alone meets no MFA). With an enrolled TOTP the account's
+/// protection is proved by it first. Once the account holds an active
+/// passkey nothing is owed for the enrollment.
+/// Bug prevented: a sign-in that only owes the registration being asked for
+/// a TOTP code, or offered a choice when one step is allowed.
+#[tokio::test]
+async fn a_required_passkey_is_the_one_next_step_once_authenticated() {
+    use sid_core::models::MfaEnforcement;
+    let f = fixture().await;
+    let alice = account(&f).await;
+    let now = jiff::Timestamp::now();
+    let first = crate::login_policy::local_authentication(
+        alice,
+        AuthLevel::Basic,
+        &["pwd".to_string()],
+        now,
+    );
+    let owing = |mfa| {
+        let mut r = requirements(mfa);
+        r.passkey_enrollment = true;
+        r
+    };
+
+    let optional = owing(MfaEnforcement::Optional)
+        .for_account(&f.store, alice)
+        .await
+        .unwrap();
+    assert!(
+        offered_factors(&f.store, alice, &optional, &first, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        enrollable_factors(&f.store, alice, &optional, &first, false, now)
+            .await
+            .unwrap(),
+        vec![StepUpMethod::Webauthn]
+    );
+
+    let required = owing(MfaEnforcement::Required)
+        .for_account(&f.store, alice)
+        .await
+        .unwrap();
+    assert_eq!(
+        enrollable_factors(&f.store, alice, &required, &first, false, now)
+            .await
+            .unwrap(),
+        vec![StepUpMethod::Totp]
+    );
+
+    enrolled(&f, alice).await;
+    let protected = owing(MfaEnforcement::Optional)
+        .for_account(&f.store, alice)
+        .await
+        .unwrap();
+    assert!(protected.passkey_enrollment);
+    assert_eq!(
+        offered_factors(&f.store, alice, &protected, &first, now)
+            .await
+            .unwrap(),
+        vec![StepUpMethod::Totp, StepUpMethod::RecoveryCode]
+    );
+
+    let passkey = Credential::new(
+        alice,
+        CredentialType::WebAuthn,
+        CredentialData::new(vec![1]),
+        None,
+    );
+    f.store.create_credential(&passkey, ctx()).await.unwrap();
+    assert!(
+        !owing(MfaEnforcement::Optional)
+            .for_account(&f.store, alice)
+            .await
+            .unwrap()
+            .passkey_enrollment
     );
 }
 

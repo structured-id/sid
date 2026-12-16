@@ -2061,6 +2061,8 @@ impl TestServices {
             cascade_service.clone(),
         ));
         let data_export = Arc::new(DataExportService::new(storage.clone()));
+        let identity_security_policy = security_policy.clone();
+        let identity_login_policy = login_policy.clone();
 
         let auth = build_auth_service(
             storage.clone(),
@@ -2091,7 +2093,7 @@ impl TestServices {
         });
 
         let tokens = jwt.shared_verifier();
-        let identity = Arc::new(IdentityServiceImpl::new(
+        let identity = IdentityServiceImpl::new(
             storage.clone(),
             tokens.clone(),
             revocation_cache.clone(),
@@ -2099,7 +2101,16 @@ impl TestServices {
             cascade_service.clone(),
             closure_service,
             data_export,
-        ));
+        );
+        // The same policy the sign-ins of these services follow.
+        let identity = match identity_security_policy {
+            Some(policy) => identity.with_security_policy(policy),
+            None => identity,
+        };
+        let identity = Arc::new(match identity_login_policy {
+            Some(source) => identity.with_login_policy(source),
+            None => identity,
+        });
 
         let project = Arc::new(ProjectServiceImpl::new(
             storage.clone(),

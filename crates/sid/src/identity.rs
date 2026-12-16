@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use sid_authn::caller::{Caller, CallerError};
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::data_export::DataExportService;
+use sid_authn::login_policy::LoginPolicySource;
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_authn::passkey_prompt;
 use sid_authn::revocation_cascade::RevocationCascadeService;
@@ -89,6 +90,9 @@ pub enum IdentityError {
     /// The store failed.
     #[error("store: {0}")]
     Store(#[from] SidError),
+    /// The login policy the sign-ins follow cannot be read now.
+    #[error(transparent)]
+    PolicyUnavailable(#[from] sid_authn::login_policy::LoginPolicyUnavailable),
     /// A failure of this installation (a broken invariant); its cause is in
     /// the log, not the refusal.
     #[error("internal error")]
@@ -387,6 +391,12 @@ pub struct Identity {
     cascade: Arc<RevocationCascadeService>,
     closure: Arc<AccountClosureService>,
     export: Arc<DataExportService>,
+    /// The installation's security policy, the one its sign-ins follow.
+    policy: SecurityPolicy,
+    /// The login requirements its sign-ins are admitted under.
+    login_policy: Arc<dyn LoginPolicySource>,
+    /// Whether the host states the login requirements itself.
+    host_login_policy: bool,
 }
 
 impl Identity {
@@ -396,12 +406,32 @@ impl Identity {
         closure: Arc<AccountClosureService>,
         export: Arc<DataExportService>,
     ) -> Self {
+        let policy = SecurityPolicy::ce_default();
         Self {
             storage,
             cascade,
             closure,
             export,
+            login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(&policy)),
+            policy,
+            host_login_policy: false,
         }
+    }
+
+    /// Follow `policy`, as the installation's sign-ins do; its login
+    /// requirements apply unless the host states its own.
+    pub fn set_security_policy(&mut self, policy: SecurityPolicy) {
+        if !self.host_login_policy {
+            self.login_policy = Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(&policy));
+        }
+        self.policy = policy;
+    }
+
+    /// Read the login requirements from `source`, the host's policy, as the
+    /// installation's sign-ins do.
+    pub fn set_login_policy(&mut self, source: Arc<dyn LoginPolicySource>) {
+        self.login_policy = source;
+        self.host_login_policy = true;
     }
 
     /// `profile_id`'s email contact spelled exactly `address`, created
@@ -561,6 +591,28 @@ impl Identity {
             .unwrap_or_default())
     }
 
+    /// The passkey prompt the installation's sign-ins are admitted under: its
+    /// own prompt settings, Required exactly when the login requirements owe
+    /// a passkey before a full session. A prompt the requirements do not
+    /// enforce is never shown as mandatory; it stays an encouragement.
+    async fn prompt_config(
+        &self,
+    ) -> Result<sid_core::models::security_policy::PasskeyPromptConfig, IdentityError> {
+        use sid_core::models::security_policy::PasskeyPromptMode as Mode;
+        let required = self
+            .login_policy
+            .requirements(None)
+            .await?
+            .passkey_enrollment;
+        let mut config = self.policy.passkey_prompt.clone();
+        config.mode = match (required, config.mode) {
+            (true, _) => Mode::Required,
+            (false, Mode::Required) => Mode::Encouraged,
+            (false, mode) => mode,
+        };
+        Ok(config)
+    }
+
     /// The prompt as `stored_state` leaves it for `profile_id`, signed in
     /// with `signed_in_with`.
     async fn passkey_prompt_state(
@@ -570,8 +622,7 @@ impl Identity {
         signed_in_with: &[String],
     ) -> Result<sid_proto::sid::v1::PasskeyPromptState, IdentityError> {
         use sid_core::models::security_policy::PasskeyPromptMode as Mode;
-        let policy = SecurityPolicy::ce_default();
-        let config = &policy.passkey_prompt;
+        let config = &self.prompt_config().await?;
 
         // A failed read fails the call: answering "no passkey" would prompt,
         // or under Required demand, a passkey the profile already has.
@@ -1128,7 +1179,7 @@ impl Identity {
                         self.storage.as_ref(),
                         caller,
                         credential.credential_type,
-                        SecurityPolicy::ce_default().auth.passkey_satisfies_mfa,
+                        self.policy.auth.passkey_satisfies_mfa,
                     )
                     .await
                     .map_err(IdentityError::from)?;
@@ -1389,7 +1440,7 @@ impl Identity {
         req: RecordPasskeyPromptDismissalRequest,
     ) -> Result<RecordPasskeyPromptDismissalResponse, IdentityError> {
         let profile_id = caller.profile_id;
-        let policy = SecurityPolicy::ce_default();
+        let config = self.prompt_config().await?;
         let signed_in_with = self.signed_in_with(caller).await?;
         // One dismissal per operation key: a retry answers with the prompt as
         // the first commit left it and counts no second skip.
@@ -1400,7 +1451,7 @@ impl Identity {
             .execute(&*self.storage, || async {
                 let updated = passkey_prompt::record_dismissal(
                     self.stored_passkey_prompt(profile_id).await?,
-                    policy.passkey_prompt.skip_cooldown_days,
+                    config.skip_cooldown_days,
                 );
                 let metadata = ProfileMetadata::new(
                     profile_id,

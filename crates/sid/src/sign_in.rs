@@ -644,6 +644,21 @@ impl SignIn {
         let now = Timestamp::now();
         let first = sid_authn::login_policy::local_authentication(profile_id, assurance, amr, now);
         let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
+        // An anomaly asks a second factor whatever the requirements: that
+        // factor comes first, and an owed passkey registration after it.
+        let factor_first;
+        let requirements = if matches!(
+            owed,
+            SignInError::Rules(SignInRefusal::StepUpAfterAnomaly(_))
+        ) && requirements.passkey_enrollment
+        {
+            let mut without = requirements.clone();
+            without.passkey_enrollment = false;
+            factor_first = without;
+            &factor_first
+        } else {
+            requirements
+        };
         let factors = sid_authn::second_factor::offered_factors(
             credentials,
             profile_id,
@@ -1273,7 +1288,7 @@ impl SignIn {
         client: CeremonyClient,
         native_key: Option<&str>,
         spend: Option<FactorSpend>,
-    ) -> Result<SignedIn, SignInError> {
+    ) -> Result<sid_authn::second_factor::pending::PendingOutcome, SignInError> {
         sid_authn::second_factor::pending::complete_second_factor(
             &self.pending_host(login_policy),
             pending,
@@ -1281,6 +1296,38 @@ impl SignIn {
             client,
             native_key,
             spend,
+        )
+        .await
+    }
+
+    /// Whether the pending sign-in `pending` may register the passkey it
+    /// owes now, under the requirements `login_policy` states.
+    pub async fn may_register_passkey(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::may_register_passkey(
+            &self.pending_host(login_policy),
+            pending,
+        )
+        .await
+    }
+
+    /// Complete the pending sign-in `pending` once it registered the passkey
+    /// it owed, delivered to `client` as a second-factor completion is.
+    pub async fn complete_registration(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: Session,
+        client: CeremonyClient,
+        native_key: Option<&str>,
+    ) -> Result<SignedIn, SignInError> {
+        sid_authn::second_factor::pending::complete_registration(
+            &self.pending_host(login_policy),
+            pending,
+            client,
+            native_key,
         )
         .await
     }

@@ -140,6 +140,67 @@ async fn the_session_context_is_read_with_a_post_only() {
     assert_eq!(body["csrfToken"], csrf);
 }
 
+// The installation's own page registers a passkey for its signed-in account
+// with the session cookie, at both phases, through the guard: the account's
+// session is the caller, nothing changes it, and a call without the page's
+// CSRF token is refused. Bug prevented: the registration reading only a
+// bearer token, so the console's own session, admitted by the guard, could
+// not register a passkey.
+#[tokio::test]
+async fn the_own_page_registers_a_passkey_with_its_session_cookie() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_proto::sid::v1::authn::{
+        WebAuthnRegistrationFinishRequest, WebAuthnRegistrationStartRequest,
+    };
+    let svc = TestServices::new(MockStorage::new());
+    let (session, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    svc.storage
+        .create_profile(
+            &sid_core::models::Profile {
+                id: session.profile_id,
+                ..sid_core::models::Profile::new(Some("console_owner"))
+            },
+            AuditEntry::system("test", "profile").into(),
+        )
+        .await
+        .unwrap();
+    let mut client = served(&svc).await;
+    let with_cookie = |csrf: Option<&str>| {
+        let mut request = from_browser(&svc, &secret, Some(PAGE), csrf);
+        std::mem::take(request.metadata_mut())
+    };
+
+    let mut refused = tonic::Request::new(WebAuthnRegistrationStartRequest::default());
+    *refused.metadata_mut() = with_cookie(None);
+    let refused = client
+        .web_authn_registration_start(refused)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+
+    let mut start = tonic::Request::new(WebAuthnRegistrationStartRequest::default());
+    *start.metadata_mut() = with_cookie(Some(&csrf));
+    let start = client
+        .web_authn_registration_start(start)
+        .await
+        .expect("the own session starts the registration")
+        .into_inner();
+    let mut key = SoftAuthenticator::new(PAGE, "sid.example.com");
+    let mut finish = tonic::Request::new(WebAuthnRegistrationFinishRequest {
+        credential: key.register(&start.options),
+        ..Default::default()
+    });
+    *finish.metadata_mut() = with_cookie(Some(&csrf));
+    let finished = client
+        .web_authn_registration_finish(finish)
+        .await
+        .expect("the own session finishes the registration");
+    assert!(finished.metadata().get("set-cookie").is_none());
+    let finished = finished.into_inner();
+    assert!(finished.credential_id.is_some());
+    assert!(finished.session_id.is_none(), "the session is left alone");
+}
+
 /// A signed-in browser: its stored session, cookie secret and CSRF token.
 async fn signed_in(storage: &dyn StorageBackend) -> (Session, BrowserSecret, String) {
     let secret = BrowserSecret::generate();
