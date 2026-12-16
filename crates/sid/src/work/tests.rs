@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::auth_mail::{AuthMailDelivery, MailError, OwedMail};
 use crate::test_support::{keys, storage};
+use sid_authn::auth_mail::{AuthMailDelivery, MailError, OwedMail};
 
 /// A delivery the assembly never calls.
 struct Unused;

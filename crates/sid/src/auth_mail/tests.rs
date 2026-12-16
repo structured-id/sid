@@ -1,4 +1,5 @@
 use super::*;
+use sid_authn::auth_mail::MailError;
 use sid_authn::otp::{CodeDelivery, CodeDestination, OtpPurpose};
 use sid_plugin::{StorageBackend, WorkStore};
 

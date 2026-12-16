@@ -23,6 +23,30 @@ fn the_link_names_session_and_token_on_the_page() {
     );
 }
 
+/// A page configured with its own `session` or `token` still yields one of
+/// each, this session's and this token, every other pair kept in its order:
+/// the pages read each as a single value. Bug prevented: the pair appended
+/// beside the page's own, so the page read a list or the configured value.
+#[test]
+fn the_link_names_one_session_and_one_token() {
+    let page = url::Url::parse(
+        "https://id.sid.example.com/account/reset?lang=en&session=old&token=old&theme=dark",
+    )
+    .unwrap();
+    let id = uuid::Uuid::now_v7();
+    let link = link(&page, id, "t0k");
+    let pairs: Vec<(String, String)> = link.query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs,
+        [
+            ("lang".to_owned(), "en".to_owned()),
+            ("theme".to_owned(), "dark".to_owned()),
+            ("session".to_owned(), id.to_string()),
+            ("token".to_owned(), "t0k".to_owned()),
+        ]
+    );
+}
+
 /// A refusal by the server or the mailbox ends the work, an unknown result
 /// is ambiguous, and a transient failure or a provider not configured now is
 /// tried again.

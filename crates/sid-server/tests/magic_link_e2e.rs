@@ -314,8 +314,9 @@ async fn test_magic_link_token_uniqueness() {
 
 // ── Delivery of the link ────────────────────────────────────────────────────
 
-use sid::auth_mail::{AuthMailDelivery, MagicLinkMail};
+use sid::auth_mail::MagicLinkMail;
 use sid::auth_mail::{MailTransport, StandardMail};
+use sid_authn::auth_mail::AuthMailDelivery;
 use sid_authn::work_runner::{WorkHandler, WorkOutcome};
 use sid_core::models::{ClaimedWork, MAGIC_LINK_EMAIL_KIND, WorkKind};
 use sid_plugin::notification::{

@@ -299,7 +299,7 @@ pub fn magic_link_mail(
 pub fn stored_mail(
     storage: &Arc<dyn StorageBackend>,
     keys: &Arc<dyn sid_keys::KeyManager>,
-) -> Arc<dyn sid::auth_mail::AuthMailDelivery> {
+) -> Arc<dyn sid_authn::auth_mail::AuthMailDelivery> {
     Arc::new(crate::auth_mail::stored_mail(storage.clone(), keys.clone()))
 }
 

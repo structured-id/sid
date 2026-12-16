@@ -470,18 +470,9 @@ fn form_request<T>(
 ) -> Result<(Request<T>, bool), Response<HttpBody>> {
     let (metadata, extensions, protocol) = request.into_parts();
     let mut form = Form::parse(protocol.body.as_ref()).map_err(oauth_http::invalid_request)?;
-    let basic = uses_basic(&metadata);
+    let basic = oauth_http::uses_basic(&metadata);
     let typed = build(&mut form, protocol.issuer_handle);
     Ok((Request::from_parts(metadata, extensions, typed), basic))
-}
-
-/// Whether the request authenticates its client with HTTP Basic (RFC 7617).
-fn uses_basic(metadata: &MetadataMap) -> bool {
-    metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
 }
 
 /// `value` under `name` in `body` when it is set.
