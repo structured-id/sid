@@ -696,23 +696,15 @@ impl SecondFactors {
             LiveCaller::Pending(_, client) => sign_in.serves(*client)?,
         }
         let profile_id = caller.profile_id();
-        let identity = profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
-
         // The active TOTP credential only, its use recorded only while it is
         // still active; a wrong code counts against the sign-in budget.
-        match self
-            .ceremonies
-            .verify_totp(credentials(sign_in), sign_in.keys(), profile_id, code)
-            .await
-        {
-            Ok(()) => {}
-            Err(FactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                return Err(SecondFactorError::AuthenticationFailed);
-            }
-            Err(e) => return Err(e.into()),
-        }
+        Self::judged_within_budget(sign_in, profile_id, client_ip, async {
+            self.ceremonies
+                .verify_totp(credentials(sign_in), sign_in.keys(), profile_id, code)
+                .await
+                .map_err(SecondFactorError::from)
+        })
+        .await?;
         let storage = sign_in.storage();
 
         let session_id = match caller {
@@ -888,24 +880,22 @@ impl SecondFactors {
                 register_passkey: true,
             });
         }
-        let identity = profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
         // The code is spent only in the commit that completes the sign-in:
         // a completion refused (the pending context ended, the policy or the
         // first factor changed) or lost to a concurrent one spends nothing.
         // The checks here answer early; the commit makes them again.
+        sign_in.refuse_if_locked(&profile_id.to_string()).await?;
         sign_in
             .second_factor_requirements(login_policy, &pending, amr)
             .await?;
         sign_in.first_factor_fence(&pending).await?;
-        let (spend, remaining) = match self.recovery_spend(sign_in, profile_id, code).await {
-            Ok(spend) => spend,
-            Err(SecondFactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                return Err(SecondFactorError::AuthenticationFailed);
-            }
-            Err(e) => return Err(e),
-        };
+        let (spend, remaining) = Self::judged_within_budget(
+            sign_in,
+            profile_id,
+            client_ip,
+            self.recovery_spend(sign_in, profile_id, code),
+        )
+        .await?;
         let pending_id = pending.id;
         let signed_in = match sign_in
             .complete_second_factor(login_policy, pending, amr, client, native_key, Some(spend))
@@ -1133,18 +1123,48 @@ impl SecondFactors {
     /// Complete a step-up of the session `caller` names with the proof
     /// `request` carries: the elevation is stored together with the
     /// session's rotated credential, which the response delivers in its
-    /// metadata; the credential this call came with gains nothing.
+    /// metadata; the credential this call came with gains nothing. The proof
+    /// spends the account's sign-in budget, a wrong one counted against
+    /// `client_ip`.
     pub async fn step_up_complete(
         &self,
         sign_in: &SignIn,
         caller: StepUpCaller<'_>,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
         match caller {
-            StepUpCaller::Token(verified) => self.token_step_up(sign_in, verified, request).await,
-            StepUpCaller::Browser(session) => {
-                self.browser_step_up(sign_in, *session, request).await
+            StepUpCaller::Token(verified) => {
+                self.token_step_up(sign_in, verified, request, client_ip)
+                    .await
             }
+            StepUpCaller::Browser(session) => {
+                self.browser_step_up(sign_in, *session, request, client_ip)
+                    .await
+            }
+        }
+    }
+
+    /// `judging`, the verification of a second-factor proof of
+    /// `profile_id`'s account, within the account's sign-in budget: a
+    /// locked-out account has nothing judged, and a wrong proof is counted
+    /// against `client_ip`. One budget for every context a proof is given in
+    /// (a pending sign-in, a step-up of a live session), shared by every
+    /// replica.
+    async fn judged_within_budget<T>(
+        sign_in: &SignIn,
+        profile_id: ProfileId,
+        client_ip: Option<std::net::IpAddr>,
+        judging: impl std::future::Future<Output = Result<T, SecondFactorError>>,
+    ) -> Result<T, SecondFactorError> {
+        let identity = profile_id.to_string();
+        sign_in.refuse_if_locked(&identity).await?;
+        match judging.await {
+            Err(SecondFactorError::AuthenticationFailed) => {
+                sign_in.record_failed_login(&identity, client_ip).await?;
+                Err(SecondFactorError::AuthenticationFailed)
+            }
+            judged => judged,
         }
     }
 
@@ -1169,19 +1189,13 @@ impl SecondFactors {
         request: CompleteStepUpRequest,
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
-        let identity = pending.profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
-        let (amr_methods, level, spend) = match self
-            .judge_step_up(sign_in, &pending.id.to_string(), &pending, request)
-            .await
-        {
-            Ok(judged) => judged,
-            Err(SecondFactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                return Err(SecondFactorError::AuthenticationFailed);
-            }
-            Err(e) => return Err(e),
-        };
+        let (amr_methods, level, spend) = Self::judged_within_budget(
+            sign_in,
+            pending.profile_id,
+            client_ip,
+            self.judge_step_up(sign_in, &pending.id.to_string(), &pending, request),
+        )
+        .await?;
         // Every method the proof records completes the context, at the level
         // it reaches: a passkey's key method with `pop` and `mfa`, a code's
         // own method.
@@ -1362,6 +1376,7 @@ impl SecondFactors {
         sign_in: &SignIn,
         verified: &Verified,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
         verified.require_installation()?;
         // The step-up rotates a bearer token: refused before any proof is
@@ -1380,9 +1395,13 @@ impl SecondFactors {
             .get_session(session_id)
             .await?
             .ok_or(SecondFactorError::SessionEnded)?;
-        let (amr_methods, target_level, spend) = self
-            .judge_step_up(sign_in, &claims.sid, &session, request)
-            .await?;
+        let (amr_methods, target_level, spend) = Self::judged_within_budget(
+            sign_in,
+            profile_id,
+            client_ip,
+            self.judge_step_up(sign_in, &claims.sid, &session, request),
+        )
+        .await?;
 
         let (expected, elevated) = self
             .authenticated(sign_in, session_id, |active| {
@@ -1485,6 +1504,7 @@ impl SecondFactors {
         sign_in: &SignIn,
         session: Session,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
         let (Some(replaced), Some(csrf)) = (session.browser_secret_hash, session.browser_csrf)
         else {
@@ -1492,9 +1512,13 @@ impl SecondFactors {
         };
         let profile_id = session.profile_id;
         let session_id = session.id;
-        let (amr_methods, target_level, spend) = self
-            .judge_step_up(sign_in, &session_id.to_string(), &session, request)
-            .await?;
+        let (amr_methods, target_level, spend) = Self::judged_within_budget(
+            sign_in,
+            profile_id,
+            client_ip,
+            self.judge_step_up(sign_in, &session_id.to_string(), &session, request),
+        )
+        .await?;
         let (expected, mut elevated) = self
             .authenticated(sign_in, session_id, |active| {
                 active.elevate(target_level);

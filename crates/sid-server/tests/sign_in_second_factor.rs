@@ -979,6 +979,50 @@ async fn wrong_codes_lock_the_account_out() {
     assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
 }
 
+/// Wrong step-up proofs of a signed-in session count against the same
+/// sign-in budget as a pending sign-in's: past it the step-up is locked
+/// out, the right code included. Bug prevented: CompleteStepUp judging codes
+/// without the lockout or the count, so a stolen session token could guess
+/// the account's TOTP without limit.
+#[tokio::test]
+async fn wrong_step_up_codes_lock_the_account_out() {
+    use sid_proto::sid::v1::{CompleteStepUpRequest, complete_step_up_request};
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _) = services(Some(&seed)).await;
+    let pending_token = bearer(&native_sign_in(&svc).await.unwrap());
+    let signed_in = verify_with_token(
+        &svc,
+        &pending_token,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect("the sign-in completes");
+    let token = bearer(&signed_in);
+    let right = sid_authn::generate_next_totp(&seed);
+    let wrong = if right == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let step_up = |code: &str| {
+        svc.auth.complete_step_up(with_token(
+            &token,
+            CompleteStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+                challenge_id: None,
+                proof: Some(complete_step_up_request::Proof::TotpCode(code.to_string())),
+            },
+        ))
+    };
+
+    for _ in 0..5 {
+        let refused = step_up(wrong).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    }
+    let locked = step_up(&right).await.unwrap_err();
+    assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
+}
+
 /// The pending context authorizes no application grant and no account
 /// operation, and completes once only: a repeat receives the sign-in that
 /// completion committed and creates no second one.

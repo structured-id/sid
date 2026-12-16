@@ -3019,15 +3019,18 @@ impl AuthService for AuthServiceImpl {
         };
         if request.metadata().get("authorization").is_none() {
             let completed = match self.browser_step_up_session(&request).await? {
-                BrowserStepUp::Live(session) => self
-                    .second_factors
-                    .step_up_complete(
-                        &self.sign_ins,
-                        sid::second_factor::StepUpCaller::Browser(session),
-                        request.into_inner(),
-                    )
-                    .await
-                    .map_err(second_factor_refusal)?,
+                BrowserStepUp::Live(session) => {
+                    let client_ip = self.client_ip(&request)?;
+                    self.second_factors
+                        .step_up_complete(
+                            &self.sign_ins,
+                            sid::second_factor::StepUpCaller::Browser(session),
+                            request.into_inner(),
+                            client_ip,
+                        )
+                        .await
+                        .map_err(second_factor_refusal)?
+                }
                 BrowserStepUp::Pending(pending) => {
                     let client_ip = self.client_ip(&request)?;
                     self.second_factors
@@ -3126,12 +3129,14 @@ impl AuthService for AuthServiceImpl {
                 };
             }
         };
+        let client_ip = self.client_ip(&request)?;
         let completed = self
             .second_factors
             .step_up_complete(
                 &self.sign_ins,
                 sid::second_factor::StepUpCaller::Token(&verified),
                 request.into_inner(),
+                client_ip,
             )
             .await
             .map_err(second_factor_refusal)?;
