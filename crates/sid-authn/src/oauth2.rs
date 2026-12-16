@@ -275,6 +275,23 @@ impl fmt::Debug for TokenResponse {
     }
 }
 
+/// The token endpoint's answer to a grant every issuer issues, as the API's
+/// message: what each issuer's adapter projects, the same for all of them.
+#[cfg(feature = "oidc-provider")]
+impl From<TokenResponse> for sid_proto::sid::v1::OAuth2TokenResponse {
+    fn from(response: TokenResponse) -> Self {
+        Self {
+            access_token: response.access_token,
+            token_type: response.token_type,
+            expires_in: response.expires_in,
+            refresh_token: response.refresh_token,
+            id_token: response.id_token,
+            scope: response.scope,
+            issued_token_type: None,
+        }
+    }
+}
+
 /// What an ID token carries beyond the authentication and the subject. No
 /// Profile claim: those reach UserInfo from the holder's approved
 /// disclosure.

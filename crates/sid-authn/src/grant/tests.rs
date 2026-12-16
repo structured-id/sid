@@ -16,6 +16,32 @@ use uuid::Uuid;
 use super::*;
 use crate::oauth2::compute_s256_challenge;
 
+/// A grant is selected as every issuer selects it: a common grant before
+/// any the composition serves, even when the composition claims its name;
+/// a grant served by neither is `unsupported_grant_type`. Bug prevented:
+/// issuers that disagree on which grant a request names.
+#[test]
+fn a_common_grant_is_selected_before_a_served_one() {
+    assert_eq!(
+        select_grant("authorization_code", |_| Some("served")),
+        Ok(TokenGrant::Common(GrantType::AuthorizationCode))
+    );
+    assert_eq!(
+        select_grant("refresh_token", |_| None::<()>),
+        Ok(TokenGrant::Common(GrantType::RefreshToken))
+    );
+    assert_eq!(
+        select_grant("client_credentials", |named| (named
+            == "client_credentials")
+            .then_some("served")),
+        Ok(TokenGrant::Served("served"))
+    );
+    assert_eq!(
+        select_grant("password", |_| None::<()>),
+        Err(TokenError::UnsupportedGrantType)
+    );
+}
+
 const ORDERS: &str = "https://resources.example/orders";
 const REDIRECT: &str = "https://cabinet.example/callback";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";

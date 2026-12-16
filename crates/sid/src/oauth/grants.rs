@@ -9,10 +9,10 @@ use secrecy::ExposeSecret;
 use sid_authn::client_auth::ClientAuthentication;
 use sid_authn::device_auth;
 use sid_authn::grant::{
-    AccountClaims, GrantFailure, GrantHost, GrantRequest, GrantType, IdTokenAccount,
+    AccountClaims, GrantFailure, GrantHost, GrantRequest, IdTokenAccount, TokenGrant,
 };
 use sid_authn::issuer::IssuerSigner;
-use sid_authn::oauth2::{IdTokenSource, OAuth2Server, TokenError, TokenResponse};
+use sid_authn::oauth2::{IdTokenSource, OAuth2Server, TokenError};
 use sid_authn::resource::RequestTarget;
 use sid_authn::target::Target;
 use sid_core::Error as SidError;
@@ -74,17 +74,12 @@ struct ClientActor<'a> {
     max_lifetime: Option<Duration>,
 }
 
-/// What a token request is answered with.
-fn token_response(response: TokenResponse) -> OAuth2TokenResponse {
-    OAuth2TokenResponse {
-        access_token: response.access_token,
-        token_type: response.token_type,
-        expires_in: response.expires_in,
-        refresh_token: response.refresh_token,
-        id_token: response.id_token,
-        scope: response.scope,
-        issued_token_type: None,
-    }
+/// A grant this engine serves itself, beyond the common ones.
+enum ServedGrant<'a> {
+    ClientCredentials,
+    /// Served only by a host issuing its own bearer tokens, with its signer.
+    TokenExchange(&'a sid_authn::jwt::JwtService),
+    DeviceCode,
 }
 
 /// A grant engine refusal or failure in this endpoint's vocabulary.
@@ -322,49 +317,50 @@ impl OAuth {
                 req.client_assertion_type.as_deref(),
             )
         };
-        // The common grants first, as every issuer selects them; then the
-        // ones this engine serves itself. Either way the grant is chosen
-        // before the client is authenticated.
-        if let Some(grant) = GrantType::of(&req.grant_type) {
-            let auth = client()?;
-            let host = ProfileGrant {
-                oauth: self,
-                request: req,
-                auth: &auth,
-                proof,
-                proof_target,
-            };
-            let request = GrantRequest {
-                code: req.code.as_deref(),
-                redirect_uri: req.redirect_uri.as_deref(),
-                code_verifier: req.code_verifier.as_deref(),
-                refresh_token: req.refresh_token.as_deref(),
-            };
-            return sid_authn::grant::issue(&host, grant, request)
-                .await
-                .map(token_response)
-                .map_err(grant_refusal);
-        }
-        match req.grant_type.as_str() {
-            "client_credentials" => {
+        // The grant is selected as every issuer selects it, before the client
+        // is authenticated: the common grants, then the ones this engine
+        // serves itself. The exchange takes and issues the installation's own
+        // bearer token: a host that issues none does not serve it.
+        let grant = sid_authn::grant::select_grant(&req.grant_type, |named| match named {
+            "client_credentials" => Some(ServedGrant::ClientCredentials),
+            "urn:ietf:params:oauth:grant-type:token-exchange" => {
+                self.jwt.as_deref().map(ServedGrant::TokenExchange)
+            }
+            DEVICE_CODE_GRANT => Some(ServedGrant::DeviceCode),
+            _ => None,
+        })
+        .map_err(|error| OAuthError::token(error, "unsupported grant_type"))?;
+        match grant {
+            TokenGrant::Common(grant) => {
+                let auth = client()?;
+                let host = ProfileGrant {
+                    oauth: self,
+                    request: req,
+                    auth: &auth,
+                    proof,
+                    proof_target,
+                };
+                let request = GrantRequest {
+                    code: req.code.as_deref(),
+                    redirect_uri: req.redirect_uri.as_deref(),
+                    code_verifier: req.code_verifier.as_deref(),
+                    refresh_token: req.refresh_token.as_deref(),
+                };
+                sid_authn::grant::issue(&host, grant, request)
+                    .await
+                    .map(Into::into)
+                    .map_err(grant_refusal)
+            }
+            TokenGrant::Served(ServedGrant::ClientCredentials) => {
                 self.client_credentials(req, &client()?, client_ip, proof, proof_target)
                     .await
             }
-            "urn:ietf:params:oauth:grant-type:token-exchange" => match self.jwt.as_deref() {
-                Some(jwt) => self.token_exchange(jwt, req, &client()?, client_ip).await,
-                // The exchange takes and issues the installation's own bearer
-                // token: a host that issues none does not offer the grant
-                // (RFC 6749 §5.2).
-                None => Err(OAuthError::token(
-                    TokenError::UnsupportedGrantType,
-                    "unsupported grant_type",
-                )),
-            },
-            DEVICE_CODE_GRANT => self.device_code(req, &client()?, proof, proof_target).await,
-            _ => Err(OAuthError::token(
-                TokenError::UnsupportedGrantType,
-                "unsupported grant_type",
-            )),
+            TokenGrant::Served(ServedGrant::TokenExchange(jwt)) => {
+                self.token_exchange(jwt, req, &client()?, client_ip).await
+            }
+            TokenGrant::Served(ServedGrant::DeviceCode) => {
+                self.device_code(req, &client()?, proof, proof_target).await
+            }
         }
     }
 
