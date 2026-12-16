@@ -201,6 +201,90 @@ async fn a_received_identity_keeps_the_received_subject() {
     }
 }
 
+/// The UserInfo answer of `issuer_handle` to `access_token`.
+async fn user_info(
+    svc: &TestServices,
+    issuer_handle: &str,
+    access_token: &str,
+) -> Result<UserInfo, tonic::Status> {
+    use sid_proto::sid::v1::oidc_provider_service_server::OidcProviderService;
+    use sid_server::grpc::oidc_provider_service::OidcProviderServiceImpl;
+    let provider = OidcProviderServiceImpl::new(
+        svc.auth.clone(),
+        svc.project.clone(),
+        std::sync::Arc::new(None::<url::Url>),
+    );
+    let mut asked = Request::new(IssuerHandleRequest {
+        issuer_handle: issuer_handle.to_string(),
+    });
+    asked.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    provider.get_user_info(asked).await.map(|r| r.into_inner())
+}
+
+/// A received identity's UserInfo answers its received subject only while
+/// that subject still stands: once the federated assignment is released, the
+/// record and the application session still exist, yet UserInfo names nobody,
+/// as a refresh of the same grant does. Bug prevented: UserInfo checking only
+/// that the Profile record exists and answering the subject its assignment
+/// no longer gives.
+#[tokio::test]
+async fn a_released_received_subject_is_not_answered_by_user_info() {
+    use sid_core::models::{AuditEntry, Principal, ProfileType};
+    use sid_plugin::storage::StorageBackend as _;
+    let mut profile = test_profile();
+    profile.profile_type = ProfileType::Federated;
+    let received = uuid::Uuid::now_v7();
+    let assignment = Principal::new_federated_subject(
+        profile.id,
+        "https://upstream.sid.example.com/i/recipient",
+        &received.to_string(),
+    );
+    let storage = MockStorage::new().with_client(test_client());
+    storage
+        .save_principal(
+            &assignment,
+            AuditEntry::system("test", "federated assignment").into(),
+        )
+        .await
+        .unwrap();
+    let storage = storage.with_profile(profile.clone());
+    let svc = TestServices::new(storage);
+    let code = authorize_code(&svc, &profile).await;
+    let issued = svc
+        .auth
+        .o_auth2_token(code_exchange(&svc, &code))
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = svc.issuer.handle.to_string();
+    let answer = user_info(&svc, &handle, &issued.access_token)
+        .await
+        .expect("UserInfo while the assignment holds");
+    assert_eq!(answer.sub, received.to_string());
+
+    assert!(
+        svc.storage
+            .unbind_principal(
+                assignment.id,
+                profile.id,
+                AuditEntry::system("principal.release", "test").into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        svc.storage.get_profile(profile.id).await.unwrap().is_some(),
+        "the record stays"
+    );
+    let refused = user_info(&svc, &handle, &issued.access_token)
+        .await
+        .expect_err("a released subject is answered by nobody");
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
+}
+
 /// An authorization request of `token`'s session to the application of
 /// another organization, at the issuer serving that organization.
 fn to_partner(issuer_handle: &str, token: &str) -> Request<OAuth2AuthorizeRequest> {

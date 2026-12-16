@@ -9,6 +9,7 @@ use sid_authn::jwt::AccessTokenClaims;
 use sid_authn::provider::{
     self, AuthenticatedEndpoint, NoRs256, Presented, Served, UserInfoRefusal, UserInfoSource,
 };
+use sid_authn::subject::{SubjectRule, subject_stands};
 use sid_core::Error as SidError;
 use sid_core::models::{ClaimGrant, OidcIssuer, ProfileId, Session, SessionId};
 use sid_proto::sid::v1::{JsonWebKeySet, ProviderMetadata, UserInfo};
@@ -71,21 +72,24 @@ const SERVED: Served<'static> = Served {
     backchannel_logout: true,
 };
 
-/// The installation's side of UserInfo: a local Profile's session, access
-/// tokens revoked by `jti` or session, and the consent its holder gave the
-/// token's client.
-struct LocalSubjects<'a>(&'a OAuth);
+/// The installation's side of UserInfo at `issuer`: a local Profile's
+/// session, access tokens revoked by `jti` or session, and the consent its
+/// holder gave the token's client while the subject issued stands.
+struct LocalSubjects<'a> {
+    oauth: &'a OAuth,
+    issuer: &'a OidcIssuer,
+}
 
 #[async_trait::async_trait]
 impl UserInfoSource for LocalSubjects<'_> {
     type Owner = ProfileId;
 
     async fn session(&self, id: SessionId) -> Result<Option<Session<ProfileId>>, SidError> {
-        self.0.storage.get_session(id).await
+        self.oauth.storage.get_session(id).await
     }
 
     async fn revoked(&self, claims: &AccessTokenClaims) -> Result<bool, String> {
-        self.0
+        self.oauth
             .revocation
             .is_revoked(&claims.jti, &claims.sid)
             .await
@@ -94,17 +98,30 @@ impl UserInfoSource for LocalSubjects<'_> {
 
     /// The consent the session's Profile gave the token's client, its
     /// approved values (a subscribed one as last delivered), never the
-    /// current Profile. A Profile that no longer exists has no subject.
+    /// current Profile. A Profile that no longer exists, a client no longer
+    /// registered, or a `sub` this hop no longer gives the Profile (a released
+    /// assignment, a removed Binding) has no subject; nothing is allocated.
     async fn disclosure(
         &self,
         profile: &ProfileId,
         claims: &AccessTokenClaims,
     ) -> Result<Option<Vec<ClaimGrant>>, SidError> {
-        if self.0.storage.get_profile(*profile).await?.is_none() {
+        let storage = self.oauth.storage.as_ref();
+        let Some(account) = storage.get_profile(*profile).await? else {
+            return Ok(None);
+        };
+        let client_id = claims.client_id.as_deref().unwrap_or_default();
+        let Some(client) = storage.get_oauth2_client(client_id).await? else {
+            return Ok(None);
+        };
+        let Ok(recorded) = uuid::Uuid::parse_str(&claims.sub) else {
+            return Ok(None);
+        };
+        let rule = SubjectRule::for_hop(self.issuer, &client, self.oauth.installation_org)?;
+        if !subject_stands(storage, &account, &client, rule, recorded).await? {
             return Ok(None);
         }
-        let client_id = claims.client_id.as_deref().unwrap_or_default();
-        let held = self.0.held_disclosure(*profile, client_id).await?;
+        let held = self.oauth.held_disclosure(*profile, client_id).await?;
         Ok(Some(
             held.filter(|consent| consent.status.is_active())
                 .map(|consent| consent.grants)
@@ -150,9 +167,15 @@ impl OAuth {
     ) -> Result<UserInfo, ProviderError> {
         let issuer = self.issuer_by_handle(handle).await?;
         let verifier = self.issuers.verifier(&issuer).await?;
-        Ok(
-            provider::user_info(&LocalSubjects(self), &verifier, Some(&self.dpop), presented)
-                .await?,
+        Ok(provider::user_info(
+            &LocalSubjects {
+                oauth: self,
+                issuer: &issuer,
+            },
+            &verifier,
+            Some(&self.dpop),
+            presented,
         )
+        .await?)
     }
 }

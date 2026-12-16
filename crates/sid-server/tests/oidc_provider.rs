@@ -717,6 +717,21 @@ impl SignedIn {
 
     /// An access token like [`Self::token`] for the resource `audience`.
     async fn token_for(&self, audience: &str, scopes: &[&str], jkt: Option<&str>) -> String {
+        // The client the token is issued to is registered, as an issued
+        // token's client always is: UserInfo answers only a subject its hop
+        // still gives the Profile at that client.
+        if self
+            .svc
+            .storage
+            .get_oauth2_client("test-client")
+            .await
+            .unwrap()
+            .is_none()
+        {
+            common::store_client(&*self.svc.storage, &common::test_client())
+                .await
+                .unwrap();
+        }
         let signer = self.svc.issuers.signer(&self.svc.issuer).await.unwrap();
         let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
         let binding = jkt.map(sid_core::models::dpop::DPopBinding::new);
