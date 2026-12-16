@@ -16,6 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
+use sid_authn::auth_mail::{link, outcome_of};
 use sid_authn::magic_link::{MagicLinkError, MagicLinkService};
 use sid_authn::otp::{OTP_EMAIL_KIND, OtpError, OtpPurpose, OtpService};
 use sid_authn::password_reset::{PasswordResetError, PasswordResetService};
@@ -80,28 +81,6 @@ pub enum MailError {
 pub trait AuthMailDelivery: Send + Sync {
     /// Render `mail` and send it; the provider's message id.
     async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError>;
-}
-
-/// The link of session `id` with its `token`, on `page`.
-pub fn link(page: &url::Url, id: uuid::Uuid, token: &str) -> url::Url {
-    let mut link = page.clone();
-    link.query_pairs_mut()
-        .append_pair("session", &id.to_string())
-        .append_pair("token", token);
-    link
-}
-
-/// What a failed delivery means for the work: a refusal by the server or
-/// the mailbox is final, an attempt whose result is unknown is ambiguous,
-/// anything else is tried again.
-pub fn outcome_of(error: DeliveryError) -> WorkOutcome {
-    match error {
-        DeliveryError::Ambiguous(e) => WorkOutcome::Ambiguous(e),
-        e @ (DeliveryError::Rejected(_)
-        | DeliveryError::InvalidRecipient(_)
-        | DeliveryError::NotReachable) => WorkOutcome::Permanent(e.to_string()),
-        e => WorkOutcome::Retry(e.to_string()),
-    }
 }
 
 /// Whole minutes until `expires_at`, at least one: what a mail tells about
