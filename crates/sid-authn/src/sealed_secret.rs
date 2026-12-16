@@ -175,7 +175,8 @@ where
                     &context,
                     &opened.secret,
                 )
-                .await?
+                .await
+                .map_err(StoredPasswordError::Storage)?
             }
         }
     };
@@ -189,23 +190,21 @@ where
 }
 
 /// The store's data for `credential` when it seals the same `secret` (another
-/// reader resealed it), else the form it was read in.
-async fn current_form<O>(
+/// reader resealed it), else the form it was read in. Read after a reseal of
+/// `credential` that was not applied, so what the caller proved with is
+/// fenced on the data the store holds.
+pub(crate) async fn current_form<O>(
     key_manager: &dyn KeyManager,
     credentials: &dyn CredentialStore<Owner = O>,
     credential: &Credential<O>,
     context: &str,
     secret: &[u8],
-) -> Result<CredentialData, StoredPasswordError>
+) -> Result<CredentialData, sid_core::Error>
 where
-    O: Copy + Into<uuid::Uuid> + Send + Sync,
+    O: Copy + Send + Sync,
 {
     use subtle::ConstantTimeEq;
-    let Some(now) = credentials
-        .get_credential(credential.id)
-        .await
-        .map_err(StoredPasswordError::Storage)?
-    else {
+    let Some(now) = credentials.get_credential(credential.id).await? else {
         return Ok(credential.data.clone());
     };
     match open(key_manager, context, now.data.expose()).await {

@@ -390,9 +390,20 @@ impl<O: FactorOwner> FactorCeremonies<O> {
                     .for_purpose(sid_core::models::MutationPurpose::SignIn),
                 )
                 .await?;
-            if applied {
-                credential.data = CredentialData::new(resealed);
-            }
+            credential.data = if applied {
+                CredentialData::new(resealed)
+            } else {
+                // Another reader resealed the same seed first: the code is
+                // proved against, and fenced on, the data the store holds.
+                crate::sealed_secret::current_form(
+                    keys,
+                    credentials,
+                    &credential,
+                    &crate::sealed_secret::totp_context(owner),
+                    &opened.secret,
+                )
+                .await?
+            };
         }
         Ok(Some((credential, opened)))
     }
