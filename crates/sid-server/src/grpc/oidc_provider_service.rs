@@ -43,6 +43,7 @@ const NO_ISSUER: &str = "-";
 /// The UserInfo RPCs, as a native gRPC client calls them.
 const GET_USER_INFO_RPC: &str = "/sid.v1.authn.OidcProviderService/GetUserInfo";
 const POST_USER_INFO_RPC: &str = "/sid.v1.authn.OidcProviderService/PostUserInfo";
+const TOKEN_RPC: &str = "/sid.v1.authn.OidcProviderService/Token";
 
 /// Where the authorization endpoint sends a user who must sign in or review
 /// a request, asked each time one must: a host's interactive branch can open
@@ -655,6 +656,10 @@ impl OidcProviderService for OidcProviderServiceImpl {
     /// `dpop` metadata only (RFC 9449 §4.1), never from the form.
     async fn token(&self, request: Request<ProtocolRequest>) -> Result<Response<HttpBody>, Status> {
         let request = self.routed(request).await?;
+        // The request a DPoP proof must name, as this entry received it: the
+        // transcoded HTTP request, or this RPC called natively.
+        let proof_target =
+            presented_request::request_target(&request, self.auth.public_origin(), TOKEN_RPC);
         let parsed = endpoint_request(request, "grant_type", |form, issuer_handle, grant_type| {
             OAuth2TokenRequest {
                 grant_type,
@@ -681,7 +686,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
             Err(answer) => return Ok(answer),
         };
         let realm = typed.get_ref().issuer_handle.clone();
-        match self.auth.o_auth2_token(typed).await {
+        match self.auth.token_received_as(typed, proof_target).await {
             Ok(response) => {
                 let issued = response.into_inner();
                 // RFC 6749 §5.1: `expires_in` is a JSON number.

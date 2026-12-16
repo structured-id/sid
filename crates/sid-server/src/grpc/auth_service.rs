@@ -2174,38 +2174,13 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OAuth2TokenRequest>,
     ) -> Result<Response<OAuth2TokenResponse>, Status> {
-        let client_ip = self.client_ip(&request)?;
         // The request a DPoP proof must name: as received, over REST or gRPC.
         let proof_target = sid_infra::authn::resource::request_target(
             &request,
             &self.public_origin,
             OAUTH2_TOKEN_RPC,
         );
-        let (metadata, _, req) = request.into_parts();
-        // RFC 9449 §4.1, §4.3: the proof travels in exactly one `DPoP` HTTP
-        // header (gRPC metadata `dpop`); the message has no field for it.
-        let mut proofs = metadata.get_all("dpop").iter();
-        let proof = match (proofs.next(), proofs.next()) {
-            (None, _) => None,
-            (Some(value), None) => Some(
-                value
-                    .to_str()
-                    .map_err(|_| dpop_refusal("header is not ASCII"))?,
-            ),
-            (Some(_), Some(_)) => return Err(dpop_refusal("more than one DPoP header")),
-        };
-
-        self.oauth
-            .token(
-                &req,
-                authorization(&metadata),
-                client_ip,
-                proof,
-                &proof_target,
-            )
-            .await
-            .map(Response::new)
-            .map_err(oauth_refusal)
+        self.token_received_as(request, proof_target).await
     }
 
     #[tracing::instrument(skip_all, fields(rpc = "o_auth2_introspect"))]
@@ -3277,6 +3252,43 @@ impl AuthService for AuthServiceImpl {
 
 /// The token endpoint's RPC, as a native gRPC client calls it.
 const OAUTH2_TOKEN_RPC: &str = "/sid.v1.authn.AuthService/OAuth2Token";
+
+impl AuthServiceImpl {
+    /// The token endpoint for `request`, received as `proof_target`: the
+    /// request its DPoP proof must name, as the entry that received it saw
+    /// it (RFC 9449 §4.3), never the name of this shared handler.
+    pub(crate) async fn token_received_as(
+        &self,
+        request: Request<OAuth2TokenRequest>,
+        proof_target: sid_authn::resource::RequestTarget,
+    ) -> Result<Response<OAuth2TokenResponse>, Status> {
+        let client_ip = self.client_ip(&request)?;
+        let (metadata, _, req) = request.into_parts();
+        // RFC 9449 §4.1, §4.3: the proof travels in exactly one `DPoP` HTTP
+        // header (gRPC metadata `dpop`); the message has no field for it.
+        let mut proofs = metadata.get_all("dpop").iter();
+        let proof = match (proofs.next(), proofs.next()) {
+            (None, _) => None,
+            (Some(value), None) => Some(
+                value
+                    .to_str()
+                    .map_err(|_| dpop_refusal("header is not ASCII"))?,
+            ),
+            (Some(_), Some(_)) => return Err(dpop_refusal("more than one DPoP header")),
+        };
+        self.oauth
+            .token(
+                &req,
+                authorization(&metadata),
+                client_ip,
+                proof,
+                &proof_target,
+            )
+            .await
+            .map(Response::new)
+            .map_err(oauth_refusal)
+    }
+}
 
 /// The request's `Authorization` value (HTTP Basic client authentication);
 /// a value that is not ASCII is no credential.
