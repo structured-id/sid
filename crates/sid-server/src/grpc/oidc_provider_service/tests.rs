@@ -1,9 +1,12 @@
 use super::*;
 
-/// Refusals carry their challenges as `www-authenticate`, in order.
+/// The engine's UserInfo refusals carry their challenges as
+/// `www-authenticate`, in order: without a token both schemes it serves.
 #[test]
 fn test_challenges() {
-    let status = no_token();
+    use sid_authn::provider::UserInfoRefusal;
+    use sid_authn::resource::Scheme;
+    let status = provider_refusal(UserInfoRefusal::NoToken.into());
     let values: Vec<_> = status
         .metadata()
         .get_all("www-authenticate")
@@ -17,11 +20,10 @@ fn test_challenges() {
         (Scheme::Bearer, r#"Bearer error="invalid_token""#),
         (Scheme::DPoP, r#"DPoP error="invalid_token""#),
     ] {
-        let status = invalid_token(scheme);
+        let status = provider_refusal(UserInfoRefusal::InvalidToken(scheme).into());
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
         assert_eq!(status.metadata().get("www-authenticate").unwrap(), expected);
     }
-    assert_eq!(scheme_name(Scheme::DPoP), "DPoP");
 }
 
 fn protocol(

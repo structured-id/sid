@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use sid::oauth::provider::{Presented, ProviderError};
-use sid_authn::resource::Scheme;
+use sid::oauth::provider::ProviderError;
+use sid_authn::provider::Presented;
 use sid_core::models::OidcIssuer;
 use sid_infra::authn::resource as presented_request;
 use sid_infra::grpc_error::{ApiError, ErrorReason};
@@ -484,23 +484,10 @@ fn provider_refusal(e: ProviderError) -> Status {
         )
         .with_resource("OidcIssuer", handle)
         .into(),
-        ProviderError::NoToken => no_token(),
-        ProviderError::InvalidToken(scheme) => invalid_token(scheme),
-        ProviderError::Proof { challenge } => refused(
-            ErrorReason::TokenInvalid,
-            "the proof of possession is not valid",
-            &[challenge],
-        ),
-        ProviderError::InsufficientScope(scheme) => refused(
-            ErrorReason::ScopeNotGranted,
-            "the access token lacks the openid scope",
-            &[format!(
-                r#"{} error="insufficient_scope", scope="openid""#,
-                scheme_name(scheme)
-            )],
-        ),
-        ProviderError::Unavailable { what, cause } => {
-            sid_infra::grpc_error::refuse::dependency_unavailable(what, cause)
+        // The engine takes DPoP proofs, so a request without a token is
+        // offered both schemes.
+        ProviderError::UserInfo(refusal) => {
+            sid_infra::authn::provider::user_info_refusal(refusal, true)
         }
         // The host's cryptographic selection signs no RS256: ordinary OIDC
         // discovery is not offered here, which no retry changes.
@@ -543,49 +530,6 @@ fn put(body: &mut Map<String, Value>, name: &str, value: Option<impl Into<Value>
 fn internal(e: sid_core::Error) -> Status {
     tracing::error!(error = %e, "reading an OIDC issuer");
     Status::from(ApiError::internal())
-}
-
-/// A refusal carrying `challenges` as `www-authenticate` response metadata
-/// (RFC 6750 §3, RFC 9449 §7.1).
-fn refused(reason: ErrorReason, message: &'static str, challenges: &[String]) -> Status {
-    let mut status: Status = ApiError::new(reason, message).into();
-    for challenge in challenges {
-        match challenge.parse() {
-            Ok(value) => {
-                status.metadata_mut().append("www-authenticate", value);
-            }
-            Err(e) => tracing::error!(error = %e, "challenge is not a header value"),
-        }
-    }
-    status
-}
-
-/// The name of `scheme` in a challenge.
-fn scheme_name(scheme: Scheme) -> &'static str {
-    match scheme {
-        Scheme::Bearer => "Bearer",
-        Scheme::DPoP => "DPoP",
-    }
-}
-
-/// No token: both schemes are offered, without an error code (RFC 6750 §3,
-/// RFC 9449 §7.1).
-fn no_token() -> Status {
-    let algs = sid_core::models::dpop::DPopProof::SIGNING_ALGORITHMS.join(" ");
-    refused(
-        ErrorReason::TokenInvalid,
-        "an access token is required",
-        &["Bearer".into(), format!(r#"DPoP algs="{algs}""#)],
-    )
-}
-
-/// The token presented under `scheme` is not valid here (RFC 6750 §3.1).
-fn invalid_token(scheme: Scheme) -> Status {
-    refused(
-        ErrorReason::TokenInvalid,
-        "the access token is not valid",
-        &[format!(r#"{} error="invalid_token""#, scheme_name(scheme))],
-    )
 }
 
 #[tonic::async_trait]

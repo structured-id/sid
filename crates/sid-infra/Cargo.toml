@@ -86,6 +86,7 @@ authn-grpc = [
     "grpc",
     "dep:sid-authn",
     "sid-authn/keyed",
+    "sid-authn/oidc-provider",
     "dep:sid-proto",
     "sid-proto/grpc",
     "dep:http",
