@@ -1226,20 +1226,19 @@ impl OAuth {
         // window and the access tokens already issued under it included
         // (RFC 7009 §2.1). An unknown value is not an error (§2.2), a
         // storage fault is.
-        let token_hash = OAuth2Server::hash_token(&req.token);
-        if let Some(refresh) = self.storage.get_refresh_token_by_hash(&token_hash).await? {
-            if refresh.client_id != client.client_id {
-                return Err(not_its_own());
-            }
+        use sid_authn::grant::revoke::{RefreshRevocation, refresh_grant};
+        match refresh_grant(self.storage.as_ref(), &client.client_id, &req.token).await? {
+            RefreshRevocation::NotARefreshToken => Ok(()),
+            RefreshRevocation::AnotherClients => Err(not_its_own()),
             // The grant is its application session, and ending it is one
             // storage transition: the session's refresh tokens (the whole
             // family) end with it, with what it owes and its audit record,
             // so no failure leaves the refresh token revoked while the
             // access tokens still authorize.
-            self.end_revoked_grant(refresh.session_id, &client.client_id)
-                .await?;
+            RefreshRevocation::Grant(session) => {
+                self.end_revoked_grant(session, &client.client_id).await
+            }
         }
-        Ok(())
     }
 
     /// A site's report of one of its local application sessions under a

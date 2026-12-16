@@ -712,29 +712,35 @@ impl OAuth2Server {
         client_secret: &SecretBox<String>,
         stored: &OAuth2Client,
     ) -> SidResult<()> {
-        let hash = stored.client_secret_hash.as_ref().ok_or_else(|| {
-            SidError::AuthenticationFailed("invalid_client: public client cannot use secret".into())
-        })?;
+        verify_client_secret(stored, client_secret.expose_secret().as_bytes())
+    }
 
-        // Verify Argon2 hash
-        let password_hash_str = std::str::from_utf8(hash)
-            .map_err(|_| SidError::AuthenticationFailed("invalid_client: corrupt hash".into()))?;
-
-        let parsed_hash = argon2::password_hash::phc::PasswordHash::new(password_hash_str)
-            .map_err(|_| SidError::AuthenticationFailed("invalid_client: corrupt hash".into()))?;
-
-        argon2::PasswordVerifier::verify_password(
-            &argon2::Argon2::default(),
-            client_secret.expose_secret().as_bytes(),
-            &parsed_hash,
-        )
-        .map_err(|_| SidError::AuthenticationFailed("invalid_client: bad secret".into()))
+    /// Whether `secret` is the secret issued to `stored`, verified as the
+    /// token endpoint verifies it: what a registration's management checks
+    /// when a client sends its secret back (RFC 7592 §2.2). Whether the
+    /// caller may manage the client is a separate decision.
+    pub fn client_secret_matches(stored: &OAuth2Client, secret: &secrecy::SecretString) -> bool {
+        verify_client_secret(stored, secret.expose_secret().as_bytes()).is_ok()
     }
 
     /// Hash a raw refresh token for storage lookup.
     pub fn hash_token(raw_token: &str) -> Vec<u8> {
         sha256_hash(raw_token.as_bytes())
     }
+}
+
+/// Verify `secret` against `stored`'s Argon2 PHC secret hash; a client
+/// without one (public) authenticates with no secret.
+fn verify_client_secret(stored: &OAuth2Client, secret: &[u8]) -> SidResult<()> {
+    let hash = stored.client_secret_hash.as_ref().ok_or_else(|| {
+        SidError::AuthenticationFailed("invalid_client: public client cannot use secret".into())
+    })?;
+    let password_hash_str = std::str::from_utf8(hash)
+        .map_err(|_| SidError::AuthenticationFailed("invalid_client: corrupt hash".into()))?;
+    let parsed_hash = argon2::password_hash::phc::PasswordHash::new(password_hash_str)
+        .map_err(|_| SidError::AuthenticationFailed("invalid_client: corrupt hash".into()))?;
+    argon2::PasswordVerifier::verify_password(&argon2::Argon2::default(), secret, &parsed_hash)
+        .map_err(|_| SidError::AuthenticationFailed("invalid_client: bad secret".into()))
 }
 
 // ─── Utility functions ───

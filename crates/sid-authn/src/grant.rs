@@ -24,6 +24,7 @@ use crate::oauth2::{IdTokenSource, OAuth2Server, RefreshRefusal, TokenError, Tok
 use crate::target::Target;
 
 pub mod report;
+pub mod revoke;
 
 /// How long the session a redeemed code starts lasts.
 const GRANT_SESSION_TTL_HOURS: i64 = 24;

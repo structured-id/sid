@@ -339,14 +339,11 @@ impl Projects {
         issuer: &model::OidcIssuer,
         client: &OAuth2Client,
     ) -> Result<(), ProjectError> {
-        let algorithm = client.id_token_signed_response_alg;
-        if !client.receives_id_tokens() || self.signers.signer(issuer).await?.signs(algorithm) {
-            return Ok(());
-        }
-        Err(metadata_refusal(
-            "id_token_signed_response_alg",
-            format!("the issuer signs no ID token with {}", algorithm.as_str()),
-        ))
+        sid_authn::registered_client::id_token_agreement(&self.signers, issuer, client)
+            .await?
+            .map_err(|unsigned| {
+                metadata_refusal("id_token_signed_response_alg", unsigned.to_string())
+            })
     }
 
     /// These projects, registering other organizations' federation sites
@@ -1760,7 +1757,10 @@ impl Projects {
             .await?;
         // RFC 7592 §2.2: a secret sent back must be the issued one.
         if let Some(secret) = &req.client_secret
-            && !secret_matches(&current, secret)
+            && !sid_authn::oauth2::OAuth2Server::client_secret_matches(
+                &current,
+                &secrecy::SecretString::from(secret.as_str()),
+            )
         {
             return Err(metadata_refusal(
                 "client_secret",
@@ -2583,15 +2583,8 @@ fn requested_subject_type(proto: i32) -> Result<model::SubjectType, ProjectError
 /// `id_token_signed_response_alg`): unspecified is that section's default,
 /// RS256; a value outside the enum is refused, never read as the default.
 fn requested_id_token_algorithm(proto: i32) -> Result<model::SigningAlgorithm, ProjectError> {
-    use v1::IdTokenSigningAlgorithm as Proto;
-    match Proto::try_from(proto) {
-        Ok(Proto::Unspecified | Proto::Rs256) => Ok(model::SigningAlgorithm::Rs256),
-        Ok(Proto::Eddsa) => Ok(model::SigningAlgorithm::EdDSA),
-        Err(_) => Err(metadata_refusal(
-            "id_token_signed_response_alg",
-            "id_token_signed_response_alg is not supported. Supported values: 'RS256', 'EdDSA'.",
-        )),
-    }
+    sid_authn::registered_client::requested_id_token_algorithm(proto)
+        .map_err(|e| metadata_refusal("id_token_signed_response_alg", e.to_string()))
 }
 
 /// The issuer's DPoP settings an administrator sends for a client, set as a
@@ -2694,23 +2687,6 @@ fn generate_client_secret() -> SecretBox<String> {
         .expect("the operating system random source is available");
     let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
     SecretBox::new(Box::new(hex))
-}
-
-/// Whether `secret` is the secret issued to `client`.
-fn secret_matches(client: &OAuth2Client, secret: &str) -> bool {
-    use argon2::password_hash::PasswordVerifier;
-    let Some(hash) = client
-        .client_secret_hash
-        .as_deref()
-        .and_then(|hash| std::str::from_utf8(hash).ok())
-    else {
-        return false;
-    };
-    PasswordHash::new(hash).is_ok_and(|hash| {
-        Argon2::default()
-            .verify_password(secret.as_bytes(), &hash)
-            .is_ok()
-    })
 }
 
 fn hash_secret(secret: &str) -> Result<String, ProjectError> {
