@@ -103,7 +103,7 @@ impl Upstream {
     pub async fn sign_in_provider(
         &self,
         id: UpstreamProviderId,
-    ) -> Result<(DomainUpstreamProvider, String), UpstreamError> {
+    ) -> Result<(DomainUpstreamProvider, secrecy::SecretString), UpstreamError> {
         let provider = self.stored(id).await?;
         if !provider.enabled {
             return Err(UpstreamError::Disabled(id));
@@ -113,9 +113,13 @@ impl Upstream {
             .decrypt(&provider.client_secret, &client_secret_context(id))
             .await
             .map_err(|e| internal("decrypt upstream client secret", e))?;
-        let secret =
-            String::from_utf8(secret).map_err(|e| internal("decode upstream client secret", e))?;
-        Ok((provider, secret))
+        // The opened bytes become the secret's own buffer, zeroized with it;
+        // bytes that are not UTF-8 are zeroized before the refusal.
+        let secret = String::from_utf8(secret).map_err(|e| {
+            secrecy::zeroize::Zeroize::zeroize(&mut e.into_bytes());
+            internal("decode upstream client secret", "not UTF-8")
+        })?;
+        Ok((provider, secrecy::SecretString::from(secret)))
     }
 
     /// Register a provider, its secret sealed for it. A retry of a completed
