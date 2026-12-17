@@ -194,6 +194,28 @@ impl ClientAuthentication {
     }
 }
 
+/// What an issuer requires of a client beyond the common sequence, decided
+/// once the client and its issuer are known and before its credential is
+/// spent; `E` is the issuer's refusal or failure.
+pub trait ClientAdmission<E>: Sync {
+    fn admit<'a>(
+        &'a self,
+        client: &'a OAuth2Client,
+    ) -> impl std::future::Future<Output = Result<(), E>> + Send + 'a;
+}
+
+/// An issuer that admits every client it serves.
+pub struct EveryServedClient;
+
+impl<E: Send + 'static> ClientAdmission<E> for EveryServedClient {
+    fn admit<'a>(
+        &'a self,
+        _: &'a OAuth2Client,
+    ) -> impl std::future::Future<Output = Result<(), E>> + Send + 'a {
+        std::future::ready(Ok(()))
+    }
+}
+
 /// The client `auth` authenticates as at the endpoint of issuer
 /// `issuer_handle`, with that issuer: the active client `auth` names, at the
 /// issuer serving its organization, proved by `auth` (RFC 6749 §2.3). An
@@ -205,16 +227,15 @@ impl ClientAuthentication {
 /// credential is verified, so a client it refuses spends no assertion
 /// (RFC 7523 §3 `jti`). The outer error is the issuer's: a store that cannot
 /// answer, or `admitted`'s own.
-pub async fn authenticated_client<E, A>(
+pub async fn authenticated_client<E>(
     clients: &dyn sid_plugin::ClientResourceRegistry,
     issuers: &crate::issuer::IssuerRegistry,
     (issuer_handle, auth): (&str, &ClientAuthentication),
     (oauth2, jti_log): (&OAuth2Server, &AssertionJtiLog),
-    admitted: A,
+    admitted: &impl ClientAdmission<E>,
 ) -> Result<Result<(OAuth2Client, OidcIssuer), ClientRefusal>, E>
 where
     E: From<sid_core::Error>,
-    A: AsyncFnOnce(&OAuth2Client) -> Result<(), E>,
 {
     let Some(client) = clients
         .get_oauth2_client(auth.client_id())
@@ -230,7 +251,7 @@ where
     else {
         return Ok(Err(ClientRefusal::Refused));
     };
-    admitted(&client).await?;
+    admitted.admit(&client).await?;
     Ok(auth
         .verify(&client, &issuer.canonical_url, oauth2, jti_log)
         .await

@@ -80,6 +80,7 @@ enum ServedGrant<'a> {
 fn grant_refusal(failure: GrantFailure<OAuthError>) -> OAuthError {
     match failure {
         GrantFailure::MissingParameter(field) => OAuthError::MissingParameter(field),
+        GrantFailure::Client(refusal) => super::client_refusal(refusal),
         GrantFailure::Refused(error, description) => OAuthError::Token {
             error,
             message: description,
@@ -302,60 +303,66 @@ impl OAuth {
         proof: Option<&str>,
         proof_target: &RequestTarget,
     ) -> Result<OAuth2TokenResponse, OAuthError> {
-        let client = || {
-            client_authentication(
-                authorization,
-                req.client_id.as_deref(),
-                req.client_secret.as_deref(),
-                req.client_assertion.as_deref(),
-                req.client_assertion_type.as_deref(),
-            )
-        };
-        // The grant is selected as every issuer selects it, before the client
-        // is authenticated: the common grants, then the ones this engine
-        // serves itself. The exchange takes and issues the installation's own
-        // bearer token: a host that issues none does not serve it.
-        let grant = sid_authn::grant::select_grant(&req.grant_type, |named| match named {
-            "client_credentials" => Some(ServedGrant::ClientCredentials),
-            "urn:ietf:params:oauth:grant-type:token-exchange" => {
-                self.jwt.as_deref().map(ServedGrant::TokenExchange)
-            }
-            DEVICE_CODE_GRANT => Some(ServedGrant::DeviceCode),
-            _ => None,
-        })
-        .map_err(|error| OAuthError::token(error, "unsupported grant_type"))?;
-        match grant {
-            TokenGrant::Common(grant) => {
-                let auth = client()?;
-                let host = ProfileGrant {
-                    oauth: self,
-                    request: req,
-                    auth: &auth,
-                    proof,
-                    proof_target,
-                };
-                let request = GrantRequest {
-                    code: req.code.as_deref(),
-                    redirect_uri: req.redirect_uri.as_deref(),
-                    code_verifier: req.code_verifier.as_deref(),
-                    refresh_token: req.refresh_token.as_deref(),
-                };
-                sid_authn::grant::issue(&host, grant, request)
-                    .await
-                    .map(Into::into)
-                    .map_err(grant_refusal)
-            }
-            TokenGrant::Served(ServedGrant::ClientCredentials) => {
-                self.client_credentials(req, &client()?, client_ip, proof, proof_target)
-                    .await
-            }
-            TokenGrant::Served(ServedGrant::TokenExchange(jwt)) => {
-                self.token_exchange(jwt, req, &client()?, client_ip).await
-            }
-            TokenGrant::Served(ServedGrant::DeviceCode) => {
-                self.device_code(req, &client()?, proof, proof_target).await
-            }
-        }
+        // The common sequence decides the grant before the client: the
+        // common grants, then the ones this engine serves itself. The
+        // exchange takes and issues the installation's own bearer token: a
+        // host that issues none does not serve it.
+        sid_authn::grant::token(
+            &req.grant_type,
+            |named| match named {
+                "client_credentials" => Some(ServedGrant::ClientCredentials),
+                "urn:ietf:params:oauth:grant-type:token-exchange" => {
+                    self.jwt.as_deref().map(ServedGrant::TokenExchange)
+                }
+                DEVICE_CODE_GRANT => Some(ServedGrant::DeviceCode),
+                _ => None,
+            },
+            || {
+                ClientAuthentication::from_request(
+                    authorization,
+                    req.client_id.as_deref(),
+                    req.client_secret.as_deref(),
+                    req.client_assertion.as_deref(),
+                    req.client_assertion_type.as_deref(),
+                )
+            },
+            |grant, auth| async move {
+                match grant {
+                    TokenGrant::Common(grant) => {
+                        let host = ProfileGrant {
+                            oauth: self,
+                            request: req,
+                            auth: &auth,
+                            proof,
+                            proof_target,
+                        };
+                        let request = GrantRequest {
+                            code: req.code.as_deref(),
+                            redirect_uri: req.redirect_uri.as_deref(),
+                            code_verifier: req.code_verifier.as_deref(),
+                            refresh_token: req.refresh_token.as_deref(),
+                        };
+                        sid_authn::grant::issue(&host, grant, request)
+                            .await
+                            .map(Into::into)
+                    }
+                    TokenGrant::Served(ServedGrant::ClientCredentials) => self
+                        .client_credentials(req, &auth, client_ip, proof, proof_target)
+                        .await
+                        .map_err(GrantFailure::Host),
+                    TokenGrant::Served(ServedGrant::TokenExchange(jwt)) => self
+                        .token_exchange(jwt, req, &auth, client_ip)
+                        .await
+                        .map_err(GrantFailure::Host),
+                    TokenGrant::Served(ServedGrant::DeviceCode) => self
+                        .device_code(req, &auth, proof, proof_target)
+                        .await
+                        .map_err(GrantFailure::Host),
+                }
+            },
+        )
+        .await
+        .map_err(grant_refusal)
     }
 
     /// An access token for a client acting for itself (`client_credentials`):
@@ -1165,60 +1172,62 @@ impl OAuth {
         req: &OAuth2RevokeRequest,
         authorization: Option<&str>,
     ) -> Result<(), OAuthError> {
-        let auth = client_authentication(
-            authorization,
-            req.client_id.as_deref(),
-            req.client_secret.as_deref(),
-            req.client_assertion.as_deref(),
-            req.client_assertion_type.as_deref(),
-        )?;
-        let (client, issuer) = self.authenticated_client(&req.issuer_handle, &auth).await?;
-        let not_its_own = || {
-            OAuthError::token(
-                TokenError::UnauthorizedClient,
-                "the token was issued to another client",
-            )
-        };
-        let verifier = self
-            .issuers
-            .verifier(&issuer)
-            .await
-            .map_err(|e| internal("read issuer keys for revocation", e))?;
-        // What the token is to this client, as every issuer decides it. Only
-        // this issuer's tokens are revoked here; a token of another issuer
-        // or an unknown value is left alone and the answer is still success
-        // (RFC 7009 §2.2); a storage fault is not.
-        use sid_authn::grant::revoke::{Revocation, revocation};
-        match revocation(
+        use sid_authn::grant::revoke::Revocation;
+        // What the token is to this client is decided as at every issuer;
+        // what it ends is this installation's.
+        sid_authn::grant::revoke::revoke(
+            (self.storage.as_ref(), &self.issuers),
             self.storage.as_ref(),
-            &verifier,
-            &client.client_id,
+            (&self.oauth2, &self.assertion_jti_log),
+            &req.issuer_handle,
+            || {
+                ClientAuthentication::from_request(
+                    authorization,
+                    req.client_id.as_deref(),
+                    req.client_secret.as_deref(),
+                    req.client_assertion.as_deref(),
+                    req.client_assertion_type.as_deref(),
+                )
+            },
+            self,
             &req.token,
-        )
-        .await?
-        {
-            Revocation::Nothing => Ok(()),
-            Revocation::AnotherClients => Err(not_its_own()),
-            // Its identifier is refused in every process until it expires.
-            Revocation::AccessToken { jti, expires_at } => {
-                let remaining = expires_at - Timestamp::now().as_second();
-                if remaining > 0 {
-                    self.revocation
-                        .revoke_jti(jti, std::time::Duration::from_secs(remaining as u64))
+            |revoked, client_id| async move {
+                match revoked {
+                    // Its identifier is refused in every process until it expires.
+                    Revocation::AccessToken { jti, expires_at } => {
+                        let remaining = expires_at - Timestamp::now().as_second();
+                        if remaining > 0 {
+                            self.revocation
+                                .revoke_jti(jti, std::time::Duration::from_secs(remaining as u64))
+                                .await
+                                .map_err(|e| {
+                                    GrantFailure::Host(OAuthError::unavailable(
+                                        "token revocation",
+                                        e,
+                                    ))
+                                })?;
+                        }
+                        Ok(())
+                    }
+                    // The whole grant ends with its refresh token, the token it
+                    // replaced still inside its rotation grace window and the
+                    // access tokens already issued under it included (RFC 7009
+                    // §2.1). The grant is its application session, and ending it
+                    // is one storage transition: the session's refresh tokens end
+                    // with it, with what it owes and its audit record, so no
+                    // failure leaves the refresh token revoked while the access
+                    // tokens still authorize.
+                    Revocation::Grant(session) => self
+                        .end_revoked_grant(session, &client_id)
                         .await
-                        .map_err(|e| OAuthError::unavailable("token revocation", e))?;
+                        .map_err(GrantFailure::Host),
+                    // Decided by the common sequence before it asks what ends.
+                    Revocation::Nothing | Revocation::AnotherClients => Ok(()),
                 }
-                Ok(())
-            }
-            // The whole grant ends with its refresh token, the token it
-            // replaced still inside its rotation grace window and the access
-            // tokens already issued under it included (RFC 7009 §2.1). The
-            // grant is its application session, and ending it is one storage
-            // transition: the session's refresh tokens end with it, with what
-            // it owes and its audit record, so no failure leaves the refresh
-            // token revoked while the access tokens still authorize.
-            Revocation::Grant(session) => self.end_revoked_grant(session, &client.client_id).await,
-        }
+            },
+        )
+        .await
+        .map_err(grant_refusal)
     }
 
     /// A site's report of one of its local application sessions under a
@@ -1230,23 +1239,24 @@ impl OAuth {
         req: &ReportApplicationSessionRequest,
         authorization: Option<&str>,
     ) -> Result<sid_core::models::ReportOutcome, OAuthError> {
-        use sid_authn::grant::report::{ReportFailure, SiteReport, record};
-        let auth = client_authentication(
-            authorization,
-            req.client_id.as_deref(),
-            req.client_secret.as_deref(),
-            req.client_assertion.as_deref(),
-            req.client_assertion_type.as_deref(),
-        )?;
-        sid_authn::grant::report::may_report(&auth).map_err(super::client_refusal)?;
-        let (client, _) = self.authenticated_client(&req.issuer_handle, &auth).await?;
-        let report = SiteReport::from_request(req, &client.client_id);
-        record(self.storage.as_ref(), report)
-            .await
-            .map_err(|failure| match failure {
-                ReportFailure::Missing(field) => OAuthError::MissingParameter(field),
-                ReportFailure::Storage(e) => e.into(),
-            })
+        sid_authn::grant::report::report(
+            (self.storage.as_ref(), &self.issuers),
+            self.storage.as_ref(),
+            (&self.oauth2, &self.assertion_jti_log),
+            req,
+            || {
+                ClientAuthentication::from_request(
+                    authorization,
+                    req.client_id.as_deref(),
+                    req.client_secret.as_deref(),
+                    req.client_assertion.as_deref(),
+                    req.client_assertion_type.as_deref(),
+                )
+            },
+            self,
+        )
+        .await
+        .map_err(grant_refusal)
     }
 
     /// Start a device authorization (RFC 8628 §3.1, §3.2): the client

@@ -555,6 +555,7 @@ pub fn token_error(error: TokenError, message: impl Into<Cow<'static, str>>) -> 
         TokenError::InvalidRequest
         | TokenError::InvalidGrant
         | TokenError::UnsupportedGrantType
+        | TokenError::UnsupportedTokenType
         | TokenError::InvalidDpopProof
         | TokenError::InvalidTarget => ErrorReason::InvalidFieldValue,
     };
@@ -728,6 +729,7 @@ pub fn issued_tokens(issued: sid_proto::sid::v1::OAuth2TokenResponse) -> Respons
 pub fn grant_refusal(failure: GrantFailure<Status>) -> Status {
     match failure {
         GrantFailure::MissingParameter(field) => missing_parameter(field),
+        GrantFailure::Client(refusal) => client_refusal(refusal),
         GrantFailure::Refused(error, description) => token_refusal(error, description),
         GrantFailure::ProofMismatch => dpop_refusal("refresh token is bound to another key"),
         GrantFailure::Storage(e) => storage_failure(e),

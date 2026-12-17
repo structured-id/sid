@@ -404,7 +404,7 @@ mod authenticated {
         storage: &dyn sid_plugin::storage::StorageBackend,
         auth: &ClientAuthentication,
     ) -> Result<(OAuth2Client, OidcIssuer), ClientRefusal> {
-        authenticated_client::<sid_core::Error, _>(
+        authenticated_client::<sid_core::Error>(
             storage,
             issuers,
             (handle, auth),
@@ -412,7 +412,7 @@ mod authenticated {
                 &OAuth2Server::new(crate::jwt::TokenIssuance::default()),
                 &AssertionJtiLog::new(Arc::new(sid_plugin::InProcessCeremonyState::new())),
             ),
-            async |_: &OAuth2Client| Ok(()),
+            &EveryServedClient,
         )
         .await
         .expect("the store answers")
@@ -510,22 +510,33 @@ mod authenticated {
         let oauth2 = OAuth2Server::new(crate::jwt::TokenIssuance::default());
         let handle = issuer.handle.to_string();
 
-        let refused = authenticated_client::<sid_core::Error, _>(
+        /// An issuer whose admission of the client cannot be decided.
+        struct Unreadable;
+        impl ClientAdmission<sid_core::Error> for Unreadable {
+            fn admit<'a>(
+                &'a self,
+                _: &'a OAuth2Client,
+            ) -> impl std::future::Future<Output = Result<(), sid_core::Error>> + Send + 'a
+            {
+                std::future::ready(Err(sid_core::Error::Storage("admission unreadable".into())))
+            }
+        }
+        let refused = authenticated_client::<sid_core::Error>(
             storage.as_ref(),
             &issuers,
             (&handle, &auth),
             (&oauth2, &jti_log),
-            async |_: &OAuth2Client| Err(sid_core::Error::Storage("admission unreadable".into())),
+            &Unreadable,
         )
         .await;
         assert!(refused.is_err(), "the issuer's refusal is its answer");
 
-        let admitted = authenticated_client::<sid_core::Error, _>(
+        let admitted = authenticated_client::<sid_core::Error>(
             storage.as_ref(),
             &issuers,
             (&handle, &auth),
             (&oauth2, &jti_log),
-            async |_: &OAuth2Client| Ok(()),
+            &EveryServedClient,
         )
         .await
         .unwrap();

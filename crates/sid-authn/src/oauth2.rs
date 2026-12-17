@@ -128,6 +128,8 @@ pub enum TokenError {
     AccessDenied,
     /// The device code expired before the user decided.
     ExpiredToken,
+    /// The issuer does not revoke tokens of this type (RFC 7009 §2.2.1).
+    UnsupportedTokenType,
 }
 
 impl TokenError {
@@ -146,6 +148,7 @@ impl TokenError {
             Self::SlowDown => "slow_down",
             Self::AccessDenied => "access_denied",
             Self::ExpiredToken => "expired_token",
+            Self::UnsupportedTokenType => "unsupported_token_type",
         }
     }
 }

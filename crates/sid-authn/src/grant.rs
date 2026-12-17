@@ -35,6 +35,8 @@ pub enum GrantFailure<E> {
     /// A required request parameter is missing (RFC 6749 §5.2
     /// `invalid_request`).
     MissingParameter(&'static str),
+    /// The request does not authenticate its client.
+    Client(crate::client_auth::ClientRefusal),
     /// The grant is refused with an RFC 6749 §5.2 error.
     Refused(TokenError, Cow<'static, str>),
     /// The refresh token is bound to another DPoP key (RFC 9449 §5).
@@ -216,6 +218,32 @@ pub fn select_grant<X>(
     served(grant_type)
         .map(TokenGrant::Served)
         .ok_or(TokenError::UnsupportedGrantType)
+}
+
+/// A token request (RFC 6749 §3.2) in the order every issuer decides it:
+/// the grant `grant_type` names is selected first, a common one or one the
+/// composition `served`, else `unsupported_grant_type`, whatever the client
+/// presented; then the client authentication the request presents, read by
+/// `credentials`; then `grant` issues the selected grant for that client.
+/// Whether the client may use it is the grant's own check after
+/// authentication. A composition supplies its own grants, proof and subject
+/// through `served` and `grant`; it cannot reorder these decisions.
+pub async fn token<X, T, E, F>(
+    grant_type: &str,
+    served: impl FnOnce(&str) -> Option<X>,
+    credentials: impl FnOnce() -> Result<
+        crate::client_auth::ClientAuthentication,
+        crate::client_auth::ClientRefusal,
+    >,
+    grant: impl FnOnce(TokenGrant<X>, crate::client_auth::ClientAuthentication) -> F,
+) -> Result<T, GrantFailure<E>>
+where
+    F: std::future::Future<Output = Result<T, GrantFailure<E>>>,
+{
+    let selected = select_grant(grant_type, served)
+        .map_err(|error| GrantFailure::Refused(error, "unsupported grant_type".into()))?;
+    let auth = credentials().map_err(GrantFailure::Client)?;
+    grant(selected, auth).await
 }
 
 /// A common grant's request parameters, as the token request carries them.

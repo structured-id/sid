@@ -119,6 +119,18 @@ fn internal(operation: &'static str, cause: impl std::fmt::Display) -> OAuthErro
     OAuthError::Internal
 }
 
+/// This installation admits a federation site's client only while the
+/// admission it was registered on still stands, verified again at each use
+/// before the client's credential is spent.
+impl sid_authn::client_auth::ClientAdmission<OAuthError> for OAuth {
+    fn admit<'a>(
+        &'a self,
+        client: &'a OAuth2Client,
+    ) -> impl std::future::Future<Output = Result<(), OAuthError>> + Send + 'a {
+        self.check_site_evidence(client)
+    }
+}
+
 /// A client the request does not authenticate, in this endpoint's
 /// vocabulary: a malformed request `invalid_request`, a credential that
 /// authenticates nobody `invalid_client` (RFC 6749 §5.2), an unreachable
@@ -593,7 +605,7 @@ impl OAuth {
             &self.issuers,
             (issuer_handle, auth),
             (&self.oauth2, &self.assertion_jti_log),
-            async |client: &OAuth2Client| self.check_site_evidence(client).await,
+            self,
         )
         .await?
         .map_err(client_refusal)
