@@ -103,6 +103,7 @@ async fn a_damaged_mail_provider_row_is_refused() {
             "UPDATE email_provider_config SET encryption = 'starttls', auth_type = 'password'",
             "UPDATE email_provider_config SET auth_type = 'none', oauth2_provider = 'azure'",
             "UPDATE email_provider_config SET oauth2_provider = NULL, smtp_port = 70000",
+            "UPDATE email_provider_config SET smtp_port = 0",
         ] {
             sqlx::query(damage).execute(pool).await.unwrap();
             assert!(

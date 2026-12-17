@@ -2047,9 +2047,12 @@ impl EmailProviderConfigRow {
 
         Ok(models::EmailProviderConfig {
             smtp_host: self.smtp_host,
-            smtp_port: u16::try_from(self.smtp_port).map_err(|_| {
-                SidError::Storage(format!("column smtp_port: {} is no port", self.smtp_port))
-            })?,
+            smtp_port: u16::try_from(self.smtp_port)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| {
+                    SidError::Storage(format!("column smtp_port: {} is no port", self.smtp_port))
+                })?,
             from_address: self.from_address,
             from_display_name: self.from_display_name,
             reply_to: self.reply_to,

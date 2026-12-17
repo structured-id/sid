@@ -87,6 +87,47 @@ fn test_web_push_reach() {
     assert!(web_push_reach(Some("Network")).is_err());
 }
 
+/// Bug prevented: an unknown SMTP TLS mode or authentication read as
+/// STARTTLS or none, and port 0 was taken, so a mistyped setting sent mail
+/// some other way. Unset is the documented default; anything unknown is
+/// refused.
+#[test]
+fn test_smtp_settings_refuse_unknown_values() {
+    assert!(matches!(
+        smtp_tls_mode(None).unwrap(),
+        SmtpTlsMode::StartTls
+    ));
+    assert!(matches!(
+        smtp_tls_mode(Some("tls")).unwrap(),
+        SmtpTlsMode::Tls
+    ));
+    assert!(matches!(
+        smtp_tls_mode(Some("none")).unwrap(),
+        SmtpTlsMode::None
+    ));
+    assert!(smtp_tls_mode(Some("ssl")).is_err());
+    assert!(matches!(
+        smtp_auth_method(None).unwrap(),
+        EmailAuthMethod::None
+    ));
+    assert!(matches!(
+        smtp_auth_method(Some("plain")).unwrap(),
+        EmailAuthMethod::Plain
+    ));
+    assert!(matches!(
+        smtp_auth_method(Some("login")).unwrap(),
+        EmailAuthMethod::Plain
+    ));
+    assert!(matches!(
+        smtp_auth_method(Some("xoauth2")).unwrap(),
+        EmailAuthMethod::XOAuth2
+    ));
+    assert!(smtp_auth_method(Some("password")).is_err());
+    assert_eq!(smtp_port(None).unwrap(), 587);
+    assert!(smtp_port(Some("0")).is_err());
+    assert!(smtp_port(Some("70000")).is_err());
+}
+
 /// This service's facts are owed to every listed receiver but itself;
 /// `none` lists none, and an invalid name is refused.
 #[test]

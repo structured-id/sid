@@ -116,34 +116,15 @@ impl NotifyConfig {
         )?;
 
         let smtp_host = std::env::var("SID_SMTP_HOST").unwrap_or_else(|_| "localhost".into());
-        let smtp_port: u16 = std::env::var("SID_SMTP_PORT")
-            .unwrap_or_else(|_| "587".into())
-            .parse()
-            .map_err(|e| ConfigError::Invalid("SID_SMTP_PORT", format!("{e}")))?;
+        let smtp_port = smtp_port(std::env::var("SID_SMTP_PORT").ok().as_deref())?;
         let smtp_from =
             std::env::var("SID_SMTP_FROM").unwrap_or_else(|_| "noreply@sid.example.com".into());
         let smtp_from_name =
             std::env::var("SID_SMTP_FROM_NAME").unwrap_or_else(|_| "StructuredID".into());
 
-        let smtp_tls_mode = match std::env::var("SID_SMTP_TLS_MODE")
-            .unwrap_or_else(|_| "starttls".into())
-            .to_lowercase()
-            .as_str()
-        {
-            "tls" => SmtpTlsMode::Tls,
-            "none" => SmtpTlsMode::None,
-            _ => SmtpTlsMode::StartTls,
-        };
-
-        let smtp_auth_method = match std::env::var("SID_SMTP_AUTH_METHOD")
-            .unwrap_or_else(|_| "none".into())
-            .to_lowercase()
-            .as_str()
-        {
-            "plain" => EmailAuthMethod::Plain,
-            "xoauth2" => EmailAuthMethod::XOAuth2,
-            _ => EmailAuthMethod::None,
-        };
+        let smtp_tls_mode = smtp_tls_mode(std::env::var("SID_SMTP_TLS_MODE").ok().as_deref())?;
+        let smtp_auth_method =
+            smtp_auth_method(std::env::var("SID_SMTP_AUTH_METHOD").ok().as_deref())?;
 
         let smtp_username = std::env::var("SID_SMTP_USERNAME")
             .ok()
@@ -234,6 +215,49 @@ pub fn web_push_reach(value: Option<&str>) -> Result<PushReach, ConfigError> {
             format!("{other:?} is neither public nor network"),
         )),
     }
+}
+
+/// The SMTP TLS mode `value` names; unset is STARTTLS. A value outside the
+/// documented set is refused, never read as some mode.
+pub fn smtp_tls_mode(value: Option<&str>) -> Result<SmtpTlsMode, ConfigError> {
+    match value.unwrap_or("starttls").to_lowercase().as_str() {
+        "starttls" => Ok(SmtpTlsMode::StartTls),
+        "tls" => Ok(SmtpTlsMode::Tls),
+        "none" => Ok(SmtpTlsMode::None),
+        other => Err(ConfigError::Invalid(
+            "SID_SMTP_TLS_MODE",
+            format!("{other:?} is not starttls, tls or none"),
+        )),
+    }
+}
+
+/// The SMTP authentication `value` names; unset is none. PLAIN and LOGIN
+/// are one username-and-password method; anything else is refused.
+pub fn smtp_auth_method(value: Option<&str>) -> Result<EmailAuthMethod, ConfigError> {
+    match value.unwrap_or("none").to_lowercase().as_str() {
+        "none" => Ok(EmailAuthMethod::None),
+        "plain" | "login" => Ok(EmailAuthMethod::Plain),
+        "xoauth2" => Ok(EmailAuthMethod::XOAuth2),
+        other => Err(ConfigError::Invalid(
+            "SID_SMTP_AUTH_METHOD",
+            format!("{other:?} is not none, plain, login or xoauth2"),
+        )),
+    }
+}
+
+/// The SMTP port `value` names; unset is 587, a set one is 1..=65535.
+pub fn smtp_port(value: Option<&str>) -> Result<u16, ConfigError> {
+    let port: u16 = value
+        .unwrap_or("587")
+        .parse()
+        .map_err(|e| ConfigError::Invalid("SID_SMTP_PORT", format!("{e}")))?;
+    if port == 0 {
+        return Err(ConfigError::Invalid(
+            "SID_SMTP_PORT",
+            "0 is outside 1..65535".into(),
+        ));
+    }
+    Ok(port)
 }
 
 /// The receiver when `SID_NOTIFY_RECEIVER` is unset.
