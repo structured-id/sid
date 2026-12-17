@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
@@ -40,6 +40,11 @@ pub enum ScimClientError {
     AuthFailed { status: u16 },
     #[error("serialization error: {0}")]
     Serialization(String),
+    /// No request can be built from the target's configuration (its
+    /// endpoint, its credential as a header): nothing is sent, and no later
+    /// attempt builds one either.
+    #[error("the request cannot be built: {0}")]
+    Unbuildable(String),
     /// A successful response that is not what the request returns; a later
     /// attempt may get a readable one.
     #[error("unreadable response: {0}")]
@@ -71,6 +76,7 @@ impl ScimClientError {
             Self::Conflict { .. }
             | Self::AuthFailed { .. }
             | Self::Serialization(_)
+            | Self::Unbuildable(_)
             | Self::CredentialUnsupported(_) => false,
         }
     }
@@ -254,27 +260,39 @@ impl ScimHttpClient {
         if !self.hold.lasts(REQUEST_SPAN) {
             return Err(ScimClientError::NotHeld);
         }
-        let mut request = match method {
-            "GET" => self.http.get(
-                reqwest::Url::parse_with_params(url, query)
-                    .map_err(|e| ScimClientError::Serialization(format!("query: {e}")))?,
-            ),
-            "POST" => self.http.post(url),
-            "PATCH" => self.http.patch(url),
-            "PUT" => self.http.put(url),
-            "DELETE" => self.http.delete(url),
+        // The address is read here, for every method alike: a relative one or
+        // one of another scheme fails inside the HTTP client before any
+        // connection, which must not read as an unreachable target.
+        let mut address = reqwest::Url::parse(url)
+            .map_err(|e| ScimClientError::Unbuildable(format!("endpoint: {e}")))?;
+        if !matches!(address.scheme(), "http" | "https") {
+            return Err(ScimClientError::Unbuildable(format!(
+                "endpoint scheme `{}` is not HTTP",
+                address.scheme()
+            )));
+        }
+        if !query.is_empty() {
+            address.query_pairs_mut().extend_pairs(query);
+        }
+        let method = match method {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PATCH" => Method::PATCH,
+            "PUT" => Method::PUT,
+            "DELETE" => Method::DELETE,
             _ => {
-                return Err(ScimClientError::Serialization(format!(
+                return Err(ScimClientError::Unbuildable(format!(
                     "unsupported method: {method}"
                 )));
             }
         };
+        let mut request = self.http.request(method, address);
 
         // Marked sensitive so no debug output of the request shows it. The
         // formatted value is a secret too: zeroized when dropped.
         let bearer = SecretString::from(format!("Bearer {}", self.bearer.expose_secret()));
         let mut value = HeaderValue::from_str(bearer.expose_secret()).map_err(|_| {
-            ScimClientError::Serialization("the bearer token is not a header value".into())
+            ScimClientError::Unbuildable("the bearer token is not a header value".into())
         })?;
         value.set_sensitive(true);
         request = request.header(AUTHORIZATION, value);
@@ -287,11 +305,16 @@ impl ScimHttpClient {
             request = request.body(json);
         }
 
-        // Everything that can fail before the request leaves has failed by
-        // now: from here the target may be asked.
+        // Built in full before it is sent: whatever the builder refuses is a
+        // request never made.
+        let request = request
+            .build()
+            .map_err(|e| ScimClientError::Unbuildable(e.to_string()))?;
+        // From here the target may be asked: a failure is an attempt.
         self.reached.store(true, Ordering::Relaxed);
-        let response = request
-            .send()
+        let response = self
+            .http
+            .execute(request)
             .await
             .map_err(|e| ScimClientError::Unreachable(e.to_string()))?;
 

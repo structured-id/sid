@@ -1072,6 +1072,7 @@ fn error_class(error: &ScimClientError) -> &'static str {
         ScimClientError::Conflict { .. } => "conflict",
         ScimClientError::AuthFailed { .. } => "auth_failed",
         ScimClientError::Serialization(_) => "serialization",
+        ScimClientError::Unbuildable(_) => "unbuildable",
         ScimClientError::Malformed(_) => "malformed",
         ScimClientError::Storage(_) => "storage",
         ScimClientError::NotHeld => "not_held",

@@ -742,6 +742,32 @@ async fn test_a_bearer_that_is_no_header_value_is_no_attempt() {
     assert_eq!(dead_letter_attempts(&storage, &t).await, vec![0]);
 }
 
+/// Regression: an endpoint no request can be built for (a relative
+/// address, a scheme other than HTTP) failed inside the HTTP client before
+/// the network, yet read as an unreachable target: an attempt spent and
+/// retried like an outage. It is one outcome, a request that cannot be
+/// built: no attempt, no retry, recorded for good.
+#[tokio::test]
+async fn test_an_endpoint_no_request_can_be_built_for_is_no_attempt() {
+    for endpoint in ["scim/v2", "ftp://scim.sid.example.com/scim/v2"] {
+        let t = target("app", true, endpoint);
+        let (storage, worker) = worker(vec![t.clone()]).await;
+        let alice = stored_profile(&storage, "alice").await;
+        let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+        assert_eq!(
+            first(&worker, &provisioned).await,
+            Settlement::Done,
+            "{endpoint}"
+        );
+        assert_eq!(
+            dead_letter_attempts(&storage, &t).await,
+            vec![0],
+            "{endpoint}"
+        );
+    }
+}
+
 /// An event that fails for good while it is prepared, before any request,
 /// adds no attempt either.
 #[tokio::test]
