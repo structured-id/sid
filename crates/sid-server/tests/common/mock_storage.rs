@@ -9,6 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use uuid::Uuid;
 
+/// A change another request commits to a credential just before a passkey
+/// write: its removal, or its replacement (a password changed).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub enum Upset {
+    Revoke,
+    Replace,
+}
+
 #[derive(Default)]
 pub struct MockStorageInner {
     profiles: HashMap<ProfileId, Profile>,
@@ -114,8 +123,8 @@ pub struct MockStorageInner {
     /// The next contact settings edit finds its contact made primary by a
     /// move committed after the editor read it.
     primary_moved_before_contact_edit: bool,
-    /// See [`MockStorage::revoke_before_next_credential_create`].
-    revoked_before_credential_create: Option<CredentialId>,
+    /// See [`MockStorage::upset_before_next_passkey_write`].
+    upset_before_passkey_write: Option<(CredentialId, Upset)>,
     /// Listing a profile's credentials fails as a storage fault would.
     credential_reads_fail: bool,
     /// Reading an OAuth2 client fails as a storage fault would.
@@ -609,11 +618,12 @@ impl MockStorage {
         self.inner.lock().unwrap().primary_moved_before_contact_edit = true;
     }
 
-    /// The next credential creation finds `credential` revoked, as a removal
-    /// committed after every check before the write and before the write.
+    /// The next write of a passkey (a credential created alone, or bound by
+    /// a sign-in's completion) finds `credential` changed by `upset`, as a
+    /// change committed after every check before the write and before it.
     #[allow(dead_code)]
-    pub fn revoke_before_next_credential_create(&self, credential: CredentialId) {
-        self.inner.lock().unwrap().revoked_before_credential_create = Some(credential);
+    pub fn upset_before_next_passkey_write(&self, credential: CredentialId, upset: Upset) {
+        self.inner.lock().unwrap().upset_before_passkey_write = Some((credential, upset));
     }
 
     /// From now on, listing a profile's credentials fails.
@@ -1609,6 +1619,9 @@ impl GrantStore for MockStorage {
         ctx: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         let mut inner = self.inner.lock().unwrap();
+        if binds.is_some() {
+            inner.upset_before_passkey_write();
+        }
         if !inner
             .sessions
             .get(&pending)
@@ -2755,10 +2768,8 @@ impl CredentialStore for MockStorage {
         ctx: MutationContext,
     ) -> SidResult<()> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(revoked) = inner.revoked_before_credential_create.take()
-            && let Some(held) = inner.credentials.get_mut(&revoked.0)
-        {
-            held.status = sid_core::models::credential::CredentialStatus::Revoked;
+        if credential.credential_type == CredentialType::WebAuthn {
+            inner.upset_before_passkey_write();
         }
         // Same invariants as the keys of the real backends: a create never
         // replaces, and one active OPAQUE credential per profile.
@@ -8040,6 +8051,26 @@ impl MockStorageInner {
             ));
         }
         Ok(())
+    }
+
+    /// Apply the change [`MockStorage::upset_before_next_passkey_write`] set,
+    /// once.
+    fn upset_before_passkey_write(&mut self) {
+        let Some((id, upset)) = self.upset_before_passkey_write.take() else {
+            return;
+        };
+        let held = self
+            .credentials
+            .get_mut(&id.0)
+            .expect("the upset credential is stored");
+        match upset {
+            Upset::Revoke => held.status = sid_core::models::credential::CredentialStatus::Revoked,
+            Upset::Replace => {
+                let mut data = held.data.expose().to_vec();
+                data.push(0xA5);
+                held.data = sid_core::models::CredentialData::new(data);
+            }
+        }
     }
 
     /// Commit what `ctx` carries besides the mutation. Called before the

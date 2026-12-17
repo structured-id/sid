@@ -11,6 +11,7 @@ use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
+use sid_authn::sign_in_security::SignInRefusal;
 use sid_authn::webauthn::{
     DiscoverableAssertionResponse, RegisteredPasskey, RegistrationResponse, VerifiedAssertion,
     WebAuthnServer,
@@ -410,48 +411,62 @@ impl Passkeys {
             .verified_passkey(pending.profile_id, &credential, request.label)
             .await?;
         let stored = passkey.id.0;
-        // A registration a single-use code allowed binds only with the
-        // code's spend and the session, in one commit: a stop, a lost race
-        // for the code or a revoked set leaves no passkey. Otherwise the
-        // passkey is the account's now, whatever the sign-in still owes.
-        let binds = if sign_in
-            .registration_paid_by_code(login_policy, &pending)
-            .await?
-        {
-            Some(passkey)
-        } else {
-            // Named before it is bound, so a repeated Finish of this context
-            // finds its own passkey and no other.
-            sign_in.registers(&pending, passkey.id).await?;
-            // The proof this registration rests on is a condition of the
-            // write itself: a factor revoked after the check above and before
-            // the write binds nothing.
-            let condition = sign_in
-                .registration_condition(login_policy, &pending)
-                .await?;
-            self.store_passkey(
-                sign_in,
-                &passkey,
-                MutationPurpose::SignIn,
-                Some(ActorFence::Session {
-                    session: pending.id,
-                    profile: pending.profile_id,
-                    fresh_until: None,
-                }),
-                condition,
+        // Named before it is bound, so a repeated Finish of this context
+        // finds its own passkey and no other.
+        sign_in.registers(&pending, passkey.id).await?;
+        // Where what the context proved completes the sign-in with this
+        // passkey on the account, the passkey is bound by that completion:
+        // one commit holds the first factor and the kept factor (a code's
+        // spend included) as they proved, and a proof gone by then leaves no
+        // passkey and no session.
+        let completed = sign_in
+            .complete_registration(
+                login_policy,
+                pending.clone(),
+                client,
+                native_key,
+                Some(passkey.clone()),
             )
-            .await
-            .map_err(|e| match e {
-                // The proof no longer held at the write: refused as the
-                // checks before it refuse it.
-                PasskeyError::Store(SidError::Fenced(_)) => PasskeyError::from(SignInError::Fenced),
-                e => e,
-            })?;
-            None
+            .await;
+        let signed_in = match completed {
+            Ok(signed_in) => signed_in,
+            // With the passkey on the account the sign-in asks more than the
+            // context proved: its first assertion, after a code-free factor.
+            // The passkey is bound alone then, under the proof it rests on as
+            // a condition of the write, and the step-up is the answer. A
+            // code-paid registration binds only with its completion.
+            Err(SignInError::Rules(SignInRefusal::StepUp(unmet)))
+                if !sign_in
+                    .registration_paid_by_code(login_policy, &pending)
+                    .await? =>
+            {
+                let condition = sign_in
+                    .registration_condition(login_policy, &pending)
+                    .await?;
+                self.store_passkey(
+                    sign_in,
+                    &passkey,
+                    MutationPurpose::SignIn,
+                    Some(ActorFence::Session {
+                        session: pending.id,
+                        profile: pending.profile_id,
+                        fresh_until: None,
+                    }),
+                    condition,
+                )
+                .await
+                .map_err(|e| match e {
+                    // The proof no longer held at the write: refused as the
+                    // checks before it refuse it.
+                    PasskeyError::Store(SidError::Fenced(_)) => {
+                        PasskeyError::from(SignInError::Fenced)
+                    }
+                    e => e,
+                })?;
+                return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
+            }
+            Err(e) => return Err(e.into()),
         };
-        let signed_in = sign_in
-            .complete_registration(login_policy, pending, client, native_key, binds)
-            .await?;
         Ok((
             WebAuthnRegistrationFinishResponse {
                 credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored)

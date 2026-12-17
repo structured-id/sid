@@ -385,12 +385,13 @@ async fn a_kept_factor_revoked_after_the_start_completes_nothing() {
     assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
 }
 
-/// The kept factor revoked at the very write of the passkey, after every
-/// check before it: the proof is a condition of the write, so no passkey is
-/// stored and no session given. Bug prevented: an active passkey stored on
-/// the strength of an authenticator removed just before the write.
-#[tokio::test]
-async fn a_kept_factor_revoked_at_the_write_binds_nothing() {
+/// A pending sign-in that verified its TOTP and owes a passkey, with `upset`
+/// committed to the credential of `kind` at the very write of the passkey,
+/// after every check before it: the refusal and what is left.
+async fn registration_upset_at_the_write(
+    kind: CredentialType,
+    upset: common::mock_storage::Upset,
+) -> (Status, usize, Vec<sid_core::models::Session>) {
     let seed = sid_authn::generate_secret();
     let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
     let mut client = guarded(&svc).await;
@@ -409,23 +410,60 @@ async fn a_kept_factor_revoked_at_the_write_binds_nothing() {
         .await
         .expect("the code is verified");
 
-    let totp = svc
+    let upset_credential = svc
         .storage
-        .get_credentials_by_profile(profile, Some(CredentialType::Totp))
+        .get_credentials_by_profile(profile, Some(kind))
         .await
         .unwrap()
         .remove(0);
     svc.mock_storage
-        .revoke_before_next_credential_create(totp.id);
+        .upset_before_next_passkey_write(upset_credential.id, upset);
     let mut key = SoftAuthenticator::new(ORIGIN, RP);
     let refused = register_within(&mut client, &pending_token, &mut key)
         .await
-        .expect_err("the factor was revoked at the write");
+        .expect_err("the proof changed at the write");
+    (
+        refused,
+        passkeys(&svc, profile).await,
+        svc.storage.list_sessions(&profile).await.unwrap(),
+    )
+}
+
+/// The kept TOTP revoked at the very write of the passkey: the write is the
+/// completion's, which holds the kept factor as it proved, so no passkey is
+/// stored and no session given. Bug prevented: an active passkey stored on
+/// the strength of an authenticator removed just before the write.
+#[tokio::test]
+async fn a_kept_factor_revoked_at_the_write_binds_nothing() {
+    let (refused, passkeys, sessions) =
+        registration_upset_at_the_write(CredentialType::Totp, common::mock_storage::Upset::Revoke)
+            .await;
     assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
-    let sessions = svc.storage.list_sessions(&profile).await.unwrap();
+    assert_eq!(passkeys, 0, "nothing was bound");
     assert_eq!(sessions.len(), 1);
     assert!(sessions[0].awaits_second_factor());
-    assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
+}
+
+/// The password the first factor proved replaced at the very write of the
+/// passkey, a TOTP kept beside it: the completion holds the first factor as
+/// it proved too, so no passkey is stored and no session given. Bug
+/// prevented: a passkey bound on the strength of a password changed (by a
+/// password change that did not end the pending sign-in) after the checks.
+#[tokio::test]
+async fn a_password_replaced_at_the_write_binds_nothing() {
+    let (refused, passkeys, sessions) = registration_upset_at_the_write(
+        CredentialType::Opaque,
+        common::mock_storage::Upset::Replace,
+    )
+    .await;
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    assert_eq!(passkeys, 0, "nothing was bound");
+    // The pending context ends with its first factor's proof; no session of
+    // the account signs anyone in.
+    assert!(
+        sessions.iter().all(|s| s.awaits_second_factor()),
+        "a session was given"
+    );
 }
 
 /// `message` arriving from `ip` on the device `user_agent` names.
