@@ -14,7 +14,6 @@ use serde::Serialize;
 use serde_json::Value;
 use sid_core::models::ScimOutboundTarget;
 use sid_plugin::event_bus::Hold;
-use tracing::warn;
 
 use super::mapper::{ScimGroupPayload, ScimPatchPayload, ScimUserPayload};
 
@@ -52,6 +51,10 @@ pub enum ScimClientError {
     /// is sent, so two replicas never write the same resource at once.
     #[error("the delivery is no longer certainly held")]
     NotHeld,
+    /// The target is configured with a credential this installation does
+    /// not present; nothing is sent to it without one.
+    #[error("the target's credential is not one this installation presents: {0}")]
+    CredentialUnsupported(&'static str),
 }
 
 impl ScimClientError {
@@ -64,36 +67,31 @@ impl ScimClientError {
             | Self::Malformed(_)
             | Self::Storage(_) => true,
             Self::Rejected { status, .. } => *status >= 500,
-            Self::Conflict { .. } | Self::AuthFailed { .. } | Self::Serialization(_) => false,
+            Self::Conflict { .. }
+            | Self::AuthFailed { .. }
+            | Self::Serialization(_)
+            | Self::CredentialUnsupported(_) => false,
         }
     }
-}
-
-/// The credential a request to the target carries, opened from its sealed
-/// form for this dispatch only.
-pub enum OutboundCredential {
-    /// The target's static bearer token.
-    Bearer(SecretString),
-    /// OAuth2 client credentials, which this client does not obtain tokens
-    /// for: requests go without a credential.
-    ClientCredentials,
 }
 
 /// SCIM HTTP client for a single outbound target.
 pub struct ScimHttpClient {
     http: Client,
     endpoint_url: String,
-    credential: OutboundCredential,
+    /// The target's bearer token, opened for this dispatch only: every
+    /// request carries it.
+    bearer: SecretString,
     /// How long the delivery being dispatched is this replica's alone.
     hold: Hold,
 }
 
 impl ScimHttpClient {
-    /// A client for `target`, presenting `credential` opened from the
-    /// target's sealed configuration.
+    /// A client for `target`, presenting `bearer` opened from the target's
+    /// sealed configuration.
     pub fn new(
         target: &ScimOutboundTarget,
-        credential: OutboundCredential,
+        bearer: SecretString,
         hold: Hold,
     ) -> Result<Self, sid_plugin::http::HttpClientError> {
         let http = sid_plugin::client_builder()?
@@ -103,7 +101,7 @@ impl ScimHttpClient {
         Ok(Self {
             http,
             endpoint_url: target.endpoint_url.trim_end_matches('/').to_string(),
-            credential,
+            bearer,
             hold,
         })
     }
@@ -261,24 +259,14 @@ impl ScimHttpClient {
             }
         };
 
-        // Set auth header
-        request = match &self.credential {
-            OutboundCredential::Bearer(token) => {
-                // Marked sensitive so no debug output of the request shows it.
-                // The formatted value is a secret too: zeroized when dropped.
-                let bearer = SecretString::from(format!("Bearer {}", token.expose_secret()));
-                let mut value = HeaderValue::from_str(bearer.expose_secret()).map_err(|_| {
-                    ScimClientError::Serialization("the bearer token is not a header value".into())
-                })?;
-                value.set_sensitive(true);
-                request.header(AUTHORIZATION, value)
-            }
-            OutboundCredential::ClientCredentials => {
-                // Not supported: treated as misconfigured.
-                warn!("OAuth2 client_credentials auth not supported, skipping auth header");
-                request
-            }
-        };
+        // Marked sensitive so no debug output of the request shows it. The
+        // formatted value is a secret too: zeroized when dropped.
+        let bearer = SecretString::from(format!("Bearer {}", self.bearer.expose_secret()));
+        let mut value = HeaderValue::from_str(bearer.expose_secret()).map_err(|_| {
+            ScimClientError::Serialization("the bearer token is not a header value".into())
+        })?;
+        value.set_sensitive(true);
+        request = request.header(AUTHORIZATION, value);
 
         request = request.header(CONTENT_TYPE, "application/scim+json");
 

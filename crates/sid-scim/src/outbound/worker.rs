@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use super::client::{OutboundCredential, ScimClientError, ScimHttpClient};
+use super::client::{ScimClientError, ScimHttpClient};
 use super::mapper::{self, ScimGroupPayload, ScimMemberPayload};
 
 /// The event types outbound provisioning acts on, by name: a pattern over
@@ -136,25 +136,31 @@ impl ScimOutboundWorker {
         }
     }
 
-    /// The credential `target` presents, opened from its sealed form under
+    /// The bearer token `target` presents, opened from its sealed form under
     /// the target's own context.
     async fn open_credential(
         &self,
         target: &ScimOutboundTarget,
-    ) -> Result<OutboundCredential, String> {
+    ) -> Result<SecretString, CredentialFailure> {
         match &target.auth {
             OutboundAuthConfig::Bearer { token } => {
                 let opened = self
                     .keys
                     .decrypt(token, &outbound_credential_context(target.id))
                     .await
-                    .map_err(|e| format!("open the bearer token: {e}"))?;
-                let token = String::from_utf8(opened)
-                    .map_err(|_| "the bearer token is not UTF-8".to_owned())?;
-                Ok(OutboundCredential::Bearer(SecretString::from(token)))
+                    .map_err(|e| {
+                        CredentialFailure::NotOpened(format!("open the bearer token: {e}"))
+                    })?;
+                let token = String::from_utf8(opened).map_err(|e| {
+                    secrecy::zeroize::Zeroize::zeroize(&mut e.into_bytes());
+                    CredentialFailure::NotOpened("the bearer token is not UTF-8".into())
+                })?;
+                Ok(SecretString::from(token))
             }
+            // This worker obtains no OAuth2 tokens: such a target is sent
+            // nothing rather than requests without a credential.
             OutboundAuthConfig::OAuth2ClientCredentials { .. } => {
-                Ok(OutboundCredential::ClientCredentials)
+                Err(CredentialFailure::Unsupported("oauth2 client credentials"))
             }
         }
     }
@@ -239,13 +245,24 @@ impl ScimOutboundWorker {
                     continue;
                 }
             }
-            // A credential that cannot be opened (a key not yet available)
-            // sends nothing and is tried again, as a client not built is.
             let credential = match self.open_credential(target).await {
                 Ok(credential) => credential,
-                Err(error) => {
+                // A credential that cannot be opened (a key not yet
+                // available) sends nothing and is tried again, as a client
+                // not built is.
+                Err(CredentialFailure::NotOpened(error)) => {
                     warn!(target = %target.display_name, %error, "SCIM credential not opened");
                     retry = later(retry, UNRECORDED_RETRY);
+                    continue;
+                }
+                // A credential of a kind no attempt can present fails for
+                // good, sent nothing, as a target refusing it would.
+                Err(CredentialFailure::Unsupported(kind)) => {
+                    let e = ScimClientError::CredentialUnsupported(kind);
+                    error!(target = %target.display_name, error = %e, "SCIM outbound dispatch failed");
+                    if !self.handle_dispatch_failure(target, event, &e).await {
+                        retry = later(retry, UNRECORDED_RETRY);
+                    }
                     continue;
                 }
             };
@@ -1001,7 +1018,16 @@ fn error_class(error: &ScimClientError) -> &'static str {
         ScimClientError::Malformed(_) => "malformed",
         ScimClientError::Storage(_) => "storage",
         ScimClientError::NotHeld => "not_held",
+        ScimClientError::CredentialUnsupported(_) => "credential_unsupported",
     }
+}
+
+/// Why a target's credential is not presented for a dispatch.
+enum CredentialFailure {
+    /// Its sealed value did not open now; a later attempt may.
+    NotOpened(String),
+    /// It is of a kind this worker does not present at all.
+    Unsupported(&'static str),
 }
 
 #[cfg(test)]

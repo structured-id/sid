@@ -44,8 +44,8 @@ fn client_requires_host_tls_selection() {
 }
 
 /// The bearer token opened for a dispatch.
-fn bearer() -> OutboundCredential {
-    OutboundCredential::Bearer(SecretString::from("test-token"))
+fn bearer() -> SecretString {
+    SecretString::from("test-token")
 }
 
 #[test]

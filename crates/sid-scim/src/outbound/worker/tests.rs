@@ -639,6 +639,49 @@ async fn test_requests_carry_the_token_sealed_for_their_target() {
     assert_eq!(down.lock().unwrap().requests, requests, "sent unopened");
 }
 
+/// Regression: a target configured for OAuth2 client credentials, whose
+/// tokens this worker does not obtain, was sent every request with no
+/// credential at all. It is sent nothing: the dispatch fails for good, as a
+/// target that refuses its credential does, and its failure is recorded.
+#[tokio::test]
+async fn test_a_target_without_a_usable_credential_is_sent_nothing() {
+    let (endpoint, down) = downstream().await;
+    let (storage, _) = worker(Vec::new()).await;
+    let mut t = target("oauth", true, &endpoint);
+    t.auth = OutboundAuthConfig::OAuth2ClientCredentials {
+        token_url: "https://token.sid.example.com/token".into(),
+        client_id: "scim-client".into(),
+        client_secret: keys()
+            .encrypt(b"client-secret", &outbound_credential_context(t.id))
+            .await
+            .unwrap(),
+    };
+    storage
+        .create_scim_outbound_target(&t, AuditEntry::system("test", "target").into())
+        .await
+        .unwrap();
+    let worker = ScimOutboundWorker::new(
+        storage.clone(),
+        Arc::new(InProcessEventBus::new()),
+        keys(),
+        vec![t.clone()],
+    );
+    let alice = stored_profile(&storage, "alice").await;
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    assert_eq!(
+        down.lock().unwrap().requests,
+        0,
+        "a request went unauthenticated"
+    );
+    assert_eq!(
+        dead_letters(&storage, &t).await,
+        1,
+        "the refusal is not recorded"
+    );
+}
+
 /// A deactivation delivered after the reactivation that followed it (a
 /// late or reordered delivery) does not roll the downstream user back to
 /// inactive: every push carries the profile's current state.
