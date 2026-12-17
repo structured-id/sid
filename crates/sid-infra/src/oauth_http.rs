@@ -665,6 +665,96 @@ impl EndpointForm {
     }
 }
 
+/// The request's `authorization` value; one that is not ASCII is none.
+pub fn authorization(metadata: &MetadataMap) -> Option<&str> {
+    metadata
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A token request (RFC 6749 §3.2) as every issuer reads its form: the
+/// required `grant_type` checked before anything else, then the parameters
+/// of every grant the operation may select, and whether the client used
+/// HTTP Basic for the challenge.
+pub fn token_request(
+    metadata: &MetadataMap,
+    body: Option<&HttpBody>,
+    issuer_handle: String,
+) -> Result<(sid_proto::sid::v1::OAuth2TokenRequest, bool), MalformedForm> {
+    let EndpointForm {
+        mut form,
+        required: grant_type,
+        basic,
+    } = endpoint_form(metadata, body, "grant_type")?;
+    let request = sid_proto::sid::v1::OAuth2TokenRequest {
+        grant_type,
+        code: form.take("code"),
+        redirect_uri: form.take("redirect_uri"),
+        client_id: form.take("client_id"),
+        client_secret: form.take("client_secret"),
+        refresh_token: form.take("refresh_token"),
+        code_verifier: form.take("code_verifier"),
+        scope: form.take("scope"),
+        client_assertion: form.take("client_assertion"),
+        client_assertion_type: form.take("client_assertion_type"),
+        subject_token: form.take("subject_token"),
+        subject_token_type: form.take("subject_token_type"),
+        issuer_handle,
+        device_code: form.take("device_code"),
+        resource: form.take_all("resource"),
+        audience: form.take_all("audience"),
+        requested_token_type: form.take("requested_token_type"),
+    };
+    Ok((request, basic))
+}
+
+/// The token endpoint's answer to `issued`, the same at every issuer.
+pub fn token_answer(
+    issued: Result<sid_proto::sid::v1::OAuth2TokenResponse, Status>,
+    basic: bool,
+    realm: &str,
+) -> Response<HttpBody> {
+    match issued {
+        Ok(response) => issued_tokens(response),
+        Err(status) => refusal(&status, basic, realm),
+    }
+}
+
+/// A revocation request (RFC 7009 §2.1) as every issuer reads its form: the
+/// required `token` checked before anything else (the hint only speeds
+/// lookup), and whether the client used HTTP Basic for the challenge.
+pub fn revoke_request(
+    metadata: &MetadataMap,
+    body: Option<&HttpBody>,
+    issuer_handle: String,
+) -> Result<(sid_proto::sid::v1::OAuth2RevokeRequest, bool), MalformedForm> {
+    let EndpointForm {
+        mut form,
+        required: token,
+        basic,
+    } = endpoint_form(metadata, body, "token")?;
+    let request = sid_proto::sid::v1::OAuth2RevokeRequest {
+        token,
+        token_type_hint: form.take("token_type_hint"),
+        issuer_handle,
+        client_id: form.take("client_id"),
+        client_secret: form.take("client_secret"),
+        client_assertion: form.take("client_assertion"),
+        client_assertion_type: form.take("client_assertion_type"),
+    };
+    Ok((request, basic))
+}
+
+/// The revocation endpoint's answer to `revoked`, the same at every issuer:
+/// 200 with no content, also for a token that is unknown or already revoked
+/// (RFC 7009 §2.2).
+pub fn revoke_answer(revoked: Result<(), Status>, basic: bool, realm: &str) -> Response<HttpBody> {
+    match revoked {
+        Ok(()) => raw(200, "", Vec::new()),
+        Err(status) => refusal(&status, basic, realm),
+    }
+}
+
 /// The client authentication a request presents: HTTP Basic in its
 /// `authorization` metadata, or the given body parameters (RFC 6749 §2.3).
 /// An `authorization` value that is not ASCII is no credential.
@@ -675,11 +765,8 @@ pub fn client_authentication(
     client_assertion: Option<&str>,
     client_assertion_type: Option<&str>,
 ) -> Result<ClientAuthentication, Status> {
-    let authorization = metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok());
     ClientAuthentication::from_request(
-        authorization,
+        authorization(metadata),
         client_id,
         client_secret,
         client_assertion,

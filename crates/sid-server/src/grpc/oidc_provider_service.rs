@@ -22,8 +22,7 @@ use sid_proto::sid::v1::oidc_provider_service_server::OidcProviderService;
 use sid_proto::sid::v1::project_service_server::ProjectService;
 use sid_proto::sid::v1::{
     DeviceAuthorizationRequest, EndSessionRequest, IssuerHandleRequest, JsonWebKeySet,
-    OAuth2AuthorizeRequest, OAuth2IntrospectRequest, OAuth2RevokeRequest, OAuth2TokenRequest,
-    ProtocolRequest, ProviderMetadata, UserInfo,
+    OAuth2AuthorizeRequest, OAuth2IntrospectRequest, ProtocolRequest, ProviderMetadata, UserInfo,
 };
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
@@ -660,36 +659,25 @@ impl OidcProviderService for OidcProviderServiceImpl {
         // transcoded HTTP request, or this RPC called natively.
         let proof_target =
             presented_request::request_target(&request, self.auth.public_origin(), TOKEN_RPC);
-        let parsed = endpoint_request(request, "grant_type", |form, issuer_handle, grant_type| {
-            OAuth2TokenRequest {
-                grant_type,
-                code: form.take("code"),
-                redirect_uri: form.take("redirect_uri"),
-                client_id: form.take("client_id"),
-                client_secret: form.take("client_secret"),
-                refresh_token: form.take("refresh_token"),
-                code_verifier: form.take("code_verifier"),
-                scope: form.take("scope"),
-                client_assertion: form.take("client_assertion"),
-                client_assertion_type: form.take("client_assertion_type"),
-                subject_token: form.take("subject_token"),
-                subject_token_type: form.take("subject_token_type"),
-                issuer_handle,
-                device_code: form.take("device_code"),
-                resource: form.take_all("resource"),
-                audience: form.take_all("audience"),
-                requested_token_type: form.take("requested_token_type"),
-            }
-        });
-        let (typed, basic) = match parsed {
+        let (metadata, extensions, protocol) = request.into_parts();
+        let realm = protocol.issuer_handle.clone();
+        let (typed, basic) = match oauth_http::token_request(
+            &metadata,
+            protocol.body.as_ref(),
+            protocol.issuer_handle,
+        ) {
             Ok(parsed) => parsed,
-            Err(answer) => return Ok(answer),
+            Err(malformed) => return Ok(malformed.answer()),
         };
-        let realm = typed.get_ref().issuer_handle.clone();
-        match self.auth.token_received_as(typed, proof_target).await {
-            Ok(response) => Ok(oauth_http::issued_tokens(response.into_inner())),
-            Err(status) => Ok(oauth_http::refusal(&status, basic, &realm)),
-        }
+        let issued = self
+            .auth
+            .token_received_as(
+                Request::from_parts(metadata, extensions, typed),
+                proof_target,
+            )
+            .await
+            .map(Response::into_inner);
+        Ok(oauth_http::token_answer(issued, basic, &realm))
     }
 
     /// Token introspection. A token this issuer does not vouch for is only
@@ -742,26 +730,22 @@ impl OidcProviderService for OidcProviderServiceImpl {
         request: Request<ProtocolRequest>,
     ) -> Result<Response<HttpBody>, Status> {
         let request = self.routed(request).await?;
-        let parsed = endpoint_request(request, "token", |form, issuer_handle, token| {
-            OAuth2RevokeRequest {
-                token,
-                token_type_hint: form.take("token_type_hint"),
-                issuer_handle,
-                client_id: form.take("client_id"),
-                client_secret: form.take("client_secret"),
-                client_assertion: form.take("client_assertion"),
-                client_assertion_type: form.take("client_assertion_type"),
-            }
-        });
-        let (typed, basic) = match parsed {
+        let (metadata, extensions, protocol) = request.into_parts();
+        let realm = protocol.issuer_handle.clone();
+        let (typed, basic) = match oauth_http::revoke_request(
+            &metadata,
+            protocol.body.as_ref(),
+            protocol.issuer_handle,
+        ) {
             Ok(parsed) => parsed,
-            Err(answer) => return Ok(answer),
+            Err(malformed) => return Ok(malformed.answer()),
         };
-        let realm = typed.get_ref().issuer_handle.clone();
-        match self.auth.o_auth2_revoke(typed).await {
-            Ok(_) => Ok(oauth_http::raw(200, "", Vec::new())),
-            Err(status) => Ok(oauth_http::refusal(&status, basic, &realm)),
-        }
+        let revoked = self
+            .auth
+            .o_auth2_revoke(Request::from_parts(metadata, extensions, typed))
+            .await
+            .map(|_| ());
+        Ok(oauth_http::revoke_answer(revoked, basic, &realm))
     }
 
     /// Device authorization (RFC 8628 §3.1, §3.2).
