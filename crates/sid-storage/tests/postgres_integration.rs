@@ -80,6 +80,40 @@ async fn a_principal_of_an_unreadable_type_is_not_released() {
     assert_eq!(still, 1, "the refused release committed");
 }
 
+/// Regression: the stored mail provider read an unknown encryption as
+/// STARTTLS, an unknown authentication as none and a port out of range
+/// truncated, so a damaged row sent mail some other way. Such a row is a
+/// storage error; a known one reads as stored.
+#[tokio::test]
+async fn a_damaged_mail_provider_row_is_refused() {
+    use sid_core::models::{SmtpAuthMethod, SmtpEncryption};
+    in_isolated_postgres(|backend| async move {
+        let pool = backend.pool();
+        sqlx::query("INSERT INTO email_provider_config (id) VALUES ($1)")
+            .bind(uuid::Uuid::now_v7())
+            .execute(pool)
+            .await
+            .unwrap();
+        let read = backend.get_email_provider_config().await.unwrap().unwrap();
+        assert_eq!(read.encryption, SmtpEncryption::Starttls);
+        assert_eq!(read.auth_type, SmtpAuthMethod::None);
+
+        for damage in [
+            "UPDATE email_provider_config SET encryption = 'tls'",
+            "UPDATE email_provider_config SET encryption = 'starttls', auth_type = 'password'",
+            "UPDATE email_provider_config SET auth_type = 'none', oauth2_provider = 'azure'",
+            "UPDATE email_provider_config SET oauth2_provider = NULL, smtp_port = 70000",
+        ] {
+            sqlx::query(damage).execute(pool).await.unwrap();
+            assert!(
+                backend.get_email_provider_config().await.is_err(),
+                "read as valid after: {damage}"
+            );
+        }
+    })
+    .await;
+}
+
 // ─── Backend identity ───
 
 #[tokio::test]

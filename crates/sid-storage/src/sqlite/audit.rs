@@ -76,7 +76,7 @@ impl SqliteAuditLog {
         record.hash = compute_record_hash(&record);
 
         let ts_str = millis_text(&record.timestamp);
-        let metadata_str = serde_json::to_string(&record.metadata).unwrap_or_default();
+        let metadata_str = record.metadata.to_string();
 
         // Insert record
         sqlx::query(

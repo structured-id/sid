@@ -11255,7 +11255,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Get email_provider_config failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn upsert_email_provider_config(
