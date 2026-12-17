@@ -11,7 +11,7 @@ use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 
-use super::{Services, drain, run, serve, stop_signal};
+use super::{Services, drain, run, serve, stop_signal, until_stopped};
 
 /// A served gRPC service that answers nothing; only its name matters here.
 #[derive(Clone)]
@@ -312,4 +312,25 @@ async fn test_stopped_resolves_on_stop_or_dropped_stopper() {
     tokio::time::timeout(Duration::from_secs(1), stopped.wait())
         .await
         .expect("stopped once the stopper is gone");
+}
+
+/// A background run given a bare stop signal waits for it as a listener
+/// does: it ends on the stop or once the sender is gone, not before.
+#[tokio::test]
+async fn test_until_stopped_waits_for_its_stop_or_its_sender() {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let waiting = tokio::spawn(until_stopped(stopped));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "ended before its stop");
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("stopped after stop")
+        .unwrap();
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(1), until_stopped(stopped))
+        .await
+        .expect("stopped once the sender is gone");
 }

@@ -182,9 +182,18 @@ pub struct Stopped(tokio::sync::watch::Receiver<bool>);
 impl Stopped {
     /// Resolves once the process stops, or its [`Stopper`] is gone (the
     /// process is ending then too).
-    pub async fn wait(mut self) {
-        // An error means the sender is gone: stop as well.
-        self.0.wait_for(|stop| *stop).await.ok();
+    pub async fn wait(self) {
+        until_stopped(self.0).await;
+    }
+}
+
+/// Resolves once `stopped` turns true, or once its sender is gone: whoever
+/// could keep the work going is gone too. The one wait every stop signal of
+/// a process uses, [`Stopped`] included.
+pub async fn until_stopped(mut stopped: tokio::sync::watch::Receiver<bool>) {
+    match stopped.wait_for(|stop| *stop).await {
+        Ok(_) => {}
+        Err(_) => tracing::debug!("the stop signal's sender is gone; stopping"),
     }
 }
 
