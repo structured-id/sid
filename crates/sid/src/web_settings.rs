@@ -604,6 +604,47 @@ impl WebSettingsAdmin {
         Err(WebSettingsError::Contended)
     }
 
+    /// Fix the main passkey sign-in of an installation served on a shared
+    /// host, as the composition preparing it decides from its admitted
+    /// sign-in configuration, with `audit` in the same commit. It is fixed
+    /// once: a repeated preparation with the same pair writes nothing, and
+    /// another pair is refused, since moving to another RP ID needs new
+    /// credentials (auth/webauthn.md, authority and lifecycle).
+    pub async fn pin_passkey_sign_in(
+        &self,
+        pair: &sid_core::models::PasskeySignIn,
+        audit: MutationContext,
+    ) -> Result<(), WebSettingsError> {
+        for _ in 0..WRITE_ATTEMPTS {
+            let stored = self.storage.web_settings().await?;
+            let held = stored.clone().unwrap_or_default();
+            match &held.passkey_sign_in {
+                Some(pinned) if pinned == pair => return Ok(()),
+                Some(_) => {
+                    return Err(invalid(
+                        "passkey_sign_in",
+                        "the installation's passkey sign-in is already fixed",
+                    ));
+                }
+                None => {}
+            }
+            let changed = WebSettings {
+                passkey_sign_in: Some(pair.clone()),
+                revision: held.revision + 1,
+                ..held
+            };
+            if self
+                .storage
+                .set_web_settings(&changed, stored.as_ref(), None, audit.clone())
+                .await?
+            {
+                self.hold(resolve(&self.own, Some(&changed)));
+                return Ok(());
+            }
+        }
+        Err(WebSettingsError::Contended)
+    }
+
     /// Replace the cookie scope. A scope that admits fewer hosts than the
     /// stored one ends every browser session in the same commit: their
     /// secrets were shared under the former scope.

@@ -40,6 +40,7 @@ fn settings(master: PathBuf) -> InstallationSettings {
         access_token_ttl: AccessTokenTtl::default(),
         management: None,
         sod_warnings: Vec::new(),
+        issuer_selection: crate::IssuerSelection::ProvisionAtRoot,
     }
 }
 

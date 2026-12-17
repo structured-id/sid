@@ -43,7 +43,50 @@ fn settings(master: &MasterKey, management: Option<Management>) -> InstallationS
         access_token_ttl: AccessTokenTtl::default(),
         management,
         sod_warnings: Vec::new(),
+        issuer_selection: IssuerSelection::ProvisionAtRoot,
     }
+}
+
+/// An installation opened as registered finds only what its preparation
+/// stored: on an empty store nothing is created and the open refuses, a
+/// stored issuer with another handle refuses, and the registered one opens
+/// as itself.
+#[tokio::test]
+async fn a_registered_open_creates_nothing() {
+    let master = MasterKey::new();
+    let storage = sqlite().await;
+    let handle = sid_core::models::oidc_issuer::IssuerHandle::generate();
+    let registered = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(handle.clone()),
+        ..settings(&master, None)
+    };
+    let refused = Installation::open(storage.clone(), registered).await;
+    assert!(
+        matches!(refused, Err(InstallationError::NotPrepared("organization"))),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.instance_organization().await.unwrap().is_none());
+
+    // Provisioned: its issuer carries a handle of its own.
+    let opened = Installation::open(storage.clone(), settings(&master, None))
+        .await
+        .unwrap();
+    let other = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(handle),
+        ..settings(&master, None)
+    };
+    assert!(matches!(
+        Installation::open(storage.clone(), other).await,
+        Err(InstallationError::IssuerMismatch { .. })
+    ));
+    let same = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(opened.issuer.handle.clone()),
+        ..settings(&master, None)
+    };
+    let reopened = Installation::open(storage.clone(), same).await.unwrap();
+    assert_eq!(reopened.issuer.id, opened.issuer.id);
+    assert_eq!(reopened.organization.id, opened.organization.id);
 }
 
 /// Whether a claim is stored.

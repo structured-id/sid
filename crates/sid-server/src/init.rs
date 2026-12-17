@@ -232,28 +232,24 @@ pub fn webauthn_relying_party(
     let rp_id = rp_id.context("SID_RP_ID is required: the WebAuthn relying party ID")?;
     let origin =
         rp_origin.context("SID_RP_ORIGIN is required: the WebAuthn relying party origin")?;
-    let url = Url::parse(&origin).context("SID_RP_ORIGIN is not a URL")?;
-    // An opaque origin (a scheme without a host), credentials, a path, query
-    // or fragment make the setting something other than the one origin
-    // responses carry.
-    let exact = url.origin().is_tuple()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none();
-    if !exact {
-        anyhow::bail!("SID_RP_ORIGIN must be an origin (scheme, host and optional port)");
-    }
-    // WebAuthn runs only in a secure context (WebAuthn Level 3 §5.1.4.1):
-    // HTTPS, or HTTP at localhost, which W3C Secure Contexts §3.1 treats as
-    // potentially trustworthy for local installations.
-    let secure =
-        url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost"));
-    if !secure {
-        anyhow::bail!("SID_RP_ORIGIN must be https (http only at localhost)");
-    }
-    Ok((rp_id, url))
+    // The same checks a stored pair passes.
+    let pair = sid_core::models::PasskeySignIn::new(&rp_id, &origin)
+        .context("SID_RP_ID and SID_RP_ORIGIN")?;
+    Ok((pair.rp_id().to_owned(), pair.main_origin().clone()))
+}
+
+/// The WebAuthn relying party ID and origin the installation's preparation
+/// stored in its web settings. None stored refuses the installation: no
+/// other source stands in for it (infra/saas-tenant-routing.md, shared
+/// installation settings).
+pub async fn stored_relying_party(storage: &dyn StorageBackend) -> anyhow::Result<(String, Url)> {
+    let pair = storage
+        .web_settings()
+        .await
+        .context("the installation's web settings")?
+        .and_then(|web| web.passkey_sign_in)
+        .context("the installation has no stored passkey sign-in")?;
+    Ok((pair.rp_id().to_owned(), pair.main_origin().clone()))
 }
 
 /// Whether magic links are enabled, from the `SID_MAGIC_LINKS_ENABLED` value.
@@ -632,6 +628,27 @@ pub struct CeHost {
     /// The handlers of the work the host makes the installation owe, run by
     /// the installation's engine with its own.
     pub work_handlers: Vec<Arc<dyn sid_authn::work_runner::WorkHandler>>,
+    /// The issuer the host registered for this installation when it
+    /// prepared it: the open serves that stored issuer and its organization
+    /// only, and refuses rather than create one. None provisions the base
+    /// issuer at the configured root on the first start.
+    pub registered_issuer: Option<sid_core::models::oidc_issuer::IssuerHandle>,
+    /// Where the installation's main passkey sign-in comes from.
+    pub passkey_sign_in: PasskeySignInSource,
+}
+
+/// Where an installation's main passkey sign-in (RP ID and main origin)
+/// comes from (auth/webauthn.md, configuration).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PasskeySignInSource {
+    /// `SID_RP_ID` and `SID_RP_ORIGIN` in the settings: a standalone or
+    /// embedded installation.
+    #[default]
+    Settings,
+    /// The pair the installation's preparation stored in its web settings:
+    /// one of many installations on a shared host. The settings name none,
+    /// and a missing or invalid stored pair refuses the installation.
+    Stored,
 }
 
 /// Whether an installation issues bearer tokens of its own.
@@ -999,6 +1016,10 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         sod_warnings: crate::config::installation_config(setting("SID_CONFIG_FILE")?.as_deref())?
             .governance
             .sod_warnings,
+        issuer_selection: match host.registered_issuer.clone() {
+            Some(handle) => sid::IssuerSelection::Registered(handle),
+            None => sid::IssuerSelection::ProvisionAtRoot,
+        },
     };
     // With SID_KEK_SOURCE=env|file the installation DEK is wrapped under the
     // deployment's rotatable Cluster KEK, apart from the field keys; a
@@ -1046,10 +1067,15 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     } = installation;
 
     // ── WebAuthn ──
-    // The relying party is the login origin the deployment names, never
-    // derived from the issuer.
-    let (rp_id, rp_origin_url) =
-        webauthn_relying_party(setting("SID_RP_ID")?, setting("SID_RP_ORIGIN")?)?;
+    // The relying party is the login origin the deployment names, or the
+    // one the installation's preparation stored, never derived from the
+    // issuer.
+    let (rp_id, rp_origin_url) = match host.passkey_sign_in {
+        PasskeySignInSource::Settings => {
+            webauthn_relying_party(setting("SID_RP_ID")?, setting("SID_RP_ORIGIN")?)?
+        }
+        PasskeySignInSource::Stored => stored_relying_party(storage.as_ref()).await?,
+    };
     let webauthn = Arc::new(WebAuthnServer::new(
         &rp_id,
         &rp_origin_url,

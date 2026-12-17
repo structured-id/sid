@@ -1018,6 +1018,42 @@ fn the_relying_party_follows_its_settings() {
             "{invalid}"
         );
     }
+    // Regression: a primary host outside the RP ID was accepted, so the
+    // main route could not use the credentials.
+    assert!(
+        webauthn_relying_party(
+            Some("example.com".into()),
+            Some("https://login.example.org".into())
+        )
+        .is_err()
+    );
+}
+
+/// An installation on a shared host takes its relying party only from what
+/// its preparation stored: with none stored it does not open, and no
+/// setting stands in for it.
+#[tokio::test]
+async fn a_stored_relying_party_is_required() {
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let err = stored_relying_party(&storage)
+        .await
+        .expect_err("no stored pair opened");
+    assert!(err.to_string().contains("passkey sign-in"), "{err}");
+
+    let pair =
+        sid_core::models::PasskeySignIn::new("sid.example.com", "https://sid.example.com").unwrap();
+    sid::web_settings::WebSettingsAdmin::new(
+        Arc::new(storage.clone()),
+        &Url::parse("https://sid.example.com").unwrap(),
+    )
+    .pin_passkey_sign_in(&pair, AuditEntry::system("test", "web").into())
+    .await
+    .unwrap();
+    let (id, origin) = stored_relying_party(&storage).await.unwrap();
+    assert_eq!(id, "sid.example.com");
+    assert_eq!(origin.as_str(), "https://sid.example.com/");
 }
 
 /// The process-wide parts carry the public feeds the given settings enable

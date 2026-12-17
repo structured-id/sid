@@ -18,6 +18,7 @@ fn settings(console: Option<&str>, scope: CookieScope, revision: u64) -> WebSett
         console_url: console.map(str::to_owned),
         cookie_scope: scope,
         site_name: None,
+        passkey_sign_in: None,
         revision,
     }
 }
@@ -51,9 +52,17 @@ pub async fn test_web_settings_stored_and_replaced(backend: &dyn StorageBackend)
     );
     assert_eq!(backend.web_settings().await.unwrap(), Some(first.clone()));
 
+    // A fixed passkey sign-in reads back as stored too.
     let second = WebSettings {
         public_url: Some("https://sid.example.com/".into()),
         site_name: Some("Example site".into()),
+        passkey_sign_in: Some(
+            sid_core::models::PasskeySignIn::new(
+                "sid.example.com",
+                "https://login.sid.example.com",
+            )
+            .unwrap(),
+        ),
         ..settings(None, CookieScope::AllSubdomains, 2)
     };
     for stale in [None, Some(second.clone())] {

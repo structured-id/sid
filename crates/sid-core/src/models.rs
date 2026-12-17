@@ -317,5 +317,8 @@ pub use upstream_provider::{
 pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
-pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, SiteCounts, WebSettings, is_ui_mount};
+pub use web_settings::{
+    CookieScope, DEFAULT_CONSOLE_PATH, PasskeySignIn, PasskeySignInError, SiteCounts, WebSettings,
+    is_ui_mount,
+};
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};

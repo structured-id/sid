@@ -40,6 +40,21 @@ pub struct InstallationSettings {
     /// The separation-of-duties conflicts an administrator is warned of. They
     /// belong to the installation configuration, never to its store.
     pub sod_warnings: Vec<sid_core::models::SodConflictRule>,
+    /// How the open finds the installation's organization and issuer.
+    pub issuer_selection: IssuerSelection,
+}
+
+/// How an open finds the installation's organization and issuer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssuerSelection {
+    /// The organization named by the issuer URL's host and the base issuer
+    /// at that root, created on the first start and kept after: a standalone
+    /// or embedded installation provisions itself.
+    ProvisionAtRoot,
+    /// Only what the installation's preparation registered: the stored
+    /// organization and its issuer, which must carry this handle. A missing
+    /// or different one refuses the open; nothing is created in its place.
+    Registered(sid_core::models::oidc_issuer::IssuerHandle),
 }
 
 /// What wraps the installation DEK (and through it the OPAQUE server setup).
@@ -120,6 +135,14 @@ pub enum InstallationError {
     LocalAdministrator,
     #[error("the installation is centrally managed and never returns to a local claim")]
     CentrallyManaged,
+    /// A registered installation whose store lacks what its preparation
+    /// stored.
+    #[error("the installation is not prepared: it has no stored {0}")]
+    NotPrepared(&'static str),
+    /// A registered installation whose stored issuer is not the one it was
+    /// registered with.
+    #[error("the stored issuer {stored} is not the registered issuer {registered}")]
+    IssuerMismatch { stored: String, registered: String },
 }
 
 fn store(step: &'static str) -> impl FnOnce(sid_core::Error) -> InstallationError {
@@ -197,9 +220,18 @@ impl Installation {
         let revocation_listener = revocation_cache.listen().await;
         apply_management(storage.as_ref(), settings.management).await?;
 
-        let organization = sid_authn::instance_org::ensure(storage.as_ref(), &domain)
-            .await
-            .map_err(store("installation organization"))?;
+        let organization = match &settings.issuer_selection {
+            IssuerSelection::ProvisionAtRoot => {
+                sid_authn::instance_org::ensure(storage.as_ref(), &domain)
+                    .await
+                    .map_err(store("installation organization"))?
+            }
+            IssuerSelection::Registered(_) => storage
+                .instance_organization()
+                .await
+                .map_err(store("installation organization"))?
+                .ok_or(InstallationError::NotPrepared("organization"))?,
+        };
         let assigned = storage
             .assign_unowned_clients(
                 organization.id,
@@ -220,14 +252,33 @@ impl Installation {
         // The installation's base issuer, at its configured root origin. Its
         // key must open under this installation's master key, or the open
         // fails rather than signing with a key its published set lacks.
-        let issuer = sid_authn::issuer::ensure_base_issuer(
-            storage.as_ref(),
-            key_manager.as_ref(),
-            &settings.issuer,
-            organization.id,
-        )
-        .await
-        .map_err(store("installation OIDC issuer"))?;
+        let issuer = match &settings.issuer_selection {
+            IssuerSelection::ProvisionAtRoot => sid_authn::issuer::ensure_base_issuer(
+                storage.as_ref(),
+                key_manager.as_ref(),
+                &settings.issuer,
+                organization.id,
+            )
+            .await
+            .map_err(store("installation OIDC issuer"))?,
+            IssuerSelection::Registered(handle) => {
+                let stored = storage
+                    .oidc_issuer_for(
+                        sid_core::models::oidc_issuer::IssuerAuthority::Local,
+                        organization.id,
+                    )
+                    .await
+                    .map_err(store("installation OIDC issuer"))?
+                    .ok_or(InstallationError::NotPrepared("issuer"))?;
+                if stored.handle != *handle {
+                    return Err(InstallationError::IssuerMismatch {
+                        stored: stored.handle.to_string(),
+                        registered: handle.to_string(),
+                    });
+                }
+                stored
+            }
+        };
         // The token target OIDC-only clients select.
         sid_authn::issuer::ensure_userinfo_resource(storage.as_ref(), &issuer)
             .await
