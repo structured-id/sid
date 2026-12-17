@@ -50,6 +50,20 @@ pub enum GrantFailure<E> {
 }
 
 impl<E> GrantFailure<E> {
+    /// The same failure with the host's own refusal or failure in another
+    /// vocabulary.
+    pub fn map_host<F>(self, host: impl FnOnce(E) -> F) -> GrantFailure<F> {
+        match self {
+            Self::MissingParameter(field) => GrantFailure::MissingParameter(field),
+            Self::Client(refusal) => GrantFailure::Client(refusal),
+            Self::Refused(error, description) => GrantFailure::Refused(error, description),
+            Self::ProofMismatch => GrantFailure::ProofMismatch,
+            Self::Storage(e) => GrantFailure::Storage(e),
+            Self::Issuance(e) => GrantFailure::Issuance(e),
+            Self::Host(e) => GrantFailure::Host(host(e)),
+        }
+    }
+
     fn invalid_grant(description: impl Into<Cow<'static, str>>) -> Self {
         Self::Refused(TokenError::InvalidGrant, description.into())
     }
