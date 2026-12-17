@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Window of the per-IP attempt counter (credential stuffing).
-const IP_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const IP_WINDOW: Duration = Duration::from_secs(60);
 
 /// Reaction to a security rule match.
 ///
@@ -152,7 +152,7 @@ pub struct AnomalyDetector {
 /// attempts by source address.
 const ATTEMPTS: &str = "anomaly-attempts";
 const LOCKOUTS: &str = "anomaly-lockout";
-const IP_ATTEMPTS: &str = "anomaly-ip";
+pub(crate) const IP_ATTEMPTS: &str = "anomaly-ip";
 
 /// Haversine distance between two (lat, lon) points in kilometers.
 ///

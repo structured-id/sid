@@ -200,13 +200,3 @@ async fn upgrade_finish_needs_a_started_upgrade() {
         })
     ));
 }
-
-/// The current password's guesses during changes are counted apart from the
-/// account's sign-in budget: a change cannot lock the owner's sign-in, and a
-/// sign-in lockout does not reuse the change's count.
-#[test]
-fn change_guesses_have_their_own_counter() {
-    let profile = ProfileId::generate();
-    assert_ne!(current_password_guesses(profile), profile.to_string());
-    assert!(current_password_guesses(profile).ends_with(&profile.to_string()));
-}

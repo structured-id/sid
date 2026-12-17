@@ -685,6 +685,12 @@ impl SignIn {
     /// limit and the address's reputation, not any account's sign-in budget.
     pub async fn record_failed_from(&self, client_ip: Option<IpAddr>) -> Result<(), SignInError> {
         self.record_ip_attempt(client_ip).await?;
+        self.record_failed_reputation(client_ip).await;
+        Ok(())
+    }
+
+    /// Record a failed proof from `client_ip` in the address's reputation.
+    pub async fn record_failed_reputation(&self, client_ip: Option<IpAddr>) {
         if let Some(ip) = client_ip
             && let Err(e) = self
                 .storage
@@ -694,7 +700,6 @@ impl SignIn {
             // Reputation is advisory evidence for later scoring, not a limit.
             warn!(error = %e, "failed to record IP reputation event");
         }
-        Ok(())
     }
 
     /// Count an attempt from `client_ip` against the stuffing limit.

@@ -56,6 +56,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod change;
 mod enrollment;
 mod purge;
 pub mod relayed;
