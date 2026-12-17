@@ -7,11 +7,12 @@
 
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
-use sid_core::models::{OutboundAuthConfig, ScimOutboundTarget};
+use sid_core::models::ScimOutboundTarget;
 use sid_plugin::event_bus::Hold;
 use tracing::warn;
 
@@ -68,18 +69,31 @@ impl ScimClientError {
     }
 }
 
+/// The credential a request to the target carries, opened from its sealed
+/// form for this dispatch only.
+pub enum OutboundCredential {
+    /// The target's static bearer token.
+    Bearer(SecretString),
+    /// OAuth2 client credentials, which this client does not obtain tokens
+    /// for: requests go without a credential.
+    ClientCredentials,
+}
+
 /// SCIM HTTP client for a single outbound target.
 pub struct ScimHttpClient {
     http: Client,
     endpoint_url: String,
-    auth: OutboundAuthConfig,
+    credential: OutboundCredential,
     /// How long the delivery being dispatched is this replica's alone.
     hold: Hold,
 }
 
 impl ScimHttpClient {
+    /// A client for `target`, presenting `credential` opened from the
+    /// target's sealed configuration.
     pub fn new(
         target: &ScimOutboundTarget,
+        credential: OutboundCredential,
         hold: Hold,
     ) -> Result<Self, sid_plugin::http::HttpClientError> {
         let http = sid_plugin::client_builder()?
@@ -89,7 +103,7 @@ impl ScimHttpClient {
         Ok(Self {
             http,
             endpoint_url: target.endpoint_url.trim_end_matches('/').to_string(),
-            auth: target.auth.clone(),
+            credential,
             hold,
         })
     }
@@ -248,11 +262,18 @@ impl ScimHttpClient {
         };
 
         // Set auth header
-        request = match &self.auth {
-            OutboundAuthConfig::Bearer { token_secret } => {
-                request.header(AUTHORIZATION, format!("Bearer {token_secret}"))
+        request = match &self.credential {
+            OutboundCredential::Bearer(token) => {
+                // Marked sensitive so no debug output of the request shows it.
+                // The formatted value is a secret too: zeroized when dropped.
+                let bearer = SecretString::from(format!("Bearer {}", token.expose_secret()));
+                let mut value = HeaderValue::from_str(bearer.expose_secret()).map_err(|_| {
+                    ScimClientError::Serialization("the bearer token is not a header value".into())
+                })?;
+                value.set_sensitive(true);
+                request.header(AUTHORIZATION, value)
             }
-            OutboundAuthConfig::OAuth2ClientCredentials { .. } => {
+            OutboundCredential::ClientCredentials => {
                 // Not supported: treated as misconfigured.
                 warn!("OAuth2 client_credentials auth not supported, skipping auth header");
                 request

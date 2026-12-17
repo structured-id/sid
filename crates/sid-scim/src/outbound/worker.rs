@@ -19,11 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use secrecy::SecretString;
 use sid_core::models::{
     AssignmentsOf, AuditEntry, DirectoryTarget, GroupId, MutationContext, OperationCompletion,
-    OperationKey, OutboundEntityType, ProfileId, ScimOutboundRecord, ScimOutboundTarget,
-    ScimOutboundTargetId,
+    OperationKey, OutboundAuthConfig, OutboundEntityType, ProfileId, ScimOutboundRecord,
+    ScimOutboundTarget, ScimOutboundTargetId,
     event::{Event, RequiredReceiver, SCIM_OUTBOUND_RECEIVER, WorkRecipient, event_types},
+    outbound_credential_context,
 };
 use sid_plugin::StorageBackend;
 use sid_plugin::event_bus::{Delivery, DurableConsumer, EventBus, Hold, Settlement};
@@ -31,7 +33,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use super::client::{ScimClientError, ScimHttpClient};
+use super::client::{OutboundCredential, ScimClientError, ScimHttpClient};
 use super::mapper::{self, ScimGroupPayload, ScimMemberPayload};
 
 /// The event types outbound provisioning acts on, by name: a pattern over
@@ -113,6 +115,8 @@ pub fn required_receiver() -> RequiredReceiver {
 pub struct ScimOutboundWorker {
     storage: Arc<dyn StorageBackend>,
     event_bus: Arc<dyn EventBus>,
+    /// Opens each target's sealed credential for a dispatch.
+    keys: Arc<dyn sid_keys::KeyManager>,
     /// Loaded outbound targets (cached at startup, reloaded on config change).
     targets: Vec<ScimOutboundTarget>,
 }
@@ -121,12 +125,37 @@ impl ScimOutboundWorker {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         event_bus: Arc<dyn EventBus>,
+        keys: Arc<dyn sid_keys::KeyManager>,
         targets: Vec<ScimOutboundTarget>,
     ) -> Self {
         Self {
             storage,
             event_bus,
+            keys,
             targets,
+        }
+    }
+
+    /// The credential `target` presents, opened from its sealed form under
+    /// the target's own context.
+    async fn open_credential(
+        &self,
+        target: &ScimOutboundTarget,
+    ) -> Result<OutboundCredential, String> {
+        match &target.auth {
+            OutboundAuthConfig::Bearer { token } => {
+                let opened = self
+                    .keys
+                    .decrypt(token, &outbound_credential_context(target.id))
+                    .await
+                    .map_err(|e| format!("open the bearer token: {e}"))?;
+                let token = String::from_utf8(opened)
+                    .map_err(|_| "the bearer token is not UTF-8".to_owned())?;
+                Ok(OutboundCredential::Bearer(SecretString::from(token)))
+            }
+            OutboundAuthConfig::OAuth2ClientCredentials { .. } => {
+                Ok(OutboundCredential::ClientCredentials)
+            }
         }
     }
 
@@ -210,7 +239,17 @@ impl ScimOutboundWorker {
                     continue;
                 }
             }
-            let client = match ScimHttpClient::new(target, hold.clone()) {
+            // A credential that cannot be opened (a key not yet available)
+            // sends nothing and is tried again, as a client not built is.
+            let credential = match self.open_credential(target).await {
+                Ok(credential) => credential,
+                Err(error) => {
+                    warn!(target = %target.display_name, %error, "SCIM credential not opened");
+                    retry = later(retry, UNRECORDED_RETRY);
+                    continue;
+                }
+            };
+            let client = match ScimHttpClient::new(target, credential, hold.clone()) {
                 Ok(client) => client,
                 Err(error) => {
                     warn!(target = %target.display_name, %error, "SCIM client initialization refused");

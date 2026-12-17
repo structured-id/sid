@@ -26,15 +26,15 @@ prost-types = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync"] }
+# Opening an outbound target's sealed credential for a dispatch.
+sid-keys = { path = "../sid-keys" }
+secrecy = { workspace = true }
 
 [dev-dependencies]
 sid-crypto = { workspace = true, features = ["tls-aws-lc", "primitives", "jwt"] }
-# The installation issuer the test directory resource is registered under.
-sid-keys = { path = "../sid-keys" }
 url = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 sid-storage = { path = "../sid-storage", features = ["storage-sqlite", "test-support"] }
-secrecy = { workspace = true }
 sqlx = { workspace = true }
 tonic-types = { workspace = true }
 # A stand-in downstream SCIM server for the outbound worker tests.

@@ -2,19 +2,25 @@ use super::*;
 use crate::test_crypto::with_tls;
 use jiff::Timestamp;
 use sid_core::models::{
-    AttributeMapping, GroupPushConfig, OutboundSyncConfig, ProjectId, ScimOutboundTarget,
-    ScimOutboundTargetId,
+    AttributeMapping, GroupPushConfig, OutboundAuthConfig, OutboundSyncConfig, ProjectId,
+    ScimOutboundTarget, ScimOutboundTargetId, outbound_credential_context,
 };
 
 fn test_target() -> ScimOutboundTarget {
+    let id = ScimOutboundTargetId::new();
     ScimOutboundTarget {
-        id: ScimOutboundTargetId::new(),
+        id,
         client_id: "test-app".into(),
         project_id: ProjectId::SYSTEM,
         display_name: "Test App".into(),
         endpoint_url: "https://scim.example.com/v2".into(),
         auth: OutboundAuthConfig::Bearer {
-            token_secret: "test-token".into(),
+            token: sid_keys::EncryptedField {
+                ciphertext: vec![7; 24],
+                nonce: [1; 12],
+                key_version: 1,
+                context: outbound_credential_context(id),
+            },
         },
         attribute_mapping: AttributeMapping::default(),
         group_push: GroupPushConfig::default(),
@@ -32,15 +38,20 @@ fn test_target() -> ScimOutboundTarget {
 #[test]
 fn client_requires_host_tls_selection() {
     assert!(matches!(
-        ScimHttpClient::new(&test_target(), Hold::unbounded()),
+        ScimHttpClient::new(&test_target(), bearer(), Hold::unbounded()),
         Err(sid_plugin::http::HttpClientError::ProviderNotSelected)
     ));
+}
+
+/// The bearer token opened for a dispatch.
+fn bearer() -> OutboundCredential {
+    OutboundCredential::Bearer(SecretString::from("test-token"))
 }
 
 #[test]
 fn test_client_construction() {
     let target = test_target();
-    let client = with_tls(|| ScimHttpClient::new(&target, Hold::unbounded()));
+    let client = with_tls(|| ScimHttpClient::new(&target, bearer(), Hold::unbounded()));
     assert_eq!(client.endpoint_url, "https://scim.example.com/v2");
 }
 
@@ -48,7 +59,7 @@ fn test_client_construction() {
 fn test_client_strips_trailing_slash() {
     let mut target = test_target();
     target.endpoint_url = "https://scim.example.com/v2/".into();
-    let client = with_tls(|| ScimHttpClient::new(&target, Hold::unbounded()));
+    let client = with_tls(|| ScimHttpClient::new(&target, bearer(), Hold::unbounded()));
     assert_eq!(client.endpoint_url, "https://scim.example.com/v2");
 }
 
@@ -75,7 +86,7 @@ async fn test_an_unheld_delivery_sends_no_request() {
         tokio::sync::watch::channel(tokio::time::Instant::now() + REQUEST_SPAN / 2);
     let mut target = test_target();
     target.endpoint_url = "http://127.0.0.1:1/scim/v2".into();
-    let client = with_tls(|| ScimHttpClient::new(&target, Hold::until(hold)));
+    let client = with_tls(|| ScimHttpClient::new(&target, bearer(), Hold::until(hold)));
     let refused = client.find_user("alice").await.unwrap_err();
     assert!(matches!(refused, ScimClientError::NotHeld), "{refused}");
 }

@@ -289,7 +289,7 @@ pub use revocation::{
 pub use scim_outbound::{
     AttributeMapping, AttributeMappingEntry, GroupMappingEntry, GroupPushConfig, MappingSource,
     OutboundAuthConfig, OutboundDlqEntry, OutboundEntityType, OutboundSyncConfig,
-    ScimOutboundRecord, ScimOutboundTarget, ScimOutboundTargetId,
+    ScimOutboundRecord, ScimOutboundTarget, ScimOutboundTargetId, outbound_credential_context,
 };
 pub use security_policy::{
     AuthPolicy, CountryMode, CurrentPasswordRule, DevicePolicy, EnforcementConfig, EnforcementMode,

@@ -2289,14 +2289,21 @@ pub async fn test_scim_outbound_roundtrip(backend: &dyn StorageBackend) {
     };
 
     let now = Timestamp::now();
+    let id = ScimOutboundTargetId::new();
+    let sealed_token = sid_keys::EncryptedField {
+        ciphertext: vec![9; 40],
+        nonce: [5; 12],
+        key_version: 1,
+        context: sid_core::models::outbound_credential_context(id),
+    };
     let target = ScimOutboundTarget {
-        id: ScimOutboundTargetId::new(),
+        id,
         client_id: "downstream-app".into(),
         project_id: ProjectId::SYSTEM,
         display_name: "Downstream".into(),
         endpoint_url: "https://scim.sid.example.com/v2".into(),
         auth: OutboundAuthConfig::Bearer {
-            token_secret: "sealed-token".into(),
+            token: sealed_token.clone(),
         },
         attribute_mapping: AttributeMapping::default(),
         group_push: GroupPushConfig::default(),
@@ -2325,7 +2332,7 @@ pub async fn test_scim_outbound_roundtrip(backend: &dyn StorageBackend) {
     assert_eq!(stored.endpoint_url, target.endpoint_url);
     assert!(matches!(
         stored.auth,
-        OutboundAuthConfig::Bearer { ref token_secret } if token_secret == "sealed-token"
+        OutboundAuthConfig::Bearer { ref token } if *token == sealed_token
     ));
     assert!(
         backend
