@@ -90,6 +90,16 @@ pub(crate) fn outcome_key(event: &Event, target: ScimOutboundTargetId) -> Operat
         .expect("two UUIDs make a valid key")
 }
 
+/// The record of failed attempt number `failed` (from 1) of `target` at
+/// `event`.
+fn failed_attempt_key(event: &Event, target: &ScimOutboundTarget, failed: u32) -> OperationKey {
+    OperationKey::parse(&format!(
+        "{}:{failed}",
+        outcome_key(event, target.id).as_str()
+    ))
+    .expect("an outcome key and a number make a valid key")
+}
+
 /// The record of a target's outcome for `event`, committed with whatever
 /// that outcome stores.
 fn outcome(event: &Event, target: ScimOutboundTargetId, method: &str) -> OperationCompletion {
@@ -260,7 +270,17 @@ impl ScimOutboundWorker {
                 Err(CredentialFailure::Unsupported(kind)) => {
                     let e = ScimClientError::CredentialUnsupported(kind);
                     error!(target = %target.display_name, error = %e, "SCIM outbound dispatch failed");
-                    if !self.handle_dispatch_failure(target, event, &e).await {
+                    // Nothing is sent now: the attempts made are those
+                    // counted before, if the target was sendable then.
+                    let made = match self.counted_failures(event, target).await {
+                        Ok(made) => made,
+                        Err(count) => {
+                            warn!(target = %target.display_name, error = %count, "SCIM attempts not read");
+                            retry = later(retry, UNRECORDED_RETRY);
+                            continue;
+                        }
+                    };
+                    if !self.handle_dispatch_failure(target, event, &e, made).await {
                         retry = later(retry, UNRECORDED_RETRY);
                     }
                     continue;
@@ -317,7 +337,8 @@ impl ScimOutboundWorker {
                         error = %e,
                         "SCIM outbound dispatch failed at its last attempt"
                     );
-                    self.handle_dispatch_failure(target, event, &e).await
+                    self.handle_dispatch_failure(target, event, &e, failed)
+                        .await
                 }
                 Err(e) => {
                     error!(
@@ -326,7 +347,17 @@ impl ScimOutboundWorker {
                         error = %e,
                         "SCIM outbound dispatch failed"
                     );
-                    self.handle_dispatch_failure(target, event, &e).await
+                    // This attempt counts as the transient ones before it
+                    // did: the dead letter says how many were made.
+                    let made = match self.count_failure(event, target).await {
+                        Ok(made) => made,
+                        Err(count) => {
+                            warn!(target = %target.display_name, error = %count, "SCIM attempt not counted");
+                            retry = later(retry, UNRECORDED_RETRY);
+                            continue;
+                        }
+                    };
+                    self.handle_dispatch_failure(target, event, &e, made).await
                 }
             };
             if !recorded {
@@ -346,11 +377,7 @@ impl ScimOutboundWorker {
     ) -> Result<u32, sid_core::Error> {
         let last = target.sync_config.max_retry_attempts.max(1);
         for failed in 1..=last {
-            let key = OperationKey::parse(&format!(
-                "{}:{failed}",
-                outcome_key(event, target.id).as_str()
-            ))
-            .expect("an outcome key and a number make a valid key");
+            let key = failed_attempt_key(event, target, failed);
             let ctx = MutationContext::from(AuditEntry::system(
                 "scim.outbound.attempt_failed",
                 &event.event_type,
@@ -366,6 +393,28 @@ impl ScimOutboundWorker {
                 Ok(()) => return Ok(failed),
                 Err(sid_core::Error::OperationCompleted(_)) => continue,
                 Err(e) => return Err(e),
+            }
+        }
+        Ok(last)
+    }
+
+    /// The failed attempts at `event` already counted for `target`, without
+    /// counting another.
+    async fn counted_failures(
+        &self,
+        event: &Event,
+        target: &ScimOutboundTarget,
+    ) -> Result<u32, sid_core::Error> {
+        let last = target.sync_config.max_retry_attempts.max(1);
+        for failed in 1..=last {
+            let key = failed_attempt_key(event, target, failed);
+            if self
+                .storage
+                .get_operation_result(FAILED_ATTEMPT_NAMESPACE, &key)
+                .await?
+                .is_none()
+            {
+                return Ok(failed - 1);
             }
         }
         Ok(last)
@@ -761,13 +810,14 @@ impl ScimOutboundWorker {
 
     /// Handle a failed dispatch: save the dead letter, count the error on the
     /// entity's mapping, owe the failure event and record the target's
-    /// outcome in one commit. Whether the failure is recorded (now or by an
-    /// earlier attempt).
+    /// outcome in one commit, with the `attempts` made at it. Whether the
+    /// failure is recorded (now or by an earlier attempt).
     async fn handle_dispatch_failure(
         &self,
         target: &ScimOutboundTarget,
         event: &Event,
         error: &ScimClientError,
+        attempts: u32,
     ) -> bool {
         let now = Timestamp::now();
         let sid_entity_id = extract_profile_id(&event.data)
@@ -795,7 +845,7 @@ impl ScimOutboundWorker {
                 OutboundEntityType::User
             },
             error: error.to_string(),
-            attempts: target.sync_config.max_retry_attempts,
+            attempts,
             first_attempt: now,
             last_attempt: now,
         };

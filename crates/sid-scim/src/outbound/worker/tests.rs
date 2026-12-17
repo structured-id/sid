@@ -241,6 +241,17 @@ async fn dead_letters(storage: &SqliteBackend, target: &ScimOutboundTarget) -> u
         .len()
 }
 
+/// The attempts each of `target`'s dead letters says were made.
+async fn dead_letter_attempts(storage: &SqliteBackend, target: &ScimOutboundTarget) -> Vec<u32> {
+    storage
+        .list_outbound_dlq_entries(target.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| entry.attempts)
+        .collect()
+}
+
 /// Every enabled target gets the event and its failure is recorded once,
 /// with one alert; a disabled target gets nothing. The event redelivered
 /// (its settlement lost) records no second dead letter or alert: the
@@ -675,11 +686,28 @@ async fn test_a_target_without_a_usable_credential_is_sent_nothing() {
         0,
         "a request went unauthenticated"
     );
+    // Regression: the dead letter said the target's attempt limit (3) was
+    // spent, though nothing was sent.
     assert_eq!(
-        dead_letters(&storage, &t).await,
-        1,
-        "the refusal is not recorded"
+        dead_letter_attempts(&storage, &t).await,
+        vec![0],
+        "the refusal is not recorded as sending nothing"
     );
+}
+
+/// A failure the target answers for good is recorded with the one attempt
+/// made, not the attempt limit.
+#[tokio::test]
+async fn test_a_permanent_failure_records_the_attempts_made() {
+    let (endpoint, down) = downstream().await;
+    let t = target("app", true, &endpoint);
+    let (storage, worker) = worker(vec![t.clone()]).await;
+    let alice = stored_profile(&storage, "alice").await;
+    down.lock().unwrap().fail_with = Some(400);
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![1]);
 }
 
 /// A deactivation delivered after the reactivation that followed it (a
@@ -1510,7 +1538,7 @@ async fn test_a_transient_failure_is_retried_then_recorded() {
         worker.process(&provisioned, 3, &Hold::unbounded()).await,
         Settlement::Done
     );
-    assert_eq!(dead_letters(&storage, &t).await, 1);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![3]);
 }
 
 /// A target's attempts are its own: an event delivered many times for other
@@ -1579,7 +1607,8 @@ async fn test_a_failure_is_counted_with_its_dead_letter() {
         worker.process(&updated, 2, &Hold::unbounded()).await,
         Settlement::Done
     );
-    assert_eq!(dead_letters(&storage, &t).await, 1);
+    // Both requests reached the target and failed.
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![2]);
     let mapped = storage
         .get_scim_outbound_record(t.id, alice.id.into_uuid(), OutboundEntityType::User)
         .await
