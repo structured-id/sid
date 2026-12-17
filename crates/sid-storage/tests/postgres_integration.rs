@@ -27,6 +27,59 @@ async fn setup() -> PostgresBackend {
     backend
 }
 
+/// Regression: releasing a principal whose stored type is not one SID
+/// writes read the type as absent, so the release committed and skipped
+/// freeing the subject a federated record owned through it. A stored type
+/// that cannot be read fails the release, which commits nothing.
+#[tokio::test]
+async fn a_principal_of_an_unreadable_type_is_not_released() {
+    use sid_core::models::{AuditEntry, Principal, PrincipalType, Profile};
+    let backend = setup().await;
+    // Unique per run: the test database keeps every run's rows.
+    let value = format!("unreadable-{}", uuid::Uuid::now_v7().simple());
+    let profile = Profile::new(Some(&value));
+    backend
+        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .await
+        .unwrap();
+    let principal = Principal::new(profile.id, PrincipalType::Username, &value);
+    backend
+        .save_principal(&principal, AuditEntry::system("test", "principal").into())
+        .await
+        .unwrap();
+    let stored = backend
+        .get_principal_by_value(PrincipalType::Username, &principal.value)
+        .await
+        .unwrap()
+        .expect("the principal");
+    sqlx::query("UPDATE principals SET principal_type = 'nonsense' WHERE id = $1")
+        .bind(stored.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+
+    assert!(
+        backend
+            .unbind_principal(
+                stored.id,
+                profile.id,
+                AuditEntry::system("test", "unbind").into()
+            )
+            .await
+            .is_err(),
+        "an unreadable stored type is no absent one"
+    );
+    let still: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM principal_bindings WHERE principal_id = $1 AND profile_id = $2",
+    )
+    .bind(stored.id.0)
+    .bind(profile.id)
+    .fetch_one(backend.pool())
+    .await
+    .unwrap();
+    assert_eq!(still, 1, "the refused release committed");
+}
+
 // ─── Backend identity ───
 
 #[tokio::test]

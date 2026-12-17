@@ -139,8 +139,12 @@ impl OwnServices {
         let services = tower::ServiceBuilder::new()
             .layer(sid_infra::authn::operation::OperationContextLayer)
             .service(services);
-        // A second placement would be the same services of the same server.
-        let _ = self.0.set(MountedService::new(services));
+        match self.0.set(MountedService::new(services)) {
+            Ok(()) => {}
+            // A second placement would be the same services of the same
+            // server: the first, already called, stays.
+            Err(_same_services) => {}
+        }
     }
 }
 

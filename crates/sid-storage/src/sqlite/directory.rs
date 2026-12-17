@@ -474,6 +474,15 @@ pub(super) async fn unbind_principal(
             .fetch_optional(&mut **tx)
             .await
             .map_err(storage("read principal"))?;
+    // A stored type SID does not write is corrupt, not absent: read as
+    // absent, the release would commit without freeing a subject it owns.
+    let held = held
+        .map(|(kind, value)| {
+            kind.parse::<PrincipalType>()
+                .map(|kind| (kind, value))
+                .map_err(|e| SidError::Storage(format!("column principal_type: {e}")))
+        })
+        .transpose()?;
     let removed =
         sqlx::query("DELETE FROM principal_bindings WHERE principal_id = ? AND profile_id = ?")
             .bind(principal_id.0)
@@ -508,10 +517,10 @@ pub(super) async fn unbind_principal(
     .map_err(storage("release principal"))?;
     // A released federated assignment no longer names the subject its
     // record owned: that ownership ends with it.
-    let released = held.as_ref().and_then(|(kind, value)| {
-        let kind = kind.parse::<PrincipalType>().ok()?;
-        sid_core::models::issued_subject_of(kind, value)
-    });
+    // A principal that names no issued subject owns none: nothing to free.
+    let released = held
+        .as_ref()
+        .and_then(|(kind, value)| sid_core::models::issued_subject_of(*kind, value));
     if let Some(subject) = released {
         // Only a federated record owns the subject its assignment names; a
         // local account keeps the id it is issued under.

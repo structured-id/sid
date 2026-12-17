@@ -993,7 +993,20 @@ fn the_relying_party_follows_its_settings() {
     .unwrap();
     assert_eq!(id, "example.com");
     assert_eq!(origin.as_str(), "https://login.example.com:8443/");
+    // A local installation reached at http://localhost is a secure context
+    // (WebAuthn Level 3 §5.1.4.1, W3C Secure Contexts §3.1).
+    assert!(
+        webauthn_relying_party(
+            Some("localhost".into()),
+            Some("http://localhost:8080".into())
+        )
+        .is_ok()
+    );
     for invalid in [
+        // Regression: plain HTTP on a real host was taken as the RP origin.
+        "http://login.example.com",
+        // Credentials in a URL are no part of its origin.
+        "https://user:secret@login.example.com",
         "not a url",
         "https://login.example.com/base",
         "https://login.example.com/?x=1",

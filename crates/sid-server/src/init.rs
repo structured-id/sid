@@ -233,14 +233,25 @@ pub fn webauthn_relying_party(
     let origin =
         rp_origin.context("SID_RP_ORIGIN is required: the WebAuthn relying party origin")?;
     let url = Url::parse(&origin).context("SID_RP_ORIGIN is not a URL")?;
-    // An opaque origin (a scheme without a host) or a path, query or fragment
-    // makes the setting something other than the one origin responses carry.
+    // An opaque origin (a scheme without a host), credentials, a path, query
+    // or fragment make the setting something other than the one origin
+    // responses carry.
     let exact = url.origin().is_tuple()
+        && url.username().is_empty()
+        && url.password().is_none()
         && url.path() == "/"
         && url.query().is_none()
         && url.fragment().is_none();
     if !exact {
         anyhow::bail!("SID_RP_ORIGIN must be an origin (scheme, host and optional port)");
+    }
+    // WebAuthn runs only in a secure context (WebAuthn Level 3 §5.1.4.1):
+    // HTTPS, or HTTP at localhost, which W3C Secure Contexts §3.1 treats as
+    // potentially trustworthy for local installations.
+    let secure =
+        url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost"));
+    if !secure {
+        anyhow::bail!("SID_RP_ORIGIN must be https (http only at localhost)");
     }
     Ok((rp_id, url))
 }
