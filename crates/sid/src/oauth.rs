@@ -588,18 +588,15 @@ impl OAuth {
         issuer_handle: &str,
         auth: &ClientAuthentication,
     ) -> Result<(OAuth2Client, OidcIssuer), OAuthError> {
-        let (client, issuer) = sid_authn::client_auth::authenticated_client(
+        sid_authn::client_auth::authenticated_client(
             self.storage.as_ref(),
             &self.issuers,
-            issuer_handle,
-            auth,
-            &self.oauth2,
-            &self.assertion_jti_log,
+            (issuer_handle, auth),
+            (&self.oauth2, &self.assertion_jti_log),
+            async |client: &OAuth2Client| self.check_site_evidence(client).await,
         )
         .await?
-        .map_err(client_refusal)?;
-        self.check_site_evidence(&client).await?;
-        Ok((client, issuer))
+        .map_err(client_refusal)
     }
 
     /// The issuer `issuer_handle` names, when it serves the active `client`

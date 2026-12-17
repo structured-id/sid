@@ -165,7 +165,7 @@ mod verify {
     }
 
     /// An active confidential web client authenticating with `private_key_jwt`.
-    fn client() -> OAuth2Client {
+    pub(super) fn client() -> OAuth2Client {
         OAuth2Client {
             client_id: CLIENT.into(),
             project_id: ProjectId::SYSTEM,
@@ -215,7 +215,7 @@ mod verify {
     }
 
     /// An assertion of [`CLIENT`] for `audience`, signed with its key.
-    fn assertion(audience: &str, jti: &str) -> ClientAuthentication {
+    pub(super) fn assertion(audience: &str, jti: &str) -> ClientAuthentication {
         let now = Timestamp::now().as_second();
         let claims = serde_json::json!({
             "iss": CLIENT, "sub": CLIENT, "aud": audience,
@@ -404,13 +404,15 @@ mod authenticated {
         storage: &dyn sid_plugin::storage::StorageBackend,
         auth: &ClientAuthentication,
     ) -> Result<(OAuth2Client, OidcIssuer), ClientRefusal> {
-        authenticated_client(
+        authenticated_client::<sid_core::Error, _>(
             storage,
             issuers,
-            handle,
-            auth,
-            &OAuth2Server::new(crate::jwt::TokenIssuance::default()),
-            &AssertionJtiLog::new(Arc::new(sid_plugin::InProcessCeremonyState::new())),
+            (handle, auth),
+            (
+                &OAuth2Server::new(crate::jwt::TokenIssuance::default()),
+                &AssertionJtiLog::new(Arc::new(sid_plugin::InProcessCeremonyState::new())),
+            ),
+            async |_: &OAuth2Client| Ok(()),
         )
         .await
         .expect("the store answers")
@@ -472,6 +474,62 @@ mod authenticated {
             .await,
             Err(ClientRefusal::Refused)
         ));
+    }
+
+    // An issuer's own admission of a client is decided before its
+    // credential is verified: a `private_key_jwt` client it refuses spends
+    // no assertion, and the same assertion authenticates it once admitted.
+    // Bug prevented: the admission ran after verification, so a refused
+    // client's assertion was recorded as used.
+    #[tokio::test]
+    async fn a_client_the_issuer_refuses_spends_no_assertion() {
+        let (issuers, issuer, storage) = crate::test_support::installation().await;
+        storage.ensure_system_project(ctx()).await.unwrap();
+        let now = jiff::Timestamp::now();
+        let app = Application {
+            id: ApplicationId::generate(),
+            project_id: ProjectId::SYSTEM,
+            name: "Cabinet".into(),
+            system: None,
+            revision: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut client = super::verify::client();
+        client.application_id = app.id;
+        client.org_id = Some(issuer.recipient_org);
+        storage
+            .create_application(&app, Some(&client), None, ctx())
+            .await
+            .unwrap();
+        let auth = super::verify::assertion(
+            &crate::issuer::token_endpoint(&issuer.canonical_url),
+            "jti-once",
+        );
+        let jti_log = AssertionJtiLog::new(Arc::new(sid_plugin::InProcessCeremonyState::new()));
+        let oauth2 = OAuth2Server::new(crate::jwt::TokenIssuance::default());
+        let handle = issuer.handle.to_string();
+
+        let refused = authenticated_client::<sid_core::Error, _>(
+            storage.as_ref(),
+            &issuers,
+            (&handle, &auth),
+            (&oauth2, &jti_log),
+            async |_: &OAuth2Client| Err(sid_core::Error::Storage("admission unreadable".into())),
+        )
+        .await;
+        assert!(refused.is_err(), "the issuer's refusal is its answer");
+
+        let admitted = authenticated_client::<sid_core::Error, _>(
+            storage.as_ref(),
+            &issuers,
+            (&handle, &auth),
+            (&oauth2, &jti_log),
+            async |_: &OAuth2Client| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(admitted.is_ok(), "the unspent assertion authenticates");
     }
 
     // A report proves its client: a public client that only names itself

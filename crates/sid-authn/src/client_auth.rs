@@ -200,16 +200,22 @@ impl ClientAuthentication {
 /// unknown, inactive or elsewhere-served client is refused exactly like a
 /// wrong credential (`invalid_client`, RFC 6749 §5.2). The one sequence
 /// every issuer's token, revocation, report and device endpoints establish
-/// their client by; what an issuer requires of a client beyond it stays the
-/// issuer's own check. The outer error is a store that cannot answer.
-pub async fn authenticated_client(
+/// their client by. What an issuer requires of a client beyond it,
+/// `admitted`, runs once the client and issuer are known and before the
+/// credential is verified, so a client it refuses spends no assertion
+/// (RFC 7523 §3 `jti`). The outer error is the issuer's: a store that cannot
+/// answer, or `admitted`'s own.
+pub async fn authenticated_client<E, A>(
     clients: &dyn sid_plugin::ClientResourceRegistry,
     issuers: &crate::issuer::IssuerRegistry,
-    issuer_handle: &str,
-    auth: &ClientAuthentication,
-    oauth2: &OAuth2Server,
-    jti_log: &AssertionJtiLog,
-) -> sid_core::Result<Result<(OAuth2Client, OidcIssuer), ClientRefusal>> {
+    (issuer_handle, auth): (&str, &ClientAuthentication),
+    (oauth2, jti_log): (&OAuth2Server, &AssertionJtiLog),
+    admitted: A,
+) -> Result<Result<(OAuth2Client, OidcIssuer), ClientRefusal>, E>
+where
+    E: From<sid_core::Error>,
+    A: AsyncFnOnce(&OAuth2Client) -> Result<(), E>,
+{
     let Some(client) = clients
         .get_oauth2_client(auth.client_id())
         .await?
@@ -224,6 +230,7 @@ pub async fn authenticated_client(
     else {
         return Ok(Err(ClientRefusal::Refused));
     };
+    admitted(&client).await?;
     Ok(auth
         .verify(&client, &issuer.canonical_url, oauth2, jti_log)
         .await
