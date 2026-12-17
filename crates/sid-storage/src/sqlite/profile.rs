@@ -341,9 +341,9 @@ fn row_to_credential(row: &sqlx::sqlite::SqliteRow) -> SidResult<Credential> {
 }
 
 fn row_to_profile_metadata(row: &sqlx::sqlite::SqliteRow) -> SidResult<ProfileMetadata> {
-    let value_str: String = row.get("value");
-    let value: serde_json::Value =
-        serde_json::from_str(&value_str).unwrap_or(serde_json::Value::Null);
+    // Stored metadata that is not JSON is corrupt, never a null value.
+    let value: serde_json::Value = serde_json::from_str(&col::<String>(row, "value")?)
+        .map_err(|e| SidError::Storage(format!("column value: not JSON: {e}")))?;
 
     Ok(ProfileMetadata {
         profile_id: col(row, "profile_id")?,

@@ -446,6 +446,118 @@ async fn a_corrupt_stored_date_is_a_storage_failure() {
             .is_err(),
         "a corrupt required date is not the current time"
     );
+
+    // Stored metadata that is not JSON is no null value.
+    sqlx::query(
+        "INSERT INTO profile_metadata (profile_id, key, value, created_at, updated_at)
+         VALUES (?, 'corrupt', '{not json', ?, ?)",
+    )
+    .bind(profile.id)
+    .bind("2026-12-17T00:00:00.000000Z")
+    .bind("2026-12-17T00:00:00.000000Z")
+    .execute(backend.pool())
+    .await
+    .unwrap();
+    assert!(
+        backend
+            .get_profile_metadata(profile.id, "corrupt")
+            .await
+            .is_err(),
+        "corrupt metadata is no null value"
+    );
+}
+
+/// Regression: a corrupt audit record was read as a different one: an
+/// unknown actor as a user, an unknown outcome as a success, unreadable
+/// metadata as none and an unreadable time as now. Reading it is a failure
+/// the caller sees.
+#[tokio::test]
+async fn a_corrupt_audit_record_is_a_read_failure() {
+    use sid_plugin::AuditLog;
+    let backend = setup().await;
+    let log = sid_storage::sqlite::SqliteAuditLog::new(backend.pool().clone());
+
+    /// A record row of `chain`, sound except for the values given.
+    struct Row<'a> {
+        actor_type: &'a str,
+        outcome: &'a str,
+        metadata: &'a str,
+        timestamp: &'a str,
+        ip_address: Option<Vec<u8>>,
+    }
+    let sound = || Row {
+        actor_type: "system",
+        outcome: "success",
+        metadata: "{}",
+        timestamp: "2026-12-17T00:00:00.000Z",
+        ip_address: None,
+    };
+    let insert = |chain: &'static str, row: Row<'static>| {
+        let pool = backend.pool().clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO audit_records (id, timestamp, chain_id, sequence, actor_id,
+                    actor_type, action, resource, outcome, metadata, ip_address, device_id,
+                    prev_hash, hash)
+                 VALUES (?, ?, ?, 1, 'system', ?, 'test.action', 'resource', ?, ?, ?, NULL, ?, ?)",
+            )
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(row.timestamp)
+            .bind(chain)
+            .bind(row.actor_type)
+            .bind(row.outcome)
+            .bind(row.metadata)
+            .bind(row.ip_address)
+            .bind(vec![0u8; 32])
+            .bind(vec![1u8; 32])
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    insert("sound", sound()).await;
+    assert_eq!(log.query("sound", None, None).await.unwrap().len(), 1);
+
+    // A malformed address is refused by the schema itself (CHECK on its
+    // length), so it never reaches a read.
+    let cases: [(&'static str, Row<'static>); 4] = [
+        (
+            "actor",
+            Row {
+                actor_type: "nobody",
+                ..sound()
+            },
+        ),
+        (
+            "outcome",
+            Row {
+                outcome: "maybe",
+                ..sound()
+            },
+        ),
+        (
+            "metadata",
+            Row {
+                metadata: "{not json",
+                ..sound()
+            },
+        ),
+        (
+            "timestamp",
+            Row {
+                timestamp: "not a time",
+                ..sound()
+            },
+        ),
+    ];
+    for (chain, row) in cases {
+        insert(chain, row).await;
+        assert!(
+            log.query(chain, None, None).await.is_err(),
+            "a corrupt {chain} is no valid record"
+        );
+    }
 }
 
 // ─── User directory query ───
