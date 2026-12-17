@@ -952,11 +952,22 @@ fn owed_step_up() -> crate::login_policy::Unmet {
 /// authentication so far (with a factor kept for it) meets everything but
 /// that registration, and answers an anomaly rule's step-up its decision
 /// owes. A registration may not stand in for a factor the account's
-/// protection, the policy or the rules still ask first.
+/// protection, the policy or the rules still ask first. A kept factor that
+/// no longer holds (its credential revoked or changed, a code's set spent
+/// elsewhere meanwhile) allows nothing: the factor is verified again.
 pub async fn may_register_passkey<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
+    match host
+        .proofs()
+        .kept_factor_holds(host.credentials(), pending)
+        .await
+    {
+        Ok(()) => {}
+        Err(PendingError::Fenced) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
     let requirements = current_requirements(host, pending).await?;
     let (proved, _) = host.proofs().proved(pending).await?;
     Ok(

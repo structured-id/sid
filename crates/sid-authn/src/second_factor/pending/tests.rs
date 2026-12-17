@@ -711,6 +711,97 @@ async fn a_recovery_code_is_spent_only_by_the_completion_it_pays_for() {
     assert_eq!(passkeys.len(), 1, "one passkey");
 }
 
+/// A recovery code verified for a pending sign-in keeps a spend of the set as
+/// it then stood. Another code of the same set spent meanwhile makes that
+/// spend stale: the context may then not take the registration step on its
+/// strength, and verifying its code again prepares a spend of the set as it
+/// now stands, which its registration commits. Bug prevented: the stale
+/// spend kept answering "register a passkey" while every registration it
+/// allowed was refused, so the sign-in could never complete.
+#[tokio::test]
+async fn a_stale_recovery_spend_is_verified_again() {
+    let h = host().await;
+    *h.passkey.lock().unwrap() = true;
+    let (pending, _) = pending(&h).await;
+    let owner = pending.profile_id;
+    let (_, ceremonies) = recovery_codes(&h, owner, &["AAAA-1111", "BBBB-2222", "CCCC-3333"]).await;
+    let verify = |code: &'static str| {
+        let pending = pending.clone();
+        let ceremonies = &ceremonies;
+        let h = &h;
+        async move {
+            let spend = ceremonies
+                .recovery_spend(&h.store, owner, code)
+                .await
+                .unwrap()
+                .0;
+            complete_second_factor(
+                h,
+                pending,
+                crate::second_factor::RECOVERY_CODE_AMR,
+                CeremonyClient::Browser,
+                None,
+                Some(spend),
+            )
+            .await
+            .expect("the code verifies")
+        }
+    };
+    assert!(matches!(
+        verify("AAAA-1111").await,
+        PendingOutcome::RegisterPasskey
+    ));
+    assert!(may_register_passkey(&h, &pending).await.unwrap());
+
+    // Another sign-in spends a different code of the same set.
+    let other = ceremonies
+        .recovery_spend(&h.store, owner, "BBBB-2222")
+        .await
+        .unwrap()
+        .0;
+    let mut elsewhere =
+        Session::new_awaiting_second_factor(owner, None, AuthLevel::Basic, vec!["pwd".to_string()]);
+    BrowserCredential::bind(&mut elsewhere);
+    h.store
+        .create_session_atomic(&elsewhere, 0, None, other.into_context(ctx()))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::second_factor::codes_left(&h.store, owner)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        !may_register_passkey(&h, &pending).await.unwrap(),
+        "a stale spend lets the context register nothing"
+    );
+
+    // The same code verified again pays for the registration.
+    assert!(matches!(
+        verify("AAAA-1111").await,
+        PendingOutcome::RegisterPasskey
+    ));
+    assert!(may_register_passkey(&h, &pending).await.unwrap());
+    let passkey = new_passkey(owner, "registered");
+    complete_registration(
+        &h,
+        pending.clone(),
+        CeremonyClient::Browser,
+        None,
+        Some(passkey.clone()),
+    )
+    .await
+    .expect("the registration commits the fresh spend");
+    assert!(holds(&h, owner, passkey.id).await);
+    assert_eq!(
+        crate::second_factor::codes_left(&h.store, owner)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
 /// Two pending sign-ins pay their registrations with the same recovery code:
 /// the first completion spends it, binds its passkey and signs in; the
 /// second's commit finds the code spent and binds no passkey and gives no
