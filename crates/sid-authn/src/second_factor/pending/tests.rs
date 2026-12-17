@@ -664,7 +664,6 @@ async fn a_recovery_code_is_spent_only_by_the_completion_it_pays_for() {
     .expect("the code verifies");
     assert!(matches!(outcome, PendingOutcome::RegisterPasskey));
     assert!(may_register_passkey(&h, &pending).await.unwrap());
-    assert!(registration_paid_by_code(&h, &pending).await.unwrap());
 
     // The process stops here, before the completion commits: the last code
     // is left, and no passkey exists on its strength.
@@ -700,7 +699,11 @@ async fn a_recovery_code_is_spent_only_by_the_completion_it_pays_for() {
     )
     .await
     .expect("the committed completion is delivered again");
-    assert_eq!(again.session_id, signed.session_id);
+    let session = |completion: RegistrationCompletion| match completion {
+        RegistrationCompletion::SignedIn(signed_in) => signed_in.session_id,
+        RegistrationCompletion::BindAlone { .. } => panic!("the sign-in completed"),
+    };
+    assert_eq!(session(again), session(signed));
     assert_eq!(codes_left().await.unwrap(), 0);
     assert_eq!(signed_in_sessions(&h, owner).await, 1);
     let passkeys = h

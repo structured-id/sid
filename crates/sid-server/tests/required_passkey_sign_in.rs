@@ -29,7 +29,18 @@ const ORIGIN: &str = "https://sid.example.com";
 const RP: &str = "sid.example.com";
 
 /// The host policy, changed by the test.
-struct HostPolicy(Mutex<LoginRequirements>);
+struct HostPolicy(
+    Mutex<LoginRequirements>,
+    Mutex<Option<(usize, LoginRequirements)>>,
+);
+
+impl HostPolicy {
+    /// The next `reads` requirement reads answer as now, every later one
+    /// `then`: a policy change committed between two reads of one request.
+    fn change_after(&self, reads: usize, then: LoginRequirements) {
+        *self.1.lock().unwrap() = Some((reads, then));
+    }
+}
 
 #[async_trait]
 impl LoginPolicySource for HostPolicy {
@@ -37,6 +48,12 @@ impl LoginPolicySource for HostPolicy {
         &self,
         _client_id: Option<&str>,
     ) -> Result<LoginRequirements, LoginPolicyUnavailable> {
+        let mut pending = self.1.lock().unwrap();
+        match pending.take() {
+            Some((0, then)) => *self.0.lock().unwrap() = then,
+            Some((reads, then)) => *pending = Some((reads - 1, then)),
+            None => {}
+        }
         Ok(self.0.lock().unwrap().clone())
     }
 }
@@ -66,7 +83,10 @@ async fn services(
     requirements: LoginRequirements,
     totp: Option<&[u8]>,
 ) -> (TestServices, Arc<HostPolicy>, ProfileId) {
-    let policy = Arc::new(HostPolicy(Mutex::new(requiring(&[], false))));
+    let policy = Arc::new(HostPolicy(
+        Mutex::new(requiring(&[], false)),
+        Mutex::new(None),
+    ));
     let svc = TestServices::with_login_policy(MockStorage::new(), policy.clone());
     register(&svc, &svc, PRINCIPAL, PASSWORD).await;
     let profile = svc
@@ -460,6 +480,65 @@ async fn a_password_replaced_at_the_write_binds_nothing() {
     assert_eq!(passkeys, 0, "nothing was bound");
     // The pending context ends with its first factor's proof; no session of
     // the account signs anyone in.
+    assert!(
+        sessions.iter().all(|s| s.awaits_second_factor()),
+        "a session was given"
+    );
+}
+
+/// A policy change committed between the Finish's check that only the
+/// registration is owed and its completion's decision (the authentication
+/// now too old): the decision asks a fresh authentication, not the new
+/// passkey's assertion, so nothing is bound and no session given. Bug
+/// prevented: any step-up of the completion read as the first passkey's
+/// assertion and the passkey stored on an authentication the account no
+/// longer accepts.
+#[tokio::test]
+async fn a_requirement_changed_at_the_decision_binds_nothing() {
+    let seed = sid_authn::generate_secret();
+    let (svc, policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
+
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let mut verify = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_current_totp(&seed),
+    });
+    verify.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {pending_token}").parse().unwrap(),
+    );
+    svc.auth
+        .verify_totp(verify)
+        .await
+        .expect("the code is verified");
+    let start = client
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .expect("the registration starts")
+        .into_inner();
+
+    // The Finish's own check reads the policy as it was; its decision the
+    // policy that now asks an authentication younger than this one.
+    let aged = LoginRequirements {
+        max_authentication_age: Some(std::time::Duration::ZERO),
+        ..requiring(&["otp"], true)
+    };
+    policy.change_after(1, aged);
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let refused = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: key.register(&start.options),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("the authentication is too old now");
+    assert_ne!(refused.code(), Code::Ok);
+    assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
+    let sessions = svc.storage.list_sessions(&profile).await.unwrap();
     assert!(
         sessions.iter().all(|s| s.awaits_second_factor()),
         "a session was given"

@@ -10,6 +10,7 @@ use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
+use sid_authn::second_factor::pending::RegistrationCompletion;
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::SignInRefusal;
 use sid_authn::webauthn::{
@@ -377,9 +378,16 @@ impl Passkeys {
                 sign_in.proofs_hold(&pending).await?;
                 return Err(PasskeyError::RegistrationNotOwed);
             }
-            let signed_in = sign_in
+            let signed_in = match sign_in
                 .complete_registration(login_policy, pending, client, native_key, None)
-                .await?;
+                .await?
+            {
+                RegistrationCompletion::SignedIn(signed_in) => signed_in,
+                // Binding nothing, the completion never binds alone.
+                RegistrationCompletion::BindAlone { unmet, .. } => {
+                    return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
+                }
+            };
             return Ok((
                 WebAuthnRegistrationFinishResponse {
                     credential_id: None,
@@ -427,22 +435,14 @@ impl Passkeys {
                 native_key,
                 Some(passkey.clone()),
             )
-            .await;
+            .await?;
         let signed_in = match completed {
-            Ok(signed_in) => signed_in,
-            // With the passkey on the account the sign-in asks more than the
-            // context proved: its first assertion, after a code-free factor.
-            // The passkey is bound alone then, under the proof it rests on as
-            // a condition of the write, and the step-up is the answer. A
-            // code-paid registration binds only with its completion.
-            Err(SignInError::Rules(SignInRefusal::StepUp(unmet)))
-                if !sign_in
-                    .registration_paid_by_code(login_policy, &pending)
-                    .await? =>
-            {
-                let condition = sign_in
-                    .registration_condition(login_policy, &pending)
-                    .await?;
+            RegistrationCompletion::SignedIn(signed_in) => signed_in,
+            // What the context proved meets everything but the registration
+            // and the account with the passkey asks its first assertion next:
+            // the passkey is bound alone, under the proof the decision read
+            // as a condition of the write, and the step-up is the answer.
+            RegistrationCompletion::BindAlone { condition, unmet } => {
                 self.store_passkey(
                     sign_in,
                     &passkey,
@@ -465,7 +465,6 @@ impl Passkeys {
                 })?;
                 return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
             }
-            Err(e) => return Err(e.into()),
         };
         Ok((
             WebAuthnRegistrationFinishResponse {

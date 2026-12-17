@@ -1279,8 +1279,9 @@ impl SignIn {
 
     /// Complete the pending sign-in `pending` once it registered the passkey
     /// it owed, delivered to `client` as a second-factor completion is; with
-    /// `binds`, the verified passkey a code-paid factor let it register,
-    /// stored by that completion's own commit.
+    /// `binds`, the verified passkey not yet stored, bound by that
+    /// completion's own commit, or alone where its first assertion is owed
+    /// next (see [`sid_authn::second_factor::pending::RegistrationCompletion`]).
     pub async fn complete_registration(
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
@@ -1288,7 +1289,7 @@ impl SignIn {
         client: CeremonyClient,
         native_key: Option<&str>,
         binds: Option<sid_core::models::Credential>,
-    ) -> Result<SignedIn, SignInError> {
+    ) -> Result<sid_authn::second_factor::pending::RegistrationCompletion, SignInError> {
         sid_authn::second_factor::pending::complete_registration(
             &self.pending_host(login_policy),
             pending,
@@ -1336,35 +1337,6 @@ impl SignIn {
         pending: &Session,
     ) -> Result<bool, SignInError> {
         sid_authn::second_factor::pending::registered_own_passkey(
-            &self.pending_host(login_policy),
-            pending,
-        )
-        .await
-    }
-
-    /// The credential state `pending`'s own passkey registration must still
-    /// find when the passkey is written (see
-    /// [`sid_authn::second_factor::pending::registration_condition`]).
-    pub async fn registration_condition(
-        &self,
-        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
-        pending: &Session,
-    ) -> Result<Option<sid_core::models::CredentialSpend>, SignInError> {
-        sid_authn::second_factor::pending::registration_condition(
-            &self.pending_host(login_policy),
-            pending,
-        )
-        .await
-    }
-
-    /// Whether the factor `pending` kept is paid by a single-use code, so
-    /// the passkey it lets register binds only with the code's spend.
-    pub async fn registration_paid_by_code(
-        &self,
-        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
-        pending: &Session,
-    ) -> Result<bool, SignInError> {
-        sid_authn::second_factor::pending::registration_paid_by_code(
             &self.pending_host(login_policy),
             pending,
         )

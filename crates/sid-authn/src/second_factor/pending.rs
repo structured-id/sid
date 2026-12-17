@@ -769,25 +769,6 @@ pub async fn first_factor_fence<H: PendingSignInHost>(
     Ok(host.proofs().fence(host.credentials(), pending).await?)
 }
 
-/// The credential state a passkey `pending`'s own registration binds must
-/// still find at its write, checked in that transaction: the further factor
-/// kept for the context, or, when none was kept, the credential its first
-/// factor proved. A factor revoked or replaced at the write binds nothing.
-/// `None` when the context proved no credential (an assignment, which its
-/// session's commit checks).
-pub async fn registration_condition<H: PendingSignInHost>(
-    host: &H,
-    pending: &Session<H::Owner>,
-) -> Result<Option<sid_core::models::CredentialSpend>, H::Error> {
-    if let (_, Some(kept)) = host.proofs().proved(pending).await? {
-        return Ok(Some(kept.spend));
-    }
-    Ok(match first_factor_fence(host, pending).await? {
-        Some(FirstFactorFence::Credential(fence)) => Some(FactorSpend::still_held(fence).spend),
-        Some(FirstFactorFence::Assignment(_)) | None => None,
-    })
-}
-
 /// `pending` as it stands now when it is still a live context of its
 /// account; otherwise the context `client` proves, which may only receive
 /// again the sign-in its completion committed.
@@ -1011,19 +992,19 @@ where
         .await?)
 }
 
-/// Whether the factor `pending` kept is paid by a single-use code: the
-/// passkey it lets the context register is then bound only by the
-/// completion that spends the code, never on its own.
-pub async fn registration_paid_by_code<H: PendingSignInHost>(
-    host: &H,
-    pending: &Session<H::Owner>,
-) -> Result<bool, H::Error> {
-    Ok(host
-        .proofs()
-        .proved(pending)
-        .await?
-        .1
-        .is_some_and(|kept| kept.consumes()))
+/// What a registration's completion came to.
+pub enum RegistrationCompletion {
+    /// The sign-in completed; with a passkey given, it was bound in the same
+    /// commit.
+    SignedIn(SignedIn),
+    /// What the context proved meets everything but the registration, and
+    /// the account holding the given passkey asks its first assertion next
+    /// (`unmet`): the passkey is bound alone, while `condition`, the proof it
+    /// rests on as this decision read it, still holds at the write.
+    BindAlone {
+        condition: Option<sid_core::models::CredentialSpend>,
+        unmet: Unmet,
+    },
 }
 
 /// Complete `pending` once it registered the passkey its sign-in owed: the
@@ -1044,7 +1025,7 @@ pub async fn complete_registration<H: PendingSignInHost>(
     client: CeremonyClient,
     native_key: Option<&str>,
     binds: Option<Credential<H::Owner>>,
-) -> Result<SignedIn, H::Error> {
+) -> Result<RegistrationCompletion, H::Error> {
     let owner = pending.profile_id;
     if !host.can_sign_in(owner).await? {
         return Err(PendingError::AuthenticationFailed.into());
@@ -1052,14 +1033,38 @@ pub async fn complete_registration<H: PendingSignInHost>(
     let completed = CompletedContext::of(&pending, client, native_key);
     let mut decided_again = false;
     loop {
-        let requirements = current_requirements(host, &pending).await?;
+        let before = current_requirements(host, &pending).await?;
         let requirements = match &binds {
-            Some(passkey) => requirements.with_credential(passkey),
-            None => requirements,
+            Some(passkey) => before.clone().with_credential(passkey),
+            None => before.clone(),
         };
         let (proved, spend) = host.proofs().proved(&pending).await?;
-        if let LoginDecision::StepUp(unmet) = requirements.decide(&proved, Timestamp::now()) {
-            return Err(PendingError::StepUp(unmet).into());
+        let now = Timestamp::now();
+        if let LoginDecision::StepUp(unmet) = requirements.decide(&proved, now) {
+            // Judged on the same requirements and proofs, before and with
+            // the passkey: what the context proved meets everything but the
+            // registration, the anomaly's step-up included, and only the
+            // passkey on the account asks more (its first assertion). The
+            // passkey is then bound alone, under the proof read here; a
+            // code-paid registration binds only with its completion, and any
+            // other step-up binds nothing.
+            let first_key = binds.is_some()
+                && spend.as_ref().is_none_or(|kept| !kept.consumes())
+                && only_registration_left(&before, &proved, now)
+                && owed_step_up_answered(host, &pending, &proved).await?;
+            if !first_key {
+                return Err(PendingError::StepUp(unmet).into());
+            }
+            let condition = match spend {
+                Some(kept) => Some(kept.spend),
+                None => match first_factor_fence(host, &pending).await? {
+                    Some(FirstFactorFence::Credential(fence)) => {
+                        Some(FactorSpend::still_held(fence).spend)
+                    }
+                    Some(FirstFactorFence::Assignment(_)) | None => None,
+                },
+            };
+            return Ok(RegistrationCompletion::BindAlone { condition, unmet });
         }
         // The registration proved nothing: a step-up the decision owes is
         // answered only by what the context proved before it.
@@ -1080,13 +1085,13 @@ pub async fn complete_registration<H: PendingSignInHost>(
         {
             Some(signed_in) => {
                 host.record_completed(owner, pending.ip_address).await;
-                return Ok(signed_in);
+                return Ok(RegistrationCompletion::SignedIn(signed_in));
             }
             None => {
                 if let Some(completed) = &completed
                     && let Some(signed_in) = redeliver_second_factor(host, completed).await?
                 {
-                    return Ok(signed_in);
+                    return Ok(RegistrationCompletion::SignedIn(signed_in));
                 }
                 if decided_again
                     || current_requirements(host, &pending).await?.fence == requirements.fence
