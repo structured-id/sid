@@ -32,7 +32,7 @@ use sid::sign_in::completions::Completer;
 use sid::sign_in::{AttemptContext, SignIn, SignInParts};
 use sid::snapshot::{ArchiveKey, Store};
 use sid::work::{CeMail, CeWork, CeWorkParts};
-use sid::{Installation, InstallationSettings};
+use sid::{Installation, InstallationSettings, IssuerSelection};
 use sid_authn::caller::Caller;
 use sid_authn::caller::CallerError;
 use sid_authn::jwt::JwtService;
@@ -152,6 +152,8 @@ fn settings(master_key: &Path) -> InstallationSettings {
         access_token_ttl: sid_authn::jwt::AccessTokenTtl::default(),
         management: None,
         sod_warnings: Vec::new(),
+        // The host's own installation: its issuer is provisioned at the root.
+        issuer_selection: IssuerSelection::ProvisionAtRoot,
     }
 }
 

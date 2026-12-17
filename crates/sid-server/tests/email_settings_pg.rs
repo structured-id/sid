@@ -138,21 +138,11 @@ async fn an_ordinary_save_keeps_the_stored_login() {
             Some("https://login.sid.example.com/token")
         );
 
-        // The endpoint is read back, so an empty one clears the override:
-        // the provider's standard endpoint is used again.
-        svc.update_email_settings(admin(EmailSettings {
-            xoauth2_token_endpoint: String::new(),
-            ..as_read_back(&saved, "Standard endpoint")
-        }))
-        .await
-        .unwrap();
-        let stored = storage.get_email_provider_config().await.unwrap().unwrap();
-        assert_eq!(stored.xoauth2.unwrap().token_endpoint, None);
-
-        // Another provider is another account. Its secret is not carried;
-        // the values given are taken as given, the same endpoint included;
-        // a secret this provider does not use (an M365 client secret for
-        // Google) and a PLAIN password are not stored.
+        // Another provider is another account, switched to while the former
+        // one's endpoint override is still stored. Its secret is not carried;
+        // the values given are taken as given, the same endpoint as the
+        // stored one included; a secret this provider does not use (an M365
+        // client secret for Google) and a PLAIN password are not stored.
         svc.update_email_settings(admin(EmailSettings {
             xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeGoogle as i32,
             xoauth2_tenant_id: String::new(),
@@ -182,6 +172,24 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         );
         assert_eq!(x.tenant_id, None);
         assert_eq!(x.client_id, "mailer@sid-project.iam.example.com");
+
+        // The endpoint is read back, so an empty one clears the override:
+        // the provider's standard endpoint is used again.
+        svc.update_email_settings(admin(EmailSettings {
+            xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeGoogle as i32,
+            xoauth2_tenant_id: String::new(),
+            xoauth2_client_id: "mailer@sid-project.iam.example.com".into(),
+            xoauth2_token_endpoint: String::new(),
+            ..as_read_back(&saved, "Standard endpoint")
+        }))
+        .await
+        .unwrap();
+        let stored = storage.get_email_provider_config().await.unwrap().unwrap();
+        assert_eq!(
+            stored.xoauth2.unwrap().token_endpoint,
+            None,
+            "a cleared override was kept"
+        );
     })
     .await;
 }
