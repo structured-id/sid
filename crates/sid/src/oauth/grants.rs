@@ -1238,9 +1238,7 @@ impl OAuth {
             req.client_assertion.as_deref(),
             req.client_assertion_type.as_deref(),
         )?;
-        if matches!(auth, ClientAuthentication::None { .. }) {
-            return Err(OAuthError::ClientRefused);
-        }
+        sid_authn::grant::report::may_report(&auth).map_err(super::client_refusal)?;
         let (client, _) = self.authenticated_client(&req.issuer_handle, &auth).await?;
         let report = SiteReport::from_request(req, &client.client_id);
         record(self.storage.as_ref(), report)

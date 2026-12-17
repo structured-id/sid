@@ -4,7 +4,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use secrecy::SecretBox;
-use sid_core::models::{OAuth2Client, TokenEndpointAuthMethod};
+use sid_core::models::{OAuth2Client, OidcIssuer, TokenEndpointAuthMethod};
 
 use crate::client_assertion::{
     AssertionJtiLog, JWT_BEARER_ASSERTION_TYPE, validate_client_assertion_with_keys,
@@ -192,6 +192,42 @@ impl ClientAuthentication {
             .authenticate_client(secret, client)
             .map_err(|_| ClientRefusal::Refused)
     }
+}
+
+/// The client `auth` authenticates as at the endpoint of issuer
+/// `issuer_handle`, with that issuer: the active client `auth` names, at the
+/// issuer serving its organization, proved by `auth` (RFC 6749 §2.3). An
+/// unknown, inactive or elsewhere-served client is refused exactly like a
+/// wrong credential (`invalid_client`, RFC 6749 §5.2). The one sequence
+/// every issuer's token, revocation, report and device endpoints establish
+/// their client by; what an issuer requires of a client beyond it stays the
+/// issuer's own check. The outer error is a store that cannot answer.
+pub async fn authenticated_client(
+    clients: &dyn sid_plugin::ClientResourceRegistry,
+    issuers: &crate::issuer::IssuerRegistry,
+    issuer_handle: &str,
+    auth: &ClientAuthentication,
+    oauth2: &OAuth2Server,
+    jti_log: &AssertionJtiLog,
+) -> sid_core::Result<Result<(OAuth2Client, OidcIssuer), ClientRefusal>> {
+    let Some(client) = clients
+        .get_oauth2_client(auth.client_id())
+        .await?
+        .filter(|client| client.active)
+    else {
+        return Ok(Err(ClientRefusal::Refused));
+    };
+    let Some(issuer) = issuers
+        .by_handle(issuer_handle)
+        .await?
+        .filter(|issuer| issuer.serves(client.org_id))
+    else {
+        return Ok(Err(ClientRefusal::Refused));
+    };
+    Ok(auth
+        .verify(&client, &issuer.canonical_url, oauth2, jti_log)
+        .await
+        .map(|()| (client, issuer)))
 }
 
 /// A parameter value, `None` when omitted or empty.

@@ -60,6 +60,21 @@ impl<'a> SiteReport<'a> {
     }
 }
 
+/// Whether `auth` may report at all: a site reports as the client it
+/// authenticates as by its registered method, and a public client only
+/// names itself, which proves nothing, so it is refused (`invalid_client`,
+/// RFC 6749 §5.2) before any lookup.
+pub fn may_report(
+    auth: &crate::client_auth::ClientAuthentication,
+) -> Result<(), crate::client_auth::ClientRefusal> {
+    match auth {
+        crate::client_auth::ClientAuthentication::None { .. } => {
+            Err(crate::client_auth::ClientRefusal::Refused)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Why a report was not decided.
 #[derive(Debug, thiserror::Error)]
 pub enum ReportFailure {

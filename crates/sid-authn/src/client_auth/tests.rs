@@ -353,6 +353,145 @@ mod verify {
     }
 }
 
+/// The one sequence every issuer's endpoints establish their client by.
+mod authenticated {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::client_assertion::AssertionJtiLog;
+    use crate::oauth2::OAuth2Server;
+    use sid_core::models::{Application, ApplicationId, AuditEntry, MutationContext, ProjectId};
+
+    fn ctx() -> MutationContext {
+        AuditEntry::system("test", "client").into()
+    }
+
+    /// The installation's issuer handle, its store and a public client of
+    /// the installation's organization, `active` or not.
+    async fn installation(
+        active: bool,
+    ) -> (
+        crate::issuer::IssuerRegistry,
+        String,
+        Arc<dyn sid_plugin::storage::StorageBackend>,
+        OAuth2Client,
+    ) {
+        let (issuers, issuer, storage) = crate::test_support::installation().await;
+        storage.ensure_system_project(ctx()).await.unwrap();
+        let now = jiff::Timestamp::now();
+        let app = Application {
+            id: ApplicationId::generate(),
+            project_id: ProjectId::SYSTEM,
+            name: "Reader".into(),
+            system: None,
+            revision: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut client = crate::test_support::client_of(&app, issuer.recipient_org);
+        client.token_endpoint_auth_method = TokenEndpointAuthMethod::None;
+        client.active = active;
+        storage
+            .create_application(&app, Some(&client), None, ctx())
+            .await
+            .unwrap();
+        (issuers, issuer.handle.to_string(), storage, client)
+    }
+
+    async fn authenticate(
+        issuers: &crate::issuer::IssuerRegistry,
+        handle: &str,
+        storage: &dyn sid_plugin::storage::StorageBackend,
+        auth: &ClientAuthentication,
+    ) -> Result<(OAuth2Client, OidcIssuer), ClientRefusal> {
+        authenticated_client(
+            storage,
+            issuers,
+            handle,
+            auth,
+            &OAuth2Server::new(crate::jwt::TokenIssuance::default()),
+            &AssertionJtiLog::new(Arc::new(sid_plugin::InProcessCeremonyState::new())),
+        )
+        .await
+        .expect("the store answers")
+    }
+
+    fn naming(client: &str) -> ClientAuthentication {
+        ClientAuthentication::None {
+            client_id: client.into(),
+        }
+    }
+
+    // An active client the issuer serves is established with that issuer,
+    // by the credential its registered method asks (none for a public one).
+    #[tokio::test]
+    async fn a_served_active_client_is_established_with_its_issuer() {
+        let (issuers, handle, storage, client) = installation(true).await;
+        let (found, issuer) = authenticate(
+            &issuers,
+            &handle,
+            storage.as_ref(),
+            &naming(&client.client_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.client_id, client.client_id);
+        assert_eq!(issuer.handle.to_string(), handle);
+    }
+
+    // An unknown client, an inactive one and one asking at an issuer that
+    // does not serve it are each refused like a wrong credential. Bug
+    // prevented: each issuer repeated this sequence and could diverge.
+    #[tokio::test]
+    async fn an_unknown_inactive_or_unserved_client_is_refused_alike() {
+        let (issuers, handle, storage, _) = installation(true).await;
+        assert!(matches!(
+            authenticate(&issuers, &handle, storage.as_ref(), &naming("nobody")).await,
+            Err(ClientRefusal::Refused)
+        ));
+        let (issuers, handle, storage, inactive) = installation(false).await;
+        assert!(matches!(
+            authenticate(
+                &issuers,
+                &handle,
+                storage.as_ref(),
+                &naming(&inactive.client_id)
+            )
+            .await,
+            Err(ClientRefusal::Refused)
+        ));
+        // An endpoint of an issuer that does not serve the client.
+        let (issuers, _, storage, served) = installation(true).await;
+        assert!(matches!(
+            authenticate(
+                &issuers,
+                "elsewhere",
+                storage.as_ref(),
+                &naming(&served.client_id)
+            )
+            .await,
+            Err(ClientRefusal::Refused)
+        ));
+    }
+
+    // A report proves its client: a public client that only names itself
+    // is refused before any lookup, a credential is admitted to it.
+    #[test]
+    fn only_a_credential_may_report() {
+        assert!(matches!(
+            crate::grant::report::may_report(&naming("site")),
+            Err(ClientRefusal::Refused)
+        ));
+        assert!(
+            crate::grant::report::may_report(&ClientAuthentication::Post {
+                client_id: "site".into(),
+                secret: secrecy::SecretBox::new(Box::new("s".into())),
+            })
+            .is_ok()
+        );
+    }
+}
+
 #[test]
 fn test_token_error_codes() {
     use crate::oauth2::TokenError;

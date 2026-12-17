@@ -580,20 +580,25 @@ impl OAuth {
     }
 
     /// The client a request to the endpoint of issuer `issuer_handle`
-    /// authenticates as (RFC 6749 §2.3), with that issuer.
+    /// authenticates as (RFC 6749 §2.3), with that issuer, as every issuer
+    /// establishes it; a federation site's client also while its admission
+    /// still stands, which only this installation verifies.
     pub async fn authenticated_client(
         &self,
         issuer_handle: &str,
         auth: &ClientAuthentication,
     ) -> Result<(OAuth2Client, OidcIssuer), OAuthError> {
-        let client = self
-            .storage
-            .get_oauth2_client(auth.client_id())
-            .await?
-            .ok_or(OAuthError::ClientRefused)?;
-        let issuer = self.client_issuer(issuer_handle, &client).await?;
-        self.check_client_authentication(&client, &issuer, auth)
-            .await?;
+        let (client, issuer) = sid_authn::client_auth::authenticated_client(
+            self.storage.as_ref(),
+            &self.issuers,
+            issuer_handle,
+            auth,
+            &self.oauth2,
+            &self.assertion_jti_log,
+        )
+        .await?
+        .map_err(client_refusal)?;
+        self.check_site_evidence(&client).await?;
         Ok((client, issuer))
     }
 
