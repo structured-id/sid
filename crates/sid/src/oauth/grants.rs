@@ -53,13 +53,7 @@ fn client_authentication(
         client_assertion,
         client_assertion_type,
     )
-    .map_err(|error| match error {
-        TokenError::InvalidRequest => OAuthError::token(
-            error,
-            "the client must name itself and use one authentication method",
-        ),
-        _ => OAuthError::ClientRefused,
-    })
+    .map_err(super::client_refusal)
 }
 
 /// A client acting for itself, as its token names it.

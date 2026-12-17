@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use secrecy::ExposeSecret;
 use sid_authn::caller::CallerError;
-use sid_authn::client_auth::ClientAuthentication;
+use sid_authn::client_auth::{ClientAuthentication, ClientRefusal};
 use sid_authn::dpop::DPopValidator;
 use sid_authn::issuer::{IssuerRegistry, IssuerSigner};
 use sid_authn::jwt::JwtService;
@@ -117,6 +117,22 @@ impl OAuthError {
 fn internal(operation: &'static str, cause: impl std::fmt::Display) -> OAuthError {
     tracing::error!(operation, error = %cause, "internal failure");
     OAuthError::Internal
+}
+
+/// A client the request does not authenticate, in this endpoint's
+/// vocabulary: a malformed request `invalid_request`, a credential that
+/// authenticates nobody `invalid_client` (RFC 6749 §5.2), an unreachable
+/// replay record unavailable rather than success.
+fn client_refusal(refusal: ClientRefusal) -> OAuthError {
+    match refusal {
+        ClientRefusal::Malformed => {
+            OAuthError::token(TokenError::InvalidRequest, ClientRefusal::MALFORMED)
+        }
+        ClientRefusal::Refused => OAuthError::ClientRefused,
+        ClientRefusal::ReplayRecordUnavailable(e) => {
+            OAuthError::unavailable("client assertion replay record", e)
+        }
+    }
 }
 
 /// One sign-in of one of this installation's own Profiles at another
@@ -622,12 +638,7 @@ impl OAuth {
             &self.assertion_jti_log,
         )
         .await
-        .map_err(|refusal| match refusal {
-            sid_authn::client_auth::ClientRefusal::Refused => OAuthError::ClientRefused,
-            sid_authn::client_auth::ClientRefusal::ReplayRecordUnavailable(e) => {
-                OAuthError::unavailable("client assertion replay record", e)
-            }
-        })
+        .map_err(client_refusal)
     }
 
     /// The machine user a token request authenticates as, the `kid` of the

@@ -9,17 +9,28 @@ use sid_core::models::{OAuth2Client, TokenEndpointAuthMethod};
 use crate::client_assertion::{
     AssertionJtiLog, JWT_BEARER_ASSERTION_TYPE, validate_client_assertion_with_keys,
 };
-use crate::oauth2::{OAuth2Server, TokenError};
+use crate::oauth2::OAuth2Server;
 
-/// Why a token request's credential does not authenticate its client.
+/// Why a token request does not authenticate its client: the one
+/// classification every endpoint answers in its own vocabulary.
 #[derive(Debug)]
 pub enum ClientRefusal {
+    /// The request names no client, or presents more than one method of
+    /// authenticating it or two different client IDs: `invalid_request`
+    /// (RFC 6749 §5.2), described by [`Self::MALFORMED`].
+    Malformed,
     /// The credential does not authenticate this client: `invalid_client`
     /// (RFC 6749 §5.2).
     Refused,
     /// The assertion replay record cannot be reached, so a replay cannot be
     /// ruled out; this is never success.
     ReplayRecordUnavailable(String),
+}
+
+impl ClientRefusal {
+    /// The description of a [`Self::Malformed`] request.
+    pub const MALFORMED: &'static str =
+        "the client must name itself and use one authentication method";
 }
 
 /// The client identity and credential a token request presents.
@@ -57,7 +68,7 @@ impl ClientAuthentication {
         client_secret: Option<&str>,
         client_assertion: Option<&str>,
         client_assertion_type: Option<&str>,
-    ) -> Result<Self, TokenError> {
+    ) -> Result<Self, ClientRefusal> {
         let basic = authorization.and_then(basic_credentials);
         let client_id = present(client_id);
         let client_secret = present(client_secret);
@@ -69,14 +80,14 @@ impl ClientAuthentication {
             + usize::from(client_secret.is_some())
             + usize::from(client_assertion.is_some());
         if methods > 1 {
-            return Err(TokenError::InvalidRequest);
+            return Err(ClientRefusal::Malformed);
         }
 
         if let Some(basic) = basic {
             let (id, secret) = basic?;
             // The body may repeat the client_id, never contradict it.
             if client_id.is_some_and(|body| body != id) {
-                return Err(TokenError::InvalidRequest);
+                return Err(ClientRefusal::Malformed);
             }
             return Ok(Self::Basic {
                 client_id: id,
@@ -84,12 +95,12 @@ impl ClientAuthentication {
             });
         }
 
-        let client_id = client_id.ok_or(TokenError::InvalidRequest)?.to_owned();
+        let client_id = client_id.ok_or(ClientRefusal::Malformed)?.to_owned();
         if let Some(assertion) = client_assertion {
             // RFC 7521 §4.2.1: an assertion that cannot authenticate the
             // client is `invalid_client`.
             if present(client_assertion_type) != Some(JWT_BEARER_ASSERTION_TYPE) {
-                return Err(TokenError::InvalidClient);
+                return Err(ClientRefusal::Refused);
             }
             return Ok(Self::Assertion {
                 client_id,
@@ -190,13 +201,13 @@ fn present(value: Option<&str>) -> Option<&str> {
 
 /// The `(client_id, secret)` of a `Basic` authorization value, `None` for
 /// another scheme, `Some(Err)` for a malformed one.
-fn basic_credentials(authorization: &str) -> Option<Result<(String, String), TokenError>> {
+fn basic_credentials(authorization: &str) -> Option<Result<(String, String), ClientRefusal>> {
     let (scheme, credentials) = authorization.split_once(' ')?;
     // RFC 9110 §11.1: the scheme name is case-insensitive.
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    Some(decode_basic(credentials.trim()).ok_or(TokenError::InvalidClient))
+    Some(decode_basic(credentials.trim()).ok_or(ClientRefusal::Refused))
 }
 
 fn decode_basic(credentials: &str) -> Option<(String, String)> {

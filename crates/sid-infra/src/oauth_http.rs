@@ -17,7 +17,7 @@ use sid_proto::google::api::HttpBody;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Response, Status};
 
-use sid_authn::client_auth::ClientAuthentication;
+use sid_authn::client_auth::{ClientAuthentication, ClientRefusal};
 use sid_authn::grant::GrantFailure;
 use sid_authn::oauth2::TokenError;
 
@@ -684,13 +684,23 @@ pub fn client_authentication(
         client_assertion,
         client_assertion_type,
     )
-    .map_err(|error| match error {
-        TokenError::InvalidRequest => token_refusal(
-            error,
-            "the client must name itself and use one authentication method",
-        ),
-        _ => client_refused(),
-    })
+    .map_err(client_refusal)
+}
+
+/// The answer to a client the request does not authenticate, as every
+/// issuer answers it: a malformed request `invalid_request`, a credential
+/// that authenticates nobody `invalid_client` (RFC 6749 §5.2), an
+/// unreachable replay record unavailable rather than success.
+pub fn client_refusal(refusal: ClientRefusal) -> Status {
+    match refusal {
+        ClientRefusal::Malformed => {
+            token_refusal(TokenError::InvalidRequest, ClientRefusal::MALFORMED)
+        }
+        ClientRefusal::Refused => client_refused(),
+        ClientRefusal::ReplayRecordUnavailable(e) => {
+            crate::grpc_error::refuse::dependency_unavailable("client assertion replay record", e)
+        }
+    }
 }
 
 /// The token endpoint's answer to an issued grant (RFC 6749 §5.1; RFC 8693

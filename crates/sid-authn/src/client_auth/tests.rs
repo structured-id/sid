@@ -10,7 +10,7 @@ fn parse(
     client_id: Option<&str>,
     secret: Option<&str>,
     assertion: Option<&str>,
-) -> Result<ClientAuthentication, TokenError> {
+) -> Result<ClientAuthentication, ClientRefusal> {
     ClientAuthentication::from_request(
         authorization,
         client_id,
@@ -70,7 +70,7 @@ fn test_malformed_basic_is_invalid_client() {
         assert!(
             matches!(
                 parse(Some(&value), None, None, None),
-                Err(TokenError::InvalidClient)
+                Err(ClientRefusal::Refused)
             ),
             "{value}"
         );
@@ -97,7 +97,7 @@ fn test_ambiguous_requests_are_invalid_request() {
     ] {
         assert!(matches!(
             parse(authorization, client_id, secret, assertion),
-            Err(TokenError::InvalidRequest)
+            Err(ClientRefusal::Malformed)
         ));
     }
     assert!(parse(Some(&b), Some("app"), None, None).is_ok());
@@ -109,11 +109,11 @@ fn test_ambiguous_requests_are_invalid_request() {
 fn test_missing_client_id_is_invalid_request() {
     assert!(matches!(
         parse(None, None, Some("s"), None),
-        Err(TokenError::InvalidRequest)
+        Err(ClientRefusal::Malformed)
     ));
     assert!(matches!(
         parse(None, Some(""), None, None),
-        Err(TokenError::InvalidRequest)
+        Err(ClientRefusal::Malformed)
     ));
     let auth = parse(None, Some("app"), Some(""), Some("")).unwrap();
     assert_eq!(auth.method(), TokenEndpointAuthMethod::None);
@@ -130,7 +130,7 @@ fn test_unsupported_assertion_type_is_invalid_client() {
         Some("jwt"),
         Some("urn:example:other"),
     );
-    assert!(matches!(result, Err(TokenError::InvalidClient)));
+    assert!(matches!(result, Err(ClientRefusal::Refused)));
 }
 
 mod verify {
@@ -355,6 +355,7 @@ mod verify {
 
 #[test]
 fn test_token_error_codes() {
+    use crate::oauth2::TokenError;
     assert_eq!(TokenError::InvalidClient.code(), "invalid_client");
     assert_eq!(TokenError::InvalidDpopProof.code(), "invalid_dpop_proof");
     assert_eq!(
