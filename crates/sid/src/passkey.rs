@@ -423,6 +423,12 @@ impl Passkeys {
             // Named before it is bound, so a repeated Finish of this context
             // finds its own passkey and no other.
             sign_in.registers(&pending, passkey.id).await?;
+            // The proof this registration rests on is a condition of the
+            // write itself: a factor revoked after the check above and before
+            // the write binds nothing.
+            let condition = sign_in
+                .registration_condition(login_policy, &pending)
+                .await?;
             self.store_passkey(
                 sign_in,
                 &passkey,
@@ -432,8 +438,15 @@ impl Passkeys {
                     profile: pending.profile_id,
                     fresh_until: None,
                 }),
+                condition,
             )
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // The proof no longer held at the write: refused as the
+                // checks before it refuse it.
+                PasskeyError::Store(SidError::Fenced(_)) => PasskeyError::from(SignInError::Fenced),
+                e => e,
+            })?;
             None
         };
         let signed_in = sign_in
@@ -505,18 +518,20 @@ impl Passkeys {
         fence: Option<ActorFence>,
     ) -> Result<uuid::Uuid, PasskeyError> {
         let passkey = self.verified_passkey(profile_id, credential, label).await?;
-        self.store_passkey(sign_in, &passkey, purpose, fence)
+        self.store_passkey(sign_in, &passkey, purpose, fence, None)
             .await?;
         Ok(passkey.id.0)
     }
 
-    /// Store the verified `passkey` under `purpose`, while `fence` holds.
+    /// Store the verified `passkey` under `purpose`, while `fence` holds and
+    /// the credential `condition` names still holds exactly as read.
     async fn store_passkey(
         &self,
         sign_in: &SignIn,
         passkey: &Credential,
         purpose: MutationPurpose,
         fence: Option<ActorFence>,
+        condition: Option<sid_core::models::CredentialSpend>,
     ) -> Result<(), PasskeyError> {
         let ctx = MutationContext::from(AuditEntry::user(
             passkey.profile_id.to_string(),
@@ -526,6 +541,10 @@ impl Passkeys {
         .for_purpose(purpose);
         let ctx = match fence {
             Some(fence) => ctx.fenced_by(fence),
+            None => ctx,
+        };
+        let ctx = match condition {
+            Some(condition) => ctx.spending(condition),
             None => ctx,
         };
         sign_in.storage().create_credential(passkey, ctx).await?;

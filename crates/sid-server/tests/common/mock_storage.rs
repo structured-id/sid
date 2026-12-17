@@ -114,6 +114,8 @@ pub struct MockStorageInner {
     /// The next contact settings edit finds its contact made primary by a
     /// move committed after the editor read it.
     primary_moved_before_contact_edit: bool,
+    /// See [`MockStorage::revoke_before_next_credential_create`].
+    revoked_before_credential_create: Option<CredentialId>,
     /// Listing a profile's credentials fails as a storage fault would.
     credential_reads_fail: bool,
     /// Reading an OAuth2 client fails as a storage fault would.
@@ -605,6 +607,13 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn move_primary_before_next_contact_edit(&self) {
         self.inner.lock().unwrap().primary_moved_before_contact_edit = true;
+    }
+
+    /// The next credential creation finds `credential` revoked, as a removal
+    /// committed after every check before the write and before the write.
+    #[allow(dead_code)]
+    pub fn revoke_before_next_credential_create(&self, credential: CredentialId) {
+        self.inner.lock().unwrap().revoked_before_credential_create = Some(credential);
     }
 
     /// From now on, listing a profile's credentials fails.
@@ -2746,6 +2755,11 @@ impl CredentialStore for MockStorage {
         ctx: MutationContext,
     ) -> SidResult<()> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some(revoked) = inner.revoked_before_credential_create.take()
+            && let Some(held) = inner.credentials.get_mut(&revoked.0)
+        {
+            held.status = sid_core::models::credential::CredentialStatus::Revoked;
+        }
         // Same invariants as the keys of the real backends: a create never
         // replaces, and one active OPAQUE credential per profile.
         let is_active_password =

@@ -1342,6 +1342,21 @@ impl SignIn {
         .await
     }
 
+    /// The credential state `pending`'s own passkey registration must still
+    /// find when the passkey is written (see
+    /// [`sid_authn::second_factor::pending::registration_condition`]).
+    pub async fn registration_condition(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<Option<sid_core::models::CredentialSpend>, SignInError> {
+        sid_authn::second_factor::pending::registration_condition(
+            &self.pending_host(login_policy),
+            pending,
+        )
+        .await
+    }
+
     /// Whether the factor `pending` kept is paid by a single-use code, so
     /// the passkey it lets register binds only with the code's spend.
     pub async fn registration_paid_by_code(

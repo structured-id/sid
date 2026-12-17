@@ -769,6 +769,25 @@ pub async fn first_factor_fence<H: PendingSignInHost>(
     Ok(host.proofs().fence(host.credentials(), pending).await?)
 }
 
+/// The credential state a passkey `pending`'s own registration binds must
+/// still find at its write, checked in that transaction: the further factor
+/// kept for the context, or, when none was kept, the credential its first
+/// factor proved. A factor revoked or replaced at the write binds nothing.
+/// `None` when the context proved no credential (an assignment, which its
+/// session's commit checks).
+pub async fn registration_condition<H: PendingSignInHost>(
+    host: &H,
+    pending: &Session<H::Owner>,
+) -> Result<Option<sid_core::models::CredentialSpend>, H::Error> {
+    if let (_, Some(kept)) = host.proofs().proved(pending).await? {
+        return Ok(Some(kept.spend));
+    }
+    Ok(match first_factor_fence(host, pending).await? {
+        Some(FirstFactorFence::Credential(fence)) => Some(FactorSpend::still_held(fence).spend),
+        Some(FirstFactorFence::Assignment(_)) | None => None,
+    })
+}
+
 /// `pending` as it stands now when it is still a live context of its
 /// account; otherwise the context `client` proves, which may only receive
 /// again the sign-in its completion committed.

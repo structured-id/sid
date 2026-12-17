@@ -385,6 +385,49 @@ async fn a_kept_factor_revoked_after_the_start_completes_nothing() {
     assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
 }
 
+/// The kept factor revoked at the very write of the passkey, after every
+/// check before it: the proof is a condition of the write, so no passkey is
+/// stored and no session given. Bug prevented: an active passkey stored on
+/// the strength of an authenticator removed just before the write.
+#[tokio::test]
+async fn a_kept_factor_revoked_at_the_write_binds_nothing() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
+
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let mut verify = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_current_totp(&seed),
+    });
+    verify.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {pending_token}").parse().unwrap(),
+    );
+    svc.auth
+        .verify_totp(verify)
+        .await
+        .expect("the code is verified");
+
+    let totp = svc
+        .storage
+        .get_credentials_by_profile(profile, Some(CredentialType::Totp))
+        .await
+        .unwrap()
+        .remove(0);
+    svc.mock_storage
+        .revoke_before_next_credential_create(totp.id);
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let refused = register_within(&mut client, &pending_token, &mut key)
+        .await
+        .expect_err("the factor was revoked at the write");
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    let sessions = svc.storage.list_sessions(&profile).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].awaits_second_factor());
+    assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
+}
+
 /// `message` arriving from `ip` on the device `user_agent` names.
 fn from_device<T>(ip: &str, user_agent: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);
