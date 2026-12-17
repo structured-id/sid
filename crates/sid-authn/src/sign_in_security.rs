@@ -21,6 +21,9 @@ use crate::geoip::GeoIpChain;
 use crate::ip_intelligence::IpIntelligenceAggregator;
 use crate::login_policy::{LoginDecision, LoginRequirements, Unmet};
 
+mod admitted;
+pub use admitted::{AdmittedKind, AdmittedSession};
+
 /// How far back a sign-in from the same address or device counts as seen.
 const SEEN_WINDOW: Duration = Duration::from_secs(90 * 24 * 3600);
 
@@ -60,14 +63,37 @@ pub enum AttemptAuthentication<'a> {
     /// evidence attests: the policy weighs that level, step-up and methods,
     /// never a local method it was not.
     Accepted(&'a SessionAuthentication),
+    /// By a configured upstream identity provider, which verified the user:
+    /// this authority verified no method itself, and the session records
+    /// that another provider signed the user in.
+    Upstream {
+        assurance: AuthLevel,
+        amr: &'a [String],
+    },
+    /// By proof of the account's mailbox (`method` names the ceremony): weak
+    /// possession over a second channel (`mca`, RFC 8176 §2), which admits
+    /// only the limited mailbox continuation, never a full session.
+    Mailbox { method: &'a str },
 }
+
+/// The methods a mailbox proof records: multiple-channel authentication.
+const MAILBOX_AMR: &str = "mca";
 
 impl AttemptAuthentication<'_> {
     /// The name the rules' log and security events give the method.
     fn method(&self) -> &str {
         match self {
-            Self::Local { method, .. } => method,
+            Self::Local { method, .. } | Self::Mailbox { method } => method,
+            Self::Upstream { .. } => "upstream",
             Self::Accepted(_) => "federated",
+        }
+    }
+
+    /// What a session this authentication admits may become.
+    fn admits(&self) -> AdmittedKind {
+        match self {
+            Self::Mailbox { .. } => AdmittedKind::Mailbox,
+            Self::Local { .. } | Self::Upstream { .. } | Self::Accepted(_) => AdmittedKind::Full,
         }
     }
 
@@ -76,8 +102,9 @@ impl AttemptAuthentication<'_> {
     /// authority or a trusted issuer. The level decides, never a method's name.
     fn answers_step_up(&self) -> bool {
         let level = match self {
-            Self::Local { assurance, .. } => *assurance,
+            Self::Local { assurance, .. } | Self::Upstream { assurance, .. } => *assurance,
             Self::Accepted(evidence) => evidence.assurance_level,
+            Self::Mailbox { .. } => AuthLevel::Basic,
         };
         answers_anomaly_step_up(level)
     }
@@ -201,9 +228,72 @@ pub async fn evaluate<H: SignInSecurityHost>(
     owner: &H::Owner,
     attempt: SignInAttempt<'_>,
     requirements: &LoginRequirements,
-) -> Result<Admission, H::Error> {
+) -> Result<(Admission, AdmittedSession<H::Owner>), H::Error> {
+    let admits = admitted(owner, &attempt, requirements);
     let (admission, judged) = judge(host, owner, attempt, requirements, Prior::Fresh).await;
-    judged.map(|()| admission)
+    judged.map(|()| (admission, admits))
+}
+
+/// What the rules decide about a verified sign-in that may owe a step-up.
+#[derive(Debug)]
+pub enum Evaluated<O> {
+    /// Admitted: this session commits.
+    Admitted(Admission, AdmittedSession<O>),
+    /// The requirements or an anomaly rule owe a step-up (`owed`): the
+    /// sign-in may wait for it as `pending`, its pending context, when one of
+    /// the account's factors answers it.
+    Owed {
+        owed: SignInRefusal,
+        pending: AdmittedSession<O>,
+    },
+}
+
+/// [`evaluate`], deciding the pending context of a sign-in that owes a
+/// step-up instead of refusing it: whether a factor completes that context
+/// is the caller's to establish. A mailbox proof owes nothing a factor
+/// completes: its step-up stays a refusal.
+pub async fn evaluate_or_await<H>(
+    host: &H,
+    owner: &H::Owner,
+    attempt: SignInAttempt<'_>,
+    requirements: &LoginRequirements,
+) -> Result<Evaluated<H::Owner>, SignInRefusal>
+where
+    H: SignInSecurityHost<Error = SignInRefusal>,
+{
+    let admits = admitted(owner, &attempt, requirements);
+    let (admission, judged) = judge(host, owner, attempt, requirements, Prior::Fresh).await;
+    match judged {
+        Ok(()) => Ok(Evaluated::Admitted(admission, admits)),
+        Err(owed @ (SignInRefusal::StepUp(_) | SignInRefusal::StepUpAfterAnomaly(_)))
+            if admits.kind() != AdmittedKind::Mailbox =>
+        {
+            let pending =
+                admits.awaiting_second_factor(matches!(owed, SignInRefusal::StepUpAfterAnomaly(_)));
+            Ok(Evaluated::Owed { owed, pending })
+        }
+        Err(refused) => Err(refused),
+    }
+}
+
+/// The session `attempt` admits for `owner` under `requirements` once the
+/// rules pass it: what its authentication may become, as it established it.
+fn admitted<O: Clone>(
+    owner: &O,
+    attempt: &SignInAttempt<'_>,
+    requirements: &LoginRequirements,
+) -> AdmittedSession<O> {
+    let mut decided = probe(
+        owner.clone(),
+        attempt.authentication,
+        jiff::Timestamp::now(),
+    );
+    decided.ip_address = attempt.client_ip;
+    AdmittedSession::decided(
+        &decided,
+        attempt.authentication.admits(),
+        requirements.fence,
+    )
 }
 
 /// Run the rules again for `owner`'s sign-in that `admitted` admitted, whose
@@ -216,17 +306,18 @@ pub async fn redecide<H: SignInSecurityHost>(
     owner: &H::Owner,
     attempt: SignInAttempt<'_>,
     requirements: &LoginRequirements,
-    admitted: Admission,
-) -> Result<Admission, H::Error> {
+    admission: Admission,
+) -> Result<(Admission, AdmittedSession<H::Owner>), H::Error> {
+    let admits = admitted(owner, &attempt, requirements);
     let (admission, judged) = judge(
         host,
         owner,
         attempt,
         requirements,
-        Prior::Redecided(admitted),
+        Prior::Redecided(admission),
     )
     .await;
-    judged.map(|()| admission)
+    judged.map(|()| (admission, admits))
 }
 
 /// Run the same rules as [`evaluate`] without recording anything: for a
@@ -264,6 +355,17 @@ fn probe<O>(
         AttemptAuthentication::Local { assurance, amr, .. } => {
             crate::login_policy::local_authentication(owner, assurance, amr, now)
         }
+        AttemptAuthentication::Upstream { assurance, amr } => {
+            let mut probe = crate::login_policy::local_authentication(owner, assurance, amr, now);
+            probe.external_sign_in = Some(sid_core::models::ExternalSignIn::Upstream);
+            probe
+        }
+        AttemptAuthentication::Mailbox { .. } => crate::login_policy::local_authentication(
+            owner,
+            AuthLevel::Basic,
+            &[MAILBOX_AMR.to_string()],
+            now,
+        ),
         // An accepted authentication keeps the time and elevation its issuer
         // stated.
         AttemptAuthentication::Accepted(accepted) => {
@@ -297,20 +399,19 @@ pub enum Judged {
 /// What the rules decide about a first-factor sign-in.
 #[cfg(feature = "keyed")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FirstFactor {
-    /// Admitted: the session commits under this policy fence.
-    Admitted(Option<sid_core::models::ActorFence>),
+pub enum FirstFactor<O> {
+    /// Admitted: this full session commits.
+    Admitted(AdmittedSession<O>),
     /// A second factor is owed, one of `factors` the account has enrolled or,
     /// with none ever enrolled, one of `enrollable` it enrolls first: the
-    /// sign-in gets its pending context, under this fence.
+    /// sign-in gets `pending`, its pending context. Its kind records whether
+    /// an anomaly rule's step-up owes the factor, which the context keeps so
+    /// no continuation (a passkey registration among them) completes it
+    /// before a confirmation answers it.
     AwaitsSecondFactor {
         factors: Vec<sid_proto::sid::v1::StepUpMethod>,
         enrollable: Vec<sid_proto::sid::v1::StepUpMethod>,
-        fence: Option<sid_core::models::ActorFence>,
-        /// Whether an anomaly rule's step-up owes the factor: the pending
-        /// context keeps this, so no continuation (a passkey registration
-        /// among them) completes it before a confirmation answers it.
-        requires_anomaly_step_up: bool,
+        pending: AdmittedSession<O>,
     },
 }
 
@@ -348,12 +449,14 @@ pub async fn first_factor<H>(
     requirements: &LoginRequirements,
     passkey_satisfies_mfa: bool,
     judged: Judged,
-) -> Result<(FirstFactor, Admission), FirstFactorRefusal>
+) -> Result<(FirstFactor<H::Owner>, Admission), FirstFactorRefusal>
 where
     H: SignInSecurityHost<Error = SignInRefusal>,
     H::Owner: Copy,
 {
     let authentication = attempt.authentication;
+    let client_ip = attempt.client_ip;
+    let admits = admitted(owner, &attempt, requirements);
     let prior = match judged {
         Judged::Fresh => Prior::Fresh,
         Judged::Again(admitted) => Prior::Redecided(admitted),
@@ -363,12 +466,18 @@ where
     // decided again after a policy change.
     let (admission, judgement) = judge(host, owner, attempt, requirements, prior).await;
     let owed = match judgement {
-        Ok(()) => return Ok((FirstFactor::Admitted(requirements.fence), admission)),
+        Ok(()) => return Ok((FirstFactor::Admitted(admits), admission)),
         Err(owed @ (SignInRefusal::StepUp(_) | SignInRefusal::StepUpAfterAnomaly(_))) => owed,
         Err(refused) => return Err(refused.into()),
     };
+    // A mailbox proof never completes into a full session: what it owes is
+    // refused, with no pending context a factor could complete.
+    if admits.kind() == AdmittedKind::Mailbox {
+        return Err(owed.into());
+    }
     let now = jiff::Timestamp::now();
-    let first = probe(*owner, authentication, now);
+    let mut first = probe(*owner, authentication, now);
+    first.ip_address = client_ip;
     // An anomaly asks a second factor whatever the requirements: that factor
     // comes first, and an owed passkey registration after it.
     let factor_first;
@@ -403,12 +512,18 @@ where
     if factors.is_empty() && enrollable.is_empty() {
         return Err(owed.into());
     }
+    let pending = AdmittedSession::decided(
+        &first,
+        AdmittedKind::AwaitingSecondFactor {
+            requires_anomaly_step_up: matches!(owed, SignInRefusal::StepUpAfterAnomaly(_)),
+        },
+        requirements.fence,
+    );
     Ok((
         FirstFactor::AwaitsSecondFactor {
             factors,
             enrollable,
-            fence: requirements.fence,
-            requires_anomaly_step_up: matches!(owed, SignInRefusal::StepUpAfterAnomaly(_)),
+            pending,
         },
         admission,
     ))

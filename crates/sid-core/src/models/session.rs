@@ -459,10 +459,10 @@ impl<O> Session<O> {
     }
 }
 
-impl Session {
+impl<O> Session<O> {
     /// Create a provisional session (from OTP/passwordless).
     /// TTL: 15 minutes, restricted scopes, passkey prompt enabled.
-    pub fn new_provisional(profile_id: ProfileId, ip_address: Option<IpAddr>) -> Self {
+    pub fn new_provisional(profile_id: O, ip_address: Option<IpAddr>) -> Self {
         let now = Timestamp::now();
         Self {
             id: SessionId::generate(),

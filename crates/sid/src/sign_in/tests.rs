@@ -88,6 +88,32 @@ async fn requirements() -> LoginRequirements {
         .unwrap()
 }
 
+/// The full session the sign-in rules admit for `profile`'s password
+/// sign-in from `client_ip`: the only way a session is delivered.
+async fn admitted(
+    sign_in: &SignIn,
+    profile: &Profile,
+    client_ip: Option<IpAddr>,
+) -> AdmittedSession<ProfileId> {
+    let amr = LoginMethod::Password.amr();
+    sign_in
+        .evaluate(
+            profile.id,
+            client_ip,
+            (
+                AttemptAuthentication::Local {
+                    method: "opaque",
+                    assurance: AuthLevel::Basic,
+                    amr: &amr,
+                },
+                AttemptContext::default(),
+            ),
+            &requirements().await,
+        )
+        .await
+        .unwrap()
+}
+
 async fn stored_profile(storage: &dyn StorageBackend) -> Profile {
     let profile = Profile::new(Some("alice"));
     storage
@@ -141,17 +167,9 @@ async fn native_sign_in_stores_session_and_issues_token() {
     let storage = storage().await;
     let sign_in = sign_in(storage.clone());
     let profile = stored_profile(storage.as_ref()).await;
-    let session = sign_in.new_session(profile.id, None);
+    let session = admitted(&sign_in, &profile, None).await;
     let signed_in = sign_in
-        .sign_in(
-            &profile,
-            session,
-            CeremonyClient::Native,
-            None,
-            None,
-            None,
-            None,
-        )
+        .sign_in(&profile, session, CeremonyClient::Native, None, None, None)
         .await
         .unwrap();
     let stored = storage
@@ -174,17 +192,9 @@ async fn browser_sign_in_delivers_cookie() {
     let storage = storage().await;
     let sign_in = sign_in(storage.clone());
     let profile = stored_profile(storage.as_ref()).await;
-    let session = sign_in.new_session(profile.id, None);
+    let session = admitted(&sign_in, &profile, None).await;
     let signed_in = sign_in
-        .sign_in(
-            &profile,
-            session,
-            CeremonyClient::Browser,
-            None,
-            None,
-            None,
-            None,
-        )
+        .sign_in(&profile, session, CeremonyClient::Browser, None, None, None)
         .await
         .unwrap();
     assert!(!matches!(signed_in.delivery, Delivery::Bearer { .. }));
@@ -211,17 +221,9 @@ async fn the_session_creation_audit_names_the_client_address() {
     let sign_in = sign_in(storage.clone());
     let profile = stored_profile(storage.as_ref()).await;
     let address: IpAddr = "198.51.100.23".parse().unwrap();
-    let session = sign_in.new_session(profile.id, Some(address));
+    let session = admitted(&sign_in, &profile, Some(address)).await;
     let signed_in = sign_in
-        .sign_in(
-            &profile,
-            session,
-            CeremonyClient::Browser,
-            None,
-            None,
-            None,
-            None,
-        )
+        .sign_in(&profile, session, CeremonyClient::Browser, None, None, None)
         .await
         .unwrap();
 
@@ -249,9 +251,8 @@ async fn a_browser_only_host_signs_browsers_in_without_a_token_signer() {
     let signed_in = sign_in
         .sign_in(
             &profile,
-            sign_in.new_session(profile.id, None),
+            admitted(&sign_in, &profile, None).await,
             CeremonyClient::Browser,
-            None,
             None,
             None,
             None,
@@ -299,21 +300,22 @@ async fn a_browser_only_host_refuses_native_clients_and_commits_nothing() {
         Err(SignInError::BearerNotServed)
     ));
     let profile = stored_profile(storage.as_ref()).await;
-    let session = sign_in.new_session(profile.id, None);
-    let id = session.id;
+    let session = admitted(&sign_in, &profile, None).await;
     let refused = sign_in
-        .sign_in(
-            &profile,
-            session,
-            CeremonyClient::Native,
-            None,
-            None,
-            None,
-            None,
-        )
+        .sign_in(&profile, session, CeremonyClient::Native, None, None, None)
         .await;
     assert!(matches!(refused, Err(SignInError::BearerNotServed)));
-    assert!(storage.get_session(id).await.unwrap().is_none());
+    assert!(
+        storage
+            .list_active_sessions(
+                &sid_core::models::SessionFilter::default(),
+                Timestamp::now()
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing committed"
+    );
     assert!(matches!(
         sign_in
             .native_access(&profile, &sign_in.new_session(profile.id, None), None)
@@ -353,9 +355,10 @@ async fn sign_in_with_changed_credential_is_fenced() {
     let storage = storage().await;
     let sign_in = sign_in(storage.clone());
     let profile = stored_profile(storage.as_ref()).await;
+    // The password the sign-in proved: its record changes before the commit.
     let credential = Credential::new(
         profile.id,
-        CredentialType::Totp,
+        CredentialType::Opaque,
         CredentialData::new(b"first".to_vec()),
         None,
     );
@@ -378,8 +381,7 @@ async fn sign_in_with_changed_credential_is_fenced() {
             .await
             .unwrap()
     );
-    let session = sign_in.new_session(profile.id, None);
-    let id = session.id;
+    let session = admitted(&sign_in, &profile, None).await;
     let refused = sign_in
         .sign_in(
             &profile,
@@ -388,11 +390,20 @@ async fn sign_in_with_changed_credential_is_fenced() {
             None,
             Some(SignInProof::Credential(&fence)),
             None,
-            None,
         )
         .await;
     assert!(matches!(refused, Err(SignInError::Fenced)));
-    assert!(storage.get_session(id).await.unwrap().is_none());
+    assert!(
+        storage
+            .list_active_sessions(
+                &sid_core::models::SessionFilter::default(),
+                Timestamp::now()
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "the fenced sign-in committed no session"
+    );
 }
 
 /// A first factor the CE default requirements accept is admitted under
@@ -403,18 +414,23 @@ async fn first_factor_admitted_under_default_requirements() {
     let sign_in = sign_in(storage.clone());
     let profile = stored_profile(storage.as_ref()).await;
     let requirements = requirements().await;
-    let amr = vec!["pwd".to_string()];
     let decision = sign_in
         .first_factor(
             profile.id,
             None,
-            ("opaque", AuthLevel::Basic, &amr),
+            (LoginMethod::Password, AuthLevel::Basic),
             AttemptContext::default(),
             &requirements,
         )
         .await
         .unwrap();
-    assert!(matches!(decision, FirstFactor::Admitted(fence) if fence == requirements.fence));
+    assert!(matches!(
+        decision,
+        FirstFactor::Admitted(admitted)
+            if admitted.fence() == requirements.fence
+                && admitted.kind() == AdmittedKind::Full
+                && *admitted.owner() == profile.id
+    ));
 }
 
 /// An active credential of `credential_type` for `profile`.
@@ -440,17 +456,16 @@ async fn password_first_factor(
     sign_in: &SignIn,
     profile: ProfileId,
     policy: &SecurityPolicy,
-) -> FirstFactor {
+) -> FirstFactor<ProfileId> {
     let requirements = FixedLoginPolicy::of(policy)
         .requirements(None)
         .await
         .unwrap();
-    let amr = vec!["pwd".to_string()];
     sign_in
         .first_factor(
             profile,
             None,
-            ("opaque", AuthLevel::Basic, &amr),
+            (LoginMethod::Password, AuthLevel::Basic),
             AttemptContext::default(),
             &requirements,
         )
@@ -579,7 +594,7 @@ async fn a_sufficient_passkey_needs_no_further_factor() {
         .first_factor(
             profile.id,
             None,
-            ("webauthn", method.auth_level(true), &method.amr()),
+            (method, method.auth_level(true)),
             AttemptContext::default(),
             &requirements,
         )
@@ -686,21 +701,17 @@ async fn pending_context_keeps_first_factor_proof() {
         id: credential.id,
         data: CredentialData::new(b"first".to_vec()),
     };
+    // The decision the rules make for a password sign-in that owes the TOTP
+    // the account enabled.
+    let decision = password_first_factor(&sign_in, profile.id, &SecurityPolicy::ce_default()).await;
+    assert!(matches!(decision, FirstFactor::AwaitsSecondFactor { .. }));
     let signed = sign_in
         .complete_first_factor(
             &profile,
-            (LoginMethod::Password, AuthLevel::Basic),
-            None,
-            None,
             CeremonyClient::Native,
             None,
             Some(&fence),
-            FirstFactor::AwaitsSecondFactor {
-                factors: vec![StepUpMethod::Totp],
-                enrollable: Vec::new(),
-                fence: None,
-                requires_anomaly_step_up: false,
-            },
+            decision,
         )
         .await
         .unwrap();

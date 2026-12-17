@@ -5,7 +5,7 @@ use sid_authn::device_key_proof::DEVICE_KEY_PROOF_TYPE;
 use sid_core::models::{OperationKey, Session};
 
 use super::*;
-use crate::test_support::{keys, storage, stored_profile};
+use crate::test_support::{keys, password_sign_in, storage, stored_profile};
 
 const ISSUER: &str = "https://sid.example.com";
 
@@ -321,22 +321,14 @@ async fn a_retried_finish_answers_its_recorded_outcome() {
 /// from the browser `agent`, through the sign-in engine.
 async fn native_sign_in(f: &Fixture, sign_in: &crate::sign_in::SignIn, key: &Key) -> Session {
     let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
-    let signed = sign_in
-        .sign_in_by(
-            &profile,
-            (
-                crate::sign_in::LoginMethod::Password,
-                sid_core::models::session::AuthLevel::Basic,
-            ),
-            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
-            None,
-            sid_authn::sign_in_delivery::CeremonyClient::Native,
-            Some(&key.thumbprint()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let signed = password_sign_in(
+        sign_in,
+        &profile,
+        Some("Agent/1.0"),
+        sid_authn::sign_in_delivery::CeremonyClient::Native,
+        Some(&key.thumbprint()),
+    )
+    .await;
     f.storage
         .get_session(signed.session_id)
         .await
@@ -361,61 +353,37 @@ async fn a_sign_in_committed_after_its_keys_enrollment_is_the_devices() {
     let thumbprint = key.thumbprint();
     let stranger = stored_profile(f.storage.as_ref(), "mallory").await;
     let stranger = f.storage.get_profile(stranger).await.unwrap().unwrap();
-    let strangers = sign_in
-        .sign_in_by(
-            &stranger,
-            (
-                crate::sign_in::LoginMethod::Password,
-                sid_core::models::session::AuthLevel::Basic,
-            ),
-            None,
-            None,
-            sid_authn::sign_in_delivery::CeremonyClient::Native,
-            Some(&thumbprint),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let strangers = password_sign_in(
+        &sign_in,
+        &stranger,
+        None,
+        sid_authn::sign_in_delivery::CeremonyClient::Native,
+        Some(&thumbprint),
+    )
+    .await;
     let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
-    let browser = sign_in
-        .sign_in_by(
-            &profile,
-            (
-                crate::sign_in::LoginMethod::Password,
-                sid_core::models::session::AuthLevel::Basic,
-            ),
-            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
-            None,
-            sid_authn::sign_in_delivery::CeremonyClient::Browser,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let browser = password_sign_in(
+        &sign_in,
+        &profile,
+        Some("Agent/1.0"),
+        sid_authn::sign_in_delivery::CeremonyClient::Browser,
+        None,
+    )
+    .await;
 
     let paused = crate::session_commit_barrier::pause_next().await;
     let held = tokio::spawn({
         let sign_in = sign_in.clone();
         let thumbprint = thumbprint.clone();
         async move {
-            sign_in
-                .sign_in_by(
-                    &profile,
-                    (
-                        crate::sign_in::LoginMethod::Password,
-                        sid_core::models::session::AuthLevel::Basic,
-                    ),
-                    None,
-                    None,
-                    sid_authn::sign_in_delivery::CeremonyClient::Native,
-                    Some(&thumbprint),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap()
+            password_sign_in(
+                &sign_in,
+                &profile,
+                None,
+                sid_authn::sign_in_delivery::CeremonyClient::Native,
+                Some(&thumbprint),
+            )
+            .await
         }
     });
     paused.reached.await.unwrap();
@@ -533,22 +501,14 @@ async fn removing_an_enrolled_device_ends_the_sessions_its_key_signed_in() {
         .await
         .unwrap();
     let profile = f.storage.get_profile(f.profile).await.unwrap().unwrap();
-    let browser = sign_in
-        .sign_in_by(
-            &profile,
-            (
-                crate::sign_in::LoginMethod::Password,
-                sid_core::models::session::AuthLevel::Basic,
-            ),
-            Some(sid_authn::sign_in_security::device_id("Agent/1.0")),
-            None,
-            sid_authn::sign_in_delivery::CeremonyClient::Browser,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let browser = password_sign_in(
+        &sign_in,
+        &profile,
+        Some("Agent/1.0"),
+        sid_authn::sign_in_delivery::CeremonyClient::Browser,
+        None,
+    )
+    .await;
 
     let cache = Arc::new(sid_authn::revocation_cache::RevocationCache::new(
         std::time::Duration::from_secs(900),
@@ -942,18 +902,14 @@ async fn a_signed_in_caller_enrolls_through_the_engine() {
     let sign_in = crate::test_support::sign_in(storage.clone());
     let profile_id = stored_profile(storage.as_ref(), "bob").await;
     let profile = storage.get_profile(profile_id).await.unwrap().unwrap();
-    let signed_in = sign_in
-        .sign_in(
-            &profile,
-            sign_in.new_session(profile_id, None),
-            sid_authn::sign_in_delivery::CeremonyClient::Native,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let signed_in = password_sign_in(
+        &sign_in,
+        &profile,
+        None,
+        sid_authn::sign_in_delivery::CeremonyClient::Native,
+        None,
+    )
+    .await;
     let sid_authn::sign_in_delivery::Delivery::Bearer { token, .. } = signed_in.delivery else {
         panic!("a native sign-in delivers a bearer token");
     };

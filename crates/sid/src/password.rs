@@ -976,7 +976,7 @@ impl<'a> PasswordResets<'a> {
         let method = LoginMethod::Password;
         let assurance = method.auth_level(requirements.passkey_satisfies_mfa);
         let amr = method.amr();
-        match self
+        let admitted = match self
             .sign_in()
             .evaluate(
                 profile_id,
@@ -996,7 +996,7 @@ impl<'a> PasswordResets<'a> {
             )
             .await
         {
-            Ok(_) => {}
+            Ok(admitted) => admitted,
             Err(refused @ crate::sign_in::SignInError::Rules(_)) => {
                 info!(
                     "Password reset completed for profile {}; sign-in not admitted: {}",
@@ -1005,28 +1005,26 @@ impl<'a> PasswordResets<'a> {
                 return Ok(None);
             }
             Err(failed) => return Err(failed.into()),
-        }
-        let policy = requirements.fence;
+        };
         let profile = storage
             .get_profile(profile_id)
             .await?
             // Deleted meanwhile: the password is replaced, no one signs in.
             .ok_or(PasswordError::AuthenticationFailed)?;
+        // Another reset committed meanwhile signs this one in no more.
+        let new_password = CredentialFence {
+            id: new_password.id,
+            data: new_password.data.clone(),
+        };
         let signed_in = self
             .sign_in()
-            .sign_in_by(
+            .sign_in(
                 &profile,
-                (method, assurance),
-                user_agent.map(sid_authn::sign_in_security::device_id),
-                client_ip,
+                admitted,
                 client,
                 None,
-                // Another reset committed meanwhile signs this one in no more.
-                Some(&CredentialFence {
-                    id: new_password.id,
-                    data: new_password.data.clone(),
-                }),
-                policy,
+                Some(sid_core::models::SignInProof::Credential(&new_password)),
+                None,
             )
             .await?;
         info!("Password reset completed for profile {}", profile_id);

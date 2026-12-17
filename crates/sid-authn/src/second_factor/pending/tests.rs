@@ -110,35 +110,27 @@ impl PendingSignInHost for Host {
     async fn can_sign_in(&self, owner: ProfileId) -> Result<bool, HostError> {
         Ok(!self.gone.lock().unwrap().contains(&owner))
     }
-    fn new_session(
-        &self,
-        owner: ProfileId,
-        ip_address: Option<std::net::IpAddr>,
-    ) -> Session<ProfileId> {
-        Session::new(
-            owner,
-            ip_address,
-            Timestamp::now() + jiff::SignedDuration::from_hours(1),
-        )
-    }
     async fn commit(
         &self,
         completion: Completion<'_, ProfileId>,
     ) -> Result<SignedIn, CommitError<HostError>> {
-        let mut session = completion.session;
+        let (mut session, policy) = completion.admitted.into_session(|owner, ip_address| {
+            Session::new(
+                owner,
+                ip_address,
+                Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            )
+        });
         let credential = BrowserCredential::bind(&mut session);
         if let Some(csrf) = completion.pending.browser_csrf {
             session.browser_csrf = Some(csrf);
         }
         let mut ctx: MutationContext = AuditEntry::system("test", "complete").into();
         if let Some(retained) = completion.retained {
+            // Redelivered no longer than the session it delivers.
+            let deadline = retained.deadline.min(session.expires_at);
             let sealed = credential
-                .retain(
-                    self.keys.as_ref(),
-                    &retained.context,
-                    &session,
-                    retained.deadline,
-                )
+                .retain(self.keys.as_ref(), &retained.context, &session, deadline)
                 .await
                 .unwrap();
             ctx = ctx.with_operation(
@@ -149,13 +141,13 @@ impl PendingSignInHost for Host {
                     &retained.inputs,
                     sealed,
                 )
-                .retained_until(retained.deadline),
+                .retained_until(deadline),
             );
         }
         if let Some(spend) = completion.spend {
             ctx = spend.into_context(ctx);
         }
-        if let Some(fence) = completion.policy {
+        if let Some(fence) = policy {
             ctx = ctx.fenced_by(fence);
         }
         let write = {

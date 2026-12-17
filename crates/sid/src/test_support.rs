@@ -176,6 +176,44 @@ pub(crate) async fn operation(
     )
 }
 
+/// A password sign-in of `profile` from the browser `agent`, admitted by the
+/// sign-in rules under the CE default policy and delivered to `client` with
+/// `native_key`: a session only the rules' decision makes.
+pub(crate) async fn password_sign_in(
+    sign_in: &SignIn,
+    profile: &Profile,
+    agent: Option<&str>,
+    client: sid_authn::sign_in_delivery::CeremonyClient,
+    native_key: Option<&str>,
+) -> sid_authn::sign_in_delivery::SignedIn {
+    use sid_authn::login_policy::LoginPolicySource as _;
+    let requirements = fixed_policy().requirements(None).await.unwrap();
+    let amr = crate::sign_in::LoginMethod::Password.amr();
+    let admitted = sign_in
+        .evaluate(
+            profile.id,
+            None,
+            (
+                sid_authn::sign_in_security::AttemptAuthentication::Local {
+                    method: "opaque",
+                    assurance: sid_core::models::session::AuthLevel::Basic,
+                    amr: &amr,
+                },
+                crate::sign_in::AttemptContext {
+                    captcha_pass: None,
+                    user_agent: agent,
+                },
+            ),
+            &requirements,
+        )
+        .await
+        .unwrap();
+    sign_in
+        .sign_in(profile, admitted, client, native_key, None, None)
+        .await
+        .unwrap()
+}
+
 pub(crate) fn fixed_policy() -> sid_authn::login_policy::FixedLoginPolicy {
     sid_authn::login_policy::FixedLoginPolicy::of(
         &sid_core::models::security_policy::SecurityPolicy::ce_default(),

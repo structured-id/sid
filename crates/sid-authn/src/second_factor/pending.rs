@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
-    ActorFence, BrowserSecretHash, Credential, CredentialFence, OperationKey,
-    PrincipalAssignmentFence, RevocationReason, Session, SessionEnd, SessionId, SignInProof,
+    BrowserSecretHash, Credential, CredentialFence, OperationKey, PrincipalAssignmentFence,
+    RevocationReason, Session, SessionEnd, SessionId, SignInProof,
 };
 use sid_keys::KeyManager;
 use sid_plugin::{CredentialStore, GrantStore, OperationResultStore};
@@ -535,24 +535,24 @@ pub struct RetainedCompletion {
     pub completion_key: OperationKey,
     /// The sealing context: this completion at this issuer.
     pub context: String,
-    /// The end of the completion's redelivery.
+    /// The latest end of the completion's redelivery: the pending context's
+    /// end. The host's commit ends it no later than the session it stores.
     pub deadline: Timestamp,
     /// What a retry must present again.
     pub inputs: Vec<u8>,
 }
 
-/// What the host commits: `session` completing `pending`, which ends with
-/// `end` in the same commit, spending `spend` and storing the passkey
-/// `binds` registered, while `proved_by` and `policy` still hold, with
-/// `retained`'s completion when given.
+/// What the host commits: the full session `admitted` completing `pending`,
+/// which ends with `end` in the same commit, spending `spend` and storing
+/// the passkey `binds` registered, while `proved_by` and the policy it is
+/// held to still hold, with `retained`'s completion when given.
 pub struct Completion<'a, O> {
     pub pending: &'a Session<O>,
     pub end: SessionEnd,
-    pub session: Session<O>,
+    pub admitted: crate::sign_in_security::AdmittedSession<O>,
     pub client: CeremonyClient,
     pub native_key: Option<&'a str>,
     pub proved_by: Option<FirstFactorFence>,
-    pub policy: Option<ActorFence>,
     pub spend: Option<FactorSpend>,
     pub binds: Option<Credential<O>>,
     pub retained: Option<RetainedCompletion>,
@@ -602,14 +602,6 @@ pub trait PendingSignInHost: Send + Sync {
 
     /// Whether `owner` may still sign in.
     async fn can_sign_in(&self, owner: Self::Owner) -> Result<bool, Self::Error>;
-
-    /// A full session of `owner` from `ip_address`, of this authority's
-    /// lifetime and scopes; its authentication is the caller's to set.
-    fn new_session(
-        &self,
-        owner: Self::Owner,
-        ip_address: Option<std::net::IpAddr>,
-    ) -> Session<Self::Owner>;
 
     /// Commit `completion` and deliver its session's credential to its
     /// client, as every sign-in of this authority is committed and
@@ -1121,25 +1113,22 @@ async fn commit_completion<H: PendingSignInHost>(
     let owner = pending.profile_id;
     let proved_by = first_factor_fence(host, pending).await?;
 
-    let mut session = host.new_session(owner, pending.ip_address);
-    session.user_agent_fingerprint = pending.user_agent_fingerprint;
-    // The device whose enrolled key began the sign-in stays its device.
-    session.device = pending.device;
-    session.user_agent = pending.user_agent.clone();
-    session.assurance_level = completed_by.assurance_level;
-    session.elevation = completed_by.elevation;
-    session.amr = completed_by.amr;
-    // The authentication began with the first factor, and so did who
-    // signed the user in.
-    session.authenticated_at = pending.authenticated_at;
-    session.external_sign_in = pending.external_sign_in;
+    // The full session this completion admits has the authentication the
+    // factor completed: `completed_by` is the pending context with it, so
+    // the first factor's time, device and external sign-in stay. The session
+    // itself is made once, by the host's commit, with its own lifetime.
+    let admitted = crate::sign_in_security::AdmittedSession::decided(
+        &completed_by,
+        crate::sign_in_security::AdmittedKind::Full,
+        requirements.fence,
+    );
     let retained = match completed {
         Some(completed) => Some(RetainedCompletion {
             namespace: SECOND_FACTOR_NAMESPACE,
             method: SECOND_FACTOR_METHOD,
             completion_key: completed.key(host.issuer())?,
             context: sealing_context(host.issuer(), completed)?,
-            deadline: pending.expires_at.min(session.expires_at),
+            deadline: pending.expires_at,
             inputs: completed.inputs(),
         }),
         None => None,
@@ -1151,11 +1140,10 @@ async fn commit_completion<H: PendingSignInHost>(
         .commit(Completion {
             pending,
             end: SessionEnd::new(RevocationReason::SignInCompleted, owner.to_string()),
-            session,
+            admitted,
             client,
             native_key,
             proved_by,
-            policy: requirements.fence,
             spend,
             binds,
             retained,
