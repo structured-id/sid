@@ -110,6 +110,8 @@ fn start_on(
         .env("SID_REDIS_URL", "redis://localhost:63799")
         .env("SID_IPINTEL_PROVIDERS", "none")
         .env("SID_ISSUER", "https://sid.example.com")
+        .env("SID_RP_ID", "sid.example.com")
+        .env("SID_RP_ORIGIN", "https://sid.example.com")
         .env("SID_GRPC_BIND", format!("127.0.0.1:{port}"))
         .envs(env.iter().copied());
     Server(cmd.spawn().expect("start the server"))

@@ -620,6 +620,20 @@ fn test_origin_must_be_on_the_rp() {
     assert!(new("https://notsid.example.com.evil").is_err());
 }
 
+/// A local installation reached at `http://localhost` is a relying party for
+/// `localhost`, the value the published Compose files name.
+#[test]
+fn test_localhost_is_a_relying_party() {
+    let server = WebAuthnServer::new(
+        "localhost",
+        &Url::parse("http://localhost:8090").unwrap(),
+        Arc::new(InProcessCeremonyState::new()),
+        key_manager(),
+    )
+    .expect("localhost serves passkeys locally");
+    assert_eq!(server.rp_id(), "localhost");
+}
+
 /// A passkey records its key and proof of possession; `mfa` only when the
 /// authenticator verified the user, and never a biometric/PIN method, which
 /// WebAuthn does not reveal (RFC 8176 §2 lists methods actually used).

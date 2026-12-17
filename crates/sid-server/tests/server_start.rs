@@ -53,6 +53,8 @@ fn the_server_starts_from_its_settings_serves_and_stops() {
         ),
         ("SID_DATA_DIR", data.path().to_str().unwrap().to_owned()),
         ("SID_ISSUER", ISSUER.to_owned()),
+        ("SID_RP_ID", "sid.example.com".to_owned()),
+        ("SID_RP_ORIGIN", ISSUER.to_owned()),
         ("SID_BIND", http.to_string()),
         ("SID_NATS_URL", "in-process".to_owned()),
         // The Cluster KEK the installation DEK is wrapped under.

@@ -115,6 +115,8 @@ fn every_protected_method_refuses_what_its_rule_does_not_admit() {
         ),
         ("SID_DATA_DIR", data.path().to_str().unwrap().to_owned()),
         ("SID_ISSUER", "https://sid.example.com".to_owned()),
+        ("SID_RP_ID", "sid.example.com".to_owned()),
+        ("SID_RP_ORIGIN", "https://sid.example.com".to_owned()),
         ("SID_BIND", http.to_string()),
         ("SID_NATS_URL", "in-process".to_owned()),
         // The Cluster KEK the installation DEK is wrapped under.

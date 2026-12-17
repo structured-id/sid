@@ -10,6 +10,9 @@ services:
     image: ghcr.io/structured-id/sid:embedded
     environment:
       SID_ISSUER: http://localhost:8080
+      # The sign-in pages' origin and domain: the passkey relying party.
+      SID_RP_ORIGIN: http://localhost:8080
+      SID_RP_ID: localhost
     volumes:
       - sid-data:/var/lib/sid
     ports:

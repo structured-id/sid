@@ -220,27 +220,29 @@ pub struct CeComponents {
 }
 
 /// The WebAuthn relying party: the ID (`SID_RP_ID`) and origin
-/// (`SID_RP_ORIGIN`) given, each defaulting to the `issuer`'s host and
-/// origin. An issuer with no host, or a given origin that is not a URL, is a
-/// configuration error.
+/// (`SID_RP_ORIGIN`) the deployment names. Both are required and nothing is
+/// derived for a missing one: the issuer and the login origin are separate
+/// settings. The origin must be exactly an origin, not a URL trimmed to one.
+/// Whether the origin's host is on the RP ID is checked by the relying party
+/// itself (WebAuthn Level 3 §5.1.4.1).
 pub fn webauthn_relying_party(
-    issuer: &Url,
     rp_id: Option<String>,
     rp_origin: Option<String>,
 ) -> anyhow::Result<(String, Url)> {
-    let rp_id = match rp_id {
-        Some(id) => id,
-        None => issuer
-            .host_str()
-            .context("SID_ISSUER has no host to serve as the WebAuthn relying party")?
-            .to_owned(),
-    };
-    let origin = match rp_origin {
-        Some(origin) => Url::parse(&origin).context("SID_RP_ORIGIN is not a URL")?,
-        None => Url::parse(&issuer.origin().ascii_serialization())
-            .context("SID_ISSUER has no origin to serve as the WebAuthn relying party")?,
-    };
-    Ok((rp_id, origin))
+    let rp_id = rp_id.context("SID_RP_ID is required: the WebAuthn relying party ID")?;
+    let origin =
+        rp_origin.context("SID_RP_ORIGIN is required: the WebAuthn relying party origin")?;
+    let url = Url::parse(&origin).context("SID_RP_ORIGIN is not a URL")?;
+    // An opaque origin (a scheme without a host) or a path, query or fragment
+    // makes the setting something other than the one origin responses carry.
+    let exact = url.origin().is_tuple()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !exact {
+        anyhow::bail!("SID_RP_ORIGIN must be an origin (scheme, host and optional port)");
+    }
+    Ok((rp_id, url))
 }
 
 /// Whether magic links are enabled, from the `SID_MAGIC_LINKS_ENABLED` value.
@@ -1033,14 +1035,10 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     } = installation;
 
     // ── WebAuthn ──
-    // The relying party is the host users reach the installation at: by
-    // default the issuer's host and origin, set apart only where sign-in is
-    // presented on another host than the issuer.
-    let (rp_id, rp_origin_url) = webauthn_relying_party(
-        &issuer_base,
-        setting("SID_RP_ID")?,
-        setting("SID_RP_ORIGIN")?,
-    )?;
+    // The relying party is the login origin the deployment names, never
+    // derived from the issuer.
+    let (rp_id, rp_origin_url) =
+        webauthn_relying_party(setting("SID_RP_ID")?, setting("SID_RP_ORIGIN")?)?;
     let webauthn = Arc::new(WebAuthnServer::new(
         &rp_id,
         &rp_origin_url,
