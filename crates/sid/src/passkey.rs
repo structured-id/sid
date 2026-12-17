@@ -322,6 +322,9 @@ impl Passkeys {
         pending: &Session,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
         if !sign_in.may_register_passkey(login_policy, pending).await? {
+            // A proof that no longer holds (a kept factor revoked) is refused
+            // as such, not as a registration the sign-in does not owe.
+            sign_in.proofs_hold(pending).await?;
             return Err(PasskeyError::RegistrationNotOwed);
         }
         // A password replaced since the first factor, or a factor kept for
@@ -367,6 +370,10 @@ impl Passkeys {
                 .registered_own_passkey(login_policy, &pending)
                 .await?
             {
+                // A proof that no longer holds is refused as such. A sign-in
+                // whose own registration committed is delivered again above,
+                // although the code that paid for it is spent.
+                sign_in.proofs_hold(&pending).await?;
                 return Err(PasskeyError::RegistrationNotOwed);
             }
             let signed_in = sign_in

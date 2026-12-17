@@ -329,6 +329,62 @@ async fn a_kept_factor_revoked_before_the_registration_completes_nothing() {
     assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
 }
 
+/// The kept factor revoked between the registration's Start and its Finish:
+/// the Finish is refused as unauthenticated, as the Start would be, binds no
+/// passkey and gives no session. Bug prevented: a revoked factor answered as
+/// "no registration owed", hiding that the sign-in's proof no longer holds.
+#[tokio::test]
+async fn a_kept_factor_revoked_after_the_start_completes_nothing() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(requiring(&["otp"], true), Some(&seed)).await;
+    let mut client = guarded(&svc).await;
+
+    let first = sign_in(&svc).await.expect("pending context");
+    let pending_token = bearer(&first);
+    let mut verify = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_current_totp(&seed),
+    });
+    verify.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {pending_token}").parse().unwrap(),
+    );
+    svc.auth
+        .verify_totp(verify)
+        .await
+        .expect("the code is verified");
+
+    let start = client
+        .web_authn_registration_start(pending_step(&pending_token, Default::default()))
+        .await
+        .expect("the registration starts while the factor holds")
+        .into_inner();
+    let mut totp = svc
+        .storage
+        .get_credentials_by_profile(profile, Some(CredentialType::Totp))
+        .await
+        .unwrap()
+        .remove(0);
+    totp.status = sid_core::models::credential::CredentialStatus::Revoked;
+    svc.mock_storage.set_credential(&totp);
+
+    let mut key = SoftAuthenticator::new(ORIGIN, RP);
+    let refused = client
+        .web_authn_registration_finish(pending_step(
+            &pending_token,
+            WebAuthnRegistrationFinishRequest {
+                credential: key.register(&start.options),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("the kept factor no longer holds");
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    let sessions = svc.storage.list_sessions(&profile).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].awaits_second_factor());
+    assert_eq!(passkeys(&svc, profile).await, 0, "nothing was bound");
+}
+
 /// `message` arriving from `ip` on the device `user_agent` names.
 fn from_device<T>(ip: &str, user_agent: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);
