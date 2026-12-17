@@ -5,11 +5,13 @@
 //! - `webhook`: HTTP webhook with HMAC-SHA256 signatures.
 //! - `web_push`: Web Push (VAPID) notifications.
 
+pub mod email;
 pub mod smtp;
 pub mod web_push;
 pub mod webhook;
 pub mod xoauth2;
 
+pub use email::{EmailChannelError, email_channel};
 pub use smtp::{EmailAuthMethod, SmtpBuildError, SmtpChannel, SmtpConfig, SmtpTlsMode};
 pub use web_push::WebPushChannel;
 pub use webhook::WebhookChannel;
