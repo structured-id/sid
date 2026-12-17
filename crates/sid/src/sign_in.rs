@@ -1493,13 +1493,8 @@ impl SignIn {
         pending: Option<Completing<'_>>,
         retained: Option<RetainedSignIn<'_>>,
     ) -> Result<(SignedIn, Option<String>), SignInError> {
-        // Redelivered no longer than the session this commit stores.
-        let retained = retained.map(|mut retained| {
-            retained.deadline = retained.deadline.min(session.expires_at);
-            retained
-        });
-        // Kept no longer than it can be delivered again.
-        let completion = |retained: RetainedSignIn<'_>, sealed: Vec<u8>| {
+        // Kept exactly as long as the sealed delivery can be delivered again.
+        let completion = |retained: RetainedSignIn<'_>, (sealed, until): (Vec<u8>, Timestamp)| {
             OperationCompletion::new(
                 retained.namespace,
                 retained.completion_key,
@@ -1507,7 +1502,7 @@ impl SignIn {
                 &retained.inputs,
                 sealed,
             )
-            .retained_until(retained.deadline)
+            .retained_until(until)
         };
         match client {
             CeremonyClient::Browser => {

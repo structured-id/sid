@@ -127,10 +127,13 @@ impl PendingSignInHost for Host {
         }
         let mut ctx: MutationContext = AuditEntry::system("test", "complete").into();
         if let Some(retained) = completion.retained {
-            // Redelivered no longer than the session it delivers.
-            let deadline = retained.deadline.min(session.expires_at);
-            let sealed = credential
-                .retain(self.keys.as_ref(), &retained.context, &session, deadline)
+            let (sealed, deadline) = credential
+                .retain(
+                    self.keys.as_ref(),
+                    &retained.context,
+                    &session,
+                    retained.deadline,
+                )
                 .await
                 .unwrap();
             ctx = ctx.with_operation(

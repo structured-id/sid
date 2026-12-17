@@ -131,24 +131,24 @@ impl BrowserCredential {
     }
 
     /// This credential of `session`, sealed under `keys` to `context` (one
-    /// operation of one issuer) until `deadline`: what a lost response is
-    /// answered with again. The session itself stores only the hash.
+    /// operation of one issuer) until `deadline` or the session's end, if
+    /// sooner: what a lost response is answered with again, and that end,
+    /// for the operation's result to be kept exactly as long. The session
+    /// itself stores only the hash.
     pub async fn retain<O>(
         &self,
         keys: &dyn sid_keys::KeyManager,
         context: &str,
         session: &Session<O>,
         deadline: Timestamp,
-    ) -> Result<Vec<u8>, SealedSecretError> {
+    ) -> Result<(Vec<u8>, Timestamp), SealedSecretError> {
         seal_retained(
             keys,
             context,
-            &Retained {
-                session: session.id,
-                deadline,
-                credential: RetainedCredential::Browser {
-                    secret: self.0.encode().to_string(),
-                },
+            session,
+            deadline,
+            RetainedCredential::Browser {
+                secret: self.0.encode().to_string(),
             },
         )
         .await
@@ -165,39 +165,50 @@ pub struct BearerCredential<'a> {
 }
 
 /// A native sign-in's delivery of `credential` for `session`, sealed under
-/// `keys` to `context` until `deadline`: what a lost response is answered
-/// with again.
+/// `keys` to `context` until `deadline` or the session's end, if sooner:
+/// what a lost response is answered with again, and that end.
 pub async fn retain_bearer<O>(
     keys: &dyn sid_keys::KeyManager,
     context: &str,
     session: &Session<O>,
     credential: BearerCredential<'_>,
     deadline: Timestamp,
-) -> Result<Vec<u8>, SealedSecretError> {
+) -> Result<(Vec<u8>, Timestamp), SealedSecretError> {
     seal_retained(
         keys,
         context,
-        &Retained {
-            session: session.id,
-            deadline,
-            credential: RetainedCredential::Bearer {
-                token: credential.token.expose_secret().to_owned(),
-                token_expires_at: credential.token_expires_at,
-                refresh: credential.refresh.map(Message::encode_to_vec),
-            },
+        session,
+        deadline,
+        RetainedCredential::Bearer {
+            token: credential.token.expose_secret().to_owned(),
+            token_expires_at: credential.token_expires_at,
+            refresh: credential.refresh.map(Message::encode_to_vec),
         },
     )
     .await
 }
 
-async fn seal_retained(
+/// `credential` of `session` sealed until the operation's `deadline`, bound
+/// by the session the commit stores: a delivery outliving its session would
+/// hand out a credential of an ended session. The one rule for every
+/// authority's sign-ins; its lifetime stays the authority's own.
+async fn seal_retained<O>(
     keys: &dyn sid_keys::KeyManager,
     context: &str,
-    retained: &Retained,
-) -> Result<Vec<u8>, SealedSecretError> {
-    let plain =
-        zeroize::Zeroizing::new(serde_json::to_vec(retained).expect("a retained delivery encodes"));
-    sealed_secret::seal(keys, context, &plain).await
+    session: &Session<O>,
+    deadline: Timestamp,
+    credential: RetainedCredential,
+) -> Result<(Vec<u8>, Timestamp), SealedSecretError> {
+    let until = deadline.min(session.expires_at);
+    let retained = Retained {
+        session: session.id,
+        deadline: until,
+        credential,
+    };
+    let plain = zeroize::Zeroizing::new(
+        serde_json::to_vec(&retained).expect("a retained delivery encodes"),
+    );
+    Ok((sealed_secret::seal(keys, context, &plain).await?, until))
 }
 
 /// A sign-in's delivery kept for a lost response, as sealed: the one form
