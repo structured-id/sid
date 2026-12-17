@@ -625,6 +625,7 @@ async fn start_scim_outbound(
     let worker = std::sync::Arc::new(sid_scim::outbound::worker::ScimOutboundWorker::new(
         c.storage.clone(),
         c.event_bus.clone(),
+        c.key_manager.clone(),
         targets,
     ));
     let owed = worker

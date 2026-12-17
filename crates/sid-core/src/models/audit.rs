@@ -240,6 +240,23 @@ impl fmt::Display for ActorType {
     }
 }
 
+/// The actor type a stored record names; any other name is refused, never
+/// read as a user.
+impl std::str::FromStr for ActorType {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "user" => Ok(Self::User),
+            "admin" => Ok(Self::Admin),
+            "service" => Ok(Self::Service),
+            "machine" => Ok(Self::Machine),
+            "connector" => Ok(Self::Connector),
+            "system" => Ok(Self::System),
+            other => Err(format!("unknown actor type {other:?}")),
+        }
+    }
+}
+
 /// Outcome of an auditable action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -255,6 +272,20 @@ impl fmt::Display for AuditOutcome {
             Self::Success => write!(f, "success"),
             Self::Failure => write!(f, "failure"),
             Self::Denied => write!(f, "denied"),
+        }
+    }
+}
+
+/// The outcome a stored record names; any other name is refused, never read
+/// as a success.
+impl std::str::FromStr for AuditOutcome {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "success" => Ok(Self::Success),
+            "failure" => Ok(Self::Failure),
+            "denied" => Ok(Self::Denied),
+            other => Err(format!("unknown audit outcome {other:?}")),
         }
     }
 }

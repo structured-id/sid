@@ -964,32 +964,96 @@ fn management_setting_names_central_or_self() {
     }
 }
 
-/// Without settings the WebAuthn relying party is the issuer's host and
-/// origin, so an installation reached at its issuer runs passkeys with no
-/// further configuration; before, it defaulted to localhost and every
-/// ceremony at a real address failed its origin check.
+/// Regression: a missing relying party was taken from the issuer, so an
+/// installation started with no RP settings ran passkeys for whatever host
+/// its issuer named. The RP ID and origin are required deployment inputs:
+/// either one missing stops the start, named, with no derived value.
 #[test]
-fn the_relying_party_defaults_to_the_issuer() {
-    let issuer = Url::parse("https://sid.example.com:8443/base").unwrap();
-    let (id, origin) = webauthn_relying_party(&issuer, None, None).unwrap();
-    assert_eq!(id, "sid.example.com");
-    assert_eq!(origin.as_str(), "https://sid.example.com:8443/");
+fn the_relying_party_is_required() {
+    for (id, origin, missing) in [
+        (None, None, "SID_RP_ID"),
+        (None, Some("https://sid.example.com"), "SID_RP_ID"),
+        (Some("sid.example.com"), None, "SID_RP_ORIGIN"),
+    ] {
+        let err = webauthn_relying_party(id.map(Into::into), origin.map(Into::into))
+            .expect_err("a missing relying party setting stops the start");
+        assert!(err.to_string().contains(missing), "{err}");
+    }
 }
 
-/// Sign-in presented on another host than the issuer names its own relying
-/// party, and an origin that is not a URL stops the start.
+/// The settings name the relying party exactly. An origin that is not a URL,
+/// or a URL that is more than an origin (a path, query or fragment), is
+/// invalid rather than trimmed to one.
 #[test]
 fn the_relying_party_follows_its_settings() {
-    let issuer = Url::parse("https://sid.example.com").unwrap();
     let (id, origin) = webauthn_relying_party(
-        &issuer,
         Some("example.com".into()),
-        Some("https://login.example.com".into()),
+        Some("https://login.example.com:8443".into()),
     )
     .unwrap();
     assert_eq!(id, "example.com");
-    assert_eq!(origin.as_str(), "https://login.example.com/");
-    assert!(webauthn_relying_party(&issuer, None, Some("not a url".into())).is_err());
+    assert_eq!(origin.as_str(), "https://login.example.com:8443/");
+    // A local installation reached at http://localhost is a secure context
+    // (WebAuthn Level 3 §5.1.4.1, W3C Secure Contexts §3.1).
+    assert!(
+        webauthn_relying_party(
+            Some("localhost".into()),
+            Some("http://localhost:8080".into())
+        )
+        .is_ok()
+    );
+    for invalid in [
+        // Regression: plain HTTP on a real host was taken as the RP origin.
+        "http://login.example.com",
+        // Credentials in a URL are no part of its origin.
+        "https://user:secret@login.example.com",
+        "not a url",
+        "https://login.example.com/base",
+        "https://login.example.com/?x=1",
+        "https://login.example.com/#x",
+        "data:text/plain,x",
+    ] {
+        assert!(
+            webauthn_relying_party(Some("example.com".into()), Some(invalid.into())).is_err(),
+            "{invalid}"
+        );
+    }
+    // Regression: a primary host outside the RP ID was accepted, so the
+    // main route could not use the credentials.
+    assert!(
+        webauthn_relying_party(
+            Some("example.com".into()),
+            Some("https://login.example.org".into())
+        )
+        .is_err()
+    );
+}
+
+/// An installation on a shared host takes its relying party only from what
+/// its preparation stored: with none stored it does not open, and no
+/// setting stands in for it.
+#[tokio::test]
+async fn a_stored_relying_party_is_required() {
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let err = stored_relying_party(&storage)
+        .await
+        .expect_err("no stored pair opened");
+    assert!(err.to_string().contains("passkey sign-in"), "{err}");
+
+    let pair =
+        sid_core::models::PasskeySignIn::new("sid.example.com", "https://sid.example.com").unwrap();
+    sid::web_settings::WebSettingsAdmin::new(
+        Arc::new(storage.clone()),
+        &Url::parse("https://sid.example.com").unwrap(),
+    )
+    .pin_passkey_sign_in(&pair, AuditEntry::system("test", "web").into())
+    .await
+    .unwrap();
+    let (id, origin) = stored_relying_party(&storage).await.unwrap();
+    assert_eq!(id, "sid.example.com");
+    assert_eq!(origin.as_str(), "https://sid.example.com/");
 }
 
 /// The process-wide parts carry the public feeds the given settings enable

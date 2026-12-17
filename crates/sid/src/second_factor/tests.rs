@@ -5,7 +5,8 @@ use sid_plugin::storage::StorageBackend;
 
 use super::*;
 use crate::test_support::{
-    browser_only_sign_in, keys, sign_in, sign_in as sign_in_with_signer, storage, stored_profile,
+    browser_only_sign_in, fixed_policy, keys, sign_in, sign_in as sign_in_with_signer, storage,
+    stored_profile,
 };
 
 fn second_factors(storage: Arc<dyn StorageBackend>) -> SecondFactors {
@@ -250,6 +251,7 @@ async fn an_unserved_totp_delivery_spends_no_code() {
         .await
         .unwrap()
         .expect("the pending context");
+    sign_in.keep_first_factor(&pending).await;
     let code = sid_authn::generate_current_totp(&secret);
     let policy = sid_authn::login_policy::FixedLoginPolicy::of(
         &sid_core::models::security_policy::SecurityPolicy::ce_default(),
@@ -296,13 +298,13 @@ async fn totp_enrollment_finish_needs_a_started_enrollment() {
     let enroller = Enroller::Session(signed_in_as(alice, &session.id.to_string()));
     assert!(matches!(
         factors
-            .totp_enrollment_finish(&sign_in, &enroller, "12x456")
+            .totp_enrollment_finish(&sign_in, &fixed_policy(), &enroller, "12x456")
             .await,
         Err(SecondFactorError::InvalidField { field: "code", .. })
     ));
     assert!(matches!(
         factors
-            .totp_enrollment_finish(&sign_in, &enroller, "123456")
+            .totp_enrollment_finish(&sign_in, &fixed_policy(), &enroller, "123456")
             .await,
         Err(SecondFactorError::Expired("TOTP enrollment"))
     ));
@@ -351,7 +353,7 @@ async fn a_refused_finish_keeps_the_enrollment() {
         .unwrap();
     let enroller = Enroller::Session(signed_in_as(alice, &session.id.to_string()));
     let started = factors
-        .totp_enrollment_start(&sign_in, &enroller)
+        .totp_enrollment_start(&sign_in, &fixed_policy(), &enroller)
         .await
         .unwrap();
     let code = sid_authn::generate_current_totp(&started.shared_secret);
@@ -359,7 +361,7 @@ async fn a_refused_finish_keeps_the_enrollment() {
     // A caller whose session is gone may not enroll.
     let refused = Enroller::Session(signed_in_as(alice, &SessionId::generate().to_string()));
     let answer = factors
-        .totp_enrollment_finish(&sign_in, &refused, &code)
+        .totp_enrollment_finish(&sign_in, &fixed_policy(), &refused, &code)
         .await;
     assert!(
         answer.is_err() && !matches!(answer, Err(SecondFactorError::Expired(_))),
@@ -367,7 +369,7 @@ async fn a_refused_finish_keeps_the_enrollment() {
     );
 
     let enrolled = factors
-        .totp_enrollment_finish(&sign_in, &enroller, &code)
+        .totp_enrollment_finish(&sign_in, &fixed_policy(), &enroller, &code)
         .await
         .unwrap();
     assert_eq!(enrolled.recovery_codes.len(), 10);

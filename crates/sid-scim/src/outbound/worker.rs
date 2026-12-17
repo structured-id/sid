@@ -19,11 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use secrecy::SecretString;
 use sid_core::models::{
     AssignmentsOf, AuditEntry, DirectoryTarget, GroupId, MutationContext, OperationCompletion,
-    OperationKey, OutboundEntityType, ProfileId, ScimOutboundRecord, ScimOutboundTarget,
-    ScimOutboundTargetId,
+    OperationKey, OutboundAuthConfig, OutboundEntityType, ProfileId, ScimOutboundRecord,
+    ScimOutboundTarget, ScimOutboundTargetId,
     event::{Event, RequiredReceiver, SCIM_OUTBOUND_RECEIVER, WorkRecipient, event_types},
+    outbound_credential_context,
 };
 use sid_plugin::StorageBackend;
 use sid_plugin::event_bus::{Delivery, DurableConsumer, EventBus, Hold, Settlement};
@@ -88,6 +90,16 @@ pub(crate) fn outcome_key(event: &Event, target: ScimOutboundTargetId) -> Operat
         .expect("two UUIDs make a valid key")
 }
 
+/// The record of failed attempt number `failed` (from 1) of `target` at
+/// `event`.
+fn failed_attempt_key(event: &Event, target: &ScimOutboundTarget, failed: u32) -> OperationKey {
+    OperationKey::parse(&format!(
+        "{}:{failed}",
+        outcome_key(event, target.id).as_str()
+    ))
+    .expect("an outcome key and a number make a valid key")
+}
+
 /// The record of a target's outcome for `event`, committed with whatever
 /// that outcome stores.
 fn outcome(event: &Event, target: ScimOutboundTargetId, method: &str) -> OperationCompletion {
@@ -113,6 +125,8 @@ pub fn required_receiver() -> RequiredReceiver {
 pub struct ScimOutboundWorker {
     storage: Arc<dyn StorageBackend>,
     event_bus: Arc<dyn EventBus>,
+    /// Opens each target's sealed credential for a dispatch.
+    keys: Arc<dyn sid_keys::KeyManager>,
     /// Loaded outbound targets (cached at startup, reloaded on config change).
     targets: Vec<ScimOutboundTarget>,
 }
@@ -121,12 +135,43 @@ impl ScimOutboundWorker {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         event_bus: Arc<dyn EventBus>,
+        keys: Arc<dyn sid_keys::KeyManager>,
         targets: Vec<ScimOutboundTarget>,
     ) -> Self {
         Self {
             storage,
             event_bus,
+            keys,
             targets,
+        }
+    }
+
+    /// The bearer token `target` presents, opened from its sealed form under
+    /// the target's own context.
+    async fn open_credential(
+        &self,
+        target: &ScimOutboundTarget,
+    ) -> Result<SecretString, CredentialFailure> {
+        match &target.auth {
+            OutboundAuthConfig::Bearer { token } => {
+                let opened = self
+                    .keys
+                    .decrypt(token, &outbound_credential_context(target.id))
+                    .await
+                    .map_err(|e| {
+                        CredentialFailure::NotOpened(format!("open the bearer token: {e}"))
+                    })?;
+                let token = String::from_utf8(opened).map_err(|e| {
+                    secrecy::zeroize::Zeroize::zeroize(&mut e.into_bytes());
+                    CredentialFailure::NotOpened("the bearer token is not UTF-8".into())
+                })?;
+                Ok(SecretString::from(token))
+            }
+            // This worker obtains no OAuth2 tokens: such a target is sent
+            // nothing rather than requests without a credential.
+            OutboundAuthConfig::OAuth2ClientCredentials { .. } => {
+                Err(CredentialFailure::Unsupported("oauth2 client credentials"))
+            }
         }
     }
 
@@ -210,7 +255,38 @@ impl ScimOutboundWorker {
                     continue;
                 }
             }
-            let client = match ScimHttpClient::new(target, hold.clone()) {
+            let credential = match self.open_credential(target).await {
+                Ok(credential) => credential,
+                // A credential that cannot be opened (a key not yet
+                // available) sends nothing and is tried again, as a client
+                // not built is.
+                Err(CredentialFailure::NotOpened(error)) => {
+                    warn!(target = %target.display_name, %error, "SCIM credential not opened");
+                    retry = later(retry, UNRECORDED_RETRY);
+                    continue;
+                }
+                // A credential of a kind no attempt can present fails for
+                // good, sent nothing, as a target refusing it would.
+                Err(CredentialFailure::Unsupported(kind)) => {
+                    let e = ScimClientError::CredentialUnsupported(kind);
+                    error!(target = %target.display_name, error = %e, "SCIM outbound dispatch failed");
+                    // Nothing is sent now: the attempts made are those
+                    // counted before, if the target was sendable then.
+                    let made = match self.counted_failures(event, target).await {
+                        Ok(made) => made,
+                        Err(count) => {
+                            warn!(target = %target.display_name, error = %count, "SCIM attempts not read");
+                            retry = later(retry, UNRECORDED_RETRY);
+                            continue;
+                        }
+                    };
+                    if !self.handle_dispatch_failure(target, event, &e, made).await {
+                        retry = later(retry, UNRECORDED_RETRY);
+                    }
+                    continue;
+                }
+            };
+            let client = match ScimHttpClient::new(target, credential, hold.clone()) {
                 Ok(client) => client,
                 Err(error) => {
                     warn!(target = %target.display_name, %error, "SCIM client initialization refused");
@@ -261,7 +337,8 @@ impl ScimOutboundWorker {
                         error = %e,
                         "SCIM outbound dispatch failed at its last attempt"
                     );
-                    self.handle_dispatch_failure(target, event, &e).await
+                    self.handle_dispatch_failure(target, event, &e, failed)
+                        .await
                 }
                 Err(e) => {
                     error!(
@@ -270,7 +347,24 @@ impl ScimOutboundWorker {
                         error = %e,
                         "SCIM outbound dispatch failed"
                     );
-                    self.handle_dispatch_failure(target, event, &e).await
+                    // An attempt that asked the target counts as the
+                    // transient ones before it did; one that failed before
+                    // any request adds none. The dead letter says how many
+                    // were made.
+                    let made = if client.reached_target() {
+                        self.count_failure(event, target).await
+                    } else {
+                        self.counted_failures(event, target).await
+                    };
+                    let made = match made {
+                        Ok(made) => made,
+                        Err(count) => {
+                            warn!(target = %target.display_name, error = %count, "SCIM attempt not counted");
+                            retry = later(retry, UNRECORDED_RETRY);
+                            continue;
+                        }
+                    };
+                    self.handle_dispatch_failure(target, event, &e, made).await
                 }
             };
             if !recorded {
@@ -290,11 +384,7 @@ impl ScimOutboundWorker {
     ) -> Result<u32, sid_core::Error> {
         let last = target.sync_config.max_retry_attempts.max(1);
         for failed in 1..=last {
-            let key = OperationKey::parse(&format!(
-                "{}:{failed}",
-                outcome_key(event, target.id).as_str()
-            ))
-            .expect("an outcome key and a number make a valid key");
+            let key = failed_attempt_key(event, target, failed);
             let ctx = MutationContext::from(AuditEntry::system(
                 "scim.outbound.attempt_failed",
                 &event.event_type,
@@ -310,6 +400,28 @@ impl ScimOutboundWorker {
                 Ok(()) => return Ok(failed),
                 Err(sid_core::Error::OperationCompleted(_)) => continue,
                 Err(e) => return Err(e),
+            }
+        }
+        Ok(last)
+    }
+
+    /// The failed attempts at `event` already counted for `target`, without
+    /// counting another.
+    async fn counted_failures(
+        &self,
+        event: &Event,
+        target: &ScimOutboundTarget,
+    ) -> Result<u32, sid_core::Error> {
+        let last = target.sync_config.max_retry_attempts.max(1);
+        for failed in 1..=last {
+            let key = failed_attempt_key(event, target, failed);
+            if self
+                .storage
+                .get_operation_result(FAILED_ATTEMPT_NAMESPACE, &key)
+                .await?
+                .is_none()
+            {
+                return Ok(failed - 1);
             }
         }
         Ok(last)
@@ -705,13 +817,14 @@ impl ScimOutboundWorker {
 
     /// Handle a failed dispatch: save the dead letter, count the error on the
     /// entity's mapping, owe the failure event and record the target's
-    /// outcome in one commit. Whether the failure is recorded (now or by an
-    /// earlier attempt).
+    /// outcome in one commit, with the `attempts` made at it. Whether the
+    /// failure is recorded (now or by an earlier attempt).
     async fn handle_dispatch_failure(
         &self,
         target: &ScimOutboundTarget,
         event: &Event,
         error: &ScimClientError,
+        attempts: u32,
     ) -> bool {
         let now = Timestamp::now();
         let sid_entity_id = extract_profile_id(&event.data)
@@ -739,7 +852,7 @@ impl ScimOutboundWorker {
                 OutboundEntityType::User
             },
             error: error.to_string(),
-            attempts: target.sync_config.max_retry_attempts,
+            attempts,
             first_attempt: now,
             last_attempt: now,
         };
@@ -959,10 +1072,20 @@ fn error_class(error: &ScimClientError) -> &'static str {
         ScimClientError::Conflict { .. } => "conflict",
         ScimClientError::AuthFailed { .. } => "auth_failed",
         ScimClientError::Serialization(_) => "serialization",
+        ScimClientError::Unbuildable(_) => "unbuildable",
         ScimClientError::Malformed(_) => "malformed",
         ScimClientError::Storage(_) => "storage",
         ScimClientError::NotHeld => "not_held",
+        ScimClientError::CredentialUnsupported(_) => "credential_unsupported",
     }
+}
+
+/// Why a target's credential is not presented for a dispatch.
+enum CredentialFailure {
+    /// Its sealed value did not open now; a later attempt may.
+    NotOpened(String),
+    /// It is of a kind this worker does not present at all.
+    Unsupported(&'static str),
 }
 
 #[cfg(test)]

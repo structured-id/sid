@@ -27,8 +27,21 @@ fn test_encryption_round_trip() {
     ] {
         let proto_val = encryption_to_proto(enc);
         assert_eq!(proto_val, expected);
-        assert_eq!(encryption_from_proto(proto_val), enc);
+        assert_eq!(encryption_from_proto(proto_val).unwrap(), enc);
     }
+}
+
+/// Unset is the contract's default; an unknown value is refused.
+#[test]
+fn test_unset_and_unknown_modes() {
+    assert_eq!(encryption_from_proto(0).unwrap(), SmtpEncryption::Starttls);
+    assert_eq!(auth_from_proto(0).unwrap(), SmtpAuthMethod::None);
+    assert!(encryption_from_proto(9).is_err());
+    assert!(auth_from_proto(9).is_err());
+    assert!(xoauth2_provider_from_proto(9).is_err());
+    assert_eq!(port_from_proto(0, SmtpEncryption::SslTls).unwrap(), 465);
+    assert_eq!(port_from_proto(65535, SmtpEncryption::None).unwrap(), 65535);
+    assert!(port_from_proto(65536, SmtpEncryption::None).is_err());
 }
 
 #[test]
@@ -43,7 +56,7 @@ fn test_auth_round_trip() {
     ] {
         let proto_val = auth_to_proto(auth);
         assert_eq!(proto_val, expected);
-        assert_eq!(auth_from_proto(proto_val), auth);
+        assert_eq!(auth_from_proto(proto_val).unwrap(), auth);
     }
 }
 
@@ -61,10 +74,10 @@ fn test_xoauth2_provider_round_trip() {
     ] {
         let proto_val = xoauth2_provider_to_proto(prov);
         assert_eq!(proto_val, expected);
-        assert_eq!(xoauth2_provider_from_proto(proto_val), Some(prov));
+        assert_eq!(xoauth2_provider_from_proto(proto_val).unwrap(), Some(prov));
     }
     // Unspecified → None
-    assert!(xoauth2_provider_from_proto(0).is_none());
+    assert!(xoauth2_provider_from_proto(0).unwrap().is_none());
 }
 
 /// The write-only username and password never leave the engine.
@@ -133,7 +146,12 @@ fn test_xoauth2_config_preserves_secrets_on_empty_update() {
         xoauth2_client_id: "new-client".into(),
         ..EmailSettings::default()
     };
-    let result = xoauth2_config_from_proto(&req, Some(&existing)).unwrap();
+    let result = xoauth2_config_from_proto(
+        &req,
+        XOAuth2Provider::M365,
+        "smtp@corp.com",
+        Some(&existing),
+    );
     assert_eq!(result.tenant_id, Some("new-tenant".into()));
     assert_eq!(result.client_id, "new-client");
     assert_eq!(result.client_secret.expose_secret(), "old-secret");

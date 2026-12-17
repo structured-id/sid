@@ -10,7 +10,9 @@ use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
+use sid_authn::second_factor::pending::RegistrationCompletion;
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
+use sid_authn::sign_in_security::SignInRefusal;
 use sid_authn::webauthn::{
     DiscoverableAssertionResponse, RegisteredPasskey, RegistrationResponse, VerifiedAssertion,
     WebAuthnServer,
@@ -266,17 +268,23 @@ impl Passkeys {
     }
 
     /// Refuse unless `caller`'s own interactive session may bind a passkey
-    /// now, against the stored session and the account's credentials.
+    /// now, against the stored session and the account's credentials, with
+    /// a passkey counted as a second factor as the policy `login_policy`
+    /// states it.
     async fn binding_authority(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
     ) -> Result<(), PasskeyError> {
+        let passkey_satisfies_mfa = crate::sign_in::organization_requirements(login_policy)
+            .await?
+            .passkey_satisfies_mfa;
         Ok(sid_authn::credential_enrollment::authorize(
             sign_in.storage().as_ref(),
             caller,
             CredentialType::WebAuthn,
-            sign_in.policy().auth.passkey_satisfies_mfa,
+            passkey_satisfies_mfa,
         )
         .await?)
     }
@@ -286,9 +294,11 @@ impl Passkeys {
     pub async fn registration_start(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
-        self.binding_authority(sign_in, caller).await?;
+        self.binding_authority(sign_in, login_policy, caller)
+            .await?;
         let result = self
             .creation_options(sign_in, caller.profile_id, MutationPurpose::Change)
             .await?;
@@ -314,10 +324,14 @@ impl Passkeys {
         pending: &Session,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
         if !sign_in.may_register_passkey(login_policy, pending).await? {
+            // A proof that no longer holds (a kept factor revoked) is refused
+            // as such, not as a registration the sign-in does not owe.
+            sign_in.proofs_hold(pending).await?;
             return Err(PasskeyError::RegistrationNotOwed);
         }
-        // A password replaced since the first factor binds nothing.
-        sign_in.first_factor_fence(pending).await?;
+        // A password replaced since the first factor, or a factor kept for
+        // the context and revoked since, binds nothing.
+        sign_in.proofs_hold(pending).await?;
         let result = self
             .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
             .await?;
@@ -351,17 +365,29 @@ impl Passkeys {
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<(WebAuthnRegistrationFinishResponse, SignedIn), PasskeyError> {
         if !sign_in.may_register_passkey(login_policy, &pending).await? {
-            // Only a passkey this sign-in registered lets it go on here.
-            let registered_within = active(sign_in.storage().as_ref(), pending.profile_id)
+            // Only the passkey this sign-in's own registration named and
+            // bound lets it go on here: one another context registered for
+            // the account is no answer of this sign-in.
+            if !sign_in
+                .registered_own_passkey(login_policy, &pending)
                 .await?
-                .iter()
-                .any(|passkey| passkey.created_at >= pending.created_at);
-            if !registered_within {
+            {
+                // A proof that no longer holds is refused as such. A sign-in
+                // whose own registration committed is delivered again above,
+                // although the code that paid for it is spent.
+                sign_in.proofs_hold(&pending).await?;
                 return Err(PasskeyError::RegistrationNotOwed);
             }
-            let signed_in = sign_in
-                .complete_registration(login_policy, pending, client, native_key)
-                .await?;
+            let signed_in = match sign_in
+                .complete_registration(login_policy, pending, client, native_key, None)
+                .await?
+            {
+                RegistrationCompletion::SignedIn(signed_in) => signed_in,
+                // Binding nothing, the completion never binds alone.
+                RegistrationCompletion::BindAlone { unmet, .. } => {
+                    return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
+                }
+            };
             return Ok((
                 WebAuthnRegistrationFinishResponse {
                     credential_id: None,
@@ -384,27 +410,62 @@ impl Passkeys {
         if started_by != (pending.profile_id, pending.id) {
             return Err(expired());
         }
-        // A password replaced since the first factor binds nothing: a passkey
-        // it chose would stay a way into the account. The write holds only
-        // while the pending sign-in is still live.
-        sign_in.first_factor_fence(&pending).await?;
-        let stored = self
-            .bind(
-                sign_in,
-                pending.profile_id,
-                &credential,
-                request.label,
-                MutationPurpose::SignIn,
-                Some(ActorFence::Session {
-                    session: pending.id,
-                    profile: pending.profile_id,
-                    fresh_until: None,
-                }),
+        // A password replaced since the first factor, or a factor kept for
+        // the context and revoked since, binds nothing: a passkey it chose
+        // would stay a way into the account. The write holds only while the
+        // pending sign-in is still live.
+        sign_in.proofs_hold(&pending).await?;
+        let passkey = self
+            .verified_passkey(pending.profile_id, &credential, request.label)
+            .await?;
+        let stored = passkey.id.0;
+        // Named before it is bound, so a repeated Finish of this context
+        // finds its own passkey and no other.
+        sign_in.registers(&pending, passkey.id).await?;
+        // Where what the context proved completes the sign-in with this
+        // passkey on the account, the passkey is bound by that completion:
+        // one commit holds the first factor and the kept factor (a code's
+        // spend included) as they proved, and a proof gone by then leaves no
+        // passkey and no session.
+        let completed = sign_in
+            .complete_registration(
+                login_policy,
+                pending.clone(),
+                client,
+                native_key,
+                Some(passkey.clone()),
             )
             .await?;
-        let signed_in = sign_in
-            .complete_registration(login_policy, pending, client, native_key)
-            .await?;
+        let signed_in = match completed {
+            RegistrationCompletion::SignedIn(signed_in) => signed_in,
+            // What the context proved meets everything but the registration
+            // and the account with the passkey asks its first assertion next:
+            // the passkey is bound alone, under the proof the decision read
+            // as a condition of the write, and the step-up is the answer.
+            RegistrationCompletion::BindAlone { condition, unmet } => {
+                self.store_passkey(
+                    sign_in,
+                    &passkey,
+                    MutationPurpose::SignIn,
+                    Some(ActorFence::Session {
+                        session: pending.id,
+                        profile: pending.profile_id,
+                        fresh_until: None,
+                    }),
+                    condition,
+                )
+                .await
+                .map_err(|e| match e {
+                    // The proof no longer held at the write: refused as the
+                    // checks before it refuse it.
+                    PasskeyError::Store(SidError::Fenced(_)) => {
+                        PasskeyError::from(SignInError::Fenced)
+                    }
+                    e => e,
+                })?;
+                return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
+            }
+        };
         Ok((
             WebAuthnRegistrationFinishResponse {
                 credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored)
@@ -470,6 +531,52 @@ impl Passkeys {
         purpose: MutationPurpose,
         fence: Option<ActorFence>,
     ) -> Result<uuid::Uuid, PasskeyError> {
+        let passkey = self.verified_passkey(profile_id, credential, label).await?;
+        self.store_passkey(sign_in, &passkey, purpose, fence, None)
+            .await?;
+        Ok(passkey.id.0)
+    }
+
+    /// Store the verified `passkey` under `purpose`, while `fence` holds and
+    /// the credential `condition` names still holds exactly as read.
+    async fn store_passkey(
+        &self,
+        sign_in: &SignIn,
+        passkey: &Credential,
+        purpose: MutationPurpose,
+        fence: Option<ActorFence>,
+        condition: Option<sid_core::models::CredentialSpend>,
+    ) -> Result<(), PasskeyError> {
+        let ctx = MutationContext::from(AuditEntry::user(
+            passkey.profile_id.to_string(),
+            "credential.save",
+            passkey.id.0.to_string(),
+        ))
+        .for_purpose(purpose);
+        let ctx = match fence {
+            Some(fence) => ctx.fenced_by(fence),
+            None => ctx,
+        };
+        let ctx = match condition {
+            Some(condition) => ctx.spending(condition),
+            None => ctx,
+        };
+        sign_in.storage().create_credential(passkey, ctx).await?;
+        info!(
+            "Registered passkey {} for profile {}",
+            passkey.id.0, passkey.profile_id
+        );
+        Ok(())
+    }
+
+    /// The passkey the registration `credential` creates for `profile_id`
+    /// with `label`, verified and not yet stored.
+    async fn verified_passkey(
+        &self,
+        profile_id: ProfileId,
+        credential: &RegistrationResponse,
+        label: Option<String>,
+    ) -> Result<Credential, PasskeyError> {
         let passkey = self
             .webauthn
             .registration_finish(credential)
@@ -484,28 +591,12 @@ impl Passkeys {
                 }
                 other => internal("finish passkey registration", other),
             })?;
-        let stored = Credential::new(
+        Ok(Credential::new(
             profile_id,
             CredentialType::WebAuthn,
             passkey.data,
             Some(label.unwrap_or_else(|| "Passkey".to_string())),
-        );
-        let ctx = MutationContext::from(AuditEntry::user(
-            profile_id.to_string(),
-            "credential.save",
-            stored.id.0.to_string(),
         ))
-        .for_purpose(purpose);
-        let ctx = match fence {
-            Some(fence) => ctx.fenced_by(fence),
-            None => ctx,
-        };
-        sign_in.storage().create_credential(&stored, ctx).await?;
-        info!(
-            "Registered passkey {} for profile {}",
-            stored.id.0, profile_id
-        );
-        Ok(stored.id.0)
     }
 
     /// Finish binding the passkey `request` registers to `caller`'s account:
@@ -514,6 +605,7 @@ impl Passkeys {
     pub async fn registration_finish(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<WebAuthnRegistrationFinishResponse, PasskeyError> {
@@ -531,7 +623,8 @@ impl Passkeys {
         if started_by != profile_id {
             return Err(expired());
         }
-        self.binding_authority(sign_in, caller).await?;
+        self.binding_authority(sign_in, login_policy, caller)
+            .await?;
         let stored = self
             .bind(
                 sign_in,

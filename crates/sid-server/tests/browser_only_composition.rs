@@ -97,8 +97,18 @@ async fn installation(issuer: &str, data: &std::path::Path) -> (CeComponents, Da
     let backend = sid_storage::PostgresBackend::connect(&role.url, Some(schema), None)
         .await
         .unwrap();
+    // The login origin is the issuer's here, named as the deployment names it.
+    let origin = url::Url::parse(issuer).unwrap();
     let settings = HashMap::from([
         ("SID_ISSUER".to_owned(), issuer.to_owned()),
+        (
+            "SID_RP_ID".to_owned(),
+            origin.host_str().unwrap().to_owned(),
+        ),
+        (
+            "SID_RP_ORIGIN".to_owned(),
+            origin.origin().ascii_serialization(),
+        ),
         ("SID_DATA_DIR".to_owned(), data.to_str().unwrap().to_owned()),
         ("SID_NATS_URL".to_owned(), "in-process".to_owned()),
     ]);

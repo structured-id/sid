@@ -699,6 +699,7 @@ async fn pending_context_keeps_first_factor_proof() {
                 factors: vec![StepUpMethod::Totp],
                 enrollable: Vec::new(),
                 fence: None,
+                requires_anomaly_step_up: false,
             },
         )
         .await

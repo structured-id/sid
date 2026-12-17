@@ -21,8 +21,8 @@ use sid_authn::webauthn::{AssertionPurpose, AssertionResponse, WebAuthnServer};
 use sid_core::Error as SidError;
 use sid_core::models::session::{AuthLevel, SessionDecayLevel};
 use sid_core::models::{
-    AuditEntry, Credential, CredentialId, CredentialType, MutationContext, OperationContext,
-    ProfileId, Session, SessionId,
+    AuditEntry, Credential, CredentialFence, CredentialId, CredentialType, MutationContext,
+    OperationContext, ProfileId, Session, SessionId,
 };
 use sid_plugin::CredentialStore;
 use sid_proto::sid::v1::{
@@ -313,15 +313,17 @@ fn decay_name(decay: SessionDecayLevel) -> &'static str {
     }
 }
 
-/// The key of the browser step-up the cookie whose secret hashes to
-/// `replaced` asked for: that cookie no longer names its session once the
-/// step-up commits, so it names the one step-up.
+/// The key of the browser step-up at `issuer` that the page holding the CSRF
+/// token `csrf` asked for. The cookie that asked no longer names the session
+/// once the step-up commits, and the page may already hold the new one: the
+/// step-up's token is what both kinds of retry still present. The record
+/// answers only the cookie it replaced or the one its own commit installed.
 fn browser_step_up_key(
-    replaced: &sid_core::models::BrowserSecretHash,
+    issuer: &str,
+    csrf: &str,
 ) -> Result<sid_core::models::OperationKey, SecondFactorError> {
-    sid_core::models::OperationKey::parse(&format!(
-        "step-up-browser:{}",
-        hex::encode(replaced.as_bytes())
+    sid_core::models::OperationKey::parse(&sid_authn::browser_session::BrowserCsrf::operation_key(
+        "step-up", issuer, csrf,
     ))
     .map_err(|e| internal("name a browser step-up", e))
 }
@@ -374,11 +376,13 @@ async fn live_caller(
         .map(|live| LiveCaller::Pending(live, client)))
 }
 
-/// A spent recovery code: the session it authenticated, the codes left
-/// and, for a completed sign-in, its delivery. A pending sign-in that still
-/// owes a passkey registration after it has neither: `register_passkey`
-/// names that next step, and `session_id` is the pending context.
-pub struct RecoveryCodeSpent {
+/// A verified recovery code: the session it authenticated, the account's
+/// unused codes and, for a completed sign-in, its delivery. Spent when it
+/// recorded a step-up or completed a sign-in; a pending sign-in that still
+/// owes a passkey registration after it has neither and keeps the code
+/// unspent: `register_passkey` names that next step, and `session_id` is the
+/// pending context.
+pub struct RecoveryCodeVerified {
     pub session_id: SessionId,
     pub remaining: i32,
     pub signed_in: Option<SignedIn>,
@@ -435,14 +439,20 @@ impl SecondFactors {
             .await?)
     }
 
-    /// Refuse unless `enroller` may bind a new TOTP authenticator now.
+    /// Refuse unless `enroller` may bind a new TOTP authenticator now, by
+    /// whether a passkey counts as a second factor under the policy
+    /// `login_policy` states, as the sign-in that offered the enrollment
+    /// judged it.
     async fn totp_authority(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         enroller: &Enroller,
     ) -> Result<(), SecondFactorError> {
         let storage = sign_in.storage().as_ref();
-        let passkey_satisfies_mfa = sign_in.policy().auth.passkey_satisfies_mfa;
+        let passkey_satisfies_mfa = crate::sign_in::organization_requirements(login_policy)
+            .await?
+            .passkey_satisfies_mfa;
         match enroller {
             Enroller::Session(caller) => Ok(sid_authn::credential_enrollment::authorize(
                 storage,
@@ -594,10 +604,11 @@ impl SecondFactors {
     pub async fn totp_enrollment_start(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         enroller: &Enroller,
     ) -> Result<TotpEnrollmentChallenge, SecondFactorError> {
         let profile_id = enroller.profile_id();
-        self.totp_authority(sign_in, enroller).await?;
+        self.totp_authority(sign_in, login_policy, enroller).await?;
         let storage = sign_in.storage();
         // The account name of the otpauth URI: email, else username.
         let profile = storage
@@ -622,6 +633,7 @@ impl SecondFactors {
     pub async fn totp_enrollment_finish(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         enroller: &Enroller,
         code: &str,
     ) -> Result<FinishTotpEnrollmentResponse, SecondFactorError> {
@@ -630,7 +642,7 @@ impl SecondFactors {
         // The account may have changed since the start. Checked before the
         // single-use enrollment is taken, so a refused caller leaves it for
         // the authorized one.
-        self.totp_authority(sign_in, enroller).await?;
+        self.totp_authority(sign_in, login_policy, enroller).await?;
         let secret = self.ceremonies.take_totp_enrollment(profile_id).await?;
         let enrolled = self
             .ceremonies
@@ -688,94 +700,45 @@ impl SecondFactors {
         }
         // Verifying the code spends its TOTP step: a delivery this host cannot
         // make (a bearer step-up or a native completion without a token
-        // signer) is refused before it.
-        match &caller {
-            LiveCaller::StepUp(_) => sign_in.jwt().map(|_| ())?,
-            LiveCaller::Pending(_, client) => sign_in.serves(*client)?,
-        }
-        let profile_id = caller.profile_id();
-        let identity = profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
-
-        // The active TOTP credential only, its use recorded only while it is
-        // still active; a wrong code counts against the sign-in budget.
-        match self
-            .ceremonies
-            .verify_totp(credentials(sign_in), sign_in.keys(), profile_id, code)
-            .await
-        {
-            Ok(()) => {}
-            Err(FactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                return Err(SecondFactorError::AuthenticationFailed);
+        // signer) is refused before it. A session's step-up is the one
+        // CompleteStepUp makes ([`Self::step_up_complete`]), which its host
+        // calls with the session's verified token: none is made here.
+        let (pending, client) = match caller {
+            LiveCaller::StepUp(_) => {
+                sign_in.jwt()?;
+                return Err(internal(
+                    "a session's TOTP step-up",
+                    "made by the session's CompleteStepUp",
+                ));
             }
-            Err(e) => return Err(e.into()),
-        }
-        let storage = sign_in.storage();
-
-        let session_id = match caller {
             LiveCaller::Pending(pending, client) => {
-                let outcome = sign_in
-                    .complete_second_factor(
-                        login_policy,
-                        pending,
-                        TOTP_AMR,
-                        client,
-                        native_key,
-                        None,
-                    )
-                    .await?;
-                info!("TOTP verified in the sign-in of profile {}", profile_id);
-                return Ok(outcome);
+                sign_in.serves(client)?;
+                (pending, client)
             }
-            LiveCaller::StepUp(session) => session.id,
         };
-        // The step-up answers with a bearer token: a host without a token
-        // signer refuses it before the elevation commits.
-        let jwt = sign_in.jwt()?;
-
-        // A token must not claim an elevation that was not stored.
-        let session = self
-            .authenticate_session(
-                sign_in,
-                session_id,
-                AuditEntry::user(
-                    profile_id.to_string(),
-                    "session.step_up",
-                    session_id.to_string(),
-                )
-                .into(),
-                |active| {
-                    active.elevate(AuthLevel::Standard);
-                    active.add_amr(TOTP_AMR);
-                },
+        let profile_id = pending.profile_id;
+        // The active TOTP credential only, its use recorded only while it is
+        // still active; a wrong code counts against the sign-in budget. The
+        // sign-in commits only while the authenticator is still held.
+        let held = Self::judged_within_budget(sign_in, profile_id, client_ip, async {
+            self.ceremonies
+                .verify_totp(credentials(sign_in), sign_in.keys(), profile_id, code)
+                .await
+                .map_err(SecondFactorError::from)
+        })
+        .await?;
+        let outcome = sign_in
+            .complete_second_factor(
+                login_policy,
+                pending,
+                TOTP_AMR,
+                client,
+                native_key,
+                Some(held),
             )
             .await?;
-        let profile = storage
-            .get_profile(profile_id)
-            .await?
-            .ok_or(SecondFactorError::SessionEnded)?;
-        let sub = profile_id.to_string();
-        let roles = sid_authn::account_roles::account_roles(storage.as_ref(), &profile).await?;
-        let access_token = jwt
-            .issue_access_token(
-                &sub,
-                Some(&sub),
-                &roles,
-                &session,
-                &session.scopes,
-                None,
-                None,
-            )
-            .map_err(|e| internal("issue access token", e))?;
-        info!("TOTP step-up verified for profile {}", profile_id);
-        // The caller presented the session's token, so the elevated one goes
-        // back the same way, whoever it is (a native client or a BFF).
-        Ok(PendingOutcome::SignedIn(SignedIn {
-            session_id,
-            expires_in: jwt.issuance().access_token_ttl_secs(),
-            delivery: Delivery::bearer(access_token.into()),
-        }))
+        info!("TOTP verified in the sign-in of profile {}", profile_id);
+        Ok(outcome)
     }
 
     /// Issue `caller` a new set of recovery codes in place of the old one.
@@ -785,6 +748,7 @@ impl SecondFactors {
     pub async fn generate_recovery_codes(
         &self,
         sign_in: &SignIn,
+        login_policy: &dyn LoginPolicySource,
         caller: &Caller,
         operation: Option<OperationContext>,
         request: &GenerateRecoveryCodesRequest,
@@ -795,7 +759,9 @@ impl SecondFactors {
             storage.as_ref(),
             caller,
             CredentialType::Recovery,
-            sign_in.policy().auth.passkey_satisfies_mfa,
+            crate::sign_in::organization_requirements(login_policy)
+                .await?
+                .passkey_satisfies_mfa,
         )
         .await?;
         let operation = operation.ok_or(SecondFactorError::ContextRequired)?;
@@ -826,7 +792,7 @@ impl SecondFactors {
         client_ip: Option<std::net::IpAddr>,
         native_key: Option<&str>,
         code: &str,
-    ) -> Result<RecoveryCodeSpent, SecondFactorError> {
+    ) -> Result<RecoveryCodeVerified, SecondFactorError> {
         if code.is_empty() {
             return Err(SecondFactorError::MissingField("code"));
         }
@@ -837,7 +803,7 @@ impl SecondFactors {
             Ok(live) => live,
             Err(completed) => {
                 let signed_in = redelivered(sign_in, login_policy, &completed).await?;
-                return Ok(RecoveryCodeSpent {
+                return Ok(RecoveryCodeVerified {
                     session_id: signed_in.session_id,
                     remaining: self.codes_left(sign_in, &signed_in).await?,
                     signed_in: Some(signed_in),
@@ -849,7 +815,15 @@ impl SecondFactors {
         let (pending, client) = match caller {
             LiveCaller::Pending(pending, client) => (pending, client),
             LiveCaller::StepUp(session) => {
-                let (spend, remaining) = self.recovery_spend(sign_in, profile_id, code).await?;
+                // A session's code spends the same sign-in budget as a
+                // pending sign-in's.
+                let (spend, remaining) = Self::judged_within_budget(
+                    sign_in,
+                    profile_id,
+                    client_ip,
+                    self.recovery_spend(sign_in, profile_id, code),
+                )
+                .await?;
                 // The code is spent in the commit recording it on the session.
                 self.authenticate_session(
                     sign_in,
@@ -866,7 +840,7 @@ impl SecondFactors {
                 )
                 .await
                 .map_err(spent_concurrently)?;
-                return Ok(RecoveryCodeSpent {
+                return Ok(RecoveryCodeVerified {
                     session_id: session.id,
                     remaining,
                     signed_in: None,
@@ -878,7 +852,7 @@ impl SecondFactors {
         // registration: a repeat after a lost answer gets that step again,
         // and no code is judged or spent a second time.
         if sign_in.may_register_passkey(login_policy, &pending).await? {
-            return Ok(RecoveryCodeSpent {
+            return Ok(RecoveryCodeVerified {
                 session_id: pending.id,
                 remaining: sid_authn::second_factor::codes_left(credentials(sign_in), profile_id)
                     .await?,
@@ -886,38 +860,39 @@ impl SecondFactors {
                 register_passkey: true,
             });
         }
-        let identity = profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
         // The code is spent only in the commit that completes the sign-in:
         // a completion refused (the pending context ended, the policy or the
         // first factor changed) or lost to a concurrent one spends nothing.
-        // The checks here answer early; the commit makes them again.
-        sign_in
-            .second_factor_requirements(login_policy, &pending, amr)
-            .await?;
-        sign_in.first_factor_fence(&pending).await?;
-        let (spend, remaining) = match self.recovery_spend(sign_in, profile_id, code).await {
-            Ok(spend) => spend,
-            Err(SecondFactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                return Err(SecondFactorError::AuthenticationFailed);
-            }
-            Err(e) => return Err(e),
-        };
+        // The checks before it are every authority's, in one order; the
+        // commit makes them again.
+        let (spend, remaining) = sign_in
+            .judge_single_use_code(
+                login_policy,
+                &pending,
+                amr,
+                client_ip,
+                self.recovery_spend(sign_in, profile_id, code),
+                |e| matches!(e, SecondFactorError::AuthenticationFailed),
+            )
+            .await??;
         let pending_id = pending.id;
         let signed_in = match sign_in
             .complete_second_factor(login_policy, pending, amr, client, native_key, Some(spend))
             .await?
         {
             PendingOutcome::SignedIn(signed_in) => signed_in,
-            // The code is spent and kept with the context; the passkey
-            // registration it still owes is the next step.
+            // The code is verified and kept, unspent, with the context: the
+            // registration it still owes is the next step, and the code is
+            // spent only by the commit that completes it. The codes left are
+            // the store's, the code still among them.
             PendingOutcome::RegisterPasskey => {
+                let remaining =
+                    sid_authn::second_factor::codes_left(credentials(sign_in), profile_id).await?;
                 info!(
-                    "A recovery code was verified in the sign-in of profile {} ({} remaining); a passkey registration is owed",
-                    profile_id, remaining
+                    "A recovery code was verified in the sign-in of profile {}; a passkey registration is owed",
+                    profile_id
                 );
-                return Ok(RecoveryCodeSpent {
+                return Ok(RecoveryCodeVerified {
                     session_id: pending_id,
                     remaining,
                     signed_in: None,
@@ -935,7 +910,7 @@ impl SecondFactors {
             "A recovery code completed the sign-in of profile {} ({} remaining)",
             profile_id, remaining
         );
-        Ok(RecoveryCodeSpent {
+        Ok(RecoveryCodeVerified {
             session_id: signed_in.session_id,
             remaining,
             signed_in: Some(signed_in),
@@ -1127,19 +1102,47 @@ impl SecondFactors {
     /// Complete a step-up of the session `caller` names with the proof
     /// `request` carries: the elevation is stored together with the
     /// session's rotated credential, which the response delivers in its
-    /// metadata; the credential this call came with gains nothing.
+    /// metadata; the credential this call came with gains nothing. The proof
+    /// spends the account's sign-in budget, a wrong one counted against
+    /// `client_ip`.
     pub async fn step_up_complete(
         &self,
         sign_in: &SignIn,
         caller: StepUpCaller<'_>,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
         match caller {
-            StepUpCaller::Token(verified) => self.token_step_up(sign_in, verified, request).await,
+            StepUpCaller::Token(verified) => {
+                self.token_step_up(sign_in, verified, request, client_ip)
+                    .await
+            }
             StepUpCaller::Browser(session) => {
-                self.browser_step_up(sign_in, *session, request).await
+                self.browser_step_up(sign_in, *session, request, client_ip)
+                    .await
             }
         }
+    }
+
+    /// `judging`, the verification of a second-factor proof of
+    /// `profile_id`'s account, within the account's sign-in budget as every
+    /// authority judges one ([`sid_authn::sign_in_security::judged_within_budget`]):
+    /// only a wrong proof is counted.
+    async fn judged_within_budget<T>(
+        sign_in: &SignIn,
+        profile_id: ProfileId,
+        client_ip: Option<std::net::IpAddr>,
+        judging: impl std::future::Future<Output = Result<T, SecondFactorError>>,
+    ) -> Result<T, SecondFactorError> {
+        sid_authn::sign_in_security::judged_within_budget(
+            &crate::sign_in::Rules(sign_in),
+            &profile_id,
+            client_ip,
+            judging,
+            |e| matches!(e, SecondFactorError::AuthenticationFailed),
+        )
+        .await
+        .map_err(crate::sign_in::SignInError::from)?
     }
 
     /// Complete the pending sign-in `pending` that continues by a step-up (a
@@ -1163,19 +1166,13 @@ impl SecondFactors {
         request: CompleteStepUpRequest,
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
-        let identity = pending.profile_id.to_string();
-        sign_in.refuse_if_locked(&identity).await?;
-        let (amr_methods, level, spend) = match self
-            .judge_step_up(sign_in, &pending.id.to_string(), &pending, request)
-            .await
-        {
-            Ok(judged) => judged,
-            Err(SecondFactorError::AuthenticationFailed) => {
-                sign_in.record_failed_login(&identity, client_ip).await?;
-                return Err(SecondFactorError::AuthenticationFailed);
-            }
-            Err(e) => return Err(e),
-        };
+        let (amr_methods, level, spend) = Self::judged_within_budget(
+            sign_in,
+            pending.profile_id,
+            client_ip,
+            self.judge_step_up(sign_in, &pending.id.to_string(), &pending, request),
+        )
+        .await?;
         // Every method the proof records completes the context, at the level
         // it reaches: a passkey's key method with `pop` and `mfa`, a code's
         // own method.
@@ -1261,19 +1258,23 @@ impl SecondFactors {
             ));
         }
         let profile_id = session.profile_id;
-        let mut spend = None;
-        let (amr_methods, target_level) = match method {
+        let (amr_methods, target_level, spend) = match method {
             StepUpMethod::Totp => {
                 let Some(complete_step_up_request::Proof::TotpCode(code)) = request.proof else {
                     return Err(SecondFactorError::MissingField("totp_code"));
                 };
                 require_totp_code_format(&code)?;
-                let (_, secret) = self
+                let (totp, secret) = self
                     .active_totp_seed(sign_in, profile_id)
                     .await?
                     .ok_or(SecondFactorError::NotEnrolled("TOTP authenticator"))?;
                 self.accept_totp(profile_id, &secret.secret, &code).await?;
-                (vec![TOTP_AMR], AuthLevel::Standard)
+                // The elevation commits only while the authenticator is held.
+                let held = FactorSpend::still_held(CredentialFence {
+                    id: totp.id,
+                    data: totp.data,
+                });
+                (vec![TOTP_AMR], AuthLevel::Standard, held)
             }
             StepUpMethod::RecoveryCode => {
                 let Some(complete_step_up_request::Proof::RecoveryCode(code)) = request.proof
@@ -1283,8 +1284,8 @@ impl SecondFactors {
                 // The code is spent in the commit storing the elevation: an
                 // elevation not stored spends nothing, and a spent code
                 // never stays reusable.
-                spend = Some(self.recovery_spend(sign_in, profile_id, &code).await?.0);
-                (vec![RECOVERY_CODE_AMR], AuthLevel::Standard)
+                let spend = self.recovery_spend(sign_in, profile_id, &code).await?.0;
+                (vec![RECOVERY_CODE_AMR], AuthLevel::Standard, spend)
             }
             StepUpMethod::Webauthn => {
                 let Some(complete_step_up_request::Proof::WebauthnAssertion(assertion)) =
@@ -1324,7 +1325,7 @@ impl SecondFactors {
                         }
                         other => internal("finish passkey step-up", other),
                     })?;
-                let (key_amr, _) =
+                let (key_amr, fence) =
                     crate::passkey::record_use(storage.as_ref(), &passkeys, &asserted)
                         .await
                         .map_err(|e| match e {
@@ -1341,11 +1342,14 @@ impl SecondFactors {
                 (
                     sid_authn::webauthn::passkey_amr(key_amr, asserted.user_verified),
                     target,
+                    // The elevation commits only while the passkey is held
+                    // as it asserted.
+                    FactorSpend::still_held(fence),
                 )
             }
             StepUpMethod::Unspecified => return Err(SecondFactorError::MissingField("method")),
         };
-        Ok((amr_methods, target_level, spend))
+        Ok((amr_methods, target_level, Some(spend)))
     }
 
     /// A step-up of the installation session the token `verified` stands
@@ -1356,6 +1360,7 @@ impl SecondFactors {
         sign_in: &SignIn,
         verified: &Verified,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
         verified.require_installation()?;
         // The step-up rotates a bearer token: refused before any proof is
@@ -1374,9 +1379,13 @@ impl SecondFactors {
             .get_session(session_id)
             .await?
             .ok_or(SecondFactorError::SessionEnded)?;
-        let (amr_methods, target_level, spend) = self
-            .judge_step_up(sign_in, &claims.sid, &session, request)
-            .await?;
+        let (amr_methods, target_level, spend) = Self::judged_within_budget(
+            sign_in,
+            profile_id,
+            client_ip,
+            self.judge_step_up(sign_in, &claims.sid, &session, request),
+        )
+        .await?;
 
         let (expected, elevated) = self
             .authenticated(sign_in, session_id, |active| {
@@ -1479,6 +1488,7 @@ impl SecondFactors {
         sign_in: &SignIn,
         session: Session,
         request: CompleteStepUpRequest,
+        client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
         let (Some(replaced), Some(csrf)) = (session.browser_secret_hash, session.browser_csrf)
         else {
@@ -1486,9 +1496,13 @@ impl SecondFactors {
         };
         let profile_id = session.profile_id;
         let session_id = session.id;
-        let (amr_methods, target_level, spend) = self
-            .judge_step_up(sign_in, &session_id.to_string(), &session, request)
-            .await?;
+        let (amr_methods, target_level, spend) = Self::judged_within_budget(
+            sign_in,
+            profile_id,
+            client_ip,
+            self.judge_step_up(sign_in, &session_id.to_string(), &session, request),
+        )
+        .await?;
         let (expected, mut elevated) = self
             .authenticated(sign_in, session_id, |active| {
                 active.elevate(target_level);
@@ -1518,10 +1532,11 @@ impl SecondFactors {
         // Kept for a lost response no longer than a ceremony lasts, nor past
         // the session it names.
         let deadline = (jiff::Timestamp::now() + CEREMONY_TTL).min(elevated.expires_at);
+        let encoded = sid_authn::browser_session::BrowserCsrf::encode(&csrf);
         let sealed = credential
             .retain(
                 sign_in.keys(),
-                &self.browser_step_up_context(&replaced),
+                &self.browser_step_up_context(&encoded),
                 &elevated,
                 deadline,
             )
@@ -1535,9 +1550,9 @@ impl SecondFactors {
         .with_operation(
             sid_core::models::OperationCompletion::new(
                 STEP_UP_NAMESPACE,
-                browser_step_up_key(&replaced)?,
+                browser_step_up_key(&self.issuer, &encoded)?,
                 STEP_UP_METHOD,
-                sid_authn::browser_session::BrowserCsrf::encode(&csrf).as_bytes(),
+                replaced.as_bytes(),
                 sealed,
             )
             .retained_until(deadline),
@@ -1552,7 +1567,6 @@ impl SecondFactors {
             Ok(stored) => stored,
             // Another attempt of this step-up committed first: its cookie.
             Err(SecondFactorError::Store(SidError::OperationCompleted(_))) => {
-                let encoded = sid_authn::browser_session::BrowserCsrf::encode(&csrf);
                 return self
                     .browser_step_up_redeliver(sign_in, &replaced, &encoded)
                     .await?
@@ -1591,17 +1605,18 @@ impl SecondFactors {
     ) -> Result<Option<StepUpCompleted>, SecondFactorError> {
         let storage = sign_in.storage();
         let Some(record) = storage
-            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(replaced)?)
+            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(&self.issuer, csrf)?)
             .await?
         else {
             return Ok(None);
         };
-        if !record.matches(STEP_UP_METHOD, csrf.as_bytes(), None) {
+        // Only the cookie that asked receives the new one again.
+        if !record.matches(STEP_UP_METHOD, replaced.as_bytes(), None) {
             return Err(SecondFactorError::AuthenticationFailed);
         }
         let delivery = sid_authn::sign_in_delivery::RetainedDelivery::open(
             sign_in.keys(),
-            &self.browser_step_up_context(replaced),
+            &self.browser_step_up_context(csrf),
             &record.completion.result,
         )
         .await
@@ -1634,13 +1649,40 @@ impl SecondFactors {
             }))
     }
 
-    /// The sealing context of the browser step-up the cookie whose secret
-    /// hashes to `replaced` asked for.
-    fn browser_step_up_context(&self, replaced: &sid_core::models::BrowserSecretHash) -> String {
+    /// Whether `session`, a live session whose cookie a browser presents with
+    /// the CSRF token `csrf` of a browser step-up, holds the cookie that
+    /// step-up installed: its body was lost after the cookie arrived. Only
+    /// that step-up's result may then be answered again, with no cookie set
+    /// and no effect; any other session answers nothing.
+    pub async fn installed_by_step_up(
+        &self,
+        sign_in: &SignIn,
+        csrf: &str,
+        session: &Session,
+    ) -> Result<bool, SecondFactorError> {
+        let Some(record) = sign_in
+            .storage()
+            .get_operation_result(STEP_UP_NAMESPACE, &browser_step_up_key(&self.issuer, csrf)?)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let delivery = sid_authn::sign_in_delivery::RetainedDelivery::open(
+            sign_in.keys(),
+            &self.browser_step_up_context(csrf),
+            &record.completion.result,
+        )
+        .await
+        .map_err(|e| internal("open the stepped-up cookie", e))?;
+        Ok(delivery.deadline > jiff::Timestamp::now() && delivery.installed(session))
+    }
+
+    /// The sealing context of the browser step-up the page holding the CSRF
+    /// token `csrf` asked for.
+    fn browser_step_up_context(&self, csrf: &str) -> String {
         format!(
-            "step-up-browser:{}:{}",
-            self.issuer,
-            hex::encode(replaced.as_bytes())
+            "step-up-{}",
+            sid_authn::browser_session::BrowserCsrf::operation_key("step-up", &self.issuer, csrf)
         )
     }
 

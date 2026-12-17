@@ -3,17 +3,18 @@
 use super::*;
 use sid_storage::sqlite::SqliteBackend;
 
-/// A value no refresh token of the issuer has ends nothing and is no error
-/// (RFC 7009 §2.2): an access token, a token of another issuer and a repeat
-/// of a revocation alike. The other outcomes need an issued grant and run
-/// through the token endpoint's own tests.
+/// A value that is neither an access token of the issuer nor a refresh
+/// token it holds ends nothing and is no error (RFC 7009 §2.2): a token of
+/// another issuer and a repeat of a revocation alike. The other outcomes
+/// need an issued grant and run through the token endpoints' own tests.
 #[tokio::test]
-async fn an_unknown_value_is_not_a_refresh_token() {
+async fn an_unknown_value_ends_nothing() {
     let store = SqliteBackend::new_in_memory().await.unwrap();
+    let verifier = IssuerVerifier::new("https://sid.example.com".into(), Vec::new());
     assert_eq!(
-        refresh_grant(&store, "client", "not-a-refresh-token")
+        revocation(&store, &verifier, "client", "not-a-token")
             .await
             .unwrap(),
-        RefreshRevocation::NotARefreshToken
+        Revocation::Nothing
     );
 }

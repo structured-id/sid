@@ -58,21 +58,31 @@ pub struct ScimOutboundTarget {
     pub updated_at: Timestamp,
 }
 
-/// Authentication for downstream SCIM API.
+/// Authentication for downstream SCIM API. The target issues these
+/// credentials and the worker must present them, so they are kept sealed
+/// under the key manager with [`outbound_credential_context`], never as
+/// plaintext, and opened only to make a request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutboundAuthConfig {
     /// Static bearer token.
     Bearer {
-        /// Encrypted token value (stored via EncryptedField or vault reference).
-        token_secret: String,
+        /// The sealed token.
+        token: sid_keys::EncryptedField,
     },
     /// OAuth2 client_credentials grant for auto-refreshing tokens.
     OAuth2ClientCredentials {
         token_url: String,
         client_id: String,
-        client_secret: String,
+        /// The sealed client secret.
+        client_secret: sid_keys::EncryptedField,
     },
+}
+
+/// The context a credential of outbound target `target` is sealed under: a
+/// sealed value moved to another target opens to nothing.
+pub fn outbound_credential_context(target: ScimOutboundTargetId) -> String {
+    format!("scim-outbound:{target}")
 }
 
 /// Attribute mapping from SID profile fields to SCIM User attributes.

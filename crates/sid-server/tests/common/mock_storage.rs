@@ -9,6 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use uuid::Uuid;
 
+/// A change another request commits to a credential just before a passkey
+/// write: its removal, or its replacement (a password changed).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub enum Upset {
+    Revoke,
+    Replace,
+}
+
 #[derive(Default)]
 pub struct MockStorageInner {
     profiles: HashMap<ProfileId, Profile>,
@@ -114,6 +123,8 @@ pub struct MockStorageInner {
     /// The next contact settings edit finds its contact made primary by a
     /// move committed after the editor read it.
     primary_moved_before_contact_edit: bool,
+    /// See [`MockStorage::upset_before_next_passkey_write`].
+    upset_before_passkey_write: Option<(CredentialId, Upset)>,
     /// Listing a profile's credentials fails as a storage fault would.
     credential_reads_fail: bool,
     /// Reading an OAuth2 client fails as a storage fault would.
@@ -605,6 +616,14 @@ impl MockStorage {
     #[allow(dead_code)]
     pub fn move_primary_before_next_contact_edit(&self) {
         self.inner.lock().unwrap().primary_moved_before_contact_edit = true;
+    }
+
+    /// The next write of a passkey (a credential created alone, or bound by
+    /// a sign-in's completion) finds `credential` changed by `upset`, as a
+    /// change committed after every check before the write and before it.
+    #[allow(dead_code)]
+    pub fn upset_before_next_passkey_write(&self, credential: CredentialId, upset: Upset) {
+        self.inner.lock().unwrap().upset_before_passkey_write = Some((credential, upset));
     }
 
     /// From now on, listing a profile's credentials fails.
@@ -1596,16 +1615,27 @@ impl GrantStore for MockStorage {
         session: &Session,
         max_sessions: u32,
         proved_by: Option<sid_core::models::SignInProof<'_>>,
+        binds: Option<&Credential>,
         ctx: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         let mut inner = self.inner.lock().unwrap();
+        if binds.is_some() {
+            inner.upset_before_passkey_write();
+        }
         if !inner
             .sessions
             .get(&pending)
-            .is_some_and(|s| s.profile_id == session.profile_id)
+            .is_some_and(|s| s.profile_id == session.profile_id && !s.is_expired())
         {
             return Err(sid_core::Error::Fenced(
                 "the pending sign-in has ended".into(),
+            ));
+        }
+        if binds.is_some_and(|c| {
+            c.profile_id != session.profile_id || inner.credentials.contains_key(&c.id.0)
+        }) {
+            return Err(sid_core::Error::Conflict(
+                "the credential a completion binds".into(),
             ));
         }
         // Atomic like a backend: a failed spend ends nothing.
@@ -1618,7 +1648,14 @@ impl GrantStore for MockStorage {
                 inner.enqueue(&owed)?;
             }
         }
-        inner.create_session(session, max_sessions, proved_by, ctx)
+        let evicted = inner.create_session(session, max_sessions, proved_by, ctx)?;
+        // The credential the completion registers, only with its session.
+        if let Some(credential) = binds {
+            inner
+                .credentials
+                .insert(credential.id.0, credential.clone());
+        }
+        Ok(evicted)
     }
 
     async fn get_session(&self, id: SessionId) -> SidResult<Option<Session>> {
@@ -2731,6 +2768,9 @@ impl CredentialStore for MockStorage {
         ctx: MutationContext,
     ) -> SidResult<()> {
         let mut inner = self.inner.lock().unwrap();
+        if credential.credential_type == CredentialType::WebAuthn {
+            inner.upset_before_passkey_write();
+        }
         // Same invariants as the keys of the real backends: a create never
         // replaces, and one active OPAQUE credential per profile.
         let is_active_password =
@@ -8011,6 +8051,26 @@ impl MockStorageInner {
             ));
         }
         Ok(())
+    }
+
+    /// Apply the change [`MockStorage::upset_before_next_passkey_write`] set,
+    /// once.
+    fn upset_before_passkey_write(&mut self) {
+        let Some((id, upset)) = self.upset_before_passkey_write.take() else {
+            return;
+        };
+        let held = self
+            .credentials
+            .get_mut(&id.0)
+            .expect("the upset credential is stored");
+        match upset {
+            Upset::Revoke => held.status = sid_core::models::credential::CredentialStatus::Revoked,
+            Upset::Replace => {
+                let mut data = held.data.expose().to_vec();
+                data.push(0xA5);
+                held.data = sid_core::models::CredentialData::new(data);
+            }
+        }
     }
 
     /// Commit what `ctx` carries besides the mutation. Called before the

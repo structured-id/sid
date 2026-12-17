@@ -214,8 +214,9 @@ pub struct WebAuthnServer {
 }
 
 impl WebAuthnServer {
-    /// A relying party `rp_id` serving `rp_origin`, whose host must be the RP
-    /// ID or a subdomain of it (WebAuthn Level 3 §5.1.4.1). `ceremonies` and
+    /// A relying party `rp_id` serving the sign-in page at `rp_origin`, held
+    /// to the checks of [`PasskeySignIn::new`](sid_core::models::PasskeySignIn::new)
+    /// on the page's origin (a page may sit under a path). `ceremonies` and
     /// `keys` hold ceremony state shared between replicas and seal it there.
     pub fn new(
         rp_id: &str,
@@ -223,14 +224,8 @@ impl WebAuthnServer {
         ceremonies: Arc<dyn CeremonyStateStore>,
         keys: Arc<dyn KeyManager>,
     ) -> SidResult<Self> {
-        let host = rp_origin
-            .host_str()
-            .ok_or_else(|| SidError::Validation(format!("RP origin {rp_origin} has no host")))?;
-        if host != rp_id && !host.ends_with(&format!(".{rp_id}")) {
-            return Err(SidError::Validation(format!(
-                "RP origin {rp_origin} is not on RP ID {rp_id}"
-            )));
-        }
+        sid_core::models::PasskeySignIn::new(rp_id, &rp_origin.origin().ascii_serialization())
+            .map_err(|e| SidError::Validation(format!("WebAuthn relying party: {e}")))?;
         let domain = AsciiDomain::try_from(rp_id.to_owned())
             .map_err(|e| SidError::Validation(format!("RP ID {rp_id}: {e}")))?;
         Ok(Self {

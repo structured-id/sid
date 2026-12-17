@@ -290,15 +290,13 @@ pub struct SignInParts {
 const LOGIN_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The pending second-factor context a sign-in completes: it ends in the
-/// session's commit, which spends what its factor spends.
+/// session's commit, which spends what its factor spends and stores the
+/// passkey that spend let it register.
 struct Completing<'a> {
     id: SessionId,
     end: &'a SessionEnd,
     spend: Option<FactorSpend>,
-    /// The CSRF token the sign-in page holds for the context: the session
-    /// completing it keeps it, the only one that page has (the completion's
-    /// answer carries none).
-    csrf: Option<sid_core::models::BrowserCsrfToken>,
+    binds: Option<sid_core::models::Credential>,
 }
 
 /// Signing users in for one authority.
@@ -384,6 +382,12 @@ impl SignIn {
     /// alone.
     pub(crate) fn jwt(&self) -> Result<&JwtService, SignInError> {
         self.jwt.as_deref().ok_or(SignInError::BearerNotServed)
+    }
+
+    /// Seconds an access token this host issues lives; refused on a host
+    /// serving browsers alone.
+    pub fn access_token_lifetime(&self) -> Result<i64, SignInError> {
+        Ok(self.jwt()?.issuance().access_token_ttl_secs())
     }
 
     /// Whether this host delivers to `client`: a browser always, a native
@@ -935,6 +939,7 @@ impl SignIn {
                 factors,
                 enrollable,
                 fence,
+                requires_anomaly_step_up,
             } => {
                 let mut session = Session::new_awaiting_second_factor(
                     profile.id,
@@ -944,9 +949,13 @@ impl SignIn {
                 );
                 session.user_agent_fingerprint = device_id;
                 session.external_sign_in = method.external_sign_in();
-                // Kept for as long as the context lives; a completion that
-                // finds none completes nothing.
-                let kept = self.first_factor_proofs.keep(&session, proved_by).await?;
+                // Kept for as long as the context lives, with the step-up the
+                // decision owes; a completion that finds none completes
+                // nothing.
+                let kept = self
+                    .first_factor_proofs
+                    .keep(&session, proved_by, requires_anomaly_step_up)
+                    .await?;
                 if !kept {
                     return Err(SignInError::Expired);
                 }
@@ -1018,6 +1027,17 @@ impl SignIn {
             .await?)
     }
 
+    /// Whether everything `pending` proved so far still holds (its first
+    /// factor and the further factor kept for it): checked before the
+    /// registration it owes binds anything.
+    pub async fn proofs_hold(&self, pending: &Session) -> Result<(), SignInError> {
+        self.first_factor_fence(pending).await?;
+        Ok(self
+            .first_factor_proofs
+            .kept_factor_holds(self.storage.as_ref(), pending)
+            .await?)
+    }
+
     /// The continuation `pending`'s admitted sign-in returns to; `None` for
     /// a context its own first factor started.
     pub async fn admitted_continuation(
@@ -1082,8 +1102,9 @@ impl SignIn {
     /// Sign `profile` in as [`Self::sign_in`] does with `session`, the
     /// completion of the pending second-factor context `pending`: the
     /// context ends (owing what its end names) in the session's own commit,
-    /// which applies only while the context exists and spends `spend` when
-    /// given. Its access tokens stop at once in every process.
+    /// which applies only while the context exists, spends `spend` and
+    /// stores the passkey `binds` when given. Its access tokens stop at once
+    /// in every process.
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_pending(
         &self,
@@ -1094,7 +1115,11 @@ impl SignIn {
         native_key: Option<&str>,
         proved_by: Option<SignInProof<'_>>,
         policy: Option<ActorFence>,
-        (spend, retained): (Option<FactorSpend>, Option<RetainedSignIn<'_>>),
+        (spend, binds, retained): (
+            Option<FactorSpend>,
+            Option<sid_core::models::Credential>,
+            Option<RetainedSignIn<'_>>,
+        ),
     ) -> Result<SignedIn, SignInError> {
         let limit = self.policy.session.max_concurrent_sessions;
         let (signed_in, _) = self
@@ -1110,7 +1135,7 @@ impl SignIn {
                     id: pending.id,
                     end,
                     spend,
-                    csrf: pending.browser_csrf,
+                    binds,
                 }),
                 retained,
             )
@@ -1139,6 +1164,31 @@ impl SignIn {
             &self.pending_host(login_policy),
             pending,
             &method.into(),
+        )
+        .await
+    }
+
+    /// `judging`, a single-use code offered with the method `method` to
+    /// complete `pending`, judged in the order every authority keeps
+    /// ([`sid_authn::second_factor::pending::judge_single_use_code`]) under
+    /// the requirements `login_policy` states now.
+    pub async fn judge_single_use_code<T, E>(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+        method: &str,
+        client_ip: Option<IpAddr>,
+        judging: impl std::future::Future<Output = Result<T, E>>,
+        is_wrong: impl FnOnce(&E) -> bool,
+    ) -> Result<Result<T, E>, SignInError> {
+        sid_authn::second_factor::pending::judge_single_use_code(
+            &self.pending_host(login_policy),
+            &Rules(self),
+            pending,
+            &method.into(),
+            client_ip,
+            judging,
+            is_wrong,
         )
         .await
     }
@@ -1202,6 +1252,19 @@ impl SignIn {
 
     /// Whether the pending sign-in `pending` may register the passkey it
     /// owes now, under the requirements `login_policy` states.
+    /// Keep what `pending`'s first factor established, as a first factor
+    /// keeps it before the context is delivered: for a test that stores a
+    /// pending context itself.
+    #[cfg(test)]
+    pub(crate) async fn keep_first_factor(&self, pending: &Session) {
+        assert!(
+            self.first_factor_proofs
+                .keep(pending, None, false)
+                .await
+                .unwrap()
+        );
+    }
+
     pub async fn may_register_passkey(
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
@@ -1215,19 +1278,67 @@ impl SignIn {
     }
 
     /// Complete the pending sign-in `pending` once it registered the passkey
-    /// it owed, delivered to `client` as a second-factor completion is.
+    /// it owed, delivered to `client` as a second-factor completion is; with
+    /// `binds`, the verified passkey not yet stored, bound by that
+    /// completion's own commit, or alone where its first assertion is owed
+    /// next (see [`sid_authn::second_factor::pending::RegistrationCompletion`]).
     pub async fn complete_registration(
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
         pending: Session,
         client: CeremonyClient,
         native_key: Option<&str>,
-    ) -> Result<SignedIn, SignInError> {
+        binds: Option<sid_core::models::Credential>,
+    ) -> Result<sid_authn::second_factor::pending::RegistrationCompletion, SignInError> {
         sid_authn::second_factor::pending::complete_registration(
             &self.pending_host(login_policy),
             pending,
             client,
             native_key,
+            binds,
+        )
+        .await
+    }
+
+    /// Name `passkey` as the one `pending`'s own registration binds, before
+    /// it is bound.
+    pub async fn registers(
+        &self,
+        pending: &Session,
+        passkey: sid_core::models::CredentialId,
+    ) -> Result<(), SignInError> {
+        if !self.first_factor_proofs.registers(pending, passkey).await? {
+            return Err(SignInError::Expired);
+        }
+        Ok(())
+    }
+
+    /// Whether `session`'s cookie, presented with a pending context's CSRF
+    /// token `csrf`, is the one that context's completion installed: only
+    /// that completion's result may then be answered again.
+    pub async fn installed_by_completion(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        csrf: &str,
+        session: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::installed_by_completion(
+            &self.pending_host(login_policy),
+            csrf,
+            session,
+        )
+        .await
+    }
+
+    /// Whether `pending`'s own registration bound the passkey it named.
+    pub async fn registered_own_passkey(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<bool, SignInError> {
+        sid_authn::second_factor::pending::registered_own_passkey(
+            &self.pending_host(login_policy),
+            pending,
         )
         .await
     }
@@ -1350,10 +1461,10 @@ impl SignIn {
         };
         match client {
             CeremonyClient::Browser => {
+                // The new cookie comes with its own CSRF token: the pending
+                // context's token proves only that operation, to receive its
+                // result again, never an action of the new session.
                 let credential = BrowserCredential::bind(&mut session);
-                if let Some(kept) = pending.as_ref().and_then(|p| p.csrf) {
-                    session.browser_csrf = Some(kept);
-                }
                 let csrf = session.browser_csrf.as_ref().map(BrowserCsrf::encode);
                 let retained = match retained {
                     Some(retained) => {
@@ -1549,12 +1660,26 @@ impl SignIn {
         #[cfg(feature = "test-support")]
         crate::session_commit_barrier::reached().await;
         let stored = match pending {
-            Some(Completing { id, end, spend, .. }) => {
+            Some(Completing {
+                id,
+                end,
+                spend,
+                binds,
+                ..
+            }) => {
                 if let Some(spend) = spend {
                     ctx = spend.into_context(ctx);
                 }
                 self.storage
-                    .complete_pending_session(id, end, session, limit, proved_by, ctx)
+                    .complete_pending_session(
+                        id,
+                        end,
+                        session,
+                        limit,
+                        proved_by,
+                        binds.as_ref(),
+                        ctx,
+                    )
                     .await
             }
             None => {
@@ -1664,7 +1789,7 @@ pub(crate) fn unavailable(cause: impl std::fmt::Display) -> SignInError {
 }
 
 /// The rules' view of a sign-in of a local Profile.
-struct Rules<'a>(&'a SignIn);
+pub(crate) struct Rules<'a>(pub(crate) &'a SignIn);
 
 #[async_trait::async_trait]
 impl SignInSecurityHost for Rules<'_> {
@@ -1705,6 +1830,25 @@ impl SignInSecurityHost for Rules<'_> {
 
     async fn record_ip_reputation(&self, ip: &str) -> sid_core::Result<()> {
         self.0.storage.record_ip_reputation_event(ip, true).await
+    }
+
+    /// The address's reputation learns of the failure; it is advisory
+    /// evidence for later scoring, not a limit, so a failed write passes.
+    async fn record_failed_sign_in(
+        &self,
+        _account: &ProfileId,
+        client_ip: Option<IpAddr>,
+    ) -> Result<(), SignInRefusal> {
+        if let Some(ip) = client_ip
+            && let Err(e) = self
+                .0
+                .storage
+                .record_ip_reputation_event(&ip.to_string(), false)
+                .await
+        {
+            warn!(error = %e, "failed to record IP reputation event");
+        }
+        Ok(())
     }
 }
 
@@ -1825,9 +1969,16 @@ impl PendingSignInHost for PendingHost<'_> {
         &self.sign_in.issuer
     }
 
-    async fn requirements(&self, owner: ProfileId) -> Result<LoginRequirements, SignInError> {
+    async fn requirements(
+        &self,
+        owner: ProfileId,
+        client_id: Option<&str>,
+    ) -> Result<LoginRequirements, SignInError> {
         self.sign_in
-            .for_account(&organization_requirements(self.login_policy).await?, owner)
+            .for_account(
+                &requirements_for(self.login_policy, client_id).await?,
+                owner,
+            )
             .await
     }
 
@@ -1875,7 +2026,7 @@ impl PendingSignInHost for PendingHost<'_> {
                 completion.native_key,
                 completion.proved_by.as_ref().map(FirstFactorFence::proof),
                 completion.policy,
-                (completion.spend, retained),
+                (completion.spend, completion.binds, retained),
             )
             .await
         {

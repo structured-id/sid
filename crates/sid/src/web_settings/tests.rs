@@ -17,6 +17,52 @@ fn field(e: WebSettingsError) -> &'static str {
     }
 }
 
+/// The passkey sign-in of an installation on a shared host is fixed once: a
+/// repeated preparation with the same pair writes nothing, another pair is
+/// refused and the first stays, and the pair outlives later changes of the
+/// other settings.
+#[tokio::test]
+async fn a_passkey_sign_in_is_fixed_once() {
+    let storage: Arc<dyn StorageBackend> = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .await
+            .unwrap(),
+    );
+    let web = WebSettingsAdmin::new(storage.clone(), &own());
+    let pair =
+        sid_core::models::PasskeySignIn::new("sid.example.com", "https://sid.example.com").unwrap();
+    let audit = || AuditEntry::system("test", "web_settings").into();
+    web.pin_passkey_sign_in(&pair, audit()).await.unwrap();
+    let pinned = storage.web_settings().await.unwrap().unwrap();
+    assert_eq!(pinned.passkey_sign_in.as_ref(), Some(&pair));
+
+    web.pin_passkey_sign_in(&pair, audit()).await.unwrap();
+    assert_eq!(
+        storage.web_settings().await.unwrap().unwrap().revision,
+        pinned.revision,
+        "a repeat wrote again"
+    );
+    let other =
+        sid_core::models::PasskeySignIn::new("example.org", "https://login.example.org").unwrap();
+    assert_eq!(
+        field(web.pin_passkey_sign_in(&other, audit()).await.unwrap_err()),
+        "passkey_sign_in"
+    );
+
+    web.place_console("https://sid.example.com/i/acme/admin/", audit())
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .web_settings()
+            .await
+            .unwrap()
+            .unwrap()
+            .passkey_sign_in,
+        Some(pair)
+    );
+}
+
 /// A site name is stored trimmed; an empty one removes the name; one with a
 /// control character is no one-line label and is refused.
 #[test]

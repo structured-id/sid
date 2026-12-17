@@ -105,6 +105,32 @@ fn make_confidential_client() -> OAuth2Client {
     }
 }
 
+/// A client holds its own static claim mappings, in the stored form every
+/// edition reads: the transform as `"uppercase"`, the condition under
+/// `"when"`. They survive the client's storage form unchanged.
+#[test]
+fn a_client_carries_its_claim_mappings() {
+    let mut client = make_confidential_client();
+    client.claim_mappings = vec![ClaimMapping {
+        source: "profile.metadata.department".into(),
+        target: "department".into(),
+        transform: Some(crate::models::ClaimTransform::Uppercase),
+        condition: Some("scope:hr".into()),
+    }];
+    let stored = serde_json::to_value(&client).unwrap();
+    assert_eq!(
+        stored["claim_mappings"],
+        serde_json::json!([{
+            "source": "profile.metadata.department",
+            "target": "department",
+            "transform": "uppercase",
+            "when": "scope:hr",
+        }])
+    );
+    let read: OAuth2Client = serde_json::from_value(stored).unwrap();
+    assert_eq!(read.claim_mappings, client.claim_mappings);
+}
+
 /// Only a registered post-logout URI is followed, compared exactly: a prefix,
 /// another query or a redirect URI of the client does not qualify (OIDC
 /// RP-Initiated Logout 1.0 §3).

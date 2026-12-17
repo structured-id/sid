@@ -184,6 +184,27 @@ fn the_binding_presentation_is_an_issuer_field() {
 /// A destination has one producer: a second mapping to it is a conflict,
 /// with another condition and with an equal value too. Bug prevented: the
 /// later mapping silently replaced the earlier one.
+// A producer other than the holder's disclosure adds only plain
+// attributes; the disclosure's own mapping of a standard claim stays
+// permitted, since `validate` takes it from its authorized source.
+#[test]
+fn enrichment_adds_neither_issuer_fields_nor_standard_claims() {
+    assert_eq!(enrichment_attribute("crm_id"), Ok(()));
+    assert_eq!(
+        enrichment_attribute("sub"),
+        Err(ClaimContractError::SystemField {
+            target: "sub".into()
+        })
+    );
+    assert_eq!(
+        enrichment_attribute("email"),
+        Err(ClaimContractError::DisclosedField {
+            target: "email".into()
+        })
+    );
+    assert_eq!(validate(&[mapping("profile.email", "email")]), Ok(()));
+}
+
 #[test]
 fn a_destination_has_one_producer() {
     let mut when_hr = mapping("literal(acme)", "org");

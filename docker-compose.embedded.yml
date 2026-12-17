@@ -7,7 +7,11 @@
 #   1. Copy this file to your project
 #   2. Merge it with your docker-compose.yml
 #      (or `docker compose -f docker-compose.yml -f docker-compose.embedded.yml up`)
-#   3. Set SID_ISSUER to the URL your application and browsers reach SID at
+#   3. Set SID_ISSUER to the URL your application and browsers reach SID at,
+#      and SID_RP_ORIGIN / SID_RP_ID to the origin and domain of its sign-in
+#      pages (passkeys are bound to them; there is no default). On this
+#      machine alone:
+#        SID_RP_ORIGIN=http://localhost:8090 SID_RP_ID=localhost docker compose ... up
 #   4. SID generates its keys on first start
 #
 # To keep SID's data in your PostgreSQL instead, add
@@ -25,6 +29,10 @@ services:
     environment:
       # The URL clients and browsers use; it names every token SID issues.
       SID_ISSUER: "${SID_ISSUER:-http://localhost:8090}"
+      # Where the sign-in pages are served: the passkey relying party. Not
+      # defaulted, so a public address never inherits a local relying party.
+      SID_RP_ORIGIN: "${SID_RP_ORIGIN:?set SID_RP_ORIGIN to the origin of the sign-in pages}"
+      SID_RP_ID: "${SID_RP_ID:?set SID_RP_ID to the domain passkeys are registered for}"
       RUST_LOG: "${SID_LOG_LEVEL:-sid=info}"
     ports:
       - "${SID_HTTP_PORT:-8090}:8080"

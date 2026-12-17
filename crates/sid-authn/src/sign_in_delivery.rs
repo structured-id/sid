@@ -305,6 +305,14 @@ impl RetainedDelivery {
         }
     }
 
+    /// Whether this delivery installed `session`'s browser cookie: it names
+    /// `session`, and the cookie it delivered is the one `session` stores.
+    pub fn installed<O>(&self, session: &Session<O>) -> bool {
+        session.id == self.session_id
+            && matches!(&self.credential, Opened::Browser(credential)
+                if session.browser_secret_hash == Some(credential.0.hash()))
+    }
+
     /// The same sign-in delivered again for the stored `session` it names:
     /// a browser's only while that session still stores this credential's
     /// hash; none for any other session.

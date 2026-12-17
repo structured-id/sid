@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use sid_core::models::ProfileId;
+use sid_core::models::claim_mapping::DISCLOSED_CLAIMS;
 
 fn mapping(source: &str, target: &str) -> ClaimMapping {
     ClaimMapping {

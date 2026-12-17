@@ -369,7 +369,12 @@ impl CacheBackend for InMemoryCacheBackend {
     async fn publish(&self, channel: &str, message: &[u8]) -> CacheResult<()> {
         let channels = self.channels.lock().unwrap();
         if let Some(tx) = channels.get(channel) {
-            let _ = tx.send(message.to_vec()); // Ignore if no subscribers.
+            match tx.send(message.to_vec()) {
+                Ok(_) => {}
+                // No subscriber holds the channel now: a message published
+                // with nobody listening reaches nobody, as on a shared cache.
+                Err(_unheard) => {}
+            }
         }
         Ok(())
     }

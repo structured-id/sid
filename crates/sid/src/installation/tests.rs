@@ -36,14 +36,87 @@ impl Drop for MasterKey {
 
 fn settings(master: &MasterKey, management: Option<Management>) -> InstallationSettings {
     InstallationSettings {
-        issuer: Url::parse("https://id.sid.example.com").unwrap(),
         master_key: master.path(),
         crypto: Arc::new(sid_crypto::RustCryptoPrimitives::new()),
         cache: Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
         access_token_ttl: AccessTokenTtl::default(),
         management,
         sod_warnings: Vec::new(),
+        issuer_selection: IssuerSelection::ProvisionAtRoot {
+            issuer: Url::parse("https://id.sid.example.com").unwrap(),
+        },
     }
+}
+
+/// An installation opened as registered finds only what its preparation
+/// stored: on an empty store nothing is created and the open refuses, a
+/// stored issuer with another handle refuses, and the registered one opens
+/// as itself.
+#[tokio::test]
+async fn a_registered_open_creates_nothing() {
+    let master = MasterKey::new();
+    let storage = sqlite().await;
+    let handle = sid_core::models::oidc_issuer::IssuerHandle::generate();
+    let registered = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(handle.clone()),
+        ..settings(&master, None)
+    };
+    let refused = Installation::open(storage.clone(), registered).await;
+    assert!(
+        matches!(refused, Err(InstallationError::NotPrepared("organization"))),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.instance_organization().await.unwrap().is_none());
+
+    // Provisioned: its issuer carries a handle of its own.
+    let opened = Installation::open(storage.clone(), settings(&master, None))
+        .await
+        .unwrap();
+    let other = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(handle),
+        ..settings(&master, None)
+    };
+    assert!(matches!(
+        Installation::open(storage.clone(), other).await,
+        Err(InstallationError::IssuerMismatch { .. })
+    ));
+    let same = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(opened.issuer.handle.clone()),
+        ..settings(&master, None)
+    };
+    let reopened = Installation::open(storage.clone(), same).await.unwrap();
+    assert_eq!(reopened.issuer.id, opened.issuer.id);
+    assert_eq!(reopened.organization.id, opened.organization.id);
+}
+
+/// A registered open checks the binding before it changes anything: a store
+/// whose issuer is not the registered one keeps its management as it was.
+/// Bug prevented: an installation opened on the wrong store recorded central
+/// management (and claimed unowned applications) before it was refused.
+#[tokio::test]
+async fn a_registered_open_on_the_wrong_store_changes_nothing() {
+    let master = MasterKey::new();
+    let storage = sqlite().await;
+    Installation::open(storage.clone(), settings(&master, None))
+        .await
+        .unwrap();
+    let before = storage.bootstrap_policy().await.unwrap();
+    let wrong = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(
+            sid_core::models::oidc_issuer::IssuerHandle::generate(),
+        ),
+        ..settings(&master, Some(Management::Central))
+    };
+    assert!(matches!(
+        Installation::open(storage.clone(), wrong).await,
+        Err(InstallationError::IssuerMismatch { .. })
+    ));
+    assert_eq!(
+        storage.bootstrap_policy().await.unwrap(),
+        before,
+        "the refused open recorded central management"
+    );
 }
 
 /// Whether a claim is stored.
@@ -316,7 +389,9 @@ async fn the_cluster_kek_rotates_without_touching_the_opaque_setup() {
 async fn an_issuer_without_a_host_is_refused() {
     let master = MasterKey::new();
     let mut hostless = settings(&master, None);
-    hostless.issuer = Url::parse("unix:/run/sid").unwrap();
+    hostless.issuer_selection = IssuerSelection::ProvisionAtRoot {
+        issuer: Url::parse("unix:/run/sid").unwrap(),
+    };
     assert!(matches!(
         Installation::open(sqlite().await, hostless).await,
         Err(InstallationError::IssuerHost(_))

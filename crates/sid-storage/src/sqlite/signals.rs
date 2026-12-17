@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Anomaly events, IP reputation and the IP allowlist for SQLite backend.
 
+use super::{SqliteBackend, col, fmt_dt, uuid_col};
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{AnomalyEventId, AnomalyEventRecord, IpReputation, MutationContext},
 };
-use sqlx::Row;
-
-use super::{SqliteBackend, col, fmt_dt, parse_dt, uuid_col};
 
 fn row_to_anomaly_event(row: &sqlx::sqlite::SqliteRow) -> SidResult<AnomalyEventRecord> {
     Ok(AnomalyEventRecord {
@@ -18,7 +16,7 @@ fn row_to_anomaly_event(row: &sqlx::sqlite::SqliteRow) -> SidResult<AnomalyEvent
         description: col(row, "description")?,
         risk_score: col(row, "risk_score")?,
         reaction: col(row, "reaction")?,
-        timestamp: parse_dt(&row.get::<String, _>("timestamp")),
+        timestamp: super::dt_col(row, "timestamp")?,
     })
 }
 
@@ -352,7 +350,7 @@ fn allowlist_rows(
             Ok((
                 col(row, "cidr")?,
                 col(row, "description")?,
-                parse_dt(&row.get::<String, _>("created_at")),
+                super::dt_col(row, "created_at")?,
             ))
         })
         .collect()

@@ -174,25 +174,35 @@ struct ReadyChange {
 pub struct Passwords<'a> {
     sign_in: &'a SignIn,
     operations: &'a PasswordOperations,
+    /// The login policy in force, which says whether a passkey counts as a
+    /// second factor of the account.
+    login_policy: &'a dyn LoginPolicySource,
 }
 
 impl<'a> Passwords<'a> {
-    pub fn new(sign_in: &'a SignIn, operations: &'a PasswordOperations) -> Self {
+    pub fn new(
+        sign_in: &'a SignIn,
+        operations: &'a PasswordOperations,
+        login_policy: &'a dyn LoginPolicySource,
+    ) -> Self {
         Self {
             sign_in,
             operations,
+            login_policy,
         }
     }
 
     /// Refuse unless `caller` may change its own password now; answer
     /// whether the change must prove the current password.
     async fn change_authority(&self, caller: &Caller) -> Result<bool, PasswordError> {
-        let policy = self.sign_in.policy();
+        let passkey_satisfies_mfa = crate::sign_in::organization_requirements(self.login_policy)
+            .await?
+            .passkey_satisfies_mfa;
         Ok(sid_authn::credential_enrollment::password_change_authority(
             self.sign_in.storage().as_ref(),
             caller,
-            policy.auth.passkey_satisfies_mfa,
-            policy.password.change_current_password,
+            passkey_satisfies_mfa,
+            self.sign_in.policy().password.change_current_password,
         )
         .await?)
     }
@@ -629,7 +639,7 @@ impl<'a> PasswordResets<'a> {
         resets: Option<&'a PasswordResetService>,
     ) -> Self {
         Self {
-            passwords: Passwords::new(sign_in, operations),
+            passwords: Passwords::new(sign_in, operations, login_policy),
             login_policy,
             resets,
         }
@@ -905,12 +915,38 @@ impl<'a> PasswordResets<'a> {
             }
         }
 
-        // The reset proved only the mailbox. The password is already
-        // replaced; whether that proof also signs the user in is decided as
-        // every sign-in is, under the organization's requirements now.
-        let Some(requirements) = self.reset_requirements(profile_id).await else {
-            return Ok(None);
-        };
+        // The password is replaced and the reset is done, whatever follows:
+        // the sign-in after it is optional. A refusal of it is a decision,
+        // and a failure to make it is reported as one, never as the reset's.
+        match self
+            .sign_in_after_reset(profile_id, &new_password, (client, client_ip, user_agent))
+            .await
+        {
+            Ok(signed_in) => Ok(signed_in),
+            Err(failed) => {
+                warn!(
+                    "Password reset completed for profile {}; its sign-in could not be made: {}",
+                    profile_id, failed
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// The sign-in a completed reset of `profile_id` gives `client` with
+    /// `new_password`, when the account and the rules admit it; `None` when
+    /// they decide against it. An error is a failure to make it.
+    async fn sign_in_after_reset(
+        &self,
+        profile_id: ProfileId,
+        new_password: &Credential,
+        (client, client_ip, user_agent): (CeremonyClient, Option<std::net::IpAddr>, Option<&str>),
+    ) -> Result<Option<SignedIn>, PasswordError> {
+        let storage = self.sign_in().storage();
+        // The reset proved only the mailbox; whether that proof also signs
+        // the user in is decided as every sign-in is, under the
+        // organization's requirements now.
+        let requirements = crate::sign_in::organization_requirements(self.login_policy).await?;
         // An account protected by more than a password is not signed in by
         // it: the new password still has to pass the account's second factor
         // at sign-in.
@@ -935,12 +971,12 @@ impl<'a> PasswordResets<'a> {
         // The reset's sign-in is a sign-in like any other: the sign-in rules
         // (lockout, anomalies, address) and the login requirements judge it,
         // and its session records the client's device and address. One they
-        // do not admit, or cannot judge, leaves the reset successful with no
-        // session, as an account with a second factor is left.
+        // do not admit leaves the reset without a session, as an account
+        // with a second factor is left; one they cannot judge is a failure.
         let method = LoginMethod::Password;
         let assurance = method.auth_level(requirements.passkey_satisfies_mfa);
         let amr = method.amr();
-        if let Err(refused) = self
+        match self
             .sign_in()
             .evaluate(
                 profile_id,
@@ -960,11 +996,15 @@ impl<'a> PasswordResets<'a> {
             )
             .await
         {
-            info!(
-                "Password reset completed for profile {}; sign-in not admitted: {}",
-                profile_id, refused
-            );
-            return Ok(None);
+            Ok(_) => {}
+            Err(refused @ crate::sign_in::SignInError::Rules(_)) => {
+                info!(
+                    "Password reset completed for profile {}; sign-in not admitted: {}",
+                    profile_id, refused
+                );
+                return Ok(None);
+            }
+            Err(failed) => return Err(failed.into()),
         }
         let policy = requirements.fence;
         let profile = storage
@@ -991,25 +1031,6 @@ impl<'a> PasswordResets<'a> {
             .await?;
         info!("Password reset completed for profile {}", profile_id);
         Ok(Some(signed_in))
-    }
-
-    /// The organization's login requirements a reset's sign-in of
-    /// `profile_id` is judged under now; `None` when they cannot be read,
-    /// which leaves the reset without a sign-in.
-    async fn reset_requirements(
-        &self,
-        profile_id: ProfileId,
-    ) -> Option<sid_authn::login_policy::LoginRequirements> {
-        match self.login_policy.requirements(None).await {
-            Ok(requirements) => Some(requirements),
-            Err(e) => {
-                info!(
-                    "Password reset completed for profile {}; sign-in not admitted: {}",
-                    profile_id, e
-                );
-                None
-            }
-        }
     }
 
     /// The reset session `id` while it is verified and unexpired.

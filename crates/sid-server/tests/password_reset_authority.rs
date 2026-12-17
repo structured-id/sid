@@ -379,6 +379,49 @@ async fn a_reset_the_sign_in_rules_refuse_succeeds_without_a_session() {
     assert_eq!(passwords.len(), 1, "the password was not replaced");
 }
 
+/// A reset whose replacement password committed succeeds even when the
+/// optional sign-in after it cannot be made (the store fails while it is
+/// prepared): the answer is the reset without a session, the new password
+/// stands, and the client signs in with it. Bug prevented: a committed reset
+/// answered as failed, so the user was told the password was not changed.
+#[tokio::test]
+async fn a_committed_reset_stands_when_its_sign_in_cannot_be_made() {
+    let profile = test_profile();
+    let storage = MockStorage::new().with_profile(profile.clone());
+    let svc = TestServices::new(storage);
+    let context = verified_reset(&svc, &profile).await;
+    let started = client::start(NEW_PASSWORD);
+    let executed = svc
+        .auth
+        .execute_password_reset(Request::new(ExecutePasswordResetRequest {
+            operation_id: context.operation_id.clone(),
+            registration_request: started.request.clone(),
+        }))
+        .await
+        .expect("the OPAQUE start of the replacement password")
+        .into_inner();
+    // The store fails reading the profile from here on: the commit reads
+    // none, the sign-in after it does.
+    svc.mock_storage.fail_profile_reads();
+
+    let done = svc
+        .auth
+        .complete_password_reset(Request::new(CompletePasswordResetRequest {
+            operation_id: context.operation_id,
+            registration_record: client::finish(
+                started,
+                NEW_PASSWORD,
+                &executed.registration_response,
+            ),
+            proof: None,
+        }))
+        .await
+        .expect("the committed reset is answered as done")
+        .into_inner();
+    assert!(done.session_id.is_none(), "no session was made");
+    assert!(svc.mock_storage.sessions_of(profile.id) == 0);
+}
+
 /// A password-only account keeps its email reset path: it is signed in with
 /// the new password.
 #[tokio::test]

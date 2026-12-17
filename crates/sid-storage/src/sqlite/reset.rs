@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Password reset sessions for SQLite backend.
 
+use super::profile::insert_credential;
+use super::session::row_to_session;
+use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, uuid_col};
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
@@ -8,11 +11,6 @@ use sid_core::{
         ResetSessionId, Session, SessionEnd,
     },
 };
-use sqlx::Row;
-
-use super::profile::insert_credential;
-use super::session::row_to_session;
-use super::{SqliteBackend, col, fmt_dt, fmt_dt_opt, parse_dt, parse_dt_opt, uuid_col};
 
 fn row_to_reset_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<PasswordResetSession> {
     Ok(PasswordResetSession {
@@ -25,10 +23,10 @@ fn row_to_reset_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<PasswordRese
         status: col::<String>(row, "status")?
             .parse()
             .map_err(SidError::Storage)?,
-        created_at: parse_dt(&row.get::<String, _>("created_at")),
-        expires_at: parse_dt(&row.get::<String, _>("expires_at")),
-        verified_at: parse_dt_opt(row.get("verified_at")),
-        completed_at: parse_dt_opt(row.get("completed_at")),
+        created_at: dt_col(row, "created_at")?,
+        expires_at: dt_col(row, "expires_at")?,
+        verified_at: dt_col_opt(row, "verified_at")?,
+        completed_at: dt_col_opt(row, "completed_at")?,
     })
 }
 

@@ -67,8 +67,155 @@ pub struct WebSettings {
     /// The name an administrator gave the installation's site; `None` while
     /// none was given. It names the site, never its organization.
     pub site_name: Option<String>,
+    /// The main passkey sign-in of an installation served on a shared host,
+    /// fixed when the installation was prepared. A standalone or embedded
+    /// installation takes its own from its settings and stores none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_sign_in: Option<PasskeySignIn>,
     /// Changes of these settings so far: 0 while never changed.
     pub revision: u64,
+}
+
+/// The installation's main passkey sign-in: the WebAuthn RP ID its
+/// credentials are scoped to and the exact origin of its main sign-in page.
+/// Its source is the installation's settings when it is served alone and
+/// its stored web settings when it shares a host; an issuer URL, cookie
+/// scope, console address or request host never stands in for it. Every
+/// value of this type passed the checks of [`PasskeySignIn::new`], a stored
+/// one included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredPasskeySignIn", into = "StoredPasskeySignIn")]
+pub struct PasskeySignIn {
+    rp_id: String,
+    main_origin: url::Url,
+}
+
+/// Why a passkey sign-in pair is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PasskeySignInError {
+    #[error("the RP ID {0:?} is not a lowercase domain name")]
+    RpId(String),
+    #[error("the origin is not a URL: {0}")]
+    NotAUrl(String),
+    #[error("the origin must be one origin: scheme, host and optional port")]
+    NotAnOrigin,
+    #[error("the origin must be https (http only at localhost)")]
+    Insecure,
+    #[error("the origin's host {host} is neither the RP ID {rp_id} nor one of its subdomains")]
+    UnrelatedHost { host: String, rp_id: String },
+}
+
+impl PasskeySignIn {
+    /// The pair `rp_id` and `main_origin`, checked: the origin is exactly
+    /// one origin, in a secure context (WebAuthn Level 3 §5.1.4.1, with
+    /// localhost potentially trustworthy under W3C Secure Contexts §3.1),
+    /// its host is a domain, and the RP ID is that host or a registrable
+    /// domain suffix of it, so the main route works without Related Origins
+    /// (see [`is_registrable_suffix_of_or_equal_to`]).
+    pub fn new(rp_id: &str, main_origin: &str) -> Result<Self, PasskeySignInError> {
+        let domain_label = |label: &str| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if !rp_id.split('.').all(domain_label) {
+            return Err(PasskeySignInError::RpId(rp_id.to_owned()));
+        }
+        let url =
+            url::Url::parse(main_origin).map_err(|e| PasskeySignInError::NotAUrl(e.to_string()))?;
+        let exact = url.origin().is_tuple()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none();
+        if !exact {
+            return Err(PasskeySignInError::NotAnOrigin);
+        }
+        // A domain: an address is never an RP ID's host.
+        let Some(url::Host::Domain(host)) = url.host() else {
+            return Err(PasskeySignInError::NotAnOrigin);
+        };
+        let secure = url.scheme() == "https" || (url.scheme() == "http" && host == "localhost");
+        if !secure {
+            return Err(PasskeySignInError::Insecure);
+        }
+        if !is_registrable_suffix_of_or_equal_to(rp_id, host) {
+            return Err(PasskeySignInError::UnrelatedHost {
+                host: host.to_owned(),
+                rp_id: rp_id.to_owned(),
+            });
+        }
+        Ok(Self {
+            rp_id: rp_id.to_owned(),
+            main_origin: url,
+        })
+    }
+
+    /// The WebAuthn RP ID.
+    pub fn rp_id(&self) -> &str {
+        &self.rp_id
+    }
+
+    /// The exact origin of the main sign-in page.
+    pub fn main_origin(&self) -> &url::Url {
+        &self.main_origin
+    }
+}
+
+/// Whether `rp_id` is `host` or a registrable domain suffix of it (HTML,
+/// "is a registrable domain suffix of or is equal to", step 4; WebAuthn
+/// Level 3 §5.1.4.1). Equal names qualify whatever they are, a private
+/// single-label name included. Otherwise `rp_id` ends `host` at a label
+/// boundary, is no public suffix itself, and is not shorter than `host`'s
+/// registrable domain: `co.uk` is no RP ID for `login.example.co.uk`, and
+/// `localhost` none for `a.localhost`.
+fn is_registrable_suffix_of_or_equal_to(rp_id: &str, host: &str) -> bool {
+    if rp_id == host {
+        return true;
+    }
+    let at_label = host
+        .strip_suffix(rp_id)
+        .is_some_and(|rest| rest.ends_with('.'));
+    if !at_label {
+        return false;
+    }
+    let Some(registrable) = psl::domain(host.as_bytes()) else {
+        // A host that is itself a public suffix has no registrable suffix.
+        return false;
+    };
+    let registrable = registrable.as_bytes();
+    // `rp_id` is the registrable domain or a name under it.
+    rp_id.as_bytes() == registrable
+        || rp_id
+            .as_bytes()
+            .strip_suffix(registrable)
+            .is_some_and(|rest| rest.ends_with(b"."))
+}
+
+/// The stored form of [`PasskeySignIn`], checked again when read.
+#[derive(Serialize, Deserialize)]
+struct StoredPasskeySignIn {
+    rp_id: String,
+    main_origin: String,
+}
+
+impl TryFrom<StoredPasskeySignIn> for PasskeySignIn {
+    type Error = PasskeySignInError;
+
+    fn try_from(stored: StoredPasskeySignIn) -> Result<Self, Self::Error> {
+        Self::new(&stored.rp_id, &stored.main_origin)
+    }
+}
+
+impl From<PasskeySignIn> for StoredPasskeySignIn {
+    fn from(pair: PasskeySignIn) -> Self {
+        Self {
+            rp_id: pair.rp_id,
+            main_origin: pair.main_origin.origin().ascii_serialization(),
+        }
+    }
 }
 
 /// What an installation holds now, counted when its site summary is read.

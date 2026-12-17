@@ -76,7 +76,7 @@ impl SqliteAuditLog {
         record.hash = compute_record_hash(&record);
 
         let ts_str = millis_text(&record.timestamp);
-        let metadata_str = serde_json::to_string(&record.metadata).unwrap_or_default();
+        let metadata_str = record.metadata.to_string();
 
         // Insert record
         sqlx::query(
@@ -360,41 +360,49 @@ fn digest(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<AuditDigest, Au
     AuditDigest::stored(&row.get::<Vec<u8>, _>(column), column)
 }
 
+/// The record `row` holds. A value it cannot hold (an unknown actor or
+/// outcome, unreadable metadata, time or address) fails the read: read as a
+/// default, a corrupt record would stand in for another one.
 fn row_to_audit_record(row: &sqlx::sqlite::SqliteRow) -> Result<AuditRecord, AuditError> {
-    let actor_type = match row.get::<String, _>("actor_type").as_str() {
-        "admin" => ActorType::Admin,
-        "service" => ActorType::Service,
-        "machine" => ActorType::Machine,
-        "connector" => ActorType::Connector,
-        "system" => ActorType::System,
-        _ => ActorType::User,
+    let corrupt = |column: &str, e: &dyn std::fmt::Display| {
+        AuditError::Other(format!("audit record column {column}: {e}"))
     };
-    let outcome = match row.get::<String, _>("outcome").as_str() {
-        "failure" => AuditOutcome::Failure,
-        "denied" => AuditOutcome::Denied,
-        _ => AuditOutcome::Success,
+    let actor_type: ActorType = row
+        .get::<String, _>("actor_type")
+        .parse()
+        .map_err(|e: String| corrupt("actor_type", &e))?;
+    let outcome: AuditOutcome = row
+        .get::<String, _>("outcome")
+        .parse()
+        .map_err(|e: String| corrupt("outcome", &e))?;
+    // No metadata stored is none; stored metadata must be read as written.
+    let metadata = match row.get::<Option<String>, _>("metadata") {
+        None => serde_json::Value::Null,
+        Some(text) => serde_json::from_str(&text).map_err(|e| corrupt("metadata", &e))?,
     };
-    let metadata: serde_json::Value = row
-        .get::<Option<String>, _>("metadata")
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let ts_str: String = row.get("timestamp");
-    let timestamp = ts_str.parse().unwrap_or_else(|_| jiff::Timestamp::now());
+    let timestamp = row
+        .get::<String, _>("timestamp")
+        .parse()
+        .map_err(|e: jiff::Error| corrupt("timestamp", &e))?;
+    let sequence =
+        u64::try_from(row.get::<i64, _>("sequence")).map_err(|e| corrupt("sequence", &e))?;
+    let ip_address = row
+        .get::<Option<Vec<u8>>, _>("ip_address")
+        .map(|ip| super::ip_from_bytes(&ip).map_err(|e| corrupt("ip_address", &e)))
+        .transpose()?;
 
     Ok(AuditRecord {
         id: row.get("id"),
         timestamp,
         chain_id: row.get("chain_id"),
-        sequence: row.get::<i64, _>("sequence") as u64,
+        sequence,
         actor_id: row.get("actor_id"),
         actor_type,
         action: row.get("action"),
         resource: row.get("resource"),
         outcome,
         metadata,
-        ip_address: row
-            .get::<Option<Vec<u8>>, _>("ip_address")
-            .map(|ip| super::ip_from_bytes(&ip).expect("the schema admits 4 or 16 bytes")),
+        ip_address,
         device_id: row.get("device_id"),
         prev_hash: digest(row, "prev_hash")?,
         hash: digest(row, "hash")?,

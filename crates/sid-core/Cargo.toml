@@ -22,6 +22,8 @@ zeroize = { workspace = true }
 secrecy = { workspace = true }
 rand = { workspace = true }
 url = { workspace = true }
+# Registrable domains: a WebAuthn RP ID is never a public suffix.
+psl = { workspace = true }
 # A history epoch's public key is a compressed Pallas point
 pasta_curves = { workspace = true }
 group = { workspace = true }

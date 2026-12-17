@@ -12,14 +12,12 @@
 //! [`sid::web_settings`]. The other settings are not part of this build and
 //! answer FEATURE_NOT_AVAILABLE.
 
-use secrecy::ExposeSecret;
 use sid::email_provider::{EmailProvider, EmailProviderError};
 use sid::login_settings::{LoginSettingsAdmin, LoginSettingsError};
 use sid::web_settings::{WebSettingsAdmin, WebSettingsError};
 use sid_authn::caller::Caller;
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
-use sid_core::models::{EmailProviderConfig, SmtpAuthMethod, SmtpEncryption};
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
 use sid_infra::grpc_error::refuse::{
@@ -27,10 +25,7 @@ use sid_infra::grpc_error::refuse::{
     storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus};
-use sid_notify::channels::{
-    EmailAuthMethod, SmtpChannel, SmtpConfig, SmtpTlsMode, channel_from_email_config,
-};
-use sid_plugin::notification::NotificationChannel;
+use sid_notify::channels::{EmailChannelError, email_channel};
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::admin::{EmailSettings, realm_service_server::RealmService};
 use sid_proto::sid::v1::admin::{
@@ -116,63 +111,12 @@ impl RealmServiceImpl {
     }
 }
 
-/// The channel mail goes out on under `cfg`: XOAUTH2 when configured, plain
-/// SMTP otherwise. An error names what an administrator must correct.
-pub(crate) fn email_channel(
-    cfg: &EmailProviderConfig,
-) -> Result<Arc<dyn NotificationChannel>, String> {
-    if cfg.auth_type == SmtpAuthMethod::XOAuth2 {
-        let channel = channel_from_email_config(cfg)
-            .map_err(|e| format!("XOAUTH2 HTTP client: {e}"))?
-            .ok_or("the XOAUTH2 configuration is incomplete")?;
-        Ok(Arc::new(channel))
-    } else {
-        Ok(Arc::new(
-            SmtpChannel::new(config_to_smtp_config(cfg))
-                .map_err(|e| format!("the SMTP configuration is invalid: {e}"))?,
-        ))
-    }
-}
-
 /// INVALID_STATE: the stored email provider configuration cannot be used
 /// until an administrator corrects it.
 fn unusable_provider(why: &'static str) -> Status {
     ApiError::new(ErrorReason::InvalidState, why)
         .with_precondition("EMAIL_PROVIDER", "email_provider_config", why)
         .into()
-}
-
-/// Map domain `EmailProviderConfig` to `SmtpConfig` for PLAIN/LOGIN connection testing.
-///
-/// Only called when `auth_type` is `None` or `UsernamePassword`.
-/// XOAUTH2 uses `channel_from_email_config` instead.
-fn config_to_smtp_config(cfg: &EmailProviderConfig) -> SmtpConfig {
-    SmtpConfig {
-        host: cfg.smtp_host.clone(),
-        port: cfg.smtp_port,
-        tls_mode: match cfg.encryption {
-            SmtpEncryption::SslTls => SmtpTlsMode::Tls,
-            SmtpEncryption::Starttls => SmtpTlsMode::StartTls,
-            SmtpEncryption::None => SmtpTlsMode::None,
-        },
-        auth_method: match cfg.auth_type {
-            SmtpAuthMethod::UsernamePassword => EmailAuthMethod::Plain,
-            _ => EmailAuthMethod::None,
-        },
-        username: if cfg.username.is_empty() {
-            None
-        } else {
-            Some(cfg.username.clone())
-        },
-        password: if cfg.password.expose_secret().is_empty() {
-            None
-        } else {
-            Some(cfg.password.expose_secret().clone())
-        },
-        from_address: cfg.from_address.clone(),
-        from_name: cfg.from_display_name.clone(),
-        ..SmtpConfig::default()
-    }
 }
 
 // ── gRPC handler implementation ───────────────────────────────────────────────
@@ -213,22 +157,18 @@ impl RealmService for RealmServiceImpl {
         let caller = self.caller(&request).await?;
         let cfg = self.email.configured(&caller).await.map_err(refusal)?;
 
-        // The XOAUTH2 channel when configured, plain SMTP otherwise.
-        let health = if cfg.auth_type == SmtpAuthMethod::XOAuth2 {
-            channel_from_email_config(&cfg)
-                .map_err(|e| internal("initialize XOAUTH2 HTTP client", e))?
-                .ok_or_else(|| unusable_provider("the XOAUTH2 configuration is incomplete"))?
-                .health()
-                .await
-        } else {
-            SmtpChannel::new(config_to_smtp_config(&cfg))
-                .map_err(|e| {
-                    warn!(error = %e, "SMTP config invalid for connection test");
-                    unusable_provider("the SMTP configuration is invalid")
-                })?
-                .health()
-                .await
-        };
+        // The same channel the installation sends on.
+        let channel = email_channel(&cfg).map_err(|e| match e {
+            EmailChannelError::XOAuth2Client(e) => internal("initialize XOAUTH2 HTTP client", e),
+            EmailChannelError::XOAuth2Incomplete => {
+                unusable_provider("the XOAUTH2 configuration is incomplete")
+            }
+            EmailChannelError::SmtpInvalid(e) => {
+                warn!(error = %e, "SMTP config invalid for connection test");
+                unusable_provider("the SMTP configuration is invalid")
+            }
+        })?;
+        let health = channel.health().await;
 
         // The provider's own text stays in the log: it names hosts and
         // accounts the response does not need to carry.

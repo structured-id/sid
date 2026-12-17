@@ -338,10 +338,26 @@ fn test_oidc_discovery_deserialize() {
 fn test_token_response_deserialize() {
     let resp: TokenResponse =
         serde_json::from_str(r#"{"access_token": "token123", "id_token": "a.b.c"}"#).unwrap();
-    assert_eq!(resp.access_token, "token123");
-    assert_eq!(resp.id_token.as_deref(), Some("a.b.c"));
+    assert_eq!(resp.access_token.expose_secret(), "token123");
+    assert_eq!(
+        resp.id_token.as_ref().map(ExposeSecret::expose_secret),
+        Some("a.b.c")
+    );
     let minimal: TokenResponse = serde_json::from_str(r#"{"access_token": "t"}"#).unwrap();
     assert!(minimal.id_token.is_none());
+}
+
+/// The token response's Debug output is redacted by the secret type itself,
+/// so no hand-written redaction can fall out of step with its fields.
+#[test]
+fn test_token_response_debug_shows_no_token() {
+    let resp: TokenResponse =
+        serde_json::from_str(r#"{"access_token": "token123", "id_token": "a.b.c"}"#).unwrap();
+    let shown = format!("{resp:?}");
+    assert!(
+        !shown.contains("token123") && !shown.contains("a.b.c"),
+        "{shown}"
+    );
 }
 
 /// A local HTTP server answering each request whose path is a key of the

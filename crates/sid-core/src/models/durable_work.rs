@@ -101,8 +101,10 @@ impl WorkState {
     }
 }
 
-/// Work to enqueue with a state change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Work to enqueue with a state change. Serializable so a change prepared
+/// now and committed later (a code's spend kept with its pending sign-in)
+/// owes the same work, under the same id, whenever it commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewWork {
     pub id: WorkId,
     pub kind: WorkKind,

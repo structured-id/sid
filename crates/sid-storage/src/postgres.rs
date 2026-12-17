@@ -2530,8 +2530,14 @@ impl GrantStore for PostgresBackend {
         session: &Session,
         max_sessions: u32,
         proved_by: Option<sid_core::models::SignInProof<'_>>,
+        binds: Option<&Credential>,
         mut audit: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
+        if binds.is_some_and(|credential| credential.profile_id != session.profile_id) {
+            return Err(SidError::Internal(
+                "a completion binds a credential of another account".into(),
+            ));
+        }
         let mut tx = self
             .pool
             .begin()
@@ -2542,13 +2548,19 @@ impl GrantStore for PostgresBackend {
         // an end of the owner's sessions waits on it, and one that committed
         // first left nothing to delete.
         let ended = session::end_with_dependents(&mut tx, pending).await?;
+        // The claim holds only for the owner's context still within its
+        // time: one that expired after its last read completes nothing.
         if !ended
             .iter()
-            .any(|s| s.id == pending && s.profile_id == session.profile_id)
+            .any(|s| s.id == pending && s.profile_id == session.profile_id && !s.is_expired())
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
         session::owe_ends(&mut tx, end, &ended, &mut audit.work).await?;
+        // The credential the completion registers, only with its session.
+        if let Some(credential) = binds {
+            Self::insert_credential_in_tx(&mut tx, credential).await?;
+        }
         let evicted =
             Self::store_session_in_tx(&mut tx, session, max_sessions, proved_by, &mut audit)
                 .await?;
@@ -11243,7 +11255,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Get email_provider_config failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn upsert_email_provider_config(

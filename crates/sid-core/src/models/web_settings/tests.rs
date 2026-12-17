@@ -83,6 +83,9 @@ fn settings_round_trip() {
             pattern: Some(r"^[a-z]+\.apps\.example\.com$".into()),
         },
         site_name: Some("Example".into()),
+        passkey_sign_in: Some(
+            PasskeySignIn::new("example.com", "https://login.example.com").unwrap(),
+        ),
         revision: 3,
     };
     let json = serde_json::to_vec(&settings).unwrap();
@@ -90,4 +93,57 @@ fn settings_round_trip() {
         serde_json::from_slice::<WebSettings>(&json).unwrap(),
         settings
     );
+}
+
+/// The main passkey sign-in is one secure origin whose host is the RP ID or
+/// a subdomain of it; a path such as `/login` on the sign-in page is no
+/// part of it. Bug prevented: an origin on an unrelated host, with
+/// credentials, or over plain HTTP accepted as the relying party.
+#[test]
+fn a_passkey_sign_in_is_checked() {
+    for (rp_id, origin) in [
+        ("example.com", "https://example.com"),
+        ("example.com", "https://login.example.com"),
+        ("example.com", "https://login.example.com:8443"),
+        ("example.co.uk", "https://login.example.co.uk"),
+        ("localhost", "http://localhost:8080"),
+        // A private single-label host equal to the RP ID.
+        ("intranet", "https://intranet"),
+    ] {
+        let pair = PasskeySignIn::new(rp_id, origin).unwrap();
+        assert_eq!(pair.rp_id(), rp_id);
+    }
+    for (rp_id, origin) in [
+        ("example.com", "https://notexample.com"),
+        ("example.com", "https://example.org"),
+        ("login.example.com", "https://example.com"),
+        ("example.com", "http://login.example.com"),
+        ("example.com", "https://user:secret@login.example.com"),
+        ("example.com", "https://login.example.com/login"),
+        ("Example.com", "https://example.com"),
+        // Regression: a public suffix was taken as the RP ID; the RP ID is
+        // the host or a registrable domain suffix of it.
+        ("co.uk", "https://login.example.co.uk"),
+        ("com", "https://login.example.com"),
+        // localhost stands only for itself, not for its subdomains.
+        ("localhost", "https://a.localhost"),
+        // An address is no domain.
+        ("127.0.0.1", "https://127.0.0.1"),
+        ("", "https://example.com"),
+        ("example.com", "not a url"),
+    ] {
+        assert!(
+            PasskeySignIn::new(rp_id, origin).is_err(),
+            "{rp_id} {origin}"
+        );
+    }
+}
+
+/// A stored pair is checked when read: a damaged one is a read error, not a
+/// relying party.
+#[test]
+fn a_damaged_stored_passkey_sign_in_is_refused() {
+    let stored = r#"{"cookie_scope":{"domain":"this_host"},"revision":1,
+        "passkey_sign_in":{"rp_id":"example.com","main_origin":"https://example.org"}}"#;
+    assert!(serde_json::from_str::<WebSettings>(stored).is_err());
 }

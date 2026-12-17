@@ -164,6 +164,33 @@ async fn a_password_sign_in_owing_otp_is_completed_by_totp() {
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
 }
 
+/// Regression: a session's step-up by VerifyTotp commits its new token and
+/// stops the one it came with; when its response is lost, the retry with the
+/// stopped token was refused before the committed step-up could be read, so
+/// the client lost its only usable token. The retry now receives the same
+/// new token, judging no code again.
+#[tokio::test]
+async fn a_lost_totp_step_up_response_is_delivered_again() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _profile) = services(Some(&seed)).await;
+    let pending = bearer(&native_sign_in(&svc).await.expect("pending context"));
+    let session = bearer(
+        &verify_with_token(&svc, &pending, sid_authn::generate_current_totp(&seed))
+            .await
+            .expect("TOTP completes the sign-in"),
+    );
+
+    let code = sid_authn::generate_next_totp(&seed);
+    let lost = verify_with_token(&svc, &session, code.clone())
+        .await
+        .expect("the step-up commits");
+    let again = verify_with_token(&svc, &session, code)
+        .await
+        .expect("the committed step-up, delivered again");
+    assert_ne!(bearer(&lost), session);
+    assert_eq!(bearer(&again), bearer(&lost));
+}
+
 /// A pending context is never renewable: the first factor's proved key gets
 /// it no generation. The TOTP completion proving the key over the pending
 /// context it presents gets the completed session's first generation; a
@@ -659,9 +686,8 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
     let foreign = recover(&pending_cookie, "not-the-token").await.unwrap_err();
     assert_eq!(foreign.code(), Code::Unauthenticated, "{foreign:?}");
 
-    // The cookie arrived, the body did not: the page asks with the session
-    // cookie it now holds and the only CSRF token it has, the one the
-    // pending context gave it, which the session keeps.
+    // The new session has its own CSRF token: the pending context's proves
+    // only this operation.
     let secret = BrowserCookie::default()
         .secret([session_cookie.as_str()])
         .unwrap();
@@ -671,10 +697,15 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
         .await
         .unwrap()
         .expect("the installed cookie names the session");
-    assert_eq!(
+    assert_ne!(
         sid_authn::browser_session::BrowserCsrf::encode(session.browser_csrf.as_ref().unwrap()),
-        csrf
+        csrf,
+        "the new session's token is its own"
     );
+    // The cookie arrived, the body did not: the page asks with the session
+    // cookie it now holds and the only CSRF token it has, the operation's.
+    // Its completion installed this very cookie, so it gets that result
+    // again, with no cookie set and no effect.
     let installed = recover(&session_cookie, &csrf)
         .await
         .expect("answered with the installed session");
@@ -682,6 +713,58 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
     assert_eq!(installed.into_inner().session_id, session_id);
     assert_eq!(svc.mock_storage.sessions_of(profile), 1);
     assert_eq!(codes_left(&svc, profile).await, 0);
+
+    // Another tab's session, signed in afterwards, is no result of this
+    // operation, whatever token comes with it.
+    let other = start_login(&svc, PRINCIPAL, PASSWORD).await;
+    let other = common::opaque_client::finish_with_origins(&svc, other, &[SIGN_IN_ORIGIN])
+        .await
+        .expect("another pending sign-in");
+    let other_cookie = cookie_of(&other);
+    let other_csrf = other.into_inner().browser_csrf.expect("its CSRF token");
+    let other_session = verify_totp_by_cookie(&svc, &seed, &other_cookie, &other_csrf).await;
+    let foreign = recover(&other_session, &csrf).await.unwrap_err();
+    assert_eq!(foreign.code(), Code::Unauthenticated, "{foreign:?}");
+
+    // The operation's token authorizes no ordinary action of the session it
+    // installed: a step-up with it is refused (only the operation's result
+    // may be asked for).
+    let step_up = {
+        let mut request = Request::new(sid_proto::sid::v1::RequestStepUpRequest {
+            method: StepUpMethod::Unspecified as i32,
+        });
+        let metadata = request.metadata_mut();
+        metadata.insert("origin", SIGN_IN_ORIGIN.parse().unwrap());
+        metadata.insert("cookie", session_cookie.parse().unwrap());
+        metadata.insert("x-csrf-token", csrf.parse().unwrap());
+        svc.auth.request_step_up(request).await
+    };
+    let refused = step_up.unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+}
+
+/// The sign-in page completes the pending context `cookie` names with its
+/// CSRF token `csrf` and the current TOTP of `seed`: the session cookie it
+/// installs.
+async fn verify_totp_by_cookie(
+    svc: &TestServices,
+    seed: &[u8],
+    cookie: &str,
+    csrf: &str,
+) -> String {
+    let mut request = Request::new(VerifyTotpRequest {
+        code: sid_authn::generate_next_totp(seed),
+    });
+    let metadata = request.metadata_mut();
+    metadata.insert("origin", SIGN_IN_ORIGIN.parse().unwrap());
+    metadata.insert("cookie", cookie.parse().unwrap());
+    metadata.insert("x-csrf-token", csrf.parse().unwrap());
+    let completed = svc
+        .auth
+        .verify_totp(request)
+        .await
+        .expect("the other tab signs in");
+    cookie_of(&completed)
 }
 
 /// A native client that proved its application key at completion receives
@@ -979,6 +1062,118 @@ async fn wrong_codes_lock_the_account_out() {
     assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
 }
 
+/// Wrong step-up proofs of a signed-in session count against the same
+/// sign-in budget as a pending sign-in's: past it the step-up is locked
+/// out, the right code included. Bug prevented: CompleteStepUp judging codes
+/// without the lockout or the count, so a stolen session token could guess
+/// the account's TOTP without limit.
+#[tokio::test]
+async fn wrong_step_up_codes_lock_the_account_out() {
+    use sid_proto::sid::v1::{CompleteStepUpRequest, complete_step_up_request};
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _) = services(Some(&seed)).await;
+    let pending_token = bearer(&native_sign_in(&svc).await.unwrap());
+    let signed_in = verify_with_token(
+        &svc,
+        &pending_token,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect("the sign-in completes");
+    let token = bearer(&signed_in);
+    let right = sid_authn::generate_next_totp(&seed);
+    let wrong = if right == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let step_up = |code: &str| {
+        svc.auth.complete_step_up(with_token(
+            &token,
+            CompleteStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+                challenge_id: None,
+                proof: Some(complete_step_up_request::Proof::TotpCode(code.to_string())),
+            },
+        ))
+    };
+
+    for _ in 0..5 {
+        let refused = step_up(wrong).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    }
+    let locked = step_up(&right).await.unwrap_err();
+    assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
+}
+
+/// A session's TOTP step-up by VerifyTotp is the same step-up CompleteStepUp
+/// makes: the session gets a new token and the one it came with stops.
+/// Bug prevented: VerifyTotp changing the session on its own path, leaving
+/// the replaced token usable beside the elevated one.
+#[tokio::test]
+async fn a_totp_step_up_stops_the_token_it_replaces() {
+    use sid_proto::sid::v1::{RequestStepUpRequest, StepUpMethod};
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, _) = services(Some(&seed)).await;
+    let pending_token = bearer(&native_sign_in(&svc).await.unwrap());
+    let signed_in = verify_with_token(
+        &svc,
+        &pending_token,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect("the sign-in completes");
+    let token = bearer(&signed_in);
+
+    let stepped = verify_with_token(&svc, &token, sid_authn::generate_next_totp(&seed))
+        .await
+        .expect("the session steps up");
+    assert_ne!(bearer(&stepped), token, "a new token");
+
+    let refused = svc
+        .auth
+        .request_step_up(with_token(
+            &token,
+            RequestStepUpRequest {
+                method: StepUpMethod::Unspecified as i32,
+            },
+        ))
+        .await
+        .expect_err("the replaced token stopped");
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+}
+
+/// Wrong recovery codes a signed-in session presents count against the same
+/// sign-in budget: past it the right code is refused too. Bug prevented: a
+/// session token guessing the account's recovery codes without limit.
+#[tokio::test]
+async fn wrong_recovery_codes_of_a_session_lock_the_account_out() {
+    let seed = sid_authn::generate_secret();
+    let (svc, _policy, profile) = services(Some(&seed)).await;
+    recovery_codes(&svc, profile, &["AAAA-1111"]).await;
+    let pending_token = bearer(&native_sign_in(&svc).await.unwrap());
+    let signed_in = verify_with_token(
+        &svc,
+        &pending_token,
+        sid_authn::generate_current_totp(&seed),
+    )
+    .await
+    .expect("the sign-in completes");
+    let token = bearer(&signed_in);
+
+    for _ in 0..5 {
+        let refused = recover_with_token(&svc, &token, "ZZZZ-9999")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    }
+    let locked = recover_with_token(&svc, &token, "AAAA-1111")
+        .await
+        .unwrap_err();
+    assert_eq!(locked.code(), Code::ResourceExhausted, "{locked:?}");
+    assert_eq!(codes_left(&svc, profile).await, 1, "nothing spent");
+}
+
 /// The pending context authorizes no application grant and no account
 /// operation, and completes once only: a repeat receives the sign-in that
 /// completion committed and creates no second one.
@@ -1186,6 +1381,63 @@ async fn an_admitted_page_completes_its_local_sign_in() {
         .verify_totp(addressed(&svc, verify, DELEGATED_ORIGIN))
         .await
         .expect("the admitted page completes the sign-in");
+    assert_ne!(cookie_of(&completed), pending_cookie);
+}
+
+/// An accepted return of the account's own Work, pending for its factor,
+/// completes on the sign-in page although the local sign-in is closed
+/// there: it is the continuation of a return the issuer admitted, not a
+/// local start. Bug prevented: the closed local branch refusing the
+/// returned sign-in's factor, so the user was sent back to Central.
+#[tokio::test]
+async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
+    let seed = sid_authn::generate_secret();
+    let admission = Arc::new(AdmittedAt {
+        origin: SIGN_IN_ORIGIN,
+        admitted: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (svc, _policy, profile_id) = admitting_services(&seed, admission).await;
+    let profile = svc.storage.get_profile(profile_id).await.unwrap().unwrap();
+    let assignment = common::federated_assignment(svc.storage.as_ref(), profile_id).await;
+    let pending = svc
+        .auth
+        .complete_admitted_sign_in(
+            &Request::new(()),
+            &profile,
+            assignment,
+            None,
+            &sid_core::models::session::SessionAuthentication {
+                assurance_level: AuthLevel::Basic,
+                elevation: None,
+                authenticated_at: jiff::Timestamp::now(),
+                amr: vec!["pwd".to_string()],
+            },
+            None,
+            Some(sid_server::grpc::auth_service::AdmittedCompletion {
+                operation: "own-return-1",
+                deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+                continuation: "https://sid.example.com/oauth2/authorize?request=1",
+                own_profile: true,
+            }),
+        )
+        .await
+        .expect("the return is kept pending for the account's TOTP");
+    let sid_authn::sign_in_delivery::Delivery::Cookie(set) = &pending.signed_in.delivery else {
+        panic!("the browser gets the pending sign-in's cookie");
+    };
+    let pending_cookie = set.split(';').next().unwrap().to_owned();
+    let csrf = pending.browser_csrf.expect("the continuation's CSRF token");
+
+    let verify = browser_verify(
+        sid_authn::generate_current_totp(&seed),
+        &pending_cookie,
+        Some(&csrf),
+    );
+    let completed = svc
+        .auth
+        .verify_totp(addressed(&svc, verify, SIGN_IN_ORIGIN))
+        .await
+        .expect("the accepted return completes");
     assert_ne!(cookie_of(&completed), pending_cookie);
 }
 
@@ -1521,8 +1773,10 @@ fn totp_step_up(code: String) -> CompleteStepUpRequest {
 /// Set-Cookie and never in the message or `authorization` metadata. The
 /// cookie that asked no longer names the session; asked again with its CSRF
 /// token after a lost response it receives the same new cookie, without the
-/// token nothing, and the old token opens nothing under the new cookie.
-/// Without the token, or from another origin, nothing is elevated. Bug
+/// token nothing. With only the body lost, the new cookie and the step-up's
+/// token receive that step-up's result, no cookie set, but no ordinary
+/// action, and another session nothing. Without the token, or from another
+/// origin, nothing is elevated. Bug
 /// prevented: an elevation the old cookie (perhaps stolen before it) also
 /// gains, or a step-up the page cannot finish without a whole new sign-in.
 #[tokio::test]
@@ -1614,12 +1868,45 @@ async fn the_sign_in_page_steps_its_live_session_up() {
             .is_err(),
         "the old cookie without its token receives nothing"
     );
-    let refused = svc
+    // Only the body was lost: the page holds the new cookie and the step-up's
+    // own token. It receives that step-up's result again, with no cookie set
+    // and nothing elevated or spent a second time.
+    let installed = svc
         .auth
-        .complete_step_up(from_sign_in_page(totp_step_up(code), &rotated, Some(&csrf)))
+        .complete_step_up(from_sign_in_page(
+            totp_step_up(code.clone()),
+            &rotated,
+            Some(&csrf),
+        ))
+        .await
+        .expect("the installed cookie receives its step-up's result");
+    assert!(installed.metadata().get("set-cookie").is_none());
+    assert_eq!(installed.into_inner(), body);
+    assert_eq!(
+        session_named(&svc, &rotated).await.unwrap().amr,
+        elevated.amr
+    );
+    // The step-up's token authorizes no ordinary action of the session.
+    let ordinary = svc
+        .auth
+        .request_step_up(from_sign_in_page(
+            RequestStepUpRequest {
+                method: StepUpMethod::Totp as i32,
+            },
+            &rotated,
+            Some(&csrf),
+        ))
         .await
         .unwrap_err();
-    assert_eq!(reason(&refused).as_deref(), Some("CSRF_TOKEN_INVALID"));
+    assert_eq!(ordinary.code(), Code::Unauthenticated, "{ordinary:?}");
+    // Another live session presented with that token is no result of it.
+    let (other, _, _) = live_browser_session(&svc, profile, jiff::SignedDuration::ZERO).await;
+    let foreign = svc
+        .auth
+        .complete_step_up(from_sign_in_page(totp_step_up(code), &other, Some(&csrf)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&foreign).as_deref(), Some("CSRF_TOKEN_INVALID"));
 }
 
 /// A page on an origin the host admits for the local sign-in steps the

@@ -7,7 +7,6 @@
 //! requires; UserInfo only adds claims for the same subject (§5.3.2).
 
 use std::collections::HashMap;
-use std::fmt;
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -15,7 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::Client;
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sid_core::models::{MappedClaims, UpstreamProtocol, UpstreamProvider, UpstreamProviderId};
@@ -62,20 +61,12 @@ pub struct OidcDiscovery {
     pub id_token_signing_alg_values_supported: Vec<String>,
 }
 
-/// Token response from the token endpoint.
-#[derive(Deserialize)]
+/// Token response from the token endpoint. Both tokens are read straight
+/// into zeroized secret buffers; their Debug output redacts them.
+#[derive(Debug, Deserialize)]
 struct TokenResponse {
-    access_token: String,
-    id_token: Option<String>,
-}
-
-impl fmt::Debug for TokenResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TokenResponse")
-            .field("access_token", &"[REDACTED]")
-            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
+    access_token: SecretString,
+    id_token: Option<SecretString>,
 }
 
 /// What an ID Token is checked against.
@@ -176,21 +167,21 @@ pub struct OidcProviderClient {
     provider_id: UpstreamProviderId,
     protocol: UpstreamProtocol,
     client_id: String,
-    client_secret: SecretBox<String>,
+    client_secret: SecretString,
     discovery: OidcDiscovery,
     scopes: Vec<String>,
     http: Client,
 }
 
 impl OidcProviderClient {
-    /// Create from an UpstreamProvider config and decrypted secret.
+    /// Create from an UpstreamProvider config and its opened client secret.
     ///
     /// An OIDC provider is configured by its discovery URL, whose document
     /// must name that same issuer; a plain OAuth2 provider may name its
     /// endpoints instead.
     pub async fn from_provider(
         provider: &UpstreamProvider,
-        decrypted_secret: String,
+        client_secret: SecretString,
     ) -> SidResult<Self> {
         let http = sid_plugin::client_builder()
             .map_err(|e| SidError::Internal(format!("HTTP client error: {e}")))?
@@ -232,7 +223,7 @@ impl OidcProviderClient {
             provider_id: provider.id,
             protocol: provider.protocol,
             client_id: provider.client_id.clone(),
-            client_secret: SecretBox::new(Box::new(decrypted_secret)),
+            client_secret,
             discovery,
             scopes: provider.scopes.clone(),
             http,
@@ -252,7 +243,7 @@ impl OidcProviderClient {
     /// Fetch user claims from the UserInfo endpoint.
     async fn fetch_userinfo(
         &self,
-        access_token: &str,
+        access_token: &SecretString,
     ) -> SidResult<HashMap<String, serde_json::Value>> {
         let endpoint = self
             .discovery
@@ -263,7 +254,8 @@ impl OidcProviderClient {
         let resp = self
             .http
             .get(endpoint)
-            .bearer_auth(access_token)
+            // reqwest marks the Authorization value it builds sensitive.
+            .bearer_auth(access_token.expose_secret())
             .send()
             .await
             .map_err(|e| SidError::Internal(format!("UserInfo request failed: {e}")))?;
@@ -474,7 +466,7 @@ impl UpstreamIdpProvider for OidcProviderClient {
             ("code", code),
             ("redirect_uri", pending.redirect_uri),
             ("client_id", self.client_id.as_str()),
-            ("client_secret", self.client_secret.expose_secret().as_str()),
+            ("client_secret", self.client_secret.expose_secret()),
             ("code_verifier", pending.code_verifier),
         ];
 
@@ -503,9 +495,15 @@ impl UpstreamIdpProvider for OidcProviderClient {
             UpstreamProtocol::Oidc => {
                 // OpenID Connect Core 1.0 §3.1.3.3: the response carries an
                 // ID Token, the one identity this sign-in establishes.
-                let id_token = token_resp.id_token.as_deref().ok_or_else(|| {
-                    SidError::AuthenticationFailed("the token response carries no ID Token".into())
-                })?;
+                let id_token = token_resp
+                    .id_token
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret)
+                    .ok_or_else(|| {
+                        SidError::AuthenticationFailed(
+                            "the token response carries no ID Token".into(),
+                        )
+                    })?;
                 let nonce = pending.nonce.ok_or_else(|| {
                     SidError::Internal("an OIDC sign-in without its nonce".into())
                 })?;

@@ -220,27 +220,36 @@ pub struct CeComponents {
 }
 
 /// The WebAuthn relying party: the ID (`SID_RP_ID`) and origin
-/// (`SID_RP_ORIGIN`) given, each defaulting to the `issuer`'s host and
-/// origin. An issuer with no host, or a given origin that is not a URL, is a
-/// configuration error.
+/// (`SID_RP_ORIGIN`) the deployment names. Both are required and nothing is
+/// derived for a missing one: the issuer and the login origin are separate
+/// settings. The origin must be exactly an origin, not a URL trimmed to one.
+/// Whether the origin's host is on the RP ID is checked by the relying party
+/// itself (WebAuthn Level 3 §5.1.4.1).
 pub fn webauthn_relying_party(
-    issuer: &Url,
     rp_id: Option<String>,
     rp_origin: Option<String>,
 ) -> anyhow::Result<(String, Url)> {
-    let rp_id = match rp_id {
-        Some(id) => id,
-        None => issuer
-            .host_str()
-            .context("SID_ISSUER has no host to serve as the WebAuthn relying party")?
-            .to_owned(),
-    };
-    let origin = match rp_origin {
-        Some(origin) => Url::parse(&origin).context("SID_RP_ORIGIN is not a URL")?,
-        None => Url::parse(&issuer.origin().ascii_serialization())
-            .context("SID_ISSUER has no origin to serve as the WebAuthn relying party")?,
-    };
-    Ok((rp_id, origin))
+    let rp_id = rp_id.context("SID_RP_ID is required: the WebAuthn relying party ID")?;
+    let origin =
+        rp_origin.context("SID_RP_ORIGIN is required: the WebAuthn relying party origin")?;
+    // The same checks a stored pair passes.
+    let pair = sid_core::models::PasskeySignIn::new(&rp_id, &origin)
+        .context("SID_RP_ID and SID_RP_ORIGIN")?;
+    Ok((pair.rp_id().to_owned(), pair.main_origin().clone()))
+}
+
+/// The WebAuthn relying party ID and origin the installation's preparation
+/// stored in its web settings. None stored refuses the installation: on a
+/// shared host the process settings, deployment files and host-supplied
+/// values never stand in for an installation's own passkey sign-in.
+pub async fn stored_relying_party(storage: &dyn StorageBackend) -> anyhow::Result<(String, Url)> {
+    let pair = storage
+        .web_settings()
+        .await
+        .context("the installation's web settings")?
+        .and_then(|web| web.passkey_sign_in)
+        .context("the installation has no stored passkey sign-in")?;
+    Ok((pair.rp_id().to_owned(), pair.main_origin().clone()))
 }
 
 /// Whether magic links are enabled, from the `SID_MAGIC_LINKS_ENABLED` value.
@@ -326,6 +335,20 @@ pub fn password_resets(
         stored_mail(storage, keys),
     ));
     Some((resets, mail))
+}
+
+/// The root a self-provisioning installation is named by: `SID_ISSUER`, as
+/// `value` holds it, required and a URL. Only an installation the host did
+/// not register reads it.
+fn root_issuer(value: Option<String>) -> anyhow::Result<(sid::IssuerSelection, Option<String>)> {
+    let issuer = value
+        .filter(|issuer| !issuer.is_empty())
+        .context("SID_ISSUER is required")?;
+    let url = Url::parse(&issuer).context("SID_ISSUER is not a URL")?;
+    Ok((
+        sid::IssuerSelection::ProvisionAtRoot { issuer: url },
+        Some(issuer),
+    ))
 }
 
 /// The sign-in page the authorization endpoint sends a user who must sign in
@@ -619,6 +642,28 @@ pub struct CeHost {
     /// The handlers of the work the host makes the installation owe, run by
     /// the installation's engine with its own.
     pub work_handlers: Vec<Arc<dyn sid_authn::work_runner::WorkHandler>>,
+    /// The issuer the host registered for this installation when it
+    /// prepared it: the open serves that stored issuer and its organization
+    /// only, and refuses rather than create one. None provisions the base
+    /// issuer at the configured root on the first start.
+    pub registered_issuer: Option<sid_core::models::oidc_issuer::IssuerHandle>,
+    /// Where the installation's main passkey sign-in comes from.
+    pub passkey_sign_in: PasskeySignInSource,
+}
+
+/// Where an installation's main passkey sign-in (RP ID and main origin)
+/// comes from: its own settings when it is served alone, what its
+/// preparation stored when it shares a host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PasskeySignInSource {
+    /// `SID_RP_ID` and `SID_RP_ORIGIN` in the settings: a standalone or
+    /// embedded installation.
+    #[default]
+    Settings,
+    /// The pair the installation's preparation stored in its web settings:
+    /// one of many installations on a shared host. The settings name none,
+    /// and a missing or invalid stored pair refuses the installation.
+    Stored,
 }
 
 /// Whether an installation issues bearer tokens of its own.
@@ -912,12 +957,15 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // ── JWT keys ──
     let data_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| "/var/lib/sid".into());
-    // No default: the issuer names every token and the installation's
-    // organization domain, so a guessed one would be wrong everywhere.
-    let issuer = setting("SID_ISSUER")?
-        .filter(|issuer| !issuer.is_empty())
-        .context("SID_ISSUER is required")?;
-    let issuer_base = Url::parse(&issuer).context("SID_ISSUER is not a URL")?;
+    // A self-provisioning installation is named by SID_ISSUER, with no
+    // default: the issuer names every token and the installation's
+    // organization domain, so a guessed one would be wrong everywhere. A
+    // registered one uses the issuer its preparation stored, and no
+    // process value stands in for it.
+    let (issuer_selection, root_issuer) = match host.registered_issuer.clone() {
+        Some(handle) => (sid::IssuerSelection::Registered(handle), None),
+        None => root_issuer(setting("SID_ISSUER")?)?,
+    };
 
     let own_key = match host.own_tokens {
         OwnTokens::Issued => {
@@ -977,7 +1025,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let master_key_path =
         setting("SID_MASTER_KEY_FILE")?.unwrap_or_else(|| format!("{}/master.key", data_dir));
     let installation_settings = sid::InstallationSettings {
-        issuer: issuer_base.clone(),
         master_key: master_key_path.clone().into(),
         crypto: Arc::new(sid_crypto::AwsLcPrimitives::new()),
         cache: cache_backend.clone(),
@@ -986,6 +1033,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         sod_warnings: crate::config::installation_config(setting("SID_CONFIG_FILE")?.as_deref())?
             .governance
             .sod_warnings,
+        issuer_selection,
     };
     // With SID_KEK_SOURCE=env|file the installation DEK is wrapped under the
     // deployment's rotatable Cluster KEK, apart from the field keys; a
@@ -1031,16 +1079,21 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         revocation_listener,
         ..
     } = installation;
+    // The issuer every token, discovery and account integration names: the
+    // root the deployment named, or the registered issuer's own URL.
+    let issuer = root_issuer.unwrap_or_else(|| local_issuer.canonical_url.clone());
+    let issuer_base = Url::parse(&issuer).context("the installation's issuer is not a URL")?;
 
     // ── WebAuthn ──
-    // The relying party is the host users reach the installation at: by
-    // default the issuer's host and origin, set apart only where sign-in is
-    // presented on another host than the issuer.
-    let (rp_id, rp_origin_url) = webauthn_relying_party(
-        &issuer_base,
-        setting("SID_RP_ID")?,
-        setting("SID_RP_ORIGIN")?,
-    )?;
+    // The relying party is the login origin the deployment names, or the
+    // one the installation's preparation stored, never derived from the
+    // issuer.
+    let (rp_id, rp_origin_url) = match host.passkey_sign_in {
+        PasskeySignInSource::Settings => {
+            webauthn_relying_party(setting("SID_RP_ID")?, setting("SID_RP_ORIGIN")?)?
+        }
+        PasskeySignInSource::Stored => stored_relying_party(storage.as_ref()).await?,
+    };
     let webauthn = Arc::new(WebAuthnServer::new(
         &rp_id,
         &rp_origin_url,

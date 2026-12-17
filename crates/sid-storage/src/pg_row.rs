@@ -2022,40 +2022,52 @@ pub struct EmailProviderConfigRow {
 }
 
 impl EmailProviderConfigRow {
-    pub fn into_domain(self) -> models::EmailProviderConfig {
-        let xoauth2 = if let Some(provider_str) = &self.oauth2_provider {
-            models::XOAuth2Provider::from_db_str(provider_str).map(|provider| {
-                models::XOAuth2Config {
-                    provider,
-                    tenant_id: self.oauth2_tenant_id.clone(),
-                    client_id: self.oauth2_client_id.clone().unwrap_or_default(),
-                    client_secret: SecretBox::new(Box::new(
-                        self.oauth2_client_secret.clone().unwrap_or_default(),
-                    )),
-                    service_account_key: self
-                        .oauth2_service_account_key
-                        .clone()
-                        .map(|k| SecretBox::new(Box::new(k))),
-                    token_endpoint: self.oauth2_token_endpoint.clone(),
-                    user_email: self.username.clone(),
-                }
-            })
-        } else {
-            None
+    /// The stored configuration; a value outside its known set (an unknown
+    /// mode, method or provider, a port out of range) is a storage error.
+    pub fn into_domain(self) -> SidResult<models::EmailProviderConfig> {
+        let xoauth2 = match &self.oauth2_provider {
+            Some(provider) => Some(models::XOAuth2Config {
+                provider: provider.parse().map_err(|e: String| {
+                    SidError::Storage(format!("column oauth2_provider: {e}"))
+                })?,
+                tenant_id: self.oauth2_tenant_id.clone(),
+                client_id: self.oauth2_client_id.clone().unwrap_or_default(),
+                client_secret: SecretBox::new(Box::new(
+                    self.oauth2_client_secret.clone().unwrap_or_default(),
+                )),
+                service_account_key: self
+                    .oauth2_service_account_key
+                    .clone()
+                    .map(|k| SecretBox::new(Box::new(k))),
+                token_endpoint: self.oauth2_token_endpoint.clone(),
+                user_email: self.username.clone(),
+            }),
+            None => None,
         };
 
-        models::EmailProviderConfig {
+        Ok(models::EmailProviderConfig {
             smtp_host: self.smtp_host,
-            smtp_port: self.smtp_port as u16,
+            smtp_port: u16::try_from(self.smtp_port)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| {
+                    SidError::Storage(format!("column smtp_port: {} is no port", self.smtp_port))
+                })?,
             from_address: self.from_address,
             from_display_name: self.from_display_name,
             reply_to: self.reply_to,
-            encryption: models::SmtpEncryption::from_db_str(&self.encryption),
-            auth_type: models::SmtpAuthMethod::from_db_str(&self.auth_type),
+            encryption: self
+                .encryption
+                .parse()
+                .map_err(|e: String| SidError::Storage(format!("column encryption: {e}")))?,
+            auth_type: self
+                .auth_type
+                .parse()
+                .map_err(|e: String| SidError::Storage(format!("column auth_type: {e}")))?,
             username: self.username,
             password: SecretBox::new(Box::new(self.password_enc)),
             xoauth2,
-        }
+        })
     }
 }
 

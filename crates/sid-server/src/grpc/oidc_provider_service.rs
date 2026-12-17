@@ -687,19 +687,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
         };
         let realm = typed.get_ref().issuer_handle.clone();
         match self.auth.token_received_as(typed, proof_target).await {
-            Ok(response) => {
-                let issued = response.into_inner();
-                // RFC 6749 §5.1: `expires_in` is a JSON number.
-                let mut body = Map::new();
-                body.insert("access_token".into(), issued.access_token.into());
-                body.insert("token_type".into(), issued.token_type.into());
-                body.insert("expires_in".into(), issued.expires_in.into());
-                put(&mut body, "refresh_token", issued.refresh_token);
-                put(&mut body, "id_token", issued.id_token);
-                put(&mut body, "scope", issued.scope);
-                put(&mut body, "issued_token_type", issued.issued_token_type);
-                Ok(oauth_http::json(200, &Value::Object(body)))
-            }
+            Ok(response) => Ok(oauth_http::issued_tokens(response.into_inner())),
             Err(status) => Ok(oauth_http::refusal(&status, basic, &realm)),
         }
     }

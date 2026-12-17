@@ -9,10 +9,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use sid::auth_mail::{MailTransport, StandardMail};
 use sid::email_provider::ProviderError;
+use sid_notify::channels::email_channel;
 use sid_plugin::notification::NotificationChannel;
 use sid_plugin::storage::StorageBackend;
-
-use crate::grpc::realm_service::email_channel;
 
 /// The installation's configured email provider.
 pub struct StoredProvider {
@@ -35,7 +34,7 @@ impl MailTransport for StoredProvider {
             .await
             .map_err(|e: ProviderError| e.to_string())?
             .ok_or("no email provider is configured")?;
-        email_channel(&cfg)
+        email_channel(&cfg).map_err(|e| e.to_string())
     }
 }
 

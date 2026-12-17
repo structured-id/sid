@@ -816,14 +816,20 @@ async fn integrations(source: &SqliteBackend, profile: &Profile) {
         )
         .await
         .unwrap();
+    let target_id = ScimOutboundTargetId::new();
     let target = ScimOutboundTarget {
-        id: ScimOutboundTargetId::new(),
+        id: target_id,
         client_id: "downstream-app".into(),
         project_id: ProjectId::SYSTEM,
         display_name: "Downstream".into(),
         endpoint_url: "https://scim.sid.example.com/v2".into(),
         auth: OutboundAuthConfig::Bearer {
-            token_secret: "sealed-token".into(),
+            token: sid_keys::EncryptedField {
+                ciphertext: vec![9; 40],
+                nonce: [5; 12],
+                key_version: 1,
+                context: sid_core::models::outbound_credential_context(target_id),
+            },
         },
         attribute_mapping: AttributeMapping::default(),
         group_push: GroupPushConfig::default(),
@@ -1245,6 +1251,14 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         pattern: Some(r"[a-z]+\.apps\.sid\.example\.com".into()),
                     },
                     site_name: Some("Example site".into()),
+                    // The fixed passkey sign-in moves with the installation.
+                    passkey_sign_in: Some(
+                        sid_core::models::PasskeySignIn::new(
+                            "sid.example.com",
+                            "https://login.sid.example.com",
+                        )
+                        .unwrap(),
+                    ),
                     revision: 2,
                 },
                 None,

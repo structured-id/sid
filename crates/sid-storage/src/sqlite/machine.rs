@@ -323,7 +323,7 @@ impl SqliteBackend {
         let Some(current) = current else {
             return Ok(false);
         };
-        let ends = match super::parse_dt_opt(current) {
+        let ends = match super::stored_dt_opt("expires_at", current)? {
             Some(own) if own < grace_until => own,
             _ => grace_until,
         };

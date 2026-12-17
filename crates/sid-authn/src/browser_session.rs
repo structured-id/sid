@@ -258,6 +258,23 @@ impl BrowserCsrf {
         URL_SAFE_NO_PAD.encode(token.as_bytes())
     }
 
+    /// The name of the result of the operation `purpose` that the page
+    /// holding the CSRF token `csrf` asked `issuer` for: a domain-separated
+    /// SHA-256 fingerprint. A cookie that operation replaced no longer names
+    /// its session, so the page's token is what still names the operation;
+    /// the fingerprint itself authorizes nothing.
+    pub fn operation_key(purpose: &str, issuer: &str, csrf: &str) -> String {
+        use sha2::Digest;
+        let mut fingerprint = sha2::Sha256::new();
+        fingerprint.update(b"sid browser operation csrf\0");
+        fingerprint.update(purpose.as_bytes());
+        fingerprint.update(b"\0");
+        fingerprint.update(issuer.as_bytes());
+        fingerprint.update(b"\0");
+        fingerprint.update(csrf.as_bytes());
+        format!("browser:{}", hex::encode(fingerprint.finalize()))
+    }
+
     /// Whether `sent`, the [`CSRF_HEADER`] values of a request, is exactly
     /// one value equal to `token`, compared in constant time so a mismatch
     /// says nothing about how much of a guess was right.

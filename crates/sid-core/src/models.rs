@@ -289,7 +289,7 @@ pub use revocation::{
 pub use scim_outbound::{
     AttributeMapping, AttributeMappingEntry, GroupMappingEntry, GroupPushConfig, MappingSource,
     OutboundAuthConfig, OutboundDlqEntry, OutboundEntityType, OutboundSyncConfig,
-    ScimOutboundRecord, ScimOutboundTarget, ScimOutboundTargetId,
+    ScimOutboundRecord, ScimOutboundTarget, ScimOutboundTargetId, outbound_credential_context,
 };
 pub use security_policy::{
     AuthPolicy, CountryMode, CurrentPasswordRule, DevicePolicy, EnforcementConfig, EnforcementMode,
@@ -317,5 +317,8 @@ pub use upstream_provider::{
 pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
-pub use web_settings::{CookieScope, DEFAULT_CONSOLE_PATH, SiteCounts, WebSettings, is_ui_mount};
+pub use web_settings::{
+    CookieScope, DEFAULT_CONSOLE_PATH, PasskeySignIn, PasskeySignInError, SiteCounts, WebSettings,
+    is_ui_mount,
+};
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};

@@ -5638,6 +5638,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
 dependencies = [
+ "serde",
  "zeroize",
 ]
 
@@ -6172,6 +6173,7 @@ dependencies = [
  "jiff 1.1.1",
  "pasta_curves",
  "pbkdf2",
+ "psl",
  "rand 0.10.5",
  "secrecy",
  "serde",

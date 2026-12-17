@@ -55,6 +55,8 @@ pub mod work;
 #[cfg(test)]
 mod test_support;
 
-pub use installation::{Installation, InstallationError, InstallationSettings, Management};
+pub use installation::{
+    Installation, InstallationError, InstallationSettings, IssuerSelection, Management,
+};
 pub use lifecycle::{Drained, Engine, EngineError, EngineParts, Running};
 pub use maintenance::{AuditRetention, AuditStorage, CeMaintenance, Maintenance, RetentionAction};

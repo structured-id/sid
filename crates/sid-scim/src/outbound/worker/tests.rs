@@ -131,15 +131,49 @@ fn test_backoff() {
     assert_eq!(backoff(&ScimClientError::NotHeld, 9, &t), NOT_HELD_RETRY);
 }
 
+/// The bearer token every test target is configured with.
+const TOKEN: &str = "test-token";
+
+/// The installation's key manager over a fixed test master secret.
+fn keys() -> Arc<dyn sid_keys::KeyManager> {
+    Arc::new(
+        sid_keys::SoftwareKeyManager::new(
+            secrecy::SecretBox::new(Box::new([3u8; 32])),
+            vec![sid_keys::KeyVersionParams::new(1, vec![1u8; 16], "key-v1")],
+            Arc::new(sid_crypto::RustCryptoPrimitives::new()),
+        )
+        .expect("test key manager"),
+    )
+}
+
+/// `target` configured as an administrator configures it: its bearer token
+/// sealed under the installation's key manager for this target.
+async fn sealed(mut target: ScimOutboundTarget) -> ScimOutboundTarget {
+    let token = keys()
+        .encrypt(TOKEN.as_bytes(), &outbound_credential_context(target.id))
+        .await
+        .unwrap();
+    target.auth = OutboundAuthConfig::Bearer { token };
+    target
+}
+
+/// A target not yet configured: its credential seals nothing yet, so it
+/// opens to nothing. [`worker`] configures it.
 fn target(name: &str, enabled: bool, endpoint: &str) -> ScimOutboundTarget {
+    let id = ScimOutboundTargetId::new();
     ScimOutboundTarget {
-        id: ScimOutboundTargetId::new(),
+        id,
         client_id: format!("{name}-app"),
         project_id: ProjectId::SYSTEM,
         display_name: name.into(),
         endpoint_url: endpoint.into(),
         auth: OutboundAuthConfig::Bearer {
-            token_secret: "test-token".into(),
+            token: sid_keys::EncryptedField {
+                ciphertext: Vec::new(),
+                nonce: [0; 12],
+                key_version: 1,
+                context: outbound_credential_context(id),
+            },
         },
         attribute_mapping: AttributeMapping::default(),
         group_push: GroupPushConfig {
@@ -164,18 +198,26 @@ fn unreachable_target(name: &str, enabled: bool) -> ScimOutboundTarget {
     target(name, enabled, "http://127.0.0.1:1/scim/v2")
 }
 
-/// A worker over `targets`, each stored as configured.
+/// A worker over `targets`, each configured (its credential sealed) and
+/// stored as configured.
 async fn worker(targets: Vec<ScimOutboundTarget>) -> (Arc<SqliteBackend>, ScimOutboundWorker) {
     crate::test_crypto::install_tls();
     let storage = Arc::new(SqliteBackend::new_in_memory().await.unwrap());
-    for target in &targets {
+    let mut configured = Vec::with_capacity(targets.len());
+    for target in targets {
+        let target = sealed(target).await;
         storage
-            .create_scim_outbound_target(target, AuditEntry::system("test", "target").into())
+            .create_scim_outbound_target(&target, AuditEntry::system("test", "target").into())
             .await
             .unwrap();
+        configured.push(target);
     }
-    let worker =
-        ScimOutboundWorker::new(storage.clone(), Arc::new(InProcessEventBus::new()), targets);
+    let worker = ScimOutboundWorker::new(
+        storage.clone(),
+        Arc::new(InProcessEventBus::new()),
+        keys(),
+        configured,
+    );
     (storage, worker)
 }
 
@@ -197,6 +239,17 @@ async fn dead_letters(storage: &SqliteBackend, target: &ScimOutboundTarget) -> u
         .await
         .unwrap()
         .len()
+}
+
+/// The attempts each of `target`'s dead letters says were made.
+async fn dead_letter_attempts(storage: &SqliteBackend, target: &ScimOutboundTarget) -> Vec<u32> {
+    storage
+        .list_outbound_dlq_entries(target.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| entry.attempts)
+        .collect()
 }
 
 /// Every enabled target gets the event and its failure is recorded once,
@@ -261,7 +314,8 @@ async fn test_an_unrecorded_failure_retries_only_its_target() {
     let worker = ScimOutboundWorker::new(
         storage.clone(),
         Arc::new(InProcessEventBus::new()),
-        vec![a.clone(), ghost],
+        keys(),
+        vec![sealed(a.clone()).await, sealed(ghost).await],
     );
     let event = undeliverable();
 
@@ -284,7 +338,7 @@ async fn test_an_unrecorded_failure_retries_only_its_target() {
 /// although the same event fails for good once a client exists.
 #[tokio::test]
 async fn test_a_missing_tls_selection_spends_no_target_attempts() {
-    let a = unreachable_target("a", true);
+    let a = sealed(unreachable_target("a", true)).await;
     // Built without the test host's selection, unlike `worker`.
     let storage = Arc::new(SqliteBackend::new_in_memory().await.unwrap());
     storage
@@ -294,6 +348,7 @@ async fn test_a_missing_tls_selection_spends_no_target_attempts() {
     let worker = ScimOutboundWorker::new(
         storage.clone(),
         Arc::new(InProcessEventBus::new()),
+        keys(),
         vec![a.clone()],
     );
     let event = undeliverable();
@@ -363,6 +418,8 @@ struct Downstream {
     fail_with: Option<u16>,
     /// Answer the next modification with this status, changing nothing.
     fail_next_modify: Option<u16>,
+    /// The Authorization header of every request received.
+    authorizations: Vec<Option<String>>,
 }
 
 type Shared = Arc<Mutex<Downstream>>;
@@ -497,10 +554,28 @@ async fn downstream() -> (String, Shared) {
         }
     }
 
+    /// Record the credential a request presents, whatever it asks.
+    async fn record_authorization(
+        State(state): State<Shared>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let authorization = request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .map(|v| v.to_str().unwrap().to_owned());
+        state.lock().unwrap().authorizations.push(authorization);
+        next.run(request).await
+    }
+
     let state = Shared::default();
     let app = Router::new()
         .route("/scim/v2/{kind}", get(find).post(create))
         .route("/scim/v2/{kind}/{id}", patch(modify).delete(delete))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            record_authorization,
+        ))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -537,6 +612,173 @@ fn user_event(event_type: &str, profile: ProfileId) -> Event {
 
 fn group_event(event_type: &str, group: GroupId) -> Event {
     Event::new("sid-scim", event_type).with_data(json!({"group_id": group.to_string()}))
+}
+
+/// Regression: a target's bearer token was kept as plaintext in its stored
+/// configuration. It is kept sealed for the target, and every request carries
+/// it opened; a value sealed for another target opens to nothing and sends
+/// no request, the dispatch tried again rather than sent without it.
+#[tokio::test]
+async fn test_requests_carry_the_token_sealed_for_their_target() {
+    let (endpoint, down) = downstream().await;
+    let t = target("app", true, &endpoint);
+    let (storage, worker) = worker(vec![t]).await;
+    let alice = stored_profile(&storage, "alice").await;
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    {
+        let d = down.lock().unwrap();
+        assert!(!d.authorizations.is_empty());
+        let expected = Some(format!("Bearer {TOKEN}"));
+        assert!(d.authorizations.iter().all(|a| *a == expected));
+    }
+
+    // The same sealed value under another target's configuration.
+    let mut moved = target("moved", true, &endpoint);
+    moved.auth = worker.targets[0].auth.clone();
+    let worker = ScimOutboundWorker::new(
+        storage.clone(),
+        Arc::new(InProcessEventBus::new()),
+        keys(),
+        vec![moved],
+    );
+    let requests = down.lock().unwrap().requests;
+    assert_eq!(
+        first(&worker, &provisioned).await,
+        Settlement::Retry(UNRECORDED_RETRY)
+    );
+    assert_eq!(down.lock().unwrap().requests, requests, "sent unopened");
+}
+
+/// Regression: a target configured for OAuth2 client credentials, whose
+/// tokens this worker does not obtain, was sent every request with no
+/// credential at all. It is sent nothing: the dispatch fails for good, as a
+/// target that refuses its credential does, and its failure is recorded.
+#[tokio::test]
+async fn test_a_target_without_a_usable_credential_is_sent_nothing() {
+    let (endpoint, down) = downstream().await;
+    let (storage, _) = worker(Vec::new()).await;
+    let mut t = target("oauth", true, &endpoint);
+    t.auth = OutboundAuthConfig::OAuth2ClientCredentials {
+        token_url: "https://token.sid.example.com/token".into(),
+        client_id: "scim-client".into(),
+        client_secret: keys()
+            .encrypt(b"client-secret", &outbound_credential_context(t.id))
+            .await
+            .unwrap(),
+    };
+    storage
+        .create_scim_outbound_target(&t, AuditEntry::system("test", "target").into())
+        .await
+        .unwrap();
+    let worker = ScimOutboundWorker::new(
+        storage.clone(),
+        Arc::new(InProcessEventBus::new()),
+        keys(),
+        vec![t.clone()],
+    );
+    let alice = stored_profile(&storage, "alice").await;
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    assert_eq!(
+        down.lock().unwrap().requests,
+        0,
+        "a request went unauthenticated"
+    );
+    // Regression: the dead letter said the target's attempt limit (3) was
+    // spent, though nothing was sent.
+    assert_eq!(
+        dead_letter_attempts(&storage, &t).await,
+        vec![0],
+        "the refusal is not recorded as sending nothing"
+    );
+}
+
+/// A failure the target answers for good is recorded with the one attempt
+/// made, not the attempt limit.
+#[tokio::test]
+async fn test_a_permanent_failure_records_the_attempts_made() {
+    let (endpoint, down) = downstream().await;
+    let t = target("app", true, &endpoint);
+    let (storage, worker) = worker(vec![t.clone()]).await;
+    let alice = stored_profile(&storage, "alice").await;
+    down.lock().unwrap().fail_with = Some(400);
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![1]);
+}
+
+/// Regression: a sealed bearer that is no header value failed the request
+/// before it was sent, and the failure was counted as the target's answer.
+/// Nothing reaches the target and no attempt is added.
+#[tokio::test]
+async fn test_a_bearer_that_is_no_header_value_is_no_attempt() {
+    let (endpoint, down) = downstream().await;
+    let (storage, _) = worker(Vec::new()).await;
+    let mut t = target("app", true, &endpoint);
+    t.auth = OutboundAuthConfig::Bearer {
+        token: keys()
+            .encrypt(b"tok\nen", &outbound_credential_context(t.id))
+            .await
+            .unwrap(),
+    };
+    storage
+        .create_scim_outbound_target(&t, AuditEntry::system("test", "target").into())
+        .await
+        .unwrap();
+    let worker = ScimOutboundWorker::new(
+        storage.clone(),
+        Arc::new(InProcessEventBus::new()),
+        keys(),
+        vec![t.clone()],
+    );
+    let alice = stored_profile(&storage, "alice").await;
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    assert_eq!(down.lock().unwrap().requests, 0);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![0]);
+}
+
+/// Regression: an endpoint no request can be built for (a relative
+/// address, a scheme other than HTTP) failed inside the HTTP client before
+/// the network, yet read as an unreachable target: an attempt spent and
+/// retried like an outage. It is one outcome, a request that cannot be
+/// built: no attempt, no retry, recorded for good.
+#[tokio::test]
+async fn test_an_endpoint_no_request_can_be_built_for_is_no_attempt() {
+    for endpoint in ["scim/v2", "ftp://scim.sid.example.com/scim/v2"] {
+        let t = target("app", true, endpoint);
+        let (storage, worker) = worker(vec![t.clone()]).await;
+        let alice = stored_profile(&storage, "alice").await;
+        let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+        assert_eq!(
+            first(&worker, &provisioned).await,
+            Settlement::Done,
+            "{endpoint}"
+        );
+        assert_eq!(
+            dead_letter_attempts(&storage, &t).await,
+            vec![0],
+            "{endpoint}"
+        );
+    }
+}
+
+/// An event that fails for good while it is prepared, before any request,
+/// adds no attempt either.
+#[tokio::test]
+async fn test_an_event_failing_before_any_request_is_no_attempt() {
+    let (endpoint, down) = downstream().await;
+    let t = target("app", true, &endpoint);
+    let (storage, worker) = worker(vec![t.clone()]).await;
+
+    assert_eq!(first(&worker, &undeliverable()).await, Settlement::Done);
+    assert_eq!(down.lock().unwrap().requests, 0);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![0]);
 }
 
 /// A deactivation delivered after the reactivation that followed it (a
@@ -1077,6 +1319,7 @@ async fn test_work_owed_before_the_last_target_was_removed_is_consumed() {
     let owed = Arc::new(ScimOutboundWorker::new(
         storage.clone(),
         bus.clone(),
+        keys(),
         Vec::new(),
     ))
     .start_owed()
@@ -1103,6 +1346,7 @@ async fn test_a_worker_without_targets_starts_on_a_bus_that_keeps_no_work() {
     let owed = Arc::new(ScimOutboundWorker::new(
         storage,
         Arc::new(InProcessEventBus::new()),
+        keys(),
         Vec::new(),
     ))
     .start_owed()
@@ -1117,10 +1361,15 @@ async fn test_facts_are_owed_to_a_worker_with_targets() {
     let (storage, _) = worker(Vec::new()).await;
     let bus = Arc::new(RecordingBus::default());
     let target = target("app", true, "http://127.0.0.1:9/scim/v2");
-    let owed = Arc::new(ScimOutboundWorker::new(storage, bus.clone(), vec![target]))
-        .start_owed()
-        .await
-        .unwrap();
+    let owed = Arc::new(ScimOutboundWorker::new(
+        storage,
+        bus.clone(),
+        keys(),
+        vec![target],
+    ))
+    .start_owed()
+    .await
+    .unwrap();
     assert!(owed.is_some());
     assert_eq!(*bus.consumers.lock().unwrap(), [SCIM_OUTBOUND_RECEIVER]);
 }
@@ -1360,7 +1609,7 @@ async fn test_a_transient_failure_is_retried_then_recorded() {
         worker.process(&provisioned, 3, &Hold::unbounded()).await,
         Settlement::Done
     );
-    assert_eq!(dead_letters(&storage, &t).await, 1);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![3]);
 }
 
 /// A target's attempts are its own: an event delivered many times for other
@@ -1429,7 +1678,8 @@ async fn test_a_failure_is_counted_with_its_dead_letter() {
         worker.process(&updated, 2, &Hold::unbounded()).await,
         Settlement::Done
     );
-    assert_eq!(dead_letters(&storage, &t).await, 1);
+    // Both requests reached the target and failed.
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![2]);
     let mapped = storage
         .get_scim_outbound_record(t.id, alice.id.into_uuid(), OutboundEntityType::User)
         .await

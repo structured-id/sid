@@ -158,6 +158,234 @@ async fn a_totp_code_verifies_once() {
     ));
 }
 
+/// A store where another reader reseals a credential first: the reseal this
+/// reader asks for finds `other` already written and is not applied.
+struct ResealedFirst {
+    inner: SqliteBackend,
+    other: Vec<u8>,
+}
+
+#[async_trait::async_trait]
+impl CredentialStore for ResealedFirst {
+    type Owner = ProfileId;
+    async fn get_credential(
+        &self,
+        id: CredentialId,
+    ) -> sid_core::Result<Option<Credential<ProfileId>>> {
+        self.inner.get_credential(id).await
+    }
+    async fn get_credentials_by_profile(
+        &self,
+        profile_id: ProfileId,
+        credential_type: Option<CredentialType>,
+    ) -> sid_core::Result<Vec<Credential<ProfileId>>> {
+        self.inner
+            .get_credentials_by_profile(profile_id, credential_type)
+            .await
+    }
+    async fn create_credential(
+        &self,
+        credential: &Credential<ProfileId>,
+        ctx: MutationContext,
+    ) -> sid_core::Result<()> {
+        self.inner.create_credential(credential, ctx).await
+    }
+    async fn set_credential_label(
+        &self,
+        id: CredentialId,
+        label: Option<&str>,
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner.set_credential_label(id, label, ctx).await
+    }
+    async fn change_password(
+        &self,
+        id: CredentialId,
+        expected: &[u8],
+        new: &Credential<ProfileId>,
+        history: Option<&sid_core::models::HistoryCommit<ProfileId>>,
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .change_password(id, expected, new, history, ctx)
+            .await
+    }
+    async fn get_password_history(
+        &self,
+        owner: ProfileId,
+    ) -> sid_core::Result<sid_core::models::PasswordHistory<ProfileId>> {
+        self.inner.get_password_history(owner).await
+    }
+    async fn history_write_cutoff(&self) -> sid_core::Result<Option<jiff::Timestamp>> {
+        self.inner.history_write_cutoff().await
+    }
+    async fn raise_history_write_cutoff(
+        &self,
+        not_before: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> sid_core::Result<jiff::Timestamp> {
+        self.inner.raise_history_write_cutoff(not_before, ctx).await
+    }
+    async fn reseal_credential_data(
+        &self,
+        id: CredentialId,
+        expected: &[u8],
+        data: &[u8],
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool> {
+        // The other reader's reseal lands first.
+        self.inner
+            .reseal_credential_data(id, expected, &self.other, ctx.clone())
+            .await?;
+        self.inner
+            .reseal_credential_data(id, expected, data, ctx)
+            .await
+    }
+    async fn mark_credential_used(
+        &self,
+        id: CredentialId,
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner.mark_credential_used(id, ctx).await
+    }
+    async fn replace_credential_data(
+        &self,
+        id: CredentialId,
+        expected: &[u8],
+        data: &[u8],
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .replace_credential_data(id, expected, data, ctx)
+            .await
+    }
+    async fn replace_credential(
+        &self,
+        credential: &Credential<ProfileId>,
+        ctx: MutationContext,
+    ) -> sid_core::Result<()> {
+        self.inner.replace_credential(credential, ctx).await
+    }
+    async fn enroll_credential(
+        &self,
+        credential: &Credential<ProfileId>,
+        recovery: Option<&Credential<ProfileId>>,
+        ctx: MutationContext,
+    ) -> sid_core::Result<()> {
+        self.inner
+            .enroll_credential(credential, recovery, ctx)
+            .await
+    }
+    async fn delete_credential(
+        &self,
+        id: CredentialId,
+        ctx: MutationContext,
+    ) -> sid_core::Result<()> {
+        self.inner.delete_credential(id, ctx).await
+    }
+    async fn revoke_credential(
+        &self,
+        id: CredentialId,
+        ctx: MutationContext,
+    ) -> sid_core::Result<sid_core::models::CredentialRevocation> {
+        self.inner.revoke_credential(id, ctx).await
+    }
+    async fn delete_credentials_by_profile(
+        &self,
+        profile_id: ProfileId,
+        ctx: MutationContext,
+    ) -> sid_core::Result<u64> {
+        self.inner
+            .delete_credentials_by_profile(profile_id, ctx)
+            .await
+    }
+    async fn ensure_webauthn_user_handle(
+        &self,
+        profile_id: ProfileId,
+        rp_id: &str,
+        candidate: sid_core::models::WebAuthnUserHandle,
+        ctx: MutationContext,
+    ) -> sid_core::Result<sid_core::models::WebAuthnUserHandle> {
+        self.inner
+            .ensure_webauthn_user_handle(profile_id, rp_id, candidate, ctx)
+            .await
+    }
+    async fn get_profile_by_webauthn_user_handle(
+        &self,
+        rp_id: &str,
+        handle: sid_core::models::WebAuthnUserHandle,
+    ) -> sid_core::Result<Option<ProfileId>> {
+        self.inner
+            .get_profile_by_webauthn_user_handle(rp_id, handle)
+            .await
+    }
+}
+
+/// Regression: after a key rotation two readers resealed the same TOTP seed;
+/// the one that lost kept the old ciphertext in the fence its code proved, so
+/// the effect it paid for always failed at commit though the authenticator
+/// was active and unchanged. The fence now names the data the store holds,
+/// which seals the same seed.
+#[tokio::test]
+async fn a_lost_reseal_fences_on_the_data_the_store_holds() {
+    let old = crate::test_support::key_manager_with([5u8; 32], &[1]);
+    let new = crate::test_support::key_manager_with([5u8; 32], &[1, 2]);
+    let store = SqliteBackend::new_in_memory().await.unwrap();
+    let profile = Profile::new(Some("alice"));
+    store.create_profile(&profile, ctx()).await.unwrap();
+    let alice = profile.id;
+    let seed = crate::generate_secret();
+    let context = crate::sealed_secret::totp_context(alice);
+    let credential = Credential::new(
+        alice,
+        CredentialType::Totp,
+        CredentialData::new(
+            crate::sealed_secret::seal(old.as_ref(), &context, &seed)
+                .await
+                .unwrap(),
+        ),
+        None,
+    );
+    store.create_credential(&credential, ctx()).await.unwrap();
+    let other = crate::sealed_secret::seal(new.as_ref(), &context, &seed)
+        .await
+        .unwrap();
+    let raced = ResealedFirst {
+        inner: store,
+        other: other.clone(),
+    };
+    let factors = FactorCeremonies::new(
+        "https://sid.example.com".into(),
+        "profile",
+        Arc::new(InProcessCeremonyState::new()),
+        new.clone(),
+    );
+
+    let spend = factors
+        .verify_totp(
+            &raced,
+            new.as_ref(),
+            alice,
+            &crate::generate_current_totp(&seed),
+        )
+        .await
+        .unwrap();
+
+    let stored = raced
+        .inner
+        .get_credential(credential.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.data.expose(), other.as_slice());
+    assert_eq!(spend.spend.credential, credential.id);
+    assert_eq!(
+        spend.spend.read.as_slice(),
+        stored.data.expose(),
+        "the fence names the data the store holds"
+    );
+}
+
 /// An account without TOTP has nothing to verify against.
 #[tokio::test]
 async fn verify_without_totp_is_not_enrolled() {

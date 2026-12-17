@@ -5,6 +5,7 @@
 //! After verification, they receive a Scoped CA for issuing binding certificates.
 
 use jiff::Timestamp;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -64,7 +65,7 @@ impl std::fmt::Display for EnrollmentStatus {
 ///
 /// Enterprises exchange certificates directly (no DNS TXT needed).
 /// After verification, they receive a Scoped CA to issue binding certs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct EnterpriseRegistration {
     pub id: EnterpriseId,
 
@@ -86,8 +87,9 @@ pub struct EnterpriseRegistration {
     /// DER-encoded public key from initial CSR exchange.
     pub public_key_der: Vec<u8>,
 
-    /// Enrollment request token for CSR handshake.
-    pub enrollment_token: String,
+    /// Enrollment request token for CSR handshake: a bearer secret, shown
+    /// nowhere and zeroized when dropped.
+    pub enrollment_token: SecretString,
 
     /// When the enterprise was verified.
     pub verified_at: Option<Timestamp>,
@@ -105,7 +107,7 @@ impl EnterpriseRegistration {
         org_id: String,
         allowed_domains: Vec<String>,
         public_key_der: Vec<u8>,
-        enrollment_token: String,
+        enrollment_token: SecretString,
     ) -> Self {
         Self {
             id: EnterpriseId::new(),
@@ -160,88 +162,4 @@ impl EnterpriseRegistration {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_reg() -> EnterpriseRegistration {
-        EnterpriseRegistration::new(
-            "Acme Corp".to_string(),
-            "acme.corp".to_string(),
-            vec!["app.acme.com".to_string(), "portal.acme.com".to_string()],
-            vec![1, 2, 3],
-            "enroll_token_123".to_string(),
-        )
-    }
-
-    #[test]
-    fn test_new_registration() {
-        let reg = make_reg();
-        assert_eq!(reg.org_name, "Acme Corp");
-        assert_eq!(reg.enrollment_status, EnrollmentStatus::Pending);
-        assert!(!reg.can_issue_bindings());
-        assert!(reg.scoped_ca_cert_id.is_none());
-    }
-
-    #[test]
-    fn test_mark_verified() {
-        let mut reg = make_reg();
-        let cert_id = CertificateId::new();
-        reg.mark_verified(cert_id);
-        assert_eq!(reg.enrollment_status, EnrollmentStatus::Verified);
-        assert_eq!(reg.scoped_ca_cert_id, Some(cert_id));
-        assert!(reg.verified_at.is_some());
-        assert!(reg.can_issue_bindings());
-    }
-
-    #[test]
-    fn test_mark_active() {
-        let mut reg = make_reg();
-        reg.mark_verified(CertificateId::new());
-        reg.mark_active();
-        assert_eq!(reg.enrollment_status, EnrollmentStatus::Active);
-        assert!(reg.can_issue_bindings());
-    }
-
-    #[test]
-    fn test_mark_suspended() {
-        let mut reg = make_reg();
-        reg.mark_verified(CertificateId::new());
-        reg.mark_suspended();
-        assert_eq!(reg.enrollment_status, EnrollmentStatus::Suspended);
-        assert!(!reg.can_issue_bindings());
-    }
-
-    #[test]
-    fn test_mark_revoked() {
-        let mut reg = make_reg();
-        reg.mark_verified(CertificateId::new());
-        reg.mark_revoked();
-        assert_eq!(reg.enrollment_status, EnrollmentStatus::Revoked);
-        assert!(!reg.can_issue_bindings());
-        assert!(reg.revoked_at.is_some());
-    }
-
-    #[test]
-    fn test_domain_allowed() {
-        let reg = make_reg();
-        assert!(reg.is_domain_allowed("app.acme.com"));
-        assert!(reg.is_domain_allowed("portal.acme.com"));
-        assert!(!reg.is_domain_allowed("other.acme.com"));
-    }
-
-    #[test]
-    fn test_enrollment_status_serde() {
-        let status = EnrollmentStatus::Verified;
-        let json = serde_json::to_string(&status).unwrap();
-        assert_eq!(json, "\"verified\"");
-        let parsed: EnrollmentStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, EnrollmentStatus::Verified);
-    }
-
-    #[test]
-    fn test_enterprise_id_unique() {
-        let id1 = EnterpriseId::new();
-        let id2 = EnterpriseId::new();
-        assert_ne!(id1, id2);
-    }
-}
+mod tests;

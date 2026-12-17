@@ -695,6 +695,83 @@ async fn the_evidences_elevation_is_kept_through_the_pending_sign_in() {
     );
 }
 
+/// The organization's fixed policy, with the methods the application `app`
+/// asks on top of it.
+struct AppRequiring(std::sync::Mutex<std::collections::BTreeSet<String>>);
+
+#[async_trait::async_trait]
+impl LoginPolicySource for AppRequiring {
+    async fn requirements(
+        &self,
+        client_id: Option<&str>,
+    ) -> Result<
+        sid_authn::login_policy::LoginRequirements,
+        sid_authn::login_policy::LoginPolicyUnavailable,
+    > {
+        let mut requirements = fixed_policy().requirements(client_id).await?;
+        if client_id == Some("app") {
+            requirements
+                .required_amr
+                .extend(self.0.lock().unwrap().iter().cloned());
+        }
+        Ok(requirements)
+    }
+}
+
+// A pending admitted sign-in decided under its application's requirements is
+// completed under that application's requirements as they stand at the
+// completion, not the organization's: a method the application asks since
+// is owed. Bug prevented: the completion re-reading only the organization's
+// requirements, so an application's stricter policy lapsed between the
+// return and its factor.
+#[tokio::test]
+async fn a_pending_admitted_sign_in_completes_under_its_applications_requirements() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "nina").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+    let policy = AppRequiring(std::sync::Mutex::new(
+        ["otp".to_string()].into_iter().collect(),
+    ));
+
+    let first = sign_in
+        .admitted_sign_in(
+            &policy,
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &password_evidence(),
+            Some("app"),
+            Some(federated_return("federated-return-9")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await
+        .expect("kept pending for the account's TOTP");
+    let pending = storage
+        .get_session(first.signed_in.session_id)
+        .await
+        .unwrap()
+        .expect("the pending context");
+    assert!(pending.awaits_second_factor());
+
+    // The application asks a passkey too before the factor is given.
+    policy.0.lock().unwrap().insert("hwk".to_string());
+    let refused = sign_in
+        .complete_second_factor(
+            &policy,
+            pending,
+            "otp",
+            sid_authn::sign_in_delivery::CeremonyClient::Browser,
+            None,
+            None,
+        )
+        .await;
+    assert!(refused.is_err(), "the application's requirement is owed");
+    assert_eq!(sessions_of(&storage, id).await, 0);
+}
+
 // Evidence no enrolled factor of the account can complete stays refused with
 // the step-up it owes, and leaves no pending sign-in behind.
 #[tokio::test]

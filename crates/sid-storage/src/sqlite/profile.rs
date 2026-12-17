@@ -21,8 +21,7 @@ const CONSUME_ADMIN_CLAIM_SQL: &str = "DELETE FROM instance_secrets
      WHERE name = ? AND sealed = ? AND NOT EXISTS (SELECT 1 FROM bootstrap_policy)";
 
 use super::{
-    SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_error, parse_dt,
-    parse_dt_opt, parsed_col, uuid_col,
+    SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_error, parsed_col, uuid_col,
 };
 
 /// The installation's prepared administrative account and whether its claim
@@ -261,16 +260,8 @@ fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> SidResult<Principal> {
         principal_type: principal_type(row)?,
         value: row.get("value"),
         verified: row.get::<bool, _>("verified"),
-        verified_at: parse_dt_opt(
-            row.try_get::<Option<String>, _>("verified_at")
-                .ok()
-                .flatten(),
-        ),
-        verification_expires: parse_dt_opt(
-            row.try_get::<Option<String>, _>("verification_expires")
-                .ok()
-                .flatten(),
-        ),
+        verified_at: dt_col_opt(row, "verified_at")?,
+        verification_expires: dt_col_opt(row, "verification_expires")?,
         assigned_profile_id: col(row, "assigned_profile_id")?,
         assignment_revision: col(row, "assignment_revision")?,
         email_policy_revision: col(row, "email_policy_revision")?,
@@ -280,8 +271,8 @@ fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> SidResult<Principal> {
             .unwrap_or(None),
         source_email_id: opt_binding_source(row, "pb_source_email_id")?.map(ProfileEmailId),
         source_phone_id: opt_binding_source(row, "pb_source_phone_id")?.map(ProfilePhoneId),
-        created_at: parse_dt(&row.get::<String, _>("created_at")),
-        updated_at: parse_dt(&row.get::<String, _>("updated_at")),
+        created_at: dt_col(row, "created_at")?,
+        updated_at: dt_col(row, "updated_at")?,
     };
     Ok(principal.as_seen_by_subject())
 }
@@ -329,8 +320,8 @@ fn row_to_credential(row: &sqlx::sqlite::SqliteRow) -> SidResult<Credential> {
         status,
         data: CredentialData::from(data),
         label: row.get("label"),
-        created_at: parse_dt(&row.get::<String, _>("created_at")),
-        last_used_at: parse_dt_opt(row.get("last_used_at")),
+        created_at: dt_col(row, "created_at")?,
+        last_used_at: dt_col_opt(row, "last_used_at")?,
         policy_evidence: crate::policy_evidence::from_columns(
             row.get::<bool, _>("zkpp_verified"),
             row.get::<Option<i32>, _>("policy_version"),
@@ -350,16 +341,16 @@ fn row_to_credential(row: &sqlx::sqlite::SqliteRow) -> SidResult<Credential> {
 }
 
 fn row_to_profile_metadata(row: &sqlx::sqlite::SqliteRow) -> SidResult<ProfileMetadata> {
-    let value_str: String = row.get("value");
-    let value: serde_json::Value =
-        serde_json::from_str(&value_str).unwrap_or(serde_json::Value::Null);
+    // Stored metadata that is not JSON is corrupt, never a null value.
+    let value: serde_json::Value = serde_json::from_str(&col::<String>(row, "value")?)
+        .map_err(|e| SidError::Storage(format!("column value: not JSON: {e}")))?;
 
     Ok(ProfileMetadata {
         profile_id: col(row, "profile_id")?,
         key: row.get("key"),
         value,
-        created_at: parse_dt(&row.get::<String, _>("created_at")),
-        updated_at: parse_dt(&row.get::<String, _>("updated_at")),
+        created_at: dt_col(row, "created_at")?,
+        updated_at: dt_col(row, "updated_at")?,
     })
 }
 
@@ -376,13 +367,9 @@ pub(super) fn row_to_profile_phone(row: &sqlx::sqlite::SqliteRow) -> SidResult<P
         can_receive_fax: row.get::<bool, _>("can_receive_fax"),
         can_receive_voice: row.get::<bool, _>("can_receive_voice"),
         verified: row.get::<bool, _>("verified"),
-        verified_at: parse_dt_opt(
-            row.try_get::<Option<String>, _>("verified_at")
-                .ok()
-                .flatten(),
-        ),
-        created_at: parse_dt(&row.get::<String, _>("created_at")),
-        updated_at: parse_dt(&row.get::<String, _>("updated_at")),
+        verified_at: dt_col_opt(row, "verified_at")?,
+        created_at: dt_col(row, "created_at")?,
+        updated_at: dt_col(row, "updated_at")?,
     })
 }
 
@@ -395,13 +382,9 @@ pub(super) fn row_to_profile_email(row: &sqlx::sqlite::SqliteRow) -> SidResult<P
         custom_label: row.get("custom_label"),
         is_primary: row.get::<bool, _>("is_primary"),
         verified: row.get::<bool, _>("verified"),
-        verified_at: parse_dt_opt(
-            row.try_get::<Option<String>, _>("verified_at")
-                .ok()
-                .flatten(),
-        ),
-        created_at: parse_dt(&row.get::<String, _>("created_at")),
-        updated_at: parse_dt(&row.get::<String, _>("updated_at")),
+        verified_at: dt_col_opt(row, "verified_at")?,
+        created_at: dt_col(row, "created_at")?,
+        updated_at: dt_col(row, "updated_at")?,
     })
 }
 
@@ -1023,13 +1006,13 @@ impl SqliteBackend {
                 principal_type,
                 value: row.get("value"),
                 verified: row.get::<bool, _>("verified"),
-                verified_at: parse_dt_opt(row.get("verified_at")),
-                verification_expires: parse_dt_opt(row.get("verification_expires")),
+                verified_at: dt_col_opt(&row, "verified_at")?,
+                verification_expires: dt_col_opt(&row, "verification_expires")?,
                 assigned_profile_id: col(&row, "assigned_profile_id")?,
                 assignment_revision: col(&row, "assignment_revision")?,
                 email_policy_revision: col(&row, "email_policy_revision")?,
-                created_at: parse_dt(&row.get::<String, _>("created_at")),
-                updated_at: parse_dt(&row.get::<String, _>("updated_at")),
+                created_at: dt_col(&row, "created_at")?,
+                updated_at: dt_col(&row, "updated_at")?,
             })
         })
         .transpose()
@@ -1076,7 +1059,7 @@ impl SqliteBackend {
                     .map(ProfileEmailId),
                 source_phone_id: col::<Option<uuid::Uuid>>(&row, "source_phone_id")?
                     .map(ProfilePhoneId),
-                created_at: parse_dt(&row.get::<String, _>("created_at")),
+                created_at: dt_col(&row, "created_at")?,
             });
         }
         Ok(bindings)

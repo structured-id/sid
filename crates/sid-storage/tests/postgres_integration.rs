@@ -27,6 +27,94 @@ async fn setup() -> PostgresBackend {
     backend
 }
 
+/// Regression: releasing a principal whose stored type is not one SID
+/// writes read the type as absent, so the release committed and skipped
+/// freeing the subject a federated record owned through it. A stored type
+/// that cannot be read fails the release, which commits nothing.
+#[tokio::test]
+async fn a_principal_of_an_unreadable_type_is_not_released() {
+    use sid_core::models::{AuditEntry, Principal, PrincipalType, Profile};
+    let backend = setup().await;
+    // Unique per run: the test database keeps every run's rows.
+    let value = format!("unreadable-{}", uuid::Uuid::now_v7().simple());
+    let profile = Profile::new(Some(&value));
+    backend
+        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .await
+        .unwrap();
+    let principal = Principal::new(profile.id, PrincipalType::Username, &value);
+    backend
+        .save_principal(&principal, AuditEntry::system("test", "principal").into())
+        .await
+        .unwrap();
+    let stored = backend
+        .get_principal_by_value(PrincipalType::Username, &principal.value)
+        .await
+        .unwrap()
+        .expect("the principal");
+    sqlx::query("UPDATE principals SET principal_type = 'nonsense' WHERE id = $1")
+        .bind(stored.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+
+    assert!(
+        backend
+            .unbind_principal(
+                stored.id,
+                profile.id,
+                AuditEntry::system("test", "unbind").into()
+            )
+            .await
+            .is_err(),
+        "an unreadable stored type is no absent one"
+    );
+    let still: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM principal_bindings WHERE principal_id = $1 AND profile_id = $2",
+    )
+    .bind(stored.id.0)
+    .bind(profile.id)
+    .fetch_one(backend.pool())
+    .await
+    .unwrap();
+    assert_eq!(still, 1, "the refused release committed");
+}
+
+/// Regression: the stored mail provider read an unknown encryption as
+/// STARTTLS, an unknown authentication as none and a port out of range
+/// truncated, so a damaged row sent mail some other way. Such a row is a
+/// storage error; a known one reads as stored.
+#[tokio::test]
+async fn a_damaged_mail_provider_row_is_refused() {
+    use sid_core::models::{SmtpAuthMethod, SmtpEncryption};
+    in_isolated_postgres(|backend| async move {
+        let pool = backend.pool();
+        sqlx::query("INSERT INTO email_provider_config (id) VALUES ($1)")
+            .bind(uuid::Uuid::now_v7())
+            .execute(pool)
+            .await
+            .unwrap();
+        let read = backend.get_email_provider_config().await.unwrap().unwrap();
+        assert_eq!(read.encryption, SmtpEncryption::Starttls);
+        assert_eq!(read.auth_type, SmtpAuthMethod::None);
+
+        for damage in [
+            "UPDATE email_provider_config SET encryption = 'tls'",
+            "UPDATE email_provider_config SET encryption = 'starttls', auth_type = 'password'",
+            "UPDATE email_provider_config SET auth_type = 'none', oauth2_provider = 'azure'",
+            "UPDATE email_provider_config SET oauth2_provider = NULL, smtp_port = 70000",
+            "UPDATE email_provider_config SET smtp_port = 0",
+        ] {
+            sqlx::query(damage).execute(pool).await.unwrap();
+            assert!(
+                backend.get_email_provider_config().await.is_err(),
+                "read as valid after: {damage}"
+            );
+        }
+    })
+    .await;
+}
+
 // ─── Backend identity ───
 
 #[tokio::test]
@@ -1395,6 +1483,8 @@ mod grant_store {
         a_pending_context_takes_no_session_slot,
         a_pending_context_evicts_no_session,
         a_pending_context_completes_once,
+        an_expired_pending_context_completes_nothing,
+        a_pending_completion_binds_its_passkey_only_with_its_session,
         a_login_policy_fence_is_never_ignored,
         an_assignment_proof_is_never_ignored,
         a_session_commits_only_under_its_current_assignment,

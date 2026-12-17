@@ -393,6 +393,225 @@ async fn a_move_keeps_every_narrowing() {
     .await;
 }
 
+// ─── Corrupt stored dates ───
+
+/// Regression: a stored date the backend cannot read was replaced by the
+/// current time (a required one) or read as absent (an optional one), so a
+/// corrupt record looked fresh, or never verified. Reading it is a storage
+/// failure; a date that was never set still reads as absent.
+#[tokio::test]
+async fn a_corrupt_stored_date_is_a_storage_failure() {
+    use sid_core::models::{
+        AuditEntry, Credential, CredentialData, CredentialType, Principal, PrincipalType, Profile,
+    };
+    use sid_plugin::CredentialStore;
+    use sid_plugin::storage::StorageBackend;
+    let backend = setup().await;
+    let ctx = || AuditEntry::system("test", "corrupt-date").into();
+    let profile = Profile::new(Some("alice"));
+    backend.create_profile(&profile, ctx()).await.unwrap();
+    let principal = Principal::new(profile.id, PrincipalType::Email, "alice@sid.example.com");
+    backend.save_principal(&principal, ctx()).await.unwrap();
+    let credential = Credential::new(
+        profile.id,
+        CredentialType::Totp,
+        CredentialData::new(vec![1, 2, 3]),
+        None,
+    );
+    backend.create_credential(&credential, ctx()).await.unwrap();
+
+    // Never verified: absent, not an error.
+    let unverified = backend.get_principal(principal.id).await.unwrap().unwrap();
+    assert_eq!(unverified.verified_at, None);
+
+    sqlx::query("UPDATE principals SET verified_at = 'not a time' WHERE id = ?")
+        .bind(principal.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+    assert!(
+        backend.get_principal(principal.id).await.is_err(),
+        "a corrupt optional date is no absent one"
+    );
+
+    sqlx::query("UPDATE credentials SET created_at = 'not a time' WHERE id = ?")
+        .bind(credential.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .get_credentials_by_profile(profile.id, None)
+            .await
+            .is_err(),
+        "a corrupt required date is not the current time"
+    );
+
+    // Stored metadata that is not JSON is no null value.
+    sqlx::query(
+        "INSERT INTO profile_metadata (profile_id, key, value, created_at, updated_at)
+         VALUES (?, 'corrupt', '{not json', ?, ?)",
+    )
+    .bind(profile.id)
+    .bind("2026-12-17T00:00:00.000000Z")
+    .bind("2026-12-17T00:00:00.000000Z")
+    .execute(backend.pool())
+    .await
+    .unwrap();
+    assert!(
+        backend
+            .get_profile_metadata(profile.id, "corrupt")
+            .await
+            .is_err(),
+        "corrupt metadata is no null value"
+    );
+}
+
+/// Regression: releasing a principal whose stored type is not one SID
+/// writes read the type as absent, so the release committed and skipped
+/// freeing the subject a federated record owned through it. A stored type
+/// that cannot be read fails the release, which commits nothing.
+#[tokio::test]
+async fn a_principal_of_an_unreadable_type_is_not_released() {
+    use sid_core::models::{AuditEntry, Principal, PrincipalType, Profile};
+    use sid_plugin::storage::StorageBackend;
+    let backend = setup().await;
+    let profile = Profile::new(Some("unreadable-principal"));
+    backend
+        .create_profile(&profile, AuditEntry::system("test", "profile").into())
+        .await
+        .unwrap();
+    let principal = Principal::new(profile.id, PrincipalType::Username, "unreadable");
+    backend
+        .save_principal(&principal, AuditEntry::system("test", "principal").into())
+        .await
+        .unwrap();
+    let stored = backend
+        .get_principal_by_value(PrincipalType::Username, &principal.value)
+        .await
+        .unwrap()
+        .expect("the principal");
+    sqlx::query("UPDATE principals SET principal_type = 'nonsense' WHERE id = ?")
+        .bind(stored.id.0)
+        .execute(backend.pool())
+        .await
+        .unwrap();
+
+    assert!(
+        backend
+            .unbind_principal(
+                stored.id,
+                profile.id,
+                AuditEntry::system("test", "unbind").into()
+            )
+            .await
+            .is_err(),
+        "an unreadable stored type is no absent one"
+    );
+    let still: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM principal_bindings WHERE principal_id = ? AND profile_id = ?",
+    )
+    .bind(stored.id.0)
+    .bind(profile.id)
+    .fetch_one(backend.pool())
+    .await
+    .unwrap();
+    assert_eq!(still, 1, "the refused release committed");
+}
+
+/// Regression: a corrupt audit record was read as a different one: an
+/// unknown actor as a user, an unknown outcome as a success, unreadable
+/// metadata as none and an unreadable time as now. Reading it is a failure
+/// the caller sees.
+#[tokio::test]
+async fn a_corrupt_audit_record_is_a_read_failure() {
+    use sid_plugin::AuditLog;
+    let backend = setup().await;
+    let log = sid_storage::sqlite::SqliteAuditLog::new(backend.pool().clone());
+
+    /// A record row of `chain`, sound except for the values given.
+    struct Row<'a> {
+        actor_type: &'a str,
+        outcome: &'a str,
+        metadata: &'a str,
+        timestamp: &'a str,
+        ip_address: Option<Vec<u8>>,
+    }
+    let sound = || Row {
+        actor_type: "system",
+        outcome: "success",
+        metadata: "{}",
+        timestamp: "2026-12-17T00:00:00.000Z",
+        ip_address: None,
+    };
+    let insert = |chain: &'static str, row: Row<'static>| {
+        let pool = backend.pool().clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO audit_records (id, timestamp, chain_id, sequence, actor_id,
+                    actor_type, action, resource, outcome, metadata, ip_address, device_id,
+                    prev_hash, hash)
+                 VALUES (?, ?, ?, 1, 'system', ?, 'test.action', 'resource', ?, ?, ?, NULL, ?, ?)",
+            )
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(row.timestamp)
+            .bind(chain)
+            .bind(row.actor_type)
+            .bind(row.outcome)
+            .bind(row.metadata)
+            .bind(row.ip_address)
+            .bind(vec![0u8; 32])
+            .bind(vec![1u8; 32])
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    insert("sound", sound()).await;
+    assert_eq!(log.query("sound", None, None).await.unwrap().len(), 1);
+
+    // A malformed address is refused by the schema itself (CHECK on its
+    // length), so it never reaches a read.
+    let cases: [(&'static str, Row<'static>); 4] = [
+        (
+            "actor",
+            Row {
+                actor_type: "nobody",
+                ..sound()
+            },
+        ),
+        (
+            "outcome",
+            Row {
+                outcome: "maybe",
+                ..sound()
+            },
+        ),
+        (
+            "metadata",
+            Row {
+                metadata: "{not json",
+                ..sound()
+            },
+        ),
+        (
+            "timestamp",
+            Row {
+                timestamp: "not a time",
+                ..sound()
+            },
+        ),
+    ];
+    for (chain, row) in cases {
+        insert(chain, row).await;
+        assert!(
+            log.query(chain, None, None).await.is_err(),
+            "a corrupt {chain} is no valid record"
+        );
+    }
+}
+
 // ─── User directory query ───
 
 /// Seed plain profiles until `backend` holds at least `n`, in one
@@ -491,6 +710,8 @@ mod grant_store {
         a_pending_context_takes_no_session_slot,
         a_pending_context_evicts_no_session,
         a_pending_context_completes_once,
+        an_expired_pending_context_completes_nothing,
+        a_pending_completion_binds_its_passkey_only_with_its_session,
         session_commits_only_under_the_current_login_policy,
         auth_code_commits_only_under_the_current_login_policy,
         a_policy_write_serializes_with_its_sessions,

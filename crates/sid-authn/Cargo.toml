@@ -87,7 +87,8 @@ ipnet = { workspace = true }
 tracing = { workspace = true }
 
 # Secret management
-secrecy = { workspace = true }
+# `serde`: an upstream token response is read straight into secret buffers.
+secrecy = { workspace = true, features = ["serde"] }
 zeroize = { workspace = true }
 
 # Constant-time operations

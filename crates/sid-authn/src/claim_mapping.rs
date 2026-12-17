@@ -7,8 +7,8 @@
 //! [`sid_core::models::claim_mapping`] defines.
 
 use sid_core::models::claim_mapping::{
-    ClaimContractError, ClaimMapping, ClaimSource, ClaimTransform, DISCLOSED_CLAIMS,
-    additional_attribute, condition_scope, validate,
+    ClaimContractError, ClaimMapping, ClaimSource, ClaimTransform, condition_scope,
+    enrichment_attribute, validate,
 };
 use sid_core::models::consent::{ClaimGrant, ClaimType};
 use sid_core::models::profile_metadata::ProfileMetadata;
@@ -32,12 +32,7 @@ impl AddedClaims {
         attributes: HashMap<String, serde_json::Value>,
     ) -> Result<Self, ClaimContractError> {
         for name in attributes.keys() {
-            additional_attribute(name)?;
-            if DISCLOSED_CLAIMS.contains(&name.as_str()) {
-                return Err(ClaimContractError::DisclosedField {
-                    target: name.clone(),
-                });
-            }
+            enrichment_attribute(name)?;
         }
         Ok(Self(attributes))
     }

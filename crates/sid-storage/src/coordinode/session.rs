@@ -18,11 +18,11 @@ use jiff::Timestamp;
 use sid_core::models::session::{Elevation, SECOND_FACTOR_SCOPE};
 use sid_core::models::{
     ApplicationSessionReport, AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken,
-    BrowserSecretHash, GrantAuthentication, IssuedSessionState, IssuedSubject, MutationContext,
-    NativeExchange, NativeGeneration, NativeGenerationState, NativePresented, NativeRotation,
-    NativeRotationOutcome, ProfileId, REPORT_KEPT_AFTER_EXPIRY, RefreshToken, ReportOutcome,
-    ReportWrite, ReportedApplicationSession, ReportedState, RevocationReason, Session,
-    SessionAuthentication, SessionEnd, SessionGrants, SessionId, SignInProof,
+    BrowserSecretHash, Credential, GrantAuthentication, IssuedSessionState, IssuedSubject,
+    MutationContext, NativeExchange, NativeGeneration, NativeGenerationState, NativePresented,
+    NativeRotation, NativeRotationOutcome, ProfileId, REPORT_KEPT_AFTER_EXPIRY, RefreshToken,
+    ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, RevocationReason,
+    Session, SessionAuthentication, SessionEnd, SessionGrants, SessionId, SignInProof,
     StoredNativeGeneration, StoredReport,
 };
 use sid_core::{Error as SidError, Result as SidResult};
@@ -653,9 +653,16 @@ fn create_limited(
     session: &Session,
     max_sessions: u32,
     proved_by: Option<SignInProof<'_>>,
-    pending: Option<(SessionId, &SessionEnd)>,
+    pending: Option<(SessionId, &SessionEnd, Option<&Credential>)>,
     ctx: &mut MutationContext,
 ) -> SidResult<Vec<SessionId>> {
+    if let Some((_, _, Some(credential))) = pending
+        && credential.profile_id != session.profile_id
+    {
+        return Err(SidError::Internal(
+            "a completion binds a credential of another account".into(),
+        ));
+    }
     // The profile's turn: concurrent sign-ins of one profile and a status
     // change of it conflict here.
     let status = tx.run(
@@ -679,15 +686,21 @@ fn create_limited(
     if let Some(proof) = proved_by {
         hold_proof(tx, session.profile_id, proof)?;
     }
-    if let Some((pending, end)) = pending {
+    if let Some((pending, end, binds)) = pending {
         let ended = end_with_dependents(tx, pending)?;
         if !ended
             .iter()
-            .any(|s| s.id == pending && s.profile_id == session.profile_id)
+            // Only the owner's context still within its time: one that
+            // expired after its last read completes nothing.
+            .any(|s| s.id == pending && s.profile_id == session.profile_id && !s.is_expired())
         {
             return Err(SidError::Fenced("the pending sign-in has ended".into()));
         }
         owe_ends(tx, end, &ended, &mut ctx.work)?;
+        // The credential the completion registers, only with its session.
+        if let Some(credential) = binds {
+            super::credential::insert(tx, credential)?;
+        }
     }
     let mut evicted = Vec::new();
     // A pending second-factor context takes no place, so it evicts nothing.
@@ -1036,12 +1049,12 @@ impl CoordinodeBackend {
         session: &Session,
         max_sessions: u32,
         proved_by: Option<SignInProof<'_>>,
-        pending: Option<(SessionId, &SessionEnd)>,
+        pending: Option<(SessionId, &SessionEnd, Option<&Credential>)>,
         ctx: MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         let session = session.clone();
         let proof = proved_by.map(OwnedProof::from);
-        let pending = pending.map(|(id, end)| (id, end.clone()));
+        let pending = pending.map(|(id, end, binds)| (id, end.clone(), binds.cloned()));
         self.transaction(move |tx| {
             let mut ctx = ctx.clone();
             let evicted = create_limited(
@@ -1049,7 +1062,9 @@ impl CoordinodeBackend {
                 &session,
                 max_sessions,
                 proof.as_ref().map(OwnedProof::borrow),
-                pending.as_ref().map(|(id, end)| (*id, end)),
+                pending
+                    .as_ref()
+                    .map(|(id, end, binds)| (*id, end, binds.as_ref())),
                 &mut ctx,
             )?;
             finalize(tx, &format!("profile:{}", session.profile_id), ctx)?;

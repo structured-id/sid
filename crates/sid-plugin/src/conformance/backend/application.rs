@@ -343,14 +343,20 @@ pub async fn test_project_in_use_is_not_deleted(backend: &dyn StorageBackend) {
             .is_some()
     );
     let now = Timestamp::now();
+    let id = ScimOutboundTargetId::new();
     let target = ScimOutboundTarget {
-        id: ScimOutboundTargetId::new(),
+        id,
         client_id: format!("held-{}", Uuid::now_v7().simple()),
         project_id: project.id,
         display_name: "Downstream".into(),
         endpoint_url: "https://scim.sid.example.com/v2".into(),
         auth: OutboundAuthConfig::Bearer {
-            token_secret: "sealed-token".into(),
+            token: sid_keys::EncryptedField {
+                ciphertext: vec![9; 40],
+                nonce: [5; 12],
+                key_version: 1,
+                context: sid_core::models::outbound_credential_context(id),
+            },
         },
         attribute_mapping: AttributeMapping::default(),
         group_push: GroupPushConfig::default(),

@@ -7,20 +7,38 @@ fn test_outbound_target_id_unique() {
     assert_ne!(id1, id2);
 }
 
+/// A sealed value as the key manager stores it; its bytes stand in for
+/// ciphertext.
+fn sealed(target: ScimOutboundTargetId) -> sid_keys::EncryptedField {
+    sid_keys::EncryptedField {
+        ciphertext: vec![7; 24],
+        nonce: [1; 12],
+        key_version: 1,
+        context: outbound_credential_context(target),
+    }
+}
+
+/// The stored form of a credential is its sealed value, read back exactly.
 #[test]
 fn test_outbound_auth_config_serde_bearer() {
+    let target = ScimOutboundTargetId::new();
     let auth = OutboundAuthConfig::Bearer {
-        token_secret: "xoxb-test-token".into(),
+        token: sealed(target),
     };
     let json = serde_json::to_string(&auth).unwrap();
     assert!(json.contains("\"type\":\"bearer\""));
     let parsed: OutboundAuthConfig = serde_json::from_str(&json).unwrap();
-    match parsed {
-        OutboundAuthConfig::Bearer { token_secret } => {
-            assert_eq!(token_secret, "xoxb-test-token");
-        }
-        _ => panic!("expected Bearer"),
-    }
+    assert_eq!(parsed, auth);
+}
+
+/// A credential is sealed for its own target only.
+#[test]
+fn test_outbound_credentials_are_bound_to_their_target() {
+    let (a, b) = (ScimOutboundTargetId::new(), ScimOutboundTargetId::new());
+    assert_ne!(
+        outbound_credential_context(a),
+        outbound_credential_context(b)
+    );
 }
 
 #[test]
@@ -28,7 +46,7 @@ fn test_outbound_auth_config_serde_oauth2() {
     let auth = OutboundAuthConfig::OAuth2ClientCredentials {
         token_url: "https://oauth.example.com/token".into(),
         client_id: "client123".into(),
-        client_secret: "secret456".into(),
+        client_secret: sealed(ScimOutboundTargetId::new()),
     };
     let json = serde_json::to_string(&auth).unwrap();
     assert!(json.contains("\"type\":\"o_auth2_client_credentials\""));

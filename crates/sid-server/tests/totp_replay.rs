@@ -62,7 +62,9 @@ async fn verify(svc: &TestServices, bearer: &str, code: &str) -> Result<(), toni
         .map(|_| ())
 }
 
-/// The same code verifies once.
+/// The same code verifies once. The step-up it made is received again by
+/// the same request with the token it stopped, judging the code no second
+/// time; the code presented again with the elevated token is refused.
 #[tokio::test]
 async fn code_is_accepted_once() {
     let profile = test_profile();
@@ -71,8 +73,20 @@ async fn code_is_accepted_once() {
     let (bearer, _) = enrolled(&svc, &profile, &seed).await;
     let code = sid_authn::generate_current_totp(&seed);
 
-    verify(&svc, &bearer, &code).await.expect("first use");
-    let err = verify(&svc, &bearer, &code)
+    let first = svc
+        .auth
+        .verify_totp(authed(VerifyTotpRequest { code: code.clone() }, &bearer))
+        .await
+        .expect("first use");
+    let elevated = common::opaque_client::bearer(&first);
+    let again = svc
+        .auth
+        .verify_totp(authed(VerifyTotpRequest { code: code.clone() }, &bearer))
+        .await
+        .expect("the committed step-up, received again");
+    assert_eq!(common::opaque_client::bearer(&again), elevated);
+
+    let err = verify(&svc, &elevated, &code)
         .await
         .expect_err("a code was accepted twice");
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -109,7 +123,10 @@ async fn verified_code_delivers_the_elevated_token_in_metadata() {
     assert_eq!(body.session_id, Some(session.id.into()));
 }
 
-/// A code spent on MFA verification does not also complete a step-up.
+/// A code spent on one step-up does not also complete another: the session's
+/// next step-up, made with the token the first one issued, refuses it. (The
+/// same token again is the retry of the step-up it made and receives that
+/// result, judging nothing.)
 #[tokio::test]
 async fn code_spent_on_mfa_does_not_step_up() {
     let profile = test_profile();
@@ -118,7 +135,12 @@ async fn code_spent_on_mfa_does_not_step_up() {
     let (bearer, _) = enrolled(&svc, &profile, &seed).await;
     let code = sid_authn::generate_current_totp(&seed);
 
-    verify(&svc, &bearer, &code).await.expect("first use");
+    let stepped = svc
+        .auth
+        .verify_totp(authed(VerifyTotpRequest { code: code.clone() }, &bearer))
+        .await
+        .expect("first use");
+    let elevated = common::opaque_client::bearer(&stepped);
     let err = svc
         .auth
         .complete_step_up(authed(
@@ -127,7 +149,7 @@ async fn code_spent_on_mfa_does_not_step_up() {
                 challenge_id: None,
                 proof: Some(complete_step_up_request::Proof::TotpCode(code)),
             },
-            &bearer,
+            &elevated,
         ))
         .await
         .expect_err("a spent code completed a step-up");

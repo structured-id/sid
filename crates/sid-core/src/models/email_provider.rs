@@ -29,12 +29,45 @@ impl SmtpEncryption {
             Self::Starttls => "starttls",
         }
     }
+}
 
-    pub fn from_db_str(s: &str) -> Self {
+// A stored value outside the known set is refused, never read as a default:
+// a damaged configuration must not send mail with another encryption or
+// without authentication.
+impl std::str::FromStr for SmtpEncryption {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "none" => Self::None,
-            "ssl_tls" => Self::SslTls,
-            _ => Self::Starttls,
+            "none" => Ok(Self::None),
+            "ssl_tls" => Ok(Self::SslTls),
+            "starttls" => Ok(Self::Starttls),
+            _ => Err(format!("unknown SMTP encryption {s:?}")),
+        }
+    }
+}
+
+impl std::str::FromStr for SmtpAuthMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "username_password" => Ok(Self::UsernamePassword),
+            "xoauth2" => Ok(Self::XOAuth2),
+            _ => Err(format!("unknown SMTP authentication {s:?}")),
+        }
+    }
+}
+
+impl std::str::FromStr for XOAuth2Provider {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "m365" => Ok(Self::M365),
+            "google" => Ok(Self::Google),
+            _ => Err(format!("unknown XOAUTH2 provider {s:?}")),
         }
     }
 }
@@ -61,14 +94,6 @@ impl SmtpAuthMethod {
             Self::XOAuth2 => "xoauth2",
         }
     }
-
-    pub fn from_db_str(s: &str) -> Self {
-        match s {
-            "username_password" => Self::UsernamePassword,
-            "xoauth2" => Self::XOAuth2,
-            _ => Self::None,
-        }
-    }
 }
 
 /// OAuth2 provider type for XOAUTH2 SMTP authentication.
@@ -86,14 +111,6 @@ impl XOAuth2Provider {
         match self {
             Self::M365 => "m365",
             Self::Google => "google",
-        }
-    }
-
-    pub fn from_db_str(s: &str) -> Option<Self> {
-        match s {
-            "m365" => Some(Self::M365),
-            "google" => Some(Self::Google),
-            _ => None,
         }
     }
 }
@@ -186,3 +203,6 @@ impl Clone for EmailProviderConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

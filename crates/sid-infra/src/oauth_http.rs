@@ -693,6 +693,27 @@ pub fn client_authentication(
     })
 }
 
+/// The token endpoint's answer to an issued grant (RFC 6749 §5.1; RFC 8693
+/// §2.2.1 for `issued_token_type`), the same at every issuer: the members
+/// the response carries, `expires_in` a JSON number, absent ones omitted.
+pub fn issued_tokens(issued: sid_proto::sid::v1::OAuth2TokenResponse) -> Response<HttpBody> {
+    let mut body = serde_json::Map::new();
+    body.insert("access_token".into(), issued.access_token.into());
+    body.insert("token_type".into(), issued.token_type.into());
+    body.insert("expires_in".into(), issued.expires_in.into());
+    for (name, value) in [
+        ("refresh_token", issued.refresh_token),
+        ("id_token", issued.id_token),
+        ("scope", issued.scope),
+        ("issued_token_type", issued.issued_token_type),
+    ] {
+        if let Some(value) = value {
+            body.insert(name.into(), value.into());
+        }
+    }
+    json(200, &serde_json::Value::Object(body))
+}
+
 /// The token endpoint's answer to a refused or failed grant.
 pub fn grant_refusal(failure: GrantFailure<Status>) -> Status {
     match failure {

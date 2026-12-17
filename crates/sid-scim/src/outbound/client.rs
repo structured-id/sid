@@ -5,15 +5,16 @@
 //! retrying is the delivery's, so an attempt never outlives the hold that
 //! keeps the event from another replica.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use reqwest::{Client, Method, StatusCode};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
-use sid_core::models::{OutboundAuthConfig, ScimOutboundTarget};
+use sid_core::models::ScimOutboundTarget;
 use sid_plugin::event_bus::Hold;
-use tracing::warn;
 
 use super::mapper::{ScimGroupPayload, ScimPatchPayload, ScimUserPayload};
 
@@ -39,6 +40,11 @@ pub enum ScimClientError {
     AuthFailed { status: u16 },
     #[error("serialization error: {0}")]
     Serialization(String),
+    /// No request can be built from the target's configuration (its
+    /// endpoint, its credential as a header): nothing is sent, and no later
+    /// attempt builds one either.
+    #[error("the request cannot be built: {0}")]
+    Unbuildable(String),
     /// A successful response that is not what the request returns; a later
     /// attempt may get a readable one.
     #[error("unreadable response: {0}")]
@@ -51,6 +57,10 @@ pub enum ScimClientError {
     /// is sent, so two replicas never write the same resource at once.
     #[error("the delivery is no longer certainly held")]
     NotHeld,
+    /// The target is configured with a credential this installation does
+    /// not present; nothing is sent to it without one.
+    #[error("the target's credential is not one this installation presents: {0}")]
+    CredentialUnsupported(&'static str),
 }
 
 impl ScimClientError {
@@ -63,7 +73,11 @@ impl ScimClientError {
             | Self::Malformed(_)
             | Self::Storage(_) => true,
             Self::Rejected { status, .. } => *status >= 500,
-            Self::Conflict { .. } | Self::AuthFailed { .. } | Self::Serialization(_) => false,
+            Self::Conflict { .. }
+            | Self::AuthFailed { .. }
+            | Self::Serialization(_)
+            | Self::Unbuildable(_)
+            | Self::CredentialUnsupported(_) => false,
         }
     }
 }
@@ -72,14 +86,22 @@ impl ScimClientError {
 pub struct ScimHttpClient {
     http: Client,
     endpoint_url: String,
-    auth: OutboundAuthConfig,
+    /// The target's bearer token, opened for this dispatch only: every
+    /// request carries it.
+    bearer: SecretString,
     /// How long the delivery being dispatched is this replica's alone.
     hold: Hold,
+    /// Whether a request of this dispatch went out to the target. A client
+    /// serves one dispatch to one target.
+    reached: AtomicBool,
 }
 
 impl ScimHttpClient {
+    /// A client for `target`, presenting `bearer` opened from the target's
+    /// sealed configuration.
     pub fn new(
         target: &ScimOutboundTarget,
+        bearer: SecretString,
         hold: Hold,
     ) -> Result<Self, sid_plugin::http::HttpClientError> {
         let http = sid_plugin::client_builder()?
@@ -89,9 +111,16 @@ impl ScimHttpClient {
         Ok(Self {
             http,
             endpoint_url: target.endpoint_url.trim_end_matches('/').to_string(),
-            auth: target.auth.clone(),
+            bearer,
             hold,
+            reached: AtomicBool::new(false),
         })
+    }
+
+    /// Whether a request of this dispatch went out to the target, so a
+    /// failure of it is an attempt the target was asked.
+    pub fn reached_target(&self) -> bool {
+        self.reached.load(Ordering::Relaxed)
     }
 
     /// POST /Users: the id the downstream app assigned, when it returned one.
@@ -231,33 +260,42 @@ impl ScimHttpClient {
         if !self.hold.lasts(REQUEST_SPAN) {
             return Err(ScimClientError::NotHeld);
         }
-        let mut request = match method {
-            "GET" => self.http.get(
-                reqwest::Url::parse_with_params(url, query)
-                    .map_err(|e| ScimClientError::Serialization(format!("query: {e}")))?,
-            ),
-            "POST" => self.http.post(url),
-            "PATCH" => self.http.patch(url),
-            "PUT" => self.http.put(url),
-            "DELETE" => self.http.delete(url),
+        // The address is read here, for every method alike: a relative one or
+        // one of another scheme fails inside the HTTP client before any
+        // connection, which must not read as an unreachable target.
+        let mut address = reqwest::Url::parse(url)
+            .map_err(|e| ScimClientError::Unbuildable(format!("endpoint: {e}")))?;
+        if !matches!(address.scheme(), "http" | "https") {
+            return Err(ScimClientError::Unbuildable(format!(
+                "endpoint scheme `{}` is not HTTP",
+                address.scheme()
+            )));
+        }
+        if !query.is_empty() {
+            address.query_pairs_mut().extend_pairs(query);
+        }
+        let method = match method {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PATCH" => Method::PATCH,
+            "PUT" => Method::PUT,
+            "DELETE" => Method::DELETE,
             _ => {
-                return Err(ScimClientError::Serialization(format!(
+                return Err(ScimClientError::Unbuildable(format!(
                     "unsupported method: {method}"
                 )));
             }
         };
+        let mut request = self.http.request(method, address);
 
-        // Set auth header
-        request = match &self.auth {
-            OutboundAuthConfig::Bearer { token_secret } => {
-                request.header(AUTHORIZATION, format!("Bearer {token_secret}"))
-            }
-            OutboundAuthConfig::OAuth2ClientCredentials { .. } => {
-                // Not supported: treated as misconfigured.
-                warn!("OAuth2 client_credentials auth not supported, skipping auth header");
-                request
-            }
-        };
+        // Marked sensitive so no debug output of the request shows it. The
+        // formatted value is a secret too: zeroized when dropped.
+        let bearer = SecretString::from(format!("Bearer {}", self.bearer.expose_secret()));
+        let mut value = HeaderValue::from_str(bearer.expose_secret()).map_err(|_| {
+            ScimClientError::Unbuildable("the bearer token is not a header value".into())
+        })?;
+        value.set_sensitive(true);
+        request = request.header(AUTHORIZATION, value);
 
         request = request.header(CONTENT_TYPE, "application/scim+json");
 
@@ -267,8 +305,16 @@ impl ScimHttpClient {
             request = request.body(json);
         }
 
-        let response = request
-            .send()
+        // Built in full before it is sent: whatever the builder refuses is a
+        // request never made.
+        let request = request
+            .build()
+            .map_err(|e| ScimClientError::Unbuildable(e.to_string()))?;
+        // From here the target may be asked: a failure is an attempt.
+        self.reached.store(true, Ordering::Relaxed);
+        let response = self
+            .http
+            .execute(request)
             .await
             .map_err(|e| ScimClientError::Unreachable(e.to_string()))?;
 

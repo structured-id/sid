@@ -192,6 +192,32 @@ impl GrantType {
     }
 }
 
+/// The grant a token request names, as every issuer selects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenGrant<X> {
+    /// A grant every issuer serving user sign-in serves.
+    Common(GrantType),
+    /// A grant the composition serves itself.
+    Served(X),
+}
+
+/// The grant `grant_type` names, in the order every issuer selects it: a
+/// common grant first, then one `served` by the composition, otherwise
+/// `unsupported_grant_type` (RFC 6749 §5.2), decided before the client is
+/// authenticated. Whether the client may use the grant is the grant's own
+/// check after authentication.
+pub fn select_grant<X>(
+    grant_type: &str,
+    served: impl FnOnce(&str) -> Option<X>,
+) -> Result<TokenGrant<X>, TokenError> {
+    if let Some(grant) = GrantType::of(grant_type) {
+        return Ok(TokenGrant::Common(grant));
+    }
+    served(grant_type)
+        .map(TokenGrant::Served)
+        .ok_or(TokenError::UnsupportedGrantType)
+}
+
 /// A common grant's request parameters, as the token request carries them.
 #[derive(Clone, Copy, Default)]
 pub struct GrantRequest<'a> {

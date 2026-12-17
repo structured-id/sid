@@ -115,6 +115,11 @@ enum BrowserStepUp {
         secret: sid_core::models::BrowserSecretHash,
         csrf: String,
     },
+    /// The session a pending sign-in's completion installed before its
+    /// response body was lost, presented with that operation's CSRF token
+    /// and confirmed by its result: only that result is answered again,
+    /// with no cookie set and no effect.
+    Installed(Box<sid_core::models::Session>),
 }
 use sign_in_security::sign_in_refusal;
 
@@ -909,7 +914,11 @@ impl AuthServiceImpl {
 
     /// Password replacement over this service's sign-ins and operations.
     fn passwords(&self) -> sid::password::Passwords<'_> {
-        sid::password::Passwords::new(&self.sign_ins, &self.password_ops)
+        sid::password::Passwords::new(
+            &self.sign_ins,
+            &self.password_ops,
+            self.oauth.login_policy(),
+        )
     }
 
     /// Resets of forgotten passwords, where this service mails their links.
@@ -1138,6 +1147,33 @@ impl AuthServiceImpl {
         Ok(Ok((caller, native_key)))
     }
 
+    /// The step-up a token's own step-up committed and stopped it with,
+    /// before its response arrived: the token, still signed by this issuer,
+    /// receives only what that step-up committed, with the session it names.
+    /// `None` when the request's token committed no step-up.
+    async fn committed_token_step_up<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<Option<(SessionId, sid::second_factor::StepUpCompleted)>, Status> {
+        let Some(claims) = sid_infra::authn::caller::bearer_token(request)
+            .ok()
+            .and_then(|token| self.tokens.validate_access_token(token).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(completed) = self
+            .second_factors
+            .step_up_redeliver(&self.sign_ins, &claims)
+            .await
+            .map_err(second_factor_refusal)?
+        else {
+            return Ok(None);
+        };
+        let session = SessionId::parse(&claims.sid)
+            .map_err(|e| internal("read session id of a verified token", e))?;
+        Ok(Some((session, completed)))
+    }
+
     /// The answer to a second-factor verification from a browser whose
     /// completion already installed `session`'s cookie: that session, with
     /// no effect and no new credential.
@@ -1178,13 +1214,45 @@ impl AuthServiceImpl {
         if self.page_client(metadata, addressed).await? != CeremonyClient::Browser {
             return Err(session_ended());
         }
-        // A step-up is the issuer's own ceremony: only a page that may take
-        // the local sign-in now performs it, the configured page included.
-        self.admit_local_branch(metadata, addressed).await?;
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
         match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
-            BrowserFactor::SignedIn(session) => Ok(BrowserStepUp::Live(Box::new(session))),
+            // A step-up of a live session, or of a sign-in the issuer's own
+            // ceremony began, is the issuer's local ceremony: only a page
+            // that may take the local sign-in now performs it, the
+            // configured page included. The continuation of a return the
+            // issuer admitted is no local start, and a committed result is
+            // only returned.
+            BrowserFactor::SignedIn(session) => {
+                self.admit_local_branch(metadata, addressed).await?;
+                Ok(BrowserStepUp::Live(Box::new(session)))
+            }
+            // Another operation's token steps no session up; it may only ask
+            // for the result of the operation that installed this cookie: a
+            // pending sign-in's completion or this session's own step-up,
+            // its body lost after the cookie arrived.
+            BrowserFactor::Installed { session, csrf } => {
+                let installed = self
+                    .sign_ins
+                    .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
+                    .await
+                    .map_err(sign_in_refusal)?
+                    || self
+                        .second_factors
+                        .installed_by_step_up(&self.sign_ins, &csrf, &session)
+                        .await
+                        .map_err(second_factor_refusal)?;
+                if installed {
+                    Ok(BrowserStepUp::Installed(Box::new(session)))
+                } else {
+                    BrowserFactor::Installed { session, csrf }
+                        .session_action()
+                        .and(Err(session_ended()))
+                }
+            }
             BrowserFactor::Pending(session) => {
+                if session.external_sign_in.is_none() {
+                    self.admit_local_branch(metadata, addressed).await?;
+                }
                 let continues = self
                     .sign_ins
                     .continues_by_step_up(self.oauth.login_policy(), &session)
@@ -1263,11 +1331,6 @@ impl AuthServiceImpl {
         ) {
             return Ok(None);
         }
-        // Its step-up is offered only to a page that may take the local
-        // sign-in now, the configured page included.
-        if self.admit_local_branch(metadata, addressed).await.is_err() {
-            return Ok(None);
-        }
         let Some(secret) = self.sign_ins.cookie().secret(
             metadata
                 .get_all("cookie")
@@ -1285,7 +1348,14 @@ impl AuthServiceImpl {
         else {
             return Ok(None);
         };
+        // A live session's step-up is the issuer's local ceremony: offered
+        // only to a page that may take the local sign-in now, the
+        // configured page included. An admitted return's continuation is
+        // offered whatever the local branch.
         if !session.awaits_second_factor() {
+            if self.admit_local_branch(metadata, addressed).await.is_err() {
+                return Ok(None);
+            }
             return Ok(Some(PageSession::Live(session)));
         }
         let admitted = self
@@ -1328,11 +1398,11 @@ impl AuthServiceImpl {
                 {
                     BrowserFactor::Pending(session) => {
                         // A pending sign-in whose first factor was the
-                        // issuer's own ceremony (it recorded what SID
-                        // verified) completes only while the page may
-                        // still take the local sign-in; an upstream
-                        // sign-in records none and is not local.
-                        if !session.amr.is_empty() {
+                        // issuer's own ceremony completes only while the
+                        // page may still take the local sign-in; the
+                        // continuation of a return or upstream sign-in the
+                        // issuer admitted is no local start.
+                        if session.external_sign_in.is_none() {
                             self.admit_local_branch(metadata, addressed).await?;
                         }
                         FactorRequest::Caller(FactorCaller::Pending(
@@ -1343,7 +1413,23 @@ impl AuthServiceImpl {
                     BrowserFactor::Completed(completed) => {
                         FactorRequest::Caller(FactorCaller::Completed(completed))
                     }
-                    BrowserFactor::SignedIn(session) => FactorRequest::SignedIn(session),
+                    // The cookie the pending context's completion installed
+                    // before its body was lost, with that operation's token:
+                    // only that completion's result, answered with no cookie
+                    // set and no effect. Another session, or a session's own
+                    // token, is no completion of this operation.
+                    BrowserFactor::Installed { session, csrf } => {
+                        if !self
+                            .sign_ins
+                            .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
+                            .await
+                            .map_err(sign_in_refusal)?
+                        {
+                            return Err(session_ended());
+                        }
+                        FactorRequest::SignedIn(session)
+                    }
+                    BrowserFactor::SignedIn(_) => return Err(session_ended()),
                 },
             );
         }
@@ -1946,7 +2032,7 @@ impl AuthService for AuthServiceImpl {
         // or its token), never a client-sent profile_id.
         let caller = self.caller(&request).await?;
         self.passkeys
-            .registration_start(&self.sign_ins, &caller)
+            .registration_start(&self.sign_ins, self.oauth.login_policy(), &caller)
             .await
             .map(Response::new)
             .map_err(passkey_refusal)
@@ -1969,8 +2055,20 @@ impl AuthService for AuthServiceImpl {
                 .await?
             {
                 Ok(verifying) => verifying,
-                // The browser's completion already installed its session.
-                Err(_) => return Err(session_ended()),
+                // This operation's completion installed the session's cookie
+                // before its body was lost: its result again, no effect.
+                Err(installed) => {
+                    let expires_in = self
+                        .sign_ins
+                        .current_sign_in(self.oauth.login_policy(), &installed)
+                        .await
+                        .map_err(sign_in_refusal)?;
+                    return Ok(Response::new(WebAuthnRegistrationFinishResponse {
+                        credential_id: None,
+                        session_id: Some(installed.id.into()),
+                        expires_in: Some(expires_in),
+                    }));
+                }
             };
             let (pending, client) = match caller {
                 FactorCaller::Pending(pending, client) => (pending, client),
@@ -2011,7 +2109,12 @@ impl AuthService for AuthServiceImpl {
         // or its token), never a client-sent profile_id.
         let caller = self.caller(&request).await?;
         self.passkeys
-            .registration_finish(&self.sign_ins, &caller, request.into_inner())
+            .registration_finish(
+                &self.sign_ins,
+                self.oauth.login_policy(),
+                &caller,
+                request.into_inner(),
+            )
             .await
             .map(Response::new)
             .map_err(passkey_refusal)
@@ -2505,7 +2608,7 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<TotpEnrollmentChallenge>, Status> {
         let enroller = self.enroller(&request).await?;
         self.second_factors
-            .totp_enrollment_start(&self.sign_ins, &enroller)
+            .totp_enrollment_start(&self.sign_ins, self.oauth.login_policy(), &enroller)
             .await
             .map(Response::new)
             .map_err(second_factor_refusal)
@@ -2517,7 +2620,12 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<FinishTotpEnrollmentResponse>, Status> {
         let enroller = self.enroller(&request).await?;
         self.second_factors
-            .totp_enrollment_finish(&self.sign_ins, &enroller, &request.into_inner().code)
+            .totp_enrollment_finish(
+                &self.sign_ins,
+                self.oauth.login_policy(),
+                &enroller,
+                &request.into_inner().code,
+            )
             .await
             .map(Response::new)
             .map_err(second_factor_refusal)
@@ -2532,16 +2640,80 @@ impl AuthService for AuthServiceImpl {
         // context is completed into its session instead.
         let (caller, native_key) = match self
             .second_factor_request(&request, "/sid.v1.authn.AuthService/VerifyTotp")
-            .await?
+            .await
         {
-            Ok(verifying) => verifying,
-            Err(signed_in) => return self.already_signed_in(&signed_in, None).await,
+            Ok(Ok(verifying)) => verifying,
+            Ok(Err(signed_in)) => return self.already_signed_in(&signed_in, None).await,
+            // A session's TOTP step-up that committed and stopped this token
+            // before its response arrived: its result again, as CompleteStepUp
+            // gives it, judging no code twice.
+            Err(refused) => {
+                use sid_infra::authn::ceremony::Deliver;
+                let Some((session_id, completed)) = self.committed_token_step_up(&request).await?
+                else {
+                    return Err(refused);
+                };
+                let expires_in = self
+                    .sign_ins
+                    .access_token_lifetime()
+                    .map_err(sign_in_refusal)?;
+                let mut response = Response::new(MfaVerifyResponse {
+                    verified: true,
+                    session_id: Some(session_id.into()),
+                    expires_in: Some(expires_in),
+                    redirect_to: None,
+                    remaining_codes: None,
+                    enrollable_factors: Vec::new(),
+                });
+                completed.delivery.deliver(response.metadata_mut())?;
+                return Ok(response);
+            }
         };
         let client_ip = self.client_ip(&request)?;
 
-        // A completed sign-in and a step-up both answer with the session's
-        // new credential; a sign-in that still owes a passkey registration
-        // names it as the next step and delivers nothing yet.
+        // A session's step-up by its TOTP is the one step-up CompleteStepUp
+        // makes: the session's decay admits the method, the elevation and
+        // its new token commit together, and the token it came with stops.
+        if let FactorCaller::StepUp(session) = &caller {
+            use sid_infra::authn::ceremony::Deliver;
+            use sid_proto::sid::v1::{CompleteStepUpRequest, complete_step_up_request};
+            let session_id = session.id;
+            let verified = self.caller_claims(&request).await?;
+            let completed = self
+                .second_factors
+                .step_up_complete(
+                    &self.sign_ins,
+                    sid::second_factor::StepUpCaller::Token(&verified),
+                    CompleteStepUpRequest {
+                        method: sid_proto::sid::v1::StepUpMethod::Totp as i32,
+                        challenge_id: None,
+                        proof: Some(complete_step_up_request::Proof::TotpCode(
+                            request.into_inner().code,
+                        )),
+                    },
+                    client_ip,
+                )
+                .await
+                .map_err(second_factor_refusal)?;
+            let expires_in = self
+                .sign_ins
+                .access_token_lifetime()
+                .map_err(sign_in_refusal)?;
+            let mut response = Response::new(MfaVerifyResponse {
+                verified: true,
+                session_id: Some(session_id.into()),
+                expires_in: Some(expires_in),
+                redirect_to: None,
+                remaining_codes: None,
+                enrollable_factors: Vec::new(),
+            });
+            completed.delivery.deliver(response.metadata_mut())?;
+            return Ok(response);
+        }
+
+        // A completed sign-in answers with the session's new credential; a
+        // sign-in that still owes a passkey registration names it as the
+        // next step and delivers nothing yet.
         match self
             .second_factors
             .verify_totp(
@@ -2595,7 +2767,13 @@ impl AuthService for AuthServiceImpl {
         let (context, refused) = deferred_context(&request);
         deferred_second_factor(
             self.second_factors
-                .generate_recovery_codes(&self.sign_ins, &caller, context, request.get_ref())
+                .generate_recovery_codes(
+                    &self.sign_ins,
+                    self.oauth.login_policy(),
+                    &caller,
+                    context,
+                    request.get_ref(),
+                )
                 .await,
             refused,
         )
@@ -2962,7 +3140,9 @@ impl AuthService for AuthServiceImpl {
             // methods and passkey challenge are that context's own.
             let session = match self.browser_step_up_session(&request).await? {
                 BrowserStepUp::Live(session) | BrowserStepUp::Pending(session) => session,
-                BrowserStepUp::Completed { .. } => return Err(session_ended()),
+                BrowserStepUp::Completed { .. } | BrowserStepUp::Installed(_) => {
+                    return Err(session_ended());
+                }
             };
             return self
                 .second_factors
@@ -3019,15 +3199,18 @@ impl AuthService for AuthServiceImpl {
         };
         if request.metadata().get("authorization").is_none() {
             let completed = match self.browser_step_up_session(&request).await? {
-                BrowserStepUp::Live(session) => self
-                    .second_factors
-                    .step_up_complete(
-                        &self.sign_ins,
-                        sid::second_factor::StepUpCaller::Browser(session),
-                        request.into_inner(),
-                    )
-                    .await
-                    .map_err(second_factor_refusal)?,
+                BrowserStepUp::Live(session) => {
+                    let client_ip = self.client_ip(&request)?;
+                    self.second_factors
+                        .step_up_complete(
+                            &self.sign_ins,
+                            sid::second_factor::StepUpCaller::Browser(session),
+                            request.into_inner(),
+                            client_ip,
+                        )
+                        .await
+                        .map_err(second_factor_refusal)?
+                }
                 BrowserStepUp::Pending(pending) => {
                     let client_ip = self.client_ip(&request)?;
                     self.second_factors
@@ -3065,6 +3248,22 @@ impl AuthService for AuthServiceImpl {
                         .await
                         .map_err(second_factor_refusal)?,
                 },
+                // The session that completion installed, its cookie already
+                // set: its result again, checked as it stands now, with no
+                // cookie and no effect.
+                BrowserStepUp::Installed(session) => {
+                    self.sign_ins
+                        .current_sign_in(self.oauth.login_policy(), &session)
+                        .await
+                        .map_err(sign_in_refusal)?;
+                    return Ok(Response::new(CompleteStepUpResponse {
+                        acr: session
+                            .assurance_at(jiff::Timestamp::now())
+                            .acr_value()
+                            .to_string(),
+                        amr: session.amr.clone(),
+                    }));
+                }
             };
             return respond(completed);
         }
@@ -3105,33 +3304,21 @@ impl AuthService for AuthServiceImpl {
         }
         let verified = match self.caller_claims(&request).await {
             Ok(verified) => verified,
-            // The step-up of this token committed and stopped it before its
-            // response arrived: the token, still signed by this issuer,
-            // receives only what that step-up committed.
             Err(refused) => {
-                let committed = match sid_infra::authn::caller::bearer_token(&request)
-                    .ok()
-                    .and_then(|token| self.tokens.validate_access_token(token).ok())
-                {
-                    Some(claims) => self
-                        .second_factors
-                        .step_up_redeliver(&self.sign_ins, &claims)
-                        .await
-                        .map_err(second_factor_refusal)?,
-                    None => None,
-                };
-                return match committed {
-                    Some(committed) => respond(committed),
+                return match self.committed_token_step_up(&request).await? {
+                    Some((_, committed)) => respond(committed),
                     None => Err(refused),
                 };
             }
         };
+        let client_ip = self.client_ip(&request)?;
         let completed = self
             .second_factors
             .step_up_complete(
                 &self.sign_ins,
                 sid::second_factor::StepUpCaller::Token(&verified),
                 request.into_inner(),
+                client_ip,
             )
             .await
             .map_err(second_factor_refusal)?;

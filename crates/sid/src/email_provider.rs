@@ -244,38 +244,63 @@ impl EmailProvider {
         );
         command
             .execute(&*self.storage, || async {
+                // Every value is checked before anything is read or written:
+                // a refused request leaves the stored settings as they are.
+                let encryption = encryption_from_proto(req.encryption)?;
+                let smtp_port = port_from_proto(req.smtp_port, encryption)?;
+                let auth_type = auth_from_proto(req.auth_type)?;
+                let xoauth2_provider = xoauth2_provider_from_proto(req.xoauth2_provider)?;
                 let existing = self.load().await?;
-                let auth_type = auth_from_proto(req.auth_type);
-                let password = if req.password.is_empty() {
-                    existing
-                        .as_ref()
-                        .map(|c| SecretBox::new(Box::new(c.password.expose_secret().clone())))
-                        .unwrap_or_else(|| SecretBox::new(Box::new(String::new())))
-                } else {
-                    SecretBox::new(Box::new(req.password.clone()))
+                // The stored account: what the stored settings authenticate
+                // with, under the same authentication and the same XOAUTH2
+                // provider. Its write-only values (login, password, secrets)
+                // come back empty from a save of the settings as read and are
+                // kept from it; another mode or provider is another account,
+                // and nothing of the former one is carried.
+                let same_account = existing.as_ref().filter(|stored| {
+                    stored.auth_type == auth_type
+                        && stored.xoauth2.as_ref().map(|x| x.provider)
+                            == xoauth2_provider.filter(|_| auth_type == SmtpAuthMethod::XOAuth2)
+                });
+                let username = match same_account {
+                    Some(stored) if req.username.is_empty() => stored.username.clone(),
+                    _ => req.username.clone(),
+                };
+                // A password is used by username-and-password authentication
+                // only: under another mode none is stored, given or not.
+                let password = match same_account {
+                    _ if auth_type != SmtpAuthMethod::UsernamePassword => {
+                        SecretBox::new(Box::new(String::new()))
+                    }
+                    Some(stored) if req.password.is_empty() => {
+                        SecretBox::new(Box::new(stored.password.expose_secret().clone()))
+                    }
+                    _ => SecretBox::new(Box::new(req.password.clone())),
                 };
                 let xoauth2 = if auth_type == SmtpAuthMethod::XOAuth2 {
-                    let existing_xoauth2 = existing.as_ref().and_then(|c| c.xoauth2.as_ref());
-                    Some(
-                        xoauth2_config_from_proto(&req, existing_xoauth2).ok_or_else(|| {
-                            EmailProviderError::InvalidField {
-                                field: "xoauth2_provider",
-                                reason: "required when auth_type is XOAUTH2".into(),
-                            }
-                        })?,
-                    )
+                    let provider =
+                        xoauth2_provider.ok_or_else(|| EmailProviderError::InvalidField {
+                            field: "xoauth2_provider",
+                            reason: "required when auth_type is XOAUTH2".into(),
+                        })?;
+                    Some(xoauth2_config_from_proto(
+                        &req,
+                        provider,
+                        &username,
+                        same_account.and_then(|c| c.xoauth2.as_ref()),
+                    ))
                 } else {
                     None
                 };
                 let cfg = EmailProviderConfig {
                     smtp_host: req.smtp_host.clone(),
-                    smtp_port: req.smtp_port as u16,
+                    smtp_port,
                     from_address: req.from_address.clone(),
                     from_display_name: req.from_display_name.clone(),
                     reply_to: req.reply_to.clone(),
-                    encryption: encryption_from_proto(req.encryption),
+                    encryption,
                     auth_type,
-                    username: req.username.clone(),
+                    username,
                     password,
                     xoauth2,
                 };
@@ -299,12 +324,40 @@ impl EmailProvider {
 
 // ── Messages ────────────────────────────────────────────────────────
 
-fn encryption_from_proto(enc: i32) -> SmtpEncryption {
-    match SmtpEncryptionType::try_from(enc).unwrap_or(SmtpEncryptionType::Unspecified) {
-        SmtpEncryptionType::SslTls => SmtpEncryption::SslTls,
-        SmtpEncryptionType::Starttls => SmtpEncryption::Starttls,
-        _ => SmtpEncryption::None,
+/// An unknown value on the wire is refused, never read as some mode.
+fn unknown(field: &'static str, value: i32) -> EmailProviderError {
+    EmailProviderError::InvalidField {
+        field,
+        reason: format!("unknown value {value}"),
     }
+}
+
+/// The encryption a request sets: unset is the contract's default,
+/// STARTTLS; an explicit NONE is no TLS.
+fn encryption_from_proto(enc: i32) -> Result<SmtpEncryption, EmailProviderError> {
+    match SmtpEncryptionType::try_from(enc).map_err(|_| unknown("encryption", enc))? {
+        SmtpEncryptionType::Unspecified | SmtpEncryptionType::Starttls => {
+            Ok(SmtpEncryption::Starttls)
+        }
+        SmtpEncryptionType::SslTls => Ok(SmtpEncryption::SslTls),
+        SmtpEncryptionType::None => Ok(SmtpEncryption::None),
+    }
+}
+
+/// The port a request sets: unset is the canonical port of `encryption`
+/// (587 STARTTLS, 465 SSL/TLS, 25 none); a set port is 1..=65535.
+fn port_from_proto(port: u32, encryption: SmtpEncryption) -> Result<u16, EmailProviderError> {
+    if port == 0 {
+        return Ok(match encryption {
+            SmtpEncryption::Starttls => 587,
+            SmtpEncryption::SslTls => 465,
+            SmtpEncryption::None => 25,
+        });
+    }
+    u16::try_from(port).map_err(|_| EmailProviderError::InvalidField {
+        field: "smtp_port",
+        reason: format!("{port} is outside 1..65535"),
+    })
 }
 
 fn encryption_to_proto(enc: SmtpEncryption) -> i32 {
@@ -315,11 +368,13 @@ fn encryption_to_proto(enc: SmtpEncryption) -> i32 {
     }
 }
 
-fn auth_from_proto(auth: i32) -> SmtpAuthMethod {
-    match SmtpAuthType::try_from(auth).unwrap_or(SmtpAuthType::Unspecified) {
-        SmtpAuthType::UsernamePassword => SmtpAuthMethod::UsernamePassword,
-        SmtpAuthType::Xoauth2 => SmtpAuthMethod::XOAuth2,
-        _ => SmtpAuthMethod::None,
+/// The authentication a request sets: unset is the contract's default,
+/// none.
+fn auth_from_proto(auth: i32) -> Result<SmtpAuthMethod, EmailProviderError> {
+    match SmtpAuthType::try_from(auth).map_err(|_| unknown("auth_type", auth))? {
+        SmtpAuthType::Unspecified | SmtpAuthType::None => Ok(SmtpAuthMethod::None),
+        SmtpAuthType::UsernamePassword => Ok(SmtpAuthMethod::UsernamePassword),
+        SmtpAuthType::Xoauth2 => Ok(SmtpAuthMethod::XOAuth2),
     }
 }
 
@@ -331,14 +386,13 @@ fn auth_to_proto(auth: SmtpAuthMethod) -> i32 {
     }
 }
 
-/// `None` for `Unspecified` (no XOAUTH2 provider set).
-fn xoauth2_provider_from_proto(v: i32) -> Option<XOAuth2Provider> {
-    match XoAuth2ProviderType::try_from(v)
-        .unwrap_or(XoAuth2ProviderType::Xoauth2ProviderTypeUnspecified)
-    {
-        XoAuth2ProviderType::Xoauth2ProviderTypeM365 => Some(XOAuth2Provider::M365),
-        XoAuth2ProviderType::Xoauth2ProviderTypeGoogle => Some(XOAuth2Provider::Google),
-        XoAuth2ProviderType::Xoauth2ProviderTypeUnspecified => None,
+/// `None` for `Unspecified` (no XOAUTH2 provider set); an unknown value is
+/// refused.
+fn xoauth2_provider_from_proto(v: i32) -> Result<Option<XOAuth2Provider>, EmailProviderError> {
+    match XoAuth2ProviderType::try_from(v).map_err(|_| unknown("xoauth2_provider", v))? {
+        XoAuth2ProviderType::Xoauth2ProviderTypeM365 => Ok(Some(XOAuth2Provider::M365)),
+        XoAuth2ProviderType::Xoauth2ProviderTypeGoogle => Ok(Some(XOAuth2Provider::Google)),
+        XoAuth2ProviderType::Xoauth2ProviderTypeUnspecified => Ok(None),
     }
 }
 
@@ -383,60 +437,51 @@ fn config_to_proto(cfg: &EmailProviderConfig) -> EmailSettings {
     }
 }
 
-/// The XOAUTH2 configuration a request gives; an empty field keeps the
-/// existing value (an update without rotating credentials).
+/// The XOAUTH2 configuration a request gives for `provider`, authenticating
+/// as the mailbox `user_email`. `same` is the stored XOAUTH2 account when it
+/// is this provider's, under the same authentication.
+///
+/// The settings read back (tenant, client, endpoint) are taken as given, an
+/// empty one clearing its value (the provider's standard endpoint is used
+/// again). A write-only secret left empty keeps the stored one of the same
+/// account only, and a secret this provider does not use is not stored: the
+/// client secret is Microsoft 365's, the service-account key Google's.
 fn xoauth2_config_from_proto(
     req: &EmailSettings,
-    existing: Option<&XOAuth2Config>,
-) -> Option<XOAuth2Config> {
-    let provider = xoauth2_provider_from_proto(req.xoauth2_provider)?;
-    let client_secret = if req.xoauth2_client_secret.is_empty() {
-        existing
+    provider: XOAuth2Provider,
+    user_email: &str,
+    same: Option<&XOAuth2Config>,
+) -> XOAuth2Config {
+    let client_secret = match provider {
+        XOAuth2Provider::M365 if req.xoauth2_client_secret.is_empty() => same
             .map(|x| SecretBox::new(Box::new(x.client_secret.expose_secret().clone())))
-            .unwrap_or_else(|| SecretBox::new(Box::new(String::new())))
-    } else {
-        SecretBox::new(Box::new(req.xoauth2_client_secret.clone()))
+            .unwrap_or_else(|| SecretBox::new(Box::new(String::new()))),
+        XOAuth2Provider::M365 => SecretBox::new(Box::new(req.xoauth2_client_secret.clone())),
+        XOAuth2Provider::Google => SecretBox::new(Box::new(String::new())),
     };
-    let service_account_key = if req.xoauth2_service_account_key.is_empty() {
-        existing.and_then(|x| {
-            x.service_account_key
-                .as_ref()
-                .map(|k| SecretBox::new(Box::new(k.expose_secret().clone())))
-        })
-    } else {
-        Some(SecretBox::new(Box::new(
+    let service_account_key = match provider {
+        XOAuth2Provider::Google if req.xoauth2_service_account_key.is_empty() => {
+            same.and_then(|x| {
+                x.service_account_key
+                    .as_ref()
+                    .map(|k| SecretBox::new(Box::new(k.expose_secret().clone())))
+            })
+        }
+        XOAuth2Provider::Google => Some(SecretBox::new(Box::new(
             req.xoauth2_service_account_key.clone(),
-        )))
+        ))),
+        XOAuth2Provider::M365 => None,
     };
-    let tenant_id = if req.xoauth2_tenant_id.is_empty() {
-        existing.and_then(|x| x.tenant_id.clone())
-    } else {
-        Some(req.xoauth2_tenant_id.clone())
-    };
-    let token_endpoint = if req.xoauth2_token_endpoint.is_empty() {
-        existing.and_then(|x| x.token_endpoint.clone())
-    } else {
-        Some(req.xoauth2_token_endpoint.clone())
-    };
-    // `username` carries the SMTP user email for XOAUTH2.
-    let user_email = if req.username.is_empty() {
-        existing.map(|x| x.user_email.clone()).unwrap_or_default()
-    } else {
-        req.username.clone()
-    };
-    Some(XOAuth2Config {
+    let given = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+    XOAuth2Config {
         provider,
-        tenant_id,
-        client_id: if req.xoauth2_client_id.is_empty() {
-            existing.map(|x| x.client_id.clone()).unwrap_or_default()
-        } else {
-            req.xoauth2_client_id.clone()
-        },
+        tenant_id: given(&req.xoauth2_tenant_id),
+        client_id: req.xoauth2_client_id.clone(),
         client_secret,
         service_account_key,
-        token_endpoint,
-        user_email,
-    })
+        token_endpoint: given(&req.xoauth2_token_endpoint),
+        user_email: user_email.to_owned(),
+    }
 }
 
 #[cfg(test)]
