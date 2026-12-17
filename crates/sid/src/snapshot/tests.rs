@@ -33,14 +33,15 @@ impl Drop for KeyDir {
 
 fn settings(master: PathBuf) -> InstallationSettings {
     InstallationSettings {
-        issuer: Url::parse("https://id.sid.example.com").unwrap(),
         master_key: master,
         crypto: Arc::new(sid_crypto::RustCryptoPrimitives::new()),
         cache: Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
         access_token_ttl: AccessTokenTtl::default(),
         management: None,
         sod_warnings: Vec::new(),
-        issuer_selection: crate::IssuerSelection::ProvisionAtRoot,
+        issuer_selection: crate::IssuerSelection::ProvisionAtRoot {
+            issuer: Url::parse("https://id.sid.example.com").unwrap(),
+        },
     }
 }
 

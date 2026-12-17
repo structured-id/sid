@@ -36,14 +36,15 @@ impl Drop for MasterKey {
 
 fn settings(master: &MasterKey, management: Option<Management>) -> InstallationSettings {
     InstallationSettings {
-        issuer: Url::parse("https://id.sid.example.com").unwrap(),
         master_key: master.path(),
         crypto: Arc::new(sid_crypto::RustCryptoPrimitives::new()),
         cache: Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
         access_token_ttl: AccessTokenTtl::default(),
         management,
         sod_warnings: Vec::new(),
-        issuer_selection: IssuerSelection::ProvisionAtRoot,
+        issuer_selection: IssuerSelection::ProvisionAtRoot {
+            issuer: Url::parse("https://id.sid.example.com").unwrap(),
+        },
     }
 }
 
@@ -388,7 +389,9 @@ async fn the_cluster_kek_rotates_without_touching_the_opaque_setup() {
 async fn an_issuer_without_a_host_is_refused() {
     let master = MasterKey::new();
     let mut hostless = settings(&master, None);
-    hostless.issuer = Url::parse("unix:/run/sid").unwrap();
+    hostless.issuer_selection = IssuerSelection::ProvisionAtRoot {
+        issuer: Url::parse("unix:/run/sid").unwrap(),
+    };
     assert!(matches!(
         Installation::open(sqlite().await, hostless).await,
         Err(InstallationError::IssuerHost(_))

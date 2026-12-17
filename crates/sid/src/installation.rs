@@ -23,9 +23,6 @@ use url::Url;
 
 /// What a host decides about an installation it opens.
 pub struct InstallationSettings {
-    /// The installation's issuer URL. Its host names the installation's
-    /// organization, so it must have one.
-    pub issuer: Url,
     /// The master key file the field-encryption key versions open under; it
     /// lives outside the store, so a copy of the store alone opens no secret.
     pub master_key: PathBuf,
@@ -47,13 +44,14 @@ pub struct InstallationSettings {
 /// How an open finds the installation's organization and issuer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssuerSelection {
-    /// The organization named by the issuer URL's host and the base issuer
-    /// at that root, created on the first start and kept after: a standalone
-    /// or embedded installation provisions itself.
-    ProvisionAtRoot,
+    /// The organization named by `issuer`'s host and the base issuer at
+    /// that root, created on the first start and kept after: a standalone
+    /// or embedded installation provisions itself. The URL must have a host.
+    ProvisionAtRoot { issuer: Url },
     /// Only what the installation's preparation registered: the stored
-    /// organization and its issuer, which must carry this handle. A missing
-    /// or different one refuses the open; nothing is created in its place.
+    /// organization and its issuer, which must carry this handle; the issuer
+    /// URL is that record's, no other. A missing or different one refuses the
+    /// open; nothing is created in its place.
     Registered(sid_core::models::oidc_issuer::IssuerHandle),
 }
 
@@ -176,19 +174,20 @@ impl Installation {
         settings: InstallationSettings,
         dek_custody: DekCustody,
     ) -> Result<Self, InstallationError> {
-        let domain = settings
-            .issuer
-            .host_str()
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| InstallationError::IssuerHost(settings.issuer.clone()))?;
         // A registered installation is checked against its store before
         // anything is written there: a store that is not the registered one
-        // is refused unchanged.
-        let registered = match &settings.issuer_selection {
+        // is refused unchanged. A self-provisioning one is named by its root.
+        let selection = match &settings.issuer_selection {
             IssuerSelection::Registered(handle) => {
-                Some(registered_binding(storage.as_ref(), handle).await?)
+                Selected::Registered(registered_binding(storage.as_ref(), handle).await?)
             }
-            IssuerSelection::ProvisionAtRoot => None,
+            IssuerSelection::ProvisionAtRoot { issuer } => Selected::AtRoot {
+                domain: issuer
+                    .host_str()
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| InstallationError::IssuerHost(issuer.clone()))?,
+                issuer: issuer.clone(),
+            },
         };
         // The field keys open before anything is written: a custody whose
         // master is lost refuses the open with the installation unchanged.
@@ -229,11 +228,13 @@ impl Installation {
         let revocation_listener = revocation_cache.listen().await;
         apply_management(storage.as_ref(), settings.management).await?;
 
-        let organization = match &registered {
-            None => sid_authn::instance_org::ensure(storage.as_ref(), &domain)
-                .await
-                .map_err(store("installation organization"))?,
-            Some((organization, _)) => organization.clone(),
+        let organization = match &selection {
+            Selected::AtRoot { domain, .. } => {
+                sid_authn::instance_org::ensure(storage.as_ref(), domain)
+                    .await
+                    .map_err(store("installation organization"))?
+            }
+            Selected::Registered((organization, _)) => organization.clone(),
         };
         let assigned = storage
             .assign_unowned_clients(
@@ -255,16 +256,16 @@ impl Installation {
         // The installation's base issuer, at its configured root origin. Its
         // key must open under this installation's master key, or the open
         // fails rather than signing with a key its published set lacks.
-        let issuer = match registered {
-            None => sid_authn::issuer::ensure_base_issuer(
+        let issuer = match selection {
+            Selected::AtRoot { issuer, .. } => sid_authn::issuer::ensure_base_issuer(
                 storage.as_ref(),
                 key_manager.as_ref(),
-                &settings.issuer,
+                &issuer,
                 organization.id,
             )
             .await
             .map_err(store("installation OIDC issuer"))?,
-            Some((_, issuer)) => issuer,
+            Selected::Registered((_, issuer)) => issuer,
         };
         // The token target OIDC-only clients select.
         sid_authn::issuer::ensure_userinfo_resource(storage.as_ref(), &issuer)
@@ -352,6 +353,13 @@ impl Installation {
 /// The organization and issuer a registered installation's preparation
 /// stored, its issuer carrying `handle`. A store missing either, or whose
 /// issuer carries another handle, is not the registered installation.
+/// What an open selected before writing: the registered organization and
+/// issuer, or the root a self-provisioning installation is named by.
+enum Selected {
+    Registered((Organization, OidcIssuer)),
+    AtRoot { domain: String, issuer: Url },
+}
+
 async fn registered_binding(
     storage: &dyn StorageBackend,
     handle: &sid_core::models::oidc_issuer::IssuerHandle,

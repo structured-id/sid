@@ -145,7 +145,6 @@ impl Drop for Host {
 
 fn settings(master_key: &Path) -> InstallationSettings {
     InstallationSettings {
-        issuer: url::Url::parse(ISSUER).expect("issuer URL"),
         master_key: master_key.to_path_buf(),
         crypto: Arc::new(sid_crypto::RustCryptoPrimitives::new()),
         cache: Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
@@ -153,7 +152,9 @@ fn settings(master_key: &Path) -> InstallationSettings {
         management: None,
         sod_warnings: Vec::new(),
         // The host's own installation: its issuer is provisioned at the root.
-        issuer_selection: IssuerSelection::ProvisionAtRoot,
+        issuer_selection: IssuerSelection::ProvisionAtRoot {
+            issuer: url::Url::parse(ISSUER).expect("issuer URL"),
+        },
     }
 }
 

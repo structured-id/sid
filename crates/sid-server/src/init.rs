@@ -337,6 +337,20 @@ pub fn password_resets(
     Some((resets, mail))
 }
 
+/// The root a self-provisioning installation is named by: `SID_ISSUER`, as
+/// `value` holds it, required and a URL. Only an installation the host did
+/// not register reads it.
+fn root_issuer(value: Option<String>) -> anyhow::Result<(sid::IssuerSelection, Option<String>)> {
+    let issuer = value
+        .filter(|issuer| !issuer.is_empty())
+        .context("SID_ISSUER is required")?;
+    let url = Url::parse(&issuer).context("SID_ISSUER is not a URL")?;
+    Ok((
+        sid::IssuerSelection::ProvisionAtRoot { issuer: url },
+        Some(issuer),
+    ))
+}
+
 /// The sign-in page the authorization endpoint sends a user who must sign in
 /// to: the sign-in route of the account UI the deployment serves, `None`
 /// without one (the client then gets `login_required`). A host serving
@@ -943,12 +957,15 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // ── JWT keys ──
     let data_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| "/var/lib/sid".into());
-    // No default: the issuer names every token and the installation's
-    // organization domain, so a guessed one would be wrong everywhere.
-    let issuer = setting("SID_ISSUER")?
-        .filter(|issuer| !issuer.is_empty())
-        .context("SID_ISSUER is required")?;
-    let issuer_base = Url::parse(&issuer).context("SID_ISSUER is not a URL")?;
+    // A self-provisioning installation is named by SID_ISSUER, with no
+    // default: the issuer names every token and the installation's
+    // organization domain, so a guessed one would be wrong everywhere. A
+    // registered one uses the issuer its preparation stored, and no
+    // process value stands in for it.
+    let (issuer_selection, root_issuer) = match host.registered_issuer.clone() {
+        Some(handle) => (sid::IssuerSelection::Registered(handle), None),
+        None => root_issuer(setting("SID_ISSUER")?)?,
+    };
 
     let own_key = match host.own_tokens {
         OwnTokens::Issued => {
@@ -1008,7 +1025,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let master_key_path =
         setting("SID_MASTER_KEY_FILE")?.unwrap_or_else(|| format!("{}/master.key", data_dir));
     let installation_settings = sid::InstallationSettings {
-        issuer: issuer_base.clone(),
         master_key: master_key_path.clone().into(),
         crypto: Arc::new(sid_crypto::AwsLcPrimitives::new()),
         cache: cache_backend.clone(),
@@ -1017,10 +1033,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         sod_warnings: crate::config::installation_config(setting("SID_CONFIG_FILE")?.as_deref())?
             .governance
             .sod_warnings,
-        issuer_selection: match host.registered_issuer.clone() {
-            Some(handle) => sid::IssuerSelection::Registered(handle),
-            None => sid::IssuerSelection::ProvisionAtRoot,
-        },
+        issuer_selection,
     };
     // With SID_KEK_SOURCE=env|file the installation DEK is wrapped under the
     // deployment's rotatable Cluster KEK, apart from the field keys; a
@@ -1066,6 +1079,10 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         revocation_listener,
         ..
     } = installation;
+    // The issuer every token, discovery and account integration names: the
+    // root the deployment named, or the registered issuer's own URL.
+    let issuer = root_issuer.unwrap_or_else(|| local_issuer.canonical_url.clone());
+    let issuer_base = Url::parse(&issuer).context("the installation's issuer is not a URL")?;
 
     // ── WebAuthn ──
     // The relying party is the login origin the deployment names, or the
