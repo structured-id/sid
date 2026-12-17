@@ -222,6 +222,20 @@ pub fn additional_attribute(target: &str) -> Result<(), ClaimContractError> {
     Ok(())
 }
 
+/// Whether `target` may be added by a producer that is not the holder's
+/// disclosure (a hook, a computed attribute): neither a field the issuer owns
+/// nor a holder's standard claim, whose value and verification only the
+/// holder's disclosure establishes.
+pub fn enrichment_attribute(target: &str) -> Result<(), ClaimContractError> {
+    additional_attribute(target)?;
+    if DISCLOSED_CLAIMS.contains(&target) {
+        return Err(ClaimContractError::DisclosedField {
+            target: target.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Hold `mappings` to field ownership: every destination is an additional
 /// attribute with one producer, a holder's standard claim comes only from
 /// the holder's disclosure of that claim, and sources and conditions are of

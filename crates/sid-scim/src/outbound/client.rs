@@ -5,6 +5,7 @@
 //! retrying is the delivery's, so an attempt never outlives the hold that
 //! keeps the event from another replica.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
@@ -84,6 +85,9 @@ pub struct ScimHttpClient {
     bearer: SecretString,
     /// How long the delivery being dispatched is this replica's alone.
     hold: Hold,
+    /// Whether a request of this dispatch went out to the target. A client
+    /// serves one dispatch to one target.
+    reached: AtomicBool,
 }
 
 impl ScimHttpClient {
@@ -103,7 +107,14 @@ impl ScimHttpClient {
             endpoint_url: target.endpoint_url.trim_end_matches('/').to_string(),
             bearer,
             hold,
+            reached: AtomicBool::new(false),
         })
+    }
+
+    /// Whether a request of this dispatch went out to the target, so a
+    /// failure of it is an attempt the target was asked.
+    pub fn reached_target(&self) -> bool {
+        self.reached.load(Ordering::Relaxed)
     }
 
     /// POST /Users: the id the downstream app assigned, when it returned one.
@@ -276,6 +287,9 @@ impl ScimHttpClient {
             request = request.body(json);
         }
 
+        // Everything that can fail before the request leaves has failed by
+        // now: from here the target may be asked.
+        self.reached.store(true, Ordering::Relaxed);
         let response = request
             .send()
             .await

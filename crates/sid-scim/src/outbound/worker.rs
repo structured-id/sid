@@ -347,9 +347,16 @@ impl ScimOutboundWorker {
                         error = %e,
                         "SCIM outbound dispatch failed"
                     );
-                    // This attempt counts as the transient ones before it
-                    // did: the dead letter says how many were made.
-                    let made = match self.count_failure(event, target).await {
+                    // An attempt that asked the target counts as the
+                    // transient ones before it did; one that failed before
+                    // any request adds none. The dead letter says how many
+                    // were made.
+                    let made = if client.reached_target() {
+                        self.count_failure(event, target).await
+                    } else {
+                        self.counted_failures(event, target).await
+                    };
+                    let made = match made {
                         Ok(made) => made,
                         Err(count) => {
                             warn!(target = %target.display_name, error = %count, "SCIM attempt not counted");

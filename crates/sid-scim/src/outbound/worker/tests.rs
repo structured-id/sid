@@ -710,6 +710,51 @@ async fn test_a_permanent_failure_records_the_attempts_made() {
     assert_eq!(dead_letter_attempts(&storage, &t).await, vec![1]);
 }
 
+/// Regression: a sealed bearer that is no header value failed the request
+/// before it was sent, and the failure was counted as the target's answer.
+/// Nothing reaches the target and no attempt is added.
+#[tokio::test]
+async fn test_a_bearer_that_is_no_header_value_is_no_attempt() {
+    let (endpoint, down) = downstream().await;
+    let (storage, _) = worker(Vec::new()).await;
+    let mut t = target("app", true, &endpoint);
+    t.auth = OutboundAuthConfig::Bearer {
+        token: keys()
+            .encrypt(b"tok\nen", &outbound_credential_context(t.id))
+            .await
+            .unwrap(),
+    };
+    storage
+        .create_scim_outbound_target(&t, AuditEntry::system("test", "target").into())
+        .await
+        .unwrap();
+    let worker = ScimOutboundWorker::new(
+        storage.clone(),
+        Arc::new(InProcessEventBus::new()),
+        keys(),
+        vec![t.clone()],
+    );
+    let alice = stored_profile(&storage, "alice").await;
+    let provisioned = user_event(event_types::SCIM_USER_PROVISIONED, alice.id);
+
+    assert_eq!(first(&worker, &provisioned).await, Settlement::Done);
+    assert_eq!(down.lock().unwrap().requests, 0);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![0]);
+}
+
+/// An event that fails for good while it is prepared, before any request,
+/// adds no attempt either.
+#[tokio::test]
+async fn test_an_event_failing_before_any_request_is_no_attempt() {
+    let (endpoint, down) = downstream().await;
+    let t = target("app", true, &endpoint);
+    let (storage, worker) = worker(vec![t.clone()]).await;
+
+    assert_eq!(first(&worker, &undeliverable()).await, Settlement::Done);
+    assert_eq!(down.lock().unwrap().requests, 0);
+    assert_eq!(dead_letter_attempts(&storage, &t).await, vec![0]);
+}
+
 /// A deactivation delivered after the reactivation that followed it (a
 /// late or reordered delivery) does not roll the downstream user back to
 /// inactive: every push carries the profile's current state.
