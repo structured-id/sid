@@ -138,45 +138,50 @@ async fn an_ordinary_save_keeps_the_stored_login() {
             Some("https://login.sid.example.com/token")
         );
 
-        // Another provider is another account: nothing of the former one is
-        // carried, neither its secret nor the values the page sent back as
-        // it read them (endpoint, tenant, client).
+        // The endpoint is read back, so an empty one clears the override:
+        // the provider's standard endpoint is used again.
+        svc.update_email_settings(admin(EmailSettings {
+            xoauth2_token_endpoint: String::new(),
+            ..as_read_back(&saved, "Standard endpoint")
+        }))
+        .await
+        .unwrap();
+        let stored = storage.get_email_provider_config().await.unwrap().unwrap();
+        assert_eq!(stored.xoauth2.unwrap().token_endpoint, None);
+
+        // Another provider is another account. Its secret is not carried;
+        // the values given are taken as given, the same endpoint included;
+        // a secret this provider does not use (an M365 client secret for
+        // Google) and a PLAIN password are not stored.
         svc.update_email_settings(admin(EmailSettings {
             xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeGoogle as i32,
+            xoauth2_tenant_id: String::new(),
+            xoauth2_client_id: "mailer@sid-project.iam.example.com".into(),
+            xoauth2_client_secret: "stale-m365-secret".into(),
+            xoauth2_token_endpoint: "https://login.sid.example.com/token".into(),
+            password: "stale-plain-password".into(),
             ..as_read_back(&saved, "Google")
         }))
         .await
         .unwrap();
         let stored = storage.get_email_provider_config().await.unwrap().unwrap();
         assert!(stored.username.is_empty());
+        assert!(
+            stored.password.expose_secret().is_empty(),
+            "a PLAIN password was stored for XOAUTH2"
+        );
         let x = stored.xoauth2.expect("xoauth2 stored");
         assert!(
             x.client_secret.expose_secret().is_empty(),
-            "the M365 secret was carried to Google"
+            "an M365 client secret was stored for Google"
         );
-        assert_eq!(x.token_endpoint, None, "the M365 endpoint was carried");
-        assert_eq!(x.tenant_id, None);
-        assert!(x.client_id.is_empty());
-
-        // An endpoint given for the new provider is kept.
-        svc.update_email_settings(admin(EmailSettings {
-            xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeM365 as i32,
-            xoauth2_token_endpoint: "https://login2.sid.example.com/token".into(),
-            ..as_read_back(&saved, "Back")
-        }))
-        .await
-        .unwrap();
-        let x = storage
-            .get_email_provider_config()
-            .await
-            .unwrap()
-            .unwrap()
-            .xoauth2
-            .unwrap();
         assert_eq!(
             x.token_endpoint.as_deref(),
-            Some("https://login2.sid.example.com/token")
+            Some("https://login.sid.example.com/token"),
+            "a given endpoint was dropped"
         );
+        assert_eq!(x.tenant_id, None);
+        assert_eq!(x.client_id, "mailer@sid-project.iam.example.com");
     })
     .await;
 }

@@ -109,9 +109,9 @@ impl PasskeySignIn {
     /// The pair `rp_id` and `main_origin`, checked: the origin is exactly
     /// one origin, in a secure context (WebAuthn Level 3 §5.1.4.1, with
     /// localhost potentially trustworthy under W3C Secure Contexts §3.1),
-    /// and its host is the RP ID or a subdomain of it, so the main route
-    /// works without Related Origins (WebAuthn Level 3 §5.1.4.1, RP ID
-    /// suffix rule).
+    /// its host is a domain, and the RP ID is that host or a registrable
+    /// domain suffix of it, so the main route works without Related Origins
+    /// (see [`is_registrable_suffix_of_or_equal_to`]).
     pub fn new(rp_id: &str, main_origin: &str) -> Result<Self, PasskeySignInError> {
         let domain_label = |label: &str| {
             !label.is_empty()
@@ -120,14 +120,6 @@ impl PasskeySignIn {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         };
         if !rp_id.split('.').all(domain_label) {
-            return Err(PasskeySignInError::RpId(rp_id.to_owned()));
-        }
-        // The RP ID is the origin's host or a registrable domain suffix of
-        // it (WebAuthn Level 3 §5.1.4.1, HTML "is a registrable domain
-        // suffix of or is equal to"): a public suffix such as `co.uk` is
-        // neither. `localhost` stands for itself.
-        let registrable = rp_id == "localhost" || psl::domain(rp_id.as_bytes()).is_some();
-        if !registrable {
             return Err(PasskeySignInError::RpId(rp_id.to_owned()));
         }
         let url =
@@ -141,16 +133,15 @@ impl PasskeySignIn {
         if !exact {
             return Err(PasskeySignInError::NotAnOrigin);
         }
-        let host = url.host_str().unwrap_or_default();
+        // A domain: an address is never an RP ID's host.
+        let Some(url::Host::Domain(host)) = url.host() else {
+            return Err(PasskeySignInError::NotAnOrigin);
+        };
         let secure = url.scheme() == "https" || (url.scheme() == "http" && host == "localhost");
         if !secure {
             return Err(PasskeySignInError::Insecure);
         }
-        let related = host == rp_id
-            || host
-                .strip_suffix(rp_id)
-                .is_some_and(|label| label.ends_with('.'));
-        if !related {
+        if !is_registrable_suffix_of_or_equal_to(rp_id, host) {
             return Err(PasskeySignInError::UnrelatedHost {
                 host: host.to_owned(),
                 rp_id: rp_id.to_owned(),
@@ -171,6 +162,36 @@ impl PasskeySignIn {
     pub fn main_origin(&self) -> &url::Url {
         &self.main_origin
     }
+}
+
+/// Whether `rp_id` is `host` or a registrable domain suffix of it (HTML,
+/// "is a registrable domain suffix of or is equal to", step 4; WebAuthn
+/// Level 3 §5.1.4.1). Equal names qualify whatever they are, a private
+/// single-label name included. Otherwise `rp_id` ends `host` at a label
+/// boundary, is no public suffix itself, and is not shorter than `host`'s
+/// registrable domain: `co.uk` is no RP ID for `login.example.co.uk`, and
+/// `localhost` none for `a.localhost`.
+fn is_registrable_suffix_of_or_equal_to(rp_id: &str, host: &str) -> bool {
+    if rp_id == host {
+        return true;
+    }
+    let at_label = host
+        .strip_suffix(rp_id)
+        .is_some_and(|rest| rest.ends_with('.'));
+    if !at_label {
+        return false;
+    }
+    let Some(registrable) = psl::domain(host.as_bytes()) else {
+        // A host that is itself a public suffix has no registrable suffix.
+        return false;
+    };
+    let registrable = registrable.as_bytes();
+    // `rp_id` is the registrable domain or a name under it.
+    rp_id.as_bytes() == registrable
+        || rp_id
+            .as_bytes()
+            .strip_suffix(registrable)
+            .is_some_and(|rest| rest.ends_with(b"."))
 }
 
 /// The stored form of [`PasskeySignIn`], checked again when read.

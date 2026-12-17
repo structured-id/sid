@@ -107,6 +107,8 @@ fn a_passkey_sign_in_is_checked() {
         ("example.com", "https://login.example.com:8443"),
         ("example.co.uk", "https://login.example.co.uk"),
         ("localhost", "http://localhost:8080"),
+        // A private single-label host equal to the RP ID.
+        ("intranet", "https://intranet"),
     ] {
         let pair = PasskeySignIn::new(rp_id, origin).unwrap();
         assert_eq!(pair.rp_id(), rp_id);
@@ -123,6 +125,10 @@ fn a_passkey_sign_in_is_checked() {
         // the host or a registrable domain suffix of it.
         ("co.uk", "https://login.example.co.uk"),
         ("com", "https://login.example.com"),
+        // localhost stands only for itself, not for its subdomains.
+        ("localhost", "https://a.localhost"),
+        // An address is no domain.
+        ("127.0.0.1", "https://127.0.0.1"),
         ("", "https://example.com"),
         ("example.com", "not a url"),
     ] {

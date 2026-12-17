@@ -1251,6 +1251,14 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         pattern: Some(r"[a-z]+\.apps\.sid\.example\.com".into()),
                     },
                     site_name: Some("Example site".into()),
+                    // The fixed passkey sign-in moves with the installation.
+                    passkey_sign_in: Some(
+                        sid_core::models::PasskeySignIn::new(
+                            "sid.example.com",
+                            "https://login.sid.example.com",
+                        )
+                        .unwrap(),
+                    ),
                     revision: 2,
                 },
                 None,

@@ -266,7 +266,12 @@ impl EmailProvider {
                     Some(stored) if req.username.is_empty() => stored.username.clone(),
                     _ => req.username.clone(),
                 };
+                // A password is used by username-and-password authentication
+                // only: under another mode none is stored, given or not.
                 let password = match same_account {
+                    _ if auth_type != SmtpAuthMethod::UsernamePassword => {
+                        SecretBox::new(Box::new(String::new()))
+                    }
                     Some(stored) if req.password.is_empty() => {
                         SecretBox::new(Box::new(stored.password.expose_secret().clone()))
                     }
@@ -278,16 +283,12 @@ impl EmailProvider {
                             field: "xoauth2_provider",
                             reason: "required when auth_type is XOAUTH2".into(),
                         })?;
-                    let existing_xoauth2 = existing.as_ref().and_then(|c| c.xoauth2.as_ref());
                     Some(xoauth2_config_from_proto(
                         &req,
                         provider,
                         &username,
-                        existing_xoauth2,
+                        same_account.and_then(|c| c.xoauth2.as_ref()),
                     ))
-                    // `existing` names the stored XOAUTH2 account whatever its
-                    // provider: the conversion keeps from it only under the
-                    // same provider.
                 } else {
                     None
                 };
@@ -437,71 +438,48 @@ fn config_to_proto(cfg: &EmailProviderConfig) -> EmailSettings {
 }
 
 /// The XOAUTH2 configuration a request gives for `provider`, authenticating
-/// as the mailbox `user_email`. `stored` is the stored XOAUTH2 account,
-/// whatever its provider. Under the same provider an empty field keeps its
-/// stored value (an update without rotating credentials). Under another
-/// provider nothing of it is kept: no secret, and no identifier the page
-/// sent back exactly as it read it (tenant, client, endpoint), while a value
-/// given for the new provider is taken.
+/// as the mailbox `user_email`. `same` is the stored XOAUTH2 account when it
+/// is this provider's, under the same authentication.
+///
+/// The settings read back (tenant, client, endpoint) are taken as given, an
+/// empty one clearing its value (the provider's standard endpoint is used
+/// again). A write-only secret left empty keeps the stored one of the same
+/// account only, and a secret this provider does not use is not stored: the
+/// client secret is Microsoft 365's, the service-account key Google's.
 fn xoauth2_config_from_proto(
     req: &EmailSettings,
     provider: XOAuth2Provider,
     user_email: &str,
-    stored: Option<&XOAuth2Config>,
+    same: Option<&XOAuth2Config>,
 ) -> XOAuth2Config {
-    let same = stored.filter(|x| x.provider == provider);
-    let former = stored.filter(|x| x.provider != provider);
-    let client_secret = if req.xoauth2_client_secret.is_empty() {
-        same.map(|x| SecretBox::new(Box::new(x.client_secret.expose_secret().clone())))
-            .unwrap_or_else(|| SecretBox::new(Box::new(String::new())))
-    } else {
-        SecretBox::new(Box::new(req.xoauth2_client_secret.clone()))
+    let client_secret = match provider {
+        XOAuth2Provider::M365 if req.xoauth2_client_secret.is_empty() => same
+            .map(|x| SecretBox::new(Box::new(x.client_secret.expose_secret().clone())))
+            .unwrap_or_else(|| SecretBox::new(Box::new(String::new()))),
+        XOAuth2Provider::M365 => SecretBox::new(Box::new(req.xoauth2_client_secret.clone())),
+        XOAuth2Provider::Google => SecretBox::new(Box::new(String::new())),
     };
-    let service_account_key = if req.xoauth2_service_account_key.is_empty() {
-        same.and_then(|x| {
-            x.service_account_key
-                .as_ref()
-                .map(|k| SecretBox::new(Box::new(k.expose_secret().clone())))
-        })
-    } else {
-        Some(SecretBox::new(Box::new(
-            req.xoauth2_service_account_key.clone(),
-        )))
-    };
-    // A returned identifier: kept under the same provider when left empty;
-    // under another, the former provider's value sent back unchanged is
-    // inherited from the page, not given, and is dropped.
-    let identifier = |given: &str, kept: Option<&str>, former_value: Option<&str>| {
-        if given.is_empty() {
-            kept.map(str::to_owned)
-        } else if former_value == Some(given) {
-            None
-        } else {
-            Some(given.to_owned())
+    let service_account_key = match provider {
+        XOAuth2Provider::Google if req.xoauth2_service_account_key.is_empty() => {
+            same.and_then(|x| {
+                x.service_account_key
+                    .as_ref()
+                    .map(|k| SecretBox::new(Box::new(k.expose_secret().clone())))
+            })
         }
+        XOAuth2Provider::Google => Some(SecretBox::new(Box::new(
+            req.xoauth2_service_account_key.clone(),
+        ))),
+        XOAuth2Provider::M365 => None,
     };
-    let tenant_id = identifier(
-        &req.xoauth2_tenant_id,
-        same.and_then(|x| x.tenant_id.as_deref()),
-        former.and_then(|x| x.tenant_id.as_deref()),
-    );
-    let token_endpoint = identifier(
-        &req.xoauth2_token_endpoint,
-        same.and_then(|x| x.token_endpoint.as_deref()),
-        former.and_then(|x| x.token_endpoint.as_deref()),
-    );
-    let client_id = identifier(
-        &req.xoauth2_client_id,
-        same.map(|x| x.client_id.as_str()),
-        former.map(|x| x.client_id.as_str()),
-    );
+    let given = |value: &str| (!value.is_empty()).then(|| value.to_owned());
     XOAuth2Config {
         provider,
-        tenant_id,
-        client_id: client_id.unwrap_or_default(),
+        tenant_id: given(&req.xoauth2_tenant_id),
+        client_id: req.xoauth2_client_id.clone(),
         client_secret,
         service_account_key,
-        token_endpoint,
+        token_endpoint: given(&req.xoauth2_token_endpoint),
         user_email: user_email.to_owned(),
     }
 }
