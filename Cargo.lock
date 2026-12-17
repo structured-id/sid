@@ -6173,6 +6173,7 @@ dependencies = [
  "jiff 1.1.1",
  "pasta_curves",
  "pbkdf2",
+ "psl",
  "rand 0.10.5",
  "secrecy",
  "serde",

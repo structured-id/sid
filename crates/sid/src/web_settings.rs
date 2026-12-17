@@ -608,8 +608,8 @@ impl WebSettingsAdmin {
     /// host, as the composition preparing it decides from its admitted
     /// sign-in configuration, with `audit` in the same commit. It is fixed
     /// once: a repeated preparation with the same pair writes nothing, and
-    /// another pair is refused, since moving to another RP ID needs new
-    /// credentials (auth/webauthn.md, authority and lifecycle).
+    /// another pair is refused: passkeys cannot be relabelled, so moving to
+    /// another RP ID needs new credentials enrolled under it.
     pub async fn pin_passkey_sign_in(
         &self,
         pair: &sid_core::models::PasskeySignIn,

@@ -239,9 +239,9 @@ pub fn webauthn_relying_party(
 }
 
 /// The WebAuthn relying party ID and origin the installation's preparation
-/// stored in its web settings. None stored refuses the installation: no
-/// other source stands in for it (infra/saas-tenant-routing.md, shared
-/// installation settings).
+/// stored in its web settings. None stored refuses the installation: on a
+/// shared host the process settings, deployment files and host-supplied
+/// values never stand in for an installation's own passkey sign-in.
 pub async fn stored_relying_party(storage: &dyn StorageBackend) -> anyhow::Result<(String, Url)> {
     let pair = storage
         .web_settings()
@@ -638,7 +638,8 @@ pub struct CeHost {
 }
 
 /// Where an installation's main passkey sign-in (RP ID and main origin)
-/// comes from (auth/webauthn.md, configuration).
+/// comes from: its own settings when it is served alone, what its
+/// preparation stored when it shares a host.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PasskeySignInSource {
     /// `SID_RP_ID` and `SID_RP_ORIGIN` in the settings: a standalone or

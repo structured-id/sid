@@ -181,6 +181,15 @@ impl Installation {
             .host_str()
             .map(str::to_ascii_lowercase)
             .ok_or_else(|| InstallationError::IssuerHost(settings.issuer.clone()))?;
+        // A registered installation is checked against its store before
+        // anything is written there: a store that is not the registered one
+        // is refused unchanged.
+        let registered = match &settings.issuer_selection {
+            IssuerSelection::Registered(handle) => {
+                Some(registered_binding(storage.as_ref(), handle).await?)
+            }
+            IssuerSelection::ProvisionAtRoot => None,
+        };
         // The field keys open before anything is written: a custody whose
         // master is lost refuses the open with the installation unchanged.
         let key_manager = sid_authn::field_keys::field_key_manager(
@@ -220,17 +229,11 @@ impl Installation {
         let revocation_listener = revocation_cache.listen().await;
         apply_management(storage.as_ref(), settings.management).await?;
 
-        let organization = match &settings.issuer_selection {
-            IssuerSelection::ProvisionAtRoot => {
-                sid_authn::instance_org::ensure(storage.as_ref(), &domain)
-                    .await
-                    .map_err(store("installation organization"))?
-            }
-            IssuerSelection::Registered(_) => storage
-                .instance_organization()
+        let organization = match &registered {
+            None => sid_authn::instance_org::ensure(storage.as_ref(), &domain)
                 .await
-                .map_err(store("installation organization"))?
-                .ok_or(InstallationError::NotPrepared("organization"))?,
+                .map_err(store("installation organization"))?,
+            Some((organization, _)) => organization.clone(),
         };
         let assigned = storage
             .assign_unowned_clients(
@@ -252,8 +255,8 @@ impl Installation {
         // The installation's base issuer, at its configured root origin. Its
         // key must open under this installation's master key, or the open
         // fails rather than signing with a key its published set lacks.
-        let issuer = match &settings.issuer_selection {
-            IssuerSelection::ProvisionAtRoot => sid_authn::issuer::ensure_base_issuer(
+        let issuer = match registered {
+            None => sid_authn::issuer::ensure_base_issuer(
                 storage.as_ref(),
                 key_manager.as_ref(),
                 &settings.issuer,
@@ -261,23 +264,7 @@ impl Installation {
             )
             .await
             .map_err(store("installation OIDC issuer"))?,
-            IssuerSelection::Registered(handle) => {
-                let stored = storage
-                    .oidc_issuer_for(
-                        sid_core::models::oidc_issuer::IssuerAuthority::Local,
-                        organization.id,
-                    )
-                    .await
-                    .map_err(store("installation OIDC issuer"))?
-                    .ok_or(InstallationError::NotPrepared("issuer"))?;
-                if stored.handle != *handle {
-                    return Err(InstallationError::IssuerMismatch {
-                        stored: stored.handle.to_string(),
-                        registered: handle.to_string(),
-                    });
-                }
-                stored
-            }
+            Some((_, issuer)) => issuer,
         };
         // The token target OIDC-only clients select.
         sid_authn::issuer::ensure_userinfo_resource(storage.as_ref(), &issuer)
@@ -360,6 +347,35 @@ impl Installation {
                 source,
             })
     }
+}
+
+/// The organization and issuer a registered installation's preparation
+/// stored, its issuer carrying `handle`. A store missing either, or whose
+/// issuer carries another handle, is not the registered installation.
+async fn registered_binding(
+    storage: &dyn StorageBackend,
+    handle: &sid_core::models::oidc_issuer::IssuerHandle,
+) -> Result<(Organization, OidcIssuer), InstallationError> {
+    let organization = storage
+        .instance_organization()
+        .await
+        .map_err(store("installation organization"))?
+        .ok_or(InstallationError::NotPrepared("organization"))?;
+    let issuer = storage
+        .oidc_issuer_for(
+            sid_core::models::oidc_issuer::IssuerAuthority::Local,
+            organization.id,
+        )
+        .await
+        .map_err(store("installation OIDC issuer"))?
+        .ok_or(InstallationError::NotPrepared("issuer"))?;
+    if issuer.handle != *handle {
+        return Err(InstallationError::IssuerMismatch {
+            stored: issuer.handle.to_string(),
+            registered: handle.to_string(),
+        });
+    }
+    Ok((organization, issuer))
 }
 
 /// Record `management`: central management is refused once a local

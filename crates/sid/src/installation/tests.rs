@@ -89,6 +89,35 @@ async fn a_registered_open_creates_nothing() {
     assert_eq!(reopened.organization.id, opened.organization.id);
 }
 
+/// A registered open checks the binding before it changes anything: a store
+/// whose issuer is not the registered one keeps its management as it was.
+/// Bug prevented: an installation opened on the wrong store recorded central
+/// management (and claimed unowned applications) before it was refused.
+#[tokio::test]
+async fn a_registered_open_on_the_wrong_store_changes_nothing() {
+    let master = MasterKey::new();
+    let storage = sqlite().await;
+    Installation::open(storage.clone(), settings(&master, None))
+        .await
+        .unwrap();
+    let before = storage.bootstrap_policy().await.unwrap();
+    let wrong = InstallationSettings {
+        issuer_selection: IssuerSelection::Registered(
+            sid_core::models::oidc_issuer::IssuerHandle::generate(),
+        ),
+        ..settings(&master, Some(Management::Central))
+    };
+    assert!(matches!(
+        Installation::open(storage.clone(), wrong).await,
+        Err(InstallationError::IssuerMismatch { .. })
+    ));
+    assert_eq!(
+        storage.bootstrap_policy().await.unwrap(),
+        before,
+        "the refused open recorded central management"
+    );
+}
+
 /// Whether a claim is stored.
 async fn claim(storage: &dyn StorageBackend) -> Option<()> {
     storage

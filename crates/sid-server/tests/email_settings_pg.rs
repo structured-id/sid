@@ -10,6 +10,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{issue_admin_token, test_jwt, test_key_manager, test_revocation};
+use secrecy::ExposeSecret;
 use sid_core::models::{AuditEntry, SmtpAuthMethod, SmtpEncryption};
 use sid_plugin::StorageBackend;
 use sid_proto::sid::v1::admin::realm_service_server::RealmService;
@@ -108,11 +109,19 @@ async fn an_ordinary_save_keeps_the_stored_login() {
                 xoauth2_tenant_id: "tenant".into(),
                 xoauth2_client_id: "client".into(),
                 xoauth2_client_secret: "xoauth-secret-value".into(),
+                xoauth2_token_endpoint: "https://login.sid.example.com/token".into(),
                 ..Default::default()
             }))
             .await
             .unwrap()
             .into_inner();
+        // The PLAIN password belongs to the PLAIN account: it is not carried
+        // into the XOAUTH2 settings.
+        let stored = storage.get_email_provider_config().await.unwrap().unwrap();
+        assert!(
+            stored.password.expose_secret().is_empty(),
+            "the PLAIN password was carried into XOAUTH2"
+        );
         svc.update_email_settings(admin(as_read_back(&saved, "Renamed again")))
             .await
             .unwrap();
@@ -120,8 +129,18 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         let x = stored.xoauth2.expect("xoauth2 stored");
         assert_eq!(x.user_email, "smtp@sid.example.com", "the mailbox was lost");
         assert_eq!(stored.username, "smtp@sid.example.com");
+        assert!(
+            !x.client_secret.expose_secret().is_empty(),
+            "the secret was lost"
+        );
+        assert_eq!(
+            x.token_endpoint.as_deref(),
+            Some("https://login.sid.example.com/token")
+        );
 
-        // Another provider is another account: its mailbox is not carried.
+        // Another provider is another account: nothing of the former one is
+        // carried, neither its secret nor the values the page sent back as
+        // it read them (endpoint, tenant, client).
         svc.update_email_settings(admin(EmailSettings {
             xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeGoogle as i32,
             ..as_read_back(&saved, "Google")
@@ -130,6 +149,34 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         .unwrap();
         let stored = storage.get_email_provider_config().await.unwrap().unwrap();
         assert!(stored.username.is_empty());
+        let x = stored.xoauth2.expect("xoauth2 stored");
+        assert!(
+            x.client_secret.expose_secret().is_empty(),
+            "the M365 secret was carried to Google"
+        );
+        assert_eq!(x.token_endpoint, None, "the M365 endpoint was carried");
+        assert_eq!(x.tenant_id, None);
+        assert!(x.client_id.is_empty());
+
+        // An endpoint given for the new provider is kept.
+        svc.update_email_settings(admin(EmailSettings {
+            xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeM365 as i32,
+            xoauth2_token_endpoint: "https://login2.sid.example.com/token".into(),
+            ..as_read_back(&saved, "Back")
+        }))
+        .await
+        .unwrap();
+        let x = storage
+            .get_email_provider_config()
+            .await
+            .unwrap()
+            .unwrap()
+            .xoauth2
+            .unwrap();
+        assert_eq!(
+            x.token_endpoint.as_deref(),
+            Some("https://login2.sid.example.com/token")
+        );
     })
     .await;
 }

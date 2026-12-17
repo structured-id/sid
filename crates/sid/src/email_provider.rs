@@ -251,30 +251,26 @@ impl EmailProvider {
                 let auth_type = auth_from_proto(req.auth_type)?;
                 let xoauth2_provider = xoauth2_provider_from_proto(req.xoauth2_provider)?;
                 let existing = self.load().await?;
-                // The login is write-only, so a save of the settings as read
-                // sends it empty: under the same authentication (and the same
-                // XOAUTH2 provider) that keeps the stored one. Another mode
-                // or provider is another account and keeps nothing.
-                let username = match existing.as_ref() {
-                    Some(stored)
-                        if req.username.is_empty()
-                            && stored.auth_type == auth_type
-                            && stored.xoauth2.as_ref().map(|x| x.provider)
-                                == xoauth2_provider.filter(|_| {
-                                    auth_type == SmtpAuthMethod::XOAuth2
-                                }) =>
-                    {
-                        stored.username.clone()
-                    }
+                // The stored account: what the stored settings authenticate
+                // with, under the same authentication and the same XOAUTH2
+                // provider. Its write-only values (login, password, secrets)
+                // come back empty from a save of the settings as read and are
+                // kept from it; another mode or provider is another account,
+                // and nothing of the former one is carried.
+                let same_account = existing.as_ref().filter(|stored| {
+                    stored.auth_type == auth_type
+                        && stored.xoauth2.as_ref().map(|x| x.provider)
+                            == xoauth2_provider.filter(|_| auth_type == SmtpAuthMethod::XOAuth2)
+                });
+                let username = match same_account {
+                    Some(stored) if req.username.is_empty() => stored.username.clone(),
                     _ => req.username.clone(),
                 };
-                let password = if req.password.is_empty() {
-                    existing
-                        .as_ref()
-                        .map(|c| SecretBox::new(Box::new(c.password.expose_secret().clone())))
-                        .unwrap_or_else(|| SecretBox::new(Box::new(String::new())))
-                } else {
-                    SecretBox::new(Box::new(req.password.clone()))
+                let password = match same_account {
+                    Some(stored) if req.password.is_empty() => {
+                        SecretBox::new(Box::new(stored.password.expose_secret().clone()))
+                    }
+                    _ => SecretBox::new(Box::new(req.password.clone())),
                 };
                 let xoauth2 = if auth_type == SmtpAuthMethod::XOAuth2 {
                     let provider =
@@ -289,6 +285,9 @@ impl EmailProvider {
                         &username,
                         existing_xoauth2,
                     ))
+                    // `existing` names the stored XOAUTH2 account whatever its
+                    // provider: the conversion keeps from it only under the
+                    // same provider.
                 } else {
                     None
                 };
@@ -438,23 +437,28 @@ fn config_to_proto(cfg: &EmailProviderConfig) -> EmailSettings {
 }
 
 /// The XOAUTH2 configuration a request gives for `provider`, authenticating
-/// as the mailbox `user_email`; an empty field keeps the existing value (an
-/// update without rotating credentials).
+/// as the mailbox `user_email`. `stored` is the stored XOAUTH2 account,
+/// whatever its provider. Under the same provider an empty field keeps its
+/// stored value (an update without rotating credentials). Under another
+/// provider nothing of it is kept: no secret, and no identifier the page
+/// sent back exactly as it read it (tenant, client, endpoint), while a value
+/// given for the new provider is taken.
 fn xoauth2_config_from_proto(
     req: &EmailSettings,
     provider: XOAuth2Provider,
     user_email: &str,
-    existing: Option<&XOAuth2Config>,
+    stored: Option<&XOAuth2Config>,
 ) -> XOAuth2Config {
+    let same = stored.filter(|x| x.provider == provider);
+    let former = stored.filter(|x| x.provider != provider);
     let client_secret = if req.xoauth2_client_secret.is_empty() {
-        existing
-            .map(|x| SecretBox::new(Box::new(x.client_secret.expose_secret().clone())))
+        same.map(|x| SecretBox::new(Box::new(x.client_secret.expose_secret().clone())))
             .unwrap_or_else(|| SecretBox::new(Box::new(String::new())))
     } else {
         SecretBox::new(Box::new(req.xoauth2_client_secret.clone()))
     };
     let service_account_key = if req.xoauth2_service_account_key.is_empty() {
-        existing.and_then(|x| {
+        same.and_then(|x| {
             x.service_account_key
                 .as_ref()
                 .map(|k| SecretBox::new(Box::new(k.expose_secret().clone())))
@@ -464,24 +468,37 @@ fn xoauth2_config_from_proto(
             req.xoauth2_service_account_key.clone(),
         )))
     };
-    let tenant_id = if req.xoauth2_tenant_id.is_empty() {
-        existing.and_then(|x| x.tenant_id.clone())
-    } else {
-        Some(req.xoauth2_tenant_id.clone())
+    // A returned identifier: kept under the same provider when left empty;
+    // under another, the former provider's value sent back unchanged is
+    // inherited from the page, not given, and is dropped.
+    let identifier = |given: &str, kept: Option<&str>, former_value: Option<&str>| {
+        if given.is_empty() {
+            kept.map(str::to_owned)
+        } else if former_value == Some(given) {
+            None
+        } else {
+            Some(given.to_owned())
+        }
     };
-    let token_endpoint = if req.xoauth2_token_endpoint.is_empty() {
-        existing.and_then(|x| x.token_endpoint.clone())
-    } else {
-        Some(req.xoauth2_token_endpoint.clone())
-    };
+    let tenant_id = identifier(
+        &req.xoauth2_tenant_id,
+        same.and_then(|x| x.tenant_id.as_deref()),
+        former.and_then(|x| x.tenant_id.as_deref()),
+    );
+    let token_endpoint = identifier(
+        &req.xoauth2_token_endpoint,
+        same.and_then(|x| x.token_endpoint.as_deref()),
+        former.and_then(|x| x.token_endpoint.as_deref()),
+    );
+    let client_id = identifier(
+        &req.xoauth2_client_id,
+        same.map(|x| x.client_id.as_str()),
+        former.map(|x| x.client_id.as_str()),
+    );
     XOAuth2Config {
         provider,
         tenant_id,
-        client_id: if req.xoauth2_client_id.is_empty() {
-            existing.map(|x| x.client_id.clone()).unwrap_or_default()
-        } else {
-            req.xoauth2_client_id.clone()
-        },
+        client_id: client_id.unwrap_or_default(),
         client_secret,
         service_account_key,
         token_endpoint,

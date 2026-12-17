@@ -91,47 +91,38 @@ pub struct NotifyConfig {
 impl NotifyConfig {
     /// Load configuration from environment variables.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let nats_url =
-            std::env::var("SID_NATS_URL").map_err(|_| ConfigError::Missing("SID_NATS_URL"))?;
+        let env = |name: &'static str| setting(name, std::env::var(name));
+        let nats_url = env("SID_NATS_URL")?.ok_or(ConfigError::Missing("SID_NATS_URL"))?;
 
-        let platform_nats_url = std::env::var("SID_NOTIFY_PLATFORM_NATS_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let platform_nats_url =
+            env("SID_NOTIFY_PLATFORM_NATS_URL")?.filter(|s| !s.trim().is_empty());
 
-        let grpc_bind: SocketAddr = std::env::var("SID_NOTIFY_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9040".into())
+        let grpc_bind: SocketAddr = env("SID_NOTIFY_BIND")?
+            .unwrap_or_else(|| "0.0.0.0:9040".into())
             .parse()
             .map_err(|e| ConfigError::Invalid("SID_NOTIFY_BIND", format!("{e}")))?;
 
         let receiver = WorkRecipient::new(
-            std::env::var("SID_NOTIFY_RECEIVER").unwrap_or_else(|_| DEFAULT_RECEIVER.into()),
+            env("SID_NOTIFY_RECEIVER")?.unwrap_or_else(|| DEFAULT_RECEIVER.into()),
         )
         .map_err(|e| ConfigError::Invalid("SID_NOTIFY_RECEIVER", e.to_string()))?;
         let event_receivers = other_receivers(
             &receiver,
-            &std::env::var("SID_EVENT_RECEIVERS")
-                .ok()
+            &env("SID_EVENT_RECEIVERS")?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(ConfigError::Missing("SID_EVENT_RECEIVERS"))?,
         )?;
 
-        let smtp_host = std::env::var("SID_SMTP_HOST").unwrap_or_else(|_| "localhost".into());
-        let smtp_port = smtp_port(std::env::var("SID_SMTP_PORT").ok().as_deref())?;
-        let smtp_from =
-            std::env::var("SID_SMTP_FROM").unwrap_or_else(|_| "noreply@sid.example.com".into());
-        let smtp_from_name =
-            std::env::var("SID_SMTP_FROM_NAME").unwrap_or_else(|_| "StructuredID".into());
+        let smtp_host = env("SID_SMTP_HOST")?.unwrap_or_else(|| "localhost".into());
+        let smtp_port = smtp_port(env("SID_SMTP_PORT")?.as_deref())?;
+        let smtp_from = env("SID_SMTP_FROM")?.unwrap_or_else(|| "noreply@sid.example.com".into());
+        let smtp_from_name = env("SID_SMTP_FROM_NAME")?.unwrap_or_else(|| "StructuredID".into());
 
-        let smtp_tls_mode = smtp_tls_mode(std::env::var("SID_SMTP_TLS_MODE").ok().as_deref())?;
-        let smtp_auth_method =
-            smtp_auth_method(std::env::var("SID_SMTP_AUTH_METHOD").ok().as_deref())?;
+        let smtp_tls_mode = smtp_tls_mode(env("SID_SMTP_TLS_MODE")?.as_deref())?;
+        let smtp_auth_method = smtp_auth_method(env("SID_SMTP_AUTH_METHOD")?.as_deref())?;
 
-        let smtp_username = std::env::var("SID_SMTP_USERNAME")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let smtp_password = std::env::var("SID_SMTP_PASSWORD")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let smtp_username = env("SID_SMTP_USERNAME")?.filter(|s| !s.is_empty());
+        let smtp_password = env("SID_SMTP_PASSWORD")?.filter(|s| !s.is_empty());
 
         let smtp = SmtpConfig {
             host: smtp_host,
@@ -146,21 +137,17 @@ impl NotifyConfig {
         };
 
         // SMTP is enabled by default — real delivery via lettre.
-        let smtp_enabled = std::env::var("SID_SMTP_ENABLED")
-            .unwrap_or_else(|_| "true".into())
-            .parse::<bool>()
-            .unwrap_or(true);
-
-        let webhook_enabled = std::env::var("SID_WEBHOOK_ENABLED")
-            .unwrap_or_else(|_| "true".into())
-            .parse::<bool>()
-            .unwrap_or(true);
+        let smtp_enabled = enabled("SID_SMTP_ENABLED", env("SID_SMTP_ENABLED")?.as_deref())?;
+        let webhook_enabled = enabled(
+            "SID_WEBHOOK_ENABLED",
+            env("SID_WEBHOOK_ENABLED")?.as_deref(),
+        )?;
 
         // VAPID is optional — only enabled when all 3 keys are set.
         let vapid = match (
-            std::env::var("SID_VAPID_SUBJECT").ok(),
-            std::env::var("SID_VAPID_PUBLIC_KEY").ok(),
-            std::env::var("SID_VAPID_PRIVATE_KEY").ok(),
+            env("SID_VAPID_SUBJECT")?,
+            env("SID_VAPID_PUBLIC_KEY")?,
+            env("SID_VAPID_PRIVATE_KEY")?,
         ) {
             (Some(subject), Some(public_key), Some(private_key))
                 if !subject.is_empty() && !public_key.is_empty() && !private_key.is_empty() =>
@@ -173,16 +160,13 @@ impl NotifyConfig {
             }
             _ => None,
         };
-        let web_push_reach = web_push_reach(std::env::var("SID_WEB_PUSH_REACH").ok().as_deref())?;
+        let web_push_reach = web_push_reach(env("SID_WEB_PUSH_REACH")?.as_deref())?;
 
-        let database_url = std::env::var("SID_NOTIFY_DATABASE_URL")
-            .ok()
+        let database_url = env("SID_NOTIFY_DATABASE_URL")?
             .filter(|s| !s.is_empty())
             .ok_or(ConfigError::Missing("SID_NOTIFY_DATABASE_URL"))?;
 
-        let identity_grpc_address = std::env::var("SID_IDENTITY_GRPC_ADDRESS")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let identity_grpc_address = env("SID_IDENTITY_GRPC_ADDRESS")?.filter(|s| !s.is_empty());
 
         let api = sid_auth::config::ReceiverConfig::from_env()
             .map_err(|e| ConfigError::Invalid("template API receiver", e.to_string()))?;
@@ -213,6 +197,35 @@ pub fn web_push_reach(value: Option<&str>) -> Result<PushReach, ConfigError> {
         other => Err(ConfigError::Invalid(
             "SID_WEB_PUSH_REACH",
             format!("{other:?} is neither public nor network"),
+        )),
+    }
+}
+
+/// The setting `name` as `read` from the environment: unset is `None`; a
+/// value that is no text is refused, named without its value (it may be a
+/// secret), never read as unset.
+pub fn setting(
+    name: &'static str,
+    read: Result<String, std::env::VarError>,
+) -> Result<Option<String>, ConfigError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(ConfigError::Invalid(name, "not valid Unicode".into()))
+        }
+    }
+}
+
+/// A switch `name` set to `value`: unset is on; anything but `true` or
+/// `false` is refused, not read as on.
+pub fn enabled(name: &'static str, value: Option<&str>) -> Result<bool, ConfigError> {
+    match value {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(ConfigError::Invalid(
+            name,
+            format!("{other:?} is neither true nor false"),
         )),
     }
 }

@@ -77,9 +77,12 @@ pub struct WebSettings {
 }
 
 /// The installation's main passkey sign-in: the WebAuthn RP ID its
-/// credentials are scoped to and the exact origin of its main sign-in page
-/// (auth/webauthn.md, configuration). Every value of this type passed the
-/// checks of [`PasskeySignIn::new`], a stored one included.
+/// credentials are scoped to and the exact origin of its main sign-in page.
+/// Its source is the installation's settings when it is served alone and
+/// its stored web settings when it shares a host; an issuer URL, cookie
+/// scope, console address or request host never stands in for it. Every
+/// value of this type passed the checks of [`PasskeySignIn::new`], a stored
+/// one included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredPasskeySignIn", into = "StoredPasskeySignIn")]
 pub struct PasskeySignIn {
@@ -117,6 +120,14 @@ impl PasskeySignIn {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         };
         if !rp_id.split('.').all(domain_label) {
+            return Err(PasskeySignInError::RpId(rp_id.to_owned()));
+        }
+        // The RP ID is the origin's host or a registrable domain suffix of
+        // it (WebAuthn Level 3 §5.1.4.1, HTML "is a registrable domain
+        // suffix of or is equal to"): a public suffix such as `co.uk` is
+        // neither. `localhost` stands for itself.
+        let registrable = rp_id == "localhost" || psl::domain(rp_id.as_bytes()).is_some();
+        if !registrable {
             return Err(PasskeySignInError::RpId(rp_id.to_owned()));
         }
         let url =

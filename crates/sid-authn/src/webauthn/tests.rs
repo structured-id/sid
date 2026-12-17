@@ -22,6 +22,33 @@ fn server_at(origin: &str, ceremonies: Arc<dyn CeremonyStateStore>) -> WebAuthnS
         .expect("WebAuthn server creation should succeed")
 }
 
+/// A relying party created directly holds to the same pair checks as a
+/// configured or stored one: a sign-in page may sit under a path, whose
+/// origin is what is checked, while plain HTTP off localhost, a host outside
+/// the RP ID and a public-suffix RP ID are refused. Bug prevented: a direct
+/// construction accepting what the installation's settings refuse.
+#[test]
+fn a_relying_party_is_created_only_for_a_valid_pair() {
+    let create = |rp: &str, page: &str| {
+        WebAuthnServer::new(
+            rp,
+            &Url::parse(page).unwrap(),
+            Arc::new(InProcessCeremonyState::new()),
+            key_manager(),
+        )
+    };
+    assert!(create(RP, "https://sid.example.com/login").is_ok());
+    assert!(create("example.co.uk", "https://login.example.co.uk").is_ok());
+    assert!(create("localhost", "http://localhost:8080/login").is_ok());
+    for (rp, page) in [
+        (RP, "http://sid.example.com"),
+        (RP, "https://sid.example.org"),
+        ("co.uk", "https://login.example.co.uk"),
+    ] {
+        assert!(create(rp, page).is_err(), "{rp} {page}");
+    }
+}
+
 /// An account with no passkeys yet.
 const NO_PASSKEYS: &[Credential] = &[];
 

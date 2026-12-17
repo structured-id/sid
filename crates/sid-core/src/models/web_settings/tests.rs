@@ -105,6 +105,7 @@ fn a_passkey_sign_in_is_checked() {
         ("example.com", "https://example.com"),
         ("example.com", "https://login.example.com"),
         ("example.com", "https://login.example.com:8443"),
+        ("example.co.uk", "https://login.example.co.uk"),
         ("localhost", "http://localhost:8080"),
     ] {
         let pair = PasskeySignIn::new(rp_id, origin).unwrap();
@@ -118,6 +119,10 @@ fn a_passkey_sign_in_is_checked() {
         ("example.com", "https://user:secret@login.example.com"),
         ("example.com", "https://login.example.com/login"),
         ("Example.com", "https://example.com"),
+        // Regression: a public suffix was taken as the RP ID; the RP ID is
+        // the host or a registrable domain suffix of it.
+        ("co.uk", "https://login.example.co.uk"),
+        ("com", "https://login.example.com"),
         ("", "https://example.com"),
         ("example.com", "not a url"),
     ] {
