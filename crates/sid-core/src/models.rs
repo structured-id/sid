@@ -46,7 +46,6 @@ pub mod enforcement;
 pub mod enterprise_registration;
 pub mod entry_connection;
 pub mod event;
-pub mod incident;
 pub mod instance_secret;
 pub mod invite;
 pub mod ip_reputation;
@@ -179,10 +178,6 @@ pub use event::{
     EVENT_DELIVERY_KIND, EVENT_FANOUT_KIND, EVENT_RELAY_ATTEMPTS, EVENT_RELAY_KIND, Event,
     EventDelivery, EventFamily, EventFanout, EventFilter, EventRoute, RequiredReceiver,
     WorkRecipient, event_route,
-};
-pub use incident::{
-    AffectedEntity, AffectedEntityType, ContainmentAction, DetectionSource, Impact, Incident,
-    IncidentCategory, IncidentData, IncidentId, PostMortemReport, Severity, TimelineEntry,
 };
 pub use instance_secret::InstanceSecret;
 pub use invite::{
