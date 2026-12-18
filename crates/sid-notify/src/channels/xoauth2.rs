@@ -68,21 +68,23 @@ pub trait XOAuth2TokenProvider: Send + Sync + std::fmt::Debug {
     async fn fetch_token(&self) -> Result<FetchedToken, XOAuth2Error>;
 }
 
-/// A freshly fetched OAuth2 access token together with its expiry.
+/// A freshly fetched OAuth2 access token together with its expiry. Its
+/// debug form redacts the token.
 #[derive(Debug)]
 pub struct FetchedToken {
     /// Bearer access token value.
-    pub access_token: String,
+    pub access_token: SecretBox<String>,
     /// Seconds until the token expires (from fetch time).
     pub expires_in: u64,
 }
 
 // ── Shared HTTP response types ────────────────────────────────────────────────
 
-/// OAuth2 token endpoint success response (RFC 6749 §5.1).
+/// OAuth2 token endpoint success response (RFC 6749 §5.1), read straight
+/// into a secret holder.
 #[derive(Deserialize)]
 struct TokenResponse {
-    access_token: String,
+    access_token: SecretBox<String>,
     expires_in: u64,
 }
 
@@ -173,8 +175,8 @@ impl XOAuth2TokenProvider for M365TokenProvider {
 struct ServiceAccountKey {
     /// Service account email (`*@*.iam.gserviceaccount.com`).
     client_email: String,
-    /// PEM-encoded RSA private key.
-    private_key: String,
+    /// PEM-encoded RSA private key, read straight into a secret holder.
+    private_key: SecretBox<String>,
 }
 
 /// JWT claims for the Google service account JWT bearer grant (RFC 7523).
@@ -235,7 +237,7 @@ impl XOAuth2TokenProvider for GoogleTokenProvider {
         };
 
         // Google requires RS256 for the service account's assertion.
-        let encoding_key = EncodingKey::from_rsa_pem(key.private_key.as_bytes())?;
+        let encoding_key = EncodingKey::from_rsa_pem(key.private_key.expose_secret().as_bytes())?;
         let jwt = encode(&Header::new(Algorithm::RS256), &claims, &encoding_key)?;
 
         debug!(user = %self.user_email, issuer = %key.client_email, "Google: exchanging service account JWT for SMTP token");
@@ -364,9 +366,14 @@ impl XOAuth2SmtpChannel {
 
     fn build_transport(
         &self,
-        access_token: &str,
+        access_token: &SecretBox<String>,
     ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
-        let creds = Credentials::new(self.config.user_email.clone(), access_token.to_owned());
+        // lettre keeps the credentials it authenticates with as a plain
+        // String: the copy is made here, for that transport only.
+        let creds = Credentials::new(
+            self.config.user_email.clone(),
+            access_token.expose_secret().clone(),
+        );
         let pool = PoolConfig::new()
             .max_size(self.config.pool_size)
             .idle_timeout(Duration::from_secs(600));

@@ -21,6 +21,7 @@ use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::EncodePrivateKey;
 use p256::{PublicKey, SecretKey};
 use reqwest::StatusCode;
+use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 use sid_plugin::notification::{
     ChannelHealth, DeliveryError, DeliveryReceipt, NotificationChannel, NotificationPriority,
@@ -28,25 +29,15 @@ use sid_plugin::notification::{
 };
 use zeroize::Zeroizing;
 
-/// VAPID configuration for Web Push.
-#[derive(Clone)]
+/// VAPID configuration for Web Push. Its debug form redacts the private key.
+#[derive(Clone, Debug)]
 pub struct VapidConfig {
     /// VAPID subject: a `mailto:` or `https:` contact (RFC 8292 §2.1).
     pub subject: String,
     /// VAPID public key: the uncompressed P-256 point, base64url.
     pub public_key: String,
-    /// VAPID private key: the P-256 scalar, base64url.
-    pub private_key: String,
-}
-
-/// The subject and public key only: the private key signs every token.
-impl core::fmt::Debug for VapidConfig {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("VapidConfig")
-            .field("subject", &self.subject)
-            .field("public_key", &self.public_key)
-            .finish_non_exhaustive()
-    }
+    /// VAPID private key: the P-256 scalar, base64url; it signs every token.
+    pub private_key: SecretString,
 }
 
 /// Why VAPID keys cannot be used.
@@ -140,7 +131,7 @@ impl WebPushChannel {
         }
         let scalar = Zeroizing::new(
             URL_SAFE_NO_PAD
-                .decode(config.private_key.trim_end_matches('='))
+                .decode(config.private_key.expose_secret().trim_end_matches('='))
                 .map_err(|_| VapidError::PrivateKey)?,
         );
         let secret = SecretKey::from_slice(&scalar).map_err(|_| VapidError::PrivateKey)?;

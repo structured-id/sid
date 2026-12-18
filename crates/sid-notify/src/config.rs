@@ -122,7 +122,9 @@ impl NotifyConfig {
         let smtp_auth_method = smtp_auth_method(env("SID_SMTP_AUTH_METHOD")?.as_deref())?;
 
         let smtp_username = env("SID_SMTP_USERNAME")?.filter(|s| !s.is_empty());
-        let smtp_password = env("SID_SMTP_PASSWORD")?.filter(|s| !s.is_empty());
+        let smtp_password = env("SID_SMTP_PASSWORD")?
+            .filter(|s| !s.is_empty())
+            .map(secrecy::SecretString::from);
 
         let smtp = SmtpConfig {
             host: smtp_host,
@@ -155,7 +157,7 @@ impl NotifyConfig {
                 Some(VapidConfig {
                     subject,
                     public_key,
-                    private_key,
+                    private_key: private_key.into(),
                 })
             }
             _ => None,
