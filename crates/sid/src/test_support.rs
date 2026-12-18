@@ -105,6 +105,54 @@ pub(crate) fn sign_in(storage: Arc<dyn StorageBackend>) -> SignIn {
     sign_in_with(storage, Some(Arc::new(jwt)))
 }
 
+/// The OAuth endpoints of an installation of organization `installation_org`
+/// over `storage`, under the CE default login policy, verifying federation
+/// sites' admissions with `site_evidence` and making own Profiles' proofs
+/// with `presentations`.
+pub(crate) fn oauth(
+    storage: Arc<dyn StorageBackend>,
+    installation_org: sid_core::models::OrgId,
+    site_evidence: Arc<dyn sid_fed::recipient::PresentedIdentities>,
+    presentations: Arc<dyn crate::oauth::OwnPresentations>,
+) -> crate::oauth::OAuth {
+    let jwt = sid_authn::jwt::JwtService::new(
+        include_bytes!("../../sid-authn/tests/fixtures/test_ed25519_private.pem"),
+        include_bytes!("../../sid-authn/tests/fixtures/test_ed25519_public.pem"),
+        "https://sid.example.com".to_string(),
+    )
+    .unwrap();
+    let cache: Arc<dyn sid_plugin::cache::CacheBackend> =
+        Arc::new(sid_plugin::cache::InMemoryCacheBackend::new());
+    let revocation = Arc::new(sid_authn::revocation_cache::RevocationCache::new(
+        std::time::Duration::from_secs(900),
+        cache.clone(),
+    ));
+    let mut oauth = crate::oauth::OAuth::new(crate::oauth::OAuthParts {
+        oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
+        jwt: Some(Arc::new(jwt)),
+        issuers: Arc::new(sid_authn::issuer::IssuerRegistry::new(
+            storage.clone(),
+            keys(),
+        )),
+        installation_org,
+        authz: Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
+        revocation: revocation.clone(),
+        cascade: Arc::new(
+            sid_authn::revocation_cascade::RevocationCascadeService::new(
+                storage.clone(),
+                revocation,
+            ),
+        ),
+        cache,
+        login_policy: Arc::new(fixed_policy()),
+        installation_url: "https://sid.example.com".to_string(),
+        storage,
+    });
+    oauth.set_site_evidence(site_evidence);
+    oauth.set_own_presentations(presentations);
+    oauth
+}
+
 /// Sign-in of a host serving browsers alone: no token signer.
 pub(crate) fn browser_only_sign_in(storage: Arc<dyn StorageBackend>) -> SignIn {
     sign_in_with(storage, None)

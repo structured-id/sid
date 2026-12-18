@@ -161,6 +161,10 @@ pub struct PresentedSignIn<'a> {
     pub challenge: &'a str,
     /// The request's exact `redirect_uri`.
     pub verifier_context: &'a str,
+    /// What the holder approved of the recipient site's signed request, each
+    /// grant with the value approved: what the proof discloses. Empty for an
+    /// entry by identity alone.
+    pub approved: &'a [sid_core::models::ClaimGrant],
 }
 
 /// Why no proof was made for a sign-in.
@@ -330,6 +334,7 @@ impl OAuth {
         profile_id: ProfileId,
         nonce: Option<&str>,
         redirect_uri: &str,
+        approved: &[sid_core::models::ClaimGrant],
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
         if issuer.recipient_org == self.installation_org {
@@ -365,6 +370,7 @@ impl OAuth {
                 binding,
                 challenge,
                 verifier_context: redirect_uri,
+                approved,
             })
             .await
         {
