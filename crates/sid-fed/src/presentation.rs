@@ -38,6 +38,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::binding_passport::{Passport, PassportProfile};
+use crate::disclosure::{DisclosedField, verify_disclosed};
 use crate::passport_path::{AcceptedPassport, PathError, accept_passport};
 use crate::purpose::PurposeProfile;
 use crate::recipient::Verdict;
@@ -76,6 +77,9 @@ pub enum PresentationError {
     /// of it may become an accepted claim.
     #[error("the presentation discloses content this verifier does not check")]
     UnsupportedDisclosure,
+    /// A disclosed field is not proven part of the certified Profile.
+    #[error(transparent)]
+    Disclosure(#[from] crate::disclosure::DisclosureError),
     /// The passport the statement presents was not accepted.
     #[error(transparent)]
     Path(#[from] PathError),
@@ -304,6 +308,9 @@ pub struct Statement {
     pub certificate: Vec<u8>,
     /// The certificates presented above it (DER), its issuer first.
     pub chain: Vec<Vec<u8>>,
+    /// The fields disclosed, as signed and not yet proven: each is checked
+    /// against the certified root when the statement is admitted.
+    pub disclosed_fields: Map<String, Value>,
 }
 
 /// The UUID `text` spells in its canonical form (RFC 9562 §4).
@@ -316,7 +323,8 @@ impl Statement {
     /// Parse the payload `P`: exactly the members of a version 1
     /// authentication statement, each in its exact form. A member this
     /// verifier does not know is refused, since it could not check what it
-    /// means; so is disclosed content, which it does not check.
+    /// means; so are attestations, whose source evidence it does not check.
+    /// Disclosed fields are kept to be proven at admission.
     pub fn read(payload: &[u8]) -> Result<Self, PresentationError> {
         let malformed = PresentationError::Statement;
         let Strict(document) = serde_json::from_slice(payload)
@@ -377,13 +385,15 @@ impl Statement {
         if text(credential, "subject")? != holder {
             return Err(malformed("for a subject other than its holder"));
         }
-        for disclosed in ["disclosed_fields", "attestations"] {
-            let content = credential[disclosed]
-                .as_object()
-                .ok_or(malformed("without its disclosure maps"))?;
-            if !content.is_empty() {
-                return Err(PresentationError::UnsupportedDisclosure);
-            }
+        let disclosed_fields = credential["disclosed_fields"]
+            .as_object()
+            .ok_or(malformed("without its disclosure maps"))?
+            .clone();
+        let attestations = credential["attestations"]
+            .as_object()
+            .ok_or(malformed("without its disclosure maps"))?;
+        if !attestations.is_empty() {
+            return Err(PresentationError::UnsupportedDisclosure);
         }
         let merkle_root = text(credential, "merkle_root")?
             .strip_prefix("0x")
@@ -420,20 +430,24 @@ impl Statement {
             merkle_root,
             certificate,
             chain: certificates.collect(),
+            disclosed_fields,
         })
     }
 
     /// The statement is the accepted `passport`'s own, for the request the
     /// recipient is holding: the same Binding, recipient and root as the
-    /// certificate, and the pending challenge and verifier context exactly.
-    /// The challenge is compared in constant time; the caller consumes it.
-    /// `passport` is the one read from this statement's certificate on an
-    /// accepted path, validated now or kept from an earlier acceptance.
+    /// certificate, and the pending challenge and verifier context exactly;
+    /// then every disclosed field is proven at that certified root, and the
+    /// proven fields are returned. The challenge is compared in constant
+    /// time; the caller consumes it. `passport` is the one read from this
+    /// statement's certificate on an accepted path, validated now or kept
+    /// from an earlier acceptance: a kept path saves certificate work, never
+    /// the proof of this request's fields.
     pub fn admit(
         &self,
         passport: &Passport,
         expected: &Expected<'_>,
-    ) -> Result<(), PresentationError> {
+    ) -> Result<Vec<DisclosedField>, PresentationError> {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
         }
@@ -455,7 +469,10 @@ impl Statement {
         if self.domain != expected.domain {
             return Err(PresentationError::Context("verifier"));
         }
-        Ok(())
+        Ok(verify_disclosed(
+            &self.disclosed_fields,
+            &passport.merkle_root,
+        )?)
     }
 }
 
@@ -479,6 +496,8 @@ pub struct VerifiedPresentation {
     pub accepted: AcceptedPassport,
     /// When the holder signed, in Unix seconds.
     pub created: i64,
+    /// The fields the holder disclosed, each proven in the certified Profile.
+    pub disclosed: Vec<DisclosedField>,
 }
 
 /// The passport `certificate` certifies its keys to sign. A stated key usage
@@ -543,13 +562,14 @@ impl Presented {
     /// Completes it for the pending request `expected` once its `passport`
     /// is accepted: the holder's proof the `verdict` requires, with that
     /// passport's key, then that the statement is the passport's own for
-    /// exactly that request.
+    /// exactly that request, returning the disclosed fields proven at its
+    /// certified root.
     pub fn complete(
         &self,
         verdict: &impl Verdict,
         passport: &Passport,
         expected: &Expected<'_>,
-    ) -> Result<(), PresentationError> {
+    ) -> Result<Vec<DisclosedField>, PresentationError> {
         verdict.holder(&self.envelope, &self.statement.certificate)?;
         self.statement.admit(passport, expected)
     }
@@ -582,10 +602,11 @@ pub fn verify_presentation(
         expected.recipient,
         at,
     )?;
-    presented.complete(verdict, &accepted.passport, expected)?;
+    let disclosed = presented.complete(verdict, &accepted.passport, expected)?;
     Ok(VerifiedPresentation {
         accepted,
         created: presented.statement.created,
+        disclosed,
     })
 }
 

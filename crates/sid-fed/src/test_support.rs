@@ -239,6 +239,92 @@ fn stated(source_org: Option<Uuid>, binding: Uuid, recipient: Uuid) -> Passport 
     }
 }
 
+/// A Personal passport of `binding` for `recipient` certifying the Profile
+/// root `root`.
+pub fn personal_at(binding: Uuid, recipient: Uuid, root: [u8; 32]) -> Issued {
+    let mut passport = stated(None, binding, recipient);
+    passport.merkle_root = root;
+    issued(passport, INTERMEDIATE_NAME, INTERMEDIATE, Vec::new())
+}
+
+/// A Profile tree over `leaves` (a power of two of them), built here as an
+/// oracle for the verifier: RFC 6962 §2.1 leaf and inner-node hashing.
+pub struct Tree {
+    levels: Vec<Vec<[u8; 32]>>,
+}
+
+impl Tree {
+    pub fn new(leaves: &[[u8; 32]]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut level: Vec<[u8; 32]> = leaves
+            .iter()
+            .map(|leaf| {
+                Sha256::new()
+                    .chain_update([0])
+                    .chain_update(leaf)
+                    .finalize()
+                    .into()
+            })
+            .collect();
+        let mut levels = vec![level.clone()];
+        while level.len() > 1 {
+            level = level
+                .chunks(2)
+                .map(|pair| {
+                    Sha256::new()
+                        .chain_update([1])
+                        .chain_update(pair[0])
+                        .chain_update(pair[1])
+                        .finalize()
+                        .into()
+                })
+                .collect();
+            levels.push(level.clone());
+        }
+        Self { levels }
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        self.levels.last().expect("a tree has a root")[0]
+    }
+
+    /// The sibling hashes from the leaf at `index` up to the root.
+    pub fn proof(&self, index: usize) -> Vec<[u8; 32]> {
+        let mut index = index;
+        let mut siblings = Vec::new();
+        for level in &self.levels[..self.levels.len() - 1] {
+            siblings.push(level[index ^ 1]);
+            index >>= 1;
+        }
+        siblings
+    }
+}
+
+/// The disclosure of the field `name` of `schema_version` holding `value`
+/// under `salt`, committed by `leaf` at `index` of `tree`: the member a
+/// presentation's `disclosed_fields` carries for it.
+pub fn disclosed(
+    tree: &Tree,
+    schema_version: &str,
+    value: &str,
+    salt: &[u8; 32],
+    index: usize,
+    leaf: &[u8; 32],
+) -> serde_json::Value {
+    json!({
+        "schema_version": schema_version,
+        "value": value,
+        "salt": format!("0x{}", hex::encode(salt)),
+        "leaf_index": index,
+        "hash": format!("0x{}", hex::encode(leaf)),
+        "merkle_proof": tree
+            .proof(index)
+            .iter()
+            .map(|sibling| format!("0x{}", hex::encode(sibling)))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// A Personal passport of `binding` for `recipient`: issued by the platform
 /// intermediate itself.
 pub fn personal(binding: Uuid, recipient: Uuid) -> Issued {
@@ -265,6 +351,17 @@ impl Issued {
     /// The holder's presentation of this passport for one pending request:
     /// its `challenge` and the verifier's `domain`.
     pub fn presentation(&self, challenge: &str, domain: &str) -> Vec<u8> {
+        self.presentation_disclosing(challenge, domain, json!({}))
+    }
+
+    /// The same presentation disclosing `disclosed_fields`, the root it
+    /// states being the passport's.
+    pub fn presentation_disclosing(
+        &self,
+        challenge: &str,
+        domain: &str,
+        disclosed_fields: serde_json::Value,
+    ) -> Vec<u8> {
         let holder = format!("did:sid:{}", self.passport.binding_id);
         let x5c: Vec<String> = std::iter::once(&self.certificate)
             .chain(&self.chain)
@@ -281,9 +378,9 @@ impl Issued {
             "holder": holder,
             "credential": {
                 "subject": holder,
-                "disclosed_fields": {},
+                "disclosed_fields": disclosed_fields,
                 "attestations": {},
-                "merkle_root": format!("0x{}", hex::encode(MERKLE_ROOT)),
+                "merkle_root": format!("0x{}", hex::encode(self.passport.merkle_root)),
                 "proof": { "type": "X509CertificateChain", "x5c": x5c }
             }
         })

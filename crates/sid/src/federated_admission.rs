@@ -210,6 +210,9 @@ pub struct Admitted {
     /// The login-policy epoch read before the settings this admission was
     /// decided on; none while no settings were ever written.
     pub fence: Option<ActorFence>,
+    /// The fields the holder disclosed in the accepted presentation, each
+    /// proven in the Profile its passport certifies; none for identity alone.
+    pub disclosed: Vec<sid_fed::disclosure::DisclosedField>,
 }
 
 /// Admit the outside identity the issuer of `connection` signed in as
@@ -264,7 +267,10 @@ pub async fn admit(
     // own. What must be known of withdrawals is the installation's stored
     // policy, read with the settings for this completion: an issuer that
     // cannot be reached never makes it more permissive.
-    let accepted = identities
+    let sid_fed::recipient::AcceptedPresentation {
+        accepted,
+        disclosed,
+    } = identities
         .accept_presentation(presentation, &expected, &settings.status_policy, at)
         .await
         .map_err(|e| {
@@ -311,7 +317,11 @@ pub async fn admit(
             RecordError::SubjectHeld => Refused::SubjectHeld,
             RecordError::Released | RecordError::Storage(_) => unavailable(e),
         })?;
-    Ok(Admitted { record, fence })
+    Ok(Admitted {
+        record,
+        fence,
+        disclosed,
+    })
 }
 
 #[cfg(test)]

@@ -59,6 +59,7 @@ use crate::admission::{ADMISSION_TYP, Admission, VerifiedAdmission, verify_site_
 use crate::admitted_paths::{self, AnchorView};
 use crate::allocation::ContextAllocation;
 use crate::binding_passport::{Passport, PassportProfile};
+use crate::disclosure::DisclosedField;
 use crate::passport_path::{
     AcceptedParticipant, Classical, PathError, PathPolicy, Trust, ValidatedPath,
     accept_organization_ca, accept_participant, accept_passport,
@@ -102,6 +103,15 @@ pub struct Accepted {
     /// when the path ended at the installation's own authority and nothing
     /// above it was relied on.
     pub authorities: Option<StatusEvidence>,
+}
+
+/// An accepted presentation: its passport, as [`Accepted`], and the fields
+/// the holder disclosed in it, each proven in the Profile the passport
+/// certifies. A presentation of identity alone discloses none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedPresentation {
+    pub accepted: Accepted,
+    pub disclosed: Vec<DisclosedField>,
 }
 
 /// How a composition checks the signatures of what is presented: of a
@@ -376,14 +386,15 @@ fn authorities_standing(
 pub trait PresentedIdentities: Send + Sync {
     /// The passport of the presentation `jws`, accepted as its holder's
     /// answer to `expected` under the installation's `policy`, with what
-    /// was known of withdrawals; see [`Recipient::accept_presentation`].
+    /// was known of withdrawals and the fields it proves; see
+    /// [`Recipient::accept_presentation`].
     async fn accept_presentation(
         &self,
         jws: &[u8],
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<Accepted, RecipientError>;
+    ) -> Result<AcceptedPresentation, RecipientError>;
 
     /// The enrolled site of the participant `certificate`, accepted under
     /// the installation's `policy`; see [`Recipient::accept_participant`].
@@ -1046,16 +1057,18 @@ impl<V: Verdict> Recipient<V> {
     /// Accepts the Binding presentation `jws` as its holder's answer to the
     /// pending request `expected` at `at`: the passport it carries is
     /// accepted as [`Self::accept_passport`] accepts one; the holder's proof
-    /// is verified with that passport's key every time; and the statement is
+    /// is verified with that passport's key every time; the statement is
     /// the passport's own for exactly the pending challenge and verifier
-    /// context. The caller consumes the challenge.
+    /// context; and every field it discloses is proven at the passport's
+    /// certified root. A passport kept from an earlier acceptance saves the
+    /// path work only. The caller consumes the challenge.
     pub async fn accept_presentation(
         &self,
         jws: &[u8],
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<Accepted, RecipientError> {
+    ) -> Result<AcceptedPresentation, RecipientError> {
         let presented = Presented::read(jws).map_err(RecipientError::Presentation)?;
         let accepted = self
             .accept_passport(
@@ -1066,10 +1079,13 @@ impl<V: Verdict> Recipient<V> {
                 at,
             )
             .await?;
-        presented
+        let disclosed = presented
             .complete(&self.verdict, &accepted.passport, expected)
             .map_err(RecipientError::Presentation)?;
-        Ok(accepted)
+        Ok(AcceptedPresentation {
+            accepted,
+            disclosed,
+        })
     }
 
     /// The identifier allocation the platform intermediates this
@@ -1255,7 +1271,7 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<Accepted, RecipientError> {
+    ) -> Result<AcceptedPresentation, RecipientError> {
         Recipient::accept_presentation(self, jws, expected, policy, at).await
     }
 

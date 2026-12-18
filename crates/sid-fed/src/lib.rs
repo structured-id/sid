@@ -32,6 +32,7 @@ mod admitted_paths;
 pub mod allocation;
 pub mod binding_passport;
 pub mod cross_instance_linking;
+pub mod disclosure;
 pub mod organization_scope;
 pub mod participant;
 pub mod passport_path;

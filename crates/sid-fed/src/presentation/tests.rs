@@ -48,11 +48,17 @@ fn passport() -> Vec<u8> {
 
 /// The same passport with the key usage `usage`, or with none stated.
 fn passport_with(usage: Option<x509_cert::ext::Extension>) -> Vec<u8> {
+    passport_certifying([7; 32], usage)
+}
+
+/// The passport certifying the Profile root `root`, with the key usage
+/// `usage`, or with none stated.
+fn passport_certifying(root: [u8; 32], usage: Option<x509_cert::ext::Extension>) -> Vec<u8> {
     let stated = Passport {
         binding_id: binding(),
         source_org: None,
         recipient_org: recipient(),
-        merkle_root: [7; 32],
+        merkle_root: root,
         instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     };
@@ -373,7 +379,9 @@ fn only_a_version_1_authentication_statement_is_read() {
         refused(&|v| v["credential"]["disclosed_fields"] = json!({
             "f1_email": { "value": "alice@sid.example.com" }
         })),
-        PresentationError::UnsupportedDisclosure
+        PresentationError::Disclosure(crate::disclosure::DisclosureError::Malformed(
+            "f1_email".into()
+        ))
     );
     assert_eq!(
         refused(&|v| v["credential"]["attestations"] = json!({ "f3": { "verified": true } })),
@@ -389,4 +397,77 @@ fn only_a_version_1_authentication_statement_is_read() {
         verify(&presented(duplicated.as_bytes()), &expected()),
         Err(PresentationError::Statement(_))
     ));
+}
+
+/// A populated Profile tree built from its written layout by an independent
+/// script: `given_name` "Dmitry" at leaf 0 and `phone_number`
+/// "+380501234567" at leaf 1 of schema `v1`, the rest padding.
+fn populated() -> (crate::test_support::Tree, [[u8; 32]; 16]) {
+    let hex32 = |text: &str| <[u8; 32]>::try_from(hex::decode(text).unwrap()).unwrap();
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[0] = hex32("4d5801528f5765b349574befa9b637783d6418e37df3e124e6260fbc2470b7c9");
+    leaves[1] = hex32("2f5dc03335f0dc17aa15fff4803b0f5551299f14b3954b5371ef68abb9011db0");
+    for (index, leaf) in leaves.iter_mut().enumerate().skip(2) {
+        *leaf = [u8::try_from(index).unwrap() * 0x11; 32];
+    }
+    let tree = crate::test_support::Tree::new(&leaves);
+    assert_eq!(
+        tree.root(),
+        hex32("bdf9199c5034afe269cb5f88891ebce24f409a623f572c8fa47fa2c5bad9de7e"),
+        "the oracle tree reproduces the independently built root"
+    );
+    (tree, leaves)
+}
+
+/// The holder's presentation of the passport certifying `root`, disclosing
+/// `disclosed_fields`.
+fn disclosing(root: [u8; 32], disclosed_fields: Value) -> Vec<u8> {
+    presented(&statement(|v| {
+        v["credential"]["merkle_root"] = json!(format!("0x{}", hex::encode(root)));
+        v["credential"]["proof"]["x5c"] =
+            json!([STANDARD.encode(passport_certifying(root, Some(signs())))]);
+        v["credential"]["disclosed_fields"] = disclosed_fields;
+    }))
+}
+
+// A field the holder discloses with its opening and its path to the root the
+// passport certifies is accepted with its exact value and the schema it was
+// committed under. Bug prevented: a recipient that cannot receive any
+// disclosed field, so identity is all a presentation can ever carry.
+#[test]
+fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
+    let (tree, leaves) = populated();
+    let given_name =
+        crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    let verified = verify(&jws, &expected()).unwrap();
+    assert_eq!(verified.disclosed.len(), 1);
+    assert_eq!(verified.disclosed[0].name, "given_name");
+    assert_eq!(verified.disclosed[0].value, "Dmitry");
+}
+
+// The holder's signature is valid, but the field's proof is to a root other
+// than the one the passport certifies: refused, not accepted as identity
+// alone. Bug prevented: a field proven against the holder's own choice of
+// root, or a presentation stripped of its failing field and accepted.
+#[test]
+fn a_signed_field_proven_at_another_root_is_refused() {
+    let (tree, leaves) = populated();
+    let mut other = leaves;
+    other[9] = [0x5a; 32];
+    let given_name = crate::test_support::disclosed(
+        &crate::test_support::Tree::new(&other),
+        "v1",
+        "Dmitry",
+        &[0xa0; 32],
+        0,
+        &leaves[0],
+    );
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    assert_eq!(
+        verify(&jws, &expected()).unwrap_err(),
+        PresentationError::Disclosure(crate::disclosure::DisclosureError::Inclusion(
+            "given_name".into()
+        ))
+    );
 }
