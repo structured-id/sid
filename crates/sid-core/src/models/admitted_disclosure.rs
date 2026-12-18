@@ -155,9 +155,11 @@ impl AdmittedDisclosure {
     /// - An older revision's answer changes nothing: it never rolls back a
     ///   newer decision.
     /// - The same revision must be at the same root with the same value for
-    ///   every field both state. A whole transfer of it replaces the kept
-    ///   values (a lost whole answer completed later); a part adds what it
-    ///   proves and erases nothing.
+    ///   every field both state. A kept whole set is never changed within
+    ///   its revision: a part inside it or the same whole set again changes
+    ///   nothing, anything else contradicts it. A whole set completing kept
+    ///   parts (a lost whole answer) replaces them when it holds every value
+    ///   they proved; a part adds what it proves and erases nothing.
     /// - A newer revision replaces what is kept: wholly when it transfers
     ///   the whole snapshot, else with only what it proves, never taking a
     ///   value from the older revision and stating nothing about the rest.
@@ -199,16 +201,31 @@ impl AdmittedDisclosure {
                 return Err(MergeError::Contradicts);
             }
         }
-        if presented.complete {
-            let whole = Self {
-                complete: true,
-                ..fresh(presented)
-            };
-            return Ok(if &whole == kept {
-                Merged::Kept
+        // A whole set is the revision's whole decision: once one is kept, a
+        // part of that revision proves nothing new and another whole set
+        // must be the same one.
+        if kept.complete {
+            let within = presented
+                .values
+                .iter()
+                .all(|value| kept.values.contains(value));
+            return if within && (!presented.complete || presented.values == kept.values) {
+                Ok(Merged::Kept)
             } else {
-                Merged::Replaced(whole)
-            });
+                Err(MergeError::Contradicts)
+            };
+        }
+        // The whole set completing kept parts (a lost whole answer) holds
+        // every value the parts proved.
+        if presented.complete {
+            if !kept
+                .values
+                .iter()
+                .all(|held| presented.values.contains(held))
+            {
+                return Err(MergeError::Contradicts);
+            }
+            return Ok(Merged::Replaced(fresh(presented)));
         }
         let mut values = kept.values.clone();
         for value in presented.values {
@@ -216,10 +233,12 @@ impl AdmittedDisclosure {
                 values.push(value);
             }
         }
-        values.sort_by(|a, b| a.name.cmp(&b.name));
-        if values == kept.values {
+        if values.len() == kept.values.len() {
             return Ok(Merged::Kept);
         }
+        values.sort_by(|a, b| a.name.cmp(&b.name));
+        // Parts joined are one snapshot, within its bound.
+        check_values(&values)?;
         Ok(Merged::Replaced(Self {
             values,
             ..kept.clone()
