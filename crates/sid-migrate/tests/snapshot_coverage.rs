@@ -122,6 +122,11 @@ const OWN_COLUMNS: &[(&str, &str, &str)] = &[
         "when this store recorded the enrollment; never read",
     ),
     (
+        "admitted_disclosures",
+        "updated_at",
+        "when this store recorded the disclosure; never read",
+    ),
+    (
         "web_settings",
         "updated_at",
         "when this store recorded the settings; never read",
@@ -1284,6 +1289,54 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                 &sid_core::models::SiteEnrollment {
                     certificate: vec![0x30; 700],
                     chain: vec![vec![0x31; 650], vec![0x32; 500]],
+                },
+                None,
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
+    // A local Federated reference record with what its identity disclosed.
+    let mut reference = Profile::new(None::<&str>);
+    reference.profile_type = ProfileType::Federated;
+    let principal = Principal::new_federated_subject(
+        reference.id,
+        "https://issuer.sid.example.com/i/r",
+        &Uuid::now_v7().to_string(),
+    );
+    source
+        .register_profile(
+            &NewRegistration {
+                profile: reference.clone(),
+                principal,
+                email: None,
+                phone: None,
+                credential: None,
+                source: None,
+                target: RegistrationTarget::NewProfile,
+                history: None,
+                enrollment: None,
+                source_recording: SourceRecording::AsGiven,
+                webauthn_user_handle: None,
+            },
+            ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        source
+            .set_admitted_disclosure(
+                &sid_core::models::admitted_disclosure::AdmittedDisclosure {
+                    local_reference: reference.id,
+                    revision: 3,
+                    complete: false,
+                    root: [0x7a; 32],
+                    assurance: 2,
+                    values: vec![sid_core::models::admitted_disclosure::AdmittedValue {
+                        schema_version: "v1".into(),
+                        name: "given_name".into(),
+                        value: "Дмитрий".into(),
+                    }],
                 },
                 None,
                 ctx(),

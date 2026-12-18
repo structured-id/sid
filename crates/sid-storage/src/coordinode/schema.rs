@@ -161,6 +161,11 @@ const UNIQUE: &[(&str, &str, &str)] = &[
     ("sid_maintenance", "SidMaintenance", "id"),
     ("sid_login_settings", "SidLoginSettings", "scope"),
     ("sid_site_enrollment", "SidSiteEnrollment", "scope"),
+    (
+        "sid_admitted_disclosure",
+        "SidAdmittedDisclosure",
+        "profile_id",
+    ),
     ("sid_platform_ca_set", "SidPlatformCaSet", "id"),
     (
         "sid_platform_ca_generation",

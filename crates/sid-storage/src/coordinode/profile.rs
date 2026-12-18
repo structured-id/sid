@@ -48,6 +48,8 @@ const OWNED: &[&str] = &[
     "SidIssuedSubject",
     // Sites' reports of the profile's sessions, kept past a session's end.
     "SidReportedSession",
+    // What an admitted outside identity disclosed, kept with its reference.
+    "SidAdmittedDisclosure",
 ];
 
 /// Reserve `subject` as the one this issuer issues for `profile`; a subject

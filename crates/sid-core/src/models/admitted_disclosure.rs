@@ -10,8 +10,7 @@
 //! nothing else: no contact, login or recovery is made of them. A later
 //! entry showing only part of what was approved never erases the rest, a
 //! late answer never undoes a newer decision, and only a whole snapshot the
-//! holder approved replaces what is kept
-//! (`arch/identity/identity-model.md` §recipient-federated-account).
+//! holder approved replaces what is kept.
 
 use serde::{Deserialize, Serialize};
 
@@ -49,8 +48,11 @@ impl std::fmt::Debug for AdmittedValue {
 /// its reference account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmittedDisclosure {
-    /// The reference account (a Federated Profile) the identity signs in as.
-    pub profile_id: ProfileId,
+    /// This installation's own Federated reference record the identity signs
+    /// in as: one per issuer and received subject. A local id, never sent to
+    /// a federation partner; neither the holder's source Profile id at its
+    /// issuer nor the subject it received.
+    pub local_reference: ProfileId,
     /// The revision of the holder's approved snapshot the values belong to.
     pub revision: u64,
     /// Whether the whole snapshot of that revision has been received: then
@@ -147,8 +149,8 @@ impl AdmittedDisclosure {
         (rest.is_empty() && check_values(&values).is_ok()).then_some(values)
     }
 
-    /// What `presented`, admitted for `profile_id`, does to `kept`
-    /// (`arch/identity/identity-model.md` §recipient-federated-account):
+    /// What `presented`, admitted for the local Federated reference
+    /// `local_reference`, does to `kept`:
     ///
     /// - An older revision's answer changes nothing: it never rolls back a
     ///   newer decision.
@@ -160,7 +162,7 @@ impl AdmittedDisclosure {
     ///   the whole snapshot, else with only what it proves, never taking a
     ///   value from the older revision and stating nothing about the rest.
     pub fn merge(
-        profile_id: ProfileId,
+        local_reference: ProfileId,
         kept: Option<&Self>,
         presented: Presented,
     ) -> Result<Merged, MergeError> {
@@ -169,7 +171,7 @@ impl AdmittedDisclosure {
             return Err(MergeError::Bounds("a revision from 1"));
         }
         let fresh = |presented: Presented| Self {
-            profile_id,
+            local_reference,
             revision: presented.revision,
             complete: presented.complete,
             root: presented.root,

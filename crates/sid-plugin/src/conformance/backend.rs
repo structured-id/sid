@@ -13,6 +13,7 @@ use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
 pub mod admin_claim;
+pub mod admitted_disclosure;
 mod all;
 pub mod application;
 pub mod assignment_set;

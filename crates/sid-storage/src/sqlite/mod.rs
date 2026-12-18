@@ -14,6 +14,7 @@ mod migrations;
 mod schema;
 
 // Domain implementation modules
+mod admitted_disclosure;
 mod application;
 mod assignment_set;
 mod attestation;
@@ -2180,6 +2181,23 @@ impl StorageBackend for SqliteBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.set_site_enrollment_impl(enrollment, expected, ctx)
+            .await
+    }
+
+    async fn admitted_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        self.admitted_disclosure_impl(profile).await
+    }
+
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_admitted_disclosure_impl(disclosure, expected, ctx)
             .await
     }
 

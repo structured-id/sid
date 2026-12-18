@@ -1466,6 +1466,22 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::set_site_enrollment(self, enrollment, expected, ctx).await
     }
 
+    async fn admitted_disclosure(
+        &self,
+        profile: ProfileId,
+    ) -> Result<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        CoordinodeBackend::admitted_disclosure(self, profile).await
+    }
+
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::set_admitted_disclosure(self, disclosure, expected, ctx).await
+    }
+
     async fn export_login_policy_epoch(&self) -> Result<Option<i64>> {
         CoordinodeBackend::login_policy_epoch(self).await
     }

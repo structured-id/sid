@@ -2691,6 +2691,20 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn admitted_disclosure(
+        &self,
+        _: ProfileId,
+    ) -> Result<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        unimplemented!()
+    }
+    async fn set_admitted_disclosure(
+        &self,
+        _: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        _: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
     async fn set_login_settings(
         &self,
         _: &sid_core::models::LoginSettings,

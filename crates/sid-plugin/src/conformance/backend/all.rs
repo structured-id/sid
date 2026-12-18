@@ -281,6 +281,11 @@ macro_rules! __storage_conformance {
                 test_site_enrollment_replaces_only_what_was_read
                 test_site_enrollment_is_bounded_and_apart
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],admitted_disclosure:
+                test_admitted_disclosure_keeps_the_holders_decisions
+                test_admitted_disclosure_replaces_only_what_was_read
+                test_admitted_disclosure_belongs_to_a_federated_reference
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],export_job:
                 test_export_job_roundtrip
                 test_only_a_ready_export_holds_an_archive

@@ -2138,6 +2138,21 @@ CREATE TABLE IF NOT EXISTS web_settings (
 
 -- The certificate the platform issued for this installation's site, and the
 -- certificates above it: each behind its four-byte length, in order.
+-- What the installation keeps of the disclosure an admitted outside
+-- identity presented, under its reference account: the values, each as
+-- schema version, name and value behind their four-byte lengths, of one
+-- revision of the holder's approved snapshot, proven at `root`.
+CREATE TABLE IF NOT EXISTS admitted_disclosures (
+    profile_id  BLOB PRIMARY KEY CHECK (length(profile_id) = 16)
+                REFERENCES profiles(id) ON DELETE CASCADE,
+    revision    INTEGER NOT NULL CHECK (revision > 0),
+    complete    INTEGER NOT NULL CHECK (complete IN (0, 1)),
+    root        BLOB NOT NULL CHECK (length(root) = 32),
+    assurance   INTEGER NOT NULL CHECK (assurance BETWEEN 0 AND 255),
+    "values"    BLOB NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS site_enrollment (
     scope       TEXT PRIMARY KEY CHECK (scope = 'installation'),
     certificate BLOB NOT NULL CHECK (length(certificate) > 0),

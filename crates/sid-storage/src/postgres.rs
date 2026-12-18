@@ -5537,6 +5537,23 @@ impl StorageBackend for PostgresBackend {
             .await
     }
 
+    async fn admitted_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        self.admitted_disclosure_impl(profile).await
+    }
+
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_admitted_disclosure_impl(disclosure, expected, ctx)
+            .await
+    }
+
     async fn export_login_policy_epoch(&self) -> SidResult<Option<i64>> {
         Self::login_policy_epoch(&self.pool).await
     }
@@ -11407,6 +11424,7 @@ mod entry_connection;
 mod instance_secret;
 mod job_lock;
 pub use job_lock::{JobLeaseTable, try_job_lease};
+mod admitted_disclosure;
 mod login_policy;
 mod machine_credential;
 mod maintenance;

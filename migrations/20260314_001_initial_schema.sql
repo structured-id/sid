@@ -1145,6 +1145,25 @@ CREATE TABLE registration_sources (
     CONSTRAINT registration_sources_referrer_id_fkey FOREIGN KEY (referrer_id) REFERENCES profiles(id)
 );
 
+-- What the installation keeps of the disclosure an admitted outside
+-- identity presented, under its reference account: the values, each as
+-- schema version, name and value behind their four-byte lengths, of one
+-- revision of the holder's approved snapshot, proven at `root`.
+CREATE TABLE admitted_disclosures (
+    profile_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    complete boolean NOT NULL,
+    root bytea NOT NULL,
+    assurance smallint NOT NULL,
+    "values" bytea NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT admitted_disclosures_revision_check CHECK ((revision > 0)),
+    CONSTRAINT admitted_disclosures_root_check CHECK ((octet_length(root) = 32)),
+    CONSTRAINT admitted_disclosures_assurance_check CHECK ((assurance >= 0 AND assurance <= 255)),
+    CONSTRAINT admitted_disclosures_pkey PRIMARY KEY (profile_id),
+    CONSTRAINT admitted_disclosures_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 CREATE TABLE service_bindings (
     binding_id uuid NOT NULL,
     profile_id uuid NOT NULL,

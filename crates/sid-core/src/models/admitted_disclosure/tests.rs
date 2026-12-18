@@ -35,14 +35,18 @@ fn kept(merged: Merged) -> AdmittedDisclosure {
 // revisions mixed in one snapshot.
 #[test]
 fn a_kept_snapshot_follows_the_holders_decisions_only() {
-    let profile = ProfileId::generate();
+    let local_reference = ProfileId::generate();
     let name = value("given_name", "Dmitry");
     let phone = value("phone_number", "+380501234567");
 
     // A first part of revision 1.
     let first = kept(
-        AdmittedDisclosure::merge(profile, None, presented(1, false, 7, vec![phone.clone()]))
-            .unwrap(),
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, false, 7, vec![phone.clone()]),
+        )
+        .unwrap(),
     );
     assert_eq!(first.values, [phone.clone()]);
     assert!(!first.complete);
@@ -50,7 +54,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
     // The name of the same revision joins it; nothing is erased.
     let both = kept(
         AdmittedDisclosure::merge(
-            profile,
+            local_reference,
             Some(&first),
             presented(1, false, 7, vec![name.clone()]),
         )
@@ -60,7 +64,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
     // Showing the phone alone again changes nothing.
     assert_eq!(
         AdmittedDisclosure::merge(
-            profile,
+            local_reference,
             Some(&both),
             presented(1, false, 7, vec![phone.clone()])
         ),
@@ -69,7 +73,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
     // The whole revision, received after its part: complete now.
     let whole = kept(
         AdmittedDisclosure::merge(
-            profile,
+            local_reference,
             Some(&both),
             presented(1, true, 7, vec![name.clone(), phone.clone()]),
         )
@@ -84,7 +88,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
         presented(1, false, 7, vec![value("phone_number", "+380507654321")]),
     ] {
         assert_eq!(
-            AdmittedDisclosure::merge(profile, Some(&whole), contradiction),
+            AdmittedDisclosure::merge(local_reference, Some(&whole), contradiction),
             Err(MergeError::Contradicts)
         );
     }
@@ -94,7 +98,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
     let vasily = value("given_name", "Vasily");
     let newer = kept(
         AdmittedDisclosure::merge(
-            profile,
+            local_reference,
             Some(&whole),
             presented(2, false, 9, vec![vasily.clone()]),
         )
@@ -106,7 +110,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
     // A late answer of revision 1 undoes nothing.
     assert_eq!(
         AdmittedDisclosure::merge(
-            profile,
+            local_reference,
             Some(&newer),
             presented(1, true, 7, vec![name, phone.clone()])
         ),
@@ -116,7 +120,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
     // Revision 3, a whole transfer at the same root removing the phone.
     let removed = kept(
         AdmittedDisclosure::merge(
-            profile,
+            local_reference,
             Some(&newer),
             presented(3, true, 9, vec![vasily.clone()]),
         )
@@ -127,19 +131,23 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
 
     // A confirmed whole replacement with nothing shared.
     let empty = kept(
-        AdmittedDisclosure::merge(profile, Some(&removed), presented(4, true, 9, Vec::new()))
-            .unwrap(),
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&removed),
+            presented(4, true, 9, Vec::new()),
+        )
+        .unwrap(),
     );
     assert!(empty.values.is_empty() && empty.complete);
 
     // Revision 0, and fields out of name order, are no snapshot.
     assert!(matches!(
-        AdmittedDisclosure::merge(profile, None, presented(0, true, 7, Vec::new())),
+        AdmittedDisclosure::merge(local_reference, None, presented(0, true, 7, Vec::new())),
         Err(MergeError::Bounds(_))
     ));
     let unordered = vec![value("phone_number", "1"), value("given_name", "2")];
     assert!(matches!(
-        AdmittedDisclosure::merge(profile, None, presented(1, true, 7, unordered)),
+        AdmittedDisclosure::merge(local_reference, None, presented(1, true, 7, unordered)),
         Err(MergeError::Bounds(_))
     ));
 }
@@ -150,7 +158,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
 #[test]
 fn the_values_bytes_read_back_exactly() {
     let snapshot = AdmittedDisclosure {
-        profile_id: ProfileId::generate(),
+        local_reference: ProfileId::generate(),
         revision: 1,
         complete: true,
         root: [7; 32],

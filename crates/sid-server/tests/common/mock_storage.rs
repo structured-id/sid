@@ -62,6 +62,8 @@ pub struct MockStorageInner {
     maintenance: Option<MaintenanceState>,
     web_settings: Option<sid_core::models::WebSettings>,
     site_enrollment: Option<sid_core::models::SiteEnrollment>,
+    admitted_disclosures:
+        HashMap<ProfileId, sid_core::models::admitted_disclosure::AdmittedDisclosure>,
     machine_users: HashMap<MachineUserId, sid_core::models::MachineUser>,
     machine_credentials: Vec<sid_core::models::MachineUserCredential>,
     provisioning_connectors: HashMap<ProvisioningConnectorId, ProvisioningConnector>,
@@ -7219,6 +7221,47 @@ impl StorageBackend for MockStorage {
             return Ok(false);
         }
         inner.site_enrollment = Some(enrollment.clone());
+        inner.owe(&ctx)?;
+        Ok(true)
+    }
+    async fn admitted_disclosure(
+        &self,
+        local_reference: ProfileId,
+    ) -> SidResult<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .admitted_disclosures
+            .get(&local_reference)
+            .cloned())
+    }
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        disclosure
+            .check()
+            .map_err(|e| sid_core::Error::Validation(e.to_string()))?;
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .profiles
+            .get(&disclosure.local_reference)
+            .map(|p| p.profile_type)
+            != Some(sid_core::models::ProfileType::Federated)
+        {
+            return Err(sid_core::Error::Validation(
+                "an admitted disclosure belongs to a Federated reference".into(),
+            ));
+        }
+        if inner.admitted_disclosures.get(&disclosure.local_reference) != expected {
+            return Ok(false);
+        }
+        inner
+            .admitted_disclosures
+            .insert(disclosure.local_reference, disclosure.clone());
         inner.owe(&ctx)?;
         Ok(true)
     }

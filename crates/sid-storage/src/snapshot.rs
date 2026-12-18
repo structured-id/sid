@@ -391,6 +391,10 @@ pub struct Snapshot {
     #[serde(default)]
     pub site_enrollment: Option<sid_core::models::SiteEnrollment>,
 
+    /// What admitted outside identities disclosed, each under its local
+    /// Federated reference record.
+    pub admitted_disclosures: Vec<sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+
     /// The login policy epoch: a decision taken under an earlier policy
     /// never commits after the move.
     pub login_policy_epoch: Option<i64>,
@@ -593,6 +597,7 @@ impl Snapshot {
             login_settings: None,
             web_settings: None,
             site_enrollment: None,
+            admitted_disclosures: Vec::new(),
             login_policy_epoch: None,
             platform_cas: Default::default(),
             ip_allowlist: Vec::new(),
@@ -700,6 +705,7 @@ impl Snapshot {
             u64::from(self.login_settings.is_some()),
             u64::from(self.web_settings.is_some()),
             u64::from(self.site_enrollment.is_some()),
+            self.admitted_disclosures.len() as u64,
             u64::from(self.login_policy_epoch.is_some()),
             self.platform_cas.len() as u64,
             self.ip_allowlist.len() as u64,
