@@ -1422,6 +1422,7 @@ async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
                 deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
                 continuation: "https://sid.example.com/oauth2/authorize?request=1",
                 own_profile: true,
+                disclosure: None,
             }),
         )
         .await

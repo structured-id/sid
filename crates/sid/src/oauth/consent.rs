@@ -228,7 +228,7 @@ fn held_context(held: Option<&ConsentRecord>) -> Vec<u8> {
     context
 }
 
-use sid_core::models::consent::{allowed_sharing, disclosed_for};
+use sid_core::models::consent::allowed_sharing;
 
 /// The grants of `held`, the holder's consent, that a review counts as the
 /// disclosure held now: none when it is not active.

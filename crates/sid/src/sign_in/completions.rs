@@ -45,12 +45,44 @@ pub struct AdmittedCompletion<'a> {
     /// factor: an outside identity's admission is decided by settings its
     /// later completion would not hold to, so it keeps the step-up refusal.
     pub own_profile: bool,
+    /// What the admitted outside identity's presentation disclosed: kept
+    /// with its local reference once the session committed, and again on
+    /// every repeat of the operation that delivers that session, so a
+    /// response lost after the commit still keeps it. None for identity
+    /// alone and for the organization's own Profile.
+    pub disclosure: Option<&'a sid_core::models::admitted_disclosure::Presented>,
 }
 
 impl AdmittedCompletion<'_> {
     fn key(&self) -> Result<OperationKey, SignInError> {
         OperationKey::parse(self.operation)
             .map_err(|e| internal("the admitted sign-in's operation reference", e))
+    }
+
+    /// Keep what the operation's presentation disclosed with `profile`, the
+    /// local reference whose session `signed_in` delivers: only for a whole
+    /// session, never a pending one. The merge keeps nothing new for a
+    /// disclosure already kept, so every delivery of the same operation
+    /// may keep it.
+    async fn keep_disclosure(
+        &self,
+        storage: &dyn sid_plugin::storage::StorageBackend,
+        profile: ProfileId,
+        signed_in: FirstFactorSignedIn,
+    ) -> Result<FirstFactorSignedIn, SignInError> {
+        let Some(presented) = self.disclosure else {
+            return Ok(signed_in);
+        };
+        if !signed_in.second_factors.is_empty() {
+            return Ok(signed_in);
+        }
+        crate::federated_admission::keep_disclosure(storage, profile, presented)
+            .await
+            .map_err(|e| SignInError::Unavailable {
+                what: "the admitted disclosure",
+                cause: e.to_string(),
+            })?;
+        Ok(signed_in)
     }
 }
 
@@ -277,8 +309,11 @@ impl SignIn {
                 )) if session.awaits_second_factor() => {}
                 Err(refused) => return Err(refused),
             }
-            return self
+            let signed_in = self
                 .deliver_admitted(login_policy, delivery, &session, client_id, assignment)
+                .await?;
+            return completion
+                .keep_disclosure(self.storage.as_ref(), profile.id, signed_in)
                 .await;
         }
         let proved_by = Some(SignInProof::Assignment(assignment));
@@ -373,13 +408,23 @@ impl SignIn {
                     .redeliver_admitted(login_policy, &completion, client_id, assignment)
                     .await
                 {
-                    Ok(Some(signed_in)) => Ok(signed_in),
+                    Ok(Some(signed_in)) => {
+                        completion
+                            .keep_disclosure(self.storage.as_ref(), profile.id, signed_in)
+                            .await
+                    }
                     Ok(None) | Err(_) => Err(fenced(refused)),
                 };
             }
             Ok(signed_in) => signed_in,
         };
-        Ok(FirstFactorSignedIn::signed_in(signed_in))
+        completion
+            .keep_disclosure(
+                self.storage.as_ref(),
+                profile.id,
+                FirstFactorSignedIn::signed_in(signed_in),
+            )
+            .await
     }
 
     /// The pending sign-in of an admitted return that owes `owed`, when one

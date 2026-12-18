@@ -366,6 +366,7 @@ fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
         deadline: Timestamp::now() + jiff::SignedDuration::from_secs(60),
         continuation: CONTINUATION,
         own_profile: true,
+        disclosure: None,
     }
 }
 
@@ -869,6 +870,7 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
                 deadline: Timestamp::now() - jiff::SignedDuration::from_secs(1),
                 continuation: CONTINUATION,
                 own_profile: true,
+                disclosure: None,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),
