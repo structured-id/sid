@@ -393,20 +393,57 @@ fn new_integration(
         created_at: now,
         updated_at: now,
     };
-    let client = OAuth2Client {
+    let client = ui_web_client(
+        issuer,
+        &app,
+        settings,
+        UiClientTerms {
+            resource: resource.id,
+            scopes: CLIENT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+            show_federation_button: true,
+        },
+    );
+    Ok((app, client, resource))
+}
+
+/// What a host registers for one of its own UIs beside the settings its UI
+/// host serves under.
+pub struct UiClientTerms {
+    /// The API the UI calls, the client's default resource.
+    pub resource: ResourceId,
+    /// Every scope the client may request: sign-in and its API's.
+    pub scopes: Vec<String>,
+    /// Whether its sign-in page presents the federated entry beside the
+    /// local sign-in.
+    pub show_federation_button: bool,
+}
+
+/// The confidential web client of a host's own UI `application` under
+/// `issuer`, as `settings` serve it: `private_key_jwt` with the UI host's
+/// keys, its callback and back-channel logout, ID tokens in the agreed
+/// algorithm, under `terms`.
+pub fn ui_web_client(
+    issuer: &OidcIssuer,
+    application: &Application,
+    settings: &AccountSettings,
+    terms: UiClientTerms,
+) -> OAuth2Client {
+    let now = jiff::Timestamp::now();
+    OAuth2Client {
         // The whole UUIDv7, as every registered client id.
         client_id: format!("sid_{}", uuid::Uuid::now_v7().simple()),
-        project_id: app.project_id,
-        application_id: app.id,
-        default_resource: Some(resource.id),
+        project_id: application.project_id,
+        application_id: application.id,
+        default_resource: Some(terms.resource),
         application_type: ApplicationType::Web,
         client_secret_hash: None,
         jwks: Some(settings.keys.clone()),
+        // The installation's own UI: no other organization's site.
         participant_admission: None,
         redirect_uris: vec![settings.callback()],
-        allowed_scopes: CLIENT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+        allowed_scopes: terms.scopes,
         grant_types: vec!["authorization_code".into(), "refresh_token".into()],
-        client_name: app.name.clone(),
+        client_name: application.name.clone(),
         logo_uri: None,
         active: true,
         // A browser UI's BFF is still a confidential client
@@ -439,60 +476,79 @@ fn new_integration(
         claim_mappings: vec![],
         claim_requests: vec![],
         login_strategy: LoginStrategy::LocalFirst,
-        show_federation_button: true,
+        show_federation_button: terms.show_federation_button,
         federation_timeout_ms: 500,
         unified_input: false,
         org_id: Some(issuer.recipient_org),
         revision: 0,
         created_at: now,
-    };
-    Ok((app, client, resource))
+    }
 }
 
-/// `client` with the callback, back-channel logout URI and keys `settings`
-/// name, stored when they differ. Only those change: its identity, activity
-/// and everything else stay as they are.
+/// Bring `client` to the keys and back-channel logout `settings` name; true
+/// when anything changed. Its identity, activity and everything else stay.
+pub fn apply_ui_settings(client: &mut OAuth2Client, settings: &AccountSettings) -> bool {
+    let keys = Some(settings.keys.clone());
+    let logout = Some(settings.backchannel_logout());
+    let changed = client.jwks != keys
+        || client.backchannel_logout_uri != logout
+        || !client.backchannel_logout_session_required;
+    client.jwks = keys;
+    client.backchannel_logout_uri = logout;
+    client.backchannel_logout_session_required = true;
+    changed
+}
+
+/// The stored client `client_id` once `change` brought it current, stored
+/// only when `change` reports a difference, under `audit`'s action. A
+/// concurrent writer is read again and the change made over its version.
+/// `None` when the client is gone; an error when it keeps changing.
+pub async fn keep_ui_client_current(
+    storage: &dyn StorageBackend,
+    client_id: &str,
+    audit: &'static str,
+    mut change: impl FnMut(&mut OAuth2Client) -> bool,
+) -> SidResult<Option<OAuth2Client>> {
+    for _ in 0..UPDATE_ATTEMPTS {
+        let Some(mut client) = storage.get_oauth2_client(client_id).await? else {
+            return Ok(None);
+        };
+        if !change(&mut client) {
+            return Ok(Some(client));
+        }
+        if storage
+            .update_oauth2_client(&client, AuditEntry::system(audit, client_id).into())
+            .await?
+        {
+            client.revision += 1;
+            return Ok(Some(client));
+        }
+    }
+    Err(SidError::Conflict(format!(
+        "the client {client_id} keeps changing concurrently"
+    )))
+}
+
+/// The account client with the callback, keys and back-channel logout
+/// `settings` name, stored when they differ.
 async fn keep_client_current(
     storage: &dyn StorageBackend,
-    mut client: OAuth2Client,
+    client: OAuth2Client,
     settings: &AccountSettings,
 ) -> SidResult<OAuth2Client> {
-    for _ in 0..UPDATE_ATTEMPTS {
-        let callback = vec![settings.callback()];
-        let logout = Some(settings.backchannel_logout());
-        let keys = Some(settings.keys.clone());
-        if client.redirect_uris == callback
-            && client.backchannel_logout_uri == logout
-            && client.backchannel_logout_session_required
-            && client.jwks == keys
-        {
-            return Ok(client);
-        }
-        let mut current = client.clone();
-        current.redirect_uris = callback;
-        current.backchannel_logout_uri = logout;
-        current.backchannel_logout_session_required = true;
-        current.jwks = keys;
-        if storage
-            .update_oauth2_client(
-                &current,
-                AuditEntry::system("account_integration.updated", client.client_id.clone()).into(),
-            )
-            .await?
-        {
-            current.revision += 1;
-            return Ok(current);
-        }
-        client = storage
-            .get_oauth2_client(&client.client_id)
-            .await?
-            .ok_or_else(|| {
-                SidError::InvalidState("the account integration's client was removed".into())
-            })?;
-    }
-    Err(SidError::Conflict(
-        "the account integration's client keeps changing concurrently".into(),
-    ))
+    let callback = vec![settings.callback()];
+    keep_ui_client_current(
+        storage,
+        &client.client_id,
+        "account_integration.updated",
+        |client| {
+            let moved = client.redirect_uris != callback;
+            client.redirect_uris.clone_from(&callback);
+            apply_ui_settings(client, settings) | moved
+        },
+    )
+    .await?
+    .ok_or_else(|| SidError::InvalidState("the account integration's client was removed".into()))
 }
 
 #[cfg(test)]
