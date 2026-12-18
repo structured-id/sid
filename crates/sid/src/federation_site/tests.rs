@@ -759,6 +759,75 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap(),
         crate::oauth::authorization::Authorized::ConsentOwed(_)
     ));
+    // A narrower repeat within the approval (only the family name again) is
+    // answered at once: the given name disclosed before is no reason to
+    // review again.
+    assert!(matches!(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-8", family.clone()).await,
+                false
+            )
+            .await
+            .unwrap(),
+        crate::oauth::authorization::Authorized::Code(_)
+    ));
+    assert_eq!(
+        presented
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .0,
+        vec![("family_name".to_owned(), "Prudnikov".to_owned())]
+    );
+
+    // A required verification: this source makes no proof of one, so the
+    // holder's approval of it still refuses the entry, before any Binding.
+    let verified = vec![ClaimRequest::required(
+        "family_name",
+        ClaimType::Attestation,
+    )];
+    let held = owed(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-9", verified).await,
+                false,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    decide(
+        id,
+        session.clone(),
+        crate::oauth::consent::SubmittedDecision::Approve(vec![
+            ("family_name".into(), ClaimSharing::Static),
+            ("given_name".into(), ClaimSharing::Static),
+        ]),
+    )
+    .await
+    .unwrap();
+    let count = presented.0.lock().unwrap().len();
+    assert!(matches!(
+        oauth
+            .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+            .await,
+        Err(crate::oauth::authorization::AuthorizationError::Request(
+            sid_authn::oauth2::AuthorizeError::AccessDenied
+        ))
+    ));
+    assert_eq!(presented.0.lock().unwrap().len(), count);
+    assert_eq!(bindings(profile.id).await, 1);
     let presented_count = presented.0.lock().unwrap().len();
 
     // A required value the holder does not have: the review offers no way

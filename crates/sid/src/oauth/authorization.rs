@@ -406,7 +406,24 @@ impl Admitted {
         held: &[sid_core::models::ClaimGrant],
     ) -> Vec<ClaimRequest> {
         match &self.site_request {
-            Some(signed) => sid_core::models::consent::review_requests(signed, &[], held),
+            Some(signed) => {
+                // A claim disclosed before keeps its conditions in the
+                // review of the whole replacement: a subscribed one may stay
+                // subscribed.
+                let mut requests = signed.clone();
+                for grant in held.iter().filter(|g| g.is_active()) {
+                    if requests.iter().any(|r| r.claim_name == grant.claim_name) {
+                        continue;
+                    }
+                    let mut request =
+                        ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type);
+                    if grant.mode == sid_core::models::ConsentMode::Subscribed {
+                        request.subscription = sid_core::models::ClaimSubscription::Preferred;
+                    }
+                    requests.push(request);
+                }
+                requests
+            }
             None => sid_core::models::consent::review_requests(
                 &client.claim_requests,
                 &self.validated.scopes,
@@ -652,8 +669,14 @@ impl OAuth {
         // Refused, or shared as the request admits it; a grant re-enabled
         // without a value, of another type, or in a mode the request no
         // longer admits is not yet decided for it.
-        let undecided: Vec<ClaimRequest> = admitted
-            .review_requests(client, super::consent::held_grants(Some(consent)))
+        // A site's entry owes a review only for what its site signed now: a
+        // claim disclosed before is reviewed with the whole replacement when
+        // one is owed, never a reason for one by itself.
+        let asked = match &admitted.site_request {
+            Some(signed) => signed.clone(),
+            None => admitted.review_requests(client, super::consent::held_grants(Some(consent))),
+        };
+        let undecided: Vec<ClaimRequest> = asked
             .into_iter()
             .filter(|request| matches!(standing(Some(consent), request), GrantStanding::Undecided))
             .collect();
@@ -688,6 +711,21 @@ impl OAuth {
         }
         let mut presented = Vec::new();
         for request in requested {
+            // A verification is presented only as its own signed proof; this
+            // source makes none yet, so a required one cannot be met and is
+            // refused before any Binding exists, and an optional one is not
+            // presented as a value.
+            if request.claim_type == sid_core::models::consent::ClaimType::Attestation {
+                if request.level == ClaimLevel::Required {
+                    info!(
+                        client = %client.client_id,
+                        claim = %request.claim_name,
+                        "a required verification cannot be presented"
+                    );
+                    return Err(AuthorizeError::AccessDenied.into());
+                }
+                continue;
+            }
             match standing(held, request) {
                 GrantStanding::Approved(grant) => presented.push(grant.clone()),
                 GrantStanding::Refused | GrantStanding::Undecided
