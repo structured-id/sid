@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use sid_core::models::{CredentialData, CredentialType};
+
 use super::*;
 
 async fn storage() -> Arc<dyn StorageBackend> {
@@ -98,7 +100,9 @@ async fn claim_registration_commits_then_identifier_is_held() {
         .unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].id, credential_id);
-    assert_ne!(stored[0].data.expose(), b"password file");
+    // The commit stores the credential as given: an OPAQUE record is sealed
+    // by the operation that registered it, with the setup it records.
+    assert_eq!(stored[0].data.expose(), b"password file");
 
     assert!(matches!(
         registration

@@ -85,7 +85,7 @@ use sid_ids::PasswordOperationId;
 use sid_pake_core::prover::BoundProof;
 use sid_pake_core::types::ZkppProof;
 use sid_plugin::CeremonyStateStore;
-use sid_plugin::crypto::{CurveId, LoginState};
+use sid_plugin::crypto::{LoginState, StoredCredential};
 use sid_plugin::history_keys::HistoryKeyStore;
 use sid_plugin::{CredentialStore, OperationResultStore, WorkStore};
 use sid_proto::sid::v1::authn::{
@@ -302,7 +302,8 @@ pub struct Prepared {
 /// What a finished operation hands its purpose to commit.
 pub struct FinishedOperation<O, P> {
     pub operation: PendingOperation<O, P>,
-    pub password_file: Vec<u8>,
+    /// The registered password file with the suite and setup it records.
+    pub record: StoredCredential,
     /// What an accepted proof, if any, established about this password.
     pub evidence: PolicyEvidence,
     /// The accepted password's history, for a verified proof.
@@ -313,10 +314,11 @@ pub struct FinishedOperation<O, P> {
 
 impl<O, P> FinishedOperation<O, P> {
     /// The credential this operation installs for `owner`, with the
-    /// evidence its proof gave it, over the sealed `data`.
+    /// evidence its proof gave it, over the sealed `data` (the sealed
+    /// [`record`](Self::record)).
     pub fn credential(&self, owner: O, data: Vec<u8>) -> Credential<O> {
         let mut credential = Credential::new(owner, CredentialType::Opaque, data, None);
-        credential.opaque_curve = Some(CurveId::Pallas as u8);
+        credential.opaque_curve = Some(self.record.curve as u8);
         credential.policy_evidence = self.evidence;
         credential.opaque_credential_identifier = Some(self.operation.credential_identifier);
         credential
@@ -1412,7 +1414,7 @@ where
             .registration_request
             .clone()
             .ok_or_else(|| step_missing("the operation has no OPAQUE start"))?;
-        let password_file = zkpp.opaque_finish(record).map_err(|e| {
+        let registered = zkpp.opaque_finish(record).map_err(|e| {
             warn!("OPAQUE finish failed: {e}");
             invalid_field("registration_record", "not an OPAQUE registration record")
         })?;
@@ -1425,7 +1427,7 @@ where
             }
             return Ok(Finish::Ready(Box::new(FinishedOperation {
                 operation: op,
-                password_file,
+                record: registered,
                 evidence: PolicyEvidence::Unverified,
                 history: None,
                 command,
@@ -1506,7 +1508,7 @@ where
             // Verified like any proof; the purpose refuses the commit.
             return Ok(Finish::Ready(Box::new(FinishedOperation {
                 operation: op,
-                password_file,
+                record: registered,
                 evidence,
                 history: None,
                 command,
@@ -1571,7 +1573,7 @@ where
         };
         Ok(Finish::Ready(Box::new(FinishedOperation {
             operation: op,
-            password_file,
+            record: registered,
             evidence,
             history: Some(commit),
             command,

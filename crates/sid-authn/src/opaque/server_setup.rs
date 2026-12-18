@@ -68,9 +68,9 @@ pub async fn load_or_create(
 }
 
 /// The router a deployment signs in with over `storage`: Pallas under the
-/// one stored setup, for new passwords and every stored record. The store
-/// keeps no setup of another suite, so a record of another suite is refused
-/// rather than run against this one.
+/// one stored setup, for new passwords and every stored record. A record
+/// registered under any other setup (another suite's, or one lost and
+/// replaced here) is refused rather than run against this one.
 pub async fn router(
     storage: &dyn InstanceSecretStore,
     keys: &dyn KeyManager,

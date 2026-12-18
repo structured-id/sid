@@ -22,10 +22,10 @@ use sid_core::enrollment::{EnrollmentDecision, EnrollmentDenialReason, evaluate_
 use sid_core::models::event::{Event, event_types};
 use sid_core::models::principal::PrincipalType;
 use sid_core::models::{
-    AuditEntry, Credential, CredentialData, CredentialId, CredentialType, EnrollmentMode,
-    HistoryCommit, MutationContext, NewRegistration, OperationCompletion, Profile, ProfileId,
-    RegistrationTarget,
+    AuditEntry, Credential, CredentialId, EnrollmentMode, HistoryCommit, MutationContext,
+    NewRegistration, OperationCompletion, Profile, ProfileId, RegistrationTarget,
 };
+use sid_plugin::crypto::StoredCredential;
 use sid_plugin::storage::StorageBackend;
 use tracing::info;
 
@@ -490,7 +490,8 @@ impl Registration {
         .await
     }
 
-    /// Commit `pending` with its first `credential`, atomically, with
+    /// Commit `pending` with its first `credential`, stored as given (an
+    /// OPAQUE one arrives sealed), atomically, with
     /// `history`, the first password's accepted history, and `completion`,
     /// the durable result of the operation that installs it. A taken
     /// identifier is refused and nothing is written: the holder is not
@@ -550,7 +551,7 @@ impl Registration {
     async fn prepare_with(
         &self,
         pending: PendingRegistration,
-        mut credential: Credential,
+        credential: Credential,
         commit: Commit,
         enabled: bool,
     ) -> Result<PreparedRegistration, RegistrationError> {
@@ -590,7 +591,6 @@ impl Registration {
         else {
             return Err(self.refuse_held(&pending, enabled).await);
         };
-        self.seal(profile_id, &mut credential).await?;
         let credential_id = credential.id;
         // A gated registration's source is decided by the storage from the
         // policy that admits it; the claim registration follows the stored
@@ -678,25 +678,15 @@ impl Registration {
         })
     }
 
-    /// Seal an OPAQUE `credential`'s envelope for `profile_id`; any other
-    /// credential is stored as given.
+    /// The OPAQUE `record` sealed for `profile_id`, as its credential stores it.
     async fn seal(
         &self,
         profile_id: ProfileId,
-        credential: &mut Credential,
-    ) -> Result<(), RegistrationError> {
-        if credential.credential_type == CredentialType::Opaque {
-            credential.data = CredentialData::new(
-                sid_authn::sealed_secret::seal(
-                    self.keys.as_ref(),
-                    &sid_authn::sealed_secret::opaque_context(profile_id),
-                    credential.data.expose(),
-                )
-                .await
-                .map_err(|e| internal("seal OPAQUE envelope", e))?,
-            );
-        }
-        Ok(())
+        record: &StoredCredential,
+    ) -> Result<Vec<u8>, RegistrationError> {
+        sid_authn::sealed_secret::seal_password(self.keys.as_ref(), profile_id, record)
+            .await
+            .map_err(|e| internal("seal OPAQUE envelope", e))
     }
 
     /// The first factor of the assigned account `profile_id`: its identifier
@@ -709,7 +699,7 @@ impl Registration {
         principal_type: PrincipalType,
         value: &str,
         email: Option<&sid_authn::email::EmailHandle>,
-        mut credential: Credential,
+        credential: Credential,
         commit: Commit,
     ) -> Result<PreparedRegistration, RegistrationError> {
         let Commit {
@@ -718,7 +708,6 @@ impl Registration {
             completion,
             consumption,
         } = commit;
-        self.seal(profile_id, &mut credential).await?;
         let credential_id = credential.id;
         let identifier = crate::identity::signup_identifier(principal_type, value, email)?;
         let username = matches!(principal_type, PrincipalType::Username).then_some(value);
@@ -1001,7 +990,7 @@ impl Registration {
             // Refused by `admitted` before the operation was taken.
             _ => return Err(internal("registration finish", "an admission let through")),
         };
-        let credential = done.credential(profile_id, done.password_file.clone());
+        let credential = done.credential(profile_id, self.seal(profile_id, &done.record).await?);
         let response = OpaqueZkppRegistrationFinishResponse {
             credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(credential.id.0)
                 .map_err(|e| internal("encode the credential id", e))?,

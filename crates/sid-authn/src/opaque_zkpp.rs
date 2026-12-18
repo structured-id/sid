@@ -12,7 +12,7 @@ use group::GroupEncoding;
 use pasta_curves::pallas;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_opaque_ke::{RegistrationRequest, RegistrationUpload, ServerRegistration, ServerSetup};
-use sid_plugin::crypto::CurveId;
+use sid_plugin::crypto::{CurveId, OpaqueSetupId, StoredCredential};
 
 use crate::opaque::OpaqueRouter;
 use sid_pake_core::{
@@ -44,6 +44,9 @@ impl Default for ZkppConfig {
 /// of history comparison domains.
 pub struct ZkppOpaqueServer {
     server_setup: ServerSetup<PallasCipherSuite>,
+    /// The router's primary setup, which every password registered here
+    /// records.
+    setup_id: OpaqueSetupId,
     verifiers: Vec<ZkppVerifier>,
     config: ZkppConfig,
 }
@@ -99,6 +102,7 @@ impl ZkppOpaqueServer {
             .map_err(|e| SidError::Internal(format!("Pallas server setup: {e}")))?;
         Ok(Self {
             server_setup,
+            setup_id: router.primary_setup_id(),
             verifiers,
             config,
         })
@@ -143,16 +147,21 @@ impl ZkppOpaqueServer {
         Ok(started.message.serialize().to_vec())
     }
 
-    /// OPAQUE registration finish: the password file to store.
-    pub fn opaque_finish(&self, registration_upload_bytes: &[u8]) -> SidResult<Vec<u8>> {
+    /// OPAQUE registration finish: the password file to store, recording
+    /// the setup it was registered under.
+    pub fn opaque_finish(&self, registration_upload_bytes: &[u8]) -> SidResult<StoredCredential> {
         let upload =
             RegistrationUpload::<PallasCipherSuite>::deserialize(registration_upload_bytes)
                 .map_err(|e| {
                     SidError::AuthenticationFailed(format!("Invalid registration upload: {e}"))
                 })?;
-        Ok(ServerRegistration::<PallasCipherSuite>::finish(upload)
-            .serialize()
-            .to_vec())
+        Ok(StoredCredential {
+            curve: CurveId::Pallas,
+            setup: self.setup_id,
+            data: ServerRegistration::<PallasCipherSuite>::finish(upload)
+                .serialize()
+                .to_vec(),
+        })
     }
 
     /// The history inputs `proof` claims for `domains` comparison domains,

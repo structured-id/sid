@@ -40,7 +40,7 @@ use sid_pake_core::{
     types::CE_DEFAULT_POLICY,
     verifier::ZkppVerifier,
 };
-use sid_plugin::crypto::{CurveId, OpaqueOperations, StoredCredential};
+use sid_plugin::crypto::{OpaqueOperations, StoredCredential};
 
 /// Cheap KSF: these tests check the relation, not the KSF cost.
 const KSF: HistoryKsf = HistoryKsf {
@@ -155,18 +155,14 @@ fn client_finish(
         .to_vec()
 }
 
-/// Sign in with `password` against `password_file` through `router`; true
-/// when both sides end with the same session key.
-fn signs_in(router: &OpaqueRouter, password_file: &[u8], password: &[u8], id: &[u8]) -> bool {
-    let stored = StoredCredential {
-        curve: CurveId::Pallas,
-        data: password_file.to_vec(),
-    };
+/// Sign in with `password` against the registered `stored` record through
+/// `router`; true when both sides end with the same session key.
+fn signs_in(router: &OpaqueRouter, stored: &StoredCredential, password: &[u8], id: &[u8]) -> bool {
     let login =
         sid_opaque_ke::ClientLogin::<PallasCipherSuite>::start(&mut UnwrapErr(SysRng), password)
             .unwrap();
     let (response, state) = router
-        .login_start(&stored, &login.message.serialize(), id, &[])
+        .login_start(stored, &login.message.serialize(), id, &[])
         .expect("login start");
     let Ok(finished) = login.state.finish(
         &mut UnwrapErr(SysRng),

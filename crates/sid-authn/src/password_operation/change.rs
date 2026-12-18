@@ -86,11 +86,12 @@ pub trait PasswordChangeHost: Send + Sync {
         credential: &Credential<Self::Owner>,
     ) -> Result<StoredCredential, Self::Error>;
 
-    /// `password_file` of `owner` sealed as the authority stores it.
+    /// `record` of `owner` sealed as the authority stores it
+    /// ([`crate::sealed_secret::seal_password`] under its keys).
     async fn seal_password(
         &self,
         owner: Self::Owner,
-        password_file: &[u8],
+        record: &StoredCredential,
     ) -> Result<Vec<u8>, Self::Error>;
 
     /// The OPAQUE credential identifier sign-ins of `credential` evaluate
@@ -399,7 +400,7 @@ pub async fn finish<H: PasswordChangeHost>(
     };
     // The new password, the evidence its proof gave it, its OPRF key and the
     // history entry are one write: none is ever the old password's.
-    let sealed = host.seal_password(owner, &finished.password_file).await?;
+    let sealed = host.seal_password(owner, &finished.record).await?;
     let mut new = finished.credential(owner, sealed);
     new.id = credential.id;
     new.label = credential.label.clone();

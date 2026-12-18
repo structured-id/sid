@@ -76,6 +76,22 @@ impl From<PasswordSignInError> for Refused {
     }
 }
 
+/// How the tests' authority keeps `record` unsealed: its setup, then its
+/// password file.
+fn kept_form(record: &StoredCredential) -> Vec<u8> {
+    [record.setup.0.as_slice(), &record.data].concat()
+}
+
+/// The Pallas record `kept` holds, as [`kept_form`] wrote it.
+fn stored_form(kept: &[u8]) -> StoredCredential {
+    let (setup, data) = kept.split_first_chunk::<32>().expect("a kept record");
+    StoredCredential {
+        curve: CurveId::Pallas,
+        setup: sid_plugin::crypto::OpaqueSetupId(*setup),
+        data: data.to_vec(),
+    }
+}
+
 /// An authority over an in-memory store whose passwords are stored
 /// unsealed, on one OPAQUE server setup for sign-in and installation.
 struct Authority {
@@ -126,13 +142,14 @@ impl PasswordChangeHost for Authority {
         &self,
         credential: &Credential<ProfileId>,
     ) -> Result<StoredCredential, Refused> {
-        Ok(StoredCredential {
-            curve: CurveId::Pallas,
-            data: credential.data.expose().to_vec(),
-        })
+        Ok(stored_form(credential.data.expose()))
     }
-    async fn seal_password(&self, _: ProfileId, password_file: &[u8]) -> Result<Vec<u8>, Refused> {
-        Ok(password_file.to_vec())
+    async fn seal_password(
+        &self,
+        _: ProfileId,
+        record: &StoredCredential,
+    ) -> Result<Vec<u8>, Refused> {
+        Ok(kept_form(record))
     }
     fn opaque_credential_identifier(&self, credential: &Credential<ProfileId>) -> [u8; 16] {
         credential.opaque_credential_identifier()
@@ -244,7 +261,7 @@ async fn owner_with_password(a: &Authority) -> (ProfileId, Credential<ProfileId>
     let mut password = Credential::new(
         profile.id,
         CredentialType::Opaque,
-        CredentialData::new(record),
+        CredentialData::new(kept_form(&record)),
         None,
     );
     password.opaque_credential_identifier = Some(identifier);

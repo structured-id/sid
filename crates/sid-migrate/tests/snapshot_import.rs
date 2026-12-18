@@ -6,6 +6,7 @@
 
 use sid_authn::snapshot_rules::AuthnSnapshotRules;
 use sid_core::models::{AuditEntry, BindingScope, MutationContext, Profile};
+use sid_plugin::crypto::StoredCredential;
 use sid_plugin::storage::StorageBackend;
 use sid_plugin::{
     ClientResourceRegistry, CredentialStore, InstanceSecretStore, IssuerStore, OperationResultStore,
@@ -127,10 +128,10 @@ async fn installation(org: &sid_core::models::Organization) -> SqliteBackend {
     backend
 }
 
-/// One proved password operation: the new password file, the checker's
+/// One proved password operation: the new password record, the checker's
 /// verdict, its evidence and the epochs it was made under (active first).
 type Proved = (
-    Vec<u8>,
+    StoredCredential,
     sid_authn::password_history::CheckedPassword,
     sid_core::models::HistoryEvidence,
     Vec<sid_core::models::HistoryEpochDescriptor>,
@@ -371,7 +372,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
         ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
     };
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    use sid_plugin::crypto::{CurveId, StoredCredential};
+    use sid_plugin::crypto::CurveId;
     use std::sync::Arc;
 
     use sid_plugin::history_keys::HistoryKeyStore;
@@ -416,13 +417,9 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     let file = before
         .registration_finish(&upload.message.serialize())
         .unwrap();
-    let sealed_record = sid_authn::sealed_secret::seal(
-        &keys,
-        &sid_authn::sealed_secret::opaque_context(profile.id),
-        &file.data,
-    )
-    .await
-    .unwrap();
+    let sealed_record = sid_authn::sealed_secret::seal_password(&keys, profile.id, &file)
+        .await
+        .unwrap();
     let mut credential = Credential::new(profile.id, CredentialType::Opaque, sealed_record, None);
     credential.opaque_curve = Some(CurveId::Pallas as u8);
     credential.opaque_credential_identifier = Some(identifier);
@@ -494,14 +491,10 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     .await
     .unwrap();
     let mut proved = credential.clone();
-    proved.data = sid_authn::sealed_secret::seal(
-        &keys,
-        &sid_authn::sealed_secret::opaque_context(profile.id),
-        &file,
-    )
-    .await
-    .unwrap()
-    .into();
+    proved.data = sid_authn::sealed_secret::seal_password(&keys, profile.id, &file)
+        .await
+        .unwrap()
+        .into();
     proved.opaque_credential_identifier = Some(*evidence.operation.as_bytes());
     proved.policy_evidence = sid_core::models::PolicyEvidence::Verified {
         policy_version: 1,
@@ -645,20 +638,13 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     );
     let after = router(setup);
     let stored = target.get_credential(credential.id).await.unwrap().unwrap();
-    let record = sid_authn::sealed_secret::open(
-        &restored,
-        &sid_authn::sealed_secret::opaque_context(profile.id),
-        stored.data.expose(),
-    )
-    .await
-    .unwrap();
+    let (record, _) = sid_authn::sealed_secret::stored_password(&restored, &target, &stored)
+        .await
+        .unwrap();
     let login = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
     let (response, state) = after
         .login_start(
-            &StoredCredential {
-                curve: CurveId::Pallas,
-                data: record.secret.to_vec(),
-            },
+            &record,
             &login.message.serialize(),
             &stored.opaque_credential_identifier(),
             &[],
@@ -716,14 +702,10 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     .await
     .unwrap();
     let mut changed = stored.clone();
-    changed.data = sid_authn::sealed_secret::seal(
-        &restored,
-        &sid_authn::sealed_secret::opaque_context(profile.id),
-        &file,
-    )
-    .await
-    .unwrap()
-    .into();
+    changed.data = sid_authn::sealed_secret::seal_password(&restored, profile.id, &file)
+        .await
+        .unwrap()
+        .into();
     changed.opaque_credential_identifier = Some(*evidence.operation.as_bytes());
     let commit = sid_core::models::HistoryCommit {
         owner: profile.id,
@@ -788,13 +770,9 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
         restarted.get_password_history(profile.id).await.unwrap(),
         history_after
     );
-    let file = sid_authn::sealed_secret::open(
-        &restart_keys,
-        &sid_authn::sealed_secret::opaque_context(profile.id),
-        changed.data.expose(),
-    )
-    .await
-    .unwrap();
+    let (file, _) = sid_authn::sealed_secret::stored_password(&restart_keys, &restarted, &changed)
+        .await
+        .unwrap();
     for (password, should_open) in [
         (new_password.as_slice(), true),
         (password.as_slice(), false),
@@ -802,10 +780,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
         let login = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
         let (response, state) = restart_router
             .login_start(
-                &StoredCredential {
-                    curve: CurveId::Pallas,
-                    data: file.secret.to_vec(),
-                },
+                &file,
                 &login.message.serialize(),
                 &changed.opaque_credential_identifier(),
                 &[],

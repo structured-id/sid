@@ -106,16 +106,13 @@ impl OpaqueOperations for P384Opaque {
         Ok((result.message.serialize().to_vec(), vec![]))
     }
 
-    fn registration_finish(&self, upload_bytes: &[u8]) -> Result<StoredCredential, OpaqueError> {
+    fn registration_finish(&self, upload_bytes: &[u8]) -> Result<Vec<u8>, OpaqueError> {
         let upload = RegistrationUpload::<P384CipherSuite>::deserialize(upload_bytes)
             .map_err(|e| OpaqueError::Deserialization(e.to_string()))?;
 
         let password_file = ServerRegistration::<P384CipherSuite>::finish(upload);
 
-        Ok(StoredCredential {
-            curve: CurveId::P384,
-            data: password_file.serialize().to_vec(),
-        })
+        Ok(password_file.serialize().to_vec())
     }
 
     fn login_start(

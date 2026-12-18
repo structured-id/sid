@@ -109,6 +109,7 @@ fn test_full_flow_via_router() {
 
     let stored = router.registration_finish(&upload_bytes).unwrap();
     assert_eq!(stored.curve, CurveId::Ristretto255);
+    assert_eq!(stored.setup, router.primary_setup_id());
 
     // --- Login via router ---
     let client_login_start = ClientLogin::<DefaultCipherSuite>::start(&mut rng, password).unwrap();
@@ -142,16 +143,113 @@ fn test_full_flow_via_router() {
     );
 }
 
-/// One suite has one setup: retaining a second one for a suite already
-/// served is refused, so a credential cannot be run against the wrong one.
+/// Retaining a setup the router already serves is refused: one setup is
+/// held once.
 #[test]
-fn a_second_setup_for_a_suite_is_refused() {
-    let router = build_pallas_router();
-    let (provider, setup) = with_setup(Box::new(PallasOpaque::new()));
+fn the_same_setup_twice_is_refused() {
+    let (primary, setup) = with_setup(Box::new(PallasOpaque::new()));
+    let again = primary.setup_from_bytes(&setup.0).unwrap();
+    let router = OpaqueRouter::new(primary, setup);
     assert!(matches!(
-        router.retaining(provider, setup),
+        router.retaining(Box::new(PallasOpaque::new()), again),
         Err(OpaqueError::InvalidSetup(_))
     ));
+}
+
+/// A Pallas registration under `router`'s primary setup for
+/// `credential_id` and `password`: the stored record.
+fn register_pallas(
+    router: &OpaqueRouter,
+    credential_id: &[u8],
+    password: &[u8],
+) -> StoredCredential {
+    use sid_opaque_ke::{ClientRegistration, ClientRegistrationFinishParameters};
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+    let mut rng = UnwrapErr(SysRng);
+    let start = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, _) = router
+        .registration_start(&start.message.serialize(), credential_id)
+        .unwrap();
+    let upload = start
+        .state
+        .finish(
+            &mut rng,
+            password,
+            sid_opaque_ke::RegistrationResponse::<PallasCipherSuite>::deserialize(&response)
+                .unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    router
+        .registration_finish(&upload.message.serialize())
+        .unwrap()
+}
+
+/// A credential registered under setup S1 is refused by a router serving
+/// only another setup S2 of the same curve (S1 lost and a new one created):
+/// S2 is never handed to S1's record. Bug prevented: the router selected the
+/// suite by curve alone and ran the record against S2.
+#[test]
+fn a_credential_of_another_setup_of_the_same_curve_is_refused() {
+    let s1 = build_pallas_router();
+    let stored = register_pallas(&s1, b"dave@sid.example.com", b"first-setup-password");
+    let s2 = build_pallas_router();
+    let mut rng = UnwrapErr(SysRng);
+    let login =
+        sid_opaque_ke::ClientLogin::<sid_pake_core::pallas_opaque::PallasCipherSuite>::start(
+            &mut rng,
+            b"first-setup-password",
+        )
+        .unwrap();
+    let result = s2.login_start(
+        &stored,
+        &login.message.serialize(),
+        b"dave@sid.example.com",
+        &[],
+    );
+    assert!(
+        matches!(result, Err(OpaqueError::UnknownSetup(id)) if id == stored.setup),
+        "{result:?}"
+    );
+}
+
+/// An earlier setup of the primary's own curve, retained, still signs its
+/// credentials in under that setup, while new registrations record the new
+/// primary.
+#[test]
+fn a_retained_setup_of_the_same_curve_signs_in_under_itself() {
+    use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters};
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+
+    let (old_provider, old_setup) = with_setup(Box::new(PallasOpaque::new()));
+    let kept = old_provider.setup_from_bytes(&old_setup.0).unwrap();
+    let earlier = OpaqueRouter::new(old_provider, old_setup);
+    let (credential_id, password) = (b"erin@sid.example.com", b"earlier-setup-password");
+    let stored = register_pallas(&earlier, credential_id, password);
+
+    let (primary, setup) = with_setup(Box::new(PallasOpaque::new()));
+    let router = OpaqueRouter::new(primary, setup)
+        .retaining(Box::new(PallasOpaque::new()), kept)
+        .unwrap();
+    assert_ne!(router.primary_setup_id(), stored.setup);
+    let mut rng = UnwrapErr(SysRng);
+    let login = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, state) = router
+        .login_start(&stored, &login.message.serialize(), credential_id, &[])
+        .unwrap();
+    let finish = login
+        .state
+        .finish(
+            &mut rng,
+            password,
+            sid_opaque_ke::CredentialResponse::<PallasCipherSuite>::deserialize(&response).unwrap(),
+            ClientLoginFinishParameters::default(),
+        )
+        .unwrap();
+    let key = router
+        .login_finish(&state, &finish.message.serialize(), &[])
+        .unwrap();
+    assert_eq!(key.expose_secret(), &finish.session_key[..]);
 }
 
 /// A retained suite's credential signs in under that suite's own setup.
@@ -214,34 +312,39 @@ fn a_retained_suite_signs_in_under_its_own_setup() {
     assert_eq!(key.expose_secret(), &finish.session_key[..]);
 }
 
-#[test]
-fn test_unsupported_curve_rejected() {
-    // A router with only Ristretto255: P384 is unsupported.
-    let (primary, setup) = with_setup(Box::new(RistrettoOpaque::new()));
-    let router = OpaqueRouter::new(primary, setup);
-
-    let cred = StoredCredential {
-        curve: CurveId::P384,
-        data: vec![0; 64],
-    };
-    let result = router.login_start(&cred, b"request", b"id", &[]);
-    assert!(matches!(result, Err(OpaqueError::UnsupportedCurve(_))));
-}
-
-/// A stored credential of a suite the router holds no setup for is refused
-/// as unsupported. Bug prevented: the router handed its one primary setup to
-/// whichever provider matched the credential's curve, so a P-256 record was
-/// run against the Pallas setup instead of being refused.
+/// A stored credential of a suite the router holds no setup for is refused.
+/// Bug prevented: the router handed its one primary setup to whichever
+/// provider matched the credential's curve, so a P-256 record was run
+/// against the Pallas setup instead of being refused.
 #[test]
 fn a_credential_without_its_own_setup_is_refused() {
     let router = build_pallas_router();
+    let p256 = P256Opaque::new().create_setup(None).unwrap();
     let cred = StoredCredential {
         curve: CurveId::P256,
+        setup: sid_plugin::crypto::OpaqueSetupId::of(CurveId::P256, &p256),
         data: vec![0; 64],
     };
     let result = router.login_start(&cred, b"request", b"id", &[]);
     assert!(
-        matches!(result, Err(OpaqueError::UnsupportedCurve(CurveId::P256))),
+        matches!(result, Err(OpaqueError::UnknownSetup(_))),
+        "{result:?}"
+    );
+}
+
+/// A record naming a held setup under another curve is refused rather than
+/// run by that setup's provider.
+#[test]
+fn a_record_whose_curve_differs_from_its_setup_is_refused() {
+    let router = build_pallas_router();
+    let cred = StoredCredential {
+        curve: CurveId::P256,
+        setup: router.primary_setup_id(),
+        data: vec![0; 64],
+    };
+    let result = router.login_start(&cred, b"request", b"id", &[]);
+    assert!(
+        matches!(result, Err(OpaqueError::CurveMismatch { .. })),
         "{result:?}"
     );
 }

@@ -1009,10 +1009,14 @@ async fn a_password_replaced_before_completion_signs_nobody_in() {
         .await
         .unwrap()
         .remove(0);
-    credential.data = sid_authn::sealed_secret::seal(
+    credential.data = sid_authn::sealed_secret::seal_password(
         common::test_key_manager().as_ref(),
-        &sid_authn::sealed_secret::opaque_context(profile),
-        b"the replacement password file",
+        profile,
+        &sid_plugin::crypto::StoredCredential {
+            curve: sid_plugin::crypto::CurveId::Pallas,
+            setup: sid_plugin::crypto::OpaqueSetupId([0; 32]),
+            data: b"the replacement password file".to_vec(),
+        },
     )
     .await
     .unwrap()

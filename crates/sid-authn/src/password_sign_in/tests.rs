@@ -94,6 +94,7 @@ impl PasswordSignInHost for Host {
         // of one record differ in that byte only, as two sealings do.
         let record = StoredCredential {
             curve: CurveId::Ristretto255,
+            setup: self.router.primary_setup_id(),
             data: credential.data.expose()[1..].to_vec(),
         };
         let resealed = self.reseal_to.lock().unwrap().take();

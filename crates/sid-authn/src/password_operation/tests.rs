@@ -4,6 +4,7 @@ use ff::PrimeField;
 use pasta_curves::pallas;
 use sid_core::models::{MutationContext, ProfileId};
 use sid_plugin::StorageBackend;
+use sid_plugin::crypto::CurveId;
 use sid_storage::sqlite::SqliteBackend;
 
 /// A purpose of the tests' operations: a change, as a host would name it.
@@ -124,7 +125,11 @@ fn finished(
     let command = op.finish_command(b"record");
     FinishedOperation {
         operation: op,
-        password_file: vec![],
+        record: StoredCredential {
+            curve: CurveId::P256,
+            setup: sid_plugin::crypto::OpaqueSetupId([5; 32]),
+            data: vec![],
+        },
         evidence,
         history: None,
         command,
@@ -153,8 +158,10 @@ fn a_finish_command_is_keyed_by_the_operation_and_its_record() {
     );
 }
 
-/// The credential an operation installs carries the proof's evidence and the
-/// operation's own OPRF key; without an accepted proof it is policy-unverified.
+/// The credential an operation installs carries the proof's evidence, the
+/// operation's own OPRF key and the curve its record was registered under;
+/// without an accepted proof it is policy-unverified. Bug prevented: every
+/// installed credential was labelled Pallas whatever suite registered it.
 #[test]
 fn an_installed_credential_carries_its_evidence_and_key() {
     let profile = ProfileId::generate();
@@ -165,7 +172,7 @@ fn an_installed_credential_carries_its_evidence_and_key() {
     let credential = finished(pending(change()), evidence).credential(profile, vec![1, 2, 3]);
     assert_eq!(credential.profile_id, profile);
     assert_eq!(credential.credential_type, CredentialType::Opaque);
-    assert_eq!(credential.opaque_curve, Some(CurveId::Pallas as u8));
+    assert_eq!(credential.opaque_curve, Some(CurveId::P256 as u8));
     assert_eq!(credential.policy_evidence, evidence);
     assert_eq!(credential.opaque_credential_identifier, Some([7; 16]));
     assert_eq!(credential.data.expose(), &[1, 2, 3]);

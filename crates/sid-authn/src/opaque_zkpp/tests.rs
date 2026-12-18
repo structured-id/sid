@@ -6,7 +6,7 @@ use sid_opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
-use sid_plugin::crypto::{OpaqueOperations, StoredCredential};
+use sid_plugin::crypto::OpaqueOperations;
 
 use crate::opaque::{PallasOpaque, RistrettoOpaque};
 
@@ -157,10 +157,9 @@ fn an_installed_password_signs_in_through_the_router() {
             ClientRegistrationFinishParameters::default(),
         )
         .unwrap();
-    let stored = StoredCredential {
-        curve: CurveId::Pallas,
-        data: server.opaque_finish(&upload.message.serialize()).unwrap(),
-    };
+    let stored = server.opaque_finish(&upload.message.serialize()).unwrap();
+    assert_eq!(stored.curve, CurveId::Pallas);
+    assert_eq!(stored.setup, router.primary_setup_id());
 
     let login = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
     let (response, state) = router

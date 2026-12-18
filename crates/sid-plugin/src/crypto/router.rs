@@ -1,43 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OpaqueRouter: dispatches OPAQUE operations to the suite a credential was
-//! registered under, with that suite's own server setup.
+//! OpaqueRouter: dispatches OPAQUE operations to the exact server setup a
+//! credential was registered under, with that setup's own suite.
 //!
-//! The router holds each suite it serves together with its setup: the
+//! The router holds each setup it serves together with its provider: the
 //! primary one, for new registrations, and any retained one a stored
-//! credential still needs. A credential whose suite the router does not hold
-//! is refused; a setup is never handed to another suite's provider.
+//! credential still needs. A credential is selected by its recorded setup,
+//! never by its curve alone: one whose setup the router does not hold is
+//! refused, and no other setup is tried in its place.
 
 use std::collections::HashMap;
 
 use super::{
-    CurveId, LoginState, OpaqueError, OpaqueOperations, OpaqueSetupHandle, SessionKey,
-    StoredCredential,
+    CurveId, LoginState, OpaqueError, OpaqueOperations, OpaqueSetupHandle, OpaqueSetupId,
+    SessionKey, StoredCredential,
 };
 
-/// One suite the router serves: its provider and the setup its credentials
-/// were registered under.
+/// One setup the router serves, with the provider of its suite.
 struct Suite {
     provider: Box<dyn OpaqueOperations>,
     setup: OpaqueSetupHandle,
 }
 
-/// OPAQUE router over the suites an authority serves.
+/// OPAQUE router over the setups an authority serves.
 ///
-/// New registrations use the primary suite. Login uses the suite recorded
-/// with the stored credential, under that suite's own setup.
+/// New registrations use the primary setup. Login uses the setup recorded
+/// with the stored credential.
 pub struct OpaqueRouter {
-    primary: CurveId,
-    suites: HashMap<CurveId, Suite>,
+    primary: OpaqueSetupId,
+    suites: HashMap<OpaqueSetupId, Suite>,
 }
 
 impl OpaqueRouter {
-    /// A router serving `primary` under `setup`, its stored setup.
+    /// A router serving `primary`'s suite under `setup`, its stored setup.
     pub fn new(primary: Box<dyn OpaqueOperations>, setup: OpaqueSetupHandle) -> Self {
-        let curve = primary.curve_id();
+        let id = OpaqueSetupId::of(primary.curve_id(), &setup);
         Self {
-            primary: curve,
+            primary: id,
             suites: HashMap::from([(
-                curve,
+                id,
                 Suite {
                     provider: primary,
                     setup,
@@ -46,39 +46,53 @@ impl OpaqueRouter {
         }
     }
 
-    /// Also verify credentials registered under `provider`'s suite, with the
-    /// `setup` they were registered under. A suite the router serves
-    /// already is refused: one suite has one setup.
+    /// Also verify credentials registered under `setup` with `provider`'s
+    /// suite. A setup the router serves already is refused.
     pub fn retaining(
         mut self,
         provider: Box<dyn OpaqueOperations>,
         setup: OpaqueSetupHandle,
     ) -> Result<Self, OpaqueError> {
-        let curve = provider.curve_id();
-        if self.suites.contains_key(&curve) {
+        let id = OpaqueSetupId::of(provider.curve_id(), &setup);
+        if self.suites.contains_key(&id) {
             return Err(OpaqueError::InvalidSetup(format!(
-                "a second setup for suite {curve}"
+                "setup {id} is already served"
             )));
         }
-        self.suites.insert(curve, Suite { provider, setup });
+        self.suites.insert(id, Suite { provider, setup });
         Ok(self)
     }
 
     /// Primary curve used for new registrations.
     pub fn primary_curve(&self) -> CurveId {
+        self.primary_suite().provider.curve_id()
+    }
+
+    /// The setup new registrations are recorded under.
+    pub fn primary_setup_id(&self) -> OpaqueSetupId {
         self.primary
     }
 
     fn primary_suite(&self) -> &Suite {
         self.suites
             .get(&self.primary)
-            .expect("the primary suite is held from construction")
+            .expect("the primary setup is held from construction")
     }
 
-    fn suite(&self, curve: CurveId) -> Result<&Suite, OpaqueError> {
-        self.suites
-            .get(&curve)
-            .ok_or(OpaqueError::UnsupportedCurve(curve))
+    /// The setup `credential` was registered under, with its suite.
+    fn suite_of(&self, credential: &StoredCredential) -> Result<&Suite, OpaqueError> {
+        let suite = self
+            .suites
+            .get(&credential.setup)
+            .ok_or(OpaqueError::UnknownSetup(credential.setup))?;
+        let served = suite.provider.curve_id();
+        if served != credential.curve {
+            return Err(OpaqueError::CurveMismatch {
+                expected: served,
+                actual: credential.curve,
+            });
+        }
+        Ok(suite)
     }
 
     /// Whether the primary provider is FIPS-validated.
@@ -88,22 +102,29 @@ impl OpaqueRouter {
 
     /// Whether credentials registered under `curve` can sign in here.
     pub fn supports_curve(&self, curve: CurveId) -> bool {
-        self.suites.contains_key(&curve)
+        self.suites.values().any(|s| s.provider.curve_id() == curve)
     }
 
     /// Every suite whose credentials can sign in here.
     pub fn supported_curves(&self) -> Vec<CurveId> {
-        self.suites.keys().copied().collect()
+        let mut curves: Vec<CurveId> = self
+            .suites
+            .values()
+            .map(|s| s.provider.curve_id())
+            .collect();
+        curves.sort_by_key(|c| *c as u8);
+        curves.dedup();
+        curves
     }
 
-    /// The primary suite's server setup.
+    /// The primary setup.
     pub fn setup(&self) -> &OpaqueSetupHandle {
         &self.primary_suite().setup
     }
 
-    // ── Registration (always the primary suite) ──
+    // ── Registration (always the primary setup) ──
 
-    /// Start OPAQUE registration under the primary suite.
+    /// Start OPAQUE registration under the primary setup.
     ///
     /// Returns `(response_bytes, state_bytes)`.
     pub fn registration_start(
@@ -117,21 +138,24 @@ impl OpaqueRouter {
             .registration_start(&suite.setup, request_bytes, credential_id)
     }
 
-    /// Finish OPAQUE registration: the stored credential names the primary
-    /// suite.
+    /// Finish OPAQUE registration: the stored credential records the primary
+    /// setup and its suite.
     pub fn registration_finish(
         &self,
         upload_bytes: &[u8],
     ) -> Result<StoredCredential, OpaqueError> {
-        self.primary_suite()
-            .provider
-            .registration_finish(upload_bytes)
+        let suite = self.primary_suite();
+        Ok(StoredCredential {
+            curve: suite.provider.curve_id(),
+            setup: self.primary,
+            data: suite.provider.registration_finish(upload_bytes)?,
+        })
     }
 
-    // ── Login (the credential's own suite) ──
+    // ── Login (the credential's own setup) ──
 
     /// Start OPAQUE login under `context` (empty for an ordinary sign-in)
-    /// with the suite and setup the credential was registered under.
+    /// with the setup the credential was registered under.
     ///
     /// Returns `(response_bytes, login_state)`. The `LoginState` starts with
     /// the `CurveId` byte for [`login_finish`](Self::login_finish).
@@ -142,7 +166,7 @@ impl OpaqueRouter {
         credential_id: &[u8],
         context: &[u8],
     ) -> Result<(Vec<u8>, LoginState), OpaqueError> {
-        let suite = self.suite(credential.curve)?;
+        let suite = self.suite_of(credential)?;
         suite.provider.login_start(
             &suite.setup,
             credential,
@@ -154,7 +178,7 @@ impl OpaqueRouter {
 
     /// Fake OPAQUE login start for anti-enumeration.
     ///
-    /// Uses the primary suite with no password file: a credential response
+    /// Uses the primary setup with no password file: a credential response
     /// with the timing of a real login, which the client cannot finish.
     pub fn fake_login_start(
         &self,
@@ -168,7 +192,8 @@ impl OpaqueRouter {
     }
 
     /// Finish OPAQUE login under the `context` it started with, by the suite
-    /// encoded in `LoginState`.
+    /// encoded in `LoginState`. The finish uses no setup material, so any
+    /// held provider of that suite completes it.
     ///
     /// Returns [`SessionKey`] on success.
     pub fn login_finish(
@@ -185,7 +210,10 @@ impl OpaqueRouter {
         let curve = CurveId::try_from(curve_byte).map_err(|_| {
             OpaqueError::Deserialization(format!("unknown curve id in login state: {curve_byte}"))
         })?;
-        self.suite(curve)?
+        self.suites
+            .values()
+            .find(|s| s.provider.curve_id() == curve)
+            .ok_or(OpaqueError::UnsupportedCurve(curve))?
             .provider
             .login_finish(state, finalization_bytes, context)
     }
@@ -195,7 +223,7 @@ impl std::fmt::Debug for OpaqueRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpaqueRouter")
             .field("primary", &self.primary)
-            .field("suites", &self.suites.keys().collect::<Vec<_>>())
+            .field("setups", &self.suites.keys().collect::<Vec<_>>())
             .finish()
     }
 }

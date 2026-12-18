@@ -9,7 +9,7 @@
 use sid_core::models::{AuditEntry, Credential, CredentialData};
 use sid_keys::{EncryptedField, KeyManager, KeyManagerError};
 use sid_plugin::CredentialStore;
-use sid_plugin::crypto::{CurveId, StoredCredential};
+use sid_plugin::crypto::{CurveId, OpaqueSetupId, StoredCredential};
 use zeroize::Zeroizing;
 
 /// Leads every sealed value, so a stored value is recognised as sealed
@@ -58,6 +58,23 @@ pub fn totp_context(owner: impl Into<uuid::Uuid>) -> String {
 pub fn opaque_context(owner: impl Into<uuid::Uuid>) -> String {
     format!("opaque:{}", owner.into().hyphenated())
 }
+
+/// `record` sealed for `owner` as the credential stores it: the setup it
+/// was registered under, then its password file, so the setup is
+/// authenticated with the record and a sign-in selects exactly that setup.
+pub async fn seal_password(
+    key_manager: &dyn KeyManager,
+    owner: impl Into<uuid::Uuid>,
+    record: &StoredCredential,
+) -> Result<Vec<u8>, SealedSecretError> {
+    let mut plain = Zeroizing::new(Vec::with_capacity(SETUP_ID_LEN + record.data.len()));
+    plain.extend_from_slice(&record.setup.0);
+    plain.extend_from_slice(&record.data);
+    seal(key_manager, &opaque_context(owner), &plain).await
+}
+
+/// Length of the setup id leading a sealed password record.
+const SETUP_ID_LEN: usize = 32;
 
 /// Whether a stored value is in sealed form.
 pub fn is_sealed(stored: &[u8]) -> bool {
@@ -118,6 +135,9 @@ pub enum StoredPasswordError {
     /// The record names a curve this build does not implement.
     #[error("credential {id} has OPAQUE curve {raw}")]
     UnknownCurve { id: uuid::Uuid, raw: u8 },
+    /// The opened record is too short to name its setup.
+    #[error("credential {0} has no recorded OPAQUE setup")]
+    NoSetup(uuid::Uuid),
     #[error(transparent)]
     Sealed(#[from] SealedSecretError),
     #[error(transparent)]
@@ -125,8 +145,8 @@ pub enum StoredPasswordError {
 }
 
 /// The OPAQUE record of `credential`, opened under its owner's context, with
-/// the curve it records: never the deployment's current primary, so a
-/// setting change cannot alter how an existing password signs in. A record
+/// the curve and setup it records: never the deployment's current primary,
+/// so a setting change cannot alter how an existing password signs in. A record
 /// sealed under an older key version is written back under the current one;
 /// that write is not applied when another reader resealed it first or the
 /// password changed meanwhile.
@@ -152,6 +172,14 @@ where
     })?;
     let context = opaque_context(credential.profile_id);
     let opened = open(key_manager, &context, credential.data.expose()).await?;
+    let Some((setup, password_file)) = opened.secret.split_first_chunk::<SETUP_ID_LEN>() else {
+        return Err(StoredPasswordError::NoSetup(credential.id.0));
+    };
+    let record = StoredCredential {
+        curve,
+        setup: OpaqueSetupId(*setup),
+        data: password_file.to_vec(),
+    };
     let stored = match opened.resealed {
         None => credential.data.clone(),
         Some(resealed) => {
@@ -180,13 +208,7 @@ where
             }
         }
     };
-    Ok((
-        StoredCredential {
-            curve,
-            data: opened.secret.to_vec(),
-        },
-        stored,
-    ))
+    Ok((record, stored))
 }
 
 /// The store's data for `credential` when it seals the same `secret` (another

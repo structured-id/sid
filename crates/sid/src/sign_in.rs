@@ -913,7 +913,8 @@ impl SignIn {
         Ok(resolve_handle(self.storage.as_ref(), &handle).await?)
     }
 
-    /// The OPAQUE password file of `credential`, opened, with its curve, and
+    /// The OPAQUE password file of `credential`, opened, with its curve and
+    /// setup, and
     /// the credential's data as the store holds it afterwards.
     pub async fn stored_password(
         &self,
@@ -928,9 +929,9 @@ impl SignIn {
         .await
         .map_err(|e| match e {
             StoredPasswordError::Storage(e) => SignInError::Store(e),
-            e @ (StoredPasswordError::NoCurve(_) | StoredPasswordError::UnknownCurve { .. }) => {
-                internal("read OPAQUE curve", e)
-            }
+            e @ (StoredPasswordError::NoCurve(_)
+            | StoredPasswordError::UnknownCurve { .. }
+            | StoredPasswordError::NoSetup(_)) => internal("read OPAQUE configuration", e),
             StoredPasswordError::Sealed(e) => internal("open OPAQUE envelope", e),
         })
     }

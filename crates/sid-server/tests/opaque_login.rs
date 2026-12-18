@@ -164,10 +164,14 @@ async fn password_replaced_mid_login_creates_no_session() {
         .remove(0);
     // Same credential, still active, another password record, sealed as a
     // reset stores it.
-    credential.data = sid_authn::sealed_secret::seal(
+    credential.data = sid_authn::sealed_secret::seal_password(
         common::test_key_manager().as_ref(),
-        &sid_authn::sealed_secret::opaque_context(profile_id),
-        b"the replacement password file",
+        profile_id,
+        &sid_plugin::crypto::StoredCredential {
+            curve: sid_plugin::crypto::CurveId::Pallas,
+            setup: sid_plugin::crypto::OpaqueSetupId([0; 32]),
+            data: b"the replacement password file".to_vec(),
+        },
     )
     .await
     .unwrap()

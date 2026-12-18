@@ -132,20 +132,16 @@ fn internal(operation: &'static str, cause: impl std::fmt::Display) -> PasswordE
     PasswordError::Internal
 }
 
-/// The OPAQUE password file `data` sealed for `profile_id` under `sign_in`'s
-/// keys, as it is stored.
+/// The OPAQUE `record` sealed for `profile_id` under `sign_in`'s keys, as it
+/// is stored.
 async fn seal(
     sign_in: &SignIn,
     profile_id: ProfileId,
-    data: &[u8],
+    record: &StoredCredential,
 ) -> Result<Vec<u8>, PasswordError> {
-    sid_authn::sealed_secret::seal(
-        sign_in.keys(),
-        &sid_authn::sealed_secret::opaque_context(profile_id),
-        data,
-    )
-    .await
-    .map_err(|e| internal("seal OPAQUE envelope", e))
+    sid_authn::sealed_secret::seal_password(sign_in.keys(), profile_id, record)
+        .await
+        .map_err(|e| internal("seal OPAQUE envelope", e))
 }
 
 /// This installation's side of a local Profile's change of its own password.
@@ -181,9 +177,9 @@ impl PasswordChangeHost for Passwords<'_> {
     async fn seal_password(
         &self,
         owner: ProfileId,
-        password_file: &[u8],
+        record: &StoredCredential,
     ) -> Result<Vec<u8>, PasswordError> {
-        seal(self.sign_in, owner, password_file).await
+        seal(self.sign_in, owner, record).await
     }
 
     fn opaque_credential_identifier(&self, credential: &Credential) -> [u8; 16] {
@@ -803,7 +799,7 @@ impl<'a> PasswordResets<'a> {
         // gets here.
         let new_password = done.credential(
             profile_id,
-            seal(self.sign_in(), profile_id, &done.password_file).await?,
+            seal(self.sign_in(), profile_id, &done.record).await?,
         );
         let completed = sid_core::models::event::Event::new(
             format!("profile/{}", profile_id),
@@ -1136,7 +1132,7 @@ impl ImportedPasswordUpgrades {
         let mut credential = Credential::new(
             upgrade.profile_id,
             CredentialType::Opaque,
-            seal(sign_in, upgrade.profile_id, &stored.data).await?,
+            seal(sign_in, upgrade.profile_id, &stored).await?,
             None,
         );
         credential.opaque_curve = Some(stored.curve as u8);
