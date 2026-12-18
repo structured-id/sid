@@ -347,7 +347,9 @@ fn phone(row: &Row) -> SidResult<ProfilePhone> {
         extension: get_opt_int(row, "extension")?
             .map(|e| u32::try_from(e).map_err(|_| SidError::Storage(format!("extension: {e}"))))
             .transpose()?,
-        label: PhoneLabel::from_str_lossy(&get_text(row, "contact_label")?),
+        label: get_text(row, "contact_label")?
+            .parse::<PhoneLabel>()
+            .map_err(|e| SidError::Storage(format!("contact_label: {e}")))?,
         custom_label: get_opt_text(row, "custom_label")?,
         is_primary: get_bool(row, "is_primary")?,
         can_receive_sms: get_bool(row, "can_receive_sms")?,
@@ -366,7 +368,9 @@ fn email(row: &Row) -> SidResult<ProfileEmail> {
         profile_id: ProfileId::from_uuid(get_uuid(row, "profile_id")?)
             .map_err(|e| SidError::Storage(format!("email profile: {e}")))?,
         email: get_text(row, "email")?,
-        label: EmailLabel::from_str_lossy(&get_text(row, "contact_label")?),
+        label: get_text(row, "contact_label")?
+            .parse::<EmailLabel>()
+            .map_err(|e| SidError::Storage(format!("contact_label: {e}")))?,
         custom_label: get_opt_text(row, "custom_label")?,
         is_primary: get_bool(row, "is_primary")?,
         verified: get_bool(row, "verified")?,

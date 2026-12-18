@@ -229,21 +229,15 @@ impl PhoneLabel {
             Self::Custom => "custom",
         }
     }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "mobile" | "cell" => Self::Mobile,
-            "home" => Self::Home,
-            "work" => Self::Work,
-            "fax" => Self::Fax,
-            "pager" => Self::Pager,
-            "main" => Self::Main,
-            "other" => Self::Other,
-            "custom" => Self::Custom,
-            _ => Self::Other,
-        }
-    }
 }
+
+// A stored label reads back as exactly what was stored; any other text is
+// damage, never "other".
+parse_stored!(
+    PhoneLabel,
+    "phone label",
+    [Mobile, Home, Work, Fax, Pager, Main, Other, Custom]
+);
 
 #[cfg(test)]
 mod tests {
@@ -303,17 +297,19 @@ mod tests {
             PhoneLabel::Other,
             PhoneLabel::Custom,
         ] {
-            let s = label.as_str();
-            let parsed = PhoneLabel::from_str_lossy(s);
+            let parsed: PhoneLabel = label.as_str().parse().unwrap();
             assert_eq!(parsed, label);
         }
     }
 
+    /// A stored label that is no label is refused. Bug prevented: an
+    /// unknown or differently spelled stored label read as `Other`, so
+    /// damage changed a contact's label without a trace.
     #[test]
-    fn test_phone_label_from_scim_type() {
-        assert_eq!(PhoneLabel::from_str_lossy("cell"), PhoneLabel::Mobile);
-        assert_eq!(PhoneLabel::from_str_lossy("WORK"), PhoneLabel::Work);
-        assert_eq!(PhoneLabel::from_str_lossy("unknown"), PhoneLabel::Other);
+    fn test_phone_label_unknown_is_refused() {
+        assert!("unknown".parse::<PhoneLabel>().is_err());
+        assert!("WORK".parse::<PhoneLabel>().is_err());
+        assert!("cell".parse::<PhoneLabel>().is_err());
     }
 
     #[test]

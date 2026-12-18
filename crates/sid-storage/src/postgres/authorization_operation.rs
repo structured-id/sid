@@ -141,7 +141,8 @@ async fn shared_values(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("lock the reviewed email"))?
-    .map(|r| r.into_domain());
+    .map(|r| r.into_domain())
+    .transpose()?;
     let phone = sqlx::query_as::<_, crate::pg_row::ProfilePhoneRow>(
         "SELECT * FROM profile_phones WHERE profile_id = $1 AND is_primary = true FOR SHARE",
     )
@@ -149,7 +150,8 @@ async fn shared_values(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("lock the reviewed phone"))?
-    .map(|r| r.into_domain());
+    .map(|r| r.into_domain())
+    .transpose()?;
     Ok(sid_core::models::consent::claim_values(
         &found.into_domain()?,
         email.as_ref(),

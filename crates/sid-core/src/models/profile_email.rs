@@ -110,18 +110,15 @@ impl EmailLabel {
             Self::Custom => "custom",
         }
     }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "personal" | "home" => Self::Personal,
-            "work" => Self::Work,
-            "school" => Self::School,
-            "other" => Self::Other,
-            "custom" => Self::Custom,
-            _ => Self::Other,
-        }
-    }
 }
+
+// A stored label reads back as exactly what was stored; any other text is
+// damage, never "other".
+parse_stored!(
+    EmailLabel,
+    "email label",
+    [Personal, Work, School, Other, Custom]
+);
 
 #[cfg(test)]
 mod tests {
@@ -136,15 +133,16 @@ mod tests {
             EmailLabel::Other,
             EmailLabel::Custom,
         ] {
-            let s = label.as_str();
-            let parsed = EmailLabel::from_str_lossy(s);
+            let parsed: EmailLabel = label.as_str().parse().unwrap();
             assert_eq!(parsed, label);
         }
     }
 
+    /// A stored label that is no label is refused, never read as `Other`.
     #[test]
-    fn test_email_label_scim_home_maps_to_personal() {
-        assert_eq!(EmailLabel::from_str_lossy("home"), EmailLabel::Personal);
+    fn test_email_label_unknown_is_refused() {
+        assert!("unknown".parse::<EmailLabel>().is_err());
+        assert!("home".parse::<EmailLabel>().is_err());
     }
 
     #[test]
