@@ -63,7 +63,7 @@ use crate::passport_path::{
     AcceptedParticipant, Classical, PathError, PathPolicy, Trust, ValidatedPath,
     accept_organization_ca, accept_participant, accept_passport,
 };
-use crate::presentation::{ES256, Envelope, Expected, PresentationError, Statement, verify_es256};
+use crate::presentation::{ES256, Envelope, Expected, PresentationError, Presented, verify_es256};
 use crate::purpose::{IssuerRole, PurposeProfile};
 use crate::status::{IssuedStatus, StatusError, verify_status};
 
@@ -1056,22 +1056,18 @@ impl<V: Verdict> Recipient<V> {
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<Accepted, RecipientError> {
-        let envelope = Envelope::parse(jws).map_err(RecipientError::Presentation)?;
-        let statement = Statement::read(&envelope.payload).map_err(RecipientError::Presentation)?;
+        let presented = Presented::read(jws).map_err(RecipientError::Presentation)?;
         let accepted = self
             .accept_passport(
-                &statement.certificate,
-                &statement.chain,
+                &presented.statement.certificate,
+                &presented.statement.chain,
                 expected.recipient,
                 policy,
                 at,
             )
             .await?;
-        self.verdict
-            .holder(&envelope, &statement.certificate)
-            .map_err(RecipientError::Presentation)?;
-        statement
-            .admit(&accepted.passport, expected)
+        presented
+            .complete(&self.verdict, &accepted.passport, expected)
             .map_err(RecipientError::Presentation)?;
         Ok(accepted)
     }

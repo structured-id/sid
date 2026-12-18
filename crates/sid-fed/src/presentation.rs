@@ -21,10 +21,12 @@
 //! key of that exact passport, and that the statement names this recipient,
 //! this pending challenge and this verifier context.
 //!
+//! Which signatures it relies on is the recipient's verdict
+//! ([`crate::recipient::Verdict`]): the classical one checks the `ES256`
+//! proof; another composition supplies its own, through the same sequence.
+//!
 //! What it leaves to its caller: revocation and status, consuming the
 //! challenge once, and whether the recipient admits this identity at all.
-//! It gives a classical verdict only: a signature of another algorithm in
-//! the envelope is carried and not looked at.
 
 use std::time::SystemTime;
 
@@ -36,8 +38,9 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::binding_passport::{Passport, PassportProfile};
-use crate::passport_path::{AcceptedPassport, PathError, PathPolicy, accept_passport};
+use crate::passport_path::{AcceptedPassport, PathError, accept_passport};
 use crate::purpose::PurposeProfile;
+use crate::recipient::Verdict;
 
 /// The `typ` of a version 1 protected header: the profile's discriminator.
 pub const PRESENTATION_TYP: &str = "sid-binding-presentation+jws";
@@ -517,14 +520,49 @@ pub fn verify_es256(
         .map_err(|_| PresentationError::Signature)
 }
 
+/// A presentation as received, read before its passport is accepted: the
+/// envelope and the statement it carries. Every recipient completes it the
+/// same way once that passport is accepted, by [`Self::complete`].
+#[derive(Debug, Clone)]
+pub struct Presented {
+    pub envelope: Envelope,
+    pub statement: Statement,
+}
+
+impl Presented {
+    /// The envelope `jws` and its statement, in this profile's form.
+    pub fn read(jws: &[u8]) -> Result<Self, PresentationError> {
+        let envelope = Envelope::parse(jws)?;
+        let statement = Statement::read(&envelope.payload)?;
+        Ok(Self {
+            envelope,
+            statement,
+        })
+    }
+
+    /// Completes it for the pending request `expected` once its `passport`
+    /// is accepted: the holder's proof the `verdict` requires, with that
+    /// passport's key, then that the statement is the passport's own for
+    /// exactly that request.
+    pub fn complete(
+        &self,
+        verdict: &impl Verdict,
+        passport: &Passport,
+        expected: &Expected<'_>,
+    ) -> Result<(), PresentationError> {
+        verdict.holder(&self.envelope, &self.statement.certificate)?;
+        self.statement.admit(passport, expected)
+    }
+}
+
 /// Verify the presentation `jws` for the pending request `expected` at
-/// `at`, to one of the `anchors` the recipient admits: the passport's path
-/// under `policy`, the holder's ES256 signature with that passport's key,
-/// then the statement's context. Only what the verified payload states is
-/// returned.
+/// `at`, to one of the `anchors` the recipient admits, under `verdict`: the
+/// passport's path by the verdict's path policy, then the presentation
+/// completed as [`Presented::complete`] does. Only what the verified payload
+/// states is returned. Status is the caller's.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_presentation(
-    policy: &impl PathPolicy,
+    verdict: &impl Verdict,
     profile: &PassportProfile,
     purposes: &PurposeProfile,
     jws: &[u8],
@@ -532,29 +570,22 @@ pub fn verify_presentation(
     expected: &Expected<'_>,
     at: SystemTime,
 ) -> Result<VerifiedPresentation, PresentationError> {
-    let envelope = Envelope::parse(jws)?;
-    let proof = envelope.required(ES256)?;
-    let statement = Statement::read(&envelope.payload)?;
+    let presented = Presented::read(jws)?;
     let accepted = accept_passport(
-        policy,
+        &verdict.path(),
         profile,
         purposes,
         crate::passport_path::Trust::Platform,
-        &statement.certificate,
-        &statement.chain,
+        &presented.statement.certificate,
+        &presented.statement.chain,
         anchors,
         expected.recipient,
         at,
     )?;
-    verify_es256(
-        &statement.certificate,
-        &envelope.signing_input(proof),
-        &proof.signature,
-    )?;
-    statement.admit(&accepted.passport, expected)?;
+    presented.complete(verdict, &accepted.passport, expected)?;
     Ok(VerifiedPresentation {
         accepted,
-        created: statement.created,
+        created: presented.statement.created,
     })
 }
 

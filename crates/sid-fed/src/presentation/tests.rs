@@ -5,8 +5,8 @@ use serde_json::json;
 
 use super::*;
 use crate::binding_passport::{AssuranceLevel, DEVELOPMENT_PASSPORT, Passport};
-use crate::passport_path::Classical;
 use crate::purpose::DEVELOPMENT_PURPOSES;
+use crate::recipient::ClassicalVerdict;
 use crate::test_certificates::{
     Stated, authority, current, key, name, purposes, signs, signs_certificates,
 };
@@ -127,7 +127,7 @@ fn expected() -> Expected<'static> {
 
 fn verify(jws: &[u8], expected: &Expected<'_>) -> Result<VerifiedPresentation, PresentationError> {
     verify_presentation(
-        &Classical,
+        &ClassicalVerdict,
         &DEVELOPMENT_PASSPORT,
         &DEVELOPMENT_PURPOSES,
         jws,
