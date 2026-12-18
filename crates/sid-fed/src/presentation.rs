@@ -322,6 +322,23 @@ pub struct Statement {
     /// The fields disclosed, as signed and not yet proven: each is checked
     /// against the certified root when the statement is admitted.
     pub disclosed_fields: Map<String, Value>,
+    /// The disclosure decision the fields come from; none for an entry by
+    /// identity alone, which discloses nothing and changes no snapshot.
+    pub disclosure: Option<DisclosureDecision>,
+}
+
+/// The holder's disclosure decision a presentation's fields come from, as
+/// its protected signer states it for the recipient
+/// (`arch/identity/identity-model.md` §recipient-federated-account).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisclosureDecision {
+    /// The revision of the Binding's approved snapshot the fields belong
+    /// to: from 1, rising with every whole replacement of that Binding.
+    pub revision: u64,
+    /// The presentation transfers that whole approved snapshot (the empty
+    /// one included), not only a subset of it: what the recipient holds of
+    /// an earlier revision is replaced, and a field absent here is gone.
+    pub complete: bool,
 }
 
 // The disclosed fields hold their values and the salts that open their
@@ -405,6 +422,7 @@ impl Statement {
             &statement["credential"],
             &[
                 "subject",
+                "disclosure",
                 "disclosed_fields",
                 "attestations",
                 "merkle_root",
@@ -412,6 +430,24 @@ impl Statement {
             ],
         )
         .ok_or(malformed("without exactly the credential members"))?;
+        let disclosure = match &credential["disclosure"] {
+            Value::Null => None,
+            decision => {
+                let decision = exactly(decision, &["revision", "complete"])
+                    .ok_or(malformed("with a disclosure decision of other members"))?;
+                Some(DisclosureDecision {
+                    revision: decision["revision"]
+                        .as_u64()
+                        .filter(|revision| {
+                            (1..=MAX_EXACT_INTEGER.unsigned_abs()).contains(revision)
+                        })
+                        .ok_or(malformed("with a disclosure revision out of range"))?,
+                    complete: decision["complete"]
+                        .as_bool()
+                        .ok_or(malformed("with a disclosure completeness not a boolean"))?,
+                })
+            }
+        };
         if text(credential, "subject")? != holder {
             return Err(malformed("for a subject other than its holder"));
         }
@@ -419,6 +455,10 @@ impl Statement {
             .as_object()
             .ok_or(malformed("without its disclosure maps"))?
             .clone();
+        // An entry by identity alone discloses nothing.
+        if disclosure.is_none() && !disclosed_fields.is_empty() {
+            return Err(malformed("disclosing fields without a disclosure decision"));
+        }
         let attestations = credential["attestations"]
             .as_object()
             .ok_or(malformed("without its disclosure maps"))?;
@@ -461,6 +501,7 @@ impl Statement {
             certificate,
             chain: certificates.collect(),
             disclosed_fields,
+            disclosure,
         })
     }
 
@@ -528,6 +569,9 @@ pub struct VerifiedPresentation {
     pub created: i64,
     /// The fields the holder disclosed, each proven in the certified Profile.
     pub disclosed: Vec<DisclosedField>,
+    /// The disclosure decision those fields come from, as signed; none for
+    /// an entry by identity alone.
+    pub disclosure: Option<DisclosureDecision>,
 }
 
 /// The passport `certificate` certifies its keys to sign. A stated key usage
@@ -637,6 +681,7 @@ pub fn verify_presentation(
         accepted,
         created: presented.statement.created,
         disclosed,
+        disclosure: presented.statement.disclosure,
     })
 }
 

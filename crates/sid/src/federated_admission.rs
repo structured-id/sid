@@ -243,6 +243,11 @@ pub struct Admitted {
     /// The fields the holder disclosed in the accepted presentation, each
     /// proven in the Profile its passport certifies; none for identity alone.
     pub disclosed: Vec<sid_fed::disclosure::DisclosedField>,
+    /// The disclosure decision those fields come from, as the holder
+    /// signed it; none for identity alone.
+    pub disclosure: Option<sid_fed::presentation::DisclosureDecision>,
+    /// The Profile root the accepted passport certifies.
+    pub root: [u8; 32],
 }
 
 /// Admit the outside identity the issuer of `connection` signed in as
@@ -300,6 +305,7 @@ pub async fn admit(
     let sid_fed::recipient::AcceptedPresentation {
         accepted,
         disclosed,
+        disclosure,
     } = identities
         .accept_presentation(presentation, &expected, &settings.status_policy, at)
         .await
@@ -352,10 +358,13 @@ pub async fn admit(
             RecordError::SubjectHeld => Refused::SubjectHeld,
             RecordError::Released | RecordError::Storage(_) => unavailable(e),
         })?;
+    let root = accepted.passport.merkle_root;
     Ok(Admitted {
         record,
         fence,
         disclosed,
+        disclosure,
+        root,
     })
 }
 

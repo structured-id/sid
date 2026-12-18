@@ -112,6 +112,9 @@ pub struct Accepted {
 pub struct AcceptedPresentation {
     pub accepted: Accepted,
     pub disclosed: Vec<DisclosedField>,
+    /// The disclosure decision the fields come from; none for an entry by
+    /// identity alone.
+    pub disclosure: Option<crate::presentation::DisclosureDecision>,
 }
 
 /// How a composition checks the signatures of what is presented: of a
@@ -1085,6 +1088,7 @@ impl<V: Verdict> Recipient<V> {
         Ok(AcceptedPresentation {
             accepted,
             disclosed,
+            disclosure: presented.statement.disclosure,
         })
     }
 

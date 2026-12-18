@@ -355,12 +355,30 @@ impl Issued {
     }
 
     /// The same presentation disclosing `disclosed_fields`, the root it
-    /// states being the passport's.
+    /// states being the passport's: the whole snapshot of revision 1 when it
+    /// discloses any field, else an entry by identity alone.
     pub fn presentation_disclosing(
         &self,
         challenge: &str,
         domain: &str,
         disclosed_fields: serde_json::Value,
+    ) -> Vec<u8> {
+        let disclosure = if disclosed_fields.as_object().is_some_and(|f| !f.is_empty()) {
+            json!({ "revision": 1, "complete": true })
+        } else {
+            serde_json::Value::Null
+        };
+        self.presentation_deciding(challenge, domain, disclosed_fields, disclosure)
+    }
+
+    /// The same presentation disclosing `disclosed_fields` under the
+    /// disclosure decision `disclosure` (null for identity alone).
+    pub fn presentation_deciding(
+        &self,
+        challenge: &str,
+        domain: &str,
+        disclosed_fields: serde_json::Value,
+        disclosure: serde_json::Value,
     ) -> Vec<u8> {
         let holder = format!("did:sid:{}", self.passport.binding_id);
         let x5c: Vec<String> = std::iter::once(&self.certificate)
@@ -378,6 +396,7 @@ impl Issued {
             "holder": holder,
             "credential": {
                 "subject": holder,
+                "disclosure": disclosure,
                 "disclosed_fields": disclosed_fields,
                 "attestations": {},
                 "merkle_root": format!("0x{}", hex::encode(self.passport.merkle_root)),

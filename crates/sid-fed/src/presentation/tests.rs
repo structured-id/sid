@@ -88,6 +88,7 @@ fn statement(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
         "holder": holder,
         "credential": {
             "subject": holder,
+            "disclosure": null,
             "disclosed_fields": {},
             "attestations": {},
             "merkle_root": format!("0x{}", hex::encode([7u8; 32])),
@@ -375,10 +376,36 @@ fn only_a_version_1_authentication_statement_is_read() {
     ] {
         assert!(matches!(refused(edit), PresentationError::Statement(_)));
     }
+    // A disclosure decision is null for identity alone, else exactly a
+    // revision from 1 within the exact-integer range and a completeness;
+    // fields without a decision are no entry by identity alone.
+    for edit in [
+        &(|v: &mut Value| {
+            v["credential"]["disclosure"] = json!({ "revision": 0, "complete": true })
+        }) as &dyn Fn(&mut Value),
+        &|v| {
+            v["credential"]["disclosure"] =
+                json!({ "revision": 9_007_199_254_740_992_u64, "complete": true })
+        },
+        &|v| v["credential"]["disclosure"] = json!({ "revision": 1, "complete": "yes" }),
+        &|v| v["credential"]["disclosure"] = json!({ "revision": 1 }),
+        &|v| {
+            v["credential"]["disclosure"] =
+                json!({ "revision": 1, "complete": true, "scope": "all" })
+        },
+        &|v| {
+            v["credential"]["disclosed_fields"] = json!({ "given_name": {} });
+        },
+    ] {
+        assert!(matches!(refused(edit), PresentationError::Statement(_)));
+    }
     assert_eq!(
-        refused(&|v| v["credential"]["disclosed_fields"] = json!({
-            "f1_email": { "value": "alice@sid.example.com" }
-        })),
+        refused(&|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": false });
+            v["credential"]["disclosed_fields"] = json!({
+                "f1_email": { "value": "alice@sid.example.com" }
+            });
+        }),
         PresentationError::Disclosure(crate::disclosure::DisclosureError::Malformed(
             "f1_email".into()
         ))
@@ -427,6 +454,7 @@ fn disclosing(root: [u8; 32], disclosed_fields: Value) -> Vec<u8> {
         v["credential"]["proof"]["x5c"] =
             json!([STANDARD.encode(passport_certifying(root, Some(signs())))]);
         v["credential"]["disclosed_fields"] = disclosed_fields;
+        v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
     }))
 }
 
@@ -444,6 +472,14 @@ fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
     assert_eq!(verified.disclosed.len(), 1);
     assert_eq!(verified.disclosed[0].name, "given_name");
     assert_eq!(verified.disclosed[0].value, "Dmitry");
+    assert_eq!(
+        verified.disclosure,
+        Some(DisclosureDecision {
+            revision: 1,
+            complete: true
+        }),
+        "the signed decision the fields come from"
+    );
 }
 
 // A presentation read before its passport is accepted prints neither the
