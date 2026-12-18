@@ -209,8 +209,11 @@ pub struct PendingOperation<O, P> {
 /// What execute's KE3 established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurrentPasswordCheck {
-    /// The change proved the current password.
+    /// This KE3 proved the current password now.
     Proven,
+    /// A repeat of an execute that already proved it (its reply was lost):
+    /// the same answer is owed, its effects are not repeated.
+    AlreadyProven,
     /// The change began no sign-in and sent no KE3.
     NotBegun,
     /// KE3 did not verify: a wrong current password.
@@ -1274,7 +1277,7 @@ where
                 }
                 (CurrentPassword::Proven, _) => {
                     op.current_password = CurrentPassword::Proven;
-                    Ok(CurrentPasswordCheck::Proven)
+                    Ok(CurrentPasswordCheck::AlreadyProven)
                 }
             }
         });

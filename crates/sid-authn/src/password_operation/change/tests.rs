@@ -390,6 +390,89 @@ async fn the_proven_current_password_releases_the_new_response() {
     }
 }
 
+/// A repeat of an already proven execute (its reply was lost) answers again
+/// but clears nothing: wrong guesses another change of the same owner made
+/// meanwhile stay charged, the change's budget keeps counting them, and the
+/// owner's sign-in stays open.
+#[tokio::test]
+async fn a_repeated_proven_execute_keeps_later_guesses_charged() {
+    let a = authority().await;
+    let (owner, password) = owner_with_password(&a).await;
+
+    // The first change proves the current password; its reply is lost.
+    let c = client(CURRENT);
+    let request = challenge_request(&password, &c, true);
+    let fixed = request.registration_request.clone();
+    let challenged = challenge(&a, &a.zkpp, change(owner, &password, true), request)
+        .await
+        .unwrap();
+    let proven = operation_of(&challenged);
+    let ke3 = finalization(
+        c,
+        CURRENT,
+        &challenged.credential_response,
+        &change_context(&proven, &fixed),
+    );
+    execute(
+        &a,
+        &a.zkpp,
+        change(owner, &password, true),
+        from(),
+        execute_request(&password, proven, ke3.clone()),
+    )
+    .await
+    .unwrap();
+
+    // A second change guesses wrong: one guess is charged.
+    let wrong = client(b"a wrong guess");
+    let request = challenge_request(&password, &wrong, true);
+    let fixed = request.registration_request.clone();
+    let challenged = challenge(&a, &a.zkpp, change(owner, &password, true), request)
+        .await
+        .unwrap();
+    let guessed = operation_of(&challenged);
+    let bad = finalization(
+        wrong,
+        b"a wrong guess",
+        &challenged.credential_response,
+        &change_context(&guessed, &fixed),
+    );
+    assert!(
+        execute(
+            &a,
+            &a.zkpp,
+            change(owner, &password, true),
+            from(),
+            execute_request(&password, guessed, bad),
+        )
+        .await
+        .is_err()
+    );
+
+    // The first change's execute is repeated and answers again.
+    let repeated = execute(
+        &a,
+        &a.zkpp,
+        change(owner, &password, true),
+        from(),
+        execute_request(&password, proven, ke3),
+    )
+    .await
+    .unwrap();
+    assert!(
+        RegistrationResponse::<PallasCipherSuite>::deserialize(&repeated.registration_response)
+            .is_ok()
+    );
+
+    // The wrong guess is still charged: only the rest of the budget remains.
+    let guesses = current_password_guesses(owner);
+    for left in 1..GUESSES {
+        assert!(a.anomaly.count_attempt(&guesses).await.unwrap(), "{left}");
+    }
+    assert!(!a.anomaly.count_attempt(&guesses).await.unwrap());
+    assert!(!a.anomaly.lockout_active(&owner.to_string()).await.unwrap());
+}
+
 /// A KE3 the client finished as an ordinary sign-in (the empty context)
 /// does not confirm a change: the confirmation is bound to this operation
 /// and its new request, so a relayed sign-in cannot authorize it.

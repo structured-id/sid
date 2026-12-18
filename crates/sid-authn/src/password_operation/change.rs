@@ -330,6 +330,9 @@ pub async fn execute<H: PasswordChangeHost>(
                 .await
                 .map_err(|e| SignInRefusal::Unavailable(e.to_string()))?;
         }
+        // The budget was cleared when this operation was proven; clearing it
+        // again would forget wrong guesses other changes made since.
+        CurrentPasswordCheck::AlreadyProven => {}
     }
     let registration_response = operations
         .fixed_opaque_start(zkpp, &id, |op| {
