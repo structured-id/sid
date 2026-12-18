@@ -64,14 +64,6 @@ fn sign_in_with(
     let ceremonies: Arc<dyn sid_plugin::CeremonyStateStore> = storage.clone();
     let primary = Box::new(sid_authn::opaque::PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: std::collections::HashMap<
-        sid_plugin::crypto::CurveId,
-        Box<dyn OpaqueOperations>,
-    > = std::collections::HashMap::new();
-    verifiers.insert(
-        sid_plugin::crypto::CurveId::Pallas,
-        Box::new(sid_authn::opaque::PallasOpaque::new()),
-    );
     SignIn::new(SignInParts {
         storage,
         jwt,
@@ -91,9 +83,7 @@ fn sign_in_with(
         geoip: Arc::new(sid_authn::geoip::GeoIpChain::empty(cache)),
         captcha_gate: sid_authn::captcha::CaptchaGate::new(ceremonies, keys()),
         captcha_provider: Arc::new(sid_authn::captcha::SidPowProvider::new([0u8; 32], 4, 300)),
-        opaque: Arc::new(sid_authn::opaque::OpaqueRouter::new(
-            primary, verifiers, setup,
-        )),
+        opaque: Arc::new(sid_authn::opaque::OpaqueRouter::new(primary, setup)),
         keys: keys(),
     })
 }

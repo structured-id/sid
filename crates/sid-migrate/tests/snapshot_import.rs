@@ -372,7 +372,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     };
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
     use sid_plugin::crypto::{CurveId, StoredCredential};
-    use std::{collections::HashMap, sync::Arc};
+    use std::sync::Arc;
 
     use sid_plugin::history_keys::HistoryKeyStore;
     let org = sid_core::models::Organization::implicit_community("sid.example.com");
@@ -395,12 +395,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     let setup = server_setup::load_or_create(&source, &keys, FIELD, &PallasOpaque::new())
         .await
         .unwrap();
-    let router = |setup| {
-        let mut providers: HashMap<CurveId, Box<dyn sid_plugin::crypto::OpaqueOperations>> =
-            HashMap::new();
-        providers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-        OpaqueRouter::new(Box::new(PallasOpaque::new()), providers, setup)
-    };
+    let router = |setup| OpaqueRouter::new(Box::new(PallasOpaque::new()), setup);
     let before = router(setup);
     let password = b"Rest0redStr0ngP@ss1";
     let identifier = *uuid::Uuid::now_v7().as_bytes();

@@ -70,15 +70,7 @@ fn opaque() -> Arc<OpaqueRouter> {
     use sid_plugin::crypto::OpaqueOperations;
     let primary = Box::new(sid_authn::opaque::PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: std::collections::HashMap<
-        sid_plugin::crypto::CurveId,
-        Box<dyn OpaqueOperations>,
-    > = std::collections::HashMap::new();
-    verifiers.insert(
-        sid_plugin::crypto::CurveId::Pallas,
-        Box::new(sid_authn::opaque::PallasOpaque::new()),
-    );
-    Arc::new(OpaqueRouter::new(primary, verifiers, setup))
+    Arc::new(OpaqueRouter::new(primary, setup))
 }
 
 async fn requirements() -> LoginRequirements {

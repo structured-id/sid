@@ -71,12 +71,7 @@ pub(super) fn zkpp_without_proofs() -> ZkppOpaqueServer {
     use sid_plugin::crypto::OpaqueOperations;
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let providers = [(
-        CurveId::Pallas,
-        Box::new(PallasOpaque::new()) as Box<dyn OpaqueOperations>,
-    )]
-    .into();
-    let router = OpaqueRouter::new(primary, providers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     ZkppOpaqueServer::new(
         &router,
         vec![],
@@ -378,12 +373,7 @@ async fn saturated_finish_preserves_the_operation_for_an_exact_retry() {
     ops.proof_permits = Arc::new(Semaphore::new(1));
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let providers = [(
-        CurveId::Pallas,
-        Box::new(PallasOpaque::new()) as Box<dyn OpaqueOperations>,
-    )]
-    .into();
-    let router = OpaqueRouter::new(primary, providers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     let shape = CircuitShape {
         policy: CE_DEFAULT_POLICY,
         history_domains: 1,
@@ -1151,12 +1141,7 @@ async fn a_depth_edit_compares_its_window_through_committed_changes() {
     // One epoch throughout: every comparison is in one domain.
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let providers = [(
-        CurveId::Pallas,
-        Box::new(PallasOpaque::new()) as Box<dyn OpaqueOperations>,
-    )]
-    .into();
-    let router = OpaqueRouter::new(primary, providers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     let shape = CircuitShape {
         policy: CE_DEFAULT_POLICY,
         history_domains: 1,

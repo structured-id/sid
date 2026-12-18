@@ -2,7 +2,6 @@
 //! The change sequence over a real store, OPAQUE and attempt counters: what
 //! each step requires, what it releases and what stays charged.
 
-use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use rand::rand_core::UnwrapErr;
@@ -184,9 +183,7 @@ async fn authority() -> Authority {
     );
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    let router = OpaqueRouter::new(primary, verifiers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     let zkpp = Arc::new(
         ZkppOpaqueServer::new(
             &router,

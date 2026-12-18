@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -15,10 +14,7 @@ use crate::opaque::{PallasOpaque, RistrettoOpaque};
 /// fresh server setup, as `load_or_create` gives a new installation.
 fn router_on(primary: Box<dyn OpaqueOperations>) -> OpaqueRouter {
     let setup = primary.create_setup(None).expect("setup");
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+    OpaqueRouter::new(primary, setup)
 }
 
 fn router() -> OpaqueRouter {

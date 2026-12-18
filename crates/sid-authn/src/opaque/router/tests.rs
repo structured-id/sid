@@ -4,28 +4,35 @@ use rand::rngs::SysRng;
 use super::*;
 use crate::opaque::{P256Opaque, P384Opaque, P521Opaque, PallasOpaque, RistrettoOpaque};
 
-fn build_ristretto_router() -> OpaqueRouter {
-    let primary = Box::new(RistrettoOpaque::new());
-    let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    verifiers.insert(CurveId::P384, Box::new(P384Opaque::new()));
-    verifiers.insert(CurveId::P521, Box::new(P521Opaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+/// `provider` with a fresh setup of its own suite.
+fn with_setup(
+    provider: Box<dyn OpaqueOperations>,
+) -> (Box<dyn OpaqueOperations>, OpaqueSetupHandle) {
+    let setup = provider.create_setup(None).unwrap();
+    (provider, setup)
 }
 
+/// A Ristretto255 primary retaining every other suite, each with its own setup.
+fn build_ristretto_router() -> OpaqueRouter {
+    let (primary, setup) = with_setup(Box::new(RistrettoOpaque::new()));
+    let retained: [Box<dyn OpaqueOperations>; 4] = [
+        Box::new(PallasOpaque::new()),
+        Box::new(P256Opaque::new()),
+        Box::new(P384Opaque::new()),
+        Box::new(P521Opaque::new()),
+    ];
+    retained
+        .into_iter()
+        .fold(OpaqueRouter::new(primary, setup), |router, provider| {
+            let (provider, setup) = with_setup(provider);
+            router.retaining(provider, setup).unwrap()
+        })
+}
+
+/// A Pallas primary and nothing retained, as a deployment builds it.
 fn build_pallas_router() -> OpaqueRouter {
-    let primary = Box::new(PallasOpaque::new());
-    let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    verifiers.insert(CurveId::P384, Box::new(P384Opaque::new()));
-    verifiers.insert(CurveId::P521, Box::new(P521Opaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+    let (primary, setup) = with_setup(Box::new(PallasOpaque::new()));
+    OpaqueRouter::new(primary, setup)
 }
 
 #[test]
@@ -131,14 +138,83 @@ fn test_full_flow_via_router() {
     );
 }
 
+/// One suite has one setup: retaining a second one for a suite already
+/// served is refused, so a credential cannot be run against the wrong one.
+#[test]
+fn a_second_setup_for_a_suite_is_refused() {
+    let router = build_pallas_router();
+    let (provider, setup) = with_setup(Box::new(PallasOpaque::new()));
+    assert!(matches!(
+        router.retaining(provider, setup),
+        Err(OpaqueError::InvalidSetup(_))
+    ));
+}
+
+/// A retained suite's credential signs in under that suite's own setup.
+#[test]
+fn a_retained_suite_signs_in_under_its_own_setup() {
+    use crate::opaque::ristretto::DefaultCipherSuite;
+    use sid_opaque_ke::{
+        ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+        ClientRegistrationFinishParameters,
+    };
+
+    let (retained, retained_setup) = with_setup(Box::new(RistrettoOpaque::new()));
+    // Its credential registered while Ristretto255 was primary, under its setup.
+    let earlier = OpaqueRouter::new(
+        Box::new(RistrettoOpaque::new()),
+        retained.setup_from_bytes(&retained_setup.0).unwrap(),
+    );
+    let (credential_id, password) = (b"carol@sid.example.com", b"retained-password");
+    let mut rng = UnwrapErr(SysRng);
+    let start = ClientRegistration::<DefaultCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, _) = earlier
+        .registration_start(&start.message.serialize(), credential_id)
+        .unwrap();
+    let upload = start
+        .state
+        .finish(
+            &mut rng,
+            password,
+            sid_opaque_ke::RegistrationResponse::<DefaultCipherSuite>::deserialize(&response)
+                .unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    let stored = earlier
+        .registration_finish(&upload.message.serialize())
+        .unwrap();
+
+    // Now Pallas is primary and Ristretto255 is retained with that setup.
+    let (primary, setup) = with_setup(Box::new(PallasOpaque::new()));
+    let router = OpaqueRouter::new(primary, setup)
+        .retaining(retained, retained_setup)
+        .unwrap();
+    let login = ClientLogin::<DefaultCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, state) = router
+        .login_start(&stored, &login.message.serialize(), credential_id, &[])
+        .unwrap();
+    let finish = login
+        .state
+        .finish(
+            &mut rng,
+            password,
+            sid_opaque_ke::CredentialResponse::<DefaultCipherSuite>::deserialize(&response)
+                .unwrap(),
+            ClientLoginFinishParameters::default(),
+        )
+        .unwrap();
+    let key = router
+        .login_finish(&state, &finish.message.serialize(), &[])
+        .unwrap();
+    assert_eq!(key.expose_secret(), &finish.session_key[..]);
+}
+
 #[test]
 fn test_unsupported_curve_rejected() {
-    // Build a router with only Ristretto255 — P384 should be unsupported
-    let primary = Box::new(RistrettoOpaque::new());
-    let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    let router = OpaqueRouter::new(primary, verifiers, setup);
+    // A router with only Ristretto255: P384 is unsupported.
+    let (primary, setup) = with_setup(Box::new(RistrettoOpaque::new()));
+    let router = OpaqueRouter::new(primary, setup);
 
     let cred = StoredCredential {
         curve: CurveId::P384,
@@ -146,6 +222,24 @@ fn test_unsupported_curve_rejected() {
     };
     let result = router.login_start(&cred, b"request", b"id", &[]);
     assert!(matches!(result, Err(OpaqueError::UnsupportedCurve(_))));
+}
+
+/// A stored credential of a suite the router holds no setup for is refused
+/// as unsupported. Bug prevented: the router handed its one primary setup to
+/// whichever provider matched the credential's curve, so a P-256 record was
+/// run against the Pallas setup instead of being refused.
+#[test]
+fn a_credential_without_its_own_setup_is_refused() {
+    let router = build_pallas_router();
+    let cred = StoredCredential {
+        curve: CurveId::P256,
+        data: vec![0; 64],
+    };
+    let result = router.login_start(&cred, b"request", b"id", &[]);
+    assert!(
+        matches!(result, Err(OpaqueError::UnsupportedCurve(CurveId::P256))),
+        "{result:?}"
+    );
 }
 
 #[test]

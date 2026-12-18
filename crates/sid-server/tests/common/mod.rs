@@ -20,7 +20,7 @@ use sid_authn::data_export::DataExportService;
 use sid_authn::jwt::JwtService;
 use sid_authn::magic_link::MagicLinkService;
 use sid_authn::oauth2::OAuth2Server;
-use sid_authn::opaque::{OpaqueRouter, P256Opaque, PallasOpaque, RistrettoOpaque};
+use sid_authn::opaque::{OpaqueRouter, PallasOpaque};
 use sid_authn::opaque_zkpp::{ZkppConfig, ZkppOpaqueServer};
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
@@ -30,7 +30,7 @@ use sid_pake_core::verifier::ZkppVerifier;
 use sid_plugin::StorageBackend;
 use sid_plugin::audit::{AuditLog, VerifyResult};
 use sid_plugin::cache::NoCacheBackend;
-use sid_plugin::crypto::{CurveId, OpaqueOperations};
+use sid_plugin::crypto::OpaqueOperations;
 use sid_plugin::event_bus::InProcessEventBus;
 use sid_server::feature_flags::FeatureFlagService;
 use sid_server::grpc::{
@@ -41,7 +41,6 @@ use sid_server::grpc::{
     project_service::ProjectServiceImpl,
     security_service::SecurityServiceImpl,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
 
@@ -304,11 +303,7 @@ fn opaque_router(
     primary: Box<PallasOpaque>,
     setup: sid_plugin::crypto::OpaqueSetupHandle,
 ) -> Arc<OpaqueRouter> {
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    Arc::new(OpaqueRouter::new(primary, verifiers, setup))
+    Arc::new(OpaqueRouter::new(primary, setup))
 }
 
 pub fn test_profile() -> Profile {

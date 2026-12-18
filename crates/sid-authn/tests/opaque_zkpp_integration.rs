@@ -7,7 +7,6 @@
 //! Keygen is expensive, so params/keys are generated once per circuit shape
 //! and shared across all tests.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -101,9 +100,7 @@ fn key_manager() -> std::sync::Arc<dyn KeyManager> {
 fn router() -> OpaqueRouter {
     let primary = PallasOpaque::new();
     let setup = primary.create_setup(None).expect("setup");
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    OpaqueRouter::new(Box::new(primary), verifiers, setup)
+    OpaqueRouter::new(Box::new(primary), setup)
 }
 
 /// A ZKPP server on `router`'s setup verifying `domains` shapes.

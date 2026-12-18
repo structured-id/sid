@@ -127,12 +127,10 @@ impl PasswordSignInHost for Host {
 async fn host() -> Host {
     let primary = Box::new(RistrettoOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
     let ceremonies: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
     Host {
         store: SqliteBackend::new_in_memory().await.unwrap(),
-        router: OpaqueRouter::new(primary, verifiers, setup),
+        router: OpaqueRouter::new(primary, setup),
         pending: ChallengeStore::new(
             ceremonies.clone(),
             key_manager(),

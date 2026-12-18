@@ -197,9 +197,9 @@ fn sign_in(
         .unwrap();
 }
 
-/// The deployment's router registers new passwords on Pallas and verifies
-/// every curve this build implements; a password registered through one
-/// replica's router signs in through another's over the same store.
+/// The deployment's router registers and verifies on Pallas under the one
+/// stored setup; a password registered through one replica's router signs
+/// in through another's over the same store.
 #[tokio::test]
 async fn replicas_share_the_router_setup() {
     use rand::rand_core::UnwrapErr;
@@ -215,18 +215,8 @@ async fn replicas_share_the_router_setup() {
     let first = router(&storage, keys.as_ref(), FIELD).await.unwrap();
     let second = router(&storage, keys.as_ref(), FIELD).await.unwrap();
     assert_eq!(first.primary_curve(), CurveId::Pallas);
-    let mut curves = second.supported_curves();
-    curves.sort_by_key(|c| *c as u8);
-    assert_eq!(
-        curves,
-        vec![
-            CurveId::Pallas,
-            CurveId::Ristretto255,
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521
-        ]
-    );
+    // Only the suite whose setup the store keeps.
+    assert_eq!(second.supported_curves(), vec![CurveId::Pallas]);
 
     let (identifier, password) = (b"credential-1", b"correct horse");
     let mut rng = UnwrapErr(SysRng);
