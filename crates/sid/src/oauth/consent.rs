@@ -244,23 +244,35 @@ impl OAuth {
     /// The value each claim this issuer discloses has in Profile `profile`
     /// now, from one version of it: its names, username and primary
     /// contacts are read from one consistent state of the store, so a review
-    /// and its commit each see a whole version, never a mix.
+    /// and its commit each see a whole version, never a mix. A Federated
+    /// reference answers from the disclosure its identity proved and this
+    /// installation kept, never from local contacts; the decision's commit
+    /// reads the same source again under its transaction.
     pub(crate) async fn current_values(
         &self,
         profile: sid_core::models::ProfileId,
-    ) -> Result<Vec<(&'static str, DisclosedValue)>, SidError> {
-        Ok(self
+    ) -> Result<sid_core::models::consent::ClaimValues, SidError> {
+        let Some(found) = self
             .storage
             .get_profile_with_primary_contacts(profile)
             .await?
-            .map(|found| {
-                sid_core::models::consent::claim_values(
-                    &found.profile,
-                    found.email.as_ref(),
-                    found.phone.as_ref(),
-                )
-            })
-            .unwrap_or_default())
+        else {
+            return Ok(sid_core::models::consent::ClaimValues {
+                values: Vec::new(),
+                whole: true,
+            });
+        };
+        let admitted = if found.profile.profile_type == sid_core::models::ProfileType::Federated {
+            self.storage.admitted_disclosure(profile).await?
+        } else {
+            None
+        };
+        Ok(sid_core::models::consent::claim_values(
+            &found.profile,
+            found.email.as_ref(),
+            found.phone.as_ref(),
+            admitted.as_ref(),
+        ))
     }
 
     /// The disclosure Profile `profile` holds for client `client_id` now, as
@@ -296,19 +308,14 @@ impl OAuth {
             if !subscribed {
                 return Ok(held);
             }
-            let values = match self.current_values(profile).await {
+            let current_values = match self.current_values(profile).await {
                 Ok(values) => values,
                 Err(e) => {
                     tracing::warn!(error = %e, "subscribed delivery: Profile values unreadable");
                     return Ok(held);
                 }
             };
-            let Some(updates) = current.subscribed_delivery(|grant| {
-                disclosed_for(
-                    &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
-                    &values,
-                )
-            }) else {
+            let Some(updates) = current.subscribed_delivery_from(&current_values) else {
                 return Ok(held);
             };
             // Delivered with the token the sign-in issues.
@@ -345,7 +352,7 @@ impl OAuth {
         operation: &AuthorizationOperation,
     ) -> Result<Vec<(String, Option<DisclosedValue>)>, SidError> {
         let values = self.current_values(operation.profile_id).await?;
-        Ok(operation.shown(&values))
+        Ok(operation.shown(&values.values))
     }
 
     /// The operation `id` at `issuer`, for `session`, the browser's IdP

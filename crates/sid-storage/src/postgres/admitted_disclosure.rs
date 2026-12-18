@@ -16,7 +16,10 @@ fn corrupt(what: &str) -> SidError {
 }
 
 /// The kept disclosure of `profile` read on `executor`.
-async fn kept<'e, E>(executor: E, profile: ProfileId) -> SidResult<Option<AdmittedDisclosure>>
+pub(super) async fn kept<'e, E>(
+    executor: E,
+    profile: ProfileId,
+) -> SidResult<Option<AdmittedDisclosure>>
 where
     E: sqlx::PgExecutor<'e>,
 {

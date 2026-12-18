@@ -48,21 +48,24 @@ fn values(disclosure: &AdmittedDisclosure) -> SidResult<Params> {
         .with("now", super::time(jiff::Timestamp::now())))
 }
 
+/// The kept disclosure of `profile`, read in `tx`.
+pub(super) fn kept_in(
+    tx: &super::Statements<'_>,
+    profile: ProfileId,
+) -> SidResult<Option<AdmittedDisclosure>> {
+    let rows = tx.run(
+        &format!("MATCH (d:SidAdmittedDisclosure) WHERE d.profile_id = $id RETURN {FIELDS}"),
+        Params::default().with("id", profile_value(profile)),
+    )?;
+    rows.first().map(|row| kept(row, profile)).transpose()
+}
+
 impl CoordinodeBackend {
     pub(super) async fn admitted_disclosure(
         &self,
         profile: ProfileId,
     ) -> SidResult<Option<AdmittedDisclosure>> {
-        self.read(move |tx| {
-            let rows = tx.run(
-                &format!(
-                    "MATCH (d:SidAdmittedDisclosure) WHERE d.profile_id = $id RETURN {FIELDS}"
-                ),
-                Params::default().with("id", profile_value(profile)),
-            )?;
-            rows.first().map(|row| kept(row, profile)).transpose()
-        })
-        .await
+        self.read(move |tx| kept_in(tx, profile)).await
     }
 
     pub(super) async fn set_admitted_disclosure(

@@ -2037,7 +2037,9 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                             .profile_phones
                             .values()
                             .find(|p| p.profile_id == owner && p.is_primary),
+                        inner.admitted_disclosures.get(&owner),
                     )
+                    .values
                 })
                 .unwrap_or_default();
             if decided.shown(&values) != shown {

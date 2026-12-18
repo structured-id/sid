@@ -325,16 +325,26 @@ impl AuthorizationOperationStore for SqliteBackend {
                     .map_err(storage("roll back an approval for an inactive client"))?;
                 return Ok(DecisionOutcome::NotFound);
             }
-            let values = Self::profile_contacts_on(&mut tx, decided.profile_id)
-                .await?
-                .map(|found| {
+            let values = match Self::profile_contacts_on(&mut tx, decided.profile_id).await? {
+                Some(found) => {
+                    // A Federated reference answers only from the disclosure
+                    // its identity proved, read under the same write lock.
+                    let admitted =
+                        if found.profile.profile_type == sid_core::models::ProfileType::Federated {
+                            super::admitted_disclosure::kept(&mut *tx, decided.profile_id).await?
+                        } else {
+                            None
+                        };
                     sid_core::models::consent::claim_values(
                         &found.profile,
                         found.email.as_ref(),
                         found.phone.as_ref(),
+                        admitted.as_ref(),
                     )
-                })
-                .unwrap_or_default();
+                    .values
+                }
+                None => Vec::new(),
+            };
             if decided.shown(&values) != shown {
                 tx.rollback()
                     .await

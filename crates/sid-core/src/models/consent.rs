@@ -431,10 +431,78 @@ pub fn allowed_sharing(request: &ClaimRequest, has_value: bool) -> Vec<ClaimShar
     .collect()
 }
 
-/// The value each claim this issuer discloses has in `profile` with its
-/// primary `email` and `phone`: its names, its username and those contacts
-/// (OIDC Core 1.0 §5.1). A claim without a value is absent.
+/// The claims an admitted outside identity's kept disclosure can answer, by
+/// the field name its presentation proved. The formatted `name` is no
+/// proven field: it is never answered from a disclosure.
+const ADMITTED_CLAIMS: [&str; 6] = [
+    "given_name",
+    "family_name",
+    "middle_name",
+    "preferred_username",
+    "email",
+    "phone_number",
+];
+
+/// What a recipient knows of a Profile's claim values now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimValues {
+    /// Each claim with its value; a claim without one is absent.
+    pub values: Vec<(&'static str, DisclosedValue)>,
+    /// Whether an absent claim is known to have no value. False for an
+    /// admitted outside identity whose kept disclosure is only part of its
+    /// revision: a claim it does not show may still hold one.
+    pub whole: bool,
+}
+
+/// The value each claim this issuer discloses has in `profile` now.
+///
+/// A local Profile answers from its own names, username and primary `email`
+/// and `phone` (OIDC Core 1.0 §5.1). A Federated reference answers only from
+/// `admitted`, the disclosure its identity proved and this installation
+/// kept: never from local contacts or names, which the reference does not
+/// hold. Its fields are self-declared by the source Profile, so no claim
+/// states a verification.
 pub fn claim_values(
+    profile: &super::Profile,
+    email: Option<&super::ProfileEmail>,
+    phone: Option<&super::ProfilePhone>,
+    admitted: Option<&super::admitted_disclosure::AdmittedDisclosure>,
+) -> ClaimValues {
+    if profile.profile_type == super::ProfileType::Federated {
+        let Some(admitted) = admitted else {
+            // Nothing disclosed yet: nothing is known of any claim.
+            return ClaimValues {
+                values: Vec::new(),
+                whole: false,
+            };
+        };
+        let values = admitted
+            .values
+            .iter()
+            .filter_map(|field| {
+                let name = ADMITTED_CLAIMS.iter().find(|name| **name == field.name)?;
+                Some((
+                    *name,
+                    DisclosedValue {
+                        value: field.value.clone(),
+                        verified: None,
+                    },
+                ))
+            })
+            .collect();
+        return ClaimValues {
+            values,
+            whole: admitted.complete,
+        };
+    }
+    ClaimValues {
+        values: local_claim_values(profile, email, phone),
+        whole: true,
+    }
+}
+
+/// The values of a local Profile's own names, username and contacts.
+fn local_claim_values(
     profile: &super::Profile,
     email: Option<&super::ProfileEmail>,
     phone: Option<&super::ProfilePhone>,
@@ -677,6 +745,31 @@ impl ConsentRecord {
                     && g.claim_type == request.claim_type
                     && request.admits(g.mode.sharing())
             })
+        })
+    }
+
+    /// What this consent's subscriptions deliver from `current`, the claim
+    /// values the Profile holds now ([`claim_values`]). When `current` is
+    /// only part of a revision (an outside identity's partial disclosure),
+    /// a grant whose claim it does not show leaves the whole consent as it
+    /// is: absence there is no deletion, and the earlier value is no value
+    /// of the new revision, so nothing is rewritten until a whole snapshot
+    /// replaces it.
+    pub fn subscribed_delivery_from(&self, current: &ClaimValues) -> Option<Vec<DisclosureUpdate>> {
+        let unknown = |grant: &ClaimGrant| {
+            !current
+                .values
+                .iter()
+                .any(|(name, _)| *name == grant.claim_name)
+        };
+        if !current.whole && self.grants.iter().any(|g| g.is_active() && unknown(g)) {
+            return None;
+        }
+        self.subscribed_delivery(|grant| {
+            disclosed_for(
+                &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
+                &current.values,
+            )
         })
     }
 

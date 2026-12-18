@@ -152,11 +152,22 @@ async fn shared_values(
     .map_err(storage("lock the reviewed phone"))?
     .map(|r| r.into_domain())
     .transpose()?;
+    let found = found.into_domain()?;
+    // A Federated reference answers only from the disclosure its identity
+    // proved; its writer locks the profile row, so it too holds until this
+    // decision commits.
+    let admitted = if found.profile_type == sid_core::models::ProfileType::Federated {
+        super::admitted_disclosure::kept(&mut **tx, profile).await?
+    } else {
+        None
+    };
     Ok(sid_core::models::consent::claim_values(
-        &found.into_domain()?,
+        &found,
         email.as_ref(),
         phone.as_ref(),
-    ))
+        admitted.as_ref(),
+    )
+    .values)
 }
 
 /// Write `decided` over the locked row it was read from.

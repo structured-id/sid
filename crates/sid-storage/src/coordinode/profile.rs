@@ -714,11 +714,20 @@ pub(super) fn held_claim_values(
     }
     let email = primary(tx, "SidEmail", EMAIL, profile, email)?;
     let phone = primary(tx, "SidPhone", PHONE, profile, phone)?;
+    // A Federated reference answers only from the disclosure its identity
+    // proved; its writer claims the profile node too, so it conflicts.
+    let admitted = if found.profile_type == sid_core::models::ProfileType::Federated {
+        super::admitted_disclosure::kept_in(tx, profile)?
+    } else {
+        None
+    };
     Ok(sid_core::models::consent::claim_values(
         &found,
         email.as_ref(),
         phone.as_ref(),
-    ))
+        admitted.as_ref(),
+    )
+    .values)
 }
 
 /// Make `id` of `label` `profile`'s primary contact at `at`; false when the

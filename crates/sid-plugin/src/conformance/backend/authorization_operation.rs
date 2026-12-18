@@ -29,6 +29,19 @@ async fn awaiting(backend: &dyn StorageBackend) -> (AuthorizationOperation, Sess
         .create_profile(&profile, test_audit())
         .await
         .unwrap();
+    awaiting_for(backend, profile.id).await
+}
+
+/// A stored operation awaiting consent through a stored session of the
+/// stored Profile `profile`, with that session.
+async fn awaiting_for(
+    backend: &dyn StorageBackend,
+    profile: sid_core::models::ProfileId,
+) -> (AuthorizationOperation, Session) {
+    let profile = sid_core::models::Profile {
+        id: profile,
+        ..create_test_profile("authorization")
+    };
     let mut session = create_test_session(profile.id);
     session.amr = vec!["pwd".into()];
     session.assurance_level = AuthLevel::Basic;
@@ -368,6 +381,189 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
             .unwrap(),
         DecisionOutcome::Replayed(_)
     ));
+}
+
+/// A local Federated reference record of a fresh outside identity, keeping
+/// `email` as the whole disclosure of revision 1.
+async fn federated_reference(
+    backend: &dyn StorageBackend,
+    email: &str,
+) -> sid_core::models::ProfileId {
+    use sid_core::models::admitted_disclosure::{AdmittedDisclosure, AdmittedValue};
+    let mut profile = sid_core::models::Profile::new(None::<&str>);
+    profile.profile_type = sid_core::models::ProfileType::Federated;
+    let principal = sid_core::models::Principal::new_federated_subject(
+        profile.id,
+        &format!(
+            "https://issuer{}.sid.example.com/i/r",
+            Uuid::now_v7().simple()
+        ),
+        &Uuid::now_v7().to_string(),
+    );
+    backend
+        .register_profile(
+            &sid_core::models::NewRegistration {
+                profile: profile.clone(),
+                principal,
+                email: None,
+                phone: None,
+                credential: None,
+                source: None,
+                target: sid_core::models::RegistrationTarget::NewProfile,
+                history: None,
+                enrollment: None,
+                source_recording: sid_core::models::SourceRecording::AsGiven,
+                webauthn_user_handle: None,
+            },
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let kept = AdmittedDisclosure {
+        local_reference: profile.id,
+        revision: 1,
+        complete: true,
+        root: [1; 32],
+        assurance: 0,
+        values: vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: email.into(),
+        }],
+    };
+    assert!(
+        backend
+            .set_admitted_disclosure(&kept, None, test_audit())
+            .await
+            .unwrap()
+    );
+    profile.id
+}
+
+/// An admitted outside identity's decision is judged on the disclosure its
+/// identity proved, read again inside the commit, and on nothing local: a
+/// contact held on the reference record is never mixed in, and a disclosure
+/// kept after the review makes the approval stale. Bug prevented: a local
+/// contact shown or granted as the outside identity's value, or an approval
+/// of a value the identity no longer discloses.
+pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
+    backend: &dyn StorageBackend,
+) {
+    let kept = format!("kept-{}@sid.example.com", Uuid::now_v7().simple());
+    let reference = federated_reference(backend, &kept).await;
+    let shown = || {
+        vec![
+            (
+                "email".to_owned(),
+                Some(DisclosedValue {
+                    value: kept.clone(),
+                    verified: None,
+                }),
+            ),
+            ("phone".to_owned(), None),
+        ]
+    };
+    let approve_kept = AuthorizationDecision::Approve {
+        choices: vec![
+            ClaimChoice {
+                name: "email".into(),
+                claim_type: ClaimType::Data,
+                sharing: ClaimSharing::Subscribed,
+                disclosed: Some(DisclosedValue {
+                    value: kept.clone(),
+                    verified: None,
+                }),
+            },
+            ClaimChoice {
+                name: "phone".into(),
+                claim_type: ClaimType::Data,
+                sharing: ClaimSharing::None,
+                disclosed: None,
+            },
+        ],
+    };
+
+    // A contact held on the reference itself is not the identity's.
+    let at = Timestamp::now();
+    backend
+        .create_profile_email(
+            &sid_core::models::ProfileEmail {
+                id: sid_core::models::ProfileEmailId::new(),
+                profile_id: reference,
+                email: format!("local-{}@sid.example.com", Uuid::now_v7().simple()),
+                label: sid_core::models::EmailLabel::Personal,
+                custom_label: None,
+                is_primary: true,
+                verified: true,
+                verified_at: Some(at),
+                created_at: at,
+                updated_at: at,
+            },
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let (operation, session) = awaiting_for(backend, reference).await;
+    let recorded = backend
+        .decide_authorization_operation(
+            operation.id,
+            session.id,
+            0,
+            &approve_kept,
+            &shown(),
+            None,
+            Timestamp::now(),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(recorded, DecisionOutcome::Recorded(_)),
+        "{recorded:?}"
+    );
+    let granted = backend
+        .get_consent_by_client(reference, &operation.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let email = granted
+        .grants
+        .iter()
+        .find(|g| g.claim_name == "email")
+        .unwrap();
+    assert_eq!(email.disclosed.as_ref().map(|v| &v.value), Some(&kept));
+
+    // A newer disclosure kept after the review: the approval is stale.
+    let other = federated_reference(backend, &kept).await;
+    let (operation, session) = awaiting_for(backend, other).await;
+    let held = backend.admitted_disclosure(other).await.unwrap().unwrap();
+    let newer = sid_core::models::admitted_disclosure::AdmittedDisclosure {
+        revision: 2,
+        values: Vec::new(),
+        ..held.clone()
+    };
+    assert!(
+        backend
+            .set_admitted_disclosure(&newer, Some(&held), test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend
+            .decide_authorization_operation(
+                operation.id,
+                session.id,
+                0,
+                &approve_kept,
+                &shown(),
+                None,
+                Timestamp::now(),
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        DecisionOutcome::Stale
+    );
 }
 
 /// A consent revoked and then approved again holds only what the new

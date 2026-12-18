@@ -574,7 +574,7 @@ impl OAuth {
         // A claim the Profile has no value for offers no choice, so it needs
         // no decision until a value exists; its absence is not a refusal.
         // The Profile is read only here, where that changes the answer.
-        let values = self.current_values(profile).await?;
+        let values = self.current_values(profile).await?.values;
         Ok(undecided
             .iter()
             .any(|request| sid_core::models::consent::disclosed_for(request, &values).is_some()))
