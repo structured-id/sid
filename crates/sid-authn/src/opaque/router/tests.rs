@@ -1,6 +1,10 @@
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 
+use sid_plugin::crypto::{
+    CurveId, LoginState, OpaqueError, OpaqueOperations, OpaqueSetupHandle, StoredCredential,
+};
+
 use super::*;
 use crate::opaque::{P256Opaque, P384Opaque, P521Opaque, PallasOpaque, RistrettoOpaque};
 

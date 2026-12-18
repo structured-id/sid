@@ -2,14 +2,18 @@
 //! OPAQUE protocol abstractions.
 //!
 //! [`OpaqueOperations`] is the trait boundary for OPAQUE operations bound to a
-//! specific elliptic curve; implementations live in `sid-authn`, which also
-//! holds the router that dispatches by curve.
+//! specific elliptic curve; implementations live in `sid-authn`. The
+//! [`OpaqueRouter`] dispatching to them with each suite's own setup is here,
+//! so every edition's router is this one.
 //!
 //! The low-level primitives are not here: `CryptoPrimitives` and its errors
 //! belong to `sid-crypto`, independently of field-key management and the
 //! identity engine.
 
 use std::fmt;
+
+mod router;
+pub use router::OpaqueRouter;
 
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Serialize};
