@@ -826,6 +826,25 @@ impl OAuth {
             _ => site_disclosure_request(issuer, client, &validated, request.claims.as_deref())?
                 .map(|signed| signed.iter().map(site_claim).collect()),
         };
+        // A verification is presented only as its own signed proof, which
+        // this source does not make: a required one cannot be met and is
+        // refused here, before any review, decision or grant; an optional
+        // one is not offered, so no review replaces a value grant with it.
+        let site_request = site_request
+            .map(|requested: Vec<ClaimRequest>| {
+                if requested.iter().any(|r| {
+                    r.claim_type == sid_core::models::consent::ClaimType::Attestation
+                        && r.level == ClaimLevel::Required
+                }) {
+                    info!(client = %client.client_id, "a required verification cannot be presented");
+                    return Err(AuthorizationError::from(AuthorizeError::AccessDenied));
+                }
+                Ok(requested
+                    .into_iter()
+                    .filter(|r| r.claim_type != sid_core::models::consent::ClaimType::Attestation)
+                    .collect())
+            })
+            .transpose()?;
         // Before consent, a code or a Binding: the request is valid, so the
         // refusal goes to its verified callback.
         self.refuse_if_held_back(issuer, session.profile_id).await?;

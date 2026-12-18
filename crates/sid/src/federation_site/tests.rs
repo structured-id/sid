@@ -741,24 +741,6 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap(),
         crate::oauth::authorization::Authorized::ConsentOwed(_)
     ));
-    // As does a verification asked of a claim shared as a value.
-    let attested = vec![ClaimRequest::optional(
-        "family_name",
-        ClaimType::Attestation,
-    )];
-    assert!(matches!(
-        oauth
-            .authorize_with(
-                &client,
-                &issuer,
-                &session,
-                request_for("s-7", attested).await,
-                false
-            )
-            .await
-            .unwrap(),
-        crate::oauth::authorization::Authorized::ConsentOwed(_)
-    ));
     // A narrower repeat within the approval (only the family name again) is
     // answered at once: the given name disclosed before is no reason to
     // review again.
@@ -789,12 +771,21 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     );
 
     // A required verification: this source makes no proof of one, so the
-    // holder's approval of it still refuses the entry, before any Binding.
+    // entry is refused before any review, decision or grant: the consent
+    // and the disclosure held before stay as they were, and the family name
+    // is still presented as its value without a new review.
+    let before = i
+        .storage
+        .get_consent_by_client(profile.id, &client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let count = presented.0.lock().unwrap().len();
     let verified = vec![ClaimRequest::required(
         "family_name",
         ClaimType::Attestation,
     )];
-    let held = owed(
+    assert!(matches!(
         oauth
             .authorize_with(
                 &client,
@@ -803,31 +794,60 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                 request_for("s-9", verified).await,
                 false,
             )
-            .await
-            .unwrap(),
-    );
-    let id = oauth.hold_for_consent(&held).await.unwrap();
-    decide(
-        id,
-        session.clone(),
-        crate::oauth::consent::SubmittedDecision::Approve(vec![
-            ("family_name".into(), ClaimSharing::Static),
-            ("given_name".into(), ClaimSharing::Static),
-        ]),
-    )
-    .await
-    .unwrap();
-    let count = presented.0.lock().unwrap().len();
-    assert!(matches!(
-        oauth
-            .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
             .await,
         Err(crate::oauth::authorization::AuthorizationError::Request(
             sid_authn::oauth2::AuthorizeError::AccessDenied
         ))
     ));
+    let unchanged = |after: sid_core::models::ConsentRecord| after.same_state(&before);
+    assert!(unchanged(
+        i.storage
+            .get_consent_by_client(profile.id, &client.client_id)
+            .await
+            .unwrap()
+            .unwrap()
+    ));
     assert_eq!(presented.0.lock().unwrap().len(), count);
     assert_eq!(bindings(profile.id).await, 1);
+    assert!(matches!(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-10", family.clone()).await,
+                false
+            )
+            .await
+            .unwrap(),
+        crate::oauth::authorization::Authorized::Code(_)
+    ));
+    // An optional verification is not offered: it could not be proven, and
+    // offering it would replace the value grant held for the same field.
+    let optional = vec![ClaimRequest::optional(
+        "family_name",
+        ClaimType::Attestation,
+    )];
+    assert!(matches!(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-11", optional).await,
+                false
+            )
+            .await
+            .unwrap(),
+        crate::oauth::authorization::Authorized::Code(_)
+    ));
+    assert!(unchanged(
+        i.storage
+            .get_consent_by_client(profile.id, &client.client_id)
+            .await
+            .unwrap()
+            .unwrap()
+    ));
     let presented_count = presented.0.lock().unwrap().len();
 
     // A required value the holder does not have: the review offers no way
