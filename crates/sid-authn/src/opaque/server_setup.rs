@@ -65,7 +65,14 @@ pub async fn load_or_create<C: CredentialStore + ?Sized>(
             return Err(ServerSetupError::Lost);
         }
     }
-    let dek = installation_dek::open(storage, keys, wrapping).await?;
+    // A stored setup is sealed under the key that exists: open only that
+    // one. A first start (no setup yet, including one interrupted after it
+    // stored the key) may make the key.
+    let dek = if stored {
+        installation_dek::open_existing(storage, keys, wrapping).await?
+    } else {
+        installation_dek::open(storage, keys, wrapping).await?
+    };
     let context = instance_secret::context(SECRET);
     if !stored {
         let fresh = zeroize::Zeroizing::new(primary.create_setup(None)?.0);

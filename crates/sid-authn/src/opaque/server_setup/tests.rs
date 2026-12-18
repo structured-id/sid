@@ -375,6 +375,99 @@ async fn a_start_racing_a_first_start_loads_its_setup() {
     assert_eq!(loaded.0, first.0);
 }
 
+/// A first start interrupted after it stored the installation key, before
+/// the setup, is completed by the next start under that same key.
+#[tokio::test]
+async fn an_interrupted_first_start_completes_under_its_key() {
+    let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
+    crate::installation_dek::open(&storage, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    let key = storage
+        .get_instance_secret(InstanceSecret::InstallationDek)
+        .await
+        .unwrap();
+    load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_instance_secret(InstanceSecret::InstallationDek)
+            .await
+            .unwrap(),
+        key,
+        "the key stored before the interruption is kept"
+    );
+}
+
+/// A setup restored without the installation key it is sealed under is
+/// refused, and no key is made in its place: a new one could never open it.
+/// Once that one key is restored too, the passwords sign in again. Bug
+/// prevented: a stored setup whose key row was missing got a new random key
+/// written before the unseal failed, so restoring the right key later
+/// collided with the substitute.
+#[tokio::test]
+async fn a_setup_without_its_key_is_refused_until_the_key_returns() {
+    let keys = key_manager();
+    let original = storage().await;
+    let before = router(&original, &original, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    let stored = register(&before, b"credential-1", b"correct horse");
+
+    let restored = storage().await;
+    with_a_password(&restored).await;
+    let setup = original
+        .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+        .await
+        .unwrap()
+        .unwrap();
+    restored
+        .insert_instance_secret(
+            InstanceSecret::OpaqueServerSetup,
+            &setup,
+            AuditEntry::system("test", "restore").into(),
+        )
+        .await
+        .unwrap();
+    let err = router(&restored, &restored, keys.as_ref(), FIELD)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ServerSetupError::Key(crate::installation_dek::InstallationDekError::Missing)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        restored
+            .get_instance_secret(InstanceSecret::InstallationDek)
+            .await
+            .unwrap(),
+        None,
+        "no substitute key is written"
+    );
+
+    let dek = original
+        .get_instance_secret(InstanceSecret::InstallationDek)
+        .await
+        .unwrap()
+        .unwrap();
+    restored
+        .insert_instance_secret(
+            InstanceSecret::InstallationDek,
+            &dek,
+            AuditEntry::system("test", "restore").into(),
+        )
+        .await
+        .unwrap();
+    let again = router(&restored, &restored, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    sign_in(&again, &stored, b"credential-1", b"correct horse");
+}
+
 /// Once the lost setup (with its installation key) is restored, the
 /// passwords registered under it sign in again.
 #[tokio::test]

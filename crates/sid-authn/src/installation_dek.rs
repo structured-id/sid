@@ -62,7 +62,9 @@ pub enum InstallationDekError {
     Storage(#[from] sid_core::Error),
     #[error("stored installation key has the wrong form ({0} bytes)")]
     Malformed(usize),
-    #[error("installation key missing right after it was stored")]
+    /// No installation key is stored where one must be: data sealed under
+    /// it is stored, or it was just written. Restore it; none is made.
+    #[error("the installation key is missing; restore it")]
     Missing,
 }
 
@@ -171,6 +173,18 @@ pub async fn open(
             )
             .await?;
     }
+    open_existing(storage, keys, wrapping).await
+}
+
+/// The installation DEK already stored, never a new one: data sealed under
+/// it (a stored OPAQUE setup) needs that very key, so a missing one is
+/// [`InstallationDekError::Missing`] and nothing is written. Moved forward
+/// to the current key version on the way, as [`open`] does.
+pub async fn open_existing(
+    storage: &dyn InstanceSecretStore,
+    keys: &dyn KeyManager,
+    wrapping: InstallationDekWrapping,
+) -> Result<SecretBox<[u8; 32]>, InstallationDekError> {
     let stored = storage
         .get_instance_secret(SECRET)
         .await?
