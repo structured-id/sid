@@ -210,25 +210,42 @@ async fn a_ui_client_is_kept_to_its_own_settings_only() {
     );
     assert!(!client.show_federation_button);
 
+    // The operator UI's own part: its registered callback stays, its
+    // federated entry is held off.
+    let upkeep = UiClientUpkeep {
+        callback: CallbackUpkeep::KeepRegistered,
+        federation_button: FederationButtonUpkeep::Hold(false),
+    };
+
     // Unchanged settings: nothing written.
-    let kept = keep_ui_client_current(&storage, &client.client_id, "test.keep", |c| {
-        apply_ui_settings(c, &operator)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let kept = keep_ui_client_current(&storage, &client.client_id, &operator, upkeep, "test.keep")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.revision, client.revision);
 
-    // A rotated key: only this client changes, under the same identity.
-    let rotated = settings("https://ops.sid.example.com", "ops-2");
-    let changed = keep_ui_client_current(&storage, &client.client_id, "test.keep", |c| {
-        apply_ui_settings(c, &rotated)
-    })
-    .await
-    .unwrap()
+    // A rotated key with the presentation unchanged and the callback kept:
+    // the key is changed all the same, only on this client, under the same
+    // identity. Bug prevented: a host whose own part did not change keeping
+    // the old key.
+    let rotated = AccountSettings::apart(
+        "https://ops.sid.example.com",
+        "https://moved.sid.example.com",
+        keys("ops-2"),
+    )
     .unwrap();
+    let changed =
+        keep_ui_client_current(&storage, &client.client_id, &rotated, upkeep, "test.keep")
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(changed.client_id, client.client_id);
     assert_eq!(changed.revision, client.revision + 1);
+    assert_eq!(changed.redirect_uris, client.redirect_uris);
+    assert_eq!(
+        changed.backchannel_logout_uri.as_deref(),
+        Some("https://moved.sid.example.com/auth/backchannel-logout")
+    );
     assert!(changed.jwks.unwrap().key("ops-2").is_some());
     let other = storage
         .get_oauth2_client(&account.client.client_id)
@@ -240,12 +257,10 @@ async fn a_ui_client_is_kept_to_its_own_settings_only() {
 
     // A client that is gone is reported, not recreated.
     assert!(
-        keep_ui_client_current(&storage, "sid_gone", "test.keep", |c| {
-            apply_ui_settings(c, &operator)
-        })
-        .await
-        .unwrap()
-        .is_none()
+        keep_ui_client_current(&storage, "sid_gone", &operator, upkeep, "test.keep")
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

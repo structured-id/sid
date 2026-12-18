@@ -485,35 +485,77 @@ pub fn ui_web_client(
     }
 }
 
-/// Bring `client` to the keys and back-channel logout `settings` name; true
-/// when anything changed. Its identity, activity and everything else stay.
-pub fn apply_ui_settings(client: &mut OAuth2Client, settings: &AccountSettings) -> bool {
+/// Which callback a host's UI client keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackUpkeep {
+    /// The callback the current settings name: the UI moves with them.
+    FollowSettings,
+    /// The callback it was registered with; its registration fixes it.
+    KeepRegistered,
+}
+
+/// Whether a host's UI client presents the federated entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FederationButtonUpkeep {
+    /// As stored: an administrator may change it.
+    KeepStored,
+    /// Always as the host's UI states it.
+    Hold(bool),
+}
+
+/// The host's own part of keeping its UI client current; the keys and
+/// back-channel logout of the settings are always kept.
+#[derive(Debug, Clone, Copy)]
+pub struct UiClientUpkeep {
+    pub callback: CallbackUpkeep,
+    pub federation_button: FederationButtonUpkeep,
+}
+
+/// Bring `client` to `settings` under `upkeep`: the keys and back-channel
+/// logout always, the callback and federated entry as `upkeep` states. True
+/// when anything changed; identity, activity and the rest stay.
+fn bring_current(
+    client: &mut OAuth2Client,
+    settings: &AccountSettings,
+    upkeep: UiClientUpkeep,
+) -> bool {
     let keys = Some(settings.keys.clone());
     let logout = Some(settings.backchannel_logout());
-    let changed = client.jwks != keys
+    let mut changed = client.jwks != keys
         || client.backchannel_logout_uri != logout
         || !client.backchannel_logout_session_required;
     client.jwks = keys;
     client.backchannel_logout_uri = logout;
     client.backchannel_logout_session_required = true;
+    if upkeep.callback == CallbackUpkeep::FollowSettings {
+        let callback = vec![settings.callback()];
+        changed |= client.redirect_uris != callback;
+        client.redirect_uris = callback;
+    }
+    if let FederationButtonUpkeep::Hold(shown) = upkeep.federation_button {
+        changed |= client.show_federation_button != shown;
+        client.show_federation_button = shown;
+    }
     changed
 }
 
-/// The stored client `client_id` once `change` brought it current, stored
-/// only when `change` reports a difference, under `audit`'s action. A
-/// concurrent writer is read again and the change made over its version.
-/// `None` when the client is gone; an error when it keeps changing.
+/// The stored client `client_id` brought current to `settings` under
+/// `upkeep`, stored only when anything differs, under `audit`'s action. A
+/// concurrent writer is read again and the client brought current over its
+/// version. `None` when the client is gone: it is not recreated. An error
+/// when it keeps changing.
 pub async fn keep_ui_client_current(
     storage: &dyn StorageBackend,
     client_id: &str,
+    settings: &AccountSettings,
+    upkeep: UiClientUpkeep,
     audit: &'static str,
-    mut change: impl FnMut(&mut OAuth2Client) -> bool,
 ) -> SidResult<Option<OAuth2Client>> {
     for _ in 0..UPDATE_ATTEMPTS {
         let Some(mut client) = storage.get_oauth2_client(client_id).await? else {
             return Ok(None);
         };
-        if !change(&mut client) {
+        if !bring_current(&mut client, settings, upkeep) {
             return Ok(Some(client));
         }
         if storage
@@ -530,22 +572,22 @@ pub async fn keep_ui_client_current(
 }
 
 /// The account client with the callback, keys and back-channel logout
-/// `settings` name, stored when they differ.
+/// `settings` name, stored when they differ; its federated entry stays as an
+/// administrator set it.
 async fn keep_client_current(
     storage: &dyn StorageBackend,
     client: OAuth2Client,
     settings: &AccountSettings,
 ) -> SidResult<OAuth2Client> {
-    let callback = vec![settings.callback()];
     keep_ui_client_current(
         storage,
         &client.client_id,
-        "account_integration.updated",
-        |client| {
-            let moved = client.redirect_uris != callback;
-            client.redirect_uris.clone_from(&callback);
-            apply_ui_settings(client, settings) | moved
+        settings,
+        UiClientUpkeep {
+            callback: CallbackUpkeep::FollowSettings,
+            federation_button: FederationButtonUpkeep::KeepStored,
         },
+        "account_integration.updated",
     )
     .await?
     .ok_or_else(|| SidError::InvalidState("the account integration's client was removed".into()))
