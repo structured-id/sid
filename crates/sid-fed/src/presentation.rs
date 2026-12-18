@@ -328,8 +328,7 @@ pub struct Statement {
 }
 
 /// The holder's disclosure decision a presentation's fields come from, as
-/// its protected signer states it for the recipient
-/// (`arch/identity/identity-model.md` §recipient-federated-account).
+/// its protected signer states it for the recipient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisclosureDecision {
     /// The revision of the Binding's approved snapshot the fields belong

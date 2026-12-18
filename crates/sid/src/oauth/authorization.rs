@@ -1154,8 +1154,7 @@ impl Authorizations {
         let (_, kept, client, _) = self.kept(oauth, authorization_request, None).await?;
         // Exactly the client's registered requests: an ordinary scope asks
         // for its claims in the issuer's OIDC answer, never for a value in
-        // the Binding presentation (`arch/auth/oidc-issuer-model.md`
-        // §sid-federation-binding-carrier).
+        // the Binding presentation.
         Ok(SignInRequirements {
             claims: client.claim_requests,
             ..kept.sign_in_requirements(Timestamp::now())

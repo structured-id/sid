@@ -296,6 +296,200 @@ fn a_presentation_answers_only_what_the_entry_asked() {
     assert!(!answers_request(&other, &given, Some(&whole)));
 }
 
+/// A Profile tree of schema `v1` holding `given_name` at leaf 0 and
+/// `phone_number` at leaf 1, the rest padding.
+fn profile_tree(given_name: &str, phone: &str) -> (sid_fed::test_support::Tree, [[u8; 32]; 16]) {
+    use sid_crypto::profile_tree::field_leaf;
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[0] = field_leaf("v1", "given_name", &[0xa0; 32], given_name.as_bytes());
+    leaves[1] = field_leaf("v1", "phone_number", &[0xb1; 32], phone.as_bytes());
+    for (index, leaf) in leaves.iter_mut().enumerate().skip(2) {
+        *leaf = [u8::try_from(index).unwrap() * 0x11; 32];
+    }
+    (sid_fed::test_support::Tree::new(&leaves), leaves)
+}
+
+impl Installed {
+    /// Admit `subject`, whose Personal passport certifies `tree`, on an entry
+    /// asking for its given name and phone, with a presentation disclosing
+    /// `fields` (`given_name`, `phone_number`) under `decision`.
+    async fn admit_disclosing(
+        &self,
+        subject: Uuid,
+        tree: &(sid_fed::test_support::Tree, [[u8; 32]; 16]),
+        values: (&str, &str),
+        fields: &[&str],
+        decision: serde_json::Value,
+    ) -> Result<Admitted, Refused> {
+        use sid_core::models::consent::{ClaimRequest, ClaimType};
+        use sid_fed::test_support::{disclosed, personal_at};
+        let (tree, leaves) = tree;
+        let mut disclosed_fields = serde_json::Map::new();
+        if fields.contains(&"given_name") {
+            disclosed_fields.insert(
+                "given_name".into(),
+                disclosed(tree, "v1", values.0, &[0xa0; 32], 0, &leaves[0]),
+            );
+        }
+        if fields.contains(&"phone_number") {
+            disclosed_fields.insert(
+                "phone_number".into(),
+                disclosed(tree, "v1", values.1, &[0xb1; 32], 1, &leaves[1]),
+            );
+        }
+        let jws = personal_at(subject, self.organization(), tree.root()).presentation_deciding(
+            CHALLENGE,
+            &self.connection.callback,
+            serde_json::Value::Object(disclosed_fields),
+            decision,
+        );
+        let claims = [
+            ClaimRequest::optional("given_name", ClaimType::Data),
+            ClaimRequest::optional("phone_number", ClaimType::Data),
+        ];
+        admit(
+            self.storage.as_ref(),
+            &self.recipient,
+            self.issuer.recipient_org,
+            &self.connection,
+            subject,
+            Pending {
+                presentation: Some(&jws),
+                challenge: CHALLENGE,
+                verifier_context: &self.connection.callback,
+                claims: &claims,
+            },
+            SystemTime::now(),
+        )
+        .await
+    }
+}
+
+// What an admitted outside identity discloses is kept with its local
+// reference only once its sign-in committed, then follows the holder's
+// decisions: admitting alone keeps nothing; a whole set of revision 1 is
+// kept as proven; identity alone leaves it; a part of a newer revision
+// replaces it with only what it proves; a presentation contradicting the
+// kept revision (another value at another root under the same revision) is
+// refused before any session. Bug prevented: values kept for a sign-in that
+// never committed, an identity-only entry erasing them, or a contradicting
+// answer overwriting what was proven.
+#[tokio::test]
+async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let subject = Uuid::now_v7();
+    let first_tree = profile_tree("Dmitry", "+380501234567");
+    let whole = serde_json::json!({ "revision": 1, "complete": true });
+
+    let admitted = i
+        .admit_disclosing(
+            subject,
+            &first_tree,
+            ("Dmitry", "+380501234567"),
+            &["given_name", "phone_number"],
+            whole.clone(),
+        )
+        .await
+        .unwrap();
+    let reference = admitted.record.profile.id;
+    // Admitted, but its sign-in has not committed: nothing is kept.
+    assert_eq!(
+        i.storage.admitted_disclosure(reference).await.unwrap(),
+        None
+    );
+    let presented = admitted.presented().expect("a decision with values");
+    keep_disclosure(i.storage.as_ref(), reference, &presented)
+        .await
+        .unwrap();
+    let kept = i
+        .storage
+        .admitted_disclosure(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.complete), (1, true));
+    assert_eq!(kept.root, first_tree.0.root());
+    let names: Vec<_> = kept.values.iter().map(|v| (&*v.name, &*v.value)).collect();
+    assert_eq!(
+        names,
+        [("given_name", "Dmitry"), ("phone_number", "+380501234567")]
+    );
+    // The completion repeated (a lost response) keeps nothing new.
+    keep_disclosure(i.storage.as_ref(), reference, &presented)
+        .await
+        .unwrap();
+    assert_eq!(
+        i.storage.admitted_disclosure(reference).await.unwrap(),
+        Some(kept.clone())
+    );
+
+    // Identity alone: nothing to keep, nothing changed.
+    let alone = i
+        .admit_disclosing(
+            subject,
+            &first_tree,
+            ("Dmitry", "+380501234567"),
+            &[],
+            serde_json::Value::Null,
+        )
+        .await;
+    // The entry asked for optional values only: identity alone is admitted
+    // and decides nothing to keep.
+    assert!(alone.unwrap().presented().is_none());
+    assert_eq!(
+        i.storage.admitted_disclosure(reference).await.unwrap(),
+        Some(kept.clone())
+    );
+
+    // Revision 1 again, at another root with another name: refused before
+    // any session, nothing changed.
+    let edited = profile_tree("Vasily", "+380501234567");
+    let contradiction = i
+        .admit_disclosing(
+            subject,
+            &edited,
+            ("Vasily", "+380501234567"),
+            &["given_name"],
+            whole,
+        )
+        .await;
+    assert!(
+        matches!(
+            contradiction,
+            Err(Refused::Disclosure(
+                sid_core::models::admitted_disclosure::MergeError::Contradicts
+            ))
+        ),
+        "{contradiction:?}"
+    );
+
+    // Revision 2, a part with the new name: kept alone, the phone of
+    // revision 1 is not carried over.
+    let newer = i
+        .admit_disclosing(
+            subject,
+            &edited,
+            ("Vasily", "+380501234567"),
+            &["given_name"],
+            serde_json::json!({ "revision": 2, "complete": false }),
+        )
+        .await
+        .unwrap();
+    keep_disclosure(i.storage.as_ref(), reference, &newer.presented().unwrap())
+        .await
+        .unwrap();
+    let kept = i
+        .storage
+        .admitted_disclosure(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.complete), (2, false));
+    let names: Vec<_> = kept.values.iter().map(|v| (&*v.name, &*v.value)).collect();
+    assert_eq!(names, [("given_name", "Vasily")]);
+}
+
 /// The same passport statement naming `source` as its organization.
 trait WithSource {
     fn with_source(self, source: Option<Uuid>) -> Self;

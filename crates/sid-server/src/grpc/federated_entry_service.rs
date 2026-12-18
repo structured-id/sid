@@ -369,7 +369,25 @@ impl FederatedEntryServiceImpl {
                 )
                 .await
             {
-                Ok(signed_in) => break signed_in,
+                Ok(signed_in) => {
+                    // An admitted outside identity's session committed: what
+                    // its presentation disclosed is kept with its local
+                    // reference now, never on a refusal. A failure here
+                    // leaves the committed session to a repeat of the same
+                    // return, which delivers it again and keeps this.
+                    if let Some(presented) = &resolved.disclosure
+                        && let Err(refused) = sid::federated_admission::keep_disclosure(
+                            self.storage.as_ref(),
+                            resolved.profile.id,
+                            presented,
+                        )
+                        .await
+                    {
+                        warn!(error = %refused, "admitted disclosure not kept, retryable");
+                        return Err(Refusal::retry());
+                    }
+                    break signed_in;
+                }
                 Err(status) => status,
             };
             if attempt < ADMISSION_ATTEMPTS && admission_changed(&status) {
