@@ -349,6 +349,45 @@ fn a_record_whose_curve_differs_from_its_setup_is_refused() {
     );
 }
 
+/// A login begun under setup S1 finishes only under S1: a router that no
+/// longer holds S1 refuses it, even with another setup of the same curve.
+/// Bug prevented: the finish took the first provider of the state's curve,
+/// so an exchange begun under one setup was completed by another.
+#[test]
+fn a_login_begun_under_a_setup_finishes_only_under_it() {
+    use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters};
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+
+    let first = build_pallas_router();
+    let (credential_id, password) = (b"frank@sid.example.com", b"first-setup-password");
+    let stored = register_pallas(&first, credential_id, password);
+    let mut rng = UnwrapErr(SysRng);
+    let login = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let (response, state) = first
+        .login_start(&stored, &login.message.serialize(), credential_id, &[])
+        .unwrap();
+    let finish = login
+        .state
+        .finish(
+            &mut rng,
+            password,
+            sid_opaque_ke::CredentialResponse::<PallasCipherSuite>::deserialize(&response).unwrap(),
+            ClientLoginFinishParameters::default(),
+        )
+        .unwrap();
+
+    let replaced = build_pallas_router();
+    let result = replaced.login_finish(&state, &finish.message.serialize(), &[]);
+    assert!(
+        matches!(result, Err(OpaqueError::UnknownSetup(id)) if id == stored.setup),
+        "{result:?}"
+    );
+    let key = first
+        .login_finish(&state, &finish.message.serialize(), &[])
+        .unwrap();
+    assert_eq!(key.expose_secret(), &finish.session_key[..]);
+}
+
 #[test]
 fn test_empty_login_state_rejected() {
     let router = build_ristretto_router();
@@ -359,7 +398,8 @@ fn test_empty_login_state_rejected() {
 #[test]
 fn test_invalid_curve_byte_rejected() {
     let router = build_ristretto_router();
-    let result = router.login_finish(&LoginState(vec![255, 0, 1, 2]), b"finalization", &[]);
+    let state = [router.primary_setup_id().0.as_slice(), &[255, 0, 1, 2]].concat();
+    let result = router.login_finish(&LoginState(state), b"finalization", &[]);
     assert!(matches!(result, Err(OpaqueError::Deserialization(_))));
 }
 

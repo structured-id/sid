@@ -393,7 +393,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
         .unwrap()
     };
     let keys = manager([9; 32], vec![params]);
-    let setup = server_setup::load_or_create(&source, &keys, FIELD, &PallasOpaque::new())
+    let setup = server_setup::load_or_create(&source, &source, &keys, FIELD, &PallasOpaque::new())
         .await
         .unwrap();
     let router = |setup| OpaqueRouter::new(Box::new(PallasOpaque::new()), setup);
@@ -574,7 +574,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     );
     assert!(import(&blank, &substituted).await.is_err());
     assert_eq!(blank.count_profiles().await.unwrap(), 0);
-    server_setup::load_or_create(&blank, &keys, FIELD, &PallasOpaque::new())
+    server_setup::load_or_create(&blank, &blank, &keys, FIELD, &PallasOpaque::new())
         .await
         .unwrap();
     assert!(import(&blank, &snapshot).await.is_err());
@@ -629,9 +629,10 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     );
     assert!(!comparison.passed);
     let restored = manager([9; 32], target.list_key_versions().await.unwrap());
-    let setup = server_setup::load_or_create(&target, &restored, FIELD, &PallasOpaque::new())
-        .await
-        .unwrap();
+    let setup =
+        server_setup::load_or_create(&target, &target, &restored, FIELD, &PallasOpaque::new())
+            .await
+            .unwrap();
     assert!(
         setup.0 == before.setup().0,
         "restore generated a different OPAQUE setup"
@@ -749,10 +750,15 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     let restarted = uninitialized().await;
     import(&restarted, &snapshot).await.unwrap();
     let restart_keys = manager([9; 32], restarted.list_key_versions().await.unwrap());
-    let setup =
-        server_setup::load_or_create(&restarted, &restart_keys, FIELD, &PallasOpaque::new())
-            .await
-            .unwrap();
+    let setup = server_setup::load_or_create(
+        &restarted,
+        &restarted,
+        &restart_keys,
+        FIELD,
+        &PallasOpaque::new(),
+    )
+    .await
+    .unwrap();
     let restart_router = router(setup);
     let changed = restarted
         .get_credential(credential.id)
@@ -804,7 +810,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     }
     let wrong = manager([10; 32], target.list_key_versions().await.unwrap());
     assert!(
-        server_setup::load_or_create(&target, &wrong, FIELD, &PallasOpaque::new())
+        server_setup::load_or_create(&target, &target, &wrong, FIELD, &PallasOpaque::new())
             .await
             .is_err()
     );
@@ -1304,6 +1310,7 @@ async fn password_history_survives_migration() {
     )
     .unwrap();
     sid_authn::opaque::server_setup::load_or_create(
+        &source,
         &source,
         &keys,
         FIELD,

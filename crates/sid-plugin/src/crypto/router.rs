@@ -15,6 +15,9 @@ use super::{
     SessionKey, StoredCredential,
 };
 
+/// Length of the setup id leading a router's login state.
+const SETUP_ID_LEN: usize = 32;
+
 /// One setup the router serves, with the provider of its suite.
 struct Suite {
     provider: Box<dyn OpaqueOperations>,
@@ -157,8 +160,10 @@ impl OpaqueRouter {
     /// Start OPAQUE login under `context` (empty for an ordinary sign-in)
     /// with the setup the credential was registered under.
     ///
-    /// Returns `(response_bytes, login_state)`. The `LoginState` starts with
-    /// the `CurveId` byte for [`login_finish`](Self::login_finish).
+    /// Returns `(response_bytes, login_state)`. The `LoginState` names that
+    /// setup, then holds its provider's state, so
+    /// [`login_finish`](Self::login_finish) completes the exchange under the
+    /// setup it began with.
     pub fn login_start(
         &self,
         credential: &StoredCredential,
@@ -167,13 +172,17 @@ impl OpaqueRouter {
         context: &[u8],
     ) -> Result<(Vec<u8>, LoginState), OpaqueError> {
         let suite = self.suite_of(credential)?;
-        suite.provider.login_start(
+        let (response, state) = suite.provider.login_start(
             &suite.setup,
             credential,
             request_bytes,
             credential_id,
             context,
-        )
+        )?;
+        let mut bound = Vec::with_capacity(SETUP_ID_LEN + state.0.len());
+        bound.extend_from_slice(&credential.setup.0);
+        bound.extend_from_slice(&state.0);
+        Ok((response, LoginState(bound)))
     }
 
     /// Fake OPAQUE login start for anti-enumeration.
@@ -191,9 +200,9 @@ impl OpaqueRouter {
             .fake_login_start(&suite.setup, request_bytes, credential_id)
     }
 
-    /// Finish OPAQUE login under the `context` it started with, by the suite
-    /// encoded in `LoginState`. The finish uses no setup material, so any
-    /// held provider of that suite completes it.
+    /// Finish OPAQUE login under the `context` it started with, by the setup
+    /// `state` names: an exchange whose setup this router does not hold is
+    /// refused, never completed by another setup's provider.
     ///
     /// Returns [`SessionKey`] on success.
     pub fn login_finish(
@@ -202,7 +211,17 @@ impl OpaqueRouter {
         finalization_bytes: &[u8],
         context: &[u8],
     ) -> Result<SessionKey, OpaqueError> {
-        let Some(&curve_byte) = state.0.first() else {
+        let Some((setup, provider_state)) = state.0.split_first_chunk::<SETUP_ID_LEN>() else {
+            return Err(OpaqueError::Deserialization(
+                "login state names no setup".to_string(),
+            ));
+        };
+        let setup = OpaqueSetupId(*setup);
+        let suite = self
+            .suites
+            .get(&setup)
+            .ok_or(OpaqueError::UnknownSetup(setup))?;
+        let Some(&curve_byte) = provider_state.first() else {
             return Err(OpaqueError::Deserialization(
                 "empty login state".to_string(),
             ));
@@ -210,12 +229,18 @@ impl OpaqueRouter {
         let curve = CurveId::try_from(curve_byte).map_err(|_| {
             OpaqueError::Deserialization(format!("unknown curve id in login state: {curve_byte}"))
         })?;
-        self.suites
-            .values()
-            .find(|s| s.provider.curve_id() == curve)
-            .ok_or(OpaqueError::UnsupportedCurve(curve))?
-            .provider
-            .login_finish(state, finalization_bytes, context)
+        let served = suite.provider.curve_id();
+        if served != curve {
+            return Err(OpaqueError::CurveMismatch {
+                expected: served,
+                actual: curve,
+            });
+        }
+        suite.provider.login_finish(
+            &LoginState(provider_state.to_vec()),
+            finalization_bytes,
+            context,
+        )
     }
 }
 

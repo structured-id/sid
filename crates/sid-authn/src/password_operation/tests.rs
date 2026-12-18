@@ -98,6 +98,7 @@ fn pending(purpose: Change) -> PendingOperation<ProfileId, Change> {
         depth: 1,
         window: vec![],
         policy_version: 3,
+        setup: sid_plugin::crypto::OpaqueSetupId([5; 32]),
         credential_identifier: [7; 16],
         registration_request: None,
         current_password: CurrentPassword::Absent,
@@ -638,6 +639,77 @@ async fn a_registration_cleanup_is_due_after_its_commit_deadline() {
         ),
         cleanup.not_before
     );
+}
+
+/// An operation keeps the OPAQUE server setup it began under: a registration
+/// response or a finish under any other setup (the stored one lost and a new
+/// one made, even with the same policy) is refused and installs nothing.
+/// Bug prevented: a record the client finished against S1's response was
+/// stored labelled with S2, the setup current at Finish.
+#[tokio::test]
+async fn an_operation_keeps_the_setup_it_began_under() {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    use sid_opaque_ke::{
+        ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
+    };
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+
+    let (ops, _) = split(
+        sqlite().await,
+        sid_core::models::OrgId::generate(),
+        manager(3),
+        manager(3),
+    );
+    let (began, replaced) = (zkpp_without_proofs(), Arc::new(zkpp_without_proofs()));
+    let owner = ProfileId::generate();
+    let password = b"a password installed under its setup";
+    let mut rng = UnwrapErr(SysRng);
+    let client = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let prepared = ops
+        .prepare(
+            &began,
+            change(),
+            OperationOwner::New(owner),
+            owner.to_string(),
+            Some(client.message.serialize().to_vec()),
+        )
+        .await
+        .unwrap();
+    let id = operation_id(prepared.context.operation_id.as_ref()).unwrap();
+    let upload = client
+        .state
+        .finish(
+            &mut rng,
+            password,
+            RegistrationResponse::deserialize(&prepared.registration_response.unwrap()).unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap()
+        .message
+        .serialize()
+        .to_vec();
+
+    let restarted = ops
+        .fixed_opaque_start(&replaced, &id, |_| Ok::<(), HostRefusal>(()))
+        .await;
+    assert!(
+        matches!(
+            restarted,
+            Err(StepError::Operation(
+                PasswordOperationError::ServerSetupChanged
+            ))
+        ),
+        "{restarted:?}"
+    );
+    let finished = ops
+        .finish(replaced, &id, "change", &upload, None, allowed)
+        .await;
+    match finished {
+        Err(StepError::Operation(PasswordOperationError::ServerSetupChanged)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a record of another setup installs nothing"),
+    }
 }
 
 /// A host step keeps what it changed in the operation, a refused step leaves

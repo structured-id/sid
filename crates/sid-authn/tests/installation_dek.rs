@@ -13,8 +13,8 @@ use sid_authn::installation_dek::{self, Rewrap};
 use sid_authn::opaque::server_setup;
 use sid_core::models::{AuditEntry, InstanceSecret};
 use sid_keys::{KeyManager, KeyVersionParams, SoftwareKeyManager};
-use sid_plugin::InstanceSecretStore;
 use sid_plugin::crypto::StoredCredential;
+use sid_plugin::storage::StorageBackend;
 use sid_storage::sqlite::SqliteBackend;
 use sid_storage::testing::IsolatedPostgres;
 
@@ -43,7 +43,7 @@ fn keys(versions: &[u32]) -> Arc<dyn KeyManager> {
 }
 
 /// The key version the stored data key names.
-async fn stored_version(store: &dyn InstanceSecretStore) -> u32 {
+async fn stored_version(store: &dyn StorageBackend) -> u32 {
     let stored = store
         .get_instance_secret(InstanceSecret::InstallationDek)
         .await
@@ -57,7 +57,7 @@ async fn stored_version(store: &dyn InstanceSecretStore) -> u32 {
 
 /// `password` registered for `identifier` through the installation's router.
 async fn register(
-    store: &dyn InstanceSecretStore,
+    store: &dyn StorageBackend,
     keys: &dyn KeyManager,
     identifier: &[u8],
     password: &[u8],
@@ -68,7 +68,9 @@ async fn register(
         ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
     };
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    let router = server_setup::router(store, keys, FIELD).await.unwrap();
+    let router = server_setup::router(store, store, keys, FIELD)
+        .await
+        .unwrap();
     let mut rng = UnwrapErr(SysRng);
     let client = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
     let (response, _) = router
@@ -91,7 +93,7 @@ async fn register(
 /// A sign-in with `password` against `stored` through the installation's
 /// router; whether it succeeded.
 async fn signs_in(
-    store: &dyn InstanceSecretStore,
+    store: &dyn StorageBackend,
     keys: &dyn KeyManager,
     stored: &StoredCredential,
     identifier: &[u8],
@@ -101,7 +103,7 @@ async fn signs_in(
     use rand::rngs::SysRng;
     use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
     use sid_pake_core::pallas_opaque::PallasCipherSuite;
-    let Ok(router) = server_setup::router(store, keys, FIELD).await else {
+    let Ok(router) = server_setup::router(store, store, keys, FIELD).await else {
         return false;
     };
     let mut rng = UnwrapErr(SysRng);
@@ -125,7 +127,7 @@ async fn signs_in(
 /// A rotation of the key manager keeps the data key and the setup: a password
 /// registered before signs in after the rewrap, also once only the new
 /// version is held, and the setup row is never rewritten.
-async fn a_rotation_keeps_passwords_signing_in(store: &dyn InstanceSecretStore) {
+async fn a_rotation_keeps_passwords_signing_in(store: &dyn StorageBackend) {
     let stored = register(store, keys(&[1]).as_ref(), b"alice", b"correct horse").await;
     let setup = store
         .get_instance_secret(InstanceSecret::OpaqueServerSetup)
@@ -172,7 +174,7 @@ async fn a_rotation_keeps_passwords_signing_in(store: &dyn InstanceSecretStore) 
 
 /// A replica whose key manager is behind the rotation opens the newer key and
 /// leaves it as it is: never rewrapped backward.
-async fn a_rewrap_moves_only_forward(store: &dyn InstanceSecretStore) {
+async fn a_rewrap_moves_only_forward(store: &dyn StorageBackend) {
     let dek = installation_dek::open(store, keys(&[1, 2]).as_ref(), FIELD)
         .await
         .unwrap();
@@ -193,7 +195,7 @@ async fn a_rewrap_moves_only_forward(store: &dyn InstanceSecretStore) {
 
 /// Replicas rewrapping at once from the value they read: one commits, the
 /// other changes nothing, and the stored value is complete.
-async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
+async fn concurrent_rewraps_commit_once(store: &dyn StorageBackend) {
     let dek = installation_dek::open(store, keys(&[1]).as_ref(), FIELD)
         .await
         .unwrap();
@@ -223,11 +225,11 @@ async fn concurrent_rewraps_commit_once(store: &dyn InstanceSecretStore) {
 
 /// Replicas starting together on a new installation create one data key and
 /// one setup: a password registered through one signs in through the other.
-async fn concurrent_first_starts_agree(store: &dyn InstanceSecretStore) {
+async fn concurrent_first_starts_agree(store: &dyn StorageBackend) {
     let (a, b) = (keys(&[1]), keys(&[1]));
     let (ra, rb) = tokio::join!(
-        server_setup::router(store, a.as_ref(), FIELD),
-        server_setup::router(store, b.as_ref(), FIELD)
+        server_setup::router(store, store, a.as_ref(), FIELD),
+        server_setup::router(store, store, b.as_ref(), FIELD)
     );
     ra.unwrap();
     rb.unwrap();
@@ -237,7 +239,7 @@ async fn concurrent_first_starts_agree(store: &dyn InstanceSecretStore) {
 
 /// A data key under a version the key manager no longer has is an error, and
 /// nothing is replaced: restoring that version opens the same setup again.
-async fn a_missing_version_is_an_error_never_a_new_key(store: &dyn InstanceSecretStore) {
+async fn a_missing_version_is_an_error_never_a_new_key(store: &dyn StorageBackend) {
     let stored = register(store, keys(&[1]).as_ref(), b"carol", b"tr0ub4dor").await;
     let before = (
         store
@@ -250,7 +252,7 @@ async fn a_missing_version_is_an_error_never_a_new_key(store: &dyn InstanceSecre
             .unwrap(),
     );
     assert!(
-        server_setup::router(store, keys(&[2]).as_ref(), FIELD)
+        server_setup::router(store, store, keys(&[2]).as_ref(), FIELD)
             .await
             .is_err()
     );
@@ -282,8 +284,8 @@ async fn a_missing_version_is_an_error_never_a_new_key(store: &dyn InstanceSecre
 /// the retained old version, opens the same setup: the password registered
 /// before signs in, and the restored key is rewrapped forward on the way.
 async fn a_pre_rotation_backup_restores(
-    source: &dyn InstanceSecretStore,
-    restored: &dyn InstanceSecretStore,
+    source: &dyn StorageBackend,
+    restored: &dyn StorageBackend,
 ) {
     let stored = register(source, keys(&[1]).as_ref(), b"dave", b"hunter22").await;
     let mut backup = Vec::new();
@@ -328,7 +330,7 @@ async fn a_pre_rotation_backup_restores(
 }
 
 /// A stored key of the wrong form is refused, not replaced.
-async fn a_malformed_row_is_refused(store: &dyn InstanceSecretStore) {
+async fn a_malformed_row_is_refused(store: &dyn StorageBackend) {
     store
         .insert_instance_secret(
             InstanceSecret::InstallationDek,

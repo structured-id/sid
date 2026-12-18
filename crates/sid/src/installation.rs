@@ -215,9 +215,14 @@ impl Installation {
             DekCustody::Separate(keys) => (keys, InstallationDekWrapping::ClusterKek),
         };
         let opaque_router = Arc::new(
-            sid_authn::opaque::server_setup::router(storage.as_ref(), dek_keys.as_ref(), wrapping)
-                .await
-                .map_err(InstallationError::Opaque)?,
+            sid_authn::opaque::server_setup::router(
+                storage.as_ref(),
+                storage.as_ref(),
+                dek_keys.as_ref(),
+                wrapping,
+            )
+            .await
+            .map_err(InstallationError::Opaque)?,
         );
         let revocation_cache = Arc::new(RevocationCache::recorded_in(
             std::time::Duration::try_from(settings.access_token_ttl.duration())

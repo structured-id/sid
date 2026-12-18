@@ -1076,6 +1076,7 @@ mod credential_store {
     credential_store_isolated!(
         history_write_cutoff_fences_commits,
         history_write_cutoff_races_a_commit,
+        opaque_credentials_are_seen_store_wide,
     );
 }
 

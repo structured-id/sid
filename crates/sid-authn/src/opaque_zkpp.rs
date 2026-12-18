@@ -113,6 +113,11 @@ impl ZkppOpaqueServer {
         &self.config
     }
 
+    /// The server setup registrations run under here.
+    pub fn setup_id(&self) -> OpaqueSetupId {
+        self.setup_id
+    }
+
     /// Whether a proof over `domains` comparison domains can be verified.
     pub fn supports_domains(&self, domains: usize) -> bool {
         self.verifiers

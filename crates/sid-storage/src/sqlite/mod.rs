@@ -953,6 +953,16 @@ impl sid_plugin::CredentialStore for SqliteBackend {
             .await
     }
 
+    async fn holds_opaque_credentials(&self) -> SidResult<bool> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM credentials WHERE credential_type = ?)",
+        )
+        .bind(sid_core::models::CredentialType::Opaque.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))
+    }
+
     async fn create_credential(
         &self,
         credential: &sid_core::models::Credential,

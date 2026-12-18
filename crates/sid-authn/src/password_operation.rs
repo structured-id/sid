@@ -85,7 +85,7 @@ use sid_ids::PasswordOperationId;
 use sid_pake_core::prover::BoundProof;
 use sid_pake_core::types::ZkppProof;
 use sid_plugin::CeremonyStateStore;
-use sid_plugin::crypto::{LoginState, StoredCredential};
+use sid_plugin::crypto::{LoginState, OpaqueSetupId, StoredCredential};
 use sid_plugin::history_keys::HistoryKeyStore;
 use sid_plugin::{CredentialStore, OperationResultStore, WorkStore};
 use sid_proto::sid::v1::authn::{
@@ -192,6 +192,9 @@ pub struct PendingOperation<O, P> {
     /// newest first: the newest `depth` of the history it read.
     pub window: Vec<(HistoryEpochId, i64)>,
     pub policy_version: u32,
+    /// The OPAQUE server setup the operation began under: its registration
+    /// response and its record run under this setup or not at all.
+    pub setup: OpaqueSetupId,
     /// The OPRF credential identifier of the password this operation installs:
     /// the key under which its registration request is evaluated and, once
     /// committed, its logins are.
@@ -637,6 +640,11 @@ pub enum PasswordOperationError {
     /// The operation was prepared under a policy no longer accepted.
     #[error("the password operation's policy is no longer accepted")]
     PolicyChanged,
+    /// The OPAQUE server setup the operation began under is no longer the
+    /// one registrations run under; a new operation runs under the current
+    /// one. Nothing was installed.
+    #[error("the password operation's server setup changed; start a new operation")]
+    ServerSetupChanged,
     /// The owner's history changed since the operation read it.
     #[error("the password history changed; start a new operation")]
     HistoryChanged,
@@ -1084,6 +1092,7 @@ where
             depth: self.depth,
             window: Vec::new(),
             policy_version: zkpp.config().policy_version,
+            setup: zkpp.setup_id(),
             credential_identifier: rand::random(),
             registration_request: None,
             current_password: CurrentPassword::Absent,
@@ -1175,6 +1184,9 @@ where
         op: &mut PendingOperation<S::Owner, P>,
         request: Vec<u8>,
     ) -> Result<Vec<u8>, PasswordOperationError> {
+        if op.setup != zkpp.setup_id() {
+            return Err(PasswordOperationError::ServerSetupChanged);
+        }
         if let Some(sent) = &op.registration_request
             && sent != &request
         {
@@ -1403,6 +1415,9 @@ where
         }
         if op.policy_version != zkpp.config().policy_version {
             return Err(PasswordOperationError::PolicyChanged);
+        }
+        if op.setup != zkpp.setup_id() {
+            return Err(PasswordOperationError::ServerSetupChanged);
         }
         if op.epochs.is_empty() {
             return Err(step_missing(

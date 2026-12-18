@@ -154,7 +154,7 @@ impl fmt::Debug for OpaqueSetupHandle {
 /// The exact server setup a credential was registered under: a digest of the
 /// curve and the setup's serialized material. Two setups of one curve have
 /// different ids, so a credential signs in only under its own.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OpaqueSetupId(pub [u8; 32]);
 
 impl OpaqueSetupId {
@@ -211,7 +211,8 @@ impl fmt::Debug for StoredCredential {
 
 /// Login state between `login_start` and `login_finish` (curve-erased).
 ///
-/// First byte is the `CurveId` discriminator for dispatch in `login_finish`.
+/// A provider's state starts with its `CurveId` byte; the router's leads with
+/// the setup the exchange began under, then holds that provider's state.
 /// Contains ephemeral server key material — debug prints `[REDACTED]`; kept
 /// between replicas only sealed.
 #[derive(Serialize, Deserialize)]

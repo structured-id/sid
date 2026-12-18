@@ -721,6 +721,20 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn holds_opaque_credentials(&self) -> SidResult<bool> {
+        self.read(move |tx| {
+            let rows = tx.run(
+                "MATCH (c:SidCredential) WHERE c.credential_type = $kind RETURN c.id AS id LIMIT 1",
+                Params::default().with(
+                    "kind",
+                    Value::String(CredentialType::Opaque.as_str().into()),
+                ),
+            )?;
+            Ok(!rows.is_empty())
+        })
+        .await
+    }
+
     pub(super) async fn list_credentials_by_type(
         &self,
         credential_type: CredentialType,

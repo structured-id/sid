@@ -352,6 +352,10 @@ impl CredentialStore for CoordinodeBackend {
         CoordinodeBackend::get_credentials_by_profile(self, profile_id, credential_type).await
     }
 
+    async fn holds_opaque_credentials(&self) -> Result<bool> {
+        CoordinodeBackend::holds_opaque_credentials(self).await
+    }
+
     async fn create_credential(&self, credential: &Credential, ctx: MutationContext) -> Result<()> {
         CoordinodeBackend::create_credential(self, credential, ctx).await
     }

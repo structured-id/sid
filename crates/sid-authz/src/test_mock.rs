@@ -737,6 +737,9 @@ impl sid_plugin::CredentialStore for MockStorage {
     ) -> Result<Vec<Credential>> {
         unimplemented!()
     }
+    async fn holds_opaque_credentials(&self) -> Result<bool> {
+        unimplemented!()
+    }
     async fn mark_credential_used(
         &self,
         _: sid_core::models::CredentialId,

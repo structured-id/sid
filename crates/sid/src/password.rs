@@ -987,6 +987,9 @@ struct UpgradeState {
     profile_id: ProfileId,
     /// The OPRF credential identifier of the password being registered.
     credential_identifier: [u8; 16],
+    /// The server setup the registration response was made under: the
+    /// record is installed under this setup or not at all.
+    setup: sid_plugin::crypto::OpaqueSetupId,
 }
 
 /// How long a started upgrade may be finished.
@@ -1083,6 +1086,7 @@ impl ImportedPasswordUpgrades {
                 &UpgradeState {
                     profile_id: profile.id,
                     credential_identifier,
+                    setup: sign_in.opaque().primary_setup_id(),
                 },
             )
             .await
@@ -1118,6 +1122,12 @@ impl ImportedPasswordUpgrades {
             .await
             .map_err(SignInError::from)?
             .ok_or(PasswordError::UpgradeExpired)?;
+        // The response the client finished was made under the setup kept at
+        // the start; under any other the record cannot be this setup's.
+        if upgrade.setup != sign_in.opaque().primary_setup_id() {
+            warn!("an imported password upgrade outlived its OPAQUE server setup");
+            return Err(PasswordError::UpgradeExpired);
+        }
         let stored = sign_in
             .opaque()
             .registration_finish(&request.opaque_registration_record)

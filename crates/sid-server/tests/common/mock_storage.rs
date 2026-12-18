@@ -2725,6 +2725,14 @@ impl CredentialStore for MockStorage {
             .collect())
     }
 
+    async fn holds_opaque_credentials(&self) -> SidResult<bool> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .credentials
+            .values()
+            .any(|c| c.credential_type == CredentialType::Opaque))
+    }
+
     async fn mark_credential_used(
         &self,
         id: sid_core::models::CredentialId,
