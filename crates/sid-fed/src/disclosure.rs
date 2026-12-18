@@ -4,42 +4,17 @@
 //! shown, with its sibling hashes, to belong to the Profile root the
 //! presentation's passport certifies.
 //!
-//! A leaf commits to one field: `SHA-256(ASCII("StructuredID-ProfileField-v1")
-//! || 0x00 || LP(schema_version) || LP(name) || LP(salt) || LP(value))`,
-//! `LP(x)` being the four-byte big-endian length of `x`, then `x`. The tree
-//! is RFC 6962 §2.1: a leaf node hashes as `SHA-256(0x00 || leaf)`, an inner
-//! node as `SHA-256(0x01 || left || right)`; it is perfect and has at least
-//! [`MIN_LEAVES`] leaves. At each level the low bit of the remaining index
-//! says which side the current node is on (zero: left).
+//! The commitment and the tree are the Profile tree's
+//! ([`sid_crypto::profile_tree`]), the same code its producer builds with.
 //!
 //! Inclusion proves the field is part of the certified snapshot, as the
 //! holder's Profile states it. It is not an external verification of the
 //! field; that needs source evidence, which a bare inclusion does not carry.
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use sid_crypto::profile_tree::{MAX_DEPTH, MAX_NAME, field_leaf, included, is_field};
 
 use crate::presentation::{MAX_EXACT_INTEGER, exactly};
-
-/// The label of a field's commitment.
-const FIELD_LABEL: &[u8] = b"StructuredID-ProfileField-v1";
-
-/// The fewest leaves a Profile tree has.
-pub const MIN_LEAVES: usize = 16;
-
-/// The deepest Profile tree a proof is accepted for: 2^32 leaves, far beyond
-/// any Profile, and a bound on the work a proof can ask for.
-const MAX_DEPTH: usize = 32;
-
-/// The length of a field's salt.
-pub const SALT_LEN: usize = 32;
-
-/// The longest field name and schema version, in bytes.
-pub const MAX_NAME: usize = 64;
-
-/// The schema versions whose fields this verifier reads: the base schema,
-/// whose disclosed fields are UTF-8 text.
-const SCHEMAS: &[&str] = &["v1"];
 
 /// Why a disclosed field was not accepted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -81,65 +56,9 @@ impl std::fmt::Debug for DisclosedField {
     }
 }
 
+/// Whether `text` has the form of a field name or schema version.
 fn is_name(text: &str) -> bool {
     (1..=MAX_NAME).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic())
-}
-
-fn put_lp(input: &mut Sha256, x: &[u8]) {
-    // Every component is bounded far below 4 GiB by the transport's input
-    // bound before it is read here.
-    let len = u32::try_from(x.len()).expect("a disclosed component fits in u32 bytes");
-    input.update(len.to_be_bytes());
-    input.update(x);
-}
-
-/// The leaf committing to the field `name` of `schema_version` holding
-/// `value` under `salt`.
-pub fn field_leaf(
-    schema_version: &str,
-    name: &str,
-    salt: &[u8; SALT_LEN],
-    value: &[u8],
-) -> [u8; 32] {
-    let mut input = Sha256::new();
-    input.update(FIELD_LABEL);
-    input.update([0x00]);
-    put_lp(&mut input, schema_version.as_bytes());
-    put_lp(&mut input, name.as_bytes());
-    put_lp(&mut input, salt);
-    put_lp(&mut input, value);
-    input.finalize().into()
-}
-
-/// Whether `leaf` is the leaf at `index` of the tree with root `root`, by
-/// the sibling hashes `siblings` from the leaf up. The proof's length is the
-/// tree's depth, so it also states how many leaves the tree has.
-pub fn included(root: &[u8; 32], leaf: &[u8; 32], index: u64, siblings: &[[u8; 32]]) -> bool {
-    let depth = siblings.len();
-    if !(MIN_LEAVES.ilog2() as usize..=MAX_DEPTH).contains(&depth) || index >> depth != 0 {
-        return false;
-    }
-    let mut node: [u8; 32] = Sha256::new()
-        .chain_update([0x00])
-        .chain_update(leaf)
-        .finalize()
-        .into();
-    let mut index = index;
-    for sibling in siblings {
-        let (left, right) = if index & 1 == 0 {
-            (&node, sibling)
-        } else {
-            (sibling, &node)
-        };
-        node = Sha256::new()
-            .chain_update([0x01])
-            .chain_update(left)
-            .chain_update(right)
-            .finalize()
-            .into();
-        index >>= 1;
-    }
-    node == *root
 }
 
 /// The 32 bytes `text` spells as `0x` and 64 lowercase hex digits.
@@ -192,7 +111,9 @@ fn verify_field(
         .as_str()
         .filter(|version| is_name(version))
         .ok_or_else(malformed)?;
-    if !SCHEMAS.contains(&schema_version) {
+    // Only a field the schema defines: never a computed claim such as the
+    // formatted `name`, nor a name the schema does not know.
+    if !is_field(schema_version, name) {
         return Err(DisclosureError::Schema(name.to_owned()));
     }
     // Base schema fields are text; their canonical bytes are the UTF-8.

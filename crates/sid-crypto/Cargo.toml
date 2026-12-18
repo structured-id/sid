@@ -26,6 +26,9 @@ jwt = ["std", "dep:jsonwebtoken", "jsonwebtoken/aws_lc_rs"]
 jwt-rustcrypto = ["std", "dep:jsonwebtoken", "dep:hmac", "dep:sha2", "dep:p256", "dep:p384", "dep:ed25519-dalek", "dep:rsa", "dep:der", "dep:crypto-bigint", "dep:signature", "dep:pkcs8"]
 tls-aws-lc = ["std", "dep:rustls", "rustls/aws_lc_rs"]
 tls-rustcrypto = ["alloc", "dep:rustls", "dep:pki-types", "dep:aead", "dep:aes-gcm", "dep:chacha20poly1305", "dep:crypto-common", "dep:crypto-bigint", "dep:der", "dep:digest", "dep:ed25519-dalek", "dep:getrandom", "dep:hmac", "dep:p256", "dep:p384", "dep:pkcs8", "dep:rsa", "dep:sec1", "dep:sha2", "dep:signature", "dep:x25519-dalek", "dep:zeroize"]
+# The commitments of a Profile's hash tree: field leaves, RFC 6962 nodes and
+# inclusion proofs, shared by the tree's producer and every verifier.
+profile-tree = ["dep:sha2"]
 tls12 = ["rustls?/tls12"]
 logging = ["rustls?/logging"]
 

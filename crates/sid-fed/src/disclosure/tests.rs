@@ -137,6 +137,14 @@ fn any_change_to_the_opening_or_the_proof_is_refused() {
         ),
         Err(DisclosureError::Schema("given_name".into()))
     );
+    // A name the schema does not define, the computed `name` included: it is
+    // never a leaf of its own, whatever leaf its disclosure states.
+    for name in ["name", "nickname"] {
+        assert_eq!(
+            verify(name, given_name(&tree), &root),
+            Err(DisclosureError::Schema(name.into()))
+        );
+    }
 }
 
 // The disclosure has exactly its form: a member missing or added, a value

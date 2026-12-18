@@ -446,6 +446,32 @@ fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
     assert_eq!(verified.disclosed[0].value, "Dmitry");
 }
 
+// A presentation read before its passport is accepted prints neither the
+// disclosed value nor its salt, in any of its parts: the envelope's payload,
+// the statement's fields or the two together. Bug prevented: a field's value,
+// and the salt that opens its commitment, written to logs by a debug print
+// of a presentation the recipient had not even accepted.
+#[test]
+fn a_presentations_debug_form_hides_disclosed_values_and_salts() {
+    let (tree, leaves) = populated();
+    let given_name =
+        crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    let presented = Presented::read(&jws).unwrap();
+    let salt = hex::encode([0xa0; 32]);
+    let payload = presented.envelope.encoded_payload.clone();
+    for printed in [
+        format!("{presented:?}"),
+        format!("{:?}", presented.envelope),
+        format!("{:?}", presented.statement),
+    ] {
+        assert!(!printed.contains("Dmitry"), "{printed}");
+        assert!(!printed.contains(&salt), "{printed}");
+        assert!(!printed.contains(&payload), "{printed}");
+    }
+    assert!(format!("{:?}", presented.statement).contains("given_name"));
+}
+
 // The holder's signature is valid, but the field's proof is to a root other
 // than the one the passport certifies: refused, not accepted as identity
 // alone. Bug prevented: a field proven against the holder's own choice of

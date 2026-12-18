@@ -6241,6 +6241,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sid-core",
+ "sid-crypto",
  "sid-plugin",
  "sid-storage",
  "structured-asn1",

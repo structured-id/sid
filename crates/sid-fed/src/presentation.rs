@@ -177,13 +177,24 @@ pub struct Proof {
 
 /// The envelope of a presentation: one payload and its signatures, kept as
 /// they were received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Envelope {
     /// The payload as received: `BASE64URL(P)`.
     pub encoded_payload: String,
     /// The payload's bytes `P`.
     pub payload: Vec<u8>,
     pub proofs: Vec<Proof>,
+}
+
+// The payload carries the disclosed values and the salts that open their
+// commitments: a debug print gives its length only.
+impl std::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Envelope")
+            .field("payload_len", &self.payload.len())
+            .field("proofs", &self.proofs)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The bytes a signature covers (RFC 7515 §5.1).
@@ -293,7 +304,7 @@ impl Envelope {
 /// What a version 1 authentication statement says, as parsed from the
 /// payload. Parsed is not verified: nothing here is trusted until the
 /// passport's path and the holder's signature were checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
     /// When the holder signed, in Unix seconds. Signed, and not a freshness
     /// rule: the pending challenge is what makes a presentation current.
@@ -311,6 +322,25 @@ pub struct Statement {
     /// The fields disclosed, as signed and not yet proven: each is checked
     /// against the certified root when the statement is admitted.
     pub disclosed_fields: Map<String, Value>,
+}
+
+// The disclosed fields hold their values and the salts that open their
+// commitments: a debug print names the fields only.
+impl std::fmt::Debug for Statement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Statement")
+            .field("created", &self.created)
+            .field("challenge", &self.challenge)
+            .field("domain", &self.domain)
+            .field("recipient_org", &self.recipient_org)
+            .field("binding", &self.binding)
+            .field("merkle_root", &self.merkle_root)
+            .field(
+                "disclosed",
+                &self.disclosed_fields.keys().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// The UUID `text` spells in its canonical form (RFC 9562 §4).
