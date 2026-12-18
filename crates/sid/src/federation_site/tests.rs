@@ -324,6 +324,8 @@ type Asked = Option<(Vec<(String, String)>, Vec<(String, String)>)>;
 struct RecordedPresentations {
     asked: std::sync::Mutex<Vec<Asked>>,
     approved: std::sync::Mutex<Vec<Option<(u64, Vec<u8>)>>>,
+    /// The claims each proof was told the holder declined.
+    declined: std::sync::Mutex<Vec<Vec<String>>>,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -332,6 +334,7 @@ impl RecordedPresentations {
         Self {
             asked: Default::default(),
             approved: Default::default(),
+            declined: Default::default(),
             storage,
         }
     }
@@ -369,8 +372,8 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         profile: sid_core::models::ProfileId,
         _: OrgId,
     ) -> Result<crate::oauth::ReviewedSource, crate::oauth::PresentationRefused> {
-        let (values, source) = self.version(profile).await;
-        Ok(crate::oauth::ReviewedSource { values, source })
+        let (_, source) = self.version(profile).await;
+        Ok(crate::oauth::ReviewedSource { source })
     }
 
     async fn seal(
@@ -415,6 +418,12 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             .lock()
             .unwrap()
             .push(sign_in.approved.map(|a| (a.revision, a.sealed.clone())));
+        self.declined.lock().unwrap().push(
+            sign_in
+                .disclosure
+                .map(|d| d.declined.clone())
+                .unwrap_or_default(),
+        );
         Ok(b"proof".to_vec())
     }
 }
@@ -1021,6 +1030,100 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap()
             .unwrap()
     ));
+    // An entry by identity alone asked to consent again: the holder approves
+    // the client, which replaces nothing the recipient holds. The proof
+    // carries no disclosure and the same approved revision.
+    let approved_before = presented.approved.lock().unwrap().last().cloned().flatten();
+    assert!(approved_before.is_some());
+    let held = owed(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-12", vec![]).await,
+                true,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(held.site_request.as_deref(), Some(&[][..]));
+    assert!(held.claim_requests.is_empty());
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    decide(
+        id,
+        session.clone(),
+        crate::oauth::consent::SubmittedDecision::Approve(vec![]),
+    )
+    .await
+    .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+        .await
+        .unwrap();
+    assert_eq!(presented.asked.lock().unwrap().last().unwrap(), &None);
+    assert_eq!(
+        presented.approved.lock().unwrap().last().cloned().flatten(),
+        approved_before,
+        "identity alone replaces no disclosure"
+    );
+
+    // The holder refuses the optional family name on a review: the
+    // replacement is committed one revision on, and the proof tells the
+    // site the refusal apart from a missing value.
+    let family = vec![ClaimRequest::optional("family_name", ClaimType::Data)];
+    let held = owed(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-13", family).await,
+                true,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    let choices = held
+        .claim_requests
+        .iter()
+        .map(|r| {
+            let sharing = if r.claim_name == "family_name" {
+                ClaimSharing::None
+            } else {
+                ClaimSharing::Static
+            };
+            (r.claim_name.clone(), sharing)
+        })
+        .collect();
+    decide(
+        id,
+        session.clone(),
+        crate::oauth::consent::SubmittedDecision::Approve(choices),
+    )
+    .await
+    .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+        .await
+        .unwrap();
+    assert_eq!(
+        presented.declined.lock().unwrap().last().unwrap(),
+        &["family_name".to_owned()]
+    );
+    assert_eq!(
+        presented
+            .approved
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten()
+            .unwrap()
+            .0,
+        approved_before.unwrap().0 + 1
+    );
     let presented_count = presented.asked.lock().unwrap().len();
 
     // A required value the holder does not have: the review offers no way

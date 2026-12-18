@@ -170,12 +170,13 @@ pub struct PresentedSignIn<'a> {
     pub approved: Option<&'a sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
 }
 
-/// One version of an own Profile's values as the owner of its evidence holds
-/// them, for a review of what a foreign recipient is asked to receive.
+/// The version of an own Profile's fields the owner of its evidence holds
+/// now, for a review of what a foreign recipient is asked to receive. The
+/// owner keeps it in step with the Profile's values here, which the review
+/// shows and the decision's commit checks again; the seal proves exactly
+/// those values in this version.
 #[derive(Debug, Clone)]
 pub struct ReviewedSource {
-    /// Each claim's value in that version.
-    pub values: sid_core::models::consent::ClaimValues,
     /// The owner's reference to that version, opaque here.
     pub source: Vec<u8>,
 }
@@ -217,6 +218,10 @@ pub struct SiteDisclosure {
     /// the site holds, and an empty one a confirmed replacement with
     /// nothing shared.
     pub approved: Vec<sid_core::models::ClaimGrant>,
+    /// The optional claims of the site's request the holder explicitly
+    /// declined, in the request's order: neither a missing value nor an
+    /// undecided claim.
+    pub declined: Vec<String>,
 }
 
 /// Why no proof was made for a sign-in.
@@ -243,8 +248,8 @@ pub enum PresentationRefused {
 pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
 
-    /// The current version of `profile`'s values a review for `recipient`
-    /// shows, from the owner of its evidence.
+    /// The current version of `profile`'s fields a review of a disclosure to
+    /// `recipient` is read over, from the owner of its evidence.
     async fn review(
         &self,
         profile: ProfileId,

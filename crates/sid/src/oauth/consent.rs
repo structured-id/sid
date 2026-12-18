@@ -370,22 +370,26 @@ impl OAuth {
     }
 
     /// What `operation`'s review for `client` at `issuer` shows: each
-    /// reviewed claim with the value it discloses now. For a foreign
-    /// recipient the values are the version the owner of the Profile's
-    /// evidence holds, reviewed over the recipient's approved disclosure as
-    /// committed; otherwise the Profile's own.
+    /// reviewed claim with the value it discloses from the Profile now. A
+    /// review of claims for a foreign recipient is a replacement of the
+    /// recipient's approved disclosure: it is read over the version the
+    /// owner of the Profile's evidence holds and the disclosure's committed
+    /// revision. One of no claims (an entry by identity alone, even asked
+    /// to consent again) replaces nothing: a consent to the client is no
+    /// change of what the recipient holds.
     async fn reviewed(
         &self,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
     ) -> Result<Reviewed, ConsentError> {
-        let Some(owner) = self.evidence_owner(issuer) else {
-            let values = self.current_values(operation.profile_id).await?;
-            return Ok(Reviewed {
-                shown: operation.shown(&values.values),
-                basis: None,
-            });
+        let values = self.current_values(operation.profile_id).await?;
+        let shown = operation.shown(&values.values);
+        let owner = self
+            .evidence_owner(issuer)
+            .filter(|_| !operation.claim_requests.is_empty());
+        let Some(owner) = owner else {
+            return Ok(Reviewed { shown, basis: None });
         };
         let revision = self
             .approved_disclosure(operation.profile_id, client)
@@ -404,7 +408,7 @@ impl OAuth {
                 }
             })?;
         Ok(Reviewed {
-            shown: operation.shown(&version.values.values),
+            shown,
             basis: Some(ReviewBasis {
                 source: version.source,
                 revision,

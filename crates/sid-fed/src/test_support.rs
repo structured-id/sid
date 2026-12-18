@@ -397,6 +397,7 @@ impl Issued {
             "credential": {
                 "subject": holder,
                 "disclosure": disclosure,
+                "declined": [],
                 "disclosed_fields": disclosed_fields,
                 "attestations": {},
                 "merkle_root": format!("0x{}", hex::encode(self.passport.merkle_root)),

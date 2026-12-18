@@ -115,6 +115,9 @@ pub struct AcceptedPresentation {
     /// The disclosure decision the fields come from; none for an entry by
     /// identity alone.
     pub disclosure: Option<crate::presentation::DisclosureDecision>,
+    /// The claims the holder explicitly declined for this request, as
+    /// signed: neither a value nor an absence.
+    pub declined: Vec<String>,
 }
 
 /// How a composition checks the signatures of what is presented: of a
@@ -1089,6 +1092,7 @@ impl<V: Verdict> Recipient<V> {
             accepted,
             disclosed,
             disclosure: presented.statement.disclosure,
+            declined: presented.statement.declined,
         })
     }
 

@@ -283,17 +283,62 @@ fn a_presentation_answers_only_what_the_entry_asked() {
         revision: 3,
         complete: true,
     };
-    assert!(answers_request(&[], &[], None));
-    assert!(!answers_request(&[], &[], Some(&whole)));
-    assert!(!answers_request(&[], &given, Some(&whole)));
+    assert!(answers_request(&[], &[], None, &[]));
+    assert!(!answers_request(&[], &[], Some(&whole), &[]));
+    assert!(!answers_request(&[], &given, Some(&whole), &[]));
     let value = [ClaimRequest::optional("given_name", ClaimType::Data)];
-    assert!(answers_request(&value, &given, Some(&whole)));
+    assert!(answers_request(&value, &given, Some(&whole), &[]));
     // A confirmed replacement with nothing shared, for an entry that asked.
-    assert!(answers_request(&value, &[], Some(&whole)));
+    assert!(answers_request(&value, &[], Some(&whole), &[]));
     let verification = [ClaimRequest::optional("given_name", ClaimType::Attestation)];
-    assert!(!answers_request(&verification, &given, Some(&whole)));
+    assert!(!answers_request(&verification, &given, Some(&whole), &[]));
     let other = [ClaimRequest::optional("phone_number", ClaimType::Data)];
-    assert!(!answers_request(&other, &given, Some(&whole)));
+    assert!(!answers_request(&other, &given, Some(&whole), &[]));
+}
+
+// The claims a holder declined answer the entry only where it asked for
+// them as optional, each in the request's order: an unrequested or a
+// required claim declined, or two refusals out of the request's order, are
+// refused, and an entry that asked for nothing takes no refusal. Bug
+// prevented: a refusal of a required claim passing as an answer, or a
+// refusal recorded for a claim the recipient never asked about.
+#[test]
+fn a_presentation_declines_only_optional_claims_the_entry_asked_in_order() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::presentation::DisclosureDecision;
+    let whole = DisclosureDecision {
+        revision: 2,
+        complete: true,
+    };
+    let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let asked = [
+        ClaimRequest::required("given_name", ClaimType::Data),
+        ClaimRequest::optional("family_name", ClaimType::Data),
+        ClaimRequest::optional("phone_number", ClaimType::Data),
+    ];
+    assert!(answers_request(
+        &asked,
+        &[],
+        Some(&whole),
+        &names(&["family_name"])
+    ));
+    assert!(answers_request(
+        &asked,
+        &[],
+        Some(&whole),
+        &names(&["family_name", "phone_number"])
+    ));
+    for declined in [
+        names(&["phone_number", "family_name"]),
+        names(&["given_name"]),
+        names(&["email"]),
+    ] {
+        assert!(
+            !answers_request(&asked, &[], Some(&whole), &declined),
+            "{declined:?}"
+        );
+    }
+    assert!(!answers_request(&[], &[], None, &names(&["family_name"])));
 }
 
 /// A Profile tree of schema `v1` holding `given_name` at leaf 0 and

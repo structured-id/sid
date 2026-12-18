@@ -89,6 +89,7 @@ fn statement(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
         "credential": {
             "subject": holder,
             "disclosure": null,
+            "declined": [],
             "disclosed_fields": {},
             "attestations": {},
             "merkle_root": format!("0x{}", hex::encode([7u8; 32])),
@@ -399,6 +400,45 @@ fn only_a_version_1_authentication_statement_is_read() {
     ] {
         assert!(matches!(refused(edit), PresentationError::Statement(_)));
     }
+    // The declined claims are a member of every statement: names, each
+    // once, only under a decision, never one the statement discloses.
+    for edit in [
+        &(|v: &mut Value| {
+            v["credential"].as_object_mut().unwrap().remove("declined");
+        }) as &dyn Fn(&mut Value),
+        &|v| v["credential"]["declined"] = json!({}),
+        &|v| v["credential"]["declined"] = json!(["family_name"]),
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+            v["credential"]["declined"] = json!(["family_name", "family_name"]);
+        },
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+            v["credential"]["declined"] = json!([""]);
+        },
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+            v["credential"]["declined"] = json!([1]);
+        },
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": false });
+            v["credential"]["declined"] = json!(["f1_email"]);
+            v["credential"]["disclosed_fields"] =
+                json!({ "f1_email": { "value": "alice@sid.example.com" } });
+        },
+    ] {
+        assert!(matches!(refused(edit), PresentationError::Statement(_)));
+    }
+    // One refusal under a decision is read as signed.
+    let declining = Presented::read(&presented(&statement(|v| {
+        v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+        v["credential"]["declined"] = json!(["family_name", "phone_number"]);
+    })))
+    .unwrap();
+    assert_eq!(
+        declining.statement.declined,
+        ["family_name", "phone_number"]
+    );
     assert_eq!(
         refused(&|v| {
             v["credential"]["disclosure"] = json!({ "revision": 1, "complete": false });

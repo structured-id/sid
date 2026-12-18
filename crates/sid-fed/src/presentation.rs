@@ -325,6 +325,10 @@ pub struct Statement {
     /// The disclosure decision the fields come from; none for an entry by
     /// identity alone, which discloses nothing and changes no snapshot.
     pub disclosure: Option<DisclosureDecision>,
+    /// The claims the holder explicitly declined for this request, as
+    /// signed: each once, none also disclosed, none without a decision.
+    /// Their place in the pending request is checked against it.
+    pub declined: Vec<String>,
 }
 
 /// The holder's disclosure decision a presentation's fields come from, as
@@ -422,6 +426,7 @@ impl Statement {
             &[
                 "subject",
                 "disclosure",
+                "declined",
                 "disclosed_fields",
                 "attestations",
                 "merkle_root",
@@ -457,6 +462,30 @@ impl Statement {
         // An entry by identity alone discloses nothing.
         if disclosure.is_none() && !disclosed_fields.is_empty() {
             return Err(malformed("disclosing fields without a disclosure decision"));
+        }
+        // An explicit refusal belongs to a decision and names a claim once,
+        // never one the same statement discloses.
+        let declined = credential["declined"]
+            .as_array()
+            .ok_or(malformed("without its declined claims"))?
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .ok_or(malformed("declining a claim that is not named"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if disclosure.is_none() && !declined.is_empty() {
+            return Err(malformed("declining claims without a disclosure decision"));
+        }
+        for (at, name) in declined.iter().enumerate() {
+            if declined[..at].contains(name) {
+                return Err(malformed("declining a claim twice"));
+            }
+            if disclosed_fields.contains_key(name) {
+                return Err(malformed("declining a claim it discloses"));
+            }
         }
         let attestations = credential["attestations"]
             .as_object()
@@ -501,6 +530,7 @@ impl Statement {
             chain: certificates.collect(),
             disclosed_fields,
             disclosure,
+            declined,
         })
     }
 
@@ -571,6 +601,9 @@ pub struct VerifiedPresentation {
     /// The disclosure decision those fields come from, as signed; none for
     /// an entry by identity alone.
     pub disclosure: Option<DisclosureDecision>,
+    /// The claims the holder explicitly declined for this request, as
+    /// signed ([`Statement::declined`]).
+    pub declined: Vec<String>,
 }
 
 /// The passport `certificate` certifies its keys to sign. A stated key usage
@@ -681,6 +714,7 @@ pub fn verify_presentation(
         created: presented.statement.created,
         disclosed,
         disclosure: presented.statement.disclosure,
+        declined: presented.statement.declined,
     })
 }
 

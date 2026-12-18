@@ -942,6 +942,7 @@ fn statement(
         "credential": {
             "subject": holder,
             "disclosure": null,
+            "declined": [],
             "disclosed_fields": {},
             "attestations": {},
             "merkle_root": format!("0x{}", hex::encode([7u8; 32])),

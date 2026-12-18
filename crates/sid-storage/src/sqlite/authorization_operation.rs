@@ -358,9 +358,7 @@ impl AuthorizationOperationStore for SqliteBackend {
                 }
                 None => Vec::new(),
             };
-            // A replacement's values come from its evidence owner, who
-            // checked the version it sealed against the one shown.
-            if replacement.is_none() && decided.shown(&values) != shown {
+            if decided.shown(&values) != shown {
                 tx.rollback()
                     .await
                     .map_err(storage("roll back a stale authorization decision"))?;

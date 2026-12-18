@@ -406,6 +406,9 @@ impl Admitted {
         held: &[sid_core::models::ClaimGrant],
     ) -> Vec<ClaimRequest> {
         match &self.site_request {
+            // An entry by identity alone reviews no claim, even asked to
+            // consent again: it replaces nothing the recipient holds.
+            Some(signed) if signed.is_empty() => Vec::new(),
             Some(signed) => {
                 // Only what this source can present is offered. A claim
                 // disclosed before keeps its conditions in the review of the
@@ -718,6 +721,7 @@ impl OAuth {
             return Ok(None);
         }
         let mut presented = Vec::new();
+        let mut declined = Vec::new();
         for request in requested {
             // A verification is presented only as its own signed proof; this
             // source makes none yet, so a required one cannot be met and is
@@ -746,7 +750,10 @@ impl OAuth {
                     );
                     return Err(AuthorizeError::AccessDenied.into());
                 }
-                GrantStanding::Refused | GrantStanding::Undecided => {}
+                // The holder's explicit refusal, told apart from a claim
+                // without a value or never decided.
+                GrantStanding::Refused => declined.push(request.claim_name.clone()),
+                GrantStanding::Undecided => {}
             }
         }
         let approved = held
@@ -762,6 +769,7 @@ impl OAuth {
         Ok(Some(super::SiteDisclosure {
             presented,
             approved,
+            declined,
         }))
     }
 
