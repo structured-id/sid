@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use std::time::SystemTime;
+
+use der::oid::AssociatedOid;
+use p256::ecdsa::SigningKey;
+use x509_cert::ext::Extension;
+use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
+
+use super::*;
+use crate::participant::{Mount, Participant, mounts_name, participant_subject};
+use crate::purpose::DEVELOPMENT_PURPOSES;
+use crate::test_certificates::{Stated, current, extension, key, name, purposes, signs};
+
+const SITE_KEY: u8 = 5;
+const OTHER_KEY: u8 = 6;
+const INTERMEDIATE: u8 = 2;
+const INTERMEDIATE_NAME: &str = "CN=SID Platform Intermediate";
+const MOUNT: &str = "https://hosted.sid.example.com/i/0123456789abcdef0123456789abcdef";
+
+fn organization() -> Uuid {
+    Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0b0b)
+}
+
+fn site() -> Uuid {
+    Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c)
+}
+
+/// The site's participant certificate, with the key of [`SITE_KEY`].
+fn certificate() -> Vec<u8> {
+    let mounts = vec![Mount::parse(MOUNT).unwrap()];
+    Stated {
+        subject: participant_subject(organization(), site()).unwrap(),
+        serial: 11,
+        validity: current(),
+        extensions: vec![
+            extension(
+                BasicConstraints::OID,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            signs(),
+            purposes(&[DEVELOPMENT_PURPOSES.federation_participant]),
+            extension(SubjectAltName::OID, false, &mounts_name(&mounts).unwrap()),
+        ] as Vec<Extension>,
+    }
+    .signed(&key(SITE_KEY), &name(INTERMEDIATE_NAME), &key(INTERMEDIATE))
+}
+
+fn participant() -> Participant {
+    Participant {
+        organization: organization(),
+        site: site(),
+        mounts: vec![Mount::parse(MOUNT).unwrap()],
+    }
+}
+
+fn now() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+const ENTRY: EntryContext<'static> = EntryContext {
+    issuer: "https://central.sid.example.com",
+    client_id: "b-installation",
+    redirect_uri: "https://b.sid.example.com/auth/federation/callback",
+    nonce: "n-1",
+    state: "s-1",
+    code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+};
+
+fn claim(name: &str, level: ClaimLevel) -> RequestedClaim {
+    RequestedClaim {
+        name: name.into(),
+        kind: ClaimKind::Data,
+        level,
+        subscription: ClaimSubscription::None,
+        justification: None,
+    }
+}
+
+/// The site's request for [`ENTRY`], ending in five minutes.
+fn requested(claims: Vec<RequestedClaim>) -> DisclosureRequest {
+    DisclosureRequest {
+        organization: organization(),
+        site: site(),
+        issuer: ENTRY.issuer.into(),
+        client_id: ENTRY.client_id.into(),
+        redirect_uri: ENTRY.redirect_uri.into(),
+        nonce: ENTRY.nonce.into(),
+        state: ENTRY.state.into(),
+        code_challenge: ENTRY.code_challenge.into(),
+        not_after: now() + 300,
+        claims,
+    }
+}
+
+/// `payload` under the signature of the key of `seed`.
+fn signed_by(payload: &[u8], seed: u8) -> Vec<u8> {
+    use p256::ecdsa::signature::Signer;
+    let key: SigningKey = key(seed);
+    sealed(payload, |input| {
+        let signature: p256::ecdsa::Signature = key.sign(input);
+        Ok::<_, std::convert::Infallible>(signature.to_bytes().into())
+    })
+    .unwrap()
+}
+
+fn verify(
+    jws: &[u8],
+    entry: &EntryContext<'_>,
+) -> Result<DisclosureRequest, DisclosureRequestError> {
+    verify_disclosure_request(
+        jws,
+        &certificate(),
+        &participant(),
+        entry,
+        SystemTime::now(),
+    )
+}
+
+// The site's request for exactly this entry verifies with its enrolled key
+// and reads back the claims as signed, the empty set included: an entry
+// asking for identity alone states so. Bug prevented: a request the issuer
+// could not tell from one a browser assembled, or an empty request that is
+// indistinguishable from none.
+#[test]
+fn a_site_request_for_its_entry_verifies() {
+    let claims = vec![
+        claim("given_name", ClaimLevel::Required),
+        claim("phone_number", ClaimLevel::Optional),
+    ];
+    let request = requested(claims.clone());
+    let verified = verify(&signed_by(&request.payload(), SITE_KEY), &ENTRY).unwrap();
+    assert_eq!(verified.claims, claims);
+
+    let empty = requested(Vec::new());
+    let verified = verify(&signed_by(&empty.payload(), SITE_KEY), &ENTRY).unwrap();
+    assert!(verified.claims.is_empty());
+}
+
+// The statement belongs to one entry: any of its parameters replaced in the
+// request it arrives with, another site's key, an end passed or too far, or
+// a claim's level changed after signing is refused. Bug prevented: a
+// statement replayed for another entry, or a required claim turned optional
+// on its way to the issuer.
+#[test]
+fn a_request_is_refused_outside_its_entry() {
+    let request = requested(vec![claim("given_name", ClaimLevel::Required)]);
+    let jws = signed_by(&request.payload(), SITE_KEY);
+    for (entry, what) in [
+        (
+            EntryContext {
+                nonce: "n-2",
+                ..ENTRY
+            },
+            "nonce",
+        ),
+        (
+            EntryContext {
+                state: "s-2",
+                ..ENTRY
+            },
+            "state",
+        ),
+        (
+            EntryContext {
+                client_id: "another",
+                ..ENTRY
+            },
+            "client",
+        ),
+        (
+            EntryContext {
+                redirect_uri: "https://elsewhere.sid.example.com/callback",
+                ..ENTRY
+            },
+            "redirect URI",
+        ),
+        (
+            EntryContext {
+                code_challenge: "another-challenge",
+                ..ENTRY
+            },
+            "code challenge",
+        ),
+        (
+            EntryContext {
+                issuer: "https://other.sid.example.com",
+                ..ENTRY
+            },
+            "issuer",
+        ),
+    ] {
+        assert_eq!(
+            verify(&jws, &entry),
+            Err(DisclosureRequestError::Context(what))
+        );
+    }
+
+    // Signed by another key than the enrolled site's.
+    assert!(matches!(
+        verify(&signed_by(&request.payload(), OTHER_KEY), &ENTRY),
+        Err(DisclosureRequestError::Envelope(_))
+    ));
+
+    // Its end passed, or further than one entry stands.
+    for not_after in [now() - 1, now() + MAX_WINDOW_SECS + 60] {
+        let timed = DisclosureRequest {
+            not_after,
+            ..request.clone()
+        };
+        assert_eq!(
+            verify(&signed_by(&timed.payload(), SITE_KEY), &ENTRY),
+            Err(DisclosureRequestError::Time)
+        );
+    }
+
+    // The level relaxed after signing: the signature no longer holds.
+    let relaxed = requested(vec![claim("given_name", ClaimLevel::Optional)]).payload();
+    let mut envelope: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+    envelope["payload"] = json!(URL_SAFE_NO_PAD.encode(&relaxed));
+    assert!(matches!(
+        verify(&serde_json::to_vec(&envelope).unwrap(), &ENTRY),
+        Err(DisclosureRequestError::Envelope(_))
+    ));
+
+    // A site of another organization.
+    let foreign = DisclosureRequest {
+        organization: Uuid::now_v7(),
+        ..request.clone()
+    };
+    assert_eq!(
+        verify(&signed_by(&foreign.payload(), SITE_KEY), &ENTRY),
+        Err(DisclosureRequestError::Context("organization"))
+    );
+}
+
+// A statement has one spelling: a claim twice, claims out of name order, a
+// demanded claim without its reason or an unknown member are refused.
+#[test]
+fn a_request_has_one_spelling() {
+    let twice = requested(vec![
+        claim("given_name", ClaimLevel::Required),
+        claim("given_name", ClaimLevel::Optional),
+    ]);
+    let unordered = requested(vec![
+        claim("phone_number", ClaimLevel::Required),
+        claim("given_name", ClaimLevel::Required),
+    ]);
+    let unjustified = requested(vec![claim("email", ClaimLevel::Demanded)]);
+    for statement in [twice, unordered, unjustified] {
+        assert!(matches!(
+            DisclosureRequest::read(&statement.payload()),
+            Err(DisclosureRequestError::Statement(_))
+        ));
+    }
+    let mut extra: serde_json::Value =
+        serde_json::from_slice(&requested(Vec::new()).payload()).unwrap();
+    extra["scope"] = json!("profile");
+    assert!(matches!(
+        DisclosureRequest::read(&serde_json::to_vec(&extra).unwrap()),
+        Err(DisclosureRequestError::Statement(_))
+    ));
+}

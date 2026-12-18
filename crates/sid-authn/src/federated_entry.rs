@@ -90,6 +90,10 @@ pub struct EntryRequest {
     /// The longest time since the holder's authentication at the issuer
     /// (`max_age`, §3.1.2.1). Every returned ID Token must state `auth_time`.
     pub max_age: Option<Duration>,
+    /// The claims the continued request asks for, retained with the entry
+    /// exactly as asked: the entry admits nobody whose presentation does not
+    /// prove the required ones.
+    pub claims: Vec<sid_core::models::consent::ClaimRequest>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry

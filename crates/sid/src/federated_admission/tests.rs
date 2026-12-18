@@ -140,6 +140,7 @@ impl Installed {
                 presentation,
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
+                claims: &[],
             },
             SystemTime::now(),
         )
@@ -159,6 +160,7 @@ impl Installed {
                 presentation: Some(presentation),
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
+                claims: &[],
             },
             SystemTime::now(),
         )
@@ -213,6 +215,51 @@ fn the_origin_is_the_organization_the_passport_names() {
         matches!(no_organization, Err(Refused::NotAdmitted)),
         "{no_organization:?}"
     );
+}
+
+// A required value claim is answered only by the proven field of exactly
+// its name: a given name does not answer the formatted `name`, an optional
+// claim left out answers nothing it needs to, and no proven field answers a
+// required attestation. Bug prevented: an entry admitted on the OIDC `name`
+// projection with no committed field behind it, or a required claim taken
+// as met because another field of the same scope was disclosed.
+#[test]
+fn a_required_claim_is_answered_only_by_its_own_proven_field() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::disclosure::DisclosedField;
+    let given = vec![DisclosedField {
+        schema_version: "v1".into(),
+        name: "given_name".into(),
+        value: "Dmitry".into(),
+    }];
+    let required = |name: &str, claim_type| ClaimRequest::required(name, claim_type);
+    assert_eq!(
+        unanswered(&[required("given_name", ClaimType::Data)], &given),
+        None
+    );
+    assert_eq!(
+        unanswered(&[required("name", ClaimType::Data)], &given),
+        Some("name")
+    );
+    assert_eq!(
+        unanswered(
+            &[
+                required("given_name", ClaimType::Data),
+                ClaimRequest::optional("phone_number", ClaimType::Data),
+            ],
+            &given
+        ),
+        None
+    );
+    assert_eq!(
+        unanswered(&[required("phone_number", ClaimType::Data)], &given),
+        Some("phone_number")
+    );
+    assert_eq!(
+        unanswered(&[required("given_name", ClaimType::Attestation)], &given),
+        Some("given_name")
+    );
+    assert_eq!(unanswered(&[], &[]), None);
 }
 
 /// The same passport statement naming `source` as its organization.

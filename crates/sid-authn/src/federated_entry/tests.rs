@@ -307,9 +307,14 @@ fn state_of(url: &str) -> String {
 async fn an_entry_returns_the_subject_and_its_evidence() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
+    // Retained with the entry exactly as asked, claims included.
     let request = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(300)),
+        claims: vec![sid_core::models::consent::ClaimRequest::required(
+            "given_name",
+            sid_core::models::consent::ClaimType::Data,
+        )],
     };
     let browser = begin(&entry, &request).await;
     let url = browser.url.clone();
@@ -422,10 +427,15 @@ async fn a_return_names_what_its_entry_requested() {
         EntryRequest {
             acr: Some(AuthLevel::Standard),
             max_age: None,
+            claims: Vec::new(),
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
+            claims: vec![sid_core::models::consent::ClaimRequest::optional(
+                "phone_number",
+                sid_core::models::consent::ClaimType::Data,
+            )],
         },
     ] {
         let browser = begin(&entry, &request).await;
@@ -569,6 +579,7 @@ async fn auth_time_is_required() {
         EntryRequest {
             acr: None,
             max_age: Some(Duration::from_secs(60)),
+            claims: Vec::new(),
         },
         EntryRequest::default(),
     ] {

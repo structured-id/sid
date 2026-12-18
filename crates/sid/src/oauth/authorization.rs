@@ -265,6 +265,7 @@ impl PendingAuthorization {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             },
+            claims: Vec::new(),
         }
     }
 
@@ -291,12 +292,16 @@ impl PendingAuthorization {
 }
 
 /// What a kept authorization request asks of the sign-in it waits for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SignInRequirements {
     /// The level asked for, if any the installation knows.
     pub acr: Option<AuthLevel>,
     /// How recent the authentication must be now, if a limit is asked.
     pub max_age: Option<std::time::Duration>,
+    /// The claims the request asks for: its client's registered requests and
+    /// those its scopes add, each once. A federated entry asks its issuer for
+    /// them and admits nobody without the required ones.
+    pub claims: Vec<ClaimRequest>,
 }
 
 /// A request admitted for a session: the policy fence its code commits
@@ -1063,8 +1068,22 @@ impl Authorizations {
         oauth: &OAuth,
         authorization_request: &str,
     ) -> Result<SignInRequirements, AuthorizationError> {
-        let (_, kept, _, _) = self.kept(oauth, authorization_request, None).await?;
-        Ok(kept.sign_in_requirements(Timestamp::now()))
+        let (_, kept, client, _) = self.kept(oauth, authorization_request, None).await?;
+        let scopes: Vec<String> = kept
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        Ok(SignInRequirements {
+            claims: sid_core::models::consent::review_requests(
+                &client.claim_requests,
+                &scopes,
+                &[],
+            ),
+            ..kept.sign_in_requirements(Timestamp::now())
+        })
     }
 
     /// The user declined to sign in for the kept request

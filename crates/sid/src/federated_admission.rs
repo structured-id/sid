@@ -22,9 +22,10 @@
 use std::time::SystemTime;
 
 use sid_authn::federated_entry::Returned;
+use sid_core::models::consent::{ClaimRequest, ClaimType};
 use sid_core::models::{
-    ActorFence, AuditEntry, ConnectionOwner, EntryConnection, OidcIssuer, OrgId, Origin,
-    PrincipalAssignmentFence, PrincipalType, Profile, federated_subject_value,
+    ActorFence, AuditEntry, ClaimLevel, ConnectionOwner, EntryConnection, OidcIssuer, OrgId,
+    Origin, PrincipalAssignmentFence, PrincipalType, Profile, federated_subject_value,
 };
 use sid_fed::binding_passport::Passport;
 use sid_fed::presentation::Expected;
@@ -76,6 +77,11 @@ pub enum Refused {
     /// the assignment the organization confirmed, never as an outside one.
     #[error("the identity is the organization's own")]
     Own,
+    /// The presentation does not prove a claim the entry requires: the
+    /// holder refused it, the source holds no value, or it came without its
+    /// proof.
+    #[error("the presentation does not disclose the required claim {0}")]
+    RequiredNotDisclosed(String),
     /// The connection the entry went through was disabled, changed or
     /// removed since the entry used it: nothing is completed through it.
     #[error("the entry connection was withdrawn or changed")]
@@ -110,6 +116,8 @@ pub struct Pending<'a> {
     pub challenge: &'a str,
     /// The verifier context the entry was started for.
     pub verifier_context: &'a str,
+    /// The claims the entry asked the issuer for.
+    pub claims: &'a [ClaimRequest],
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -118,8 +126,30 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             presentation: returned.presentation.as_deref(),
             challenge: &returned.challenge,
             verifier_context: &returned.verifier_context,
+            claims: &returned.requested.claims,
         }
     }
+}
+
+/// The first required claim of `claims` that `disclosed`, the fields the
+/// accepted presentation proved, does not answer
+/// (`arch/identity/pairwise-binding.md` §offline-binding-verification, step
+/// 10). A value claim is answered only by the proven field of exactly its
+/// name. The formatted `name` is an OIDC projection, not a committed field:
+/// no opened component proves it (`arch/identity/profile-structure.md`
+/// §disclosed-field-verification). No proven field answers an attestation.
+fn unanswered<'c>(
+    claims: &'c [ClaimRequest],
+    disclosed: &[sid_fed::disclosure::DisclosedField],
+) -> Option<&'c str> {
+    claims
+        .iter()
+        .filter(|claim| claim.level == ClaimLevel::Required)
+        .find(|claim| {
+            claim.claim_type != ClaimType::Data
+                || !disclosed.iter().any(|field| field.name == claim.claim_name)
+        })
+        .map(|claim| claim.claim_name.as_str())
 }
 
 /// Who a returned entry signs in and what its session commits under.
@@ -299,6 +329,11 @@ pub async fn admit(
     }
     if !settings.admits(origin) {
         return Err(Refused::NotAdmitted);
+    }
+    // What the entry requires, proven before any record exists: a refused or
+    // missing required claim leaves nothing behind.
+    if let Some(claim) = unanswered(returned.claims, &disclosed) {
+        return Err(Refused::RequiredNotDisclosed(claim.to_owned()));
     }
     // The record of the admission says what was known of withdrawals and
     // under which policy: stale or unknown status the policy admitted is

@@ -720,6 +720,7 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
                     Ok(required) => EntryRequest {
                         acr: required.acr,
                         max_age: required.max_age,
+                        claims: required.claims,
                     },
                     Err(status) => {
                         warn!(error = %status, "the continued authorization is not waiting");
