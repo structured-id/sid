@@ -407,10 +407,11 @@ impl Admitted {
     ) -> Vec<ClaimRequest> {
         match &self.site_request {
             Some(signed) => {
-                // A claim disclosed before keeps its conditions in the
-                // review of the whole replacement: a subscribed one may stay
-                // subscribed.
-                let mut requests = signed.clone();
+                // Only what this source can present is offered. A claim
+                // disclosed before keeps its conditions in the review of the
+                // whole replacement: a subscribed one may stay subscribed.
+                let mut requests: Vec<ClaimRequest> =
+                    signed.iter().filter(|r| provable(r)).cloned().collect();
                 for grant in held.iter().filter(|g| g.is_active()) {
                     if requests.iter().any(|r| r.claim_name == grant.claim_name) {
                         continue;
@@ -431,6 +432,13 @@ impl Admitted {
             ),
         }
     }
+}
+
+/// Whether this source can present `request` at all: a value from the
+/// approved snapshot, but no verification, which only a signed proof it
+/// does not make yet would answer.
+fn provable(request: &ClaimRequest) -> bool {
+    request.claim_type == sid_core::models::consent::ClaimType::Data
 }
 
 /// How the holder's consent stands on one claim request.
@@ -673,7 +681,7 @@ impl OAuth {
         // claim disclosed before is reviewed with the whole replacement when
         // one is owed, never a reason for one by itself.
         let asked = match &admitted.site_request {
-            Some(signed) => signed.clone(),
+            Some(signed) => signed.iter().filter(|r| provable(r)).cloned().collect(),
             None => admitted.review_requests(client, super::consent::held_grants(Some(consent))),
         };
         let undecided: Vec<ClaimRequest> = asked
@@ -715,7 +723,7 @@ impl OAuth {
             // source makes none yet, so a required one cannot be met and is
             // refused before any Binding exists, and an optional one is not
             // presented as a value.
-            if request.claim_type == sid_core::models::consent::ClaimType::Attestation {
+            if !provable(request) {
                 if request.level == ClaimLevel::Required {
                     info!(
                         client = %client.client_id,
@@ -828,23 +836,17 @@ impl OAuth {
         };
         // A verification is presented only as its own signed proof, which
         // this source does not make: a required one cannot be met and is
-        // refused here, before any review, decision or grant; an optional
-        // one is not offered, so no review replaces a value grant with it.
-        let site_request = site_request
-            .map(|requested: Vec<ClaimRequest>| {
-                if requested.iter().any(|r| {
-                    r.claim_type == sid_core::models::consent::ClaimType::Attestation
-                        && r.level == ClaimLevel::Required
-                }) {
-                    info!(client = %client.client_id, "a required verification cannot be presented");
-                    return Err(AuthorizationError::from(AuthorizeError::AccessDenied));
-                }
-                Ok(requested
-                    .into_iter()
-                    .filter(|r| r.claim_type != sid_core::models::consent::ClaimType::Attestation)
-                    .collect())
-            })
-            .transpose()?;
+        // refused here, before any review, decision or grant. The signed
+        // request itself is kept as signed; what cannot be proven is only
+        // not offered for review nor presented.
+        if site_request.as_deref().is_some_and(|requested| {
+            requested
+                .iter()
+                .any(|r| !provable(r) && r.level == ClaimLevel::Required)
+        }) {
+            info!(client = %client.client_id, "a required verification cannot be presented");
+            return Err(AuthorizeError::AccessDenied.into());
+        }
         // Before consent, a code or a Binding: the request is valid, so the
         // refusal goes to its verified callback.
         self.refuse_if_held_back(issuer, session.profile_id).await?;

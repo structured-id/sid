@@ -822,6 +822,19 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap(),
         crate::oauth::authorization::Authorized::Code(_)
     ));
+    assert_eq!(
+        presented
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .0,
+        vec![("family_name".to_owned(), "Prudnikov".to_owned())],
+        "the value held before, as a value"
+    );
     // An optional verification is not offered: it could not be proven, and
     // offering it would replace the value grant held for the same field.
     let optional = vec![ClaimRequest::optional(
@@ -841,6 +854,19 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap(),
         crate::oauth::authorization::Authorized::Code(_)
     ));
+    assert!(
+        presented
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .0
+            .is_empty(),
+        "no value presented for a verification"
+    );
     assert!(unchanged(
         i.storage
             .get_consent_by_client(profile.id, &client.client_id)
