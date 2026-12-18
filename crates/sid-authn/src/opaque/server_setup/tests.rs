@@ -312,6 +312,69 @@ async fn a_lost_setup_is_never_replaced() {
     }
 }
 
+/// A store whose first read of the setup answers as it stood before another
+/// replica stored it: a start that read "no setup" just before a replica's
+/// first start stored one and a password was registered under it.
+struct ReadBeforeAnotherStart<'a> {
+    inner: &'a SqliteBackend,
+    stale: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl InstanceSecretStore for ReadBeforeAnotherStart<'_> {
+    async fn get_instance_secret(
+        &self,
+        secret: InstanceSecret,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
+        if secret == InstanceSecret::OpaqueServerSetup
+            && self.stale.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        self.inner.get_instance_secret(secret).await
+    }
+    async fn insert_instance_secret(
+        &self,
+        secret: InstanceSecret,
+        sealed: &[u8],
+        ctx: sid_core::models::MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner.insert_instance_secret(secret, sealed, ctx).await
+    }
+    async fn replace_instance_secret(
+        &self,
+        secret: InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        ctx: sid_core::models::MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .replace_instance_secret(secret, expected, sealed, ctx)
+            .await
+    }
+}
+
+/// A start racing another replica's first start loads that replica's setup:
+/// passwords registered under it mean it exists, even when this start read
+/// the setup just before it was stored. Bug prevented: the race was read as
+/// a lost setup and the replica refused to start.
+#[tokio::test]
+async fn a_start_racing_a_first_start_loads_its_setup() {
+    let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
+    let first = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
+        .await
+        .unwrap();
+    with_a_password(&storage).await;
+    let racing = ReadBeforeAnotherStart {
+        inner: &storage,
+        stale: std::sync::atomic::AtomicBool::new(true),
+    };
+    let loaded = load_or_create(&racing, &storage, keys.as_ref(), FIELD, &pallas)
+        .await
+        .unwrap();
+    assert_eq!(loaded.0, first.0);
+}
+
 /// Once the lost setup (with its installation key) is restored, the
 /// passwords registered under it sign in again.
 #[tokio::test]

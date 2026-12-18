@@ -53,11 +53,17 @@ pub async fn load_or_create<C: CredentialStore + ?Sized>(
     wrapping: InstallationDekWrapping,
     primary: &dyn OpaqueOperations,
 ) -> Result<OpaqueSetupHandle, ServerSetupError> {
-    let stored = storage.get_instance_secret(SECRET).await?.is_some();
+    let mut stored = storage.get_instance_secret(SECRET).await?.is_some();
     // Before the installation key is touched: a lost setup leaves the store
-    // as it found it.
+    // as it found it. A setup is stored before any password is registered
+    // under it, so a password found means one was stored: read it again, as
+    // the first read may have come just before another replica's first start
+    // stored it. Still none is a lost setup.
     if !stored && credentials.holds_opaque_credentials().await? {
-        return Err(ServerSetupError::Lost);
+        stored = storage.get_instance_secret(SECRET).await?.is_some();
+        if !stored {
+            return Err(ServerSetupError::Lost);
+        }
     }
     let dek = installation_dek::open(storage, keys, wrapping).await?;
     let context = instance_secret::context(SECRET);
