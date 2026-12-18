@@ -19,6 +19,7 @@ macro_rules! parse_stored {
 }
 
 pub mod access_request;
+pub mod admitted_disclosure;
 pub mod anomaly_event;
 pub mod application;
 pub mod audit;
