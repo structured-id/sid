@@ -134,6 +134,9 @@ fn operation_request(
         request_uri: None,
         // The operation is past its sign-in.
         sign_in: None,
+        // A recipient-entry request is decided at its source's own sign-in,
+        // not through a local consent operation.
+        claims: None,
     }
 }
 
@@ -197,6 +200,9 @@ pub struct PendingAuthorization {
     /// build, is not read as one, and its sign-in starts again within the
     /// minutes such a request lives.
     sign_in: SignInChoice,
+    /// The `claims` request parameter as sent (OpenID Connect Core 1.0
+    /// §5.5): its continuation carries exactly this one.
+    claims: Option<String>,
 }
 
 impl PendingAuthorization {
@@ -219,6 +225,7 @@ impl PendingAuthorization {
             arrived_at: Timestamp::now(),
             account_offered: false,
             sign_in: requested_sign_in(request.sign_in),
+            claims: request.claims,
         }
     }
 
@@ -287,6 +294,7 @@ impl PendingAuthorization {
             max_age: self.max_age,
             request_uri: None,
             sign_in: wire_sign_in(self.sign_in),
+            claims: self.claims.clone(),
         }
     }
 }

@@ -22,7 +22,8 @@ fn a_posted_authorization_form_is_the_get_request() {
          &scope=openid&state=s&code_challenge=c&code_challenge_method=S256&nonce=n\
          &acr_values=urn%3Asid%3Aacr%3Astandard&resource=https%3A%2F%2Fa.example\
          &resource=https%3A%2F%2Fb.example&prompt=login&max_age=60\
-         &request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aref&sign_in=SIGN_IN_ENTRY_AUTHORITY",
+         &request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aref&sign_in=SIGN_IN_ENTRY_AUTHORITY\
+         &claims=%7B%22id_token%22%3A%7B%7D%7D",
     )))
     .unwrap();
     let request = authorize_request(&mut form, "h".into()).unwrap();
@@ -44,6 +45,7 @@ fn a_posted_authorization_form_is_the_get_request() {
             max_age: Some(60),
             request_uri: Some("urn:ietf:params:oauth:request_uri:ref".into()),
             sign_in: Some(sid_proto::sid::v1::SignInEntry::Authority as i32),
+            claims: Some(r#"{"id_token":{}}"#.into()),
         }
     );
     let mut unknown = Form::parse(Some(&body(

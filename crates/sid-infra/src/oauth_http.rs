@@ -115,6 +115,7 @@ pub fn authorize_request(
             .take("sign_in")
             .and_then(|value| sid_proto::sid::v1::SignInEntry::from_str_name(&value))
             .map(|entry| entry as i32),
+        claims: form.take("claims"),
     })
 }
 
