@@ -82,6 +82,10 @@ pub enum Refused {
     /// proof.
     #[error("the presentation does not disclose the required claim {0}")]
     RequiredNotDisclosed(String),
+    /// The presentation discloses a value the entry did not ask for, or
+    /// states a disclosure decision for an entry that asked for nothing.
+    #[error("the presentation discloses beyond what the entry asked for")]
+    BeyondRequest,
     /// The connection the entry went through was disabled, changed or
     /// removed since the entry used it: nothing is completed through it.
     #[error("the entry connection was withdrawn or changed")]
@@ -129,6 +133,27 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             claims: &returned.requested.claims,
         }
     }
+}
+
+/// Whether what the accepted presentation discloses answers exactly the
+/// entry's `claims`: an entry that asked for nothing gets an entry by
+/// identity alone (no decision, no field), so no signed replacement
+/// reaches a recipient that asked for none; and every disclosed field is a
+/// value the entry asked for by exactly its name. A field asked only for
+/// its verification is no value asked for.
+fn answers_request(
+    claims: &[ClaimRequest],
+    disclosed: &[sid_fed::disclosure::DisclosedField],
+    disclosure: Option<&sid_fed::presentation::DisclosureDecision>,
+) -> bool {
+    if claims.is_empty() {
+        return disclosure.is_none() && disclosed.is_empty();
+    }
+    disclosed.iter().all(|field| {
+        claims
+            .iter()
+            .any(|claim| claim.claim_type == ClaimType::Data && claim.claim_name == field.name)
+    })
 }
 
 /// The first required claim of `claims` that `disclosed`, the fields the
@@ -340,6 +365,11 @@ pub async fn admit(
     // missing required claim leaves nothing behind.
     if let Some(claim) = unanswered(returned.claims, &disclosed) {
         return Err(Refused::RequiredNotDisclosed(claim.to_owned()));
+    }
+    // Nothing beyond what was asked, nor a decision the entry did not ask
+    // for.
+    if !answers_request(returned.claims, &disclosed, disclosure.as_ref()) {
+        return Err(Refused::BeyondRequest);
     }
     // The record of the admission says what was known of withdrawals and
     // under which policy: stale or unknown status the policy admitted is

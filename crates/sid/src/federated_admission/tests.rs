@@ -262,6 +262,40 @@ fn a_required_claim_is_answered_only_by_its_own_proven_field() {
     assert_eq!(unanswered(&[], &[]), None);
 }
 
+// What a presentation discloses answers exactly what the entry asked: an
+// entry that asked for nothing accepts only identity alone (a signed
+// complete replacement with empty maps is refused, as it would clear what
+// the recipient holds), and a value is accepted only where the entry asked
+// for that value by its name, not where it asked only for its verification.
+// Bug prevented: an identity-only entry clearing the recipient's snapshot,
+// or a value received that the entry never asked for.
+#[test]
+fn a_presentation_answers_only_what_the_entry_asked() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::disclosure::DisclosedField;
+    use sid_fed::presentation::DisclosureDecision;
+    let given = vec![DisclosedField {
+        schema_version: "v1".into(),
+        name: "given_name".into(),
+        value: "Dmitry".into(),
+    }];
+    let whole = DisclosureDecision {
+        revision: 3,
+        complete: true,
+    };
+    assert!(answers_request(&[], &[], None));
+    assert!(!answers_request(&[], &[], Some(&whole)));
+    assert!(!answers_request(&[], &given, Some(&whole)));
+    let value = [ClaimRequest::optional("given_name", ClaimType::Data)];
+    assert!(answers_request(&value, &given, Some(&whole)));
+    // A confirmed replacement with nothing shared, for an entry that asked.
+    assert!(answers_request(&value, &[], Some(&whole)));
+    let verification = [ClaimRequest::optional("given_name", ClaimType::Attestation)];
+    assert!(!answers_request(&verification, &given, Some(&whole)));
+    let other = [ClaimRequest::optional("phone_number", ClaimType::Data)];
+    assert!(!answers_request(&other, &given, Some(&whole)));
+}
+
 /// The same passport statement naming `source` as its organization.
 trait WithSource {
     fn with_source(self, source: Option<Uuid>) -> Self;
