@@ -150,6 +150,12 @@ pub struct AuthorizationOperation {
     /// registration changed during the review never turns an approval of
     /// one disclosure into a grant of another.
     pub claim_requests: Vec<ClaimRequest>,
+    /// What a federation site signed for this request, verified when the
+    /// operation was created; none for any other client. It is what the
+    /// proof presents, while `claim_requests` is the whole disclosure the
+    /// holder confirms as the replacement (the site's request with every
+    /// claim disclosed to that site before).
+    pub site_request: Option<Vec<ClaimRequest>>,
     /// The IdP session that authenticated the review; only it reads and
     /// decides the operation.
     pub session_id: SessionId,

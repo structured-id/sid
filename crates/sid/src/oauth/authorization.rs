@@ -395,22 +395,61 @@ impl Admitted {
     }
 
     /// The claims a review of this request covers, with `held` the grants
-    /// the holder's consent holds now. A site's request is reviewed exactly
-    /// as signed: a scope adds no claim to what is presented, and the
-    /// operation keeps exactly the verified request for its continuation.
+    /// the holder's consent holds now: the whole disclosure an approval
+    /// replaces. For a site, its signed request and every claim disclosed to
+    /// it before, with its value now, so a changed value or a withdrawn one
+    /// is confirmed as part of the replacement; a scope adds nothing. What
+    /// is presented stays the signed request alone.
     fn review_requests(
         &self,
         client: &OAuth2Client,
         held: &[sid_core::models::ClaimGrant],
     ) -> Vec<ClaimRequest> {
         match &self.site_request {
-            Some(signed) => signed.clone(),
+            Some(signed) => sid_core::models::consent::review_requests(signed, &[], held),
             None => sid_core::models::consent::review_requests(
                 &client.claim_requests,
                 &self.validated.scopes,
                 held,
             ),
         }
+    }
+}
+
+/// How the holder's consent stands on one claim request.
+enum GrantStanding<'a> {
+    /// Shared with the value the holder approved, of exactly the request's
+    /// type and in a sharing mode the request admits.
+    Approved(&'a sid_core::models::ClaimGrant),
+    /// Explicitly refused by the holder.
+    Refused,
+    /// Never decided, or decided for another type or a mode the request
+    /// does not admit: it needs the holder's decision.
+    Undecided,
+}
+
+/// Where `held`, the holder's active consent, stands on `request`. One rule
+/// for reusing a consent and for presenting from it.
+fn standing<'a>(
+    held: Option<&'a sid_core::models::ConsentRecord>,
+    request: &ClaimRequest,
+) -> GrantStanding<'a> {
+    let Some(grant) = held
+        .filter(|c| c.status.is_active())
+        .and_then(|c| c.grants.iter().find(|g| g.claim_name == request.claim_name))
+    else {
+        return GrantStanding::Undecided;
+    };
+    if grant.claim_type != request.claim_type {
+        return GrantStanding::Undecided;
+    }
+    if !grant.is_active() {
+        return GrantStanding::Refused;
+    }
+    if grant.disclosed.is_some() && request.admits(grant.mode.sharing()) {
+        GrantStanding::Approved(grant)
+    } else {
+        GrantStanding::Undecided
     }
 }
 
@@ -537,16 +576,18 @@ impl OAuth {
     ) -> Result<Authorized, AuthorizationError> {
         let acr_values = request.acr_values.clone();
         let admitted = self.admit(client, issuer, session, request, None).await?;
+        // The holder's consent, read once: it decides both whether a review
+        // is owed and what the code is issued on.
+        let held = self
+            .storage
+            .get_consent_by_client(session.profile_id, &client.client_id)
+            .await?;
         if consent_asked
             || self
-                .consent_owed(client, session.profile_id, &admitted)
+                .consent_owed(held.as_ref(), client, session.profile_id, &admitted)
                 .await?
         {
             let now = Timestamp::now();
-            let held = self
-                .storage
-                .get_consent_by_client(session.profile_id, &client.client_id)
-                .await?;
             let claim_requests =
                 admitted.review_requests(client, super::consent::held_grants(held.as_ref()));
             return Ok(Authorized::ConsentOwed(Box::new(AuthorizationOperation {
@@ -564,6 +605,7 @@ impl OAuth {
                 scopes: admitted.validated.scopes.clone(),
                 acr_values,
                 claim_requests,
+                site_request: admitted.site_request.clone(),
                 session_id: session.id,
                 profile_id: session.profile_id,
                 status: AuthorizationStatus::AwaitingConsent,
@@ -574,7 +616,7 @@ impl OAuth {
                 decided_at: None,
             })));
         }
-        self.issue(client, issuer, session, admitted, None)
+        self.issue(client, issuer, session, admitted, held.as_ref(), None)
             .await
             .map(Authorized::Code)
     }
@@ -589,6 +631,7 @@ impl OAuth {
     /// authority).
     async fn consent_owed(
         &self,
+        held: Option<&sid_core::models::ConsentRecord>,
         client: &OAuth2Client,
         profile: ProfileId,
         admitted: &Admitted,
@@ -600,26 +643,19 @@ impl OAuth {
             .iter()
             .filter(|r| r.level == ClaimLevel::Required)
             .collect();
-        let held = self
-            .storage
-            .get_consent_by_client(profile, &client.client_id)
-            .await?;
         let Some(consent) = held else {
             return Ok(true);
         };
         if !consent.covers(admitted.resource, &admitted.validated.scopes, &required) {
             return Ok(true);
         }
-        // Refused, or shared with its approved value; a grant re-enabled
-        // without one is not yet decided.
+        // Refused, or shared as the request admits it; a grant re-enabled
+        // without a value, of another type, or in a mode the request no
+        // longer admits is not yet decided for it.
         let undecided: Vec<ClaimRequest> = admitted
-            .review_requests(client, super::consent::held_grants(Some(&consent)))
+            .review_requests(client, super::consent::held_grants(Some(consent)))
             .into_iter()
-            .filter(|request| {
-                !consent.grants.iter().any(|g| {
-                    g.claim_name == request.claim_name && (!g.is_active() || g.disclosed.is_some())
-                })
-            })
+            .filter(|request| matches!(standing(Some(consent), request), GrantStanding::Undecided))
             .collect();
         if undecided.is_empty() {
             return Ok(false);
@@ -633,36 +669,30 @@ impl OAuth {
             .any(|request| sid_core::models::consent::disclosed_for(request, &values).is_some()))
     }
 
-    /// What `profile`'s consent to `client` approves of `requested`, a site's
-    /// signed request: for each claim asked for, the active grant of exactly
-    /// its type holding the value the holder approved. A required claim
-    /// without one (refused, never decided, or the Profile has no value)
-    /// refuses the entry with `access_denied` before anything is allocated
-    /// for it; a demanded or optional one left out is not presented.
-    async fn site_approval(
-        &self,
+    /// What the holder's consent `held` to `client` decides for a site's
+    /// signed request `requested`: none for an empty request, which is an
+    /// entry by identity alone; else what the proof presents (each claim
+    /// asked for that the holder approved as the request admits it) and the
+    /// whole disclosure the holder approved for that site, which a changed
+    /// approval replaces. A required claim refused, undecided or without a
+    /// value refuses the entry with `access_denied` before anything is
+    /// allocated for it; a demanded or optional one left out is not
+    /// presented.
+    fn site_disclosure(
+        held: Option<&sid_core::models::ConsentRecord>,
         client: &OAuth2Client,
-        profile: ProfileId,
         requested: &[ClaimRequest],
-    ) -> Result<Vec<sid_core::models::ClaimGrant>, AuthorizationError> {
-        let consent = self
-            .storage
-            .get_consent_by_client(profile, &client.client_id)
-            .await?
-            .filter(|c| c.status.is_active());
-        let mut approved = Vec::new();
+    ) -> Result<Option<super::SiteDisclosure>, AuthorizationError> {
+        if requested.is_empty() {
+            return Ok(None);
+        }
+        let mut presented = Vec::new();
         for request in requested {
-            let grant = consent.as_ref().and_then(|consent| {
-                consent.grants.iter().find(|g| {
-                    g.is_active()
-                        && g.disclosed.is_some()
-                        && g.claim_name == request.claim_name
-                        && g.claim_type == request.claim_type
-                })
-            });
-            match grant {
-                Some(grant) => approved.push(grant.clone()),
-                None if request.level == ClaimLevel::Required => {
+            match standing(held, request) {
+                GrantStanding::Approved(grant) => presented.push(grant.clone()),
+                GrantStanding::Refused | GrantStanding::Undecided
+                    if request.level == ClaimLevel::Required =>
+                {
                     info!(
                         client = %client.client_id,
                         claim = %request.claim_name,
@@ -670,10 +700,23 @@ impl OAuth {
                     );
                     return Err(AuthorizeError::AccessDenied.into());
                 }
-                None => {}
+                GrantStanding::Refused | GrantStanding::Undecided => {}
             }
         }
-        Ok(approved)
+        let approved = held
+            .filter(|c| c.status.is_active())
+            .map(|c| {
+                c.grants
+                    .iter()
+                    .filter(|g| g.is_active() && g.disclosed.is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(super::SiteDisclosure {
+            presented,
+            approved,
+        }))
     }
 
     /// `request` admitted for `session`: the client's and the request's
@@ -770,14 +813,15 @@ impl OAuth {
         issuer: &OidcIssuer,
         session: &Session,
         admitted: Admitted,
+        held: Option<&sid_core::models::ConsentRecord>,
         operation: Option<AuthorizationOperationId>,
     ) -> Result<OAuth2AuthorizeResponse, AuthorizationError> {
         let profile_id = session.profile_id;
-        // What the holder approved of a site's signed request, decided before
-        // any Binding: a required claim refused, or without the value the
-        // holder approved, refuses the entry and allocates nothing.
-        let approved = match &admitted.site_request {
-            Some(requested) => Some(self.site_approval(client, profile_id, requested).await?),
+        // What the holder's consent `held` decides of a site's signed
+        // request, before any Binding: a required claim not approved refuses
+        // the entry and allocates nothing.
+        let disclosure = match &admitted.site_request {
+            Some(requested) => Self::site_disclosure(held, client, requested)?,
             None => None,
         };
         let Admitted {
@@ -808,7 +852,7 @@ impl OAuth {
                 profile_id,
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
-                approved.as_deref().unwrap_or_default(),
+                disclosure.as_ref(),
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(
@@ -1024,24 +1068,36 @@ impl OAuth {
                         &issuer,
                         &session,
                         request,
-                        Some(&operation.claim_requests),
+                        operation.site_request.as_deref(),
                     )
+                    .await?;
+                // The consent the decision committed, read once for both
+                // questions below.
+                let held = self
+                    .storage
+                    .get_consent_by_client(session.profile_id, &client.client_id)
                     .await?;
                 // The holder decided on the site's request: one refusing what
                 // it requires is answered with access_denied, before any
                 // Binding exists.
                 if let Some(requested) = &admitted.site_request {
-                    self.site_approval(&client, session.profile_id, requested)
-                        .await?;
+                    Self::site_disclosure(held.as_ref(), &client, requested)?;
                 }
                 if self
-                    .consent_owed(&client, session.profile_id, &admitted)
+                    .consent_owed(held.as_ref(), &client, session.profile_id, &admitted)
                     .await?
                 {
                     return Err(AuthorizationError::NotWaiting);
                 }
                 let answer = self
-                    .issue(&client, &issuer, &session, admitted, Some(id))
+                    .issue(
+                        &client,
+                        &issuer,
+                        &session,
+                        admitted,
+                        held.as_ref(),
+                        Some(id),
+                    )
                     .await?;
                 self.storage.touch_session(session.id, now).await?;
                 Ok(continuation(BrowserAuthorization::Answer(answer)))

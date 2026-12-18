@@ -69,6 +69,12 @@ fn operation_of(row: &sqlx::postgres::PgRow) -> SidResult<AuthorizationOperation
         acr_values: row.try_get("acr_values").map_err(column("acr_values"))?,
         claim_requests: serde_json::from_value(claim_requests)
             .map_err(|e| SidError::Storage(format!("operation claim requests: {e}")))?,
+        site_request: row
+            .try_get::<Option<serde_json::Value>, _>("site_request")
+            .map_err(column("site_request"))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
         session_id: row.try_get("session_id").map_err(column("session_id"))?,
         profile_id: row.try_get("profile_id").map_err(column("profile_id"))?,
         status: status.parse().map_err(SidError::Storage)?,
@@ -330,9 +336,9 @@ impl AuthorizationOperationStore for PostgresBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests)
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21)",
+                $18, $19, $20, $21, $22)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -357,6 +363,14 @@ impl AuthorizationOperationStore for PostgresBackend {
         .bind(
             serde_json::to_value(&operation.claim_requests)
                 .map_err(|e| SidError::Validation(format!("operation claim requests: {e}")))?,
+        )
+        .bind(
+            operation
+                .site_request
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
         .execute(&mut *tx)
         .await

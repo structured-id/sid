@@ -1684,6 +1684,7 @@ CREATE TABLE authorization_operations (
     scopes text NOT NULL,
     acr_values text,
     claim_requests jsonb NOT NULL,
+    site_request jsonb,
     session_id uuid NOT NULL,
     profile_id uuid NOT NULL,
     status text NOT NULL,

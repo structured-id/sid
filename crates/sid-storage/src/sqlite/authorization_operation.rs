@@ -54,6 +54,10 @@ fn operation_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<AuthorizationOperati
         acr_values: col(row, "acr_values")?,
         claim_requests: serde_json::from_str(&col::<String>(row, "claim_requests")?)
             .map_err(|e| SidError::Storage(format!("operation claim requests: {e}")))?,
+        site_request: col::<Option<String>>(row, "site_request")?
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
         session_id: col(row, "session_id")?,
         profile_id: col(row, "profile_id")?,
         status: col::<String>(row, "status")?
@@ -237,8 +241,8 @@ impl AuthorizationOperationStore for SqliteBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -263,6 +267,14 @@ impl AuthorizationOperationStore for SqliteBackend {
         .bind(
             serde_json::to_string(&operation.claim_requests)
                 .map_err(|e| SidError::Validation(format!("operation claim requests: {e}")))?,
+        )
+        .bind(
+            operation
+                .site_request
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
         .execute(&mut *tx)
         .await

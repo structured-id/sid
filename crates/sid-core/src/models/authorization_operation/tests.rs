@@ -58,6 +58,7 @@ fn operation(now: Timestamp) -> AuthorizationOperation {
         scopes: vec!["openid".into(), "read".into()],
         acr_values: None,
         claim_requests: vec![],
+        site_request: None,
         session_id: SessionId::generate(),
         profile_id: ProfileId::generate(),
         status: AuthorizationStatus::AwaitingConsent,

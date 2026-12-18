@@ -68,6 +68,8 @@ async fn awaiting_for(
             ClaimRequest::demanded("email", ClaimType::Data, "Receipts are sent there."),
             ClaimRequest::optional("phone", ClaimType::Data),
         ],
+        // A federation site's signed request, kept apart from the review.
+        site_request: Some(vec![ClaimRequest::optional("phone", ClaimType::Data)]),
         session_id: session.id,
         profile_id: profile.id,
         status: AuthorizationStatus::AwaitingConsent,
@@ -155,6 +157,7 @@ pub async fn test_authorization_operation_roundtrip(backend: &dyn StorageBackend
     assert_eq!(stored.scopes, operation.scopes);
     assert_eq!(stored.acr_values, operation.acr_values);
     assert_eq!(stored.claim_requests, operation.claim_requests);
+    assert_eq!(stored.site_request, operation.site_request);
     assert_eq!(stored.session_id, operation.session_id);
     assert_eq!(stored.profile_id, operation.profile_id);
     assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);

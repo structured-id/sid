@@ -29,6 +29,7 @@ const FIELDS: &str = "o.id AS id, o.issuer_id AS issuer_id, o.client_id AS clien
     o.code_challenge AS code_challenge, o.code_challenge_method AS code_challenge_method,
     o.nonce AS nonce, o.resource_id AS resource_id, o.scopes AS scopes,
     o.acr_values AS acr_values, o.claim_requests AS claim_requests,
+    o.site_request AS site_request,
     o.session_id AS session_id, o.profile_id AS profile_id, o.status AS status,
     o.revision AS revision, o.decision AS decision,
     o.created_at AS created_at, o.expires_at AS expires_at, o.decided_at AS decided_at";
@@ -68,6 +69,10 @@ fn operation_of(row: &Row) -> SidResult<AuthorizationOperation> {
         scopes: get_texts(row, "scopes")?,
         acr_values: get_opt_text(row, "acr_values")?,
         claim_requests: super::get_document(row, "claim_requests")?,
+        site_request: get_opt_text(row, "site_request")?
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
         session_id: get_id(row, "session_id")?,
         profile_id: sid_core::models::ProfileId::from_slice(&profile)
             .map_err(|e| SidError::Storage(format!("profile_id: {e}")))?,
@@ -172,7 +177,8 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     code_challenge: $code_challenge,
                     code_challenge_method: $code_challenge_method, nonce: $nonce,
                     resource_id: $resource_id, scopes: $scopes, acr_values: $acr_values,
-                    claim_requests: $claim_requests, session_id: $session_id,
+                    claim_requests: $claim_requests, site_request: $site_request,
+                    session_id: $session_id,
                     profile_id: $profile_id, status: $status, revision: $revision,
                     decision: $decision, created_at: $created_at,
                     expires_at: $expires_at, decided_at: $decided_at})",
@@ -195,6 +201,19 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     .with(
                         "claim_requests",
                         super::document(&o.claim_requests, "operation claim requests")?,
+                    )
+                    .with(
+                        "site_request",
+                        opt_text(
+                            o.site_request
+                                .as_ref()
+                                .map(serde_json::to_string)
+                                .transpose()
+                                .map_err(|e| {
+                                    SidError::Validation(format!("operation site request: {e}"))
+                                })?
+                                .as_deref(),
+                        ),
                     )
                     .with("session_id", uuid(o.session_id.as_uuid()))
                     .with("profile_id", profile_value(o.profile_id))

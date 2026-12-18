@@ -1820,6 +1820,7 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     scopes                  TEXT NOT NULL,
     acr_values              TEXT,
     claim_requests          TEXT NOT NULL,
+    site_request            TEXT,
     session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL
