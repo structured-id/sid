@@ -78,6 +78,11 @@ pub enum AuthorizeError {
     /// (RFC 6749 §4.1.2.1 `access_denied`).
     #[error("the request is not granted for this user")]
     AccessDenied,
+    /// A registered site's request without its site's signed disclosure
+    /// request for exactly this request, or such a statement from a client
+    /// that is no site (OpenID Connect Core §3.1.2.6 `invalid_request`).
+    #[error("the request's disclosure request is not its site's for this request")]
+    DisclosureRequest,
 }
 
 impl AuthorizeError {
@@ -89,7 +94,8 @@ impl AuthorizeError {
             | Self::PkceMethodUnsupported
             | Self::StateRequired
             | Self::NonceRequired
-            | Self::InvalidPrompt => "invalid_request",
+            | Self::InvalidPrompt
+            | Self::DisclosureRequest => "invalid_request",
             Self::UnsupportedResponseType => "unsupported_response_type",
             Self::UnauthorizedClient => "unauthorized_client",
             Self::AccessDenied => "access_denied",

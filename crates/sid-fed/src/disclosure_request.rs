@@ -397,6 +397,35 @@ impl DisclosureRequest {
     }
 }
 
+/// The longest `claims` request parameter read, in bytes: a statement for
+/// the most claims fits well within it.
+pub const MAX_CLAIMS_PARAMETER: usize = 32 * 1024;
+
+/// The signed statement the OpenID Connect `claims` request parameter
+/// `claims` (Core 1.0 §5.5) carries in the presentation claim
+/// `presentation_claim`'s request, as JSON bytes; none when it carries
+/// none. A parameter too long, not JSON or naming any member twice at any
+/// depth is refused before anything is read from it: a second
+/// `sid_disclosure` or JWS member never silently replaces the first.
+pub fn carried(
+    claims: &str,
+    presentation_claim: &str,
+) -> Result<Option<Vec<u8>>, DisclosureRequestError> {
+    let malformed = DisclosureRequestError::Statement;
+    if claims.len() > MAX_CLAIMS_PARAMETER {
+        return Err(malformed("carried in a claims request too long"));
+    }
+    let Strict(parsed) = serde_json::from_str(claims).map_err(|_| {
+        malformed("carried in a claims request that is not JSON without duplicate names")
+    })?;
+    parsed
+        .get("id_token")
+        .and_then(|members| members.get(presentation_claim))
+        .and_then(|presentation| presentation.get(REQUEST_MEMBER))
+        .map(|statement| serde_json::to_vec(statement).map_err(|_| malformed("not a JSON object")))
+        .transpose()
+}
+
 /// The envelope carrying `payload` under one ES256 proof: `sign` gets the
 /// bytes to sign (RFC 7515 §5.1) and answers the signature, 64 bytes
 /// `R || S` (RFC 7518 §3.4). The key stays with the caller.

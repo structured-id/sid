@@ -169,8 +169,12 @@ enum Progress {
         presentation: Option<Vec<u8>>,
     },
     /// An exchange may have spent the code without a retained answer: the
-    /// entry can only be started again, continuing where it would have.
-    Ambiguous { continuation: String },
+    /// entry can only be started again, continuing where it would have and
+    /// asking for what it asked.
+    Ambiguous {
+        continuation: String,
+        request: EntryRequest,
+    },
     /// Ended before its exchange (an error return, or a return to another
     /// redirect URI): nothing completes it. Stored in place of the pending
     /// entry only while that is unchanged, so a concurrent return keeps what
@@ -240,9 +244,13 @@ pub enum EntryError {
     Token(String),
     /// An exchange of this entry's code may have happened without a kept
     /// answer: its code is never redeemed again, and sign-in starts anew at
-    /// the entry's continuation.
+    /// the entry's continuation, asking for exactly what the entry asked
+    /// (`request`), under a fresh context and signature.
     #[error("the entry's exchange outcome is unknown")]
-    Ambiguous { continuation: String },
+    Ambiguous {
+        continuation: String,
+        request: EntryRequest,
+    },
     /// Another return of this entry is exchanging its code right now: this
     /// return is retried, and then completes the same entry.
     #[error("the entry's exchange is in progress")]
@@ -552,18 +560,23 @@ impl FederatedEntry {
                             return Err(e);
                         }
                         Exchange::Unknown => {
-                            let continuation = pending.continuation.clone();
+                            let (continuation, request) =
+                                (pending.continuation.clone(), pending.request.clone());
                             self.pending
                                 .replace(
                                     &key,
                                     &owned,
                                     &Progress::Ambiguous {
                                         continuation: continuation.clone(),
+                                        request: request.clone(),
                                     },
                                     pending.deadline,
                                 )
                                 .await?;
-                            return Err(EntryError::Ambiguous { continuation });
+                            return Err(EntryError::Ambiguous {
+                                continuation,
+                                request,
+                            });
                         }
                     };
                     if self
@@ -575,6 +588,7 @@ impl FederatedEntry {
                         // Only the owning attempt moves an exchanging entry.
                         return Err(EntryError::Ambiguous {
                             continuation: pending.continuation,
+                            request: pending.request,
                         });
                     }
                 }
@@ -588,9 +602,11 @@ impl FederatedEntry {
                     if *owned_until > Timestamp::now() {
                         return Err(EntryError::InProgress);
                     }
-                    let continuation = pending.continuation.clone();
+                    let (continuation, request) =
+                        (pending.continuation.clone(), pending.request.clone());
                     let lost = Progress::Ambiguous {
                         continuation: continuation.clone(),
+                        request: request.clone(),
                     };
                     if self
                         .pending
@@ -598,12 +614,19 @@ impl FederatedEntry {
                         .await?
                         .is_some()
                     {
-                        return Err(EntryError::Ambiguous { continuation });
+                        return Err(EntryError::Ambiguous {
+                            continuation,
+                            request,
+                        });
                     }
                 }
-                Progress::Ambiguous { continuation } => {
+                Progress::Ambiguous {
+                    continuation,
+                    request,
+                } => {
                     return Err(EntryError::Ambiguous {
                         continuation: continuation.clone(),
+                        request: request.clone(),
                     });
                 }
                 Progress::Ended => return Err(EntryError::Unknown),

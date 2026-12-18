@@ -698,18 +698,36 @@ async fn only_a_sid_acr_urn_is_a_level() {
 
 // An exchange whose outcome is unknown (the issuer took the code and answered
 // a server error) is never repeated: the return and every retry of it are
-// ambiguous, and the issuer sees one exchange.
+// ambiguous, and the issuer sees one exchange. Each answer carries what the
+// entry asked for (its claims, level and age), so the new entry asks for the
+// same. Bug prevented: a lost exchange restarting with nothing asked, so a
+// required claim, level or age silently dropped.
 #[tokio::test]
 async fn an_exchange_of_unknown_outcome_is_never_repeated() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
-    let browser = begin(&entry, &EntryRequest::default()).await;
+    let asked = EntryRequest {
+        acr: Some(AuthLevel::Elevated),
+        max_age: Some(Duration::from_secs(120)),
+        claims: vec![sid_core::models::consent::ClaimRequest::required(
+            "given_name",
+            sid_core::models::consent::ClaimType::Data,
+        )],
+    };
+    let browser = begin(&entry, &asked).await;
     issuer.issue_for(&browser.url, json!({}));
     issuer.fail(Fault::TokenServerError);
     for _ in 0..2 {
         match browser.complete(&entry, "c", REDIRECT).await {
-            // Sign-in starts anew where the entry would have continued.
-            Err(EntryError::Ambiguous { continuation }) => assert_eq!(continuation, CONTINUATION),
+            // Sign-in starts anew where the entry would have continued,
+            // asking for the same.
+            Err(EntryError::Ambiguous {
+                continuation,
+                request,
+            }) => {
+                assert_eq!(continuation, CONTINUATION);
+                assert_eq!(request, asked);
+            }
             other => panic!("{other:?}"),
         }
         issuer.fail(Fault::None);
@@ -976,6 +994,7 @@ async fn a_fenced_off_exchange_completes_nothing() {
                     &key,
                     &Progress::Ambiguous {
                         continuation: CONTINUATION.into(),
+                        request: EntryRequest::default(),
                     },
                 )
                 .await
@@ -985,7 +1004,9 @@ async fn a_fenced_off_exchange_completes_nothing() {
 
     for _ in 0..2 {
         match browser.complete(&entry, "c", REDIRECT).await {
-            Err(EntryError::Ambiguous { continuation }) => assert_eq!(continuation, CONTINUATION),
+            Err(EntryError::Ambiguous { continuation, .. }) => {
+                assert_eq!(continuation, CONTINUATION)
+            }
             other => panic!("the fenced-off entry completed: {other:?}"),
         }
     }
@@ -998,7 +1019,15 @@ async fn a_fenced_off_exchange_completes_nothing() {
 async fn an_exchange_whose_owner_stopped_is_ambiguous_after_its_lease() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
-    let browser = begin(&entry, &EntryRequest::default()).await;
+    // What the entry asked for survives its lost exchange.
+    let asked = EntryRequest {
+        claims: vec![sid_core::models::consent::ClaimRequest::required(
+            "given_name",
+            sid_core::models::consent::ClaimType::Data,
+        )],
+        ..EntryRequest::default()
+    };
+    let browser = begin(&entry, &asked).await;
     issuer.issue_for(&browser.url, json!({}));
     let secret = entry
         .correlation(&browser.state())
@@ -1024,7 +1053,13 @@ async fn an_exchange_whose_owner_stopped_is_ambiguous_after_its_lease() {
 
     for _ in 0..2 {
         match browser.complete(&entry, "c", REDIRECT).await {
-            Err(EntryError::Ambiguous { continuation }) => assert_eq!(continuation, CONTINUATION),
+            Err(EntryError::Ambiguous {
+                continuation,
+                request,
+            }) => {
+                assert_eq!(continuation, CONTINUATION);
+                assert_eq!(request, asked);
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -1229,6 +1264,7 @@ async fn a_decline_never_ends_an_entry_another_return_moved_on() {
                         &key,
                         &Progress::Ambiguous {
                             continuation: CONTINUATION.into(),
+                            request: EntryRequest::default(),
                         },
                     )
                     .await

@@ -299,6 +299,66 @@ impl PendingAuthorization {
     }
 }
 
+/// The claim requests `client`'s federation site signed for exactly
+/// `request` at `issuer`, when the client was registered from a site's
+/// admission: its statement in the presentation claim's request of the
+/// `claims` parameter, verified against the participant certificate of the
+/// admission the client was registered on (which the caller checked still
+/// stands), for exactly this issuer, client, redirect URI, nonce, state and
+/// PKCE challenge, within the entry's time. None for any other client, which
+/// may not send one. A site's request without one is refused: dropping it
+/// never turns a requirement into identity alone.
+pub fn site_disclosure_request(
+    issuer: &OidcIssuer,
+    client: &OAuth2Client,
+    request: &sid_authn::oauth2::ValidatedAuthorizeRequest,
+    claims: Option<&str>,
+) -> Result<Option<Vec<sid_fed::disclosure_request::RequestedClaim>>, AuthorizeError> {
+    use sid_fed::disclosure_request as signed;
+    let refused = |why: &dyn std::fmt::Display| {
+        info!(client = %client.client_id, reason = %why, "a disclosure request is refused");
+        AuthorizeError::DisclosureRequest
+    };
+    let statement = claims
+        .map(|claims| signed::carried(claims, sid_core::models::claim_mapping::PRESENTATION_CLAIM))
+        .transpose()
+        .map_err(|e| refused(&e))?
+        .flatten();
+    let Some(admission) = client.participant_admission.as_deref() else {
+        return match statement {
+            Some(_) => Err(refused(&"the client is no registered site")),
+            None => Ok(None),
+        };
+    };
+    let statement = statement.ok_or_else(|| refused(&"the site's entry carries none"))?;
+    let admission =
+        sid_fed::presentation::Envelope::parse_typed(admission, sid_fed::admission::ADMISSION_TYP)
+            .ok()
+            .and_then(|envelope| sid_fed::admission::Admission::read(&envelope.payload).ok())
+            .ok_or_else(|| refused(&"the client's site admission is unreadable"))?;
+    let participant = sid_fed::participant::Participant {
+        organization: admission.recipient_org,
+        site: admission.site,
+        mounts: vec![admission.mount.clone()],
+    };
+    let verified = signed::verify_disclosure_request(
+        &statement,
+        &admission.certificate,
+        &participant,
+        &signed::EntryContext {
+            issuer: &issuer.canonical_url,
+            client_id: &request.client_id,
+            redirect_uri: &request.redirect_uri,
+            nonce: request.nonce.as_deref().unwrap_or_default(),
+            state: request.state.as_deref().unwrap_or_default(),
+            code_challenge: request.code_challenge.as_deref().unwrap_or_default(),
+        },
+        std::time::SystemTime::now(),
+    )
+    .map_err(|e| refused(&e))?;
+    Ok(Some(verified.claims))
+}
+
 /// What a kept authorization request asks of the sign-in it waits for.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SignInRequirements {
@@ -306,9 +366,9 @@ pub struct SignInRequirements {
     pub acr: Option<AuthLevel>,
     /// How recent the authentication must be now, if a limit is asked.
     pub max_age: Option<std::time::Duration>,
-    /// The claims the request asks for: its client's registered requests and
-    /// those its scopes add, each once. A federated entry asks its issuer for
-    /// them and admits nobody without the required ones.
+    /// The claims the request's client registered, exactly: a federated
+    /// entry's site signs them for its issuer and admits nobody without the
+    /// required ones.
     pub claims: Vec<ClaimRequest>,
 }
 
@@ -577,6 +637,21 @@ impl OAuth {
             nonce: request.nonce,
         };
         let validated = self.oauth2.validate_authorize_request(client, &asked)?;
+        // A site's entry is decided on exactly what its site signed for this
+        // request, before any Binding exists. This issuer discloses no value
+        // into a presentation, so a value the site requires cannot be met
+        // here and nothing is allocated for it.
+        if let Some(requested) =
+            site_disclosure_request(issuer, client, &validated, request.claims.as_deref())?
+            // A demanded claim may be declined and the sign-in go on
+            // (consent-flow.md, structured claim requests); a required one
+            // may not.
+            && requested
+                .iter()
+                .any(|claim| claim.level == sid_fed::disclosure_request::ClaimLevel::Required)
+        {
+            return Err(AuthorizeError::AccessDenied.into());
+        }
         // Before consent, a code or a Binding: the request is valid, so the
         // refusal goes to its verified callback.
         self.refuse_if_held_back(issuer, session.profile_id).await?;
@@ -1077,19 +1152,12 @@ impl Authorizations {
         authorization_request: &str,
     ) -> Result<SignInRequirements, AuthorizationError> {
         let (_, kept, client, _) = self.kept(oauth, authorization_request, None).await?;
-        let scopes: Vec<String> = kept
-            .scope
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        // Exactly the client's registered requests: an ordinary scope asks
+        // for its claims in the issuer's OIDC answer, never for a value in
+        // the Binding presentation (`arch/auth/oidc-issuer-model.md`
+        // §sid-federation-binding-carrier).
         Ok(SignInRequirements {
-            claims: sid_core::models::consent::review_requests(
-                &client.claim_requests,
-                &scopes,
-                &[],
-            ),
+            claims: client.claim_requests,
             ..kept.sign_in_requirements(Timestamp::now())
         })
     }

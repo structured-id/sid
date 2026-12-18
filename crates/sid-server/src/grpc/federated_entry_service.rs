@@ -274,11 +274,16 @@ impl FederatedEntryServiceImpl {
             Ok(returned) => returned,
             // The code may be spent without a kept answer: never redeemed
             // again, sign-in starts anew where the entry would have gone,
-            // reusing the issuer's sign-in when it is still sufficient.
-            Err(EntryError::Ambiguous { continuation }) => {
+            // reusing the issuer's sign-in when it is still sufficient. The
+            // new entry asks for exactly what the lost one asked, under its
+            // own context and the site's new signature.
+            Err(EntryError::Ambiguous {
+                continuation,
+                request,
+            }) => {
                 return match url::Url::parse(&continuation) {
                     Ok(continuation) => Ok(self
-                        .begin(step, &continuation, &EntryRequest::default())
+                        .begin(step, &continuation, &request)
                         .await
                         .unwrap_or_else(unavailable)),
                     Err(_) => Err(Refusal::over("Sign-in was not completed")),

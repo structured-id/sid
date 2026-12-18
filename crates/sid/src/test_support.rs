@@ -8,6 +8,62 @@ use sid_plugin::storage::StorageBackend;
 
 use crate::sign_in::{SignIn, SignInParts};
 
+/// A confidential web client with no site, claims or requirements of its
+/// own: a case sets what it needs.
+pub(crate) fn web_client() -> sid_core::models::OAuth2Client {
+    use jiff::Timestamp;
+    use sid_core::models::{
+        ApplicationId, ApplicationType, OAuth2Client, ProjectId, SubjectType,
+        TokenEndpointAuthMethod,
+    };
+    OAuth2Client {
+        client_id: "sid_web_client".to_string(),
+        project_id: ProjectId::SYSTEM,
+        application_id: ApplicationId::generate(),
+        default_resource: None,
+        application_type: ApplicationType::Web,
+        client_secret_hash: None,
+        jwks: None,
+        participant_admission: None,
+        redirect_uris: vec!["https://app.sid.example.com/callback".to_string()],
+        allowed_scopes: vec!["openid".to_string()],
+        grant_types: vec!["authorization_code".to_string()],
+        client_name: "Test App".to_string(),
+        logo_uri: None,
+        active: true,
+        token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
+        response_types: vec!["code".into()],
+        subject_type: SubjectType::Public,
+        id_token_signed_response_alg: sid_core::models::SigningAlgorithm::EdDSA,
+        sector_identifier_uri: None,
+        contacts: vec![],
+        client_id_issued_at: Timestamp::now(),
+        client_secret_expires_at: None,
+        registration_iat: None,
+        registration_access_token_hash: None,
+        required_acr: None,
+        required_amr: vec![],
+        enforcement_mode: sid_core::models::EnforcementMode::Audit,
+        min_device_assurance: None,
+        require_verified_email: None,
+        require_verified_phone: None,
+        backchannel_logout_uri: None,
+        backchannel_logout_session_required: false,
+        backchannel_logout_retries: sid_core::models::LogoutRetries::DEFAULT,
+        post_logout_redirect_uris: vec![],
+        dpop: Default::default(),
+        claim_mappings: vec![],
+        claim_requests: vec![],
+        login_strategy: sid_core::models::LoginStrategy::LocalFirst,
+        show_federation_button: true,
+        federation_timeout_ms: 500,
+        unified_input: false,
+        org_id: None,
+        revision: 0,
+        created_at: Timestamp::now(),
+    }
+}
+
 pub(crate) async fn storage() -> Arc<sid_storage::sqlite::SqliteBackend> {
     Arc::new(
         sid_storage::sqlite::SqliteBackend::new_in_memory()

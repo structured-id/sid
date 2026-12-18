@@ -194,6 +194,126 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
     );
 }
 
+// At the issuer of a direct entry, a client registered from B's site
+// admission is served only with B's own signed request for exactly that
+// request: the request without one, signed for another state, carrying a
+// duplicate member, or carried by a client that is no site is refused, and
+// the signed request reads back exactly. Bug prevented: a browser dropping
+// or swapping B's requirements at the source, or an ordinary client
+// smuggling in a site's statement.
+#[tokio::test]
+async fn a_direct_entry_is_served_only_with_its_sites_signed_request() {
+    use crate::oauth::authorization::site_disclosure_request;
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::disclosure_request::ClaimLevel;
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let mount = Mount::parse(&i.mount).unwrap();
+    let admission = i.site.admission(&i.admin, &mount).await.unwrap();
+    // The source's issuer the entry is sent to.
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        i.storage.as_ref(),
+        keys().as_ref(),
+        &url::Url::parse(ISSUER).unwrap(),
+        i.organization,
+    )
+    .await
+    .unwrap();
+    let mut client = crate::test_support::web_client();
+    client.participant_admission = Some(admission);
+    let request = sid_authn::oauth2::ValidatedAuthorizeRequest {
+        client_id: client.client_id.clone(),
+        redirect_uri: format!("{}/auth/federation/callback", i.mount),
+        scopes: vec!["openid".into()],
+        state: Some("s-1".into()),
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
+        nonce: Some("n-1".into()),
+    };
+    let claims = vec![ClaimRequest::required("given_name", ClaimType::Data)];
+    let signed = |state: &str| {
+        let site = &i.site;
+        let (issuer, request, claims, state) = (&issuer, &request, &claims, state.to_owned());
+        async move {
+            let jws = site
+                .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
+                    issuer: &issuer.canonical_url,
+                    client_id: &request.client_id,
+                    redirect_uri: &request.redirect_uri,
+                    nonce: request.nonce.as_deref().unwrap(),
+                    state: &state,
+                    code_challenge: request.code_challenge.as_deref().unwrap(),
+                    not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
+                    claims,
+                })
+                .await
+                .unwrap();
+            let statement: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+            serde_json::json!({
+                "id_token": {
+                    sid_core::models::claim_mapping::PRESENTATION_CLAIM: {
+                        "essential": true,
+                        "sid_disclosure": statement,
+                    }
+                }
+            })
+            .to_string()
+        }
+    };
+    let refused = |result: Result<_, sid_authn::oauth2::AuthorizeError>| {
+        assert!(
+            matches!(
+                result,
+                Err(sid_authn::oauth2::AuthorizeError::DisclosureRequest)
+            ),
+            "{result:?}"
+        );
+    };
+
+    let exact = signed("s-1").await;
+    let read = site_disclosure_request(&issuer, &client, &request, Some(&exact))
+        .unwrap()
+        .expect("the site's request");
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].name, "given_name");
+    assert_eq!(read[0].level, ClaimLevel::Required);
+
+    refused(site_disclosure_request(&issuer, &client, &request, None));
+    let elsewhere = signed("s-2").await;
+    refused(site_disclosure_request(
+        &issuer,
+        &client,
+        &request,
+        Some(&elsewhere),
+    ));
+    let doubled = exact.replacen(
+        "\"sid_disclosure\":",
+        "\"sid_disclosure\":{},\"sid_disclosure\":",
+        1,
+    );
+    refused(site_disclosure_request(
+        &issuer,
+        &client,
+        &request,
+        Some(&doubled),
+    ));
+    let mut ordinary = client.clone();
+    ordinary.participant_admission = None;
+    refused(site_disclosure_request(
+        &issuer,
+        &ordinary,
+        &request,
+        Some(&exact),
+    ));
+    assert!(
+        site_disclosure_request(&issuer, &ordinary, &request, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
 // The host that provisions the installation enrolls its site without an
 // administrator: its request answers the same key and mounts, holding the
 // certificate checks it as an administrator's hold does and owes the
