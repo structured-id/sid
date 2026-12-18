@@ -11406,6 +11406,7 @@ pub use history_keys::PgHistoryKeyStore;
 mod entry_connection;
 mod instance_secret;
 mod job_lock;
+pub use job_lock::{JobLeaseTable, try_job_lease};
 mod login_policy;
 mod machine_credential;
 mod maintenance;
