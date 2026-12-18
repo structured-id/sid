@@ -174,14 +174,38 @@ fn csrf_context(id: AuthorizationOperationId, revision: u64) -> Vec<u8> {
 /// (consent-flow.md, decision, persistence and continuation: a delayed
 /// submission never undoes a later change). A value changed, or a consent
 /// disconnected or revoked, after the review no longer matches.
+/// What one review showed: the reviewed claims with their values, and for a
+/// foreign recipient what they were read over.
+struct Reviewed {
+    shown: Vec<(String, Option<DisclosedValue>)>,
+    basis: Option<ReviewBasis>,
+}
+
+/// The evidence owner's version a foreign recipient's review showed, and the
+/// revision of the recipient's approved disclosure it was built on.
+struct ReviewBasis {
+    source: Vec<u8>,
+    revision: u64,
+}
+
 fn shown_context(
     id: AuthorizationOperationId,
     revision: u64,
-    shown: &[(String, Option<DisclosedValue>)],
+    reviewed: &Reviewed,
     held: Option<&ConsentRecord>,
 ) -> Vec<u8> {
     let mut context = csrf_context(id, revision);
     context.extend_from_slice(&held_context(held));
+    match &reviewed.basis {
+        None => context.push(0),
+        Some(basis) => {
+            context.push(1);
+            context.extend_from_slice(&basis.revision.to_be_bytes());
+            context.extend_from_slice(&(basis.source.len() as u64).to_be_bytes());
+            context.extend_from_slice(&basis.source);
+        }
+    }
+    let shown = &reviewed.shown;
     for (name, value) in shown {
         context.push(0);
         context.extend_from_slice(name.as_bytes());
@@ -345,14 +369,95 @@ impl OAuth {
         Ok(held)
     }
 
-    /// What `operation`'s review shows: each reviewed claim with the value
-    /// it discloses from the Profile now.
-    async fn shown(
+    /// What `operation`'s review for `client` at `issuer` shows: each
+    /// reviewed claim with the value it discloses now. For a foreign
+    /// recipient the values are the version the owner of the Profile's
+    /// evidence holds, reviewed over the recipient's approved disclosure as
+    /// committed; otherwise the Profile's own.
+    async fn reviewed(
         &self,
+        issuer: &OidcIssuer,
+        client: &OAuth2Client,
         operation: &AuthorizationOperation,
-    ) -> Result<Vec<(String, Option<DisclosedValue>)>, SidError> {
-        let values = self.current_values(operation.profile_id).await?;
-        Ok(operation.shown(&values.values))
+    ) -> Result<Reviewed, ConsentError> {
+        let Some(owner) = self.evidence_owner(issuer) else {
+            let values = self.current_values(operation.profile_id).await?;
+            return Ok(Reviewed {
+                shown: operation.shown(&values.values),
+                basis: None,
+            });
+        };
+        let revision = self
+            .approved_disclosure(operation.profile_id, client)
+            .await?
+            .map_or(0, |held| held.revision);
+        let version = owner
+            .review(operation.profile_id, issuer.recipient_org)
+            .await
+            .map_err(|e| match e {
+                crate::oauth::PresentationRefused::Denied(reason) => {
+                    tracing::info!(%reason, "no review for this recipient");
+                    ConsentError::NotFound
+                }
+                crate::oauth::PresentationRefused::Unavailable(cause) => {
+                    ConsentError::Store(SidError::Unavailable(cause))
+                }
+            })?;
+        Ok(Reviewed {
+            shown: operation.shown(&version.values.values),
+            basis: Some(ReviewBasis {
+                source: version.source,
+                revision,
+            }),
+        })
+    }
+
+    /// The replacement of the recipient's approved disclosure an approval
+    /// with `choices` commits: every reviewed claim as approved or refused,
+    /// sealed by the evidence owner over the version the review showed, to
+    /// replace the revision that review was built on.
+    async fn sealed_replacement(
+        &self,
+        issuer: &OidcIssuer,
+        client: &OAuth2Client,
+        operation: &AuthorizationOperation,
+        held: Option<ConsentRecord>,
+        choices: &[sid_core::models::ClaimChoice],
+        basis: ReviewBasis,
+    ) -> Result<sid_core::models::binding_disclosure::BindingDisclosureReplacement, ConsentError>
+    {
+        let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
+        let approved: Vec<_> = operation
+            .approved_consent(held, choices)
+            .grants
+            .into_iter()
+            .filter(|g| choices.iter().any(|c| c.name == g.claim_name))
+            .collect();
+        let sealed = owner
+            .seal(crate::oauth::ApprovalToSeal {
+                profile: operation.profile_id,
+                recipient: issuer.recipient_org,
+                source: &basis.source,
+                approved: &approved,
+            })
+            .await
+            .map_err(|e| match e {
+                crate::oauth::SealRefused::Stale(reason) => {
+                    tracing::info!(%reason, "the reviewed version changed before the decision");
+                    ConsentError::Stale
+                }
+                crate::oauth::SealRefused::Unavailable(cause) => {
+                    ConsentError::Store(SidError::Unavailable(cause))
+                }
+            })?;
+        let replacement = sid_core::models::binding_disclosure::BindingDisclosureReplacement {
+            recipient: sid_authn::subject::binding_scope(client)?,
+            reviewed_revision: basis.revision,
+            source: basis.source,
+            sealed,
+        };
+        replacement.check()?;
+        Ok(replacement)
     }
 
     /// The operation `id` at `issuer`, for `session`, the browser's IdP
@@ -416,7 +521,7 @@ impl OAuth {
             .await?
             .and_then(|p| p.formatted_name().or(p.username.clone()))
             .unwrap_or_default();
-        let shown = self.shown(&operation).await?;
+        let reviewed = self.reviewed(issuer, &client, &operation).await?;
         let held = self
             .storage
             .get_consent_by_client(operation.profile_id, &operation.client_id)
@@ -425,7 +530,9 @@ impl OAuth {
         // revision; the other also binds what this review showed and the
         // consent it was built on, so a value changed, or a consent
         // disconnected or revoked, before the decision makes it stale rather
-        // than approve another disclosure or restore an ended grant.
+        // than approve another disclosure or restore an ended grant. For a
+        // foreign recipient it binds the reviewed version and the approved
+        // disclosure's revision too.
         let mut csrf = [0u8; 64];
         csrf[..32].copy_from_slice(&BrowserCsrf::bound(
             &token,
@@ -433,7 +540,7 @@ impl OAuth {
         ));
         csrf[32..].copy_from_slice(&BrowserCsrf::bound(
             &token,
-            &shown_context(operation.id, operation.revision, &shown, held.as_ref()),
+            &shown_context(operation.id, operation.revision, &reviewed, held.as_ref()),
         ));
         Ok(ConsentReview {
             csrf,
@@ -441,7 +548,7 @@ impl OAuth {
             client,
             resource: resource.indicator.to_string(),
             identity,
-            shown,
+            shown: reviewed.shown,
             operation,
         })
     }
@@ -483,15 +590,21 @@ impl OAuth {
         {
             return Ok(self.view(issuer, operation, now));
         }
-        let (decision, shown, held) = match decision {
-            SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None),
+        let (decision, shown, held, replacement) = match decision {
+            SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None, None),
             // Read against the claim requests pinned on the operation and the
             // values the review showed: a registration or a value changed
             // meanwhile never turns this approval into another disclosure.
             // The store checks the same values again inside the commit, so
             // a change landing after this check is caught there too.
             SubmittedDecision::Approve(choices) => {
-                let shown = self.shown(&operation).await?;
+                let client = self
+                    .storage
+                    .get_oauth2_client(&operation.client_id)
+                    .await?
+                    .filter(|c| c.active)
+                    .ok_or(ConsentError::NotFound)?;
+                let reviewed = self.reviewed(issuer, &client, &operation).await?;
                 let held = self
                     .storage
                     .get_consent_by_client(operation.profile_id, &operation.client_id)
@@ -499,12 +612,32 @@ impl OAuth {
                 if !BrowserCsrf::bound_matches(
                     content,
                     &token,
-                    &shown_context(id, revision, &shown, held.as_ref()),
+                    &shown_context(id, revision, &reviewed, held.as_ref()),
                 ) {
                     return Err(ConsentError::Stale);
                 }
-                let choices = reviewed_choices(&operation.claim_requests, &shown, choices)?;
-                (AuthorizationDecision::Approve { choices }, shown, held)
+                let choices =
+                    reviewed_choices(&operation.claim_requests, &reviewed.shown, choices)?;
+                let replacement = match reviewed.basis {
+                    None => None,
+                    Some(basis) => Some(
+                        self.sealed_replacement(
+                            issuer,
+                            &client,
+                            &operation,
+                            held.clone(),
+                            &choices,
+                            basis,
+                        )
+                        .await?,
+                    ),
+                };
+                (
+                    AuthorizationDecision::Approve { choices },
+                    reviewed.shown,
+                    held,
+                    replacement,
+                )
             }
         };
         let ctx = MutationContext::from(AuditEntry::user(
@@ -522,7 +655,7 @@ impl OAuth {
                 &decision,
                 &shown,
                 held.as_ref(),
-                None,
+                replacement.as_ref(),
                 now,
                 ctx,
             )

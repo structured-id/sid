@@ -443,7 +443,11 @@ impl AuthorizationOperationStore for PostgresBackend {
                 return Ok(DecisionOutcome::NotFound);
             }
         }
+        // Values from the Profile here, checked again under the commit; a
+        // replacement's values come from its evidence owner, who checked the
+        // version it sealed against the one shown.
         if matches!(decision, AuthorizationDecision::Approve { .. })
+            && replacement.is_none()
             && decided.shown(&shared_values(&mut tx, decided.profile_id).await?) != shown
         {
             tx.rollback()

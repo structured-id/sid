@@ -164,6 +164,45 @@ pub struct PresentedSignIn<'a> {
     /// What the holder decided for the recipient site's signed request; none
     /// for an entry by identity alone (no site request, or an empty one).
     pub disclosure: Option<&'a SiteDisclosure>,
+    /// The disclosure the holder last approved for this recipient, sealed by
+    /// the evidence owner at that approval: the latest committed one, read
+    /// for this sign-in; none before any.
+    pub approved: Option<&'a sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
+}
+
+/// One version of an own Profile's values as the owner of its evidence holds
+/// them, for a review of what a foreign recipient is asked to receive.
+#[derive(Debug, Clone)]
+pub struct ReviewedSource {
+    /// Each claim's value in that version.
+    pub values: sid_core::models::consent::ClaimValues,
+    /// The owner's reference to that version, opaque here.
+    pub source: Vec<u8>,
+}
+
+/// An approval to seal: the holder's whole reviewed disclosure to one
+/// foreign recipient, approved over one reviewed version.
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalToSeal<'a> {
+    pub profile: ProfileId,
+    /// The organization that receives it.
+    pub recipient: OrgId,
+    /// The version the review showed ([`ReviewedSource::source`]).
+    pub source: &'a [u8],
+    /// Every reviewed claim, approved with its value and mode or refused.
+    pub approved: &'a [sid_core::models::ClaimGrant],
+}
+
+/// Why an approval was not sealed.
+#[derive(Debug, thiserror::Error)]
+pub enum SealRefused {
+    /// The reviewed version is no longer the one the owner holds, or the
+    /// approval does not match it: the review is stale.
+    #[error("the reviewed version is no longer current: {0}")]
+    Stale(String),
+    /// The owner cannot seal now; the decision may be submitted again.
+    #[error("the approval cannot be sealed now: {0}")]
+    Unavailable(String),
 }
 
 /// The holder's decision for a recipient site's signed request, from the
@@ -203,6 +242,19 @@ pub enum PresentationRefused {
 #[async_trait::async_trait]
 pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
+
+    /// The current version of `profile`'s values a review for `recipient`
+    /// shows, from the owner of its evidence.
+    async fn review(
+        &self,
+        profile: ProfileId,
+        recipient: OrgId,
+    ) -> Result<ReviewedSource, PresentationRefused>;
+
+    /// Seal `approval` for its recipient: the material of exactly the
+    /// reviewed version the approved claims need, opaque to this
+    /// installation, which keeps it with the decision.
+    async fn seal(&self, approval: ApprovalToSeal<'_>) -> Result<Vec<u8>, SealRefused>;
 }
 
 /// Whether the federation site `client` was registered from still stands
@@ -376,6 +428,10 @@ impl OAuth {
             tracing::error!(error = %e, "a foreign recipient's subject is no Binding");
             AuthorizationError::Internal
         })?;
+        let approved = self
+            .approved_disclosure(profile_id, client)
+            .await
+            .map_err(|e| OAuthError::unavailable("approved disclosure", e))?;
         match presentations
             .present(PresentedSignIn {
                 profile: profile_id,
@@ -384,6 +440,7 @@ impl OAuth {
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,
+                approved: approved.as_ref(),
             })
             .await
         {
@@ -396,6 +453,29 @@ impl OAuth {
                 Err(OAuthError::unavailable("presentation", cause).into())
             }
         }
+    }
+
+    /// The owner of `issuer`'s own Profiles' evidence when `issuer` serves a
+    /// foreign recipient: a disclosure to it is reviewed and sealed there.
+    pub(crate) fn evidence_owner(&self, issuer: &OidcIssuer) -> Option<&dyn OwnPresentations> {
+        if issuer.recipient_org == self.installation_org {
+            return None;
+        }
+        self.presentations.as_deref()
+    }
+
+    /// The disclosure `profile` last approved for the organization of
+    /// `client`, as committed; none before any.
+    pub(crate) async fn approved_disclosure(
+        &self,
+        profile: ProfileId,
+        client: &OAuth2Client,
+    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>, SidError>
+    {
+        let recipient = sid_authn::subject::binding_scope(client)?;
+        self.storage
+            .approved_binding_disclosure(profile, &recipient)
+            .await
     }
 
     /// Refuse `profile_id` at the foreign recipient `issuer` serves when it

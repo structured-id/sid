@@ -287,7 +287,10 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     return Ok(Decision::Abandon(DecisionOutcome::NotFound));
                 }
             }
+            // A replacement's values come from its evidence owner, who
+            // checked the version it sealed against the one shown.
             if matches!(decision, AuthorizationDecision::Approve { .. })
+                && replacement.is_none()
                 && decided.shown(&super::profile::held_claim_values(tx, decided.profile_id)?)
                     != shown
             {
