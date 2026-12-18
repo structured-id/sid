@@ -7,7 +7,7 @@ use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
         MutationContext, NativeExchange, NativeGeneration, NativeGenerationState, NativePresented,
-        NativeRotation, NativeRotationOutcome,
+        NativeRotation, NativeRotationDecision, NativeRotationOutcome,
     },
 };
 
@@ -123,8 +123,9 @@ impl SqliteBackend {
         if !session_live(&mut tx, presented.session_id, &now_text).await? {
             return Ok(NativeRotationOutcome::Ended);
         }
-        match presented.state {
-            NativeGenerationState::Current => {
+        match presented.state.rotation_by(rotation.exchange, now) {
+            NativeRotationDecision::Answer(outcome) => Ok(outcome),
+            NativeRotationDecision::CommitSuccessor => {
                 // Its predecessor's redelivery ends now that this one is used.
                 sqlx::query("UPDATE native_generations SET sealed = NULL WHERE successor_id = ?")
                     .bind(rotation.presented)
@@ -149,15 +150,6 @@ impl SqliteBackend {
                     .await?;
                 Ok(NativeRotationOutcome::Rotated)
             }
-            NativeGenerationState::Rotated {
-                exchange,
-                redeliver_until,
-                sealed: Some(sealed),
-                ..
-            } if exchange == rotation.exchange && now < redeliver_until => {
-                Ok(NativeRotationOutcome::Redeliver(sealed))
-            }
-            NativeGenerationState::Rotated { .. } => Ok(NativeRotationOutcome::Retired),
         }
     }
 }
