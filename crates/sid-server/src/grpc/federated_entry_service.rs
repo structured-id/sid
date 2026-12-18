@@ -56,6 +56,9 @@ pub struct FederatedEntryServiceImpl {
     /// The issuer's sign-in page, where a return owing the account's own
     /// factor completes it.
     sign_in_page: Option<Arc<dyn super::oidc_provider_service::SignInPage>>,
+    /// The installation's federation site: once enrolled, it signs what each
+    /// entry through a registered connection requires of the identity.
+    site: Option<Arc<sid::federation_site::FederationSite>>,
 }
 
 /// The console's placement could not be read: whether a return is one of
@@ -139,7 +142,17 @@ impl FederatedEntryServiceImpl {
             hosts: Vec::new(),
             console: None,
             sign_in_page: None,
+            site: None,
         }
+    }
+
+    /// The entry signing, through the installation's federation site `site`
+    /// once it is enrolled, what each entry through a registered connection
+    /// requires of the identity it brings back.
+    #[must_use]
+    pub fn with_site(mut self, site: Arc<sid::federation_site::FederationSite>) -> Self {
+        self.site = Some(site);
+        self
     }
 
     /// The entry sending a return owing the account's own factor to the
@@ -483,9 +496,32 @@ impl FederatedEntryServiceImpl {
         continuation: &url::Url,
         request: &EntryRequest,
     ) -> Option<Response<HttpBody>> {
+        // An entry through a connection an administrator registered brings
+        // back an outside identity: the enrolled site signs what it requires,
+        // the empty set included. The provisioned authority's own Profiles
+        // and a site not enrolled sign nothing.
+        let signer: Option<&dyn sid_authn::federated_entry::EntrySigner> =
+            match (&self.site, step.connection.owner) {
+                (Some(site), owner) if owner != sid_core::models::ConnectionOwner::Provisioning => {
+                    match site.is_enrolled().await {
+                        Ok(true) => Some(site.as_ref()),
+                        Ok(false) => None,
+                        Err(e) => {
+                            warn!(error = %e, "the federation site could not be read");
+                            return None;
+                        }
+                    }
+                }
+                _ => None,
+            };
         let started = match step
             .entry
-            .start(&step.connection.callback, continuation.as_str(), request)
+            .start(
+                &step.connection.callback,
+                continuation.as_str(),
+                request,
+                signer,
+            )
             .await
         {
             Ok(started) => started,

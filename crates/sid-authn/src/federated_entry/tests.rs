@@ -287,7 +287,91 @@ impl Browser {
 }
 
 async fn begin(entry: &FederatedEntry, request: &EntryRequest) -> Browser {
-    Browser::of(entry.start(REDIRECT, CONTINUATION, request).await.unwrap())
+    Browser::of(
+        entry
+            .start(REDIRECT, CONTINUATION, request, None)
+            .await
+            .unwrap(),
+    )
+}
+
+/// Signs every entry's disclosure request as the statement of its entry,
+/// keeping what it was asked to sign.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl EntrySigner for Recorder {
+    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<Vec<u8>, String> {
+        let signed = json!({
+            "payload": format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}",
+                entry.issuer,
+                entry.client_id,
+                entry.redirect_uri,
+                entry.nonce,
+                entry.state,
+                entry.code_challenge,
+                entry.not_after.as_second(),
+                entry.claims.len()
+            ),
+            "signatures": [],
+        });
+        self.0.lock().unwrap().push(signed.to_string());
+        Ok(serde_json::to_vec(&signed).unwrap())
+    }
+}
+
+// With a signer, the authorization request carries the site's statement for
+// exactly that entry (its issuer, client, redirect URI, nonce, state and
+// PKCE challenge) in the presentation claim's request, for the empty set of
+// claims too; without one it carries no claims request. Bug prevented: an
+// entry whose requirements an issuer could not tell from the browser's, or
+// a site entry that drops its statement when it asks for nothing.
+#[tokio::test]
+async fn a_site_entry_carries_its_signed_disclosure_request() {
+    let issuer = TestIssuer::start().await;
+    let entry = entry(&issuer);
+    let recorder = Recorder::default();
+    for request in [
+        EntryRequest::default(),
+        EntryRequest {
+            claims: vec![sid_core::models::consent::ClaimRequest::required(
+                "given_name",
+                sid_core::models::consent::ClaimType::Data,
+            )],
+            ..EntryRequest::default()
+        },
+    ] {
+        let started = entry
+            .start(REDIRECT, CONTINUATION, &request, Some(&recorder))
+            .await
+            .unwrap();
+        let url = reqwest::Url::parse(&started.authorization_url).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let claims: serde_json::Value = serde_json::from_str(&query["claims"]).unwrap();
+        let carried = &claims["id_token"][PRESENTATION_CLAIM];
+        assert_eq!(carried["essential"], json!(true));
+        let signed = carried[DISCLOSURE_REQUEST_MEMBER]["payload"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let parts: Vec<&str> = signed.split('|').collect();
+        assert_eq!(parts[0], entry.issuer());
+        assert_eq!(parts[2], REDIRECT);
+        assert_eq!(parts[3], query["nonce"]);
+        assert_eq!(parts[4], query["state"]);
+        assert_eq!(parts[5], query["code_challenge"]);
+        assert_eq!(parts[7], request.claims.len().to_string());
+    }
+    assert_eq!(recorder.0.lock().unwrap().len(), 2);
+
+    let started = entry
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .await
+        .unwrap();
+    let url = reqwest::Url::parse(&started.authorization_url).unwrap();
+    assert!(!url.query_pairs().any(|(name, _)| name == "claims"));
 }
 
 fn state_of(url: &str) -> String {
@@ -1023,7 +1107,7 @@ async fn a_return_completes_only_in_the_browser_that_started_it() {
 async fn an_entry_cookie_is_recognized_by_its_name() {
     let issuer = TestIssuer::start().await;
     let started = entry(&issuer)
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default())
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
         .await
         .unwrap();
     let name = started.set_cookie.split('=').next().unwrap();
@@ -1051,11 +1135,11 @@ async fn entries_started_together_keep_their_own_cookies() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
     let first = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default())
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
         .await
         .unwrap();
     let second = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default())
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
         .await
         .unwrap();
     let name = |started: &Started| started.set_cookie.split('=').next().unwrap().to_owned();

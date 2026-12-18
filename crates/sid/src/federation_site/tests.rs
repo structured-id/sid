@@ -106,6 +106,94 @@ async fn a_site_is_enrolled_with_the_key_it_asked_for() {
     );
 }
 
+// The enrolled site signs an entry's disclosure request with its enrolled
+// key: the issuer verifies it against the participant certificate it
+// admitted, reads the exact claim requests in name order, and the statement
+// belongs to that entry alone. A site not enrolled signs nothing. Bug
+// prevented: requirements an issuer could not attribute to the site, or a
+// site signing with a key no platform certified.
+#[tokio::test]
+async fn an_enrolled_site_signs_its_entry_disclosure_request() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::disclosure_request::{ClaimLevel, EntryContext, verify_disclosure_request};
+    let i = installed().await;
+    let claims = vec![
+        ClaimRequest::optional("phone_number", ClaimType::Data),
+        ClaimRequest::required("given_name", ClaimType::Data),
+    ];
+    let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
+    let entry = sid_authn::federated_entry::SignedEntry {
+        issuer: "https://central.sid.example.com",
+        client_id: "b-installation",
+        redirect_uri: "https://b.sid.example.com/auth/federation/callback",
+        nonce: "n-1",
+        state: "s-1",
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        not_after: deadline,
+        claims: &claims,
+    };
+    assert!(!i.site.is_enrolled().await.unwrap());
+    assert!(matches!(
+        i.site.sign_disclosure_request(&entry).await,
+        Err(FederationSiteError::NotEnrolled)
+    ));
+
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    let participant = i
+        .site
+        .hold(&i.admin, certificate.clone(), vec![])
+        .await
+        .unwrap();
+    assert!(i.site.is_enrolled().await.unwrap());
+    let jws = i.site.sign_disclosure_request(&entry).await.unwrap();
+    let context = EntryContext {
+        issuer: entry.issuer,
+        client_id: entry.client_id,
+        redirect_uri: entry.redirect_uri,
+        nonce: entry.nonce,
+        state: entry.state,
+        code_challenge: entry.code_challenge,
+    };
+    let verified = verify_disclosure_request(
+        &jws,
+        &certificate,
+        &participant,
+        &context,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(verified.organization, i.organization.into_uuid());
+    assert_eq!(verified.site, site_id());
+    assert_eq!(verified.not_after, deadline.as_second());
+    let asked: Vec<(&str, ClaimLevel)> = verified
+        .claims
+        .iter()
+        .map(|c| (c.name.as_str(), c.level))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("given_name", ClaimLevel::Required),
+            ("phone_number", ClaimLevel::Optional)
+        ]
+    );
+    assert!(
+        verify_disclosure_request(
+            &jws,
+            &certificate,
+            &participant,
+            &EntryContext {
+                nonce: "another",
+                ..context
+            },
+            SystemTime::now(),
+        )
+        .is_err()
+    );
+}
+
 // The host that provisions the installation enrolls its site without an
 // administrator: its request answers the same key and mounts, holding the
 // certificate checks it as an administrator's hold does and owes the
