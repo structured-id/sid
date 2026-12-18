@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A Binding's one approved disclosure, as its source owner commits it with
+//! the holder's consent decision.
+//!
+//! In plain words: when the holder confirms what a recipient organization
+//! may see of one of their Profiles, that confirmation is the recipient
+//! relationship's current disclosure, whichever application of that
+//! organization asked. It is kept with the decision, sealed by the owner of
+//! the Profile's evidence, and serves every later presentation to that
+//! recipient until the holder confirms another one. A Profile edit alone
+//! changes nothing here.
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use super::{AuthorizationOperationId, BindingScope, ProfileId};
+
+/// The largest sealed snapshot kept, in bytes: the values, decisions and
+/// openings of one disclosure, a few kilobytes.
+pub const MAX_SEALED: usize = 1 << 18;
+
+/// The largest reference to the reviewed source version kept, in bytes.
+pub const MAX_SOURCE: usize = 256;
+
+/// The disclosure a Profile's relationship with one recipient holds now.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedBindingDisclosure {
+    pub profile_id: ProfileId,
+    /// The recipient organization (or contour) the relationship is with.
+    pub recipient: BindingScope,
+    /// Counts the committed replacements from 1: a Profile edit, a narrower
+    /// request, a retry or a renewal does not advance it.
+    pub revision: u64,
+    /// The source version the holder reviewed, as its owner names it.
+    pub source: Vec<u8>,
+    /// The approved snapshot, sealed by the owner of the Profile's
+    /// evidence: values, decisions and their proof material. Opaque here.
+    pub sealed: Vec<u8>,
+    /// The consent decision that committed it.
+    pub decided_by: AuthorizationOperationId,
+    pub updated_at: Timestamp,
+}
+
+// The sealed snapshot is the owner's protected material.
+impl std::fmt::Debug for ApprovedBindingDisclosure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovedBindingDisclosure")
+            .field("profile_id", &self.profile_id)
+            .field("recipient", &self.recipient)
+            .field("revision", &self.revision)
+            .field("decided_by", &self.decided_by)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The replacement an approval commits for the relationship with
+/// `recipient`, over the disclosure revision the holder reviewed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BindingDisclosureReplacement {
+    pub recipient: BindingScope,
+    /// The revision the review was built on; 0 when none was held. The
+    /// approval is stale when another replacement committed since.
+    pub reviewed_revision: u64,
+    /// The source version the holder reviewed.
+    pub source: Vec<u8>,
+    /// The approved snapshot, sealed by its owner.
+    pub sealed: Vec<u8>,
+}
+
+impl std::fmt::Debug for BindingDisclosureReplacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindingDisclosureReplacement")
+            .field("recipient", &self.recipient)
+            .field("reviewed_revision", &self.reviewed_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BindingDisclosureReplacement {
+    /// Whether it is within what a store keeps.
+    pub fn check(&self) -> crate::Result<()> {
+        if self.sealed.is_empty() || self.sealed.len() > MAX_SEALED {
+            return Err(crate::Error::Validation(
+                "a sealed disclosure of 1 to 256 KiB".into(),
+            ));
+        }
+        if self.source.is_empty() || self.source.len() > MAX_SOURCE {
+            return Err(crate::Error::Validation(
+                "a source version reference of 1 to 256 bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}

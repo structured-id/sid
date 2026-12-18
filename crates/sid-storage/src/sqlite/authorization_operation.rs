@@ -304,6 +304,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -385,6 +386,23 @@ impl AuthorizationOperationStore for SqliteBackend {
             }
             AuthorizationDecision::Deny => None,
         };
+        // The relationship's approved disclosure, replaced with the decision
+        // only over the revision its review read.
+        if let (AuthorizationDecision::Approve { .. }, Some(replacement)) = (decision, replacement)
+            && !super::binding_disclosure::replace_in_tx(
+                &mut tx,
+                decided.profile_id,
+                replacement,
+                id,
+                now,
+            )
+            .await?
+        {
+            tx.rollback()
+                .await
+                .map_err(storage("roll back an approval over a changed disclosure"))?;
+            return Ok(DecisionOutcome::Stale);
+        }
         sqlx::query(
             "UPDATE authorization_operations
              SET status = ?, revision = ?, decision = ?, decided_at = ? WHERE id = ?",
@@ -402,6 +420,30 @@ impl AuthorizationOperationStore for SqliteBackend {
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;
         Ok(DecisionOutcome::Recorded(decided))
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        self.approved_binding_disclosure_impl(profile, recipient)
+            .await
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        self.binding_disclosures_of_impl(profile).await
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_binding_disclosure_impl(disclosure, ctx).await
     }
 
     async fn complete_authorization_operation(

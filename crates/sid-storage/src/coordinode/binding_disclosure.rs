@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A Binding's approved disclosure in CoordiNode: one node per Profile and
+//! recipient, replaced only by an approval over the revision its review
+//! read.
+
+use coordinode_core::graph::types::Value;
+use jiff::Timestamp;
+use sid_core::models::binding_disclosure::{
+    ApprovedBindingDisclosure, BindingDisclosureReplacement,
+};
+use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
+use sid_core::{Error as SidError, Result as SidResult};
+
+use super::profile::profile_value;
+use super::{
+    CoordinodeBackend, Params, Statements, get_bytes, get_int, get_time, hold_first, key, time,
+    uuid,
+};
+
+fn corrupt(what: &str) -> SidError {
+    SidError::Storage(format!("stored binding disclosure: {what}"))
+}
+
+/// The node key of `profile`'s disclosure for `recipient`.
+fn node_key(profile: ProfileId, recipient: &BindingScope) -> SidResult<Value> {
+    key(&[
+        profile.into_uuid().as_bytes(),
+        recipient.as_str().as_bytes(),
+    ])
+}
+
+const FIELDS: &str = "d.revision AS revision, d.source AS source, d.sealed AS sealed,
+     d.decided_by AS decided_by, d.updated_at AS updated_at";
+
+fn read(
+    row: &super::Row,
+    profile: ProfileId,
+    recipient: &BindingScope,
+) -> SidResult<ApprovedBindingDisclosure> {
+    Ok(ApprovedBindingDisclosure {
+        profile_id: profile,
+        recipient: recipient.clone(),
+        revision: u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,
+        source: get_bytes(row, "source")?,
+        sealed: get_bytes(row, "sealed")?,
+        decided_by: AuthorizationOperationId::from_uuid(super::get_uuid(row, "decided_by")?)
+            .map_err(|_| corrupt("decided_by"))?,
+        updated_at: get_time(row, "updated_at")?,
+    })
+}
+
+/// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`:
+/// `false` when the relationship's disclosure is no longer at the revision
+/// the review read. The node held for the commit makes a concurrent
+/// replacement conflict and run again.
+pub(super) fn replace_in_tx(
+    tx: &Statements<'_>,
+    profile: ProfileId,
+    replacement: &BindingDisclosureReplacement,
+    decided_by: AuthorizationOperationId,
+    now: Timestamp,
+) -> SidResult<bool> {
+    replacement.check()?;
+    let node = node_key(profile, &replacement.recipient)?;
+    let rows = tx.run(
+        &format!(
+            "MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN id(d) AS node, {FIELDS}"
+        ),
+        Params::default().with("key", node.clone()),
+    )?;
+    let current = match rows.first() {
+        Some(row) => {
+            if !hold_first(tx, &rows)? {
+                return Ok(false);
+            }
+            u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?
+        }
+        None => 0,
+    };
+    if current != replacement.reviewed_revision {
+        return Ok(false);
+    }
+    let next = i64::try_from(
+        current
+            .checked_add(1)
+            .ok_or_else(|| SidError::Validation("a disclosure revision".into()))?,
+    )
+    .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
+    let params = Params::default()
+        .with("key", node)
+        .with("profile_id", profile_value(profile))
+        .with(
+            "recipient",
+            Value::String(replacement.recipient.as_str().into()),
+        )
+        .with("revision", Value::Int(next))
+        .with("source", Value::Binary(replacement.source.clone()))
+        .with("sealed", Value::Binary(replacement.sealed.clone()))
+        .with("decided_by", uuid(decided_by.as_uuid()))
+        .with("now", time(now));
+    if current == 0 {
+        // A concurrent first approval creating the node first makes this
+        // run again, find a revision it did not review and write nothing.
+        tx.create_absent(
+            "CREATE (d:SidBindingDisclosure {key: $key, profile_id: $profile_id,
+                 recipient: $recipient, revision: $revision, source: $source,
+                 sealed: $sealed, decided_by: $decided_by, updated_at: $now})",
+            params,
+        )?;
+    } else {
+        tx.run(
+            "MATCH (d:SidBindingDisclosure) WHERE d.key = $key
+             SET d.revision = $revision, d.source = $source, d.sealed = $sealed,
+                 d.decided_by = $decided_by, d.updated_at = $now",
+            params,
+        )?;
+    }
+    Ok(true)
+}
+
+impl CoordinodeBackend {
+    pub(super) async fn binding_disclosures_of(
+        &self,
+        profile: ProfileId,
+    ) -> SidResult<Vec<ApprovedBindingDisclosure>> {
+        self.read(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (d:SidBindingDisclosure) WHERE d.profile_id = $profile
+                     RETURN d.recipient AS recipient, {FIELDS}"
+                ),
+                Params::default().with("profile", profile_value(profile)),
+            )?;
+            let mut held = rows
+                .iter()
+                .map(|row| {
+                    let recipient = BindingScope::try_from(super::get_text(row, "recipient")?)
+                        .map_err(|_| corrupt("recipient"))?;
+                    read(row, profile, &recipient)
+                })
+                .collect::<SidResult<Vec<_>>>()?;
+            held.sort_by(|a, b| a.recipient.as_str().cmp(b.recipient.as_str()));
+            Ok(held)
+        })
+        .await
+    }
+
+    pub(super) async fn import_binding_disclosure(
+        &self,
+        disclosure: &ApprovedBindingDisclosure,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<bool> {
+        let disclosure = disclosure.clone();
+        let chain = format!("profile:{}:binding_disclosure", disclosure.profile_id);
+        self.transaction(move |tx| {
+            let node = node_key(disclosure.profile_id, &disclosure.recipient)?;
+            let rows = tx.run(
+                &format!(
+                    "MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN id(d) AS node, {FIELDS}"
+                ),
+                Params::default().with("key", node.clone()),
+            )?;
+            if let Some(row) = rows.first() {
+                let held = read(row, disclosure.profile_id, &disclosure.recipient)?;
+                return crate::transfer_repeat(&held, &disclosure, "binding disclosure")
+                    .map(super::Decision::Abandon);
+            }
+            super::profile::claim_profile(tx, disclosure.profile_id)?;
+            tx.create_absent(
+                "CREATE (d:SidBindingDisclosure {key: $key, profile_id: $profile_id,
+                     recipient: $recipient, revision: $revision, source: $source,
+                     sealed: $sealed, decided_by: $decided_by, updated_at: $now})",
+                Params::default()
+                    .with("key", node)
+                    .with("profile_id", profile_value(disclosure.profile_id))
+                    .with(
+                        "recipient",
+                        Value::String(disclosure.recipient.as_str().into()),
+                    )
+                    .with(
+                        "revision",
+                        Value::Int(
+                            i64::try_from(disclosure.revision)
+                                .map_err(|_| corrupt("revision"))?,
+                        ),
+                    )
+                    .with("source", Value::Binary(disclosure.source.clone()))
+                    .with("sealed", Value::Binary(disclosure.sealed.clone()))
+                    .with("decided_by", uuid(disclosure.decided_by.as_uuid()))
+                    .with("now", time(disclosure.updated_at)),
+            )?;
+            super::finalize(tx, &chain, ctx.clone())?;
+            Ok(super::Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn approved_binding_disclosure(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+    ) -> SidResult<Option<ApprovedBindingDisclosure>> {
+        let recipient = recipient.clone();
+        self.read(move |tx| {
+            let rows = tx.run(
+                &format!("MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN {FIELDS}"),
+                Params::default().with("key", node_key(profile, &recipient)?),
+            )?;
+            rows.first()
+                .map(|row| read(row, profile, &recipient))
+                .transpose()
+        })
+        .await
+    }
+}

@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A Binding's approved disclosure for the PostgreSQL backend: one row per
+//! Profile and recipient, replaced only by an approval over the revision
+//! its review read.
+
+use jiff::Timestamp;
+use sid_core::models::binding_disclosure::{
+    ApprovedBindingDisclosure, BindingDisclosureReplacement,
+};
+use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
+use sid_core::{Error as SidError, Result as SidResult};
+
+use super::PostgresBackend;
+use crate::pg_time::{FromPg, PgTime, ToPg};
+
+type Tx<'c> = sqlx::Transaction<'c, sqlx::Postgres>;
+
+fn storage(what: &'static str) -> impl Fn(sqlx::Error) -> SidError {
+    move |e| SidError::Storage(format!("{what}: {e}"))
+}
+
+/// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`:
+/// `false`, with nothing written, when the relationship's disclosure is no
+/// longer at the revision the review read.
+pub(super) async fn replace_in_tx(
+    tx: &mut Tx<'_>,
+    profile: ProfileId,
+    replacement: &BindingDisclosureReplacement,
+    decided_by: AuthorizationOperationId,
+    now: Timestamp,
+) -> SidResult<bool> {
+    replacement.check()?;
+    let held: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM binding_disclosures
+         WHERE profile_id = $1 AND recipient = $2 FOR UPDATE",
+    )
+    .bind(profile)
+    .bind(replacement.recipient.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(storage("read a binding disclosure"))?;
+    let current = held.unwrap_or(0);
+    let reviewed = i64::try_from(replacement.reviewed_revision)
+        .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
+    if current != reviewed {
+        return Ok(false);
+    }
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| SidError::Validation("a disclosure revision".into()))?;
+    let written = if held.is_none() {
+        // A first approval racing another: the row's key admits one.
+        sqlx::query(
+            "INSERT INTO binding_disclosures
+                (profile_id, recipient, revision, source, sealed, decided_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (profile_id, recipient) DO NOTHING",
+        )
+        .bind(profile)
+        .bind(replacement.recipient.as_str())
+        .bind(next)
+        .bind(&replacement.source)
+        .bind(&replacement.sealed)
+        .bind(decided_by)
+        .bind(now.pg())
+        .execute(&mut **tx)
+        .await
+    } else {
+        sqlx::query(
+            "UPDATE binding_disclosures
+             SET revision = $3, source = $4, sealed = $5, decided_by = $6, updated_at = $7
+             WHERE profile_id = $1 AND recipient = $2 AND revision = $8",
+        )
+        .bind(profile)
+        .bind(replacement.recipient.as_str())
+        .bind(next)
+        .bind(&replacement.source)
+        .bind(&replacement.sealed)
+        .bind(decided_by)
+        .bind(now.pg())
+        .bind(current)
+        .execute(&mut **tx)
+        .await
+    }
+    .map_err(storage("write a binding disclosure"))?;
+    Ok(written.rows_affected() == 1)
+}
+
+type Row = (
+    String,
+    i64,
+    Vec<u8>,
+    Vec<u8>,
+    AuthorizationOperationId,
+    PgTime,
+);
+
+fn disclosure_of(profile: ProfileId, row: Row) -> SidResult<ApprovedBindingDisclosure> {
+    let (recipient, revision, source, sealed, decided_by, updated_at) = row;
+    Ok(ApprovedBindingDisclosure {
+        profile_id: profile,
+        recipient: BindingScope::try_from(recipient)
+            .map_err(|_| SidError::Storage("a binding disclosure's recipient".into()))?,
+        revision: u64::try_from(revision)
+            .map_err(|_| SidError::Storage("a negative disclosure revision".into()))?,
+        source,
+        sealed,
+        decided_by,
+        updated_at: updated_at.jiff(),
+    })
+}
+
+impl PostgresBackend {
+    pub(super) async fn binding_disclosures_of_impl(
+        &self,
+        profile: ProfileId,
+    ) -> SidResult<Vec<ApprovedBindingDisclosure>> {
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT recipient, revision, source, sealed, decided_by, updated_at
+             FROM binding_disclosures WHERE profile_id = $1 ORDER BY recipient",
+        )
+        .bind(profile)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage("list binding disclosures"))?;
+        rows.into_iter()
+            .map(|row| disclosure_of(profile, row))
+            .collect()
+    }
+
+    pub(super) async fn import_binding_disclosure_impl(
+        &self,
+        disclosure: &ApprovedBindingDisclosure,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(storage("begin a binding disclosure import"))?;
+        let written = sqlx::query(
+            "INSERT INTO binding_disclosures
+                (profile_id, recipient, revision, source, sealed, decided_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (profile_id, recipient) DO NOTHING",
+        )
+        .bind(disclosure.profile_id)
+        .bind(disclosure.recipient.as_str())
+        .bind(
+            i64::try_from(disclosure.revision)
+                .map_err(|_| SidError::Validation("a disclosure revision".into()))?,
+        )
+        .bind(&disclosure.source)
+        .bind(&disclosure.sealed)
+        .bind(disclosure.decided_by)
+        .bind(disclosure.updated_at.pg())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage("import a binding disclosure"))?;
+        if written.rows_affected() == 0 {
+            drop(tx);
+            let held = self
+                .approved_binding_disclosure_impl(disclosure.profile_id, &disclosure.recipient)
+                .await?;
+            return crate::transfer_repeat(&held.as_ref(), &Some(disclosure), "binding disclosure");
+        }
+        Self::audit_in_tx(
+            &mut tx,
+            &format!("profile:{}:binding_disclosure", disclosure.profile_id),
+            ctx,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(storage("commit a binding disclosure import"))?;
+        Ok(true)
+    }
+
+    pub(super) async fn approved_binding_disclosure_impl(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+    ) -> SidResult<Option<ApprovedBindingDisclosure>> {
+        let row: Option<(i64, Vec<u8>, Vec<u8>, AuthorizationOperationId, PgTime)> =
+            sqlx::query_as(
+                "SELECT revision, source, sealed, decided_by, updated_at
+                 FROM binding_disclosures WHERE profile_id = $1 AND recipient = $2",
+            )
+            .bind(profile)
+            .bind(recipient.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage("read a binding disclosure"))?;
+        row.map(|(revision, source, sealed, decided_by, updated_at)| {
+            Ok(ApprovedBindingDisclosure {
+                profile_id: profile,
+                recipient: recipient.clone(),
+                revision: u64::try_from(revision)
+                    .map_err(|_| SidError::Storage("a negative disclosure revision".into()))?,
+                source,
+                sealed,
+                decided_by,
+                updated_at: updated_at.jiff(),
+            })
+        })
+        .transpose()
+    }
+}

@@ -11425,6 +11425,7 @@ mod instance_secret;
 mod job_lock;
 pub use job_lock::{JobLeaseTable, try_job_lease};
 mod admitted_disclosure;
+mod binding_disclosure;
 mod login_policy;
 mod machine_credential;
 mod maintenance;

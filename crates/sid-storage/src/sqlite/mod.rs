@@ -23,6 +23,7 @@ mod audit_retention;
 mod auth;
 mod authorization_operation;
 mod binding;
+mod binding_disclosure;
 mod branding;
 mod ceremony_state;
 mod consent;

@@ -2447,6 +2447,7 @@ async fn decide(
             &decision,
             &pending.shown(&values),
             held.as_ref(),
+            None,
             jiff::Timestamp::now(),
             sid_core::models::AuditEntry::system("test", "consent").into(),
         )

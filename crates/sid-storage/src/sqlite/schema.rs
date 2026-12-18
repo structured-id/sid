@@ -2139,6 +2139,21 @@ CREATE TABLE IF NOT EXISTS web_settings (
 
 -- The certificate the platform issued for this installation's site, and the
 -- certificates above it: each behind its four-byte length, in order.
+-- The approved disclosure each of the installation's Profiles holds for one
+-- recipient, committed with the holder's consent decision: the snapshot
+-- sealed by the owner of the Profile's evidence, opaque here.
+CREATE TABLE IF NOT EXISTS binding_disclosures (
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16)
+                REFERENCES profiles(id) ON DELETE CASCADE,
+    recipient   TEXT NOT NULL,
+    revision    INTEGER NOT NULL CHECK (revision > 0),
+    source      BLOB NOT NULL,
+    sealed      BLOB NOT NULL,
+    decided_by  BLOB NOT NULL CHECK (length(decided_by) = 16),
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (profile_id, recipient)
+) STRICT;
+
 -- What the installation keeps of the disclosure an admitted outside
 -- identity presented, under its reference account: the values, each as
 -- schema version, name and value behind their four-byte lengths, of one

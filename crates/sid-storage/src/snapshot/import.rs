@@ -1427,6 +1427,20 @@ pub async fn import(
             crate::transfer_repeat(&kept, disclosure, "admitted disclosure")?;
         }
     }
+    for disclosure in &snapshot.binding_disclosures {
+        if backend
+            .import_binding_disclosure(
+                disclosure,
+                audit(
+                    "import_binding_disclosure",
+                    &disclosure.profile_id.to_string(),
+                ),
+            )
+            .await?
+        {
+            result.binding_disclosures += 1;
+        }
+    }
     for pat in &snapshot.personal_access_tokens {
         result.personal_access_tokens += created(
             backend
@@ -1810,6 +1824,8 @@ pub struct ImportResult {
     pub upstream_identities: u64,
     /// What admitted outside identities disclosed.
     pub admitted_disclosures: u64,
+    /// The disclosures Profiles approved for their recipients.
+    pub binding_disclosures: u64,
     pub personal_access_tokens: u64,
     pub machine_users: u64,
     pub machine_credentials: u64,
@@ -1875,6 +1891,7 @@ impl ImportResult {
             self.upstream_providers,
             self.upstream_identities,
             self.admitted_disclosures,
+            self.binding_disclosures,
             self.personal_access_tokens,
             self.machine_users,
             self.machine_credentials,
@@ -1935,6 +1952,7 @@ impl std::fmt::Display for ImportResult {
         writeln!(f, "  Upstream Providers:   {}", self.upstream_providers)?;
         writeln!(f, "  Upstream Identities:  {}", self.upstream_identities)?;
         writeln!(f, "  Admitted Disclosures: {}", self.admitted_disclosures)?;
+        writeln!(f, "  Binding Disclosures:  {}", self.binding_disclosures)?;
         writeln!(f, "  PATs:                 {}", self.personal_access_tokens)?;
         writeln!(f, "  Machine Users:        {}", self.machine_users)?;
         writeln!(f, "  Machine Credentials:  {}", self.machine_credentials)?;

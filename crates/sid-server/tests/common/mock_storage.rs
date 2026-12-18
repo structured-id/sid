@@ -1994,10 +1994,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         decision: &sid_core::models::AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: jiff::Timestamp,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::DecisionOutcome> {
         use sid_core::models::{AuthorizationDecision, DecisionOutcome, DecisionStep};
+        assert!(
+            replacement.is_none(),
+            "a Binding's approved disclosure is tested against the real backends"
+        );
         // The one lock orders it as the stores' row lock does.
         let mut inner = self.inner.lock().unwrap();
         let Some(held) = inner.authorization_operations.get(&id).cloned() else {
@@ -2067,6 +2072,30 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         inner.complete(&ctx)?;
         inner.authorization_operations.insert(id, decided.clone());
         Ok(DecisionOutcome::Recorded(decided))
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        // Never written here: see decide_authorization_operation.
+        Ok(None)
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        _: ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        Ok(Vec::new())
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        _: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("instance transfer is tested against the real backends")
     }
 
     async fn complete_authorization_operation(

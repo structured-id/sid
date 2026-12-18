@@ -28,6 +28,7 @@ pub mod auth_flow;
 pub mod authorization_operation;
 pub mod authz;
 pub mod backchannel_logout;
+pub mod binding_disclosure;
 pub mod blob;
 pub mod bootstrap_policy;
 pub mod branding;

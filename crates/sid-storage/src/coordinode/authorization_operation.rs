@@ -244,12 +244,14 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
         let decision = decision.clone();
         let shown = shown.to_vec();
         let reviewed = reviewed.cloned();
+        let replacement = replacement.cloned();
         self.transaction(move |tx| {
             let Some(held) = stored(tx, id)? else {
                 return Ok(Decision::Abandon(DecisionOutcome::NotFound));
@@ -310,6 +312,20 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                 }
                 AuthorizationDecision::Deny => None,
             };
+            // The relationship's approved disclosure, replaced with the
+            // decision only over the revision its review read.
+            if let (AuthorizationDecision::Approve { .. }, Some(replacement)) =
+                (&decision, replacement.as_ref())
+                && !super::binding_disclosure::replace_in_tx(
+                    tx,
+                    decided.profile_id,
+                    replacement,
+                    id,
+                    now,
+                )?
+            {
+                return Ok(Decision::Abandon(DecisionOutcome::Stale));
+            }
             tx.run(
                 "MATCH (o:SidAuthorizationOperation) WHERE o.id = $id
                  SET o.status = $status, o.revision = $revision, o.decision = $decision,
@@ -328,6 +344,29 @@ impl AuthorizationOperationStore for CoordinodeBackend {
             Ok(Decision::Commit(DecisionOutcome::Recorded(decided)))
         })
         .await
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        CoordinodeBackend::approved_binding_disclosure(self, profile, recipient).await
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        CoordinodeBackend::binding_disclosures_of(self, profile).await
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        CoordinodeBackend::import_binding_disclosure(self, disclosure, ctx).await
     }
 
     async fn complete_authorization_operation(

@@ -401,9 +401,30 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         _: &sid_core::models::AuthorizationDecision,
         _: &[(String, Option<sid_core::models::DisclosedValue>)],
         _: Option<&sid_core::models::ConsentRecord>,
+        _: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         _: jiff::Timestamp,
         _: MutationContext,
     ) -> Result<sid_core::models::DecisionOutcome> {
+        unimplemented!()
+    }
+    async fn approved_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        unimplemented!()
+    }
+    async fn binding_disclosures_of(
+        &self,
+        _: ProfileId,
+    ) -> Result<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        unimplemented!()
+    }
+    async fn import_binding_disclosure(
+        &self,
+        _: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        _: MutationContext,
+    ) -> Result<bool> {
         unimplemented!()
     }
     async fn complete_authorization_operation(

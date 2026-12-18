@@ -69,6 +69,13 @@ pub trait AuthorizationOperationStore: Send + Sync {
     /// Profile again; another decision, or another revision, is
     /// [`DecisionOutcome::Conflict`]; an operation that is gone, expired or
     /// another session's is [`DecisionOutcome::NotFound`].
+    ///
+    /// An approval carrying `replacement` commits, in the same commit, that
+    /// sealed snapshot as the approved disclosure of the operation's Profile
+    /// for its recipient, one revision on, decided by this operation. It
+    /// commits only while that disclosure is still at the revision the
+    /// review was built on; otherwise it is [`DecisionOutcome::Stale`] and
+    /// nothing is written. A denial carries none and changes no disclosure.
     #[allow(clippy::too_many_arguments)]
     async fn decide_authorization_operation(
         &self,
@@ -78,9 +85,35 @@ pub trait AuthorizationOperationStore: Send + Sync {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         held: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> Result<DecisionOutcome>;
+
+    /// The approved disclosure the relationship of `profile` with
+    /// `recipient` holds now; none before the holder approved one.
+    async fn approved_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>>;
+
+    /// Every approved disclosure of `profile`, by recipient (instance
+    /// transfer).
+    async fn binding_disclosures_of(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> Result<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>>;
+
+    /// Hold `disclosure` as moved from another installation, with its
+    /// revision and decision kept. `false` when that exact disclosure is
+    /// already held; another one held for the same Profile and recipient is
+    /// `Conflict` and nothing is written.
+    async fn import_binding_disclosure(
+        &self,
+        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        ctx: MutationContext,
+    ) -> Result<bool>;
 
     /// Complete the decided operation `id` at the issuer, at `now`: an
     /// approved one stores `code` in the same commit (which must be given),

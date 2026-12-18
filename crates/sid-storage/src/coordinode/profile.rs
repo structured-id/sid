@@ -50,6 +50,8 @@ const OWNED: &[&str] = &[
     "SidReportedSession",
     // What an admitted outside identity disclosed, kept with its reference.
     "SidAdmittedDisclosure",
+    // The disclosures the Profile approved for its recipients.
+    "SidBindingDisclosure",
 ];
 
 /// Reserve `subject` as the one this issuer issues for `profile`; a subject

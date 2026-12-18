@@ -1145,6 +1145,22 @@ CREATE TABLE registration_sources (
     CONSTRAINT registration_sources_referrer_id_fkey FOREIGN KEY (referrer_id) REFERENCES profiles(id)
 );
 
+-- The approved disclosure each of the installation's Profiles holds for one
+-- recipient, committed with the holder's consent decision: the snapshot
+-- sealed by the owner of the Profile's evidence, opaque here.
+CREATE TABLE binding_disclosures (
+    profile_id uuid NOT NULL,
+    recipient text NOT NULL,
+    revision bigint NOT NULL,
+    source bytea NOT NULL,
+    sealed bytea NOT NULL,
+    decided_by uuid NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    CONSTRAINT binding_disclosures_revision_check CHECK ((revision > 0)),
+    CONSTRAINT binding_disclosures_pkey PRIMARY KEY (profile_id, recipient),
+    CONSTRAINT binding_disclosures_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 -- What the installation keeps of the disclosure an admitted outside
 -- identity presented, under its reference account: the values, each as
 -- schema version, name and value behind their four-byte lengths, of one

@@ -166,6 +166,7 @@ const UNIQUE: &[(&str, &str, &str)] = &[
         "SidAdmittedDisclosure",
         "profile_id",
     ),
+    ("sid_binding_disclosure", "SidBindingDisclosure", "key"),
     ("sid_platform_ca_set", "SidPlatformCaSet", "id"),
     (
         "sid_platform_ca_generation",

@@ -195,6 +195,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -251,6 +252,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -277,6 +279,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
                     revision,
                     &decision,
                     &reviewed(),
+                    None,
                     None,
                     now,
                     test_audit()
@@ -323,6 +326,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 now,
                 test_audit(),
             )
@@ -353,6 +357,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -376,6 +381,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 None,
                 now,
                 test_audit(),
@@ -515,6 +521,7 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
             &approve_kept,
             &shown(),
             None,
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -560,12 +567,180 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
                 &approve_kept,
                 &shown(),
                 None,
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
             .await
             .unwrap(),
         DecisionOutcome::Stale
+    );
+}
+
+/// An approval commits the relationship's approved disclosure with it, one
+/// revision on, only over the revision its review read: a first approval
+/// makes revision 1, a stale one (another approval landed since) is
+/// [`DecisionOutcome::Stale`] and writes neither the disclosure nor the
+/// decision, the next one over revision 1 makes revision 2, and a denial
+/// changes nothing. The disclosure is the Profile's for that recipient,
+/// whichever client's operation committed it. Bug prevented: a delayed
+/// approval overwriting a newer disclosure, or a disclosure written apart
+/// from the decision that authorized it.
+pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn StorageBackend) {
+    use sid_core::models::binding_disclosure::BindingDisclosureReplacement;
+    let replacement = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: sid_core::models::BindingScope::try_from(format!(
+            "org-{}",
+            Uuid::now_v7().simple()
+        ))
+        .unwrap(),
+        reviewed_revision: reviewed,
+        source: vec![1, 2, 3],
+        sealed: vec![sealed; 40],
+    };
+    let first = replacement(0, 7);
+    let recipient = first.recipient.clone();
+    let at = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        ..replacement(reviewed, sealed)
+    };
+    let (operation, session) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    assert!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let decide = |operation: &AuthorizationOperation,
+                  session: &Session,
+                  decision: AuthorizationDecision,
+                  replacement: Option<BindingDisclosureReplacement>| {
+        let (id, session) = (operation.id, session.id);
+        async move {
+            backend
+                .decide_authorization_operation(
+                    id,
+                    session,
+                    0,
+                    &decision,
+                    &reviewed(),
+                    None,
+                    replacement.as_ref(),
+                    Timestamp::now(),
+                    test_audit(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    assert!(matches!(
+        decide(&operation, &session, approve(), Some(first)).await,
+        DecisionOutcome::Recorded(_)
+    ));
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.revision, 1);
+    assert_eq!(kept.sealed, vec![7; 40]);
+    assert_eq!(kept.source, vec![1, 2, 3]);
+    assert_eq!(kept.decided_by, operation.id);
+
+    // Another operation of the same Profile, reviewed over nothing: stale,
+    // nothing written, the operation still awaiting.
+    let (late, late_session) = awaiting_for(backend, profile).await;
+    assert_eq!(
+        decide(&late, &late_session, approve(), Some(at(0, 9))).await,
+        DecisionOutcome::Stale
+    );
+    assert_eq!(
+        backend
+            .authorization_operation(late.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AuthorizationStatus::AwaitingConsent
+    );
+    assert_eq!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .unwrap()
+            .sealed,
+        vec![7; 40]
+    );
+
+    // Reviewed over revision 1: revision 2. A denial writes nothing.
+    let (next, next_session) = awaiting_for(backend, profile).await;
+    assert!(matches!(
+        decide(&next, &next_session, approve(), Some(at(1, 8))).await,
+        DecisionOutcome::Recorded(_)
+    ));
+    let (denied, denied_session) = awaiting_for(backend, profile).await;
+    assert!(matches!(
+        decide(
+            &denied,
+            &denied_session,
+            AuthorizationDecision::Deny,
+            Some(at(2, 6))
+        )
+        .await,
+        DecisionOutcome::Recorded(_)
+    ));
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.sealed.clone()), (2, vec![8; 40]));
+    assert_eq!(kept.decided_by, next.id);
+    assert_eq!(
+        backend.binding_disclosures_of(profile).await.unwrap(),
+        vec![kept.clone()]
+    );
+
+    // Moved to another Profile's installation: held as moved, a repeat
+    // writes nothing, another one for the same pair is a conflict.
+    let (moved_to, _) = awaiting(backend).await;
+    let moved = sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+        profile_id: moved_to.profile_id,
+        updated_at: Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap(),
+        ..kept.clone()
+    };
+    assert!(
+        backend
+            .import_binding_disclosure(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !backend
+            .import_binding_disclosure(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    let other = sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+        sealed: vec![1; 40],
+        ..moved.clone()
+    };
+    assert!(matches!(
+        backend
+            .import_binding_disclosure(&other, test_audit())
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        backend
+            .approved_binding_disclosure(moved.profile_id, &recipient)
+            .await
+            .unwrap(),
+        Some(moved)
     );
 }
 
@@ -602,6 +777,7 @@ pub async fn test_reapproval_after_revocation_grants_only_the_approval(
             &approve(),
             &reviewed(),
             held.as_ref(),
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -641,6 +817,7 @@ pub async fn test_denial_grants_nothing(backend: &dyn StorageBackend) {
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             None,
             Timestamp::now(),
             test_audit(),
@@ -694,6 +871,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -723,6 +901,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             &AuthorizationDecision::Deny,
             &[],
             None,
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -743,6 +922,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -761,6 +941,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 None,
                 now,
                 test_audit(),
@@ -812,6 +993,7 @@ pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn Sto
                 &approve(),
                 &reviewed(),
                 Some(&held),
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -842,6 +1024,7 @@ pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn Sto
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             Timestamp::now(),
             test_audit(),
@@ -887,6 +1070,7 @@ pub async fn test_delayed_approval_after_a_claim_revocation_is_stale(backend: &d
                 &approve(),
                 &reviewed(),
                 Some(&held),
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -942,6 +1126,7 @@ pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -970,6 +1155,7 @@ pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             Timestamp::now(),
             test_audit(),
@@ -1001,6 +1187,7 @@ pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
             &approve(),
             &reviewed(),
             None,
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -1025,6 +1212,7 @@ pub async fn test_decision_needs_its_session_and_lifetime(backend: &dyn StorageB
                     &approve(),
                     &reviewed(),
                     None,
+                    None,
                     at,
                     test_audit()
                 )
@@ -1041,6 +1229,7 @@ pub async fn test_decision_needs_its_session_and_lifetime(backend: &dyn StorageB
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 None,
                 Timestamp::now(),
                 test_audit()
@@ -1072,6 +1261,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             &approval,
             &shown,
             None,
+            None,
             now,
             test_audit()
         ),
@@ -1081,6 +1271,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             None,
             now,
             test_audit()
@@ -1108,6 +1299,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             &approval,
             &shown,
             None,
+            None,
             now,
             test_audit()
         ),
@@ -1117,6 +1309,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &approval,
             &shown,
+            None,
             None,
             now,
             test_audit()
@@ -1166,6 +1359,7 @@ pub async fn test_completion_issues_one_code(backend: &dyn StorageBackend) {
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             now,
             test_audit(),
@@ -1218,6 +1412,7 @@ pub async fn test_completion_issues_one_code(backend: &dyn StorageBackend) {
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 now,
                 test_audit()
             )
@@ -1238,6 +1433,7 @@ pub async fn test_denial_and_expiry_at_completion(backend: &dyn StorageBackend) 
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             None,
             now,
             test_audit(),
@@ -1260,6 +1456,7 @@ pub async fn test_denial_and_expiry_at_completion(backend: &dyn StorageBackend) 
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             now,
             test_audit(),

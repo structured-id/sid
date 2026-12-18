@@ -11,6 +11,7 @@ use sid_authn::snapshot_rules::AuthnSnapshotRules;
 use sid_core::models::consent::{ClaimType, ConsentMode, ConsentRecord, ConsentStatus};
 use sid_core::models::notification::NotificationPreferences;
 use sid_core::models::*;
+use sid_plugin::authorization_operation::AuthorizationOperationStore;
 use sid_plugin::storage::StorageBackend;
 use sid_plugin::{CredentialStore, GrantStore, IssuerStore, OperationResultStore};
 use sid_storage::snapshot;
@@ -1339,6 +1340,25 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                     }],
                 },
                 None,
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
+    // A disclosure the Profile approved for one recipient, sealed by its
+    // owner.
+    assert!(
+        source
+            .import_binding_disclosure(
+                &sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+                    profile_id: profile.id,
+                    recipient: BindingScope::try_from("recipient-org".to_owned()).unwrap(),
+                    revision: 2,
+                    source: vec![0x31; 32],
+                    sealed: vec![0x5d; 96],
+                    decided_by: AuthorizationOperationId::generate(),
+                    updated_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
+                },
                 ctx(),
             )
             .await
