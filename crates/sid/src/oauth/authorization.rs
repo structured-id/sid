@@ -437,11 +437,13 @@ impl Admitted {
     }
 }
 
-/// Whether this source can present `request` at all: a value from the
-/// approved snapshot, but no verification, which only a signed proof it
-/// does not make yet would answer.
+/// Whether this source can present `request` bare: a value from the
+/// approved snapshot, but neither a verification nor a value required with
+/// its verification, which only a signed proof of that verification
+/// answers.
 fn provable(request: &ClaimRequest) -> bool {
     request.claim_type == sid_core::models::consent::ClaimType::Data
+        && !request.requires_verification
 }
 
 /// How the holder's consent stands on one claim request.

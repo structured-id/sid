@@ -1,5 +1,24 @@
 use super::*;
 
+/// This source presents a value from the approved snapshot, but neither a
+/// verification nor a value required with its verification, which only a
+/// signed proof answers: a required one refuses the entry before anything
+/// is allocated, an optional one is not offered or presented bare. Bug
+/// prevented: a site requiring a verified email receiving a self-declared
+/// one and a first Binding allocated for it.
+#[test]
+fn a_value_required_with_its_verification_is_not_presented_bare() {
+    use sid_core::models::consent::ClaimType;
+    assert!(provable(&ClaimRequest::optional("email", ClaimType::Data)));
+    assert!(!provable(&ClaimRequest::optional(
+        "email",
+        ClaimType::Attestation
+    )));
+    assert!(!provable(
+        &ClaimRequest::optional("email", ClaimType::Data).verified()
+    ));
+}
+
 /// Canonical SID ACR URNs and plain names each name their level.
 #[test]
 fn requested_acr_reads_urns_and_names() {
