@@ -603,7 +603,7 @@ impl OAuth {
             .storage
             .get_consent_by_client(operation.profile_id, &operation.client_id)
             .await?;
-        let disclosure = Self::site_disclosure(consent.as_ref(), client, requested)
+        let disclosure = Self::site_disclosure(consent.as_ref(), &client.client_id, requested)
             .map_err(|_| ConsentError::NotFound)?
             .ok_or(ConsentError::NotFound)?;
         let mut names: Vec<String> = disclosure

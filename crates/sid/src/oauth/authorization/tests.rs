@@ -19,6 +19,42 @@ fn a_value_required_with_its_verification_is_not_presented_bare() {
     ));
 }
 
+/// The holder's standing refusal of an optional verification is told to
+/// the site as declined on a direct entry, as the source tells it on a
+/// coordinated one; a verification never decided is not, and a required
+/// one is refused before anything. Bug prevented: a repeat entry reporting
+/// a declined verification as merely missing.
+#[test]
+fn a_standing_refusal_of_a_verification_is_declined() {
+    use sid_core::models::ProfileId;
+    use sid_core::models::consent::{ClaimGrant, ClaimType, ConsentMode, ConsentRecord};
+    let mut consent = ConsentRecord::new(ProfileId::generate(), "site");
+    consent.status = sid_core::models::consent::ConsentStatus::Active;
+    let mut refused = ClaimGrant::new(
+        consent.id,
+        "email",
+        ClaimType::Attestation,
+        ConsentMode::Static,
+    );
+    refused.revoked_at = Some(jiff::Timestamp::now());
+    consent.grants.push(refused);
+    let optional = ClaimRequest::optional("email", ClaimType::Attestation);
+
+    let told = OAuth::site_disclosure(Some(&consent), "site", std::slice::from_ref(&optional))
+        .unwrap()
+        .unwrap();
+    assert_eq!(told.declined, ["email"]);
+    assert!(told.presented.is_empty());
+
+    let undecided = OAuth::site_disclosure(None, "site", std::slice::from_ref(&optional))
+        .unwrap()
+        .unwrap();
+    assert!(undecided.declined.is_empty());
+
+    let required = ClaimRequest::required("email", ClaimType::Attestation);
+    assert!(OAuth::site_disclosure(Some(&consent), "site", &[required]).is_err());
+}
+
 /// Canonical SID ACR URNs and plain names each name their level.
 #[test]
 fn requested_acr_reads_urns_and_names() {

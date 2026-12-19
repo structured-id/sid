@@ -643,7 +643,7 @@ impl OAuth {
         // An entry by identity alone, and any other client, present none.
         if let Some(requested) = &admitted.site_request
             && self.evidence_owner(issuer).is_some()
-            && Self::site_disclosure(held.as_ref(), client, requested)?
+            && Self::site_disclosure(held.as_ref(), &client.client_id, requested)?
                 .is_some_and(|d| !d.presented.is_empty())
         {
             return Ok(Authorized::PresentationOwed(Box::new(
@@ -787,10 +787,10 @@ impl OAuth {
     /// approval replaces. A required claim refused, undecided or without a
     /// value refuses the entry with `access_denied` before anything is
     /// allocated for it; a demanded or optional one left out is not
-    /// presented.
+    /// presented. `client_id` names the client in the log.
     pub(super) fn site_disclosure(
         held: Option<&sid_core::models::ConsentRecord>,
-        client: &OAuth2Client,
+        client_id: &str,
         requested: &[ClaimRequest],
     ) -> Result<Option<super::SiteDisclosure>, AuthorizationError> {
         if requested.is_empty() {
@@ -802,15 +802,20 @@ impl OAuth {
             // A verification is presented only as its own signed proof; this
             // source makes none yet, so a required one cannot be met and is
             // refused before any Binding exists, and an optional one is not
-            // presented as a value.
+            // presented as a value. The holder's standing refusal of an
+            // optional one is still told as a refusal; no evidence here is
+            // none.
             if !provable(request) {
                 if request.level == ClaimLevel::Required {
                     info!(
-                        client = %client.client_id,
+                        client = %client_id,
                         claim = %request.claim_name,
                         "a required verification cannot be presented"
                     );
                     return Err(AuthorizeError::AccessDenied.into());
+                }
+                if matches!(standing(held, request), GrantStanding::Refused) {
+                    declined.push(request.claim_name.clone());
                 }
                 continue;
             }
@@ -820,7 +825,7 @@ impl OAuth {
                     if request.level == ClaimLevel::Required =>
                 {
                     info!(
-                        client = %client.client_id,
+                        client = %client_id,
                         claim = %request.claim_name,
                         "a required claim of the site's request is not approved"
                     );
@@ -966,7 +971,7 @@ impl OAuth {
         // request, before any Binding: a required claim not approved refuses
         // the entry and allocates nothing.
         let disclosure = match &admitted.site_request {
-            Some(requested) => Self::site_disclosure(held, client, requested)?,
+            Some(requested) => Self::site_disclosure(held, &client.client_id, requested)?,
             None => None,
         };
         let Admitted {
@@ -1241,7 +1246,7 @@ impl OAuth {
                 // it requires is answered with access_denied, before any
                 // Binding exists.
                 if let Some(requested) = &admitted.site_request {
-                    Self::site_disclosure(held.as_ref(), &client, requested)?;
+                    Self::site_disclosure(held.as_ref(), &client.client_id, requested)?;
                 }
                 if self
                     .consent_owed(
