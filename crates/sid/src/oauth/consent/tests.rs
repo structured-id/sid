@@ -79,7 +79,7 @@ fn a_claim_without_a_value_cannot_be_shared() {
 /// A retry matches the recorded decision only as a first submission of it
 /// would have passed: one choice per requested claim, the recorded sharing
 /// for a recorded claim, and not sharing for one the review showed without
-/// a value. An extra claim, a duplicate or another sharing is no retry.
+/// a value. A missing claim, a duplicate or another sharing is no retry.
 #[test]
 fn a_retry_matches_only_the_recorded_decision() {
     let mut shown = shown();
@@ -113,7 +113,10 @@ fn a_retry_matches_only_the_recorded_decision() {
         ("email", ClaimSharing::Subscribed),
     ]));
     assert!(!same(&[("email", ClaimSharing::Subscribed)]));
-    assert!(!same(&[
+    // A claim outside the operation's own request is one only the
+    // recipient's approved disclosure decided: it went into that disclosure,
+    // not into the client's decision, so a retry is judged without it.
+    assert!(same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
         ("name", ClaimSharing::None),

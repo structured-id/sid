@@ -447,7 +447,7 @@ impl AuthorizationOperationStore for PostgresBackend {
         // evidence owner sealed exactly them, so a source changed since is
         // a stale approval here too.
         if matches!(decision, AuthorizationDecision::Approve { .. })
-            && decided.shown(&shared_values(&mut tx, decided.profile_id).await?) != shown
+            && decided.reshown(shown, &shared_values(&mut tx, decided.profile_id).await?) != shown
         {
             tx.rollback()
                 .await

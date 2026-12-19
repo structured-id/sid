@@ -84,7 +84,11 @@ pub struct ConsentReview {
     pub resource: String,
     /// How the selected identity is shown to the user.
     pub identity: String,
-    /// Each reviewed claim, in the operation's order, with the value
+    /// Every claim reviewed: the operation's own, then, for a foreign
+    /// recipient, each other claim its approved disclosure decides, which
+    /// the review replaces as a whole.
+    pub requests: Vec<ClaimRequest>,
+    /// Each reviewed claim, in the order of `requests`, with the value
     /// approving discloses; none when the Profile holds no value.
     pub shown: Vec<(String, Option<DisclosedValue>)>,
     /// The value a decision on this revision and these shown values carries.
@@ -168,15 +172,12 @@ fn csrf_context(id: AuthorizationOperationId, revision: u64) -> Vec<u8> {
     format!("authorization-operation:{id}:{revision}").into_bytes()
 }
 
-/// The context binding a review's CSRF value to what it was built on: the
-/// operation and revision, then each reviewed claim with its value, in the
-/// operation's order, then the holder's consent to the client as it stood
-/// (consent-flow.md, decision, persistence and continuation: a delayed
-/// submission never undoes a later change). A value changed, or a consent
-/// disconnected or revoked, after the review no longer matches.
 /// What one review showed: the reviewed claims with their values, and for a
 /// foreign recipient what they were read over.
 struct Reviewed {
+    /// Every claim reviewed, the operation's own first, then those only the
+    /// recipient's approved disclosure decides.
+    requests: Vec<ClaimRequest>,
     shown: Vec<(String, Option<DisclosedValue>)>,
     basis: Option<ReviewBasis>,
 }
@@ -188,6 +189,13 @@ struct ReviewBasis {
     revision: u64,
 }
 
+/// The context binding a review's CSRF value to what it was built on: the
+/// operation and revision, then each reviewed claim with its value, in the
+/// review's order, then the holder's consent to the client as it stood
+/// (consent-flow.md, decision, persistence and continuation: a delayed
+/// submission never undoes a later change), and for a foreign recipient the
+/// reviewed version and approved revision. A value changed, or a consent
+/// disconnected or revoked, after the review no longer matches.
 fn shown_context(
     id: AuthorizationOperationId,
     revision: u64,
@@ -384,19 +392,25 @@ impl OAuth {
         operation: &AuthorizationOperation,
     ) -> Result<Reviewed, ConsentError> {
         let values = self.current_values(operation.profile_id).await?;
-        let shown = operation.shown(&values.values);
         let owner = self
             .evidence_owner(issuer)
             .filter(|_| !operation.claim_requests.is_empty());
         let Some(owner) = owner else {
-            return Ok(Reviewed { shown, basis: None });
+            return Ok(Reviewed {
+                requests: operation.claim_requests.clone(),
+                shown: operation.shown(&values.values),
+                basis: None,
+            });
         };
-        let revision = self
+        // The composition and the revision come from one read of the
+        // approved disclosure: a replacement committed since the operation
+        // was held is what this review replaces.
+        let held = self
             .approved_disclosure(operation.profile_id, client)
-            .await?
-            .map_or(0, |held| held.revision);
+            .await?;
+        let revision = held.as_ref().map_or(0, |held| held.revision);
         let version = owner
-            .review(operation.profile_id, issuer.recipient_org)
+            .review(operation.profile_id, issuer.recipient_org, held.as_ref())
             .await
             .map_err(|e| match e {
                 crate::oauth::PresentationRefused::Denied(reason) => {
@@ -407,7 +421,26 @@ impl OAuth {
                     ConsentError::Store(SidError::Unavailable(cause))
                 }
             })?;
+        // The client's own requests, then each claim the disclosure decides
+        // that the client does not ask about, with its conditions: the
+        // holder reviews the whole replacement for the recipient.
+        let mut requests = operation.claim_requests.clone();
+        for kept in version.kept {
+            if !requests.iter().any(|r| r.claim_name == kept.claim_name) {
+                requests.push(kept);
+            }
+        }
+        let shown = requests
+            .iter()
+            .map(|request| {
+                (
+                    request.claim_name.clone(),
+                    sid_core::models::consent::disclosed_for(request, &values.values),
+                )
+            })
+            .collect();
         Ok(Reviewed {
+            requests,
             shown,
             basis: Some(ReviewBasis {
                 source: version.source,
@@ -418,6 +451,7 @@ impl OAuth {
 
     /// The replacement of the recipient's approved disclosure an approval
     /// with `choices` commits: every reviewed claim as approved or refused,
+    /// those the client asked about and those only the disclosure decided,
     /// sealed by the evidence owner over the version the review showed, to
     /// replace the revision that review was built on.
     async fn sealed_replacement(
@@ -425,18 +459,12 @@ impl OAuth {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
-        held: Option<ConsentRecord>,
         choices: &[sid_core::models::ClaimChoice],
         basis: ReviewBasis,
     ) -> Result<sid_core::models::binding_disclosure::BindingDisclosureReplacement, ConsentError>
     {
         let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
-        let approved: Vec<_> = operation
-            .approved_consent(held, choices)
-            .grants
-            .into_iter()
-            .filter(|g| choices.iter().any(|c| c.name == g.claim_name))
-            .collect();
+        let approved: Vec<_> = operation.approved_consent(None, choices).grants;
         let sealed = owner
             .seal(crate::oauth::ApprovalToSeal {
                 profile: operation.profile_id,
@@ -552,6 +580,7 @@ impl OAuth {
             client,
             resource: resource.indicator.to_string(),
             identity,
+            requests: reviewed.requests,
             shown: reviewed.shown,
             operation,
         })
@@ -620,22 +649,25 @@ impl OAuth {
                 ) {
                     return Err(ConsentError::Stale);
                 }
-                let choices =
-                    reviewed_choices(&operation.claim_requests, &reviewed.shown, choices)?;
+                let reviewed_all = reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
                 let replacement = match reviewed.basis {
                     None => None,
                     Some(basis) => Some(
-                        self.sealed_replacement(
-                            issuer,
-                            &client,
-                            &operation,
-                            held.clone(),
-                            &choices,
-                            basis,
-                        )
-                        .await?,
+                        self.sealed_replacement(issuer, &client, &operation, &reviewed_all, basis)
+                            .await?,
                     ),
                 };
+                // The client is granted only what it asked for; the rest of
+                // the review replaced the recipient's disclosure alone.
+                let choices: Vec<_> = reviewed_all
+                    .into_iter()
+                    .filter(|c| {
+                        operation
+                            .claim_requests
+                            .iter()
+                            .any(|r| r.claim_name == c.name)
+                    })
+                    .collect();
                 (
                     AuthorizationDecision::Approve { choices },
                     reviewed.shown,
@@ -721,8 +753,15 @@ fn same_choices(
 ) -> bool {
     match (recorded, submitted) {
         (AuthorizationDecision::Deny, SubmittedDecision::Deny) => true,
+        // Compared on the operation's own claims: a claim only the
+        // recipient's disclosure decided went into that disclosure, not
+        // into the client's decision.
         (AuthorizationDecision::Approve { choices }, SubmittedDecision::Approve(submitted)) => {
-            submitted.len() == requests.len()
+            submitted
+                .iter()
+                .filter(|(name, _)| requests.iter().any(|r| r.claim_name == *name))
+                .count()
+                == requests.len()
                 && requests.iter().all(|request| {
                     let mut given = submitted
                         .iter()

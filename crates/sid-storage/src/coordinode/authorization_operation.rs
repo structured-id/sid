@@ -288,8 +288,10 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                 }
             }
             if matches!(decision, AuthorizationDecision::Approve { .. })
-                && decided.shown(&super::profile::held_claim_values(tx, decided.profile_id)?)
-                    != shown
+                && decided.reshown(
+                    &shown,
+                    &super::profile::held_claim_values(tx, decided.profile_id)?,
+                ) != shown
             {
                 return Ok(Decision::Abandon(DecisionOutcome::Stale));
             }

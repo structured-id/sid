@@ -326,6 +326,9 @@ struct RecordedPresentations {
     approved: std::sync::Mutex<Vec<Option<(u64, Vec<u8>)>>>,
     /// The claims each proof was told the holder declined.
     declined: std::sync::Mutex<Vec<Vec<String>>>,
+    /// Whether each proof delivered the replacement its own approval
+    /// committed.
+    replaces: std::sync::Mutex<Vec<bool>>,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -335,6 +338,7 @@ impl RecordedPresentations {
             asked: Default::default(),
             approved: Default::default(),
             declined: Default::default(),
+            replaces: Default::default(),
             storage,
         }
     }
@@ -367,13 +371,35 @@ impl RecordedPresentations {
 
 #[async_trait::async_trait]
 impl crate::oauth::OwnPresentations for RecordedPresentations {
+    // The sealed form here: the source's lines, then each refused claim as
+    // `!name;`, then each shared one as `name;` (`+name;` when subscribed).
     async fn review(
         &self,
         profile: sid_core::models::ProfileId,
         _: OrgId,
+        held: Option<&sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
     ) -> Result<crate::oauth::ReviewedSource, crate::oauth::PresentationRefused> {
+        use sid_core::models::consent::{ClaimRequest, ClaimSubscription, ClaimType};
         let (_, source) = self.version(profile).await;
-        Ok(crate::oauth::ReviewedSource { source })
+        let kept = held
+            .map(|held| {
+                let sealed = String::from_utf8(held.sealed.clone()).unwrap();
+                let decisions = sealed.rsplit('\n').next().unwrap_or_default().to_owned();
+                decisions
+                    .split(';')
+                    .filter(|token| !token.is_empty())
+                    .map(|token| {
+                        let name = token.trim_start_matches(['!', '+']);
+                        let mut request = ClaimRequest::optional(name, ClaimType::Data);
+                        if token.starts_with('+') {
+                            request.subscription = ClaimSubscription::Preferred;
+                        }
+                        request
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(crate::oauth::ReviewedSource { source, kept })
     }
 
     async fn seal(
@@ -384,7 +410,15 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             return Err(crate::oauth::SealRefused::Stale("changed".into()));
         }
         let mut sealed = approval.source.to_vec();
+        for grant in approval.approved.iter().filter(|g| !g.is_active()) {
+            sealed.push(b'!');
+            sealed.extend_from_slice(grant.claim_name.as_bytes());
+            sealed.push(b';');
+        }
         for grant in approval.approved.iter().filter(|g| g.is_active()) {
+            if grant.mode == sid_core::models::ConsentMode::Subscribed {
+                sealed.push(b'+');
+            }
             sealed.extend_from_slice(grant.claim_name.as_bytes());
             sealed.push(b';');
         }
@@ -418,6 +452,7 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             .lock()
             .unwrap()
             .push(sign_in.approved.map(|a| (a.revision, a.sealed.clone())));
+        self.replaces.lock().unwrap().push(sign_in.replaces);
         self.declined.lock().unwrap().push(
             sign_in
                 .disclosure
@@ -559,52 +594,56 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         }
     };
     let claims = vec![ClaimRequest::required("given_name", ClaimType::Data)];
-    let request_for = |state: &str, claims: Vec<ClaimRequest>| {
-        let (site, issuer, client) = (&i.site, &issuer, &client);
-        let state = state.to_owned();
-        async move {
-            let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-            let redirect_uri = client.redirect_uris[0].clone();
-            let jws = site
-                .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
-                    issuer: &issuer.canonical_url,
-                    client_id: &client.client_id,
-                    redirect_uri: &redirect_uri,
-                    nonce: "n-1",
-                    state: &state,
-                    code_challenge: challenge,
-                    not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
-                    claims: &claims,
-                })
-                .await
-                .unwrap();
-            let statement: serde_json::Value = serde_json::from_slice(&jws).unwrap();
-            sid_proto::sid::v1::OAuth2AuthorizeRequest {
-                client_id: client.client_id.clone(),
-                redirect_uri,
-                response_type: "code".into(),
-                // A scope asks the OIDC answer for its claims, never the proof.
-                scope: Some("openid profile".into()),
-                state: Some(state),
-                code_challenge: Some(challenge.into()),
-                code_challenge_method: Some("S256".into()),
-                nonce: Some("n-1".into()),
-                issuer_handle: issuer.handle.to_string(),
-                claims: Some(
-                    serde_json::json!({
-                        "id_token": {
-                            sid_core::models::claim_mapping::PRESENTATION_CLAIM: {
-                                "essential": true,
-                                "sid_disclosure": statement,
-                            }
-                        }
+    // A request of the site's `client` for `claims`.
+    let request_of =
+        |client: sid_core::models::OAuth2Client, state: &str, claims: Vec<ClaimRequest>| {
+            let (site, issuer) = (&i.site, &issuer);
+            let state = state.to_owned();
+            async move {
+                let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+                let redirect_uri = client.redirect_uris[0].clone();
+                let jws = site
+                    .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
+                        issuer: &issuer.canonical_url,
+                        client_id: &client.client_id,
+                        redirect_uri: &redirect_uri,
+                        nonce: "n-1",
+                        state: &state,
+                        code_challenge: challenge,
+                        not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
+                        claims: &claims,
                     })
-                    .to_string(),
-                ),
-                ..Default::default()
+                    .await
+                    .unwrap();
+                let statement: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+                sid_proto::sid::v1::OAuth2AuthorizeRequest {
+                    client_id: client.client_id.clone(),
+                    redirect_uri,
+                    response_type: "code".into(),
+                    // A scope asks the OIDC answer for its claims, never the proof.
+                    scope: Some("openid profile".into()),
+                    state: Some(state),
+                    code_challenge: Some(challenge.into()),
+                    code_challenge_method: Some("S256".into()),
+                    nonce: Some("n-1".into()),
+                    issuer_handle: issuer.handle.to_string(),
+                    claims: Some(
+                        serde_json::json!({
+                            "id_token": {
+                                sid_core::models::claim_mapping::PRESENTATION_CLAIM: {
+                                    "essential": true,
+                                    "sid_disclosure": statement,
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ..Default::default()
+                }
             }
-        }
-    };
+        };
+    let request_for =
+        |state: &str, claims: Vec<ClaimRequest>| request_of(client.clone(), state, claims);
     let request = |state: &str| request_for(state, claims.clone());
     // The holder's decision on the review page, as the consent page makes
     // it: reviewed, then submitted with the review's CSRF value.
@@ -1132,6 +1171,189 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap()
             .0,
         approved_before.unwrap().0 + 1
+    );
+
+    // Another application Y of the same organization asks, after an edit,
+    // for a middle name. The review replaces the organization's whole
+    // disclosure: Y's claim, then the family name refused and the given
+    // name shared for X, with the edited value. Y is granted only its own
+    // claim and presented only that; the replacement commits one revision
+    // on, and X's next entry presents the given name of that revision.
+    // Y is its own application of the organization.
+    let app_y = sid_core::models::Application {
+        id: sid_core::models::ApplicationId::generate(),
+        name: "Site B, Y".into(),
+        ..app.clone()
+    };
+    let mut y = client.clone();
+    y.client_id = format!("{}-y", client.client_id);
+    y.application_id = app_y.id;
+    i.storage
+        .create_application(
+            &app_y,
+            Some(&y),
+            None,
+            AuditEntry::system("test", "client y").into(),
+        )
+        .await
+        .unwrap();
+    i.storage
+        .set_resource_access(
+            &sid_core::models::ResourceAccess {
+                client_id: y.client_id.clone(),
+                resource_id: resource.id,
+                scopes: vec![],
+                created_at: now,
+            },
+            AuditEntry::system("test", "access y").into(),
+        )
+        .await
+        .unwrap();
+    let mut edited = i.storage.get_profile(profile.id).await.unwrap().unwrap();
+    edited.given_name = Some("Vasilii".into());
+    edited.middle_name = Some("Petrovich".into());
+    i.storage
+        .update_profile(&edited, AuditEntry::system("test", "edit").into())
+        .await
+        .unwrap();
+    let revision_before_y = presented
+        .approved
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap()
+        .0;
+    let held = owed(
+        oauth
+            .authorize_with(
+                &y,
+                &issuer,
+                &session,
+                request_of(
+                    y.clone(),
+                    "s-14",
+                    vec![ClaimRequest::optional("middle_name", ClaimType::Data)],
+                )
+                .await,
+                false,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    let review = oauth
+        .review_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            id,
+        )
+        .await
+        .unwrap();
+    let reviewed: Vec<&str> = review
+        .requests
+        .iter()
+        .map(|r| r.claim_name.as_str())
+        .collect();
+    assert_eq!(reviewed, ["middle_name", "family_name", "given_name"]);
+    assert_eq!(
+        review.shown[2].1.as_ref().map(|v| v.value.as_str()),
+        Some("Vasilii")
+    );
+    oauth
+        .submit_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            crate::oauth::consent::Submission {
+                operation: id,
+                revision: review.operation.revision,
+                csrf: review.csrf.to_vec(),
+                decision: crate::oauth::consent::SubmittedDecision::Approve(vec![
+                    ("middle_name".into(), ClaimSharing::Static),
+                    ("family_name".into(), ClaimSharing::None),
+                    ("given_name".into(), ClaimSharing::Static),
+                ]),
+            },
+        )
+        .await
+        .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+        .await
+        .unwrap();
+    assert_eq!(
+        presented
+            .asked
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .0,
+        [("middle_name".to_owned(), "Petrovich".to_owned())],
+        "Y is presented only what it asked for"
+    );
+    assert!(
+        presented.replaces.lock().unwrap().last().copied().unwrap(),
+        "Y's approval committed the replacement it delivers"
+    );
+    let (y_revision, y_sealed) = presented
+        .approved
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert_eq!(y_revision, revision_before_y + 1);
+    let y_sealed = String::from_utf8(y_sealed).unwrap();
+    assert!(
+        y_sealed.ends_with("!family_name;middle_name;given_name;"),
+        "{y_sealed}"
+    );
+    let y_consent = i
+        .storage
+        .get_consent_by_client(profile.id, &y.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let y_granted: Vec<&str> = y_consent
+        .grants
+        .iter()
+        .map(|g| g.claim_name.as_str())
+        .collect();
+    assert_eq!(y_granted, ["middle_name"], "no grant of X's claims to Y");
+    // X's next entry: the disclosure of Y's review, with the edited name.
+    assert!(matches!(
+        oauth
+            .authorize_with(&client, &issuer, &session, request("s-15").await, false)
+            .await
+            .unwrap(),
+        crate::oauth::authorization::Authorized::Code(_)
+    ));
+    let (x_revision, x_sealed) = presented
+        .approved
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert_eq!(x_revision, y_revision);
+    assert!(
+        !presented.replaces.lock().unwrap().last().copied().unwrap(),
+        "a later entry answers only its own request"
+    );
+    assert!(
+        String::from_utf8(x_sealed)
+            .unwrap()
+            .contains("given_name=Vasilii")
     );
     let presented_count = presented.asked.lock().unwrap().len();
 

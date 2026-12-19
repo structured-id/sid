@@ -920,6 +920,7 @@ impl OAuth {
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
                 disclosure.as_ref(),
+                operation,
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(

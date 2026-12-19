@@ -168,6 +168,11 @@ pub struct PresentedSignIn<'a> {
     /// the evidence owner at that approval: the latest committed one, read
     /// for this sign-in; none before any.
     pub approved: Option<&'a sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
+    /// This sign-in is the one whose approval committed `approved`: it may
+    /// deliver that disclosure as the whole replacement it authorized. A
+    /// later sign-in answers only its own request, never a whole
+    /// replacement, however many fields it asks.
+    pub replaces: bool,
 }
 
 /// The version of an own Profile's fields the owner of its evidence holds
@@ -179,6 +184,11 @@ pub struct PresentedSignIn<'a> {
 pub struct ReviewedSource {
     /// The owner's reference to that version, opaque here.
     pub source: Vec<u8>,
+    /// Every claim the recipient's approved disclosure decides, with its
+    /// conditions (a subscribed one preferring to stay subscribed), as the
+    /// owner opened it: a review replaces that disclosure as a whole, so it
+    /// shows them beside what the requesting client asks.
+    pub kept: Vec<sid_core::models::consent::ClaimRequest>,
 }
 
 /// An approval to seal: the holder's whole reviewed disclosure to one
@@ -249,11 +259,14 @@ pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
 
     /// The current version of `profile`'s fields a review of a disclosure to
-    /// `recipient` is read over, from the owner of its evidence.
+    /// `recipient` is read over, from the owner of its evidence, with the
+    /// claims `held`, the recipient's approved disclosure as committed (none
+    /// before any), decides.
     async fn review(
         &self,
         profile: ProfileId,
         recipient: OrgId,
+        held: Option<&sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
     ) -> Result<ReviewedSource, PresentationRefused>;
 
     /// Seal `approval` for its recipient: the material of exactly the
@@ -405,6 +418,7 @@ impl OAuth {
         nonce: Option<&str>,
         redirect_uri: &str,
         disclosure: Option<&SiteDisclosure>,
+        operation: Option<sid_core::models::AuthorizationOperationId>,
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
         if issuer.recipient_org == self.installation_org {
@@ -445,6 +459,10 @@ impl OAuth {
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,
+                // Only the operation whose approval committed the disclosure
+                // delivers it as the whole replacement it authorized.
+                replaces: operation.is_some()
+                    && approved.as_ref().map(|a| a.decided_by) == operation,
                 approved: approved.as_ref(),
             })
             .await

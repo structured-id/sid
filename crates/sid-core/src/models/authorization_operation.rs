@@ -239,6 +239,35 @@ impl AuthorizationOperation {
             .collect()
     }
 
+    /// What a review that showed `shown` shows from `values` now, claim by
+    /// claim: one of this operation's requests as [`Self::shown`] reads it,
+    /// and any other reviewed claim (a field of the recipient's approved
+    /// disclosure a review of its replacement includes) as its value. A
+    /// commit compares it with `shown`: equal only while every value the
+    /// holder saw still holds.
+    pub fn reshown(
+        &self,
+        shown: &[(String, Option<DisclosedValue>)],
+        values: &[(&'static str, DisclosedValue)],
+    ) -> Vec<(String, Option<DisclosedValue>)> {
+        shown
+            .iter()
+            .map(|(name, _)| {
+                let value = match self.claim_requests.iter().find(|r| r.claim_name == *name) {
+                    Some(request) => super::consent::disclosed_for(request, values),
+                    None => super::consent::disclosed_for(
+                        &super::consent::ClaimRequest::optional(
+                            name.clone(),
+                            super::consent::ClaimType::Data,
+                        ),
+                        values,
+                    ),
+                };
+                (name.clone(), value)
+            })
+            .collect()
+    }
+
     /// Whether the issuer may complete this operation at `now`: decided,
     /// not completed, not expired.
     pub fn completable_at(&self, now: Timestamp) -> bool {

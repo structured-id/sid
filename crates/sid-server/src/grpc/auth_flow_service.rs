@@ -72,8 +72,7 @@ fn details(review: ConsentReview) -> ConsentDetails {
         resource: review.resource,
         scopes: review.operation.scopes.clone(),
         claims: review
-            .operation
-            .claim_requests
+            .requests
             .iter()
             .zip(&review.shown)
             .map(|(request, (_, shown))| ConsentClaim {
