@@ -419,6 +419,70 @@ async fn evidence_is_accepted_only_from_the_source_for_the_certified_field() {
     ));
 }
 
+/// The classical verdict, recording each certificate a proof was checked
+/// against.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl Verdict for Recording {
+    type Path<'a> = Classical;
+
+    fn path(&self) -> Classical {
+        Classical
+    }
+
+    fn status(&self, crl: &[u8], issuer: &[u8]) -> Result<IssuedStatus, StatusError> {
+        ClassicalVerdict.status(crl, issuer)
+    }
+
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
+        self.0.lock().unwrap().push(certificate.to_vec());
+        ClassicalVerdict.proof(envelope, certificate)
+    }
+}
+
+// The source's signature is checked by the composition's verdict, as the
+// holder's is: a composition requiring its own algorithms for the holder
+// requires them for the source too. Bug prevented: a private composition
+// whose policy requires an ML-DSA-65 proof accepting a source statement on
+// ES256 alone.
+#[tokio::test]
+async fn the_sources_signature_is_checked_by_the_compositions_verdict() {
+    let store = Arc::new(SqliteBackend::new_in_memory().await.unwrap());
+    let recipient = Recipient::new(store, Recording::default())
+        .with_isolated_field_purpose(ISOLATED_FIELD_PURPOSE);
+    hold_platform(&recipient, 1, &[]).await;
+    let (tree, leaf) = snapshot();
+    let issued = passport(false, tree.root());
+    let jws = issued.presentation_attesting(
+        CHALLENGE,
+        DOMAIN,
+        (
+            json!({}),
+            json!({ "email": attested(&statement(FieldSource::Platform, leaf), Some((&tree, 1))) }),
+        ),
+        decision(),
+    );
+    recipient
+        .accept_presentation(
+            &jws,
+            &Expected {
+                recipient: recipient_org(),
+                challenge: CHALLENGE,
+                domain: DOMAIN,
+                claims: &asking(ClaimRequest::optional("email", ClaimType::Attestation)),
+            },
+            &RELAXED,
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
+    let (signer, _) = field_signer_under(FieldSource::Platform, ISOLATED_FIELD_PURPOSE);
+    let checked = recipient.verdict.0.lock().unwrap().clone();
+    assert_eq!(checked.len(), 2, "the holder's proof and the source's");
+    assert!(checked.contains(&signer));
+}
+
 // Without an assigned purpose, as in every deployed allocation today, no
 // signer is accepted: the evidence is refused, not ignored. Bug prevented:
 // a field attestation accepted under a purpose number nobody assigned.

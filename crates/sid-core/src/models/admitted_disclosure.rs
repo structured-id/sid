@@ -70,10 +70,10 @@ impl std::fmt::Debug for AdmittedValue {
 }
 
 impl AdmittedValue {
-    /// What two proofs of the same field in one revision establish
-    /// together: one field at one root has one commitment, so a value and a
-    /// confirmation of it join, and of two verifications of it the later
-    /// one stands. None when they differ in schema or value.
+    /// What two parts of the same field in one revision establish together:
+    /// one field at one root has one commitment and the source reuses one
+    /// confirmation event for it, so a value and a confirmation of it join.
+    /// None when they differ in schema, value or confirmation event.
     fn joined(&self, other: &Self) -> Option<Self> {
         if self.schema_version != other.schema_version {
             return None;
@@ -84,8 +84,8 @@ impl AdmittedValue {
             (None, None) => None,
         };
         let verification = match (&self.verification, &other.verification) {
-            (Some(a), Some(b)) => Some(if b.verified_at > a.verified_at { b } else { a }.clone()),
-            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (None, Some(a)) => Some(a.clone()),
             (None, None) => None,
         };
         Some(Self {
@@ -95,6 +95,24 @@ impl AdmittedValue {
             verification,
         })
     }
+
+    /// Whether this field already holds everything `part` proves of it: the
+    /// same schema, and its value and confirmation where `part` has them.
+    fn covers(&self, part: &Self) -> bool {
+        self.schema_version == part.schema_version
+            && (part.value.is_none() || self.value == part.value)
+            && (part.verification.is_none() || self.verification == part.verification)
+    }
+}
+
+/// Every field of `inner` is one of `outer`'s, which holds everything it
+/// proves.
+fn covered(inner: &[AdmittedValue], outer: &[AdmittedValue]) -> bool {
+    inner.iter().all(|field| {
+        outer
+            .iter()
+            .any(|held| held.name == field.name && held.covers(field))
+    })
 }
 
 /// The snapshot a recipient keeps for one admitted outside identity, under
@@ -268,14 +286,15 @@ impl AdmittedDisclosure {
     ///
     /// - An older revision's answer changes nothing: it never rolls back a
     ///   newer decision.
-    /// - The same revision must be at the same root, and each field both
-    ///   state must join: the same schema and, where both carry one, the
-    ///   same value. A value and its confirmation join, and the later of
-    ///   two verifications of a field stands. A kept whole set gains no
-    ///   field within its revision and another whole set of it names the
-    ///   same fields; a whole set completing kept parts (a lost whole
-    ///   answer) names every field they proved; a part adds what it proves
-    ///   and erases nothing.
+    /// - The same revision must be at the same root. A kept whole set is the
+    ///   revision's whole decision, each field with its evidence: a part
+    ///   within it, or the same whole set again, changes nothing, and
+    ///   anything else (a field, a value or another confirmation event it
+    ///   does not hold) contradicts it. A whole set completing kept parts (a
+    ///   lost whole answer) must hold everything they proved and is then
+    ///   kept as stated. Parts of the revision join field by field: the same
+    ///   schema, value and confirmation event where both state one, a value
+    ///   and its confirmation together; a part erases nothing.
     /// - A newer revision replaces what is kept: wholly when it transfers
     ///   the whole snapshot, else with only what it proves, never taking a
     ///   value from the older revision and stating nothing about the rest.
@@ -308,19 +327,23 @@ impl AdmittedDisclosure {
         if presented.root != kept.root {
             return Err(MergeError::Contradicts);
         }
-        let names = |values: &[AdmittedValue]| -> Vec<String> {
-            values.iter().map(|v| v.name.clone()).collect()
-        };
-        let (kept_names, presented_names) = (names(&kept.values), names(&presented.values));
-        let within = |inner: &[String], outer: &[String]| inner.iter().all(|n| outer.contains(n));
-        // A whole set is the revision's whole decision: a part cannot add to
-        // it and another whole set names the same fields; a whole set over
-        // kept parts holds every field they proved.
-        if (kept.complete && !within(&presented_names, &kept_names))
-            || (kept.complete && presented.complete && presented_names != kept_names)
-            || (presented.complete && !within(&kept_names, &presented_names))
-        {
-            return Err(MergeError::Contradicts);
+        // A whole set is the revision's whole decision, each field with its
+        // evidence: a part cannot add a field, a value or another event to
+        // it, and another whole set is the same one; a whole set over kept
+        // parts holds everything they proved, and is then kept as stated.
+        if kept.complete {
+            let same = !presented.complete || covered(&kept.values, &presented.values);
+            return if covered(&presented.values, &kept.values) && same {
+                Ok(Merged::Kept)
+            } else {
+                Err(MergeError::Contradicts)
+            };
+        }
+        if presented.complete {
+            if !covered(&kept.values, &presented.values) {
+                return Err(MergeError::Contradicts);
+            }
+            return Ok(Merged::Replaced(fresh(presented)));
         }
         let mut values = kept.values.clone();
         for field in &presented.values {
@@ -330,21 +353,13 @@ impl AdmittedDisclosure {
             }
         }
         values.sort_by(|a, b| a.name.cmp(&b.name));
-        let complete = kept.complete || presented.complete;
-        if values == kept.values && complete == kept.complete {
+        if values == kept.values {
             return Ok(Merged::Kept);
         }
         // Parts joined are one snapshot, within its bound.
         check_values(&values)?;
         Ok(Merged::Replaced(Self {
             values,
-            complete,
-            // A whole set completing parts states the passport it came with.
-            assurance: if presented.complete && !kept.complete {
-                presented.assurance
-            } else {
-                kept.assurance
-            },
             ..kept.clone()
         }))
     }

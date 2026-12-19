@@ -147,24 +147,26 @@ pub struct VerifiedAttestation {
     pub alone: bool,
 }
 
-/// Verify each of `statement`'s attestations at `at`, with `signers` the
-/// signer accepted for each, in the same order: the source is the passport's
-/// own (the platform for a Personal one, its source organization for a
-/// Corporate one), the field is one its schema defines, the method,
-/// assurance and time hold, the signer's ES256 signature verifies, and the
-/// signed commitment is the certified field's: at the passport's root on the
-/// entry's own path for a confirmation alone, or the disclosed field's
-/// commitment, on that field's one path, for a verified value.
+/// How a signed statement's proof is checked: the composition's verdict for
+/// the envelope and the signer certificate (DER).
+pub type ProofCheck<'a> = &'a dyn Fn(&Envelope, &[u8]) -> Result<(), PresentationError>;
+
+/// Verify each of `statement`'s attestations at `at`, each signer already
+/// accepted on its own path: the source is the passport's own (the platform
+/// for a Personal one, its source organization for a Corporate one), the
+/// field is one its schema defines, the method, assurance and time hold, the
+/// signer's proof verifies under `proof`, the same check the holder's
+/// presentation passes, and the signed commitment is the certified field's:
+/// at the passport's root on the entry's own path for a confirmation alone,
+/// or the disclosed field's commitment, on that field's one path, for a
+/// verified value.
 pub fn verify_attestations(
     statement: &Statement,
     passport: &Passport,
-    signers: &[&[u8]],
+    proof: ProofCheck<'_>,
     at: SystemTime,
 ) -> Result<Vec<VerifiedAttestation>, PresentationError> {
     use crate::field_attestation::FieldSource;
-    if signers.len() != statement.attestations.len() {
-        return Err(PresentationError::Statement("evidence without its signer"));
-    }
     let own_source = match passport.source_org {
         None => FieldSource::Platform,
         Some(organization) => FieldSource::Organization(organization),
@@ -172,8 +174,7 @@ pub fn verify_attestations(
     statement
         .attestations
         .iter()
-        .zip(signers)
-        .map(|(presented, signer)| {
+        .map(|presented| {
             let refused =
                 |why: &str| PresentationError::Attestation(presented.name.clone(), why.into());
             let attestation = &presented.attestation;
@@ -186,16 +187,8 @@ pub fn verify_attestations(
             attestation
                 .holds_at(at)
                 .map_err(|e| refused(&e.to_string()))?;
-            let proof = presented
-                .envelope
-                .required("ES256")
-                .map_err(|e| refused(&e.to_string()))?;
-            verify_es256(
-                signer,
-                &presented.envelope.signing_input(proof),
-                &proof.signature,
-            )
-            .map_err(|_| refused("its signature does not verify"))?;
+            proof(&presented.envelope, &presented.signer)
+                .map_err(|_| refused("its signature does not verify"))?;
             match &presented.inclusion {
                 Some((index, siblings)) => {
                     if !sid_crypto::profile_tree::included(
@@ -767,7 +760,7 @@ impl Statement {
         &self,
         passport: &Passport,
         expected: &Expected<'_>,
-        (signers, at): (&[&[u8]], SystemTime),
+        (proof, at): (ProofCheck<'_>, SystemTime),
     ) -> Result<Admitted, PresentationError> {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
@@ -791,7 +784,7 @@ impl Statement {
             return Err(PresentationError::Context("verifier"));
         }
         let disclosed = verify_disclosed(&self.disclosed_fields, &passport.merkle_root)?;
-        let attested = verify_attestations(self, passport, signers, at)?;
+        let attested = verify_attestations(self, passport, proof, at)?;
         answers_request(
             expected.claims,
             (&disclosed, &attested),
@@ -991,16 +984,22 @@ impl Presented {
     /// is accepted: the holder's proof the `verdict` requires, with that
     /// passport's key, then that the statement is the passport's own for
     /// exactly that request, returning the disclosed fields proven at its
-    /// certified root.
+    /// certified root and the source evidence, each source's proof checked
+    /// under the same verdict. Every evidence signer is the caller's to
+    /// accept on its own path first.
     pub fn complete(
         &self,
         verdict: &impl Verdict,
         passport: &Passport,
         expected: &Expected<'_>,
-        (signers, at): (&[&[u8]], SystemTime),
+        at: SystemTime,
     ) -> Result<Admitted, PresentationError> {
-        verdict.holder(&self.envelope, &self.statement.certificate)?;
-        self.statement.admit(passport, expected, (signers, at))
+        verdict.proof(&self.envelope, &self.statement.certificate)?;
+        self.statement.admit(
+            passport,
+            expected,
+            (&|envelope, signer| verdict.proof(envelope, signer), at),
+        )
     }
 }
 
@@ -1045,13 +1044,7 @@ pub fn verify_presentation(
         )
         .map_err(|e| PresentationError::Attestation(attestation.name.clone(), e.to_string()))?;
     }
-    let signers: Vec<&[u8]> = presented
-        .statement
-        .attestations
-        .iter()
-        .map(|a| a.signer.as_slice())
-        .collect();
-    let admitted = presented.complete(verdict, &accepted.passport, expected, (&signers, at))?;
+    let admitted = presented.complete(verdict, &accepted.passport, expected, at)?;
     Ok(VerifiedPresentation {
         accepted,
         created: presented.statement.created,

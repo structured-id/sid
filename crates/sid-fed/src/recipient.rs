@@ -123,9 +123,9 @@ pub struct AcceptedPresentation {
 }
 
 /// How a composition checks the signatures of what is presented: of a
-/// certificate path, of a published revocation list, and of the holder over
-/// a presentation. The admission rules around them are the same for every
-/// verdict.
+/// certificate path, of a published revocation list, and of a signed
+/// statement (the holder's presentation, a source's field statement). The
+/// admission rules around them are the same for every verdict.
 pub trait Verdict: Send + Sync {
     /// The policy a path's signatures are verified under.
     type Path<'a>: PathPolicy
@@ -137,13 +137,14 @@ pub trait Verdict: Send + Sync {
     /// The DER list `crl` accepted under the DER certificate `issuer`.
     fn status(&self, crl: &[u8], issuer: &[u8]) -> Result<IssuedStatus, StatusError>;
 
-    /// The holder's proof in `envelope` verifies with the key of the passport
-    /// `certificate` (DER).
-    fn holder(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError>;
+    /// The proof this verdict requires in `envelope` verifies with the key of
+    /// `certificate` (DER): the holder's over a presentation, a source
+    /// signer's over its field statement.
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError>;
 }
 
 /// The classical verdict: ECDSA P-256 signatures on the path and on a
-/// revocation list, and the holder's `ES256` proof.
+/// revocation list, and an `ES256` proof of a signed statement.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClassicalVerdict;
 
@@ -158,7 +159,7 @@ impl Verdict for ClassicalVerdict {
         verify_status(crl, issuer)
     }
 
-    fn holder(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
         let proof = envelope.required(ES256)?;
         verify_es256(
             certificate,
@@ -1202,14 +1203,8 @@ impl<V: Verdict> Recipient<V> {
                 ))
             })?;
         }
-        let signers: Vec<&[u8]> = presented
-            .statement
-            .attestations
-            .iter()
-            .map(|a| a.signer.as_slice())
-            .collect();
         let admitted = presented
-            .complete(&self.verdict, &accepted.passport, expected, (&signers, at))
+            .complete(&self.verdict, &accepted.passport, expected, at)
             .map_err(RecipientError::Presentation)?;
         Ok(AcceptedPresentation {
             accepted,

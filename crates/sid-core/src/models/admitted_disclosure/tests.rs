@@ -29,13 +29,14 @@ fn confirmed(verified_at: i64) -> AdmittedValue {
     }
 }
 
-// Proofs of one field within one revision join: a confirmation alone and
-// the value it confirms, shown by different entries, make one verified
-// value whatever their order; of two confirmations the later stands; a
-// value without its verification takes nothing from it away. A field
-// without a value is kept only with its verification. Bug prevented: a
-// verified address downgraded to a bare one by an entry asking for the
-// value alone, or two entries of one revision refused as contradicting.
+// Parts of one revision join: a confirmation alone and the value it
+// confirms, shown by different entries, make one verified value whatever
+// their order, and a value without its verification takes nothing from it
+// away. One revision has one confirmation event per field: another event
+// contradicts it. A field without a value is kept only with its
+// verification. Bug prevented: a verified address downgraded to a bare one
+// by an entry asking for the value alone, two compatible entries of one
+// revision refused, or a later event silently replacing the approved one.
 #[test]
 fn a_fields_proofs_in_one_revision_join() {
     let local_reference = ProfileId::generate();
@@ -48,8 +49,8 @@ fn a_fields_proofs_in_one_revision_join() {
         (confirmed(100), address.clone()),
         (address.clone(), confirmed(100)),
         (verified.clone(), address.clone()),
-        (confirmed(50), verified.clone()),
-        (verified.clone(), confirmed(50)),
+        (confirmed(100), verified.clone()),
+        (verified.clone(), confirmed(100)),
     ] {
         let part = kept(
             AdmittedDisclosure::merge(local_reference, None, presented(1, false, 7, vec![first]))
@@ -67,7 +68,8 @@ fn a_fields_proofs_in_one_revision_join() {
         };
         assert_eq!(joined.values, std::slice::from_ref(&verified));
     }
-    // Another address for the confirmed field contradicts it.
+    // Another address, or another confirmation event, for the confirmed
+    // field contradicts it.
     let part = kept(
         AdmittedDisclosure::merge(
             local_reference,
@@ -76,14 +78,16 @@ fn a_fields_proofs_in_one_revision_join() {
         )
         .unwrap(),
     );
-    assert_eq!(
-        AdmittedDisclosure::merge(
-            local_reference,
-            Some(&part),
-            presented(1, false, 7, vec![value("email", "mallory@sid.example.com")])
-        ),
-        Err(MergeError::Contradicts)
-    );
+    for contradiction in [value("email", "mallory@sid.example.com"), confirmed(200)] {
+        assert_eq!(
+            AdmittedDisclosure::merge(
+                local_reference,
+                Some(&part),
+                presented(1, false, 7, vec![contradiction])
+            ),
+            Err(MergeError::Contradicts)
+        );
+    }
     // A field with neither value nor verification, or one ending before it
     // was confirmed, is no snapshot.
     for unbounded in [
@@ -341,6 +345,81 @@ fn a_whole_snapshot_is_not_changed_within_its_revision() {
         ),
         Err(MergeError::Bounds(_))
     ));
+}
+
+// A whole snapshot fixes what each field's evidence is for its revision: a
+// part bringing an address the whole snapshot confirmed without it, or
+// another confirmation event, contradicts it; a whole snapshot confirming
+// the email alone contradicts a part of its revision that disclosed the
+// address; a part within the whole snapshot changes nothing, and the lost
+// whole answer covering its parts completes them. Bug prevented: a whole
+// confirmation-only snapshot gaining an address from a late part, its event
+// replaced by a later one, or a whole set dropping an address a part
+// proved while claiming to be the revision's whole decision.
+#[test]
+fn a_whole_snapshot_fixes_each_fields_evidence() {
+    let local_reference = ProfileId::generate();
+    let address = value("email", "alice@sid.example.com");
+    let verified = AdmittedValue {
+        verification: Some(verification(100, None)),
+        ..address.clone()
+    };
+    let whole_confirmation = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, true, 7, vec![confirmed(100)]),
+        )
+        .unwrap(),
+    );
+    for contradiction in [verified.clone(), address.clone(), confirmed(200)] {
+        assert_eq!(
+            AdmittedDisclosure::merge(
+                local_reference,
+                Some(&whole_confirmation),
+                presented(1, false, 7, vec![contradiction])
+            ),
+            Err(MergeError::Contradicts)
+        );
+    }
+    assert_eq!(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&whole_confirmation),
+            presented(1, false, 7, vec![confirmed(100)])
+        ),
+        Ok(Merged::Kept)
+    );
+
+    // A part disclosing the address, then a whole set confirming the email
+    // alone: the whole set does not hold what the part proved.
+    let part = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(2, false, 8, vec![address.clone()]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&part),
+            presented(2, true, 8, vec![confirmed(100)])
+        ),
+        Err(MergeError::Contradicts)
+    );
+    // The lost whole answer holding the part completes it as stated.
+    let completed = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&part),
+            presented(2, true, 8, vec![verified.clone()]),
+        )
+        .unwrap(),
+    );
+    assert!(completed.complete);
+    assert_eq!(completed.values, [verified]);
 }
 
 // The values are kept as one byte string and read back exactly; a string
