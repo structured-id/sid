@@ -476,7 +476,14 @@ fn standing<'a>(
     if !grant.is_active() {
         return GrantStanding::Refused;
     }
-    if grant.disclosed.is_some() && request.admits(grant.mode.sharing()) {
+    // A value approved unverified does not stand for a request that requires
+    // its verification: the holder decides again, over a verified value when
+    // one is held now. What the client already received is not withdrawn: it
+    // carries its verification flag for the client's own policy.
+    let satisfies = |d: &sid_core::models::DisclosedValue| {
+        !request.requires_verification || d.verified == Some(true)
+    };
+    if grant.disclosed.as_ref().is_some_and(satisfies) && request.admits(grant.mode.sharing()) {
         GrantStanding::Approved(grant)
     } else {
         GrantStanding::Undecided

@@ -55,6 +55,53 @@ fn a_standing_refusal_of_a_verification_is_declined() {
     assert!(OAuth::site_disclosure(Some(&consent), "site", &[required]).is_err());
 }
 
+/// A grant of a value approved unverified does not stand for a request that
+/// now requires its verification, optional or required: the holder is asked
+/// again, and a verified value now held can be shared; a grant of a verified
+/// value stands. Bug prevented: a client that tightened its registration to
+/// require a verified email keeping the unverified one approved before,
+/// with no review even once the holder's address is verified.
+#[test]
+fn an_unverified_grant_does_not_stand_for_a_verified_request() {
+    use sid_core::models::ProfileId;
+    use sid_core::models::consent::{
+        ClaimGrant, ClaimType, ConsentMode, ConsentRecord, DisclosedValue,
+    };
+    let mut consent = ConsentRecord::new(ProfileId::generate(), "client");
+    consent.status = sid_core::models::consent::ConsentStatus::Active;
+    let mut grant = ClaimGrant::new(consent.id, "email", ClaimType::Data, ConsentMode::Static);
+    grant.disclosed = Some(DisclosedValue {
+        value: "alice@sid.example.com".into(),
+        verified: Some(false),
+    });
+    consent.grants.push(grant);
+    let verified_request = |optional| {
+        if optional {
+            ClaimRequest::optional("email", ClaimType::Data).verified()
+        } else {
+            ClaimRequest::required("email", ClaimType::Data).verified()
+        }
+    };
+    for optional in [true, false] {
+        assert!(matches!(
+            standing(Some(&consent), &verified_request(optional)),
+            GrantStanding::Undecided
+        ));
+    }
+    assert!(matches!(
+        standing(
+            Some(&consent),
+            &ClaimRequest::optional("email", ClaimType::Data)
+        ),
+        GrantStanding::Approved(_)
+    ));
+    consent.grants[0].disclosed.as_mut().unwrap().verified = Some(true);
+    assert!(matches!(
+        standing(Some(&consent), &verified_request(true)),
+        GrantStanding::Approved(_)
+    ));
+}
+
 /// Canonical SID ACR URNs and plain names each name their level.
 #[test]
 fn requested_acr_reads_urns_and_names() {
