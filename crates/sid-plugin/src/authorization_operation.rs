@@ -113,6 +113,23 @@ pub trait AuthorizationOperationStore: Send + Sync {
         ctx: MutationContext,
     ) -> Result<sid_core::models::binding_disclosure::DisclosureCommit>;
 
+    /// Keep `evidence.sealed`, the same approved snapshot with the source
+    /// evidence signed for it since, as the approved disclosure of `profile`
+    /// for `recipient`, with `ctx` in the same commit: only while that
+    /// disclosure is still the evidence's revision and decision and still
+    /// holds exactly its `expected` bytes. Its revision, decision and time
+    /// stay as they were: the evidence of an approval is no new approval.
+    /// `false`, writing nothing, once the disclosure was replaced or another
+    /// keeper changed it: a late signing never changes a replacing snapshot,
+    /// and of concurrent keepers one writes.
+    async fn keep_binding_disclosure_evidence(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+        evidence: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
     /// The approved disclosure the relationship of `profile` with
     /// `recipient` holds now; none before the holder approved one.
     async fn approved_binding_disclosure(

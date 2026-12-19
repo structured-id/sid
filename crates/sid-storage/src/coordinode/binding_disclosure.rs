@@ -165,6 +165,48 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn keep_binding_disclosure_evidence(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+        evidence: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<bool> {
+        let node = node_key(profile, recipient)?;
+        let (revision, decided_by) = (evidence.revision, evidence.decided_by);
+        let (expected, sealed) = (evidence.expected.to_vec(), evidence.sealed.to_vec());
+        let chain = format!("profile:{profile}:binding_disclosure");
+        self.transaction(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN id(d) AS node, {FIELDS}"
+                ),
+                Params::default().with("key", node.clone()),
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(super::Decision::Abandon(false));
+            };
+            let standing = u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?
+                == revision
+                && BindingDisclosureDecisionId(super::get_uuid(row, "decided_by")?) == decided_by
+                && get_bytes(row, "sealed")? == expected;
+            // The node held for the write: a concurrent keeper or
+            // replacement conflicts and runs again on what this one left.
+            if !standing || !hold_first(tx, &rows)? {
+                return Ok(super::Decision::Abandon(false));
+            }
+            tx.run(
+                "MATCH (d:SidBindingDisclosure) WHERE d.key = $key SET d.sealed = $sealed",
+                Params::default()
+                    .with("key", node.clone())
+                    .with("sealed", Value::Binary(sealed.clone())),
+            )?;
+            super::finalize(tx, &chain, ctx.clone())?;
+            Ok(super::Decision::Commit(true))
+        })
+        .await
+    }
+
     pub(super) async fn binding_disclosures_of(
         &self,
         profile: ProfileId,

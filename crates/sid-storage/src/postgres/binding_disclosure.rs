@@ -188,6 +188,52 @@ impl PostgresBackend {
         Ok(outcome)
     }
 
+    pub(super) async fn keep_binding_disclosure_evidence_impl(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+        evidence: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(storage("begin keeping disclosure evidence"))?;
+        let kept = sqlx::query(
+            "UPDATE binding_disclosures SET sealed = $6
+             WHERE profile_id = $1 AND recipient = $2 AND revision = $3 AND decided_by = $4
+               AND sealed = $5",
+        )
+        .bind(profile)
+        .bind(recipient.as_str())
+        .bind(
+            i64::try_from(evidence.revision)
+                .map_err(|_| SidError::Validation("a disclosure revision".into()))?,
+        )
+        .bind(evidence.decided_by.0)
+        .bind(evidence.expected)
+        .bind(evidence.sealed)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage("keep disclosure evidence"))?
+        .rows_affected()
+            == 1;
+        if !kept {
+            return Ok(false);
+        }
+        Self::audit_in_tx(
+            &mut tx,
+            &format!("profile:{profile}:binding_disclosure"),
+            ctx,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(storage("commit disclosure evidence"))?;
+        Ok(true)
+    }
+
     pub(super) async fn binding_disclosures_of_impl(
         &self,
         profile: ProfileId,

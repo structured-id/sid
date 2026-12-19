@@ -2109,6 +2109,17 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         unimplemented!("no coordinated disclosure is committed through the mock")
     }
 
+    async fn keep_binding_disclosure_evidence(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+        _: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        // Never written here: see decide_authorization_operation.
+        Ok(false)
+    }
+
     async fn binding_disclosures_of(
         &self,
         _: ProfileId,

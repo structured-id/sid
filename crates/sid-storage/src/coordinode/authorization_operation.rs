@@ -392,6 +392,17 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         .await
     }
 
+    async fn keep_binding_disclosure_evidence(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+        evidence: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<bool> {
+        CoordinodeBackend::keep_binding_disclosure_evidence(self, profile, recipient, evidence, ctx)
+            .await
+    }
+
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,
