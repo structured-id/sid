@@ -279,7 +279,7 @@ impl AuthorizationOperation {
     /// reviewed claim with the value it discloses, in the review's order.
     pub fn shown(
         &self,
-        values: &[(&'static str, DisclosedValue)],
+        values: &super::consent::ClaimValues,
     ) -> Vec<(String, Option<DisclosedValue>)> {
         self.claim_requests
             .iter()
@@ -301,7 +301,7 @@ impl AuthorizationOperation {
     pub fn reshown(
         &self,
         shown: &[(String, Option<DisclosedValue>)],
-        values: &[(&'static str, DisclosedValue)],
+        values: &super::consent::ClaimValues,
     ) -> Vec<(String, Option<DisclosedValue>)> {
         super::consent::reshown(&self.claim_requests, shown, values)
     }

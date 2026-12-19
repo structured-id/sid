@@ -136,6 +136,8 @@ impl std::fmt::Debug for PresentedAttestation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAttestation {
     pub name: String,
+    /// The Profile schema the confirmed field belongs to.
+    pub schema_version: String,
     pub source: crate::field_attestation::FieldSource,
     pub method: String,
     pub assurance_level: String,
@@ -218,6 +220,7 @@ pub fn verify_attestations(
             }
             Ok(VerifiedAttestation {
                 name: presented.name.clone(),
+                schema_version: attestation.schema_version.clone(),
                 source: attestation.source,
                 method: attestation.method.clone(),
                 assurance_level: attestation.assurance_level.clone(),

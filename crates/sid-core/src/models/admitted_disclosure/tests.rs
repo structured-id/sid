@@ -5,8 +5,110 @@ fn value(name: &str, value: &str) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: name.into(),
-        value: value.into(),
+        value: Some(value.into()),
+        verification: None,
     }
+}
+
+fn verification(verified_at: i64, valid_until: Option<i64>) -> AdmittedVerification {
+    AdmittedVerification {
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at,
+        valid_until,
+    }
+}
+
+/// The email confirmed alone, without its address.
+fn confirmed(verified_at: i64) -> AdmittedValue {
+    AdmittedValue {
+        schema_version: "v1".into(),
+        name: "email".into(),
+        value: None,
+        verification: Some(verification(verified_at, None)),
+    }
+}
+
+// Proofs of one field within one revision join: a confirmation alone and
+// the value it confirms, shown by different entries, make one verified
+// value whatever their order; of two confirmations the later stands; a
+// value without its verification takes nothing from it away. A field
+// without a value is kept only with its verification. Bug prevented: a
+// verified address downgraded to a bare one by an entry asking for the
+// value alone, or two entries of one revision refused as contradicting.
+#[test]
+fn a_fields_proofs_in_one_revision_join() {
+    let local_reference = ProfileId::generate();
+    let address = value("email", "alice@sid.example.com");
+    let verified = AdmittedValue {
+        verification: Some(verification(100, None)),
+        ..address.clone()
+    };
+    for (first, then) in [
+        (confirmed(100), address.clone()),
+        (address.clone(), confirmed(100)),
+        (verified.clone(), address.clone()),
+        (confirmed(50), verified.clone()),
+        (verified.clone(), confirmed(50)),
+    ] {
+        let part = kept(
+            AdmittedDisclosure::merge(local_reference, None, presented(1, false, 7, vec![first]))
+                .unwrap(),
+        );
+        let joined = match AdmittedDisclosure::merge(
+            local_reference,
+            Some(&part),
+            presented(1, false, 7, vec![then]),
+        )
+        .unwrap()
+        {
+            Merged::Replaced(joined) => joined,
+            Merged::Kept => part,
+        };
+        assert_eq!(joined.values, std::slice::from_ref(&verified));
+    }
+    // Another address for the confirmed field contradicts it.
+    let part = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, false, 7, vec![verified.clone()]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&part),
+            presented(1, false, 7, vec![value("email", "mallory@sid.example.com")])
+        ),
+        Err(MergeError::Contradicts)
+    );
+    // A field with neither value nor verification, or one ending before it
+    // was confirmed, is no snapshot.
+    for unbounded in [
+        AdmittedValue {
+            value: None,
+            ..address.clone()
+        },
+        AdmittedValue {
+            verification: Some(verification(100, Some(100))),
+            ..address
+        },
+    ] {
+        assert!(matches!(
+            AdmittedDisclosure::merge(
+                local_reference,
+                None,
+                presented(1, true, 7, vec![unbounded])
+            ),
+            Err(MergeError::Bounds(_))
+        ));
+    }
+    // A confirmation holds from its time until its end.
+    let ending = verification(100, Some(200));
+    assert!(!ending.holds_at(99) && ending.holds_at(100) && !ending.holds_at(200));
+    assert!(verification(100, None).holds_at(i64::MAX));
 }
 
 fn presented(revision: u64, complete: bool, root: u8, values: Vec<AdmittedValue>) -> Presented {
@@ -252,7 +354,14 @@ fn the_values_bytes_read_back_exactly() {
         complete: true,
         root: [7; 32],
         assurance: 0,
-        values: vec![value("given_name", "Dmitry"), value("phone_number", "")],
+        values: vec![
+            confirmed(100),
+            value("given_name", "Dmitry"),
+            AdmittedValue {
+                verification: Some(verification(-5, Some(1_771_063_200))),
+                ..value("phone_number", "")
+            },
+        ],
     };
     let bytes = snapshot.values_bytes();
     assert_eq!(

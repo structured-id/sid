@@ -40,7 +40,9 @@ struct Installed {
 
 async fn installed(owner: ConnectionOwner, source: Option<OrgId>) -> Installed {
     let storage = storage().await;
-    let recipient = Recipient::new(storage.clone(), ClassicalVerdict);
+    // Field signers are accepted under the isolated test purpose only.
+    let recipient = Recipient::new(storage.clone(), ClassicalVerdict)
+        .with_isolated_field_purpose(sid_fed::test_support::ISOLATED_FIELD_PURPOSE);
     hold_platform(&recipient, 1, &[]).await;
     let handle = IssuerHandle::generate();
     let issuer = OidcIssuer {
@@ -466,6 +468,117 @@ impl Installed {
     }
 }
 
+// The source's confirmation of an email is kept with what it confirms: an
+// entry asking for the confirmation alone keeps the email confirmed with no
+// address, which answers an application's request for the verification and
+// none for the value; a later entry of the same revision asking for the
+// verified address joins it, which then answers a value request requiring
+// its verification. Bug prevented: a verified address kept as a bare one,
+// or a confirmation alone read as an empty address.
+#[tokio::test]
+async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType, claim_values, disclosed_for};
+    use sid_fed::field_attestation::{FieldAttestation, FieldSource};
+    use sid_fed::test_support::{attested, disclosed, personal_at};
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let subject = Uuid::now_v7();
+    let address = "alice@sid.example.com";
+    let salt = [0xc2; 32];
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[1] = sid_crypto::profile_tree::field_leaf("v1", "email", &salt, address.as_bytes());
+    for (index, leaf) in leaves.iter_mut().enumerate() {
+        if index != 1 {
+            *leaf = [u8::try_from(index).unwrap() * 0x11; 32];
+        }
+    }
+    let tree = sid_fed::test_support::Tree::new(&leaves);
+    let statement = FieldAttestation {
+        source: FieldSource::Platform,
+        name: "email".into(),
+        schema_version: "v1".into(),
+        commitment: leaves[1],
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: Timestamp::now().as_second() - 3600,
+        valid_until: None,
+    };
+    let entry = |maps: (serde_json::Value, serde_json::Value),
+                 decision: serde_json::Value,
+                 claims: Vec<ClaimRequest>| {
+        let jws = personal_at(subject, i.organization(), tree.root()).presentation_attesting(
+            CHALLENGE,
+            &i.connection.callback,
+            maps,
+            decision,
+        );
+        let i = &i;
+        async move {
+            let admitted = admit(
+                i.storage.as_ref(),
+                &i.recipient,
+                i.issuer.recipient_org,
+                &i.connection,
+                subject,
+                Pending {
+                    presentation: Some(&jws),
+                    challenge: CHALLENGE,
+                    verifier_context: &i.connection.callback,
+                    claims: &claims,
+                },
+                SystemTime::now(),
+            )
+            .await
+            .unwrap();
+            let reference = admitted.record.profile.id;
+            keep_disclosure(
+                i.storage.as_ref(),
+                reference,
+                &admitted.presented().unwrap(),
+            )
+            .await
+            .unwrap();
+            let profile = i.storage.get_profile(reference).await.unwrap().unwrap();
+            let kept = i.storage.admitted_disclosure(reference).await.unwrap();
+            claim_values(&profile, None, None, kept.as_ref(), Timestamp::now())
+        }
+    };
+    let value = ClaimRequest::optional("email", ClaimType::Data);
+    let verification = ClaimRequest::optional("email", ClaimType::Attestation);
+    let verified_value = ClaimRequest::optional("email", ClaimType::Data).verified();
+
+    let alone = entry(
+        (
+            serde_json::json!({}),
+            serde_json::json!({ "email": attested(&statement, Some((&tree, 1))) }),
+        ),
+        serde_json::json!({ "revision": 1, "complete": false }),
+        vec![verification.clone()],
+    )
+    .await;
+    assert_eq!(disclosed_for(&value, &alone), None, "no address");
+    assert_eq!(
+        disclosed_for(&verification, &alone).map(|v| (v.value, v.verified)),
+        Some((String::new(), Some(true)))
+    );
+
+    let verified = entry(
+        (
+            serde_json::json!({ "email": disclosed(&tree, "v1", address, &salt, 1, &leaves[1]) }),
+            serde_json::json!({ "email": attested(&statement, None) }),
+        ),
+        serde_json::json!({ "revision": 1, "complete": false }),
+        vec![verified_value.clone()],
+    )
+    .await;
+    for request in [&value, &verified_value] {
+        assert_eq!(
+            disclosed_for(request, &verified).map(|v| (v.value, v.verified)),
+            Some((address.to_owned(), Some(true)))
+        );
+    }
+}
+
 // What an admitted outside identity discloses is kept with its local
 // reference only once its sign-in committed, then follows the holder's
 // decisions: admitting alone keeps nothing; a whole set of revision 1 is
@@ -511,10 +624,17 @@ async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
         .unwrap();
     assert_eq!((kept.revision, kept.complete), (1, true));
     assert_eq!(kept.root, first_tree.0.root());
-    let names: Vec<_> = kept.values.iter().map(|v| (&*v.name, &*v.value)).collect();
+    let names: Vec<_> = kept
+        .values
+        .iter()
+        .map(|v| (&*v.name, v.value.as_deref()))
+        .collect();
     assert_eq!(
         names,
-        [("given_name", "Dmitry"), ("phone_number", "+380501234567")]
+        [
+            ("given_name", Some("Dmitry")),
+            ("phone_number", Some("+380501234567"))
+        ]
     );
     // The completion repeated (a lost response) keeps nothing new.
     keep_disclosure(i.storage.as_ref(), reference, &presented)
@@ -587,8 +707,12 @@ async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
         .unwrap()
         .unwrap();
     assert_eq!((kept.revision, kept.complete), (2, false));
-    let names: Vec<_> = kept.values.iter().map(|v| (&*v.name, &*v.value)).collect();
-    assert_eq!(names, [("given_name", "Vasily")]);
+    let names: Vec<_> = kept
+        .values
+        .iter()
+        .map(|v| (&*v.name, v.value.as_deref()))
+        .collect();
+    assert_eq!(names, [("given_name", Some("Vasily"))]);
 }
 
 /// The same passport statement naming `source` as its organization.

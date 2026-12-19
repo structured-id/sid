@@ -166,11 +166,132 @@ fn admitted(
                 |(name, value)| super::super::admitted_disclosure::AdmittedValue {
                     schema_version: "v1".into(),
                     name: (*name).into(),
-                    value: (*value).into(),
+                    value: Some((*value).into()),
+                    verification: None,
                 },
             )
             .collect(),
     }
+}
+
+/// `claim_values` read now.
+fn claim_values(
+    profile: &super::super::Profile,
+    email: Option<&super::super::ProfileEmail>,
+    phone: Option<&super::super::ProfilePhone>,
+    admitted: Option<&super::super::admitted_disclosure::AdmittedDisclosure>,
+) -> ClaimValues {
+    super::claim_values(profile, email, phone, admitted, jiff::Timestamp::now())
+}
+
+/// Claim values holding `values` alone, as a local Profile's are.
+fn held(values: Vec<(&'static str, DisclosedValue)>) -> ClaimValues {
+    ClaimValues {
+        values,
+        confirmed: Vec::new(),
+        whole: true,
+    }
+}
+
+// A Federated reference states a verification only from its source's
+// verified evidence, while it stands: a verified email answers a value
+// request, a verification request and one requiring the verification; an
+// email confirmed alone answers only the verification request, with no
+// address; an expired confirmation answers the verification as not
+// standing and no request requiring it. Bug prevented: a confirmation
+// alone answered as an empty address, a bare value read as verified, or a
+// confirmation used after its end.
+#[test]
+fn test_a_federated_reference_states_only_its_sources_verification() {
+    use super::super::admitted_disclosure::{AdmittedValue, AdmittedVerification};
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let now = jiff::Timestamp::now().as_second();
+    let verification = |valid_until: Option<i64>| AdmittedVerification {
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: now - 3600,
+        valid_until,
+    };
+    let kept = |email: AdmittedValue| {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![email];
+        kept
+    };
+    let email = |value: Option<&str>, verification| AdmittedValue {
+        schema_version: "v1".into(),
+        name: "email".into(),
+        value: value.map(str::to_owned),
+        verification,
+    };
+    let data = ClaimRequest::optional("email", ClaimType::Data);
+    let attestation = ClaimRequest::optional("email", ClaimType::Attestation);
+    let verified_data = ClaimRequest::optional("email", ClaimType::Data).verified();
+    let answers = |values: &ClaimValues| {
+        [&data, &attestation, &verified_data].map(|request| disclosed_for(request, values))
+    };
+    let address = "alice@sid.example.com";
+    let shown = |verified| {
+        Some(DisclosedValue {
+            value: address.into(),
+            verified,
+        })
+    };
+    let confirmation = |stands| {
+        Some(DisclosedValue {
+            value: String::new(),
+            verified: Some(stands),
+        })
+    };
+
+    let verified = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(Some(address), Some(verification(None))))),
+    );
+    assert_eq!(
+        answers(&verified),
+        [shown(Some(true)), confirmation(true), shown(Some(true))]
+    );
+    let bare = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(Some(address), None))),
+    );
+    assert_eq!(
+        answers(&bare),
+        [
+            shown(None),
+            Some(DisclosedValue {
+                value: String::new(),
+                verified: None
+            }),
+            None
+        ]
+    );
+    let alone = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(None, Some(verification(None))))),
+    );
+    assert!(alone.values.is_empty());
+    assert_eq!(answers(&alone), [None, confirmation(true), None]);
+    let expired = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(
+            Some(address),
+            Some(verification(Some(now - 60))),
+        ))),
+    );
+    assert_eq!(
+        answers(&expired),
+        [shown(Some(false)), confirmation(false), None]
+    );
 }
 
 /// A Federated reference answers only from the disclosure its identity
@@ -520,18 +641,18 @@ fn test_a_verified_request_is_answered_only_by_a_verified_value() {
     let verified = ClaimRequest::required("email", ClaimType::Data).verified();
     for unverified in [None, Some(false)] {
         assert_eq!(
-            disclosed_for(&verified, &[("email", value(unverified))]),
+            disclosed_for(&verified, &held(vec![("email", value(unverified))])),
             None
         );
     }
     assert_eq!(
-        disclosed_for(&verified, &[("email", value(Some(true)))]),
+        disclosed_for(&verified, &held(vec![("email", value(Some(true)))])),
         Some(value(Some(true)))
     );
     // A bare request still takes the value as it is.
     let bare = ClaimRequest::required("email", ClaimType::Data);
     assert_eq!(
-        disclosed_for(&bare, &[("email", value(Some(false)))]),
+        disclosed_for(&bare, &held(vec![("email", value(Some(false)))])),
         Some(value(Some(false)))
     );
 

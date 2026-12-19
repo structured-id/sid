@@ -470,55 +470,70 @@ const ADMITTED_CLAIMS: [&str; 6] = [
 pub struct ClaimValues {
     /// Each claim with its value; a claim without one is absent.
     pub values: Vec<(&'static str, DisclosedValue)>,
+    /// Each claim its source confirmed without disclosing the value, with
+    /// whether the confirmation stands now: it answers a request for the
+    /// claim's verification, never one for its value.
+    pub confirmed: Vec<(&'static str, bool)>,
     /// Whether an absent claim is known to have no value. False for an
     /// admitted outside identity whose kept disclosure is only part of its
     /// revision: a claim it does not show may still hold one.
     pub whole: bool,
 }
 
-/// The value each claim this issuer discloses has in `profile` now.
+/// The value each claim this issuer discloses has in `profile` at `now`.
 ///
 /// A local Profile answers from its own names, username and primary `email`
 /// and `phone` (OIDC Core 1.0 §5.1). A Federated reference answers only from
 /// `admitted`, the disclosure its identity proved and this installation
 /// kept: never from local contacts or names, which the reference does not
-/// hold. Its fields are self-declared by the source Profile, so no claim
-/// states a verification.
+/// hold. Its values are self-declared by the source Profile; a value states
+/// a verification only by its source's verified evidence, and only while
+/// that confirmation stands at `now`.
 pub fn claim_values(
     profile: &super::Profile,
     email: Option<&super::ProfileEmail>,
     phone: Option<&super::ProfilePhone>,
     admitted: Option<&super::admitted_disclosure::AdmittedDisclosure>,
+    now: jiff::Timestamp,
 ) -> ClaimValues {
     if profile.profile_type == super::ProfileType::Federated {
         let Some(admitted) = admitted else {
             // Nothing disclosed yet: nothing is known of any claim.
             return ClaimValues {
                 values: Vec::new(),
+                confirmed: Vec::new(),
                 whole: false,
             };
         };
-        let values = admitted
-            .values
-            .iter()
-            .filter_map(|field| {
-                let name = ADMITTED_CLAIMS.iter().find(|name| **name == field.name)?;
-                Some((
+        let now = now.as_second();
+        let (mut values, mut confirmed) = (Vec::new(), Vec::new());
+        for field in &admitted.values {
+            let Some(name) = ADMITTED_CLAIMS.iter().find(|name| **name == field.name) else {
+                continue;
+            };
+            let verified = field.verification.as_ref().map(|v| v.holds_at(now));
+            match (&field.value, verified) {
+                (Some(value), verified) => values.push((
                     *name,
                     DisclosedValue {
-                        value: field.value.clone(),
-                        verified: None,
+                        value: value.clone(),
+                        verified,
                     },
-                ))
-            })
-            .collect();
+                )),
+                (None, Some(stands)) => confirmed.push((*name, stands)),
+                // Kept only with its verification.
+                (None, None) => {}
+            }
+        }
         return ClaimValues {
             values,
+            confirmed,
             whole: admitted.complete,
         };
     }
     ClaimValues {
         values: local_claim_values(profile, email, phone),
+        confirmed: Vec::new(),
         whole: true,
     }
 }
@@ -573,7 +588,7 @@ fn local_claim_values(
 pub fn reshown(
     requests: &[ClaimRequest],
     shown: &[(String, Option<DisclosedValue>)],
-    values: &[(&'static str, DisclosedValue)],
+    values: &ClaimValues,
 ) -> Vec<(String, Option<DisclosedValue>)> {
     shown
         .iter()
@@ -592,13 +607,23 @@ pub fn reshown(
 
 /// The value `request` discloses from `values` ([`claim_values`]): the value
 /// itself for a data request, only its verification for an attestation.
-pub fn disclosed_for(
-    request: &ClaimRequest,
-    values: &[(&'static str, DisclosedValue)],
-) -> Option<DisclosedValue> {
-    let (_, value) = values
+pub fn disclosed_for(request: &ClaimRequest, values: &ClaimValues) -> Option<DisclosedValue> {
+    let Some((_, value)) = values
+        .values
         .iter()
-        .find(|(name, _)| *name == request.claim_name)?;
+        .find(|(name, _)| *name == request.claim_name)
+    else {
+        // A confirmation without its value answers only a request for the
+        // verification.
+        let (_, stands) = values
+            .confirmed
+            .iter()
+            .find(|(name, _)| *name == request.claim_name)?;
+        return (request.claim_type == ClaimType::Attestation).then(|| DisclosedValue {
+            value: String::new(),
+            verified: Some(*stands),
+        });
+    };
     Some(match request.claim_type {
         // A value requested with its verification is answered only by one
         // its source verified; any other is no value for that request.
@@ -809,11 +834,17 @@ impl ConsentRecord {
     /// of the new revision, so nothing is rewritten until a whole snapshot
     /// replaces it.
     pub fn subscribed_delivery_from(&self, current: &ClaimValues) -> Option<Vec<DisclosureUpdate>> {
+        // A confirmation alone is known only to a grant of the verification.
         let unknown = |grant: &ClaimGrant| {
             !current
                 .values
                 .iter()
                 .any(|(name, _)| *name == grant.claim_name)
+                && !(grant.claim_type == ClaimType::Attestation
+                    && current
+                        .confirmed
+                        .iter()
+                        .any(|(name, _)| *name == grant.claim_name))
         };
         if !current.whole && self.grants.iter().any(|g| g.is_active() && unknown(g)) {
             return None;
@@ -827,7 +858,7 @@ impl ConsentRecord {
         self.subscribed_delivery(|grant| {
             disclosed_for(
                 &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
-                &current.values,
+                current,
             )
         })
     }

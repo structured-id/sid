@@ -130,7 +130,7 @@ async fn locked(
 pub(super) async fn shared_values(
     tx: &mut Tx<'_>,
     profile: sid_core::models::ProfileId,
-) -> SidResult<Vec<(&'static str, sid_core::models::DisclosedValue)>> {
+) -> SidResult<sid_core::models::consent::ClaimValues> {
     let Some(found) = sqlx::query_as::<_, crate::pg_row::ProfileRow>(
         "SELECT * FROM profiles WHERE id = $1 FOR SHARE",
     )
@@ -139,7 +139,12 @@ pub(super) async fn shared_values(
     .await
     .map_err(storage("lock the reviewed profile"))?
     else {
-        return Ok(Vec::new());
+        // No Profile: nothing is known of any claim.
+        return Ok(sid_core::models::consent::ClaimValues {
+            values: Vec::new(),
+            confirmed: Vec::new(),
+            whole: false,
+        });
     };
     let email = sqlx::query_as::<_, crate::pg_row::ProfileEmailRow>(
         "SELECT * FROM profile_emails WHERE profile_id = $1 AND is_primary = true FOR SHARE",
@@ -173,8 +178,8 @@ pub(super) async fn shared_values(
         email.as_ref(),
         phone.as_ref(),
         admitted.as_ref(),
-    )
-    .values)
+        jiff::Timestamp::now(),
+    ))
 }
 
 /// Write `decided` over the locked row it was read from.

@@ -1336,7 +1336,16 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                     values: vec![sid_core::models::admitted_disclosure::AdmittedValue {
                         schema_version: "v1".into(),
                         name: "given_name".into(),
-                        value: "Дмитрий".into(),
+                        value: Some("Дмитрий".into()),
+                        // Its source's verification travels with the snapshot.
+                        verification: Some(
+                            sid_core::models::admitted_disclosure::AdmittedVerification {
+                                method: "email_code".into(),
+                                assurance_level: "basic".into(),
+                                verified_at: 1_771_063_200,
+                                valid_until: None,
+                            },
+                        ),
                     }],
                 },
                 None,

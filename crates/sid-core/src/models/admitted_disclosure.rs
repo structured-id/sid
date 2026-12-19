@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What a recipient installation keeps of the disclosure an admitted
-//! outside identity presented: the values it proved, the revision of the
+//! outside identity presented: the values it proved, the source's
+//! verification of a value or of a field alone, the revision of the
 //! holder's approved snapshot they come from, the certified root they were
 //! proven at and whether the whole snapshot has been received.
 //!
@@ -19,19 +20,42 @@ use super::ProfileId;
 /// The most values one snapshot keeps.
 pub const MAX_VALUES: usize = 64;
 
-/// The longest field name or schema version kept, in bytes.
+/// The longest field name, schema version, method or assurance kept, in
+/// bytes.
 pub const MAX_NAME: usize = 64;
 
 /// The longest value kept, in bytes.
 pub const MAX_VALUE: usize = 4096;
 
-/// One value proven in the presentation it was admitted from.
+/// The source's verification of a field, as its verified evidence states
+/// it: how and how strongly the field was confirmed, when, and until when
+/// the confirmation stands (Unix seconds, the end exclusive; none for no
+/// calendar expiry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedVerification {
+    pub method: String,
+    pub assurance_level: String,
+    pub verified_at: i64,
+    pub valid_until: Option<i64>,
+}
+
+impl AdmittedVerification {
+    /// Whether the confirmation stands at `now` (Unix seconds).
+    pub fn holds_at(&self, now: i64) -> bool {
+        self.verified_at <= now && self.valid_until.is_none_or(|end| now < end)
+    }
+}
+
+/// One field proven in the presentation it was admitted from: its value,
+/// its source's verification, or both. A field without a value was
+/// confirmed alone and always carries its verification.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmittedValue {
     /// The Profile schema the field belongs to.
     pub schema_version: String,
     pub name: String,
-    pub value: String,
+    pub value: Option<String>,
+    pub verification: Option<AdmittedVerification>,
 }
 
 // The value is the holder's: a debug print names the field only.
@@ -40,7 +64,36 @@ impl std::fmt::Debug for AdmittedValue {
         f.debug_struct("AdmittedValue")
             .field("schema_version", &self.schema_version)
             .field("name", &self.name)
+            .field("verification", &self.verification)
             .finish_non_exhaustive()
+    }
+}
+
+impl AdmittedValue {
+    /// What two proofs of the same field in one revision establish
+    /// together: one field at one root has one commitment, so a value and a
+    /// confirmation of it join, and of two verifications of it the later
+    /// one stands. None when they differ in schema or value.
+    fn joined(&self, other: &Self) -> Option<Self> {
+        if self.schema_version != other.schema_version {
+            return None;
+        }
+        let value = match (&self.value, &other.value) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (None, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        let verification = match (&self.verification, &other.verification) {
+            (Some(a), Some(b)) => Some(if b.verified_at > a.verified_at { b } else { a }.clone()),
+            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        Some(Self {
+            schema_version: self.schema_version.clone(),
+            name: self.name.clone(),
+            value,
+            verification,
+        })
     }
 }
 
@@ -64,7 +117,7 @@ pub struct AdmittedDisclosure {
     /// The assurance level the accepted passport stated, in its own
     /// encoding.
     pub assurance: u8,
-    /// The proven values, each field once, in name order.
+    /// The proven fields, each once, in name order.
     pub values: Vec<AdmittedValue>,
 }
 
@@ -99,6 +152,12 @@ pub enum MergeError {
     Bounds(&'static str),
 }
 
+/// A field's kind in the byte form: its value alone, its value with its
+/// verification, or its verification alone.
+const VALUE: u8 = 0;
+const VERIFIED_VALUE: u8 = 1;
+const CONFIRMATION: u8 = 2;
+
 impl AdmittedDisclosure {
     /// Whether the snapshot is within what a store keeps.
     pub fn check(&self) -> Result<(), MergeError> {
@@ -109,15 +168,44 @@ impl AdmittedDisclosure {
         Ok(())
     }
 
-    /// The values as one byte string: per value its schema version, name and
-    /// value, each behind its four-byte big-endian length.
+    /// The values as one byte string. Per field: its schema version and
+    /// name, then one kind byte, then its value for a kind with one, then
+    /// for a kind with a verification its method, assurance level, verified
+    /// time (eight bytes) and a flag byte followed by its end when it has
+    /// one. Each text behind its four-byte big-endian length, each time
+    /// big-endian.
     pub fn values_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        for value in &self.values {
-            for part in [&value.schema_version, &value.name, &value.value] {
-                // Bounded by `check`: far below 2^32.
-                out.extend_from_slice(&(part.len() as u32).to_be_bytes());
-                out.extend_from_slice(part.as_bytes());
+        let text = |out: &mut Vec<u8>, part: &str| {
+            // Bounded by `check`: far below 2^32.
+            out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            out.extend_from_slice(part.as_bytes());
+        };
+        for field in &self.values {
+            text(&mut out, &field.schema_version);
+            text(&mut out, &field.name);
+            let kind = match (&field.value, &field.verification) {
+                (Some(_), None) => VALUE,
+                (Some(_), Some(_)) => VERIFIED_VALUE,
+                // Bounded by `check`: a field without a value has a
+                // verification.
+                (None, _) => CONFIRMATION,
+            };
+            out.push(kind);
+            if let Some(value) = &field.value {
+                text(&mut out, value);
+            }
+            if let Some(verification) = &field.verification {
+                text(&mut out, &verification.method);
+                text(&mut out, &verification.assurance_level);
+                out.extend_from_slice(&verification.verified_at.to_be_bytes());
+                match verification.valid_until {
+                    Some(end) => {
+                        out.push(1);
+                        out.extend_from_slice(&end.to_be_bytes());
+                    }
+                    None => out.push(0),
+                }
             }
         }
         out
@@ -127,23 +215,52 @@ impl AdmittedDisclosure {
     /// for anything else.
     pub fn values_from_bytes(bytes: &[u8]) -> Option<Vec<AdmittedValue>> {
         let mut rest = bytes;
-        let mut part = || -> Option<String> {
-            let (len, tail) = rest.split_first_chunk::<4>()?;
-            let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
-            let (text, tail) = (tail.get(..len)?, tail.get(len..)?);
-            rest = tail;
-            String::from_utf8(text.to_vec()).ok()
-        };
         let mut values = Vec::new();
-        while let Some(schema_version) = part() {
+        while !rest.is_empty() {
+            let schema_version = take_text(&mut rest)?;
+            let name = take_text(&mut rest)?;
+            let (kind, tail) = rest.split_first()?;
+            rest = tail;
+            let (has_value, has_verification) = match *kind {
+                VALUE => (true, false),
+                VERIFIED_VALUE => (true, true),
+                CONFIRMATION => (false, true),
+                _ => return None,
+            };
+            let value = if has_value {
+                Some(take_text(&mut rest)?)
+            } else {
+                None
+            };
+            let verification = if has_verification {
+                let method = take_text(&mut rest)?;
+                let assurance_level = take_text(&mut rest)?;
+                let verified_at = take_time(&mut rest)?;
+                let (flag, tail) = rest.split_first()?;
+                rest = tail;
+                let valid_until = match *flag {
+                    0 => None,
+                    1 => Some(take_time(&mut rest)?),
+                    _ => return None,
+                };
+                Some(AdmittedVerification {
+                    method,
+                    assurance_level,
+                    verified_at,
+                    valid_until,
+                })
+            } else {
+                None
+            };
             values.push(AdmittedValue {
                 schema_version,
-                name: part()?,
-                value: part()?,
+                name,
+                value,
+                verification,
             });
         }
-        // Every byte read as whole values, and the values within bounds.
-        (rest.is_empty() && check_values(&values).is_ok()).then_some(values)
+        // The values within bounds.
+        check_values(&values).is_ok().then_some(values)
     }
 
     /// What `presented`, admitted for the local Federated reference
@@ -151,12 +268,14 @@ impl AdmittedDisclosure {
     ///
     /// - An older revision's answer changes nothing: it never rolls back a
     ///   newer decision.
-    /// - The same revision must be at the same root with the same value for
-    ///   every field both state. A kept whole set is never changed within
-    ///   its revision: a part inside it or the same whole set again changes
-    ///   nothing, anything else contradicts it. A whole set completing kept
-    ///   parts (a lost whole answer) replaces them when it holds every value
-    ///   they proved; a part adds what it proves and erases nothing.
+    /// - The same revision must be at the same root, and each field both
+    ///   state must join: the same schema and, where both carry one, the
+    ///   same value. A value and its confirmation join, and the later of
+    ///   two verifications of a field stands. A kept whole set gains no
+    ///   field within its revision and another whole set of it names the
+    ///   same fields; a whole set completing kept parts (a lost whole
+    ///   answer) names every field they proved; a part adds what it proves
+    ///   and erases nothing.
     /// - A newer revision replaces what is kept: wholly when it transfers
     ///   the whole snapshot, else with only what it proves, never taking a
     ///   value from the older revision and stating nothing about the rest.
@@ -189,62 +308,67 @@ impl AdmittedDisclosure {
         if presented.root != kept.root {
             return Err(MergeError::Contradicts);
         }
-        for value in &presented.values {
-            if kept
-                .values
-                .iter()
-                .any(|held| held.name == value.name && held != value)
-            {
-                return Err(MergeError::Contradicts);
-            }
-        }
-        // A whole set is the revision's whole decision: once one is kept, a
-        // part of that revision proves nothing new and another whole set
-        // must be the same one.
-        if kept.complete {
-            let within = presented
-                .values
-                .iter()
-                .all(|value| kept.values.contains(value));
-            return if within && (!presented.complete || presented.values == kept.values) {
-                Ok(Merged::Kept)
-            } else {
-                Err(MergeError::Contradicts)
-            };
-        }
-        // The whole set completing kept parts (a lost whole answer) holds
-        // every value the parts proved.
-        if presented.complete {
-            if !kept
-                .values
-                .iter()
-                .all(|held| presented.values.contains(held))
-            {
-                return Err(MergeError::Contradicts);
-            }
-            return Ok(Merged::Replaced(fresh(presented)));
+        let names = |values: &[AdmittedValue]| -> Vec<String> {
+            values.iter().map(|v| v.name.clone()).collect()
+        };
+        let (kept_names, presented_names) = (names(&kept.values), names(&presented.values));
+        let within = |inner: &[String], outer: &[String]| inner.iter().all(|n| outer.contains(n));
+        // A whole set is the revision's whole decision: a part cannot add to
+        // it and another whole set names the same fields; a whole set over
+        // kept parts holds every field they proved.
+        if (kept.complete && !within(&presented_names, &kept_names))
+            || (kept.complete && presented.complete && presented_names != kept_names)
+            || (presented.complete && !within(&kept_names, &presented_names))
+        {
+            return Err(MergeError::Contradicts);
         }
         let mut values = kept.values.clone();
-        for value in presented.values {
-            if !values.iter().any(|held| held.name == value.name) {
-                values.push(value);
+        for field in &presented.values {
+            match values.iter_mut().find(|held| held.name == field.name) {
+                Some(held) => *held = held.joined(field).ok_or(MergeError::Contradicts)?,
+                None => values.push(field.clone()),
             }
         }
-        if values.len() == kept.values.len() {
+        values.sort_by(|a, b| a.name.cmp(&b.name));
+        let complete = kept.complete || presented.complete;
+        if values == kept.values && complete == kept.complete {
             return Ok(Merged::Kept);
         }
-        values.sort_by(|a, b| a.name.cmp(&b.name));
         // Parts joined are one snapshot, within its bound.
         check_values(&values)?;
         Ok(Merged::Replaced(Self {
             values,
+            complete,
+            // A whole set completing parts states the passport it came with.
+            assurance: if presented.complete && !kept.complete {
+                presented.assurance
+            } else {
+                kept.assurance
+            },
             ..kept.clone()
         }))
     }
 }
 
+/// The next text of `rest` behind its four-byte big-endian length.
+fn take_text(rest: &mut &[u8]) -> Option<String> {
+    let (len, tail) = rest.split_first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+    let (text, tail) = (tail.get(..len)?, tail.get(len..)?);
+    *rest = tail;
+    String::from_utf8(text.to_vec()).ok()
+}
+
+/// The next eight-byte big-endian time of `rest`.
+fn take_time(rest: &mut &[u8]) -> Option<i64> {
+    let (time, tail) = rest.split_first_chunk::<8>()?;
+    *rest = tail;
+    Some(i64::from_be_bytes(*time))
+}
+
 /// `values` are within what a snapshot keeps: at most [`MAX_VALUES`], each
-/// field once in name order, names and values within their bounds.
+/// field once in name order, texts within their bounds, and a field without
+/// a value carrying its verification.
 fn check_values(values: &[AdmittedValue]) -> Result<(), MergeError> {
     if values.len() > MAX_VALUES {
         return Err(MergeError::Bounds("too many values"));
@@ -252,12 +376,17 @@ fn check_values(values: &[AdmittedValue]) -> Result<(), MergeError> {
     if values.windows(2).any(|pair| pair[0].name >= pair[1].name) {
         return Err(MergeError::Bounds("each field once in name order"));
     }
-    for value in values {
-        if value.name.is_empty()
-            || value.name.len() > MAX_NAME
-            || value.schema_version.is_empty()
-            || value.schema_version.len() > MAX_NAME
-            || value.value.len() > MAX_VALUE
+    let text = |text: &str| !text.is_empty() && text.len() <= MAX_NAME;
+    for field in values {
+        if !text(&field.name)
+            || !text(&field.schema_version)
+            || field.value.as_ref().is_some_and(|v| v.len() > MAX_VALUE)
+            || (field.value.is_none() && field.verification.is_none())
+            || field.verification.as_ref().is_some_and(|v| {
+                !text(&v.method)
+                    || !text(&v.assurance_level)
+                    || v.valid_until.is_some_and(|end| end <= v.verified_at)
+            })
         {
             return Err(MergeError::Bounds("a field outside its bounds"));
         }

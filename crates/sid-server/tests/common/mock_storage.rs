@@ -2044,10 +2044,14 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                             .values()
                             .find(|p| p.profile_id == owner && p.is_primary),
                         inner.admitted_disclosures.get(&owner),
+                        jiff::Timestamp::now(),
                     )
-                    .values
                 })
-                .unwrap_or_default();
+                .unwrap_or(sid_core::models::consent::ClaimValues {
+                    values: Vec::new(),
+                    confirmed: Vec::new(),
+                    whole: false,
+                });
             if decided.shown(&values) != shown {
                 return Ok(DecisionOutcome::Stale);
             }

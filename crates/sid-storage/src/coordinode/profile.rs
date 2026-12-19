@@ -700,9 +700,13 @@ fn primary<T>(
 pub(super) fn held_claim_values(
     tx: &Statements<'_>,
     profile: ProfileId,
-) -> SidResult<Vec<(&'static str, sid_core::models::DisclosedValue)>> {
+) -> SidResult<sid_core::models::consent::ClaimValues> {
     let Some(found) = get(tx, profile)? else {
-        return Ok(Vec::new());
+        return Ok(sid_core::models::consent::ClaimValues {
+            values: Vec::new(),
+            confirmed: Vec::new(),
+            whole: false,
+        });
     };
     claim_profile(tx, profile)?;
     for label in ["SidEmail", "SidPhone"] {
@@ -728,8 +732,8 @@ pub(super) fn held_claim_values(
         email.as_ref(),
         phone.as_ref(),
         admitted.as_ref(),
-    )
-    .values)
+        jiff::Timestamp::now(),
+    ))
 }
 
 /// Make `id` of `label` `profile`'s primary contact at `at`; false when the

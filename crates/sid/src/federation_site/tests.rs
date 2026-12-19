@@ -367,6 +367,7 @@ impl RecordedPresentations {
             found.email.as_ref(),
             found.phone.as_ref(),
             None,
+            jiff::Timestamp::now(),
         );
         let source = values
             .values

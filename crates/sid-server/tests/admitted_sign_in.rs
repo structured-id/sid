@@ -434,7 +434,8 @@ fn presented(
                 |(name, value)| sid_core::models::admitted_disclosure::AdmittedValue {
                     schema_version: "v1".into(),
                     name: (*name).into(),
-                    value: (*value).into(),
+                    value: Some((*value).into()),
+                    verification: None,
                 },
             )
             .collect(),
@@ -468,7 +469,11 @@ async fn kept(
             (
                 kept.revision,
                 kept.complete,
-                kept.values.into_iter().map(|v| (v.name, v.value)).collect(),
+                // Every value these entries keep was disclosed with it.
+                kept.values
+                    .into_iter()
+                    .map(|v| (v.name, v.value.expect("a disclosed value")))
+                    .collect(),
             )
         })
 }

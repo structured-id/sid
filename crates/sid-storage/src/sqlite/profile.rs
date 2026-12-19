@@ -426,9 +426,13 @@ impl SqliteBackend {
     pub(crate) async fn claim_values_on(
         conn: &mut sqlx::SqliteConnection,
         id: ProfileId,
-    ) -> SidResult<Vec<(&'static str, sid_core::models::DisclosedValue)>> {
+    ) -> SidResult<sid_core::models::consent::ClaimValues> {
         let Some(found) = Self::profile_contacts_on(conn, id).await? else {
-            return Ok(Vec::new());
+            return Ok(sid_core::models::consent::ClaimValues {
+                values: Vec::new(),
+                confirmed: Vec::new(),
+                whole: false,
+            });
         };
         let admitted = if found.profile.profile_type == sid_core::models::ProfileType::Federated {
             super::admitted_disclosure::kept(&mut *conn, id).await?
@@ -440,8 +444,8 @@ impl SqliteBackend {
             found.email.as_ref(),
             found.phone.as_ref(),
             admitted.as_ref(),
-        )
-        .values)
+            jiff::Timestamp::now(),
+        ))
     }
 
     /// Profile `id` with its primary contacts read on `conn`, which a caller

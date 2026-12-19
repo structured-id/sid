@@ -23,7 +23,7 @@ use std::time::SystemTime;
 
 use sid_authn::federated_entry::Returned;
 use sid_core::models::admitted_disclosure::{
-    AdmittedDisclosure, AdmittedValue, MergeError, Merged, Presented,
+    AdmittedDisclosure, AdmittedValue, AdmittedVerification, MergeError, Merged, Presented,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
@@ -266,18 +266,41 @@ pub struct Admitted {
 
 impl Admitted {
     /// What the presentation decided to disclose, as the recipient keeps it:
-    /// the proven values in name order under the signed decision; none for
-    /// identity alone.
+    /// the proven values, each with its source's verification when one was
+    /// verified with it, and the fields confirmed without their value, in
+    /// name order under the signed decision; none for identity alone.
     pub fn presented(&self) -> Option<Presented> {
         let decision = self.disclosure.as_ref()?;
+        let verification = |a: &sid_fed::presentation::VerifiedAttestation| AdmittedVerification {
+            method: a.method.clone(),
+            assurance_level: a.assurance_level.clone(),
+            verified_at: a.verified_at,
+            valid_until: a.valid_until,
+        };
         let mut values: Vec<AdmittedValue> = self
             .disclosed
             .iter()
             .map(|field| AdmittedValue {
                 schema_version: field.schema_version.clone(),
                 name: field.name.clone(),
-                value: field.value.clone(),
+                value: Some(field.value.clone()),
+                verification: self
+                    .attested
+                    .iter()
+                    .find(|a| !a.alone && a.name == field.name)
+                    .map(verification),
             })
+            .chain(
+                self.attested
+                    .iter()
+                    .filter(|a| a.alone)
+                    .map(|a| AdmittedValue {
+                        schema_version: a.schema_version.clone(),
+                        name: a.name.clone(),
+                        value: None,
+                        verification: Some(verification(a)),
+                    }),
+            )
             .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
         Some(Presented {

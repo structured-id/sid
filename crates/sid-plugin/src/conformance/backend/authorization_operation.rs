@@ -440,7 +440,8 @@ async fn federated_reference(
         values: vec![AdmittedValue {
             schema_version: "v1".into(),
             name: "email".into(),
-            value: email.into(),
+            value: Some(email.into()),
+            verification: None,
         }],
     };
     assert!(

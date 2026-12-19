@@ -48,7 +48,8 @@ fn value(name: &str, value: &str) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: name.into(),
-        value: value.into(),
+        value: Some(value.into()),
+        verification: None,
     }
 }
 
@@ -112,8 +113,32 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
     assert_eq!(backend.admitted_disclosure(reference).await.unwrap(), None);
 
     let name = value("given_name", "Дмитрий");
-    let phone = value("phone_number", "+380501234567");
+    // A value with its source's verification, read back with it.
+    let phone = AdmittedValue {
+        verification: Some(
+            sid_core::models::admitted_disclosure::AdmittedVerification {
+                method: "sms_code".into(),
+                assurance_level: "basic".into(),
+                verified_at: 1_771_063_200,
+                valid_until: Some(1_802_599_200),
+            },
+        ),
+        ..value("phone_number", "+380501234567")
+    };
     let empty = value("nickname", "");
+    // A field confirmed alone, without its value.
+    let confirmed = AdmittedValue {
+        value: None,
+        verification: Some(
+            sid_core::models::admitted_disclosure::AdmittedVerification {
+                method: "email_code".into(),
+                assurance_level: "basic".into(),
+                verified_at: 1_771_063_200,
+                valid_until: None,
+            },
+        ),
+        ..value("email", "")
+    };
 
     // A part of revision 1, then the rest of it, then the lost whole.
     let kept = admit(backend, reference, presented(1, false, vec![phone.clone()])).await;
@@ -131,7 +156,7 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
             vec![name.clone(), phone.clone()]
         ))
     );
-    let whole = vec![name.clone(), empty.clone(), phone.clone()];
+    let whole = vec![confirmed, name.clone(), empty.clone(), phone.clone()];
     let kept = admit(backend, reference, presented(1, true, whole.clone())).await;
     assert_eq!(kept, Some(snapshot(reference, 1, true, whole.clone())));
 

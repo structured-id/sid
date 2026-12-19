@@ -2430,10 +2430,10 @@ async fn decide(
                 found.email.as_ref(),
                 found.phone.as_ref(),
                 None,
+                jiff::Timestamp::now(),
             )
-            .values
         })
-        .unwrap_or_default();
+        .unwrap();
     // ... and the consent it was built on.
     let held = storage
         .get_consent_by_client(pending.profile_id, &pending.client_id)

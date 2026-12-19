@@ -338,6 +338,7 @@ impl OAuth {
         else {
             return Ok(sid_core::models::consent::ClaimValues {
                 values: Vec::new(),
+                confirmed: Vec::new(),
                 whole: true,
             });
         };
@@ -351,6 +352,7 @@ impl OAuth {
             found.email.as_ref(),
             found.phone.as_ref(),
             admitted.as_ref(),
+            jiff::Timestamp::now(),
         ))
     }
 
@@ -445,7 +447,7 @@ impl OAuth {
         let Some(owner) = owner else {
             return Ok(Reviewed {
                 requests: operation.claim_requests.clone(),
-                shown: operation.shown(&values.values),
+                shown: operation.shown(&values),
                 basis: None,
                 presentable: None,
             });
@@ -483,7 +485,7 @@ impl OAuth {
             .map(|request| {
                 (
                     request.claim_name.clone(),
-                    sid_core::models::consent::disclosed_for(request, &values.values),
+                    sid_core::models::consent::disclosed_for(request, &values),
                 )
             })
             .collect();
