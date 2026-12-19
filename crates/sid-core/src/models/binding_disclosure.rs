@@ -101,14 +101,16 @@ pub struct ApprovedBindingDisclosure {
 }
 
 /// Whether a revision's `absent` claims hold `request`'s claim as reviewed
-/// without a value under the same type, level and subscription: an
-/// unchanged request that owes no new review for it.
+/// without a value under the same type, level, subscription and
+/// verification requirement: an unchanged request that owes no new review
+/// for it.
 pub fn holds_absent(absent: &[ClaimRequest], request: &ClaimRequest) -> bool {
     absent.iter().any(|absent| {
         absent.claim_name == request.claim_name
             && absent.claim_type == request.claim_type
             && absent.level == request.level
             && absent.subscription == request.subscription
+            && absent.requires_verification == request.requires_verification
     })
 }
 

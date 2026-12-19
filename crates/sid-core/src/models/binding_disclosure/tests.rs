@@ -35,6 +35,8 @@ fn an_absence_holds_only_for_the_same_conditions() {
             ..family.clone()
         }
     ));
+    // The value now required with its verification is a changed request.
+    assert!(!holds_absent(&absent, &family.clone().verified()));
     assert!(!holds_absent(&[], &family));
 }
 
