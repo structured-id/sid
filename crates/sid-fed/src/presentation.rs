@@ -609,8 +609,9 @@ pub struct Expected<'a> {
 /// asked for nothing takes identity alone: no decision, field or refusal,
 /// so no signed replacement reaches a recipient that asked for none. Every
 /// required value claim is disclosed by its exact name; no proven field
-/// answers a verification. Every disclosed field is a value asked for by
-/// its exact name. Every refusal names a claim asked for that the holder
+/// answers a verification, or a value asked for only with its verification.
+/// Every disclosed field is a value asked for by its exact name, without a
+/// verification requirement. Every refusal names a claim asked for that the holder
 /// may decline (any but a required one), in the signed request's order,
 /// the order of the names; the statement already refused a repeated
 /// refusal, one beside a value of the same name and one without a
@@ -629,12 +630,17 @@ pub fn answers_request(
             Err(PresentationError::BeyondRequest)
         };
     }
+    // A disclosed field is a self-declared value: it answers a value claim
+    // only where the entry accepts that value without its source's
+    // verification. A verification is no such answer either.
+    let bare_value = |claim: &sid_core::models::consent::ClaimRequest| {
+        claim.claim_type == ClaimType::Data && !claim.requires_verification
+    };
     if let Some(required) = claims
         .iter()
         .filter(|claim| claim.level == ClaimLevel::Required)
         .find(|claim| {
-            claim.claim_type != ClaimType::Data
-                || !disclosed.iter().any(|field| field.name == claim.claim_name)
+            !bare_value(claim) || !disclosed.iter().any(|field| field.name == claim.claim_name)
         })
     {
         return Err(PresentationError::RequiredNotDisclosed(
@@ -644,7 +650,7 @@ pub fn answers_request(
     let values_asked = disclosed.iter().all(|field| {
         claims
             .iter()
-            .any(|claim| claim.claim_type == ClaimType::Data && claim.claim_name == field.name)
+            .any(|claim| bare_value(claim) && claim.claim_name == field.name)
     });
     let refusals_asked = declined.windows(2).all(|pair| pair[0] < pair[1])
         && declined.iter().all(|name| {

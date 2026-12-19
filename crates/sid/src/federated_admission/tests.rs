@@ -290,6 +290,15 @@ fn a_required_claim_is_answered_only_by_its_own_proven_field() {
         unanswered(&[required("given_name", ClaimType::Attestation)], &given),
         Some("given_name")
     );
+    // A bare value is self-declared: it answers no claim that requires the
+    // source's verification of it.
+    assert_eq!(
+        unanswered(
+            &[required("given_name", ClaimType::Data).verified()],
+            &given
+        ),
+        Some("given_name")
+    );
     assert_eq!(unanswered(&[], &[]), None);
 }
 
@@ -323,6 +332,11 @@ fn a_presentation_answers_only_what_the_entry_asked() {
     assert!(answers_request(&value, &[], Some(&whole), &[]));
     let verification = [ClaimRequest::optional("given_name", ClaimType::Attestation)];
     assert!(!answers_request(&verification, &given, Some(&whole), &[]));
+    // Nor is a bare value an answer where the entry asked for the value
+    // only with its verification.
+    let verified = [ClaimRequest::optional("given_name", ClaimType::Data).verified()];
+    assert!(!answers_request(&verified, &given, Some(&whole), &[]));
+    assert!(answers_request(&verified, &[], Some(&whole), &[]));
     let other = [ClaimRequest::optional("phone_number", ClaimType::Data)];
     assert!(!answers_request(&other, &given, Some(&whole), &[]));
 }
