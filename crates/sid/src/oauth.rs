@@ -182,6 +182,10 @@ pub struct ReviewedSource {
     /// owner opened it: a review replaces that disclosure as a whole, so it
     /// shows them beside what the requesting client asks.
     pub kept: Vec<sid_core::models::consent::ClaimRequest>,
+    /// The claims among `kept` that disclosure records as reviewed without a
+    /// value: they stay omitted for an unchanged request, a value added
+    /// since included, until a later review.
+    pub absent: Vec<String>,
 }
 
 /// An approval to seal: the holder's whole reviewed disclosure to one
@@ -193,8 +197,12 @@ pub struct ApprovalToSeal<'a> {
     pub recipient: OrgId,
     /// The version the review showed ([`ReviewedSource::source`]).
     pub source: &'a [u8],
-    /// Every reviewed claim, approved with its value and mode or refused.
+    /// Every reviewed claim with a value, approved with its value and mode
+    /// or refused.
     pub approved: &'a [sid_core::models::ClaimGrant],
+    /// The reviewed claims the version holds no value for: absent in the
+    /// approved revision, neither shared nor refused, until a later review.
+    pub absent: &'a [String],
 }
 
 /// Why an approval was not sealed.

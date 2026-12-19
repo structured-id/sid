@@ -2463,6 +2463,7 @@ fn approval() -> sid_core::models::AuthorizationDecision {
     sid_core::models::AuthorizationDecision::Approve {
         choices: vec![],
         disclosed_only: vec![],
+        absent: vec![],
     }
 }
 
@@ -3676,6 +3677,7 @@ async fn only_the_holders_decision_lets_a_client_without_claims_in() {
         sid_core::models::AuthorizationDecision::Approve {
             choices: vec![],
             disclosed_only: vec![],
+            absent: vec![],
         },
     )
     .await;
@@ -3712,6 +3714,7 @@ async fn a_decided_request_reads_no_profile_values() {
         sid_core::models::AuthorizationDecision::Approve {
             choices: vec![],
             disclosed_only: vec![],
+            absent: vec![],
         },
     )
     .await;
@@ -3906,6 +3909,7 @@ async fn the_continuation_keeps_the_requested_assurance() {
         sid_core::models::AuthorizationDecision::Approve {
             choices: vec![],
             disclosed_only: vec![],
+            absent: vec![],
         },
     )
     .await;
@@ -3966,6 +3970,7 @@ async fn an_approved_operation_that_expired_issues_no_code() {
         sid_core::models::AuthorizationDecision::Approve {
             choices: vec![],
             disclosed_only: vec![],
+            absent: vec![],
         },
     )
     .await;
@@ -3993,6 +3998,7 @@ async fn an_approved_operation_that_expired_issues_no_code() {
         sid_core::models::AuthorizationDecision::Approve {
             choices: vec![],
             disclosed_only: vec![],
+            absent: vec![],
         },
     )
     .await;
@@ -4060,6 +4066,7 @@ async fn the_consent_page_reads_its_context_by_the_operations_continuation() {
         sid_core::models::AuthorizationDecision::Approve {
             choices: vec![],
             disclosed_only: vec![],
+            absent: vec![],
         },
     )
     .await;

@@ -375,7 +375,8 @@ impl RecordedPresentations {
 #[async_trait::async_trait]
 impl crate::oauth::OwnPresentations for RecordedPresentations {
     // The sealed form here: the source's lines, then each refused claim as
-    // `!name;`, then each shared one as `name;` (`+name;` when subscribed).
+    // `!name;`, each one reviewed without a value as `?name;`, then each
+    // shared one as `name;` (`+name;` when subscribed).
     async fn review(
         &self,
         profile: sid_core::models::ProfileId,
@@ -384,25 +385,32 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
     ) -> Result<crate::oauth::ReviewedSource, crate::oauth::PresentationRefused> {
         use sid_core::models::consent::{ClaimRequest, ClaimSubscription, ClaimType};
         let (_, source) = self.version(profile).await;
-        let kept = held
+        let decisions = held
             .map(|held| {
                 let sealed = String::from_utf8(held.sealed.clone()).unwrap();
-                let decisions = sealed.rsplit('\n').next().unwrap_or_default().to_owned();
-                decisions
-                    .split(';')
-                    .filter(|token| !token.is_empty())
-                    .map(|token| {
-                        let name = token.trim_start_matches(['!', '+']);
-                        let mut request = ClaimRequest::optional(name, ClaimType::Data);
-                        if token.starts_with('+') {
-                            request.subscription = ClaimSubscription::Preferred;
-                        }
-                        request
-                    })
-                    .collect()
+                sealed.rsplit('\n').next().unwrap_or_default().to_owned()
             })
             .unwrap_or_default();
-        Ok(crate::oauth::ReviewedSource { source, kept })
+        let tokens = || decisions.split(';').filter(|token| !token.is_empty());
+        let kept = tokens()
+            .map(|token| {
+                let name = token.trim_start_matches(['!', '+', '?']);
+                let mut request = ClaimRequest::optional(name, ClaimType::Data);
+                if token.starts_with('+') {
+                    request.subscription = ClaimSubscription::Preferred;
+                }
+                request
+            })
+            .collect();
+        let absent = tokens()
+            .filter_map(|token| token.strip_prefix('?'))
+            .map(str::to_owned)
+            .collect();
+        Ok(crate::oauth::ReviewedSource {
+            source,
+            kept,
+            absent,
+        })
     }
 
     async fn seal(
@@ -416,6 +424,11 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         for grant in approval.approved.iter().filter(|g| !g.is_active()) {
             sealed.push(b'!');
             sealed.extend_from_slice(grant.claim_name.as_bytes());
+            sealed.push(b';');
+        }
+        for name in approval.absent {
+            sealed.push(b'?');
+            sealed.extend_from_slice(name.as_bytes());
             sealed.push(b';');
         }
         for grant in approval.approved.iter().filter(|g| g.is_active()) {
@@ -1420,6 +1433,121 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     ));
     assert_eq!(bindings(lacking.id).await, 0);
     assert_eq!(presented.asked.lock().unwrap().len(), presented_count);
+
+    // A voluntary claim reviewed without a value stays absent in the
+    // approved revision: once the source holds a value, the unchanged
+    // request is answered at once without it, and only a review asked for
+    // again shows it (consent-flow.md: a field reviewed as absent remains
+    // omitted for an ordinary repeat).
+    let (ann, session) = holder("absent", Some("Ann")).await;
+    let both = vec![
+        ClaimRequest::required("given_name", ClaimType::Data),
+        ClaimRequest::optional("family_name", ClaimType::Data),
+    ];
+    let held = owed(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-20", both.clone()).await,
+                false,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    decide(
+        id,
+        session.clone(),
+        crate::oauth::consent::SubmittedDecision::Approve(vec![
+            ("given_name".into(), ClaimSharing::Static),
+            ("family_name".into(), ClaimSharing::None),
+        ]),
+    )
+    .await
+    .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+        .await
+        .unwrap();
+    let (_, sealed) = presented
+        .approved
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert!(
+        String::from_utf8(sealed).unwrap().contains("?family_name;"),
+        "the absence is part of the approved revision"
+    );
+    let ann_only = Some((
+        vec![("given_name".to_owned(), "Ann".to_owned())],
+        vec![("given_name".to_owned(), "Ann".to_owned())],
+    ));
+    assert_eq!(presented.asked.lock().unwrap().last().unwrap(), &ann_only);
+
+    let mut named = i.storage.get_profile(ann.id).await.unwrap().unwrap();
+    named.family_name = Some("Lee".into());
+    i.storage
+        .update_profile(&named, AuditEntry::system("test", "family name").into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            oauth
+                .authorize_with(
+                    &client,
+                    &issuer,
+                    &session,
+                    request_for("s-21", both.clone()).await,
+                    false,
+                )
+                .await
+                .unwrap(),
+            crate::oauth::authorization::Authorized::Code(_)
+        ),
+        "no new review for the unchanged request"
+    );
+    assert_eq!(
+        presented.asked.lock().unwrap().last().unwrap(),
+        &ann_only,
+        "the value added since is not presented"
+    );
+    let held = owed(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-22", both.clone()).await,
+                true,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    let review = oauth
+        .review_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        review
+            .shown
+            .iter()
+            .any(|(name, value)| name == "family_name"
+                && value.as_ref().map(|v| v.value.as_str()) == Some("Lee")),
+        "a review asked for shows the value: {:?}",
+        review.shown
+    );
 }
 
 // The host that provisions the installation enrolls its site without an

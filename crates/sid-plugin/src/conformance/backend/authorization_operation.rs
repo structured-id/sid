@@ -89,6 +89,7 @@ async fn awaiting_for(
 fn approve() -> AuthorizationDecision {
     AuthorizationDecision::Approve {
         disclosed_only: Vec::new(),
+        absent: Vec::new(),
         choices: vec![
             ClaimChoice {
                 name: "email".into(),
@@ -475,6 +476,7 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
     };
     let approve_kept = AuthorizationDecision::Approve {
         disclosed_only: Vec::new(),
+        absent: Vec::new(),
         choices: vec![
             ClaimChoice {
                 name: "email".into(),

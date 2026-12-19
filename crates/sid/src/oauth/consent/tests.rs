@@ -36,7 +36,7 @@ fn shown() -> Vec<(String, Option<DisclosedValue>)> {
 /// review, never from the browser. A claim not shared carries no value.
 #[test]
 fn choices_follow_the_registered_requests() {
-    let choices = reviewed_choices(
+    let (choices, absent) = reviewed_choices(
         &requests(),
         &shown(),
         vec![
@@ -45,6 +45,7 @@ fn choices_follow_the_registered_requests() {
         ],
     )
     .unwrap();
+    assert!(absent.is_empty());
     assert_eq!(choices.len(), 2);
     assert_eq!(choices[0].name, "email");
     assert_eq!(choices[0].sharing, ClaimSharing::Subscribed);
@@ -77,12 +78,13 @@ fn a_claim_without_a_value_cannot_be_shared() {
 }
 
 /// A retry matches the recorded decision only as a first submission of it
-/// would have passed: one choice per reviewed claim, the client's and those
-/// only the recipient's disclosure decided, the recorded sharing for a
-/// recorded claim, and not sharing for one the review showed without a
-/// value. A missing claim, a duplicate or another sharing is no retry. Bug
-/// prevented: a repeat after a lost reply changing or dropping the decision
-/// on another application's disclosed field and passing as the same one.
+/// would have passed: exactly the reviewed claims, the client's and those
+/// only the recipient's disclosure decided, each once, with the recorded
+/// sharing for a recorded claim and not sharing for one the review showed
+/// without a value. A missing claim, a claim the review did not show, a
+/// duplicate or another sharing is no retry. Bug prevented: a repeat after a
+/// lost reply changing, adding or dropping a reviewed position (a value
+/// shown absent included) and passing as the same decision.
 #[test]
 fn a_retry_matches_only_the_recorded_decision() {
     let mut shown = shown();
@@ -107,25 +109,31 @@ fn a_retry_matches_only_the_recorded_decision() {
         sharing: ClaimSharing::Static,
         disclosed: None,
     };
+    let (choices, mut absent) = reviewed_choices(
+        &requests(),
+        &shown,
+        first.iter().map(|(n, s)| ((*n).to_string(), *s)).collect(),
+    )
+    .unwrap();
+    assert_eq!(absent, ["phone"], "the phone was shown without a value");
+    // The disclosure also showed a middle name without a value.
+    absent.push("middle_name".into());
     let recorded = AuthorizationDecision::Approve {
-        choices: reviewed_choices(
-            &requests(),
-            &shown,
-            first.iter().map(|(n, s)| ((*n).to_string(), *s)).collect(),
-        )
-        .unwrap(),
+        choices,
         disclosed_only: vec![given_name],
+        absent,
     };
-    let same =
-        |given: &[(&str, ClaimSharing)]| same_choices(&requests(), &recorded, &submitted(given));
+    let same = |given: &[(&str, ClaimSharing)]| same_choices(&recorded, &submitted(given));
     let whole = [
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
         ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ];
 
     assert!(same(&whole));
     assert!(same(&[
+        ("middle_name", ClaimSharing::None),
         ("given_name", ClaimSharing::Static),
         ("phone", ClaimSharing::None),
         ("email", ClaimSharing::Subscribed),
@@ -133,17 +141,36 @@ fn a_retry_matches_only_the_recorded_decision() {
     assert!(!same(&[("email", ClaimSharing::Subscribed)]));
     // The disclosure's own claim is part of the decision: leaving it out or
     // deciding it otherwise is no repeat.
-    assert!(!same(&first));
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("middle_name", ClaimSharing::None),
+    ]));
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
         ("given_name", ClaimSharing::None),
+        ("middle_name", ClaimSharing::None),
     ]));
-    // A further claim not shared is one the review showed without a value.
-    assert!(same(&[
+    // A position shown without a value is part of it too: left out, it is
+    // another decision, and so is one shared in its place.
+    assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
         ("given_name", ClaimSharing::Static),
+    ]));
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::Static),
+    ]));
+    // A claim the review never showed is no repeat, even unshared.
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
         ("name", ClaimSharing::None),
     ]));
     assert!(!same(&[
@@ -151,22 +178,21 @@ fn a_retry_matches_only_the_recorded_decision() {
         ("email", ClaimSharing::None),
         ("phone", ClaimSharing::None),
         ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::Static),
         ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Static),
         ("phone", ClaimSharing::None),
         ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ]));
-    assert!(!same_choices(
-        &requests(),
-        &recorded,
-        &SubmittedDecision::Deny
-    ));
+    assert!(!same_choices(&recorded, &SubmittedDecision::Deny));
 }
 
 /// Claims the scopes ask for (OIDC Core 1.0 §5.4) join the review as

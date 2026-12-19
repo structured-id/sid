@@ -127,6 +127,11 @@ pub enum AuthorizationDecision {
         /// never grant the client. Kept with the decision so a repeat is
         /// judged on the whole decision.
         disclosed_only: Vec<ClaimChoice>,
+        /// The claims the review showed without a value, by name: no
+        /// choice, no grant and no refusal, but part of what was reviewed,
+        /// so a repeat must name them as unshared and a replacement records
+        /// them as absent in the reviewed revision.
+        absent: Vec<String>,
     },
     /// Refuse this request; earlier grants are not affected.
     Deny,

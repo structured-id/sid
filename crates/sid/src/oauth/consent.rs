@@ -459,7 +459,7 @@ impl OAuth {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
-        choices: &[sid_core::models::ClaimChoice],
+        (choices, absent): (&[sid_core::models::ClaimChoice], &[String]),
         basis: ReviewBasis,
     ) -> Result<sid_core::models::binding_disclosure::BindingDisclosureReplacement, ConsentError>
     {
@@ -471,6 +471,7 @@ impl OAuth {
                 recipient: issuer.recipient_org,
                 source: &basis.source,
                 approved: &approved,
+                absent,
             })
             .await
             .map_err(|e| match e {
@@ -619,7 +620,7 @@ impl OAuth {
         // Profile changed since: the recorded values stand.
         if operation.revision == revision + 1
             && let Some(recorded) = &operation.decision
-            && same_choices(&operation.claim_requests, recorded, &decision)
+            && same_choices(recorded, &decision)
         {
             return Ok(self.view(issuer, operation, now));
         }
@@ -649,12 +650,19 @@ impl OAuth {
                 ) {
                     return Err(ConsentError::Stale);
                 }
-                let reviewed_all = reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
+                let (reviewed_all, absent) =
+                    reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
                 let replacement = match reviewed.basis {
                     None => None,
                     Some(basis) => Some(
-                        self.sealed_replacement(issuer, &client, &operation, &reviewed_all, basis)
-                            .await?,
+                        self.sealed_replacement(
+                            issuer,
+                            &client,
+                            &operation,
+                            (&reviewed_all, &absent),
+                            basis,
+                        )
+                        .await?,
                     ),
                 };
                 // The client is granted only what it asked for; the rest of
@@ -671,6 +679,7 @@ impl OAuth {
                     AuthorizationDecision::Approve {
                         choices,
                         disclosed_only,
+                        absent,
                     },
                     reviewed.shown,
                     held,
@@ -742,47 +751,43 @@ impl OAuth {
     }
 }
 
-/// Whether `submitted` is the holder's `recorded` decision on `requests`,
-/// the operation's pinned claim requests: both denials, or an approval with
-/// exactly one choice per requested claim, the recorded sharing for a claim
-/// recorded, and not sharing for one the review showed without a value
-/// (which records no choice). Read from the recorded decision alone, never
-/// the Profile now.
-fn same_choices(
-    requests: &[ClaimRequest],
-    recorded: &AuthorizationDecision,
-    submitted: &SubmittedDecision,
-) -> bool {
+/// Whether `submitted` is the holder's `recorded` decision: both denials, or
+/// an approval naming exactly the claims the review decided, each once, with
+/// the recorded sharing for a claim with a choice and no sharing for one the
+/// review showed without a value. A claim the review did not show, or one it
+/// showed left out, makes another decision. Read from the recorded decision
+/// alone, never the Profile now.
+fn same_choices(recorded: &AuthorizationDecision, submitted: &SubmittedDecision) -> bool {
     match (recorded, submitted) {
         (AuthorizationDecision::Deny, SubmittedDecision::Deny) => true,
-        // The whole decision of the review: every claim of the operation and
-        // every claim only the recipient's disclosure decided, each once with
-        // its recorded sharing. A further claim may only be one the review
-        // showed without a value, which recorded no choice.
         (
             AuthorizationDecision::Approve {
                 choices,
                 disclosed_only,
+                absent,
             },
             SubmittedDecision::Approve(submitted),
         ) => {
-            let recorded = |name: &str| {
-                choices
-                    .iter()
-                    .chain(disclosed_only)
-                    .find(|c| c.name == name)
-                    .map(|c| c.sharing)
-            };
-            let once = |name: &str| submitted.iter().filter(|(n, _)| n == name).count() == 1;
-            requests.iter().all(|r| once(&r.claim_name))
-                && disclosed_only.iter().all(|c| once(&c.name))
-                && submitted.iter().all(|(name, sharing)| {
-                    once(name)
-                        && match recorded(name) {
-                            Some(recorded) => recorded == *sharing,
-                            None => *sharing == ClaimSharing::None,
-                        }
-                })
+            let decided = choices
+                .iter()
+                .chain(disclosed_only)
+                .map(|c| (c.name.as_str(), c.sharing))
+                .chain(
+                    absent
+                        .iter()
+                        .map(|name| (name.as_str(), ClaimSharing::None)),
+                );
+            let mut count = 0;
+            for (name, sharing) in decided {
+                count += 1;
+                let mut named = submitted.iter().filter(|(n, _)| n == name);
+                match (named.next(), named.next()) {
+                    (Some((_, given)), None) if *given == sharing => {}
+                    _ => return false,
+                }
+            }
+            // Every submitted name is one of them: none beyond the review.
+            submitted.len() == count
         }
         _ => false,
     }
@@ -792,12 +797,15 @@ fn same_choices(
 /// and `shown`, the values the review showed for them in the same order: one
 /// choice per request, each one the request admits, sharing only a claim
 /// with a value; nothing else. Each shared choice carries its shown value.
+/// Beside them, the names of the claims shown without a value, which offer
+/// no choice.
 fn reviewed_choices(
     requests: &[ClaimRequest],
     shown: &[(String, Option<DisclosedValue>)],
     mut submitted: Vec<(String, ClaimSharing)>,
-) -> Result<Vec<ClaimChoice>, ConsentError> {
+) -> Result<(Vec<ClaimChoice>, Vec<String>), ConsentError> {
     let mut choices = Vec::with_capacity(requests.len());
+    let mut absent = Vec::new();
     for (request, (_, value)) in requests.iter().zip(shown) {
         let at = submitted
             .iter()
@@ -811,6 +819,7 @@ fn reviewed_choices(
         // sharing it is no refusal, so it records nothing and is reviewed
         // once a value exists (consent-flow.md, OIDC scope requests).
         if value.is_none() {
+            absent.push(name);
             continue;
         }
         choices.push(ClaimChoice {
@@ -825,7 +834,7 @@ fn reviewed_choices(
     if let Some((name, _)) = submitted.into_iter().next() {
         return Err(ConsentError::Choice(name));
     }
-    Ok(choices)
+    Ok((choices, absent))
 }
 
 #[cfg(test)]

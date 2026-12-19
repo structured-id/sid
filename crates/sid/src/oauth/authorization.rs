@@ -29,7 +29,7 @@ use sid_proto::sid::v1::{
 };
 use tracing::info;
 
-use super::{OAuth, OAuthError};
+use super::{OAuth, OAuthError, PresentationRefused};
 use crate::sign_in::SignIn;
 
 /// Why an authorization request is refused or failed.
@@ -612,7 +612,12 @@ impl OAuth {
             .await?;
         if consent_asked
             || self
-                .consent_owed(held.as_ref(), client, session.profile_id, &admitted)
+                .consent_owed(
+                    held.as_ref(),
+                    (client, issuer),
+                    session.profile_id,
+                    &admitted,
+                )
                 .await?
         {
             let now = Timestamp::now();
@@ -660,7 +665,7 @@ impl OAuth {
     async fn consent_owed(
         &self,
         held: Option<&sid_core::models::ConsentRecord>,
-        client: &OAuth2Client,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
         profile: ProfileId,
         admitted: &Admitted,
     ) -> Result<bool, AuthorizationError> {
@@ -698,9 +703,41 @@ impl OAuth {
         // no decision until a value exists; its absence is not a refusal.
         // The Profile is read only here, where that changes the answer.
         let values = self.current_values(profile).await?.values;
-        Ok(undecided
+        let valued: Vec<&ClaimRequest> = undecided
             .iter()
-            .any(|request| sid_core::models::consent::disclosed_for(request, &values).is_some()))
+            .filter(|request| sid_core::models::consent::disclosed_for(request, &values).is_some())
+            .collect();
+        if valued.is_empty() {
+            return Ok(false);
+        }
+        // At a foreign recipient's site, a claim its approved disclosure
+        // reviewed as absent stays omitted for the unchanged request, a value
+        // added since included: that absence describes the reviewed revision
+        // and a later review offers the value. Only the owner of the
+        // evidence reads that disclosure.
+        let (Some(owner), Some(_)) = (self.evidence_owner(issuer), &admitted.site_request) else {
+            return Ok(true);
+        };
+        let Some(approved) = self
+            .approved_disclosure(profile, client)
+            .await
+            .map_err(|e| OAuthError::unavailable("approved disclosure", e))?
+        else {
+            return Ok(true);
+        };
+        let absent = match owner
+            .review(profile, issuer.recipient_org, Some(&approved))
+            .await
+        {
+            Ok(reviewed) => reviewed.absent,
+            Err(PresentationRefused::Denied(_)) => return Ok(true),
+            Err(PresentationRefused::Unavailable(cause)) => {
+                return Err(OAuthError::unavailable("approved disclosure", cause).into());
+            }
+        };
+        Ok(valued
+            .iter()
+            .any(|request| !absent.contains(&request.claim_name)))
     }
 
     /// What the holder's consent `held` to `client` decides for a site's
@@ -1152,7 +1189,12 @@ impl OAuth {
                     Self::site_disclosure(held.as_ref(), &client, requested)?;
                 }
                 if self
-                    .consent_owed(held.as_ref(), &client, session.profile_id, &admitted)
+                    .consent_owed(
+                        held.as_ref(),
+                        (&client, &issuer),
+                        session.profile_id,
+                        &admitted,
+                    )
                     .await?
                 {
                     return Err(AuthorizationError::NotWaiting);
