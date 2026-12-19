@@ -48,7 +48,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
         )
         .unwrap(),
     );
-    assert_eq!(first.values, [phone.clone()]);
+    assert_eq!(first.values, std::slice::from_ref(&phone));
     assert!(!first.complete);
 
     // The name of the same revision joins it; nothing is erased.
@@ -104,7 +104,7 @@ fn a_kept_snapshot_follows_the_holders_decisions_only() {
         )
         .unwrap(),
     );
-    assert_eq!(newer.values, [vasily.clone()]);
+    assert_eq!(newer.values, std::slice::from_ref(&vasily));
     assert!(!newer.complete);
 
     // A late answer of revision 1 undoes nothing.

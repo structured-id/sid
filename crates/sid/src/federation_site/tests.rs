@@ -318,12 +318,16 @@ async fn a_direct_entry_is_served_only_with_its_sites_signed_request() {
 /// presented and the whole approved claims with their values.
 type Asked = Option<(Vec<(String, String)>, Vec<(String, String)>)>;
 
+/// The revision and sealed form of the approved disclosure a proof was
+/// given; none before any.
+type Given = Option<(u64, Vec<u8>)>;
+
 /// Records what each proof was asked to disclose and the revision of the
 /// approved disclosure it was given, and reviews and seals over the
 /// Profile's own values, whose rendering is the version reference.
 struct RecordedPresentations {
     asked: std::sync::Mutex<Vec<Asked>>,
-    approved: std::sync::Mutex<Vec<Option<(u64, Vec<u8>)>>>,
+    approved: std::sync::Mutex<Vec<Given>>,
     /// The claims each proof was told the holder declined.
     declined: std::sync::Mutex<Vec<Vec<String>>>,
     /// Whether each proof delivered the replacement its own approval

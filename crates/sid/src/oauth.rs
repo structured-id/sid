@@ -234,6 +234,14 @@ pub struct SiteDisclosure {
     pub declined: Vec<String>,
 }
 
+/// How one sign-in answers a site's request: the holder's decision for it,
+/// and the operation that completes the sign-in, if any.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SiteAnswer<'a> {
+    pub(crate) disclosure: Option<&'a SiteDisclosure>,
+    pub(crate) operation: Option<sid_core::models::AuthorizationOperationId>,
+}
+
 /// Why no proof was made for a sign-in.
 #[derive(Debug, thiserror::Error)]
 pub enum PresentationRefused {
@@ -417,10 +425,13 @@ impl OAuth {
         profile_id: ProfileId,
         nonce: Option<&str>,
         redirect_uri: &str,
-        disclosure: Option<&SiteDisclosure>,
-        operation: Option<sid_core::models::AuthorizationOperationId>,
+        answer: SiteAnswer<'_>,
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
+        let SiteAnswer {
+            disclosure,
+            operation,
+        } = answer;
         if issuer.recipient_org == self.installation_org {
             return Ok(None);
         }

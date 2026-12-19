@@ -143,7 +143,9 @@ impl SqliteBackend {
         profile: ProfileId,
         recipient: &BindingScope,
     ) -> SidResult<Option<ApprovedBindingDisclosure>> {
-        let row: Option<(i64, Vec<u8>, Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
+        // Revision, source, sealed, deciding operation and time, as stored.
+        type Row = (i64, Vec<u8>, Vec<u8>, Vec<u8>, String);
+        let row: Option<Row> = sqlx::query_as(
             "SELECT revision, source, sealed, decided_by, updated_at
              FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
         )

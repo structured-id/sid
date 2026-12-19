@@ -919,8 +919,10 @@ impl OAuth {
                 profile_id,
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
-                disclosure.as_ref(),
-                operation,
+                super::SiteAnswer {
+                    disclosure: disclosure.as_ref(),
+                    operation,
+                },
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(

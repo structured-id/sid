@@ -135,10 +135,7 @@ impl AdmittedDisclosure {
             String::from_utf8(text.to_vec()).ok()
         };
         let mut values = Vec::new();
-        loop {
-            let Some(schema_version) = part() else {
-                break;
-            };
+        while let Some(schema_version) = part() {
             values.push(AdmittedValue {
                 schema_version,
                 name: part()?,

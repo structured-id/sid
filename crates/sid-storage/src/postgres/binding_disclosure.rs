@@ -181,28 +181,15 @@ impl PostgresBackend {
         profile: ProfileId,
         recipient: &BindingScope,
     ) -> SidResult<Option<ApprovedBindingDisclosure>> {
-        let row: Option<(i64, Vec<u8>, Vec<u8>, AuthorizationOperationId, PgTime)> =
-            sqlx::query_as(
-                "SELECT revision, source, sealed, decided_by, updated_at
-                 FROM binding_disclosures WHERE profile_id = $1 AND recipient = $2",
-            )
-            .bind(profile)
-            .bind(recipient.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage("read a binding disclosure"))?;
-        row.map(|(revision, source, sealed, decided_by, updated_at)| {
-            Ok(ApprovedBindingDisclosure {
-                profile_id: profile,
-                recipient: recipient.clone(),
-                revision: u64::try_from(revision)
-                    .map_err(|_| SidError::Storage("a negative disclosure revision".into()))?,
-                source,
-                sealed,
-                decided_by,
-                updated_at: updated_at.jiff(),
-            })
-        })
-        .transpose()
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT recipient, revision, source, sealed, decided_by, updated_at
+             FROM binding_disclosures WHERE profile_id = $1 AND recipient = $2",
+        )
+        .bind(profile)
+        .bind(recipient.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage("read a binding disclosure"))?;
+        row.map(|row| disclosure_of(profile, row)).transpose()
     }
 }
