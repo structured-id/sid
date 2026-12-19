@@ -2015,6 +2015,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                 return Ok(DecisionOutcome::Replayed(held));
             }
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
+            DecisionStep::NotThisStep => return Ok(DecisionOutcome::NotThisStep),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         if matches!(decision, AuthorizationDecision::Approve { .. }) {

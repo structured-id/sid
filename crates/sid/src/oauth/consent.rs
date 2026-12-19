@@ -39,6 +39,14 @@ pub enum ConsentError {
     /// A claim choice the review did not offer, or one missing.
     #[error("claim {0}: not a choice the review offered")]
     Choice(String),
+    /// The presented openings are not exactly the values presented, each
+    /// opened as shown.
+    #[error("not the presented values: {0}")]
+    Presentation(String),
+    /// A decision submitted where only a presentation is taken, or the
+    /// reverse.
+    #[error("the operation does not await what was submitted")]
+    NotThisStep,
     #[error(transparent)]
     Store(#[from] SidError),
 }
@@ -91,9 +99,18 @@ pub struct ConsentReview {
     /// Each reviewed claim, in the order of `requests`, with the value
     /// approving discloses; none when the Profile holds no value.
     pub shown: Vec<(String, Option<DisclosedValue>)>,
+    /// For a review whose approval presents values to a federation site:
+    /// the root of the version reviewed, and the opening of each value the
+    /// site's request asks for. None otherwise.
+    pub presentable: Option<([u8; 32], Vec<FieldOpening>)>,
+    /// For an operation awaiting a presentation: the held disclosure the
+    /// holder's client presents. Nothing else of the review applies then.
+    pub presentation: Option<crate::oauth::HeldPresentation>,
     /// The value a decision on this revision and these shown values carries.
     pub csrf: [u8; 64],
 }
+
+use sid_core::models::binding_disclosure::FieldOpening;
 
 /// An operation's durable state, with the issuer continuation while its
 /// outcome is yet to be delivered.
@@ -102,10 +119,17 @@ pub struct FlowView {
     pub continuation: Option<url::Url>,
 }
 
-/// The user's decision as submitted: per claim, the sharing chosen.
+/// What was submitted on an operation: the user's decision (per claim, the
+/// sharing chosen, with the openings of the values presented to a
+/// federation site), or, for an operation awaiting a presentation, only the
+/// openings of the held values.
 pub enum SubmittedDecision {
-    Approve(Vec<(String, ClaimSharing)>),
+    Approve {
+        choices: Vec<(String, ClaimSharing)>,
+        presented: Vec<FieldOpening>,
+    },
     Deny,
+    Present(Vec<FieldOpening>),
 }
 
 /// A decision submitted on one reviewed revision of an operation, with the
@@ -200,6 +224,9 @@ struct Reviewed {
     requests: Vec<ClaimRequest>,
     shown: Vec<(String, Option<DisclosedValue>)>,
     basis: Option<ReviewBasis>,
+    /// The reviewed version's root and the opening of each value of it the
+    /// site's request asks for: what an approval presents.
+    presentable: Option<([u8; 32], Vec<FieldOpening>)>,
 }
 
 /// The evidence owner's version a foreign recipient's review showed, and the
@@ -420,6 +447,7 @@ impl OAuth {
                 requests: operation.claim_requests.clone(),
                 shown: operation.shown(&values.values),
                 basis: None,
+                presentable: None,
             });
         };
         // The composition and the revision come from one read of the
@@ -459,6 +487,14 @@ impl OAuth {
                 )
             })
             .collect();
+        // Only the values the site's request asks for and this source can
+        // present bare are opened for the holder's client.
+        let presented = presented_names(operation);
+        let openings: Vec<FieldOpening> = version
+            .openings
+            .into_iter()
+            .filter(|o| presented.contains(&o.name))
+            .collect();
         Ok(Reviewed {
             requests,
             shown,
@@ -466,6 +502,7 @@ impl OAuth {
                 source: version.source,
                 revision,
             }),
+            presentable: Some((version.root, openings)),
         })
     }
 
@@ -515,6 +552,76 @@ impl OAuth {
         Ok(replacement)
     }
 
+    /// What an operation awaiting a presentation presents: the recipient's
+    /// approved disclosure as committed, opened by its owner for exactly the
+    /// values the holder's consent presents to the site's request now, and
+    /// those names in ascending order. A consent changed so that nothing is
+    /// presented any more leaves nothing to present here.
+    async fn held_presentation(
+        &self,
+        issuer: &OidcIssuer,
+        client: &OAuth2Client,
+        operation: &AuthorizationOperation,
+    ) -> Result<(crate::oauth::HeldPresentation, Vec<String>), ConsentError> {
+        let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
+        let (held, names) = self.presented_from(client, operation).await?;
+        let presentation = owner
+            .held_presentation(operation.profile_id, issuer.recipient_org, &held, &names)
+            .await
+            .map_err(|e| match e {
+                crate::oauth::PresentationRefused::Denied(reason) => {
+                    tracing::info!(%reason, "no presentation for this recipient");
+                    ConsentError::NotFound
+                }
+                crate::oauth::PresentationRefused::Unavailable(cause) => {
+                    ConsentError::Store(SidError::Unavailable(cause))
+                }
+            })?;
+        Ok((presentation, names))
+    }
+
+    /// The recipient's approved disclosure `operation` presents from and the
+    /// names of the values the holder's consent presents to the site's
+    /// request now, in ascending order; when none is presented any more,
+    /// there is nothing to present.
+    async fn presented_from(
+        &self,
+        client: &OAuth2Client,
+        operation: &AuthorizationOperation,
+    ) -> Result<
+        (
+            sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+            Vec<String>,
+        ),
+        ConsentError,
+    > {
+        let requested = operation
+            .site_request
+            .as_deref()
+            .ok_or(ConsentError::NotFound)?;
+        let consent = self
+            .storage
+            .get_consent_by_client(operation.profile_id, &operation.client_id)
+            .await?;
+        let disclosure = Self::site_disclosure(consent.as_ref(), client, requested)
+            .map_err(|_| ConsentError::NotFound)?
+            .ok_or(ConsentError::NotFound)?;
+        let mut names: Vec<String> = disclosure
+            .presented
+            .iter()
+            .map(|g| g.claim_name.clone())
+            .collect();
+        if names.is_empty() {
+            return Err(ConsentError::NotFound);
+        }
+        names.sort_unstable();
+        let held = self
+            .approved_disclosure(operation.profile_id, client)
+            .await?
+            .ok_or(ConsentError::NotFound)?;
+        Ok((held, names))
+    }
+
     /// The operation `id` at `issuer`, for `session`, the browser's IdP
     /// session: live, and the one the operation is bound to.
     async fn session_operation(
@@ -554,7 +661,10 @@ impl OAuth {
         let (operation, session) = self
             .session_operation(sign_in, issuer, session, id, now)
             .await?;
-        if operation.status != AuthorizationStatus::AwaitingConsent || operation.is_expired_at(now)
+        if !matches!(
+            operation.status,
+            AuthorizationStatus::AwaitingConsent | AuthorizationStatus::AwaitingPresentation
+        ) || operation.is_expired_at(now)
         {
             return Err(ConsentError::NotFound);
         }
@@ -576,6 +686,37 @@ impl OAuth {
             .await?
             .and_then(|p| p.formatted_name().or(p.username.clone()))
             .unwrap_or_default();
+        let mut csrf = [0u8; 64];
+        csrf[..32].copy_from_slice(&BrowserCsrf::bound(
+            &token,
+            &csrf_context(operation.id, operation.revision),
+        ));
+        if operation.status == AuthorizationStatus::AwaitingPresentation {
+            // The held disclosure as committed, opened by its owner: the
+            // Profile now is not read.
+            let (presentation, names) = self.held_presentation(issuer, &client, &operation).await?;
+            csrf[32..].copy_from_slice(&BrowserCsrf::bound(
+                &token,
+                &presentation_context(
+                    operation.id,
+                    operation.revision,
+                    presentation.revision,
+                    &names,
+                ),
+            ));
+            return Ok(ConsentReview {
+                csrf,
+                issuer: issuer.canonical_url.clone(),
+                client,
+                resource: resource.indicator.to_string(),
+                identity,
+                requests: Vec::new(),
+                shown: Vec::new(),
+                presentable: None,
+                presentation: Some(presentation),
+                operation,
+            });
+        }
         let reviewed = self.reviewed(issuer, &client, &operation).await?;
         let held = self
             .storage
@@ -588,11 +729,6 @@ impl OAuth {
         // than approve another disclosure or restore an ended grant. For a
         // foreign recipient it binds the reviewed version and the approved
         // disclosure's revision too.
-        let mut csrf = [0u8; 64];
-        csrf[..32].copy_from_slice(&BrowserCsrf::bound(
-            &token,
-            &csrf_context(operation.id, operation.revision),
-        ));
         csrf[32..].copy_from_slice(&BrowserCsrf::bound(
             &token,
             &shown_context(operation.id, operation.revision, &reviewed, held.as_ref()),
@@ -605,6 +741,8 @@ impl OAuth {
             identity,
             requests: reviewed.requests,
             shown: reviewed.shown,
+            presentable: reviewed.presentable,
+            presentation: None,
             operation,
         })
     }
@@ -646,14 +784,58 @@ impl OAuth {
         {
             return Ok(self.view(issuer, operation, now));
         }
+        // The issuer decides what an operation takes: a decision while it
+        // awaits consent, only a presentation while it awaits one. The store
+        // applies the same rule at the commit.
+        let presents = matches!(decision, SubmittedDecision::Present(_));
+        if matches!(
+            operation.status,
+            AuthorizationStatus::AwaitingConsent | AuthorizationStatus::AwaitingPresentation
+        ) && presents != (operation.status == AuthorizationStatus::AwaitingPresentation)
+        {
+            return Err(ConsentError::NotThisStep);
+        }
         let (decision, shown, held, replacement) = match decision {
             SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None, None),
+            // The held disclosure, presented as it stands: bound to the same
+            // revision and names its review showed, and exactly those
+            // values. Nothing is granted or replaced.
+            SubmittedDecision::Present(presented) => {
+                let client = self
+                    .storage
+                    .get_oauth2_client(&operation.client_id)
+                    .await?
+                    .filter(|c| c.active)
+                    .ok_or(ConsentError::NotFound)?;
+                let (held, names) = self.held_presentation(issuer, &client, &operation).await?;
+                if !BrowserCsrf::bound_matches(
+                    content,
+                    &token,
+                    &presentation_context(id, revision, held.revision, &names),
+                ) {
+                    return Err(ConsentError::Stale);
+                }
+                check_presented(&presented, &names)?;
+                // Each value opened exactly as the owner opens the held
+                // revision: nothing else is presented.
+                if presented != held.shared {
+                    return Err(ConsentError::Presentation(
+                        "a value is not opened as the held disclosure opens it".into(),
+                    ));
+                }
+                (
+                    AuthorizationDecision::Present { presented },
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            }
             // Read against the claim requests pinned on the operation and the
             // values the review showed: a registration or a value changed
             // meanwhile never turns this approval into another disclosure.
             // The store checks the same values again inside the commit, so
             // a change landing after this check is caught there too.
-            SubmittedDecision::Approve(choices) => {
+            SubmittedDecision::Approve { choices, presented } => {
                 let client = self
                     .storage
                     .get_oauth2_client(&operation.client_id)
@@ -674,6 +856,28 @@ impl OAuth {
                 }
                 let (reviewed_all, absent) =
                     reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
+                // The values this approval presents to the site, each opened
+                // by the holder's client exactly as the review opened it.
+                let presents: Vec<String> = match &reviewed.presentable {
+                    None => Vec::new(),
+                    Some(_) => {
+                        let asked = presented_names(&operation);
+                        reviewed_all
+                            .iter()
+                            .filter(|c| c.sharing != ClaimSharing::None && asked.contains(&c.name))
+                            .map(|c| c.name.clone())
+                            .collect()
+                    }
+                };
+                check_presented(&presented, &presents)?;
+                if let Some((_, shown_openings)) = &reviewed.presentable
+                    && let Some(other) = presented.iter().find(|o| !shown_openings.contains(o))
+                {
+                    return Err(ConsentError::Presentation(format!(
+                        "{} is not opened as the review opened it",
+                        other.name
+                    )));
+                }
                 let replacement = match reviewed.basis {
                     None => None,
                     // The absent claims with the conditions the review showed.
@@ -711,6 +915,7 @@ impl OAuth {
                         choices,
                         disclosed_only,
                         absent,
+                        presented,
                     },
                     reviewed.shown,
                     held,
@@ -741,6 +946,7 @@ impl OAuth {
         {
             DecisionOutcome::Recorded(op) | DecisionOutcome::Replayed(op) => op,
             DecisionOutcome::Conflict | DecisionOutcome::Stale => return Err(ConsentError::Stale),
+            DecisionOutcome::NotThisStep => return Err(ConsentError::NotThisStep),
             DecisionOutcome::NotFound => return Err(ConsentError::NotFound),
         };
         Ok(self.view(issuer, decided, now))
@@ -782,6 +988,51 @@ impl OAuth {
     }
 }
 
+/// The claims of `operation`'s site request this source presents bare: the
+/// values an approval may present to the site.
+fn presented_names(operation: &AuthorizationOperation) -> Vec<String> {
+    operation
+        .site_request
+        .iter()
+        .flatten()
+        .filter(|r| super::authorization::provable(r))
+        .map(|r| r.claim_name.clone())
+        .collect()
+}
+
+/// That `openings` open exactly `expected`, each once, in ascending order
+/// of name: the presentation names nothing more and leaves nothing out.
+fn check_presented(openings: &[FieldOpening], expected: &[String]) -> Result<(), ConsentError> {
+    let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    let named: Vec<&str> = openings.iter().map(|o| o.name.as_str()).collect();
+    if named != expected {
+        return Err(ConsentError::Presentation(format!(
+            "the presented values are {named:?}, not {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The context binding a presentation's CSRF value: the operation and
+/// revision, the approved disclosure's revision it presents and the names
+/// presented. A disclosure replaced since makes it stale.
+fn presentation_context(
+    id: AuthorizationOperationId,
+    revision: u64,
+    held_revision: u64,
+    names: &[String],
+) -> Vec<u8> {
+    let mut context = csrf_context(id, revision);
+    context.extend_from_slice(b":present:");
+    context.extend_from_slice(&held_revision.to_be_bytes());
+    for name in names {
+        context.push(0);
+        context.extend_from_slice(name.as_bytes());
+    }
+    context
+}
+
 /// Whether `submitted` is the holder's `recorded` decision: both denials, or
 /// an approval naming exactly the claims the review decided, each once, with
 /// the recorded sharing for a claim with a choice and no sharing for one the
@@ -791,14 +1042,24 @@ impl OAuth {
 fn same_choices(recorded: &AuthorizationDecision, submitted: &SubmittedDecision) -> bool {
     match (recorded, submitted) {
         (AuthorizationDecision::Deny, SubmittedDecision::Deny) => true,
+        (AuthorizationDecision::Present { presented }, SubmittedDecision::Present(submitted)) => {
+            presented == submitted
+        }
         (
             AuthorizationDecision::Approve {
                 choices,
                 disclosed_only,
                 absent,
+                presented,
             },
-            SubmittedDecision::Approve(submitted),
+            SubmittedDecision::Approve {
+                choices: submitted,
+                presented: submitted_presented,
+            },
         ) => {
+            if presented != submitted_presented {
+                return false;
+            }
             let decided = choices
                 .iter()
                 .chain(disclosed_only)

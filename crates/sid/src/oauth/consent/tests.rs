@@ -89,13 +89,12 @@ fn a_claim_without_a_value_cannot_be_shared() {
 fn a_retry_matches_only_the_recorded_decision() {
     let mut shown = shown();
     shown[1].1 = None;
-    let submitted = |given: &[(&str, ClaimSharing)]| {
-        SubmittedDecision::Approve(
-            given
-                .iter()
-                .map(|(name, sharing)| ((*name).to_string(), *sharing))
-                .collect(),
-        )
+    let submitted = |given: &[(&str, ClaimSharing)]| SubmittedDecision::Approve {
+        choices: given
+            .iter()
+            .map(|(name, sharing)| ((*name).to_string(), *sharing))
+            .collect(),
+        presented: Vec::new(),
     };
     let first = [
         ("email", ClaimSharing::Subscribed),
@@ -122,6 +121,7 @@ fn a_retry_matches_only_the_recorded_decision() {
         choices,
         disclosed_only: vec![given_name],
         absent,
+        presented: Vec::new(),
     };
     let same = |given: &[(&str, ClaimSharing)]| same_choices(&recorded, &submitted(given));
     let whole = [

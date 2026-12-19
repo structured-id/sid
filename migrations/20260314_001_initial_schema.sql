@@ -1712,7 +1712,7 @@ CREATE TABLE authorization_operations (
     expires_at timestamp with time zone NOT NULL,
     decided_at timestamp with time zone,
     CONSTRAINT authorization_operations_pkey PRIMARY KEY (id),
-    CONSTRAINT authorization_operations_status_check CHECK ((status = ANY (ARRAY['awaiting_consent'::text, 'approved'::text, 'denied'::text, 'completed'::text, 'expired'::text]))),
+    CONSTRAINT authorization_operations_status_check CHECK ((status = ANY (ARRAY['awaiting_consent'::text, 'awaiting_presentation'::text, 'approved'::text, 'presented'::text, 'denied'::text, 'completed'::text, 'expired'::text]))),
     CONSTRAINT authorization_operations_revision_check CHECK ((revision >= 0)),
     CONSTRAINT authorization_operations_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT authorization_operations_resource_id_fkey FOREIGN KEY (resource_id) REFERENCES protected_resources(id),

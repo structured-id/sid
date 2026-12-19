@@ -49,6 +49,10 @@ pub(crate) fn consent_refusal(e: sid::oauth::consent::ConsentError) -> Status {
             "choices",
             format!("claim {claim}: not a choice the review offered"),
         ),
+        E::Presentation(what) => sid_infra::grpc_error::refuse::invalid_field("presented", what),
+        E::NotThisStep => Status::failed_precondition(
+            "the authorization operation does not await what was submitted",
+        ),
         E::Store(e) => storage_failure(e),
     }
 }

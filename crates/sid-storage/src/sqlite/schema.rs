@@ -1824,7 +1824,7 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL
-                                CHECK (status IN ('awaiting_consent', 'approved', 'denied', 'completed', 'expired')),
+                                CHECK (status IN ('awaiting_consent', 'awaiting_presentation', 'approved', 'presented', 'denied', 'completed', 'expired')),
     revision                INTEGER NOT NULL CHECK (revision >= 0),
     decision                TEXT,
     created_at              TEXT NOT NULL,

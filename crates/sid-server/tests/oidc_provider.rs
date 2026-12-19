@@ -2464,6 +2464,7 @@ fn approval() -> sid_core::models::AuthorizationDecision {
         choices: vec![],
         disclosed_only: vec![],
         absent: vec![],
+        presented: vec![],
     }
 }
 
@@ -2745,6 +2746,7 @@ async fn the_consent_service_records_the_reviewed_decision() {
         csrf_token: review.csrf_token.clone(),
         decision: ConsentDecision::Approve as i32,
         choices: vec![],
+        presented: vec![],
     };
     let state = service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3085,6 +3087,7 @@ impl ConsentCalls<'_> {
                     csrf_token: csrf.to_vec(),
                     decision: ConsentDecision::Approve as i32,
                     choices: vec![],
+                    presented: vec![],
                 },
             )
             .await
@@ -3375,6 +3378,7 @@ async fn a_refused_claim_is_not_asked_again_but_a_new_one_is() {
                 csrf_token: review.csrf_token.clone(),
                 decision: ConsentDecision::Approve as i32,
                 choices: choices_sharing(&review, &[]),
+                presented: vec![],
             },
         ))
         .await
@@ -3448,6 +3452,7 @@ async fn an_absent_value_is_not_recorded_as_a_refusal() {
                 csrf_token: review.csrf_token.clone(),
                 decision: ConsentDecision::Approve as i32,
                 choices: choices_sharing(&review, &[]),
+                presented: vec![],
             },
         ))
         .await
@@ -3523,6 +3528,7 @@ async fn a_lost_reply_retry_answers_the_recorded_approval() {
         csrf_token: review.csrf_token.clone(),
         decision: ConsentDecision::Approve as i32,
         choices: choices_sharing(&review, &["given_name"]),
+        presented: vec![],
     };
     service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3619,6 +3625,7 @@ async fn a_value_changed_after_the_review_makes_the_decision_stale() {
         csrf_token: r.csrf_token.clone(),
         decision: ConsentDecision::Approve as i32,
         choices: choices_sharing(r, &["given_name"]),
+        presented: vec![],
     };
     let stale = service
         .submit_consent(from_sign_in_page(&browser, submit(&shown)))
@@ -3671,16 +3678,7 @@ async fn only_the_holders_decision_lets_a_client_without_claims_in() {
     assert_eq!(refused["error"], "consent_required");
     assert!(!refused.contains_key("code"));
 
-    decide(
-        &browser,
-        operation,
-        sid_core::models::AuthorizationDecision::Approve {
-            choices: vec![],
-            disclosed_only: vec![],
-            absent: vec![],
-        },
-    )
-    .await;
+    decide(&browser, operation, approval()).await;
     assert!(redirect_query(&browser.get(&continuation).await, REDIRECT_URI).contains_key("code"));
     assert!(redirect_query(&browser.get(&request).await, REDIRECT_URI).contains_key("code"));
     assert!(redirect_query(&browser.get(&silent).await, REDIRECT_URI).contains_key("code"));
@@ -3708,16 +3706,7 @@ async fn a_decided_request_reads_no_profile_values() {
     let browser = browser_reviewing(LOGIN_URL).await;
     let request = with_query(&browser.authorize, &authorize_query(REDIRECT_URI));
     let (operation, continuation) = consent_redirect(&browser, &browser.get(&request).await);
-    decide(
-        &browser,
-        operation,
-        sid_core::models::AuthorizationDecision::Approve {
-            choices: vec![],
-            disclosed_only: vec![],
-            absent: vec![],
-        },
-    )
-    .await;
+    decide(&browser, operation, approval()).await;
     assert!(redirect_query(&browser.get(&continuation).await, REDIRECT_URI).contains_key("code"));
 
     browser.user.svc.mock_storage.fail_contact_reads();
@@ -3845,6 +3834,7 @@ async fn an_approval_grants_the_disclosure_the_review_showed() {
                     name: "email".into(),
                     sharing: ClaimSharing::Static as i32,
                 }],
+                presented: vec![],
             },
         ))
         .await
@@ -3903,16 +3893,7 @@ async fn the_continuation_keeps_the_requested_assurance() {
         )
         .await
         .unwrap();
-    decide(
-        &browser,
-        raised.id,
-        sid_core::models::AuthorizationDecision::Approve {
-            choices: vec![],
-            disclosed_only: vec![],
-            absent: vec![],
-        },
-    )
-    .await;
+    decide(&browser, raised.id, approval()).await;
     let issuer = browser.authorize.trim_end_matches("/oauth2/authorize");
     let continuation =
         sid::oauth::authorization::operation_continuation(issuer, "test-client", raised.id)
@@ -3964,16 +3945,7 @@ async fn an_approved_operation_that_expired_issues_no_code() {
         )
         .await
         .unwrap();
-    decide(
-        &browser,
-        live.id,
-        sid_core::models::AuthorizationDecision::Approve {
-            choices: vec![],
-            disclosed_only: vec![],
-            absent: vec![],
-        },
-    )
-    .await;
+    decide(&browser, live.id, approval()).await;
     let continued =
         sid::oauth::authorization::operation_continuation(issuer, "test-client", live.id).unwrap();
     let issued = redirect_query(&browser.get(continued.as_str()).await, REDIRECT_URI);
@@ -3992,16 +3964,7 @@ async fn an_approved_operation_that_expired_issues_no_code() {
         )
         .await
         .unwrap();
-    decide(
-        &browser,
-        lapsing.id,
-        sid_core::models::AuthorizationDecision::Approve {
-            choices: vec![],
-            disclosed_only: vec![],
-            absent: vec![],
-        },
-    )
-    .await;
+    decide(&browser, lapsing.id, approval()).await;
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
 
     let continuation =
@@ -4060,16 +4023,7 @@ async fn the_consent_page_reads_its_context_by_the_operations_continuation() {
 
     // A decided operation is still the one this issuer holds: the page
     // follows it to its end.
-    decide(
-        &browser,
-        operation,
-        sid_core::models::AuthorizationDecision::Approve {
-            choices: vec![],
-            disclosed_only: vec![],
-            absent: vec![],
-        },
-    )
-    .await;
+    decide(&browser, operation, approval()).await;
     assert!(sign_in_context(svc, &rd, None).await.is_ok());
 }
 
@@ -4110,6 +4064,7 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         csrf_token: csrf,
         decision: ConsentDecision::Approve as i32,
         choices: vec![],
+        presented: vec![],
     };
     let reason = |status: tonic::Status| {
         status
@@ -4247,6 +4202,7 @@ async fn a_delayed_approval_never_restores_a_disconnected_consent() {
                 csrf_token: review.csrf_token.clone(),
                 decision: ConsentDecision::Approve as i32,
                 choices: vec![],
+                presented: vec![],
             },
         ))
         .await;
@@ -4323,6 +4279,7 @@ async fn an_attestation_the_installation_cannot_deliver_is_never_approved() {
                 csrf_token: review.csrf_token.clone(),
                 decision: ConsentDecision::Approve as i32,
                 choices: choices_sharing(&review, &["passport_verified"]),
+                presented: vec![],
             },
         ))
         .await
@@ -6285,6 +6242,7 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
                 csrf_token: review.csrf_token,
                 decision: ConsentDecision::Approve as i32,
                 choices: vec![],
+                presented: vec![],
             },
             &cookie,
             &b.issuer,

@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use sid::oauth::consent::{ConsentReview, FlowView, Submission, SubmittedDecision};
 use sid_authn::registered_client::{claim_request_to_wire, level_to_wire};
+use sid_core::models::binding_disclosure::FieldOpening as Opening;
 use sid_core::models::consent::allowed_sharing;
 use sid_core::models::{
     AuthorizationOperationId, AuthorizationStatus, ClaimSharing as Sharing, ClaimType,
 };
 use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
 use sid_proto::sid::v1::authn::{
-    AuthorizationStep, ClaimSharing, ConsentClaim, ConsentDecision, ConsentDetails, FlowState,
-    GetConsentRequest, GetFlowStateRequest, SubmitConsentRequest,
+    AuthorizationStep, ClaimSharing, ConsentClaim, ConsentDecision, ConsentDetails, FieldOpening,
+    FlowState, GetConsentRequest, GetFlowStateRequest, HeldPresentation, SubmitConsentRequest,
 };
 use sid_proto::sid::v1::ids::AuthorizationOperationId as WireOperationId;
 use tonic::{Request, Response, Status};
@@ -61,8 +62,55 @@ fn wire_sharing(sharing: Sharing) -> ClaimSharing {
     }
 }
 
+fn wire_opening(opening: &Opening) -> FieldOpening {
+    FieldOpening {
+        name: opening.name.clone(),
+        schema_version: opening.schema_version.clone(),
+        value: opening.value.clone(),
+        salt: opening.salt.to_vec(),
+        leaf_index: opening.leaf_index,
+        siblings: opening.siblings.iter().map(|s| s.to_vec()).collect(),
+    }
+}
+
+/// An opening as the browser sent it: a salt and every sibling of 32 bytes.
+#[allow(clippy::result_large_err)]
+fn opening_of(wire: &FieldOpening) -> Result<Opening, Status> {
+    let refuse =
+        |what: &'static str| sid_infra::grpc_error::refuse::invalid_field("presented", what);
+    let hash = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).map_err(|_| refuse("32-byte hashes"));
+    Ok(Opening {
+        name: wire.name.clone(),
+        schema_version: wire.schema_version.clone(),
+        value: wire.value.clone(),
+        salt: hash(&wire.salt)?,
+        leaf_index: wire.leaf_index,
+        siblings: wire
+            .siblings
+            .iter()
+            .map(|s| hash(s))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 fn details(review: ConsentReview) -> ConsentDetails {
+    let step = match review.presentation {
+        Some(_) => AuthorizationStep::AwaitingPresentation,
+        None => AuthorizationStep::AwaitingConsent,
+    };
+    let (root, openings) = review
+        .presentable
+        .as_ref()
+        .map(|(root, openings)| (root.to_vec(), openings.as_slice()))
+        .unwrap_or_default();
     ConsentDetails {
+        step: step as i32,
+        root,
+        presentation: review.presentation.as_ref().map(|held| HeldPresentation {
+            revision: held.revision,
+            root: held.root.to_vec(),
+            shared: held.shared.iter().map(wire_opening).collect(),
+        }),
         operation_id: Some(wire_operation(review.operation.id)),
         revision: review.operation.revision,
         csrf_token: review.csrf.to_vec(),
@@ -90,6 +138,10 @@ fn details(review: ConsentReview) -> ConsentDetails {
                     ClaimType::Data => shown.value.clone(),
                     ClaimType::Attestation => shown.verified.unwrap_or(false).to_string(),
                 }),
+                opening: openings
+                    .iter()
+                    .find(|o| o.name == request.claim_name)
+                    .map(wire_opening),
             })
             .collect(),
         identity_display_name: review.identity,
@@ -103,7 +155,9 @@ fn details(review: ConsentReview) -> ConsentDetails {
 fn state(view: FlowView) -> FlowState {
     let step = match view.operation.status {
         AuthorizationStatus::AwaitingConsent => AuthorizationStep::AwaitingConsent,
+        AuthorizationStatus::AwaitingPresentation => AuthorizationStep::AwaitingPresentation,
         AuthorizationStatus::Approved => AuthorizationStep::Approved,
+        AuthorizationStatus::Presented => AuthorizationStep::Presented,
         AuthorizationStatus::Denied => AuthorizationStep::Denied,
         AuthorizationStatus::Completed => AuthorizationStep::Completed,
         AuthorizationStatus::Expired => AuthorizationStep::Expired,
@@ -113,7 +167,9 @@ fn state(view: FlowView) -> FlowState {
         && matches!(
             step,
             AuthorizationStep::AwaitingConsent
+                | AuthorizationStep::AwaitingPresentation
                 | AuthorizationStep::Approved
+                | AuthorizationStep::Presented
                 | AuthorizationStep::Denied
         )
         && view.operation.is_expired_at(jiff::Timestamp::now())
@@ -129,30 +185,39 @@ fn state(view: FlowView) -> FlowState {
     }
 }
 
-/// The decision a submission carries; an unspecified decision or sharing is
-/// a malformed request, not a choice.
+/// What a submission carries: a decision, or, with the decision left
+/// unspecified, a presentation of the held disclosure. An unspecified
+/// sharing is a malformed request, not a choice.
 #[allow(clippy::result_large_err)]
 fn submitted(request: &SubmitConsentRequest) -> Result<SubmittedDecision, Status> {
     let refuse = |field: &'static str, what: &'static str| {
         sid_infra::grpc_error::refuse::invalid_field(field, what)
     };
+    let presented = request
+        .presented
+        .iter()
+        .map(opening_of)
+        .collect::<Result<Vec<_>, _>>()?;
     match ConsentDecision::try_from(request.decision) {
         Ok(ConsentDecision::Deny) => Ok(SubmittedDecision::Deny),
-        Ok(ConsentDecision::Approve) => request
-            .choices
-            .iter()
-            .map(|choice| {
-                let sharing = match ClaimSharing::try_from(choice.sharing) {
-                    Ok(ClaimSharing::None) => Sharing::None,
-                    Ok(ClaimSharing::Static) => Sharing::Static,
-                    Ok(ClaimSharing::Subscribed) => Sharing::Subscribed,
-                    _ => return Err(refuse("choices.sharing", "a sharing choice")),
-                };
-                Ok((choice.name.clone(), sharing))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(SubmittedDecision::Approve),
-        _ => Err(refuse("decision", "approve or deny")),
+        Ok(ConsentDecision::Approve) => {
+            let choices = request
+                .choices
+                .iter()
+                .map(|choice| {
+                    let sharing = match ClaimSharing::try_from(choice.sharing) {
+                        Ok(ClaimSharing::None) => Sharing::None,
+                        Ok(ClaimSharing::Static) => Sharing::Static,
+                        Ok(ClaimSharing::Subscribed) => Sharing::Subscribed,
+                        _ => return Err(refuse("choices.sharing", "a sharing choice")),
+                    };
+                    Ok((choice.name.clone(), sharing))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(SubmittedDecision::Approve { choices, presented })
+        }
+        Ok(ConsentDecision::Unspecified) => Ok(SubmittedDecision::Present(presented)),
+        Err(_) => Err(refuse("decision", "approve, deny, or a presentation")),
     }
 }
 

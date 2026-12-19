@@ -157,6 +157,12 @@ pub struct PresentedSignIn<'a> {
     pub recipient: OrgId,
     /// The Profile's Binding to that organization: the token's subject.
     pub binding: sid_core::models::BindingId,
+    /// The openings of the values presented, as the holder's client built
+    /// and checked them, in ascending order of name: exactly the values of
+    /// `disclosure`'s `presented`. The owner compares each with its own
+    /// opening of the approved disclosure before it presents anything, and
+    /// presents only these.
+    pub openings: &'a [sid_core::models::binding_disclosure::FieldOpening],
     /// The request's `nonce`, never empty.
     pub challenge: &'a str,
     /// The request's exact `redirect_uri`.
@@ -182,6 +188,25 @@ pub struct ReviewedSource {
     /// owner opened it: a review replaces that disclosure as a whole, so it
     /// shows them beside what the requesting client asks.
     pub kept: Vec<sid_core::models::consent::ClaimRequest>,
+    /// The root of that version's field tree.
+    pub root: [u8; 32],
+    /// The opening at `root` of each value the version holds for the
+    /// claims reviewed, which the holder's client checks before it approves
+    /// presenting it.
+    pub openings: Vec<sid_core::models::binding_disclosure::FieldOpening>,
+}
+
+/// The recipient's approved disclosure a sign-in presents as it stands,
+/// opened by the owner of its evidence for the holder's client: nothing of
+/// the Profile now is read.
+#[derive(Debug, Clone)]
+pub struct HeldPresentation {
+    /// The approved revision.
+    pub revision: u64,
+    /// The root of the version that revision was approved over.
+    pub root: [u8; 32],
+    /// The opening of each value asked for that the revision shares.
+    pub shared: Vec<sid_core::models::binding_disclosure::FieldOpening>,
 }
 
 /// An approval to seal: the holder's whole reviewed disclosure to one
@@ -275,6 +300,17 @@ pub trait OwnPresentations: Send + Sync {
     /// reviewed version the approved claims need, opaque to this
     /// installation, which keeps it with the decision.
     async fn seal(&self, approval: ApprovalToSeal<'_>) -> Result<Vec<u8>, SealRefused>;
+
+    /// The openings of `names`, the values a sign-in presents from `held`,
+    /// the recipient's approved disclosure of `profile` as committed, for
+    /// the holder's client to check and present.
+    async fn held_presentation(
+        &self,
+        profile: ProfileId,
+        recipient: OrgId,
+        held: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        names: &[String],
+    ) -> Result<HeldPresentation, PresentationRefused>;
 }
 
 /// Whether the federation site `client` was registered from still stands
@@ -419,7 +455,10 @@ impl OAuth {
         profile_id: ProfileId,
         nonce: Option<&str>,
         redirect_uri: &str,
-        disclosure: Option<&SiteDisclosure>,
+        (disclosure, openings): (
+            Option<&SiteDisclosure>,
+            &[sid_core::models::binding_disclosure::FieldOpening],
+        ),
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
         if issuer.recipient_org == self.installation_org {
@@ -453,6 +492,7 @@ impl OAuth {
                 profile: profile_id,
                 recipient: issuer.recipient_org,
                 binding,
+                openings,
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,

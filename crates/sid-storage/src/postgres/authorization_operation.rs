@@ -423,6 +423,7 @@ impl AuthorizationOperationStore for PostgresBackend {
                 return Ok(DecisionOutcome::Replayed(stored));
             }
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
+            DecisionStep::NotThisStep => return Ok(DecisionOutcome::NotThisStep),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         // An approval grants a reusable consent: its client must still be
@@ -474,7 +475,8 @@ impl AuthorizationOperationStore for PostgresBackend {
                 }
                 Some(current)
             }
-            AuthorizationDecision::Deny => None,
+            // A denial grants nothing; a presentation decides nothing.
+            AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
         };
         // The relationship's approved disclosure, replaced with the decision
         // only over the revision its review read.

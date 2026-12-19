@@ -18,6 +18,32 @@ use uuid::Uuid;
 use super::consent::ClaimRequest;
 use super::{AuthorizationOperationId, BindingScope, ProfileId};
 
+/// A field value opened at a Profile version's root, as the holder's client
+/// built and checked it: its schema, name, value, salt, leaf index and path.
+/// The owner of the Profile's evidence compares it with its own opening of
+/// the same value before it presents it; it supplies none itself.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldOpening {
+    pub name: String,
+    pub schema_version: String,
+    /// The value in the schema's canonical representation.
+    pub value: Vec<u8>,
+    pub salt: [u8; 32],
+    pub leaf_index: u32,
+    /// The sibling hashes from the leaf up to the root.
+    pub siblings: Vec<[u8; 32]>,
+}
+
+// The value and salt are the holder's: only the field is printed.
+impl std::fmt::Debug for FieldOpening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldOpening")
+            .field("name", &self.name)
+            .field("leaf_index", &self.leaf_index)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The holder's decision that committed a disclosure revision, as the
 /// operation that made it names it: an authorization operation of this
 /// issuer, or another decision its owner verified.

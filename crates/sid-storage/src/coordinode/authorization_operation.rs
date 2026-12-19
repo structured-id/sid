@@ -268,6 +268,9 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     };
                 }
                 DecisionStep::Conflict => return Ok(Decision::Abandon(DecisionOutcome::Conflict)),
+                DecisionStep::NotThisStep => {
+                    return Ok(Decision::Abandon(DecisionOutcome::NotThisStep));
+                }
                 DecisionStep::NotFound => return Ok(Decision::Abandon(DecisionOutcome::NotFound)),
             };
             // An approval grants a reusable consent: its client must still be
@@ -312,7 +315,8 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     }
                     current
                 }
-                AuthorizationDecision::Deny => None,
+                // A denial grants nothing; a presentation decides nothing.
+                AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
             };
             // The relationship's approved disclosure, replaced with the
             // decision only over the revision its review read.

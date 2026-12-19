@@ -9,7 +9,9 @@ use crate::models::consent::{ClaimRequest, ClaimType, ConsentMode, ConsentRecord
 fn statuses_read_back_exactly() {
     for status in [
         AuthorizationStatus::AwaitingConsent,
+        AuthorizationStatus::AwaitingPresentation,
         AuthorizationStatus::Approved,
+        AuthorizationStatus::Presented,
         AuthorizationStatus::Denied,
         AuthorizationStatus::Completed,
         AuthorizationStatus::Expired,
@@ -87,6 +89,7 @@ fn approve() -> AuthorizationDecision {
         choices: vec![choice("email", ClaimSharing::Static)],
         disclosed_only: Vec::new(),
         absent: Vec::new(),
+        presented: Vec::new(),
     }
 }
 
@@ -145,6 +148,61 @@ fn a_repeat_replays_and_another_decision_conflicts() {
     assert_eq!(
         approved.decide(op.session_id, 0, &approve(), now),
         DecisionStep::Replayed
+    );
+}
+
+fn opening(name: &str) -> crate::models::binding_disclosure::FieldOpening {
+    crate::models::binding_disclosure::FieldOpening {
+        name: name.into(),
+        schema_version: "1".into(),
+        value: b"v".to_vec(),
+        salt: [7; 32],
+        leaf_index: 0,
+        siblings: vec![[1; 32]],
+    }
+}
+
+/// An operation awaiting a presentation takes the presented openings and
+/// nothing else: no approval or denial is recorded over the holder's
+/// standing consent, and one awaiting consent takes no presentation. A
+/// lost reply replays; another set of openings conflicts.
+#[test]
+fn a_presentation_is_taken_only_where_one_is_awaited() {
+    let now = Timestamp::now();
+    let mut op = operation(now);
+    let present = AuthorizationDecision::Present {
+        presented: vec![opening("email")],
+    };
+    assert_eq!(
+        op.decide(op.session_id, 0, &present, now),
+        DecisionStep::NotThisStep
+    );
+
+    op.status = AuthorizationStatus::AwaitingPresentation;
+    for decision in [approve(), AuthorizationDecision::Deny] {
+        assert_eq!(
+            op.decide(op.session_id, 0, &decision, now),
+            DecisionStep::NotThisStep
+        );
+    }
+    let presented = applied(op.decide(op.session_id, 0, &present, now));
+    assert_eq!(presented.status, AuthorizationStatus::Presented);
+    assert_eq!(presented.revision, 1);
+    assert!(presented.completable_at(now));
+    assert_eq!(
+        presented.decide(op.session_id, 0, &present, now),
+        DecisionStep::Replayed
+    );
+    assert_eq!(
+        presented.decide(
+            op.session_id,
+            0,
+            &AuthorizationDecision::Present {
+                presented: vec![opening("name")],
+            },
+            now
+        ),
+        DecisionStep::Conflict
     );
 }
 

@@ -30,8 +30,14 @@ pub const AUTHORIZATION_OPERATION_LIFETIME_SECS: i64 = 600;
 pub enum AuthorizationStatus {
     /// Waiting for the user's decision.
     AwaitingConsent,
+    /// The user's consent stands; waiting only for the browser to present
+    /// the held disclosure's values it opened and checked.
+    AwaitingPresentation,
     /// Approved; the issuer issues the code when the browser continues.
     Approved,
+    /// The held disclosure presented; the issuer issues the code when the
+    /// browser continues. Nothing was decided or granted.
+    Presented,
     /// Denied; the issuer returns `access_denied` when the browser continues.
     Denied,
     /// The issuer issued the one code or delivered the denial.
@@ -44,7 +50,9 @@ impl AuthorizationStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::AwaitingConsent => "awaiting_consent",
+            Self::AwaitingPresentation => "awaiting_presentation",
             Self::Approved => "approved",
+            Self::Presented => "presented",
             Self::Denied => "denied",
             Self::Completed => "completed",
             Self::Expired => "expired",
@@ -55,7 +63,15 @@ impl AuthorizationStatus {
 parse_stored!(
     AuthorizationStatus,
     "authorization status",
-    [AwaitingConsent, Approved, Denied, Completed, Expired]
+    [
+        AwaitingConsent,
+        AwaitingPresentation,
+        Approved,
+        Presented,
+        Denied,
+        Completed,
+        Expired
+    ]
 );
 
 impl std::fmt::Display for AuthorizationStatus {
@@ -132,9 +148,19 @@ pub enum AuthorizationDecision {
         /// so a repeat must name them as unshared and a replacement records
         /// them as absent in the reviewed revision.
         absent: Vec<String>,
+        /// The openings of the chosen values the presentation discloses to
+        /// a federation site, as the holder's client checked them; none
+        /// for any other client.
+        #[serde(default)]
+        presented: Vec<super::binding_disclosure::FieldOpening>,
     },
     /// Refuse this request; earlier grants are not affected.
     Deny,
+    /// No decision: present the held disclosure with these openings of its
+    /// values, as the holder's client checked them. Grants nothing.
+    Present {
+        presented: Vec<super::binding_disclosure::FieldOpening>,
+    },
 }
 
 /// One browser authorization operation.
@@ -210,12 +236,23 @@ impl AuthorizationOperation {
         if self.session_id != session || self.is_expired_at(now) {
             return DecisionStep::NotFound;
         }
+        // The step decides what the operation takes: a decision while it
+        // awaits consent, a presentation while it awaits one.
+        let presents = matches!(decision, AuthorizationDecision::Present { .. });
         match self.status {
-            AuthorizationStatus::AwaitingConsent if self.revision == revision => {
+            AuthorizationStatus::AwaitingConsent | AuthorizationStatus::AwaitingPresentation
+                if presents != (self.status == AuthorizationStatus::AwaitingPresentation) =>
+            {
+                DecisionStep::NotThisStep
+            }
+            AuthorizationStatus::AwaitingConsent | AuthorizationStatus::AwaitingPresentation
+                if self.revision == revision =>
+            {
                 let mut decided = self.clone();
                 decided.status = match decision {
                     AuthorizationDecision::Approve { .. } => AuthorizationStatus::Approved,
                     AuthorizationDecision::Deny => AuthorizationStatus::Denied,
+                    AuthorizationDecision::Present { .. } => AuthorizationStatus::Presented,
                 };
                 decided.revision = self.revision + 1;
                 decided.decision = Some(decision.clone());
@@ -225,6 +262,7 @@ impl AuthorizationOperation {
             // The decision recorded for the revision reviewed, repeated: the
             // committed outcome, nothing written again.
             AuthorizationStatus::Approved
+            | AuthorizationStatus::Presented
             | AuthorizationStatus::Denied
             | AuthorizationStatus::Completed
                 if self.revision == revision + 1 && self.decision.as_ref() == Some(decision) =>
@@ -273,7 +311,9 @@ impl AuthorizationOperation {
     pub fn completable_at(&self, now: Timestamp) -> bool {
         matches!(
             self.status,
-            AuthorizationStatus::Approved | AuthorizationStatus::Denied
+            AuthorizationStatus::Approved
+                | AuthorizationStatus::Presented
+                | AuthorizationStatus::Denied
         ) && !self.is_expired_at(now)
     }
 
@@ -350,6 +390,9 @@ pub enum DecisionStep {
     Replayed,
     /// Another decision, or another revision: write nothing.
     Conflict,
+    /// A decision on an operation awaiting a presentation, or a presentation
+    /// on one awaiting consent: write nothing.
+    NotThisStep,
     /// Not this session's, expired: write nothing.
     NotFound,
 }
@@ -365,6 +408,9 @@ pub enum DecisionOutcome {
     /// Another decision was recorded for that revision, or the revision is
     /// not the current one: nothing written.
     Conflict,
+    /// What was submitted is not what the operation's step takes (see
+    /// [`DecisionStep::NotThisStep`]): nothing written.
+    NotThisStep,
     /// An approval whose reviewed values no longer match the selected
     /// Profile when it would commit: nothing written, the holder reviews
     /// again (identity-model.md, recipient disclosure).

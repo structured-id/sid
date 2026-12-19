@@ -320,6 +320,7 @@ impl AuthorizationOperationStore for SqliteBackend {
                 return Ok(DecisionOutcome::Replayed(held));
             }
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
+            DecisionStep::NotThisStep => return Ok(DecisionOutcome::NotThisStep),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         // Under the write lock of `BEGIN IMMEDIATE` no other writer commits,
@@ -366,7 +367,8 @@ impl AuthorizationOperationStore for SqliteBackend {
                 }
                 current
             }
-            AuthorizationDecision::Deny => None,
+            // A denial grants nothing; a presentation decides nothing.
+            AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
         };
         // The relationship's approved disclosure, replaced with the decision
         // only over the revision its review read.

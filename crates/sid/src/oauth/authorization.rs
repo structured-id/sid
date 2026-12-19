@@ -441,7 +441,7 @@ impl Admitted {
 /// approved snapshot, but neither a verification nor a value required with
 /// its verification, which only a signed proof of that verification
 /// answers.
-fn provable(request: &ClaimRequest) -> bool {
+pub(super) fn provable(request: &ClaimRequest) -> bool {
     request.claim_type == sid_core::models::consent::ClaimType::Data
         && !request.requires_verification
 }
@@ -523,6 +523,11 @@ pub enum Authorized {
     /// The user decides first: the operation to hold that decision, not yet
     /// stored.
     ConsentOwed(Box<AuthorizationOperation>),
+    /// The holder's consent covers it, and it presents values of the
+    /// recipient's approved disclosure: the holder's client opens and checks
+    /// them first. The operation awaiting that presentation, not yet stored;
+    /// nothing is decided on it.
+    PresentationOwed(Box<AuthorizationOperation>),
 }
 
 /// What the browser endpoint answers an authorization request with.
@@ -623,38 +628,79 @@ impl OAuth {
                 )
                 .await?
         {
-            let now = Timestamp::now();
             let claim_requests =
                 admitted.review_requests(client, super::consent::held_grants(held.as_ref()));
-            return Ok(Authorized::ConsentOwed(Box::new(AuthorizationOperation {
-                id: AuthorizationOperationId::generate(),
-                issuer_id: issuer.id,
-                client_id: admitted.validated.client_id.clone(),
-                redirect_uri: admitted.validated.redirect_uri.clone(),
-                response_type: "code".into(),
-                state: admitted.validated.state.clone(),
-                code_challenge: admitted.validated.code_challenge.clone(),
-                // Validation admits S256 only (RFC 7636 §4.2).
-                code_challenge_method: Some("S256".into()),
-                nonce: admitted.validated.nonce.clone(),
-                resource_id: admitted.resource,
-                scopes: admitted.validated.scopes.clone(),
-                acr_values,
+            return Ok(Authorized::ConsentOwed(Box::new(Self::held_operation(
+                &admitted,
+                (issuer, session, acr_values),
                 claim_requests,
-                site_request: admitted.site_request.clone(),
-                session_id: session.id,
-                profile_id: session.profile_id,
-                status: AuthorizationStatus::AwaitingConsent,
-                revision: 0,
-                decision: None,
-                created_at: now,
-                expires_at: AuthorizationOperation::expiry_from(now),
-                decided_at: None,
-            })));
+                AuthorizationStatus::AwaitingConsent,
+            ))));
         }
-        self.issue(client, issuer, session, admitted, held.as_ref(), None)
-            .await
-            .map(Authorized::Code)
+        // Values of the recipient's approved disclosure are presented only
+        // from the holder's client, which opens and checks each: the
+        // consent stands, and the operation awaits only that presentation.
+        // An entry by identity alone, and any other client, present none.
+        if let Some(requested) = &admitted.site_request
+            && self.evidence_owner(issuer).is_some()
+            && Self::site_disclosure(held.as_ref(), client, requested)?
+                .is_some_and(|d| !d.presented.is_empty())
+        {
+            return Ok(Authorized::PresentationOwed(Box::new(
+                Self::held_operation(
+                    &admitted,
+                    (issuer, session, acr_values),
+                    Vec::new(),
+                    AuthorizationStatus::AwaitingPresentation,
+                ),
+            )));
+        }
+        self.issue(
+            (client, issuer),
+            session,
+            admitted,
+            held.as_ref(),
+            None,
+            &[],
+        )
+        .await
+        .map(Authorized::Code)
+    }
+
+    /// The operation that holds `admitted` for `session` at `issuer` while
+    /// it awaits `status`: reviewing `claim_requests`, or a presentation.
+    fn held_operation(
+        admitted: &Admitted,
+        (issuer, session, acr_values): (&OidcIssuer, &Session, Option<String>),
+        claim_requests: Vec<ClaimRequest>,
+        status: AuthorizationStatus,
+    ) -> AuthorizationOperation {
+        let now = Timestamp::now();
+        AuthorizationOperation {
+            id: AuthorizationOperationId::generate(),
+            issuer_id: issuer.id,
+            client_id: admitted.validated.client_id.clone(),
+            redirect_uri: admitted.validated.redirect_uri.clone(),
+            response_type: "code".into(),
+            state: admitted.validated.state.clone(),
+            code_challenge: admitted.validated.code_challenge.clone(),
+            // Validation admits S256 only (RFC 7636 §4.2).
+            code_challenge_method: Some("S256".into()),
+            nonce: admitted.validated.nonce.clone(),
+            resource_id: admitted.resource,
+            scopes: admitted.validated.scopes.clone(),
+            acr_values,
+            claim_requests,
+            site_request: admitted.site_request.clone(),
+            session_id: session.id,
+            profile_id: session.profile_id,
+            status,
+            revision: 0,
+            decision: None,
+            created_at: now,
+            expires_at: AuthorizationOperation::expiry_from(now),
+            decided_at: None,
+        }
     }
 
     /// Whether the holder's recorded consent of `profile` to `client` leaves
@@ -742,7 +788,7 @@ impl OAuth {
     /// value refuses the entry with `access_denied` before anything is
     /// allocated for it; a demanded or optional one left out is not
     /// presented.
-    fn site_disclosure(
+    pub(super) fn site_disclosure(
         held: Option<&sid_core::models::ConsentRecord>,
         client: &OAuth2Client,
         requested: &[ClaimRequest],
@@ -904,15 +950,16 @@ impl OAuth {
     /// The code `session` grants for the `admitted` request, carrying the
     /// session's authentication. Stored on its own, or, for `operation`, by
     /// completing that operation, which issues at most one code. It commits
-    /// only while the policy it was judged under holds.
+    /// only while the policy it was judged under holds. `openings` are the
+    /// presented values as the holder's client checked them.
     async fn issue(
         &self,
-        client: &OAuth2Client,
-        issuer: &OidcIssuer,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
         session: &Session,
         admitted: Admitted,
         held: Option<&sid_core::models::ConsentRecord>,
         operation: Option<AuthorizationOperationId>,
+        openings: &[sid_core::models::binding_disclosure::FieldOpening],
     ) -> Result<OAuth2AuthorizeResponse, AuthorizationError> {
         let profile_id = session.profile_id;
         // What the holder's consent `held` decides of a site's signed
@@ -950,7 +997,7 @@ impl OAuth {
                 profile_id,
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
-                disclosure.as_ref(),
+                (disclosure.as_ref(), openings),
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(
@@ -1038,7 +1085,11 @@ impl OAuth {
             .await?
         {
             Authorized::Code(answer) => Ok(answer),
-            Authorized::ConsentOwed(_) => Err(AuthorizationError::ConsentRequired),
+            // Presented values come only from the holder's client, through
+            // the consent interaction: this call cannot hold one.
+            Authorized::ConsentOwed(_) | Authorized::PresentationOwed(_) => {
+                Err(AuthorizationError::ConsentRequired)
+            }
         }
     }
 
@@ -1157,7 +1208,18 @@ impl OAuth {
                     CompletionOutcome::NotDecided => Err(AuthorizationError::NotWaiting),
                 }
             }
-            AuthorizationStatus::Approved if operation.completable_at(now) => {
+            AuthorizationStatus::Approved | AuthorizationStatus::Presented
+                if operation.completable_at(now) =>
+            {
+                // The values presented, as the holder's client checked them
+                // when it approved or presented.
+                let openings = match &operation.decision {
+                    Some(
+                        sid_core::models::AuthorizationDecision::Approve { presented, .. }
+                        | sid_core::models::AuthorizationDecision::Present { presented },
+                    ) => presented.as_slice(),
+                    _ => &[],
+                };
                 // A site's request continues as its operation verified and
                 // reviewed it.
                 let admitted = self
@@ -1194,12 +1256,12 @@ impl OAuth {
                 }
                 let answer = self
                     .issue(
-                        &client,
-                        &issuer,
+                        (&client, &issuer),
                         &session,
                         admitted,
                         held.as_ref(),
                         Some(id),
+                        openings,
                     )
                     .await?;
                 self.storage.touch_session(session.id, now).await?;
@@ -1304,7 +1366,14 @@ impl Authorizations {
                     Ok(Authorized::ConsentOwed(_)) if prompt.none() => {
                         Ok(BrowserAuthorization::NoInteraction("consent_required"))
                     }
-                    Ok(Authorized::ConsentOwed(operation)) => Ok(BrowserAuthorization::Consent {
+                    // The consent stands: the holder's client presents its
+                    // values on the authority's own page, which shows
+                    // nothing and asks for nothing, so `prompt=none` allows
+                    // it too.
+                    Ok(
+                        Authorized::ConsentOwed(operation)
+                        | Authorized::PresentationOwed(operation),
+                    ) => Ok(BrowserAuthorization::Consent {
                         operation: oauth.hold_for_consent(&operation).await?,
                     }),
                     // Below the level or methods the client requires: the
