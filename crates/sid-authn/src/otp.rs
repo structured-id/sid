@@ -77,6 +77,21 @@ pub enum Issuance {
     Held,
 }
 
+/// What [`OtpService::check_otp`] found.
+#[derive(Debug)]
+pub enum OtpCheck {
+    /// The code is correct: its session's target, and the consumption that
+    /// spends the code with the caller's mutation, which only that commit
+    /// does.
+    Accepted {
+        target: String,
+        consumption: sid_core::models::CeremonyConsumption,
+    },
+    /// The code does not confirm anything, as [`OtpService::verify_otp`]
+    /// would report it.
+    Refused(OtpVerifyResult),
+}
+
 /// Result of verifying an OTP code.
 #[derive(Debug)]
 pub enum OtpVerifyResult {
@@ -519,6 +534,56 @@ impl OtpService {
             expires_in_seconds: OTP_EXPIRY.as_secs() as u32,
             resend_available_in: 120,
         }
+    }
+
+    /// Check `code` against session `session_id` of `purpose` without
+    /// spending it: a correct code is answered with the session's target
+    /// and its consumption, which the caller's mutation commits
+    /// ([`sid_core::models::MutationContext::consuming`]), so the code is
+    /// spent exactly when that mutation commits and stays usable when it
+    /// does not. Every check counts one attempt, and the session ends at the
+    /// limit and at expiry, as [`Self::verify_otp`].
+    pub async fn check_otp(
+        &self,
+        purpose: OtpPurpose,
+        session_id: &Uuid,
+        code: &str,
+    ) -> Result<OtpCheck, OtpError> {
+        let key = session_id.to_string();
+        let Some(read) = self.live_for(&key, purpose).await? else {
+            return Ok(OtpCheck::Refused(OtpVerifyResult::SessionNotFound));
+        };
+        if Timestamp::now() >= read.session.expires_at {
+            self.end(&key, &read).await?;
+            return Ok(OtpCheck::Refused(OtpVerifyResult::Expired));
+        }
+        let attempt = self
+            .ceremonies
+            .count_in_window(ATTEMPTS, &key, OTP_RETENTION)
+            .await
+            .map_err(store_error("count attempt"))?;
+        if attempt > MAX_ATTEMPTS {
+            self.end(&key, &read).await?;
+            return Ok(OtpCheck::Refused(OtpVerifyResult::MaxAttempts));
+        }
+        if !verify_code(code, &read.session.code_hash) {
+            let remaining = MAX_ATTEMPTS - attempt;
+            if remaining == 0 {
+                self.end(&key, &read).await?;
+                return Ok(OtpCheck::Refused(OtpVerifyResult::MaxAttempts));
+            }
+            return Ok(OtpCheck::Refused(OtpVerifyResult::InvalidCode {
+                remaining_attempts: remaining as u32,
+            }));
+        }
+        Ok(OtpCheck::Accepted {
+            target: read.session.target,
+            consumption: sid_core::models::CeremonyConsumption {
+                namespace: SESSIONS,
+                key,
+                stored: read.bytes,
+            },
+        })
     }
 
     /// Verify an OTP code against a session. Each call counts one attempt

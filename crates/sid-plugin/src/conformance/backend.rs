@@ -5386,11 +5386,52 @@ pub async fn test_confirm_profile_email_by_code(backend: &dyn StorageBackend) {
     assert!(!untouched.verified);
     assert_eq!(untouched.code_confirmed_at, None);
 
+    // The confirmation spends its code's state in its own commit: one that
+    // writes nothing leaves the state, one that commits removes it.
+    let code_key = Uuid::now_v7().to_string();
+    backend
+        .put_ceremony_state(
+            "test-contact-code",
+            &code_key,
+            b"code",
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    let spending = || {
+        test_audit().consuming(sid_core::models::CeremonyConsumption {
+            namespace: "test-contact-code",
+            key: code_key.clone(),
+            stored: b"code".to_vec(),
+        })
+    };
     assert!(
-        backend
-            .confirm_profile_email_by_code(profile.id, contact.id, &address, at, test_audit())
+        !backend
+            .confirm_profile_email_by_code(other.id, contact.id, &address, at, spending())
             .await
             .unwrap()
+    );
+    assert!(
+        backend
+            .read_ceremony_state("test-contact-code", &code_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "a confirmation that wrote nothing spent its code"
+    );
+    assert!(
+        backend
+            .confirm_profile_email_by_code(profile.id, contact.id, &address, at, spending())
+            .await
+            .unwrap()
+    );
+    assert!(
+        backend
+            .read_ceremony_state("test-contact-code", &code_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "the committed confirmation did not spend its code"
     );
     let confirmed = backend
         .get_profile_email(contact.id)

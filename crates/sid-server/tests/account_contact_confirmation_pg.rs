@@ -361,7 +361,9 @@ async fn a_wrong_code_confirms_nothing(i: Installation) {
     assert_eq!(stored.code_confirmed_at, None);
 }
 
-/// The code of one contact, returned for another, confirms neither.
+/// The code of one contact, returned for another, confirms neither and is
+/// not spent: a confirmation that commits nothing leaves its code usable,
+/// and the contact it was sent to is confirmed with it afterwards.
 async fn a_code_of_another_contact_confirms_nothing(i: Installation) {
     let holder = i.holder(0).await;
     let sent_to = i.add(&holder, &address("sent")).await;
@@ -375,6 +377,12 @@ async fn a_code_of_another_contact_confirms_nothing(i: Installation) {
     assert_eq!(refused.code(), Code::InvalidArgument);
     assert_eq!(i.stored(&other).await.code_confirmed_at, None);
     assert_eq!(i.stored(&sent_to).await.code_confirmed_at, None);
+
+    let confirmed = i
+        .confirm(&holder, &new_key(), &sent_to, &requested, &code)
+        .await
+        .expect("the code is still its contact's");
+    assert!(confirmed.verified);
 }
 
 /// A contact removed after its code was sent is not confirmed: the code

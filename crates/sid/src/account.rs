@@ -13,9 +13,7 @@ use prost::Message;
 use sid_authn::caller::Caller;
 use sid_authn::credential_enrollment::{EnrollmentError, authorize_binding, binding_fence};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
-use sid_authn::otp::{
-    CodeDestination, Issuance, OtpError, OtpPurpose, OtpService, OtpVerifyResult,
-};
+use sid_authn::otp::{CodeDestination, Issuance, OtpCheck, OtpError, OtpPurpose, OtpService};
 use sid_core::Error as SidError;
 use sid_core::models::consent::{ClaimDecision, ClaimGrantChange, ClaimType as DomainClaimType};
 use sid_core::models::profile_email::{EmailLabel, ProfileEmailId};
@@ -877,10 +875,11 @@ impl Account {
 
     /// Confirm one of the caller's own contacts with the code its mailbox
     /// returned: verified, and confirmed by that code at the time it was
-    /// accepted, in one audited write. The code is spent first and binds
-    /// the contact and the address it was sent to; a contact changed or
-    /// removed since is not confirmed. A retry with the same key answers the
-    /// contact as that confirmation left it, its time unmoved.
+    /// accepted, in one audited write that also spends the code: a
+    /// confirmation that does not commit leaves its code usable. The code
+    /// binds the contact and the address it was sent to; a contact changed
+    /// or removed since is not confirmed. A retry with the same key answers
+    /// the contact as that confirmation left it, its time unmoved.
     pub async fn confirm_email_contact_code(
         &self,
         caller: &Caller,
@@ -898,14 +897,17 @@ impl Account {
             KeyedCommand::by_profile::<keyed::ConfirmEmailContactCode>(profile_id, operation, &req);
         let email: ProfileEmail = command
             .execute_recorded(&*self.storage, || async {
-                let target = match self
+                let (target, consumption) = match self
                     .codes
-                    .verify_otp(OtpPurpose::ContactConfirmation, &session, &req.code)
+                    .check_otp(OtpPurpose::ContactConfirmation, &session, &req.code)
                     .await
                     .map_err(AccountError::from)?
                 {
-                    OtpVerifyResult::Success { target } => target,
-                    _ => return Err(AccountError::CodeInvalid.into()),
+                    OtpCheck::Accepted {
+                        target,
+                        consumption,
+                    } => (target, consumption),
+                    OtpCheck::Refused(_) => return Err(AccountError::CodeInvalid.into()),
                 };
                 let accepted_at = jiff::Timestamp::now();
                 // The code names the contact and the exact address it went
@@ -914,15 +916,23 @@ impl Account {
                 let Some(address) = target.strip_prefix(&prefix) else {
                     return Err(AccountError::CodeInvalid.into());
                 };
+                // The code is spent by this commit alone: one that writes
+                // nothing leaves it usable, and of two confirmations with
+                // it one commits.
                 let ctx = own_ctx(profile_id, "email.confirmed", email_id.0.to_string())
                     .fenced_by(binding_fence(&signed_in))
-                    .with_operation(command.effect_completion());
-                if !self
+                    .with_operation(command.effect_completion())
+                    .consuming(consumption);
+                match self
                     .storage
                     .confirm_profile_email_by_code(profile_id, email_id, address, accepted_at, ctx)
-                    .await?
+                    .await
                 {
-                    return Err(AccountError::ContactChanged(email_id).into());
+                    Ok(true) => {}
+                    Ok(false) => return Err(AccountError::ContactChanged(email_id).into()),
+                    // Spent or ended meanwhile by another confirmation.
+                    Err(SidError::Expired(_)) => return Err(AccountError::CodeInvalid.into()),
+                    Err(e) => return Err(e.into()),
                 }
                 info!("Email {} confirmed by code", email_id.0);
                 Ok(command.recorded_effect(&*self.storage).await?)
