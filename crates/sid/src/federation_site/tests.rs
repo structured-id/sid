@@ -337,6 +337,9 @@ struct RecordedPresentations {
     /// The openings each proof was given by the holder's client, by name
     /// and value.
     opened: std::sync::Mutex<Vec<Vec<(String, String)>>>,
+    /// The confirmations without value each proof was given, by name, and
+    /// the claims it was told are verified.
+    attested: std::sync::Mutex<Vec<(Vec<String>, Vec<String>)>>,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -348,6 +351,7 @@ impl RecordedPresentations {
             declined: Default::default(),
             requested: Default::default(),
             opened: Default::default(),
+            attested: Default::default(),
             storage,
         }
     }
@@ -625,6 +629,13 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
                 .map(|o| (o.name.clone(), String::from_utf8(o.value.clone()).unwrap()))
                 .collect(),
         );
+        self.attested.lock().unwrap().push((
+            sign_in.attested.iter().map(|i| i.name.clone()).collect(),
+            sign_in
+                .disclosure
+                .map(|d| d.verified.clone())
+                .unwrap_or_default(),
+        ));
         Ok(b"proof".to_vec())
     }
 }
@@ -1944,6 +1955,167 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                 && value.as_ref().map(|v| v.value.as_str()) == Some("Lee")),
         "a review asked for shows the value: {:?}",
         review.shown
+    );
+
+    // A required confirmation of the family name without its value: the
+    // review places the field by its commitment and path alone, never the
+    // address; a place other than the review's is refused; the approval
+    // with the place as the holder's client checked it continues into a
+    // proof given that place and told the claim is verified, with no value
+    // opened for it. Bug prevented: an address reaching a page that does not
+    // share it, a substituted path presented, or a confirmation presented
+    // without the source told to sign it.
+    let alone = vec![ClaimRequest::required(
+        "family_name",
+        ClaimType::Attestation,
+    )];
+    let held = owed(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for("s-23", alone).await,
+                false,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    let review = oauth
+        .review_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            id,
+        )
+        .await
+        .unwrap();
+    let placed = review.presentable.clone().unwrap();
+    assert!(
+        !placed.openings.iter().any(|o| o.name == "family_name"),
+        "no value opened for a confirmation alone"
+    );
+    let inclusion = placed
+        .inclusions
+        .iter()
+        .find(|i| i.name == "family_name")
+        .unwrap()
+        .clone();
+    let (_, source) = presented.version(session.profile_id).await;
+    assert_eq!(fake_root(&source), placed.root, "the version reviewed");
+    let opening = fake_openings(&source, None)
+        .into_iter()
+        .find(|o| o.name == "family_name")
+        .unwrap();
+    assert_eq!(
+        inclusion.commitment,
+        sid_crypto::profile_tree::field_leaf(
+            &opening.schema_version,
+            &opening.name,
+            &opening.salt,
+            &opening.value
+        )
+    );
+    assert_eq!(
+        (inclusion.leaf_index, &inclusion.siblings),
+        (opening.leaf_index, &opening.siblings)
+    );
+    let choices: Vec<(String, ClaimSharing)> = review
+        .shown
+        .iter()
+        .map(|(name, value)| {
+            let sharing = if value.is_some() {
+                ClaimSharing::Static
+            } else {
+                ClaimSharing::None
+            };
+            (name.clone(), sharing)
+        })
+        .collect();
+    let mut substituted = inclusion.clone();
+    substituted.siblings[0] = [9; 32];
+    let forged = oauth
+        .submit_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            crate::oauth::consent::Submission {
+                operation: id,
+                revision: review.operation.revision,
+                csrf: review.csrf.to_vec(),
+                decision: crate::oauth::consent::SubmittedDecision::Approve {
+                    choices: choices.clone(),
+                    presented: placed
+                        .openings
+                        .iter()
+                        .filter(|o| {
+                            choices
+                                .iter()
+                                .any(|(n, s)| *n == o.name && *s != ClaimSharing::None)
+                        })
+                        .cloned()
+                        .collect(),
+                    attested: vec![substituted],
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            forged,
+            Err(crate::oauth::consent::ConsentError::Presentation(_))
+        ),
+        "a substituted path is refused"
+    );
+    let count = presented.attested.lock().unwrap().len();
+    oauth
+        .submit_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            crate::oauth::consent::Submission {
+                operation: id,
+                revision: review.operation.revision,
+                csrf: review.csrf.to_vec(),
+                decision: client_opened(
+                    &review,
+                    crate::oauth::consent::SubmittedDecision::Approve {
+                        choices,
+                        presented: Vec::new(),
+                        attested: Vec::new(),
+                    },
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+        .await
+        .unwrap();
+    let recorded = presented.attested.lock().unwrap();
+    assert_eq!(recorded.len(), count + 1, "one proof made");
+    assert_eq!(
+        recorded.last().unwrap(),
+        &(
+            vec!["family_name".to_owned()],
+            vec!["family_name".to_owned()]
+        )
+    );
+    assert!(
+        !presented
+            .opened
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "family_name"),
+        "the family name is confirmed, not opened"
     );
 }
 
