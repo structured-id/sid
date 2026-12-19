@@ -8,15 +8,16 @@ use std::sync::Arc;
 
 use sid::oauth::consent::{ConsentReview, FlowView, Submission, SubmittedDecision};
 use sid_authn::registered_client::{claim_request_to_wire, level_to_wire};
-use sid_core::models::binding_disclosure::FieldOpening as Opening;
+use sid_core::models::binding_disclosure::{FieldInclusion as Inclusion, FieldOpening as Opening};
 use sid_core::models::consent::allowed_sharing;
 use sid_core::models::{
     AuthorizationOperationId, AuthorizationStatus, ClaimSharing as Sharing, ClaimType,
 };
 use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
 use sid_proto::sid::v1::authn::{
-    AuthorizationStep, ClaimSharing, ConsentClaim, ConsentDecision, ConsentDetails, FieldOpening,
-    FlowState, GetConsentRequest, GetFlowStateRequest, HeldPresentation, SubmitConsentRequest,
+    AuthorizationStep, ClaimSharing, ConsentClaim, ConsentDecision, ConsentDetails, FieldInclusion,
+    FieldOpening, FlowState, GetConsentRequest, GetFlowStateRequest, HeldPresentation,
+    SubmitConsentRequest,
 };
 use sid_proto::sid::v1::ids::AuthorizationOperationId as WireOperationId;
 use tonic::{Request, Response, Status};
@@ -93,16 +94,56 @@ fn opening_of(wire: &FieldOpening) -> Result<Opening, Status> {
     })
 }
 
+fn wire_inclusion(inclusion: &Inclusion) -> FieldInclusion {
+    FieldInclusion {
+        name: inclusion.name.clone(),
+        schema_version: inclusion.schema_version.clone(),
+        commitment: inclusion.commitment.to_vec(),
+        leaf_index: inclusion.leaf_index,
+        siblings: inclusion.siblings.iter().map(|s| s.to_vec()).collect(),
+    }
+}
+
+/// A field's place as the browser sent it: a commitment and every sibling
+/// of 32 bytes.
+#[allow(clippy::result_large_err)]
+fn inclusion_of(wire: &FieldInclusion) -> Result<Inclusion, Status> {
+    let refuse =
+        |what: &'static str| sid_infra::grpc_error::refuse::invalid_field("attested", what);
+    let hash = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).map_err(|_| refuse("32-byte hashes"));
+    Ok(Inclusion {
+        name: wire.name.clone(),
+        schema_version: wire.schema_version.clone(),
+        commitment: hash(&wire.commitment)?,
+        leaf_index: wire.leaf_index,
+        siblings: wire
+            .siblings
+            .iter()
+            .map(|s| hash(s))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 fn details(review: ConsentReview) -> ConsentDetails {
     let step = match review.presentation {
         Some(_) => AuthorizationStep::AwaitingPresentation,
         None => AuthorizationStep::AwaitingConsent,
     };
-    let (root, openings) = review
+    let (root, openings, inclusions) = review
         .presentable
         .as_ref()
-        .map(|(root, openings)| (root.to_vec(), openings.as_slice()))
+        .map(|p| {
+            (
+                p.root.to_vec(),
+                p.openings.as_slice(),
+                p.inclusions.as_slice(),
+            )
+        })
         .unwrap_or_default();
+    // A federation site's review: a confirmation without the value is
+    // presented by its place, never by a value, and can be approved only
+    // where the source can place it.
+    let federated = review.presentable.is_some();
     ConsentDetails {
         step: step as i32,
         root,
@@ -110,6 +151,7 @@ fn details(review: ConsentReview) -> ConsentDetails {
             revision: held.revision,
             root: held.root.to_vec(),
             shared: held.shared.iter().map(wire_opening).collect(),
+            attested: held.attested.iter().map(wire_inclusion).collect(),
         }),
         operation_id: Some(wire_operation(review.operation.id)),
         revision: review.operation.revision,
@@ -123,25 +165,40 @@ fn details(review: ConsentReview) -> ConsentDetails {
             .requests
             .iter()
             .zip(&review.shown)
-            .map(|(request, (_, shown))| ConsentClaim {
-                name: request.claim_name.clone(),
-                level: level_to_wire(request.level) as i32,
-                r#type: claim_request_to_wire(request).r#type,
-                justification: request.justification.clone(),
-                allowed: allowed_sharing(request, shown.is_some())
+            .map(|(request, (_, shown))| {
+                let inclusion = inclusions.iter().find(|i| i.name == request.claim_name);
+                let placed = federated && request.claim_type == ClaimType::Attestation;
+                ConsentClaim {
+                    name: request.claim_name.clone(),
+                    level: level_to_wire(request.level) as i32,
+                    r#type: claim_request_to_wire(request).r#type,
+                    justification: request.justification.clone(),
+                    allowed: allowed_sharing(
+                        request,
+                        if placed {
+                            inclusion.is_some()
+                        } else {
+                            shown.is_some()
+                        },
+                    )
                     .into_iter()
                     .map(|s| wire_sharing(s) as i32)
                     .collect(),
-                // An attestation discloses only whether the value was
-                // verified: `true` or `false`.
-                value: shown.as_ref().map(|shown| match request.claim_type {
-                    ClaimType::Data => shown.value.clone(),
-                    ClaimType::Attestation => shown.verified.unwrap_or(false).to_string(),
-                }),
-                opening: openings
-                    .iter()
-                    .find(|o| o.name == request.claim_name)
-                    .map(wire_opening),
+                    // An ordinary client's attestation discloses only whether
+                    // the value was verified: `true` or `false`. A federation
+                    // site's carries no value at all.
+                    value: shown.as_ref().filter(|_| !placed).map(|shown| {
+                        match request.claim_type {
+                            ClaimType::Data => shown.value.clone(),
+                            ClaimType::Attestation => shown.verified.unwrap_or(false).to_string(),
+                        }
+                    }),
+                    opening: openings
+                        .iter()
+                        .find(|o| o.name == request.claim_name)
+                        .map(wire_opening),
+                    inclusion: inclusion.map(wire_inclusion),
+                }
             })
             .collect(),
         identity_display_name: review.identity,
@@ -198,6 +255,11 @@ fn submitted(request: &SubmitConsentRequest) -> Result<SubmittedDecision, Status
         .iter()
         .map(opening_of)
         .collect::<Result<Vec<_>, _>>()?;
+    let attested = request
+        .attested
+        .iter()
+        .map(inclusion_of)
+        .collect::<Result<Vec<_>, _>>()?;
     match ConsentDecision::try_from(request.decision) {
         Ok(ConsentDecision::Deny) => Ok(SubmittedDecision::Deny),
         Ok(ConsentDecision::Approve) => {
@@ -214,9 +276,16 @@ fn submitted(request: &SubmitConsentRequest) -> Result<SubmittedDecision, Status
                     Ok((choice.name.clone(), sharing))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(SubmittedDecision::Approve { choices, presented })
+            Ok(SubmittedDecision::Approve {
+                choices,
+                presented,
+                attested,
+            })
         }
-        Ok(ConsentDecision::Unspecified) => Ok(SubmittedDecision::Present(presented)),
+        Ok(ConsentDecision::Unspecified) => Ok(SubmittedDecision::Present {
+            presented,
+            attested,
+        }),
         Err(_) => Err(refuse("decision", "approve, deny, or a presentation")),
     }
 }

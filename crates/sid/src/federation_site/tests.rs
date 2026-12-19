@@ -388,32 +388,48 @@ fn approve(choices: Vec<(&str, ClaimSharing)>) -> crate::oauth::consent::Submitt
             .map(|(name, sharing)| (name.to_owned(), sharing))
             .collect(),
         presented: Vec::new(),
+        attested: Vec::new(),
     }
 }
 
 /// `decision` as the consent page submits it after `review`: an approval
-/// with the opening of each shared value the review opened for the site,
-/// in ascending order of name; anything else as given.
+/// with the opening of each shared value and the place of each approved
+/// confirmation without value the review gave for the site, in ascending
+/// order of name; anything else as given.
 fn client_opened(
     review: &crate::oauth::consent::ConsentReview,
     decision: crate::oauth::consent::SubmittedDecision,
 ) -> crate::oauth::consent::SubmittedDecision {
     match decision {
-        crate::oauth::consent::SubmittedDecision::Approve { choices, presented }
-            if presented.is_empty() =>
-        {
+        crate::oauth::consent::SubmittedDecision::Approve {
+            choices,
+            presented,
+            attested,
+        } if presented.is_empty() && attested.is_empty() => {
+            let chosen = |name: &str| {
+                choices
+                    .iter()
+                    .any(|(n, sharing)| n == name && *sharing != ClaimSharing::None)
+            };
             let presented = review
                 .presentable
                 .iter()
-                .flat_map(|(_, openings)| openings)
-                .filter(|o| {
-                    choices
-                        .iter()
-                        .any(|(name, sharing)| *name == o.name && *sharing != ClaimSharing::None)
-                })
+                .flat_map(|p| &p.openings)
+                .filter(|o| chosen(&o.name))
                 .cloned()
                 .collect();
-            crate::oauth::consent::SubmittedDecision::Approve { choices, presented }
+            let attested = review
+                .presentable
+                .iter()
+                .flat_map(|p| &p.inclusions)
+                .filter(|i| chosen(&i.name))
+                .cloned()
+                .collect();
+            crate::oauth::consent::SubmittedDecision::Approve {
+                choices,
+                presented,
+                attested,
+            }
         }
         other => other,
     }
@@ -520,6 +536,7 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             revision: held.revision,
             root: fake_root(&source),
             shared: fake_openings(&source, Some(&shared)),
+            attested: Vec::new(),
         })
     }
 
@@ -865,9 +882,13 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         operation: id,
                         revision: review.operation.revision,
                         csrf: review.csrf.to_vec(),
-                        decision: crate::oauth::consent::SubmittedDecision::Present(
-                            review.presentation.unwrap().shared,
-                        ),
+                        decision: {
+                            let held = review.presentation.unwrap();
+                            crate::oauth::consent::SubmittedDecision::Present {
+                                presented: held.shared,
+                                attested: held.attested,
+                            }
+                        },
                     },
                 )
                 .await
@@ -987,21 +1008,21 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         Err(crate::oauth::consent::ConsentError::NotThisStep)
     ));
     // A value other than the held one is not presented.
+    let present = |presented| crate::oauth::consent::SubmittedDecision::Present {
+        presented,
+        attested: Vec::new(),
+    };
     let mut forged = shown.shared.clone();
     forged[0].value = b"Mallory".to_vec();
     assert!(matches!(
-        submit(crate::oauth::consent::SubmittedDecision::Present(forged)).await,
+        submit(present(forged)).await,
         Err(crate::oauth::consent::ConsentError::Presentation(_))
     ));
     assert!(matches!(
-        submit(crate::oauth::consent::SubmittedDecision::Present(Vec::new())).await,
+        submit(present(Vec::new())).await,
         Err(crate::oauth::consent::ConsentError::Presentation(_))
     ));
-    submit(crate::oauth::consent::SubmittedDecision::Present(
-        shown.shared.clone(),
-    ))
-    .await
-    .unwrap();
+    submit(present(shown.shared.clone())).await.unwrap();
     let continued = oauth
         .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
         .await
@@ -1421,6 +1442,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         crate::oauth::consent::SubmittedDecision::Approve {
             choices,
             presented: Vec::new(),
+            attested: Vec::new(),
         },
     )
     .await

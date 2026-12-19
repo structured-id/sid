@@ -163,6 +163,13 @@ pub struct PresentedSignIn<'a> {
     /// opening of the approved disclosure before it presents anything, and
     /// presents only these.
     pub openings: &'a [sid_core::models::binding_disclosure::FieldOpening],
+    /// The places of the fields confirmed without their value, as the
+    /// holder's client built and checked them, in ascending order of name:
+    /// exactly the confirmations of `disclosure`'s `verified` that disclose
+    /// no value. The owner compares each with its own opening of the
+    /// approved disclosure and its confirmation before it presents anything.
+    /// No value or salt.
+    pub attested: &'a [sid_core::models::binding_disclosure::FieldInclusion],
     /// The request's `nonce`, never empty.
     pub challenge: &'a str,
     /// The request's exact `redirect_uri`.
@@ -207,6 +214,10 @@ pub struct HeldPresentation {
     pub root: [u8; 32],
     /// The opening of each value asked for that the revision shares.
     pub shared: Vec<sid_core::models::binding_disclosure::FieldOpening>,
+    /// The place of each field asked for that the revision confirms without
+    /// its value, for the holder's client to build and check its path. No
+    /// value or salt.
+    pub attested: Vec<sid_core::models::binding_disclosure::FieldInclusion>,
 }
 
 /// An approval to seal: the holder's whole reviewed disclosure to one
@@ -224,6 +235,11 @@ pub struct ApprovalToSeal<'a> {
     /// The reviewed claims the version holds no value for: absent in the
     /// approved revision, neither shared nor refused, until a later review.
     pub absent: &'a [String],
+    /// The approved claims the site's request asks for with their
+    /// verification: each confirmation without the value, and each value
+    /// asked with its verification. The owner seals them only where the
+    /// source confirmed exactly the reviewed value.
+    pub verified: &'a [String],
 }
 
 /// Why an approval was not sealed.
@@ -259,6 +275,11 @@ pub struct SiteDisclosure {
     /// approved disclosure only where this request names every claim that
     /// disclosure decides and it answers each as decided.
     pub requested: Vec<String>,
+    /// The claims of `presented` the site's request asks for with their
+    /// verification, in its order: a confirmation without the value, or a
+    /// value asked with its verification. Each is presented with the
+    /// source's statement of its confirmation.
+    pub verified: Vec<String>,
 }
 
 /// Why no proof was made for a sign-in.
@@ -457,9 +478,10 @@ impl OAuth {
         profile_id: ProfileId,
         nonce: Option<&str>,
         redirect_uri: &str,
-        (disclosure, openings): (
+        (disclosure, openings, attested): (
             Option<&SiteDisclosure>,
             &[sid_core::models::binding_disclosure::FieldOpening],
+            &[sid_core::models::binding_disclosure::FieldInclusion],
         ),
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
@@ -495,6 +517,7 @@ impl OAuth {
                 recipient: issuer.recipient_org,
                 binding,
                 openings,
+                attested,
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,

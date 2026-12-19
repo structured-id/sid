@@ -95,6 +95,7 @@ fn a_retry_matches_only_the_recorded_decision() {
             .map(|(name, sharing)| ((*name).to_string(), *sharing))
             .collect(),
         presented: Vec::new(),
+        attested: Vec::new(),
     };
     let first = [
         ("email", ClaimSharing::Subscribed),
@@ -122,6 +123,7 @@ fn a_retry_matches_only_the_recorded_decision() {
         disclosed_only: vec![given_name],
         absent,
         presented: Vec::new(),
+        attested: Vec::new(),
     };
     let same = |given: &[(&str, ClaimSharing)]| same_choices(&recorded, &submitted(given));
     let whole = [

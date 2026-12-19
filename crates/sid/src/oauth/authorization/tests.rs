@@ -1,22 +1,27 @@
 use super::*;
 
-/// This source presents a value from the approved snapshot, but neither a
-/// verification nor a value required with its verification, which only a
-/// signed proof answers: a required one refuses the entry before anything
-/// is allocated, an optional one is not offered or presented bare. Bug
-/// prevented: a site requiring a verified email receiving a self-declared
-/// one and a first Binding allocated for it.
+/// A source without an evidence owner presents a value from the approved
+/// snapshot, but neither a verification nor a value asked with its
+/// verification, which only the source's signed statement answers: a
+/// required one refuses the entry before anything is allocated, an optional
+/// one is not offered or presented bare. A source whose evidence owner signs
+/// that statement presents both. Bug prevented: a site requiring a verified
+/// email receiving a self-declared one, or a source that can sign the
+/// confirmation refusing it.
 #[test]
-fn a_value_required_with_its_verification_is_not_presented_bare() {
+fn a_verification_is_presented_only_by_a_source_that_signs_it() {
     use sid_core::models::consent::ClaimType;
-    assert!(provable(&ClaimRequest::optional("email", ClaimType::Data)));
-    assert!(!provable(&ClaimRequest::optional(
-        "email",
-        ClaimType::Attestation
-    )));
-    assert!(!provable(
-        &ClaimRequest::optional("email", ClaimType::Data).verified()
-    ));
+    let value = ClaimRequest::optional("email", ClaimType::Data);
+    let alone = ClaimRequest::optional("email", ClaimType::Attestation);
+    let verified_value = ClaimRequest::optional("email", ClaimType::Data).verified();
+    assert!(provable(&value, false));
+    assert!(!provable(&alone, false));
+    assert!(!provable(&verified_value, false));
+    for request in [&value, &alone, &verified_value] {
+        assert!(provable(request, true));
+    }
+    assert!(!verifies(&value));
+    assert!(verifies(&alone) && verifies(&verified_value));
 }
 
 /// The holder's standing refusal of an optional verification is told to
@@ -40,19 +45,68 @@ fn a_standing_refusal_of_a_verification_is_declined() {
     consent.grants.push(refused);
     let optional = ClaimRequest::optional("email", ClaimType::Attestation);
 
-    let told = OAuth::site_disclosure(Some(&consent), "site", std::slice::from_ref(&optional))
+    for verifiable in [false, true] {
+        let told = OAuth::site_disclosure(
+            Some(&consent),
+            "site",
+            std::slice::from_ref(&optional),
+            verifiable,
+        )
         .unwrap()
         .unwrap();
-    assert_eq!(told.declined, ["email"]);
-    assert!(told.presented.is_empty());
+        assert_eq!(told.declined, ["email"]);
+        assert!(told.presented.is_empty() && told.verified.is_empty());
 
-    let undecided = OAuth::site_disclosure(None, "site", std::slice::from_ref(&optional))
-        .unwrap()
-        .unwrap();
-    assert!(undecided.declined.is_empty());
+        let undecided =
+            OAuth::site_disclosure(None, "site", std::slice::from_ref(&optional), verifiable)
+                .unwrap()
+                .unwrap();
+        assert!(undecided.declined.is_empty());
+    }
 
     let required = ClaimRequest::required("email", ClaimType::Attestation);
-    assert!(OAuth::site_disclosure(Some(&consent), "site", &[required]).is_err());
+    assert!(OAuth::site_disclosure(Some(&consent), "site", &[required], false).is_err());
+}
+
+/// From a source that signs confirmations, an approved verification is
+/// presented and named as verified; a required one refused by the holder
+/// still refuses the entry. Bug prevented: a confirmation the holder
+/// approved left out of the presentation, or presented without its
+/// statement.
+#[test]
+fn an_approved_verification_is_presented_as_verified() {
+    use sid_core::models::ProfileId;
+    use sid_core::models::consent::{
+        ClaimGrant, ClaimType, ConsentMode, ConsentRecord, DisclosedValue,
+    };
+    let mut consent = ConsentRecord::new(ProfileId::generate(), "site");
+    consent.status = sid_core::models::consent::ConsentStatus::Active;
+    let mut approved = ClaimGrant::new(
+        consent.id,
+        "email",
+        ClaimType::Attestation,
+        ConsentMode::Static,
+    );
+    approved.disclosed = Some(DisclosedValue {
+        value: "true".into(),
+        verified: Some(true),
+    });
+    consent.grants.push(approved);
+    let required = ClaimRequest::required("email", ClaimType::Attestation);
+
+    let presented = OAuth::site_disclosure(
+        Some(&consent),
+        "site",
+        std::slice::from_ref(&required),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(presented.verified, ["email"]);
+    assert_eq!(presented.presented.len(), 1);
+
+    consent.grants[0].revoked_at = Some(jiff::Timestamp::now());
+    assert!(OAuth::site_disclosure(Some(&consent), "site", &[required], true).is_err());
 }
 
 /// A grant of a value approved unverified does not stand for a request that

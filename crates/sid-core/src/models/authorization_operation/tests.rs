@@ -90,6 +90,7 @@ fn approve() -> AuthorizationDecision {
         disclosed_only: Vec::new(),
         absent: Vec::new(),
         presented: Vec::new(),
+        attested: Vec::new(),
     }
 }
 
@@ -172,6 +173,7 @@ fn a_presentation_is_taken_only_where_one_is_awaited() {
     let mut op = operation(now);
     let present = AuthorizationDecision::Present {
         presented: vec![opening("email")],
+        attested: Vec::new(),
     };
     assert_eq!(
         op.decide(op.session_id, 0, &present, now),
@@ -199,6 +201,27 @@ fn a_presentation_is_taken_only_where_one_is_awaited() {
             0,
             &AuthorizationDecision::Present {
                 presented: vec![opening("name")],
+                attested: Vec::new(),
+            },
+            now
+        ),
+        DecisionStep::Conflict
+    );
+    // The same values with a confirmation placed besides are another
+    // presentation, not a replay.
+    assert_eq!(
+        presented.decide(
+            op.session_id,
+            0,
+            &AuthorizationDecision::Present {
+                presented: vec![opening("email")],
+                attested: vec![crate::models::binding_disclosure::FieldInclusion {
+                    name: "phone_number".into(),
+                    schema_version: "1".into(),
+                    commitment: [4; 32],
+                    leaf_index: 2,
+                    siblings: vec![[5; 32]],
+                }],
             },
             now
         ),
