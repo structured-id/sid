@@ -6,9 +6,10 @@
 use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosureReplacement,
+    ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
+    DisclosureCommit,
 };
-use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
+use sid_core::models::{BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::profile::profile_value;
@@ -44,23 +45,23 @@ fn read(
         source: get_bytes(row, "source")?,
         sealed: get_bytes(row, "sealed")?,
         absent: super::get_document(row, "absent")?,
-        decided_by: AuthorizationOperationId::from_uuid(super::get_uuid(row, "decided_by")?)
-            .map_err(|_| corrupt("decided_by"))?,
+        decided_by: BindingDisclosureDecisionId(super::get_uuid(row, "decided_by")?),
         updated_at: get_time(row, "updated_at")?,
     })
 }
 
-/// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`:
-/// `false` when the relationship's disclosure is no longer at the revision
-/// the review read. The node held for the commit makes a concurrent
-/// replacement conflict and run again.
+/// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`.
+/// Nothing is written when the relationship's disclosure is no longer at
+/// the revision the review read: replayed when this decision itself
+/// committed the next one, stale otherwise. The node held for the commit
+/// makes a concurrent replacement conflict and run again.
 pub(super) fn replace_in_tx(
     tx: &Statements<'_>,
     profile: ProfileId,
     replacement: &BindingDisclosureReplacement,
-    decided_by: AuthorizationOperationId,
+    decided_by: BindingDisclosureDecisionId,
     now: Timestamp,
-) -> SidResult<bool> {
+) -> SidResult<DisclosureCommit> {
     replacement.check()?;
     let node = node_key(profile, &replacement.recipient)?;
     let rows = tx.run(
@@ -69,17 +70,26 @@ pub(super) fn replace_in_tx(
         ),
         Params::default().with("key", node.clone()),
     )?;
-    let current = match rows.first() {
+    let (current, by) = match rows.first() {
         Some(row) => {
             if !hold_first(tx, &rows)? {
-                return Ok(false);
+                return Ok(DisclosureCommit::Stale);
             }
-            u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?
+            (
+                u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,
+                Some(super::get_uuid(row, "decided_by")?),
+            )
         }
-        None => 0,
+        None => (0, None),
     };
     if current != replacement.reviewed_revision {
-        return Ok(false);
+        let own = Some(current) == replacement.reviewed_revision.checked_add(1)
+            && by == Some(decided_by.0);
+        return Ok(if own {
+            DisclosureCommit::Replayed
+        } else {
+            DisclosureCommit::Stale
+        });
     }
     let next = i64::try_from(
         current
@@ -101,7 +111,7 @@ pub(super) fn replace_in_tx(
             "absent",
             super::document(&replacement.absent, "disclosure absent claims")?,
         )
-        .with("decided_by", uuid(decided_by.as_uuid()))
+        .with("decided_by", uuid(&decided_by.0))
         .with("now", time(now));
     if current == 0 {
         // A concurrent first approval creating the node first makes this
@@ -121,10 +131,31 @@ pub(super) fn replace_in_tx(
             params,
         )?;
     }
-    Ok(true)
+    Ok(DisclosureCommit::Committed)
 }
 
 impl CoordinodeBackend {
+    pub(super) async fn commit_binding_disclosure(
+        &self,
+        profile: ProfileId,
+        replacement: &BindingDisclosureReplacement,
+        decided_by: BindingDisclosureDecisionId,
+        now: Timestamp,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<DisclosureCommit> {
+        let replacement = replacement.clone();
+        let chain = format!("profile:{profile}:binding_disclosure");
+        self.transaction(move |tx| {
+            let outcome = replace_in_tx(tx, profile, &replacement, decided_by, now)?;
+            if outcome != DisclosureCommit::Committed {
+                return Ok(super::Decision::Abandon(outcome));
+            }
+            super::finalize(tx, &chain, ctx.clone())?;
+            Ok(super::Decision::Commit(outcome))
+        })
+        .await
+    }
+
     pub(super) async fn binding_disclosures_of(
         &self,
         profile: ProfileId,
@@ -197,7 +228,7 @@ impl CoordinodeBackend {
                         "absent",
                         super::document(&disclosure.absent, "disclosure absent claims")?,
                     )
-                    .with("decided_by", uuid(disclosure.decided_by.as_uuid()))
+                    .with("decided_by", uuid(&disclosure.decided_by.0))
                     .with("now", time(disclosure.updated_at)),
             )?;
             super::finalize(tx, &chain, ctx.clone())?;

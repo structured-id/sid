@@ -318,13 +318,13 @@ impl AuthorizationOperationStore for CoordinodeBackend {
             // decision only over the revision its review read.
             if let (AuthorizationDecision::Approve { .. }, Some(replacement)) =
                 (&decision, replacement.as_ref())
-                && !super::binding_disclosure::replace_in_tx(
+                && super::binding_disclosure::replace_in_tx(
                     tx,
                     decided.profile_id,
                     replacement,
-                    id,
+                    id.into(),
                     now,
-                )?
+                )? != sid_core::models::binding_disclosure::DisclosureCommit::Committed
             {
                 return Ok(Decision::Abandon(DecisionOutcome::Stale));
             }
@@ -363,6 +363,25 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         recipient: &sid_core::models::BindingScope,
     ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
         CoordinodeBackend::approved_absent_claims(self, profile, recipient).await
+    }
+
+    async fn commit_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        now: Timestamp,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<sid_core::models::binding_disclosure::DisclosureCommit> {
+        CoordinodeBackend::commit_binding_disclosure(
+            self,
+            profile,
+            replacement,
+            decided_by,
+            now,
+            ctx,
+        )
+        .await
     }
 
     async fn binding_disclosures_of(

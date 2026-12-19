@@ -5,10 +5,11 @@
 
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosureReplacement,
+    ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
+    DisclosureCommit,
 };
 use sid_core::models::consent::ClaimRequest;
-use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
+use sid_core::models::{BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::PostgresBackend;
@@ -20,19 +21,20 @@ fn storage(what: &'static str) -> impl Fn(sqlx::Error) -> SidError {
     move |e| SidError::Storage(format!("{what}: {e}"))
 }
 
-/// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`:
-/// `false`, with nothing written, when the relationship's disclosure is no
-/// longer at the revision the review read.
+/// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`.
+/// Nothing is written when the relationship's disclosure is no longer at
+/// the revision the review read: replayed when this decision itself
+/// committed the next one, stale otherwise.
 pub(super) async fn replace_in_tx(
     tx: &mut Tx<'_>,
     profile: ProfileId,
     replacement: &BindingDisclosureReplacement,
-    decided_by: AuthorizationOperationId,
+    decided_by: BindingDisclosureDecisionId,
     now: Timestamp,
-) -> SidResult<bool> {
+) -> SidResult<DisclosureCommit> {
     replacement.check()?;
-    let held: Option<i64> = sqlx::query_scalar(
-        "SELECT revision FROM binding_disclosures
+    let held: Option<(i64, uuid::Uuid)> = sqlx::query_as(
+        "SELECT revision, decided_by FROM binding_disclosures
          WHERE profile_id = $1 AND recipient = $2 FOR UPDATE",
     )
     .bind(profile)
@@ -40,11 +42,18 @@ pub(super) async fn replace_in_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("read a binding disclosure"))?;
-    let current = held.unwrap_or(0);
+    let current = held.map_or(0, |(revision, _)| revision);
     let reviewed = i64::try_from(replacement.reviewed_revision)
         .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
     if current != reviewed {
-        return Ok(false);
+        let own = held.is_some_and(|(revision, by)| {
+            Some(revision) == reviewed.checked_add(1) && by == decided_by.0
+        });
+        return Ok(if own {
+            DisclosureCommit::Replayed
+        } else {
+            DisclosureCommit::Stale
+        });
     }
     let next = current
         .checked_add(1)
@@ -64,7 +73,7 @@ pub(super) async fn replace_in_tx(
         .bind(&replacement.source)
         .bind(&replacement.sealed)
         .bind(&absent)
-        .bind(decided_by)
+        .bind(decided_by.0)
         .bind(now.pg())
         .execute(&mut **tx)
         .await
@@ -81,14 +90,19 @@ pub(super) async fn replace_in_tx(
         .bind(&replacement.source)
         .bind(&replacement.sealed)
         .bind(&absent)
-        .bind(decided_by)
+        .bind(decided_by.0)
         .bind(now.pg())
         .bind(current)
         .execute(&mut **tx)
         .await
     }
     .map_err(storage("write a binding disclosure"))?;
-    Ok(written.rows_affected() == 1)
+    // A first approval that lost the insert race to another decision.
+    Ok(if written.rows_affected() == 1 {
+        DisclosureCommit::Committed
+    } else {
+        DisclosureCommit::Stale
+    })
 }
 
 /// The claims reviewed without a value, in the encoding the operation's
@@ -104,7 +118,7 @@ type Row = (
     Vec<u8>,
     Vec<u8>,
     serde_json::Value,
-    AuthorizationOperationId,
+    uuid::Uuid,
     PgTime,
 );
 
@@ -130,12 +144,41 @@ fn disclosure_of(profile: ProfileId, row: Row) -> SidResult<ApprovedBindingDiscl
         sealed,
         absent: serde_json::from_value(absent)
             .map_err(|e| SidError::Storage(format!("a binding disclosure's absent claims: {e}")))?,
-        decided_by,
+        decided_by: BindingDisclosureDecisionId(decided_by),
         updated_at: updated_at.jiff(),
     })
 }
 
 impl PostgresBackend {
+    pub(super) async fn commit_binding_disclosure_impl(
+        &self,
+        profile: ProfileId,
+        replacement: &BindingDisclosureReplacement,
+        decided_by: BindingDisclosureDecisionId,
+        now: Timestamp,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<DisclosureCommit> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(storage("begin a binding disclosure commit"))?;
+        let outcome = replace_in_tx(&mut tx, profile, replacement, decided_by, now).await?;
+        if outcome != DisclosureCommit::Committed {
+            return Ok(outcome);
+        }
+        Self::audit_in_tx(
+            &mut tx,
+            &format!("profile:{profile}:binding_disclosure"),
+            ctx,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(storage("commit a binding disclosure"))?;
+        Ok(outcome)
+    }
+
     pub(super) async fn binding_disclosures_of_impl(
         &self,
         profile: ProfileId,
@@ -176,7 +219,7 @@ impl PostgresBackend {
         .bind(&disclosure.source)
         .bind(&disclosure.sealed)
         .bind(absent_json(&disclosure.absent)?)
-        .bind(disclosure.decided_by)
+        .bind(disclosure.decided_by.0)
         .bind(disclosure.updated_at.pg())
         .execute(&mut *tx)
         .await

@@ -5,10 +5,11 @@
 
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosureReplacement,
+    ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
+    DisclosureCommit,
 };
 use sid_core::models::consent::ClaimRequest;
-use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
+use sid_core::models::{BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::{SqliteBackend, fmt_dt};
@@ -27,30 +28,40 @@ fn absent_json(absent: &[ClaimRequest]) -> SidResult<String> {
 }
 
 /// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`,
-/// which holds the write lock: `false`, with nothing written, when the
-/// relationship's disclosure is no longer at the revision the review read.
+/// which holds the write lock. Nothing is written when the relationship's
+/// disclosure is no longer at the revision the review read: replayed when
+/// this decision itself committed the next one, stale otherwise.
 pub(super) async fn replace_in_tx(
     tx: &mut Tx,
     profile: ProfileId,
     replacement: &BindingDisclosureReplacement,
-    decided_by: AuthorizationOperationId,
+    decided_by: BindingDisclosureDecisionId,
     now: Timestamp,
-) -> SidResult<bool> {
+) -> SidResult<DisclosureCommit> {
     replacement.check()?;
     let profile_bytes = profile.into_uuid().as_bytes().to_vec();
-    let held: Option<i64> = sqlx::query_scalar(
-        "SELECT revision FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
+    let held: Option<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT revision, decided_by FROM binding_disclosures
+         WHERE profile_id = ? AND recipient = ?",
     )
     .bind(&profile_bytes)
     .bind(replacement.recipient.as_str())
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("read a binding disclosure"))?;
-    let current = held.unwrap_or(0);
     let reviewed = i64::try_from(replacement.reviewed_revision)
         .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
+    let current = held.as_ref().map_or(0, |(revision, _)| *revision);
     if current != reviewed {
-        return Ok(false);
+        let own = held.is_some_and(|(revision, by)| {
+            Some(revision) == reviewed.checked_add(1)
+                && by.as_slice() == decided_by.0.as_bytes().as_slice()
+        });
+        return Ok(if own {
+            DisclosureCommit::Replayed
+        } else {
+            DisclosureCommit::Stale
+        });
     }
     let next = current
         .checked_add(1)
@@ -70,15 +81,35 @@ pub(super) async fn replace_in_tx(
     .bind(&replacement.source)
     .bind(&replacement.sealed)
     .bind(absent_json(&replacement.absent)?)
-    .bind(decided_by.into_uuid().as_bytes().as_slice())
+    .bind(decided_by.0.as_bytes().as_slice())
     .bind(fmt_dt(&now))
     .execute(&mut **tx)
     .await
     .map_err(storage("write a binding disclosure"))?;
-    Ok(true)
+    Ok(DisclosureCommit::Committed)
 }
 
 impl SqliteBackend {
+    pub(crate) async fn commit_binding_disclosure_impl(
+        &self,
+        profile: ProfileId,
+        replacement: &BindingDisclosureReplacement,
+        decided_by: BindingDisclosureDecisionId,
+        now: Timestamp,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<DisclosureCommit> {
+        let mut tx = self.begin_write().await?;
+        let outcome = replace_in_tx(&mut tx, profile, replacement, decided_by, now).await?;
+        if outcome != DisclosureCommit::Committed {
+            tx.rollback()
+                .await
+                .map_err(storage("roll back a binding disclosure commit"))?;
+            return Ok(outcome);
+        }
+        Self::commit_mutation(tx, &format!("profile:{profile}:binding_disclosure"), ctx).await?;
+        Ok(outcome)
+    }
+
     pub(crate) async fn binding_disclosures_of_impl(
         &self,
         profile: ProfileId,
@@ -125,7 +156,7 @@ impl SqliteBackend {
         .bind(&disclosure.source)
         .bind(&disclosure.sealed)
         .bind(absent_json(&disclosure.absent)?)
-        .bind(disclosure.decided_by.into_uuid().as_bytes().as_slice())
+        .bind(disclosure.decided_by.0.as_bytes().as_slice())
         .bind(fmt_dt(&disclosure.updated_at))
         .execute(&mut *tx)
         .await
@@ -196,9 +227,8 @@ impl SqliteBackend {
                     sealed,
                     absent: serde_json::from_str(&absent).map_err(|_| corrupt("absent"))?,
                     decided_by: uuid::Uuid::from_slice(&decided_by)
-                        .ok()
-                        .and_then(|id| AuthorizationOperationId::from_uuid(id).ok())
-                        .ok_or_else(|| corrupt("decided_by"))?,
+                        .map(BindingDisclosureDecisionId)
+                        .map_err(|_| corrupt("decided_by"))?,
                     updated_at: updated_at.parse().map_err(|_| corrupt("updated_at"))?,
                 })
             },

@@ -90,6 +90,26 @@ pub trait AuthorizationOperationStore: Send + Sync {
         ctx: MutationContext,
     ) -> Result<DecisionOutcome>;
 
+    /// Commit `replacement` as the approved disclosure of `profile` for its
+    /// recipient, one revision on, decided by `decided_by`, a holder's
+    /// decision its owner verified outside this issuer's authorization
+    /// operations, with `ctx` in the same commit. It commits only while that
+    /// disclosure is at the revision the review was built on; the same
+    /// decision that already committed exactly the next revision answers
+    /// [`DisclosureCommit::Replayed`], any other state
+    /// [`DisclosureCommit::Stale`], and nothing is written.
+    ///
+    /// [`DisclosureCommit::Replayed`]: sid_core::models::binding_disclosure::DisclosureCommit::Replayed
+    /// [`DisclosureCommit::Stale`]: sid_core::models::binding_disclosure::DisclosureCommit::Stale
+    async fn commit_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        now: Timestamp,
+        ctx: MutationContext,
+    ) -> Result<sid_core::models::binding_disclosure::DisclosureCommit>;
+
     /// The approved disclosure the relationship of `profile` with
     /// `recipient` holds now; none before the holder approved one.
     async fn approved_binding_disclosure(

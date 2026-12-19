@@ -2092,6 +2092,17 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         Ok(Vec::new())
     }
 
+    async fn commit_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        _: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        _: jiff::Timestamp,
+        _: MutationContext,
+    ) -> SidResult<sid_core::models::binding_disclosure::DisclosureCommit> {
+        unimplemented!("no coordinated disclosure is committed through the mock")
+    }
+
     async fn binding_disclosures_of(
         &self,
         _: ProfileId,

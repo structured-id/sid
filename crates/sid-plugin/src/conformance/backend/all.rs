@@ -152,6 +152,7 @@ macro_rules! __storage_conformance {
                 test_approval_of_changed_values_is_stale
                 test_an_admitted_identitys_decision_reads_its_kept_disclosure
                 test_an_approval_commits_its_binding_disclosure
+                test_a_verified_decision_commits_its_binding_disclosure_once
                 test_reapproval_after_revocation_grants_only_the_approval
                 test_denial_grants_nothing
                 test_approval_for_a_disabled_client_grants_nothing

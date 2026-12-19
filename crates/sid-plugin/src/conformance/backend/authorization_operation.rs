@@ -590,6 +590,87 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
 /// whichever client's operation committed it. Bug prevented: a delayed
 /// approval overwriting a newer disclosure, or a disclosure written apart
 /// from the decision that authorized it.
+/// A holder's decision verified outside an authorization operation commits
+/// its replacement one revision on, only over the revision it reviewed: the
+/// same decision repeated after its commit is replayed without a write, so a
+/// lost reply is recognised rather than refused; another decision over the
+/// same revision, or a late repeat once a later replacement landed, is stale
+/// and restores nothing; of two decisions racing over one revision exactly
+/// one commits. Bug prevented: a retried coordinated use failing on its own
+/// commit, a late one overwriting a newer disclosure, or two concurrent uses
+/// both committing.
+pub async fn test_a_verified_decision_commits_its_binding_disclosure_once(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::binding_disclosure::{
+        BindingDisclosureDecisionId, BindingDisclosureReplacement, DisclosureCommit,
+    };
+    let (operation, _) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    let recipient =
+        sid_core::models::BindingScope::try_from(format!("org-{}", Uuid::now_v7().simple()))
+            .unwrap();
+    let at = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        reviewed_revision: reviewed,
+        source: vec![4, 5, 6],
+        sealed: vec![sealed; 40],
+        absent: Vec::new(),
+    };
+    let commit = |replacement: BindingDisclosureReplacement, by: BindingDisclosureDecisionId| async move {
+        backend
+            .commit_binding_disclosure(profile, &replacement, by, Timestamp::now(), test_audit())
+            .await
+            .unwrap()
+    };
+    let first = BindingDisclosureDecisionId(Uuid::now_v7());
+    let other = BindingDisclosureDecisionId(Uuid::now_v7());
+
+    assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Committed);
+    assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Replayed);
+    assert_eq!(commit(at(0, 2), other).await, DisclosureCommit::Stale);
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.decided_by), (1, first));
+    assert_eq!(kept.sealed, vec![1; 40]);
+
+    assert_eq!(commit(at(1, 3), other).await, DisclosureCommit::Committed);
+    // The first decision repeated late: neither its own commit any more
+    // nor over the revision it reviewed.
+    assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Stale);
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.decided_by), (2, other));
+
+    let (left, right) = (
+        BindingDisclosureDecisionId(Uuid::now_v7()),
+        BindingDisclosureDecisionId(Uuid::now_v7()),
+    );
+    let (a, b) = tokio::join!(commit(at(2, 4), left), commit(at(2, 5), right));
+    let mut outcomes = [a, b];
+    outcomes.sort_by_key(|o| *o == DisclosureCommit::Committed);
+    assert_eq!(
+        outcomes,
+        [DisclosureCommit::Stale, DisclosureCommit::Committed],
+        "exactly one concurrent decision commits"
+    );
+    assert_eq!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        3
+    );
+}
+
 pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn StorageBackend) {
     use sid_core::models::binding_disclosure::BindingDisclosureReplacement;
     let replacement = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
@@ -664,7 +745,7 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
     assert_eq!(kept.revision, 1);
     assert_eq!(kept.sealed, vec![7; 40]);
     assert_eq!(kept.source, vec![1, 2, 3]);
-    assert_eq!(kept.decided_by, operation.id);
+    assert_eq!(kept.decided_by, operation.id.into());
     assert_eq!(kept.absent.len(), 1);
     assert_eq!(kept.absent[0].claim_name, "middle_name");
     assert_eq!(
@@ -730,7 +811,7 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
         .unwrap()
         .unwrap();
     assert_eq!((kept.revision, kept.sealed.clone()), (2, vec![8; 40]));
-    assert_eq!(kept.decided_by, next.id);
+    assert_eq!(kept.decided_by, next.id.into());
     assert_eq!(
         backend.binding_disclosures_of(profile).await.unwrap(),
         vec![kept.clone()]

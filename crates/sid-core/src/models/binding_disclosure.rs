@@ -13,8 +13,35 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use uuid::Uuid;
+
 use super::consent::ClaimRequest;
 use super::{AuthorizationOperationId, BindingScope, ProfileId};
+
+/// The holder's decision that committed a disclosure revision, as the
+/// operation that made it names it: an authorization operation of this
+/// issuer, or another decision its owner verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BindingDisclosureDecisionId(pub Uuid);
+
+impl From<AuthorizationOperationId> for BindingDisclosureDecisionId {
+    fn from(operation: AuthorizationOperationId) -> Self {
+        Self(operation.into_uuid())
+    }
+}
+
+/// What committing a replacement did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisclosureCommit {
+    /// Committed, one revision on.
+    Committed,
+    /// The same decision already committed exactly this replacement's
+    /// revision: nothing written.
+    Replayed,
+    /// The disclosure moved on under another decision since the review:
+    /// nothing written.
+    Stale,
+}
 
 /// The largest sealed snapshot kept, in bytes: the values, decisions and
 /// openings of one disclosure, a few kilobytes.
@@ -44,8 +71,8 @@ pub struct ApprovedBindingDisclosure {
     /// they were requested under and no value: absent in this revision for
     /// a request under the same conditions, a value added since included.
     pub absent: Vec<ClaimRequest>,
-    /// The consent decision that committed it.
-    pub decided_by: AuthorizationOperationId,
+    /// The holder's decision that committed it.
+    pub decided_by: BindingDisclosureDecisionId,
     pub updated_at: Timestamp,
 }
 

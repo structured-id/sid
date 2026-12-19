@@ -421,6 +421,16 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
     ) -> Result<Vec<sid_core::models::consent::ClaimRequest>> {
         unimplemented!()
     }
+    async fn commit_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        _: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        _: jiff::Timestamp,
+        _: MutationContext,
+    ) -> Result<sid_core::models::binding_disclosure::DisclosureCommit> {
+        unimplemented!()
+    }
     async fn binding_disclosures_of(
         &self,
         _: ProfileId,

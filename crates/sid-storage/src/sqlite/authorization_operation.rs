@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use jiff::Timestamp;
+use sid_core::models::binding_disclosure::DisclosureCommit;
 use sid_core::models::consent::{ConsentRecord, ScopeGrant};
 use sid_core::models::{
     AuthorizationCode, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
@@ -389,14 +390,15 @@ impl AuthorizationOperationStore for SqliteBackend {
         // The relationship's approved disclosure, replaced with the decision
         // only over the revision its review read.
         if let (AuthorizationDecision::Approve { .. }, Some(replacement)) = (decision, replacement)
-            && !super::binding_disclosure::replace_in_tx(
+            && super::binding_disclosure::replace_in_tx(
                 &mut tx,
                 decided.profile_id,
                 replacement,
-                id,
+                id.into(),
                 now,
             )
             .await?
+                != DisclosureCommit::Committed
         {
             tx.rollback()
                 .await
@@ -438,6 +440,18 @@ impl AuthorizationOperationStore for SqliteBackend {
         recipient: &sid_core::models::BindingScope,
     ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
         self.approved_absent_claims_impl(profile, recipient).await
+    }
+
+    async fn commit_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        now: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<DisclosureCommit> {
+        self.commit_binding_disclosure_impl(profile, replacement, decided_by, now, ctx)
+            .await
     }
 
     async fn binding_disclosures_of(

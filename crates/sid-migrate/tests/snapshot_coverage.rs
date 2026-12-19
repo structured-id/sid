@@ -1360,7 +1360,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         "middle_name",
                         sid_core::models::consent::ClaimType::Data,
                     )],
-                    decided_by: AuthorizationOperationId::generate(),
+                    decided_by: AuthorizationOperationId::generate().into(),
                     updated_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
                 },
                 ctx(),
