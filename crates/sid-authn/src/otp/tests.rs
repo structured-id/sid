@@ -55,6 +55,98 @@ fn issue_of(work: &sid_core::models::ClaimedWork) -> Uuid {
     Uuid::from_slice(&work.payload[16..]).unwrap()
 }
 
+/// A command's code under the session its command holds, with no record of
+/// its own: the audit of the request.
+async fn request_for(
+    service: &OtpService,
+    session: Uuid,
+    target: &str,
+) -> Result<Issuance, OtpError> {
+    service
+        .request_otp_recorded(
+            OtpPurpose::ContactConfirmation,
+            session,
+            target,
+            CodeDestination::Email("box@sid.example.com"),
+            |_| sid_core::models::AuditEntry::system("test", "code").into(),
+        )
+        .await
+}
+
+/// A command's code issued under the session its command holds: a repeat on
+/// any replica, after the first attempt stored it, is held, sends nothing
+/// and counts nothing against the target's limit.
+#[tokio::test]
+async fn a_commands_code_is_issued_once_whatever_its_retries() {
+    let store = store().await;
+    let target = "contact:retried";
+    let session = Uuid::now_v7();
+    let first = request_for(&replica(&store), session, target)
+        .await
+        .unwrap();
+    assert!(matches!(first, Issuance::Issued(ref r) if r.session_id == session));
+    let retried = request_for(&replica(&store), session, target)
+        .await
+        .unwrap();
+    assert!(matches!(retried, Issuance::Held), "{retried:?}");
+    assert_eq!(owed_mails(&store).await.len(), 1, "one code, one email");
+    assert_eq!(store.read_count(REQUESTS, target).await.unwrap(), 1);
+}
+
+/// Two attempts of one command at once: one issues, the other is held;
+/// never two codes, emails or counts.
+#[tokio::test]
+async fn concurrent_attempts_of_a_command_issue_one_code() {
+    let store = store().await;
+    let session = Uuid::now_v7();
+    let (a, b) = (replica(&store), replica(&store));
+    let (ra, rb) = tokio::join!(
+        request_for(&a, session, "contact:raced"),
+        request_for(&b, session, "contact:raced")
+    );
+    let issued = [ra.unwrap(), rb.unwrap()]
+        .iter()
+        .filter(|i| matches!(i, Issuance::Issued(_)))
+        .count();
+    assert_eq!(issued, 1);
+    assert_eq!(owed_mails(&store).await.len(), 1);
+    assert_eq!(
+        store.read_count(REQUESTS, "contact:raced").await.unwrap(),
+        1
+    );
+}
+
+/// The last request the target's limit admits issues its code, and a
+/// repeat of it is held, not refused by the limit it already used; a new
+/// request past the limit is refused.
+#[tokio::test]
+async fn a_repeat_of_the_last_admitted_request_is_held_not_limited() {
+    let store = store().await;
+    let target = "contact:limited";
+    for _ in 0..RATE_LIMIT_MAX - 1 {
+        request_for(&replica(&store), Uuid::now_v7(), target)
+            .await
+            .unwrap();
+    }
+    let last = Uuid::now_v7();
+    assert!(matches!(
+        request_for(&replica(&store), last, target).await.unwrap(),
+        Issuance::Issued(_)
+    ));
+    assert!(matches!(
+        request_for(&replica(&store), last, target).await.unwrap(),
+        Issuance::Held
+    ));
+    assert_eq!(
+        store.read_count(REQUESTS, target).await.unwrap(),
+        RATE_LIMIT_MAX
+    );
+    assert!(matches!(
+        request_for(&replica(&store), Uuid::now_v7(), target).await,
+        Err(OtpError::RateLimited { .. })
+    ));
+}
+
 #[test]
 fn test_generate_otp_code_length() {
     let code = generate_otp_code();
@@ -468,6 +560,160 @@ async fn code_replaced_during_its_verification_does_not_sign_in() {
     assert!(matches!(
         verifier
             .verify_otp(OtpPurpose::SignIn, &result.session_id, &resent)
+            .await
+            .unwrap(),
+        OtpVerifyResult::Success { .. }
+    ));
+}
+
+/// A store as a late attempt of a command sees it: any read of the
+/// command's session came before another attempt stored it, and an
+/// admission is free, while the shared store holds that attempt's session,
+/// count and email. Only the store's own creation decides.
+struct LateAttempt {
+    inner: Arc<SqliteBackend>,
+}
+
+#[async_trait::async_trait]
+impl sid_plugin::SingleUseAdmissions for LateAttempt {
+    async fn admit_once(&self, _: &str, _: &str, _: Duration) -> sid_core::Result<bool> {
+        Ok(true)
+    }
+    async fn admit_for(&self, n: &str, k: &str, v: &[u8], ttl: Duration) -> sid_core::Result<bool> {
+        self.inner.admit_for(n, k, v, ttl).await
+    }
+}
+
+#[async_trait::async_trait]
+impl CeremonyStateStore for LateAttempt {
+    async fn put_ceremony_state(
+        &self,
+        n: &str,
+        k: &str,
+        v: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<()> {
+        self.inner.put_ceremony_state(n, k, v, ttl).await
+    }
+    async fn take_ceremony_state(&self, n: &str, k: &str) -> sid_core::Result<Option<Vec<u8>>> {
+        self.inner.take_ceremony_state(n, k).await
+    }
+    async fn read_ceremony_state(&self, n: &str, k: &str) -> sid_core::Result<Option<Vec<u8>>> {
+        // Read before the other attempt stored the session.
+        if n == SESSIONS {
+            return Ok(None);
+        }
+        self.inner.read_ceremony_state(n, k).await
+    }
+    async fn replace_ceremony_state(
+        &self,
+        n: &str,
+        k: &str,
+        expected: &[u8],
+        v: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .replace_ceremony_state(n, k, expected, v, ttl)
+            .await
+    }
+    async fn put_ceremony_state_owing(
+        &self,
+        n: &str,
+        k: &str,
+        v: &[u8],
+        ttl: Duration,
+        owed: &NewWork,
+    ) -> sid_core::Result<()> {
+        self.inner
+            .put_ceremony_state_owing(n, k, v, ttl, owed)
+            .await
+    }
+    async fn create_ceremony_state(
+        &self,
+        n: &str,
+        k: &str,
+        v: &[u8],
+        ttl: Duration,
+        limit: &sid_plugin::WindowLimit<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> sid_core::Result<sid_plugin::Creation> {
+        self.inner
+            .create_ceremony_state(n, k, v, ttl, limit, ctx)
+            .await
+    }
+    async fn replace_ceremony_state_owing(
+        &self,
+        n: &str,
+        k: &str,
+        expected: &[u8],
+        v: &[u8],
+        ttl: Duration,
+        owed: &NewWork,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .replace_ceremony_state_owing(n, k, expected, v, ttl, owed)
+            .await
+    }
+    async fn count_in_window(&self, n: &str, k: &str, window: Duration) -> sid_core::Result<u64> {
+        self.inner.count_in_window(n, k, window).await
+    }
+    async fn read_count(&self, n: &str, k: &str) -> sid_core::Result<u64> {
+        self.inner.read_count(n, k).await
+    }
+    async fn clear_count(&self, n: &str, k: &str) -> sid_core::Result<()> {
+        self.inner.clear_count(n, k).await
+    }
+    async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {
+        self.inner.purge_expired_ceremony_state().await
+    }
+}
+
+/// A late attempt of a command, after another attempt issued the command's
+/// code and owed its email, writes and counts nothing: the code that was
+/// sent keeps working, no second email is owed and the target's limit is
+/// spent once. Only an explicit resend replaces a code.
+#[tokio::test]
+async fn a_late_attempt_never_replaces_the_issued_code() {
+    let store = store().await;
+    let session = Uuid::now_v7();
+    let target = "contact:late";
+    request_for(&replica(&store), session, target)
+        .await
+        .unwrap();
+    let mail = owed_mails(&store).await;
+    assert_eq!(mail.len(), 1);
+    let sent = replica(&store)
+        .pending_delivery(session, issue_of(&mail[0]), Timestamp::now())
+        .await
+        .unwrap()
+        .expect("the issued code");
+
+    let late = OtpService::new(
+        Arc::new(LateAttempt {
+            inner: store.clone(),
+        }),
+        CodeDelivery {
+            keys: crate::test_support::key_manager(),
+        },
+    );
+    let answered = request_for(&late, session, target).await.unwrap();
+    assert!(matches!(answered, Issuance::Held), "{answered:?}");
+    assert!(owed_mails(&store).await.is_empty(), "no second email");
+    assert_eq!(
+        store.read_count(REQUESTS, target).await.unwrap(),
+        1,
+        "the late attempt counts nothing against the target's limit"
+    );
+
+    use secrecy::ExposeSecret;
+    assert!(matches!(
+        replica(&store)
+            .verify_otp(
+                OtpPurpose::ContactConfirmation,
+                &session,
+                sent.code.expose_secret()
+            )
             .await
             .unwrap(),
         OtpVerifyResult::Success { .. }

@@ -13,7 +13,9 @@ use prost::Message;
 use sid_authn::caller::Caller;
 use sid_authn::credential_enrollment::{EnrollmentError, authorize_binding, binding_fence};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
-use sid_authn::otp::{CodeDestination, OtpError, OtpPurpose, OtpService, OtpVerifyResult};
+use sid_authn::otp::{
+    CodeDestination, Issuance, OtpError, OtpPurpose, OtpService, OtpVerifyResult,
+};
 use sid_core::Error as SidError;
 use sid_core::models::consent::{ClaimDecision, ClaimGrantChange, ClaimType as DomainClaimType};
 use sid_core::models::profile_email::{EmailLabel, ProfileEmailId};
@@ -129,11 +131,34 @@ pub struct Account {
     /// The shared email code verifier, used with the contact-confirmation
     /// purpose.
     codes: Arc<OtpService>,
+    /// The login requirements the installation's sign-ins follow: whether a
+    /// passkey counts as a second factor decides the account's established
+    /// assurance.
+    login_policy: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
 }
 
 impl Account {
+    /// The account over `storage`, with the installation's default login
+    /// requirements until the host states its own
+    /// ([`Self::with_login_policy`]).
     pub fn new(storage: Arc<dyn StorageBackend>, codes: Arc<OtpService>) -> Self {
-        Self { storage, codes }
+        Self {
+            storage,
+            codes,
+            login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(
+                &sid_core::models::SecurityPolicy::ce_default(),
+            )),
+        }
+    }
+
+    /// Read the login requirements from `source`, the host's policy, as the
+    /// installation's sign-ins do.
+    pub fn with_login_policy(
+        mut self,
+        source: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+    ) -> Self {
+        self.login_policy = source;
+        self
     }
 
     /// Refuse unless the caller's own sign-in may change the account's
@@ -147,12 +172,19 @@ impl Account {
             .map_err(EnrollmentError::Caller)?;
         let session = sid_core::models::SessionId::parse(&caller.session_id)
             .map_err(|_| EnrollmentError::SessionInvalid)?;
+        // Whether a passkey is a second factor, by the policy in force, as
+        // every sign-in judges it.
+        let passkey_satisfies_mfa =
+            crate::sign_in::organization_requirements(self.login_policy.as_ref())
+                .await
+                .map_err(|e| internal("read the login policy", e))?
+                .passkey_satisfies_mfa;
         Ok(authorize_binding(
             self.storage.as_ref(),
             caller.profile_id,
             session,
             AuthLevel::Standard,
-            false,
+            passkey_satisfies_mfa,
         )
         .await?)
     }
@@ -775,33 +807,69 @@ impl Account {
     ) -> Result<v1a::RequestEmailContactCodeResponse, AccountError> {
         let email_id = email_id(req.email_id.as_ref())?;
         let profile_id = caller.profile_id;
-        self.contact_authority(caller).await?;
+        let signed_in = self.contact_authority(caller).await?;
         let command =
             KeyedCommand::by_profile::<keyed::RequestEmailContactCode>(profile_id, operation, &req);
-        let audit = AuditEntry::user(
-            profile_id.to_string(),
-            "email.confirmation_code_requested",
-            email_id.0.to_string(),
-        );
-        command
-            .unchanged(&*self.storage, audit, || async {
-                let email = self.owned_email(profile_id, email_id).await?;
-                let (requested, _code) = self
-                    .codes
-                    .request_otp(
-                        OtpPurpose::ContactConfirmation,
-                        &confirmation_target(profile_id, &email),
-                        CodeDestination::Email(&email.email),
-                    )
-                    .await?;
-                let otp_session_id = sid_ids::OtpSessionId::from_uuid(requested.session_id)
-                    .map_err(|e| internal("email code session id", e))?;
-                info!("Confirmation code requested for email {}", email_id.0);
-                Ok(v1a::RequestEmailContactCodeResponse {
-                    otp_session_id: Some(otp_session_id.into()),
+        // Every attempt of this command names one code session, bound before
+        // any code or email exists.
+        let session = command
+            .resource_id(&*self.storage)
+            .await
+            .map_err(AccountError::Operation)?;
+        let answer = |requested: &sid_authn::otp::OtpRequestResult| {
+            sid_ids::OtpSessionId::from_uuid(requested.session_id)
+                .map(|id| v1a::RequestEmailContactCodeResponse {
+                    otp_session_id: Some(id.into()),
                     expires_in_seconds: requested.expires_in_seconds,
                     code_length: requested.code_length,
                 })
+                .map_err(|e| internal("email code session id", e))
+        };
+        command
+            .execute(&*self.storage, || async {
+                let email = self.owned_email(profile_id, email_id).await?;
+                let mut response = None;
+                // The session, its count, its email, this command's result
+                // and its audit commit together: one code for the command,
+                // whose record answers every later attempt.
+                let issued = self
+                    .codes
+                    .request_otp_recorded(
+                        OtpPurpose::ContactConfirmation,
+                        session,
+                        &confirmation_target(profile_id, &email),
+                        CodeDestination::Email(&email.email),
+                        |requested| {
+                            let answered = answer(requested);
+                            let result = answered
+                                .as_ref()
+                                .map(Message::encode_to_vec)
+                                .unwrap_or_default();
+                            response = Some(answered);
+                            own_ctx(
+                                profile_id,
+                                "email.confirmation_code_requested",
+                                email_id.0.to_string(),
+                            )
+                            .fenced_by(binding_fence(&signed_in))
+                            .with_operation(command.completion(result))
+                        },
+                    )
+                    .await;
+                match issued {
+                    Ok(Issuance::Issued(_)) => {
+                        info!("Confirmation code requested for email {}", email_id.0);
+                        Ok(response
+                            .ok_or_else(|| internal("email code request", "no answer"))??)
+                    }
+                    // Another attempt stored the command's session with its
+                    // record, which answers this one.
+                    Ok(Issuance::Held) => {
+                        Err(AccountError::Operation(OperationError::OutcomeUnknown).into())
+                    }
+                    Err(OtpError::Store(e)) => Err(Effect::Store(e)),
+                    Err(other) => Err(AccountError::Code(other).into()),
+                }
             })
             .await
             .map_err(CommandError::refusal)

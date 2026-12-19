@@ -78,6 +78,16 @@ impl AccountServiceImpl {
         }
     }
 
+    /// Read the login requirements from `source`, the host's policy, as the
+    /// installation's sign-ins do.
+    pub fn with_login_policy(
+        mut self,
+        source: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+    ) -> Self {
+        self.account = self.account.with_login_policy(source);
+        self
+    }
+
     async fn caller<T>(&self, req: &Request<T>) -> Result<Caller, Status> {
         authenticate(req, &self.tokens, &self.revocation).await
     }

@@ -211,9 +211,11 @@ async fn contact_confirmation() {
         let storage: Arc<dyn StorageBackend> = Arc::new(backend);
         the_contacts_code_confirms_it_once(installation(storage.clone())).await;
         a_wrong_code_confirms_nothing(installation(storage.clone())).await;
+        concurrent_attempts_of_a_request_send_one_code(installation(storage.clone())).await;
         a_code_of_another_contact_confirms_nothing(installation(storage.clone())).await;
         a_contact_removed_since_its_code_is_not_confirmed(installation(storage.clone())).await;
         a_stale_sign_in_requests_no_code(installation(storage.clone())).await;
+        a_sign_in_below_the_accounts_passkey_requests_no_code(installation(storage.clone())).await;
         another_profiles_contact_is_not_found(installation(storage)).await;
     })
     .await;
@@ -292,6 +294,52 @@ async fn the_contacts_code_confirms_it_once(i: Installation) {
     );
 }
 
+/// Two attempts of one code request at once (a client retrying before the
+/// first answered) send one code: each answers its session or that it is
+/// being issued, and a later retry answers the same session.
+async fn concurrent_attempts_of_a_request_send_one_code(i: Installation) {
+    let holder = i.holder(0).await;
+    let email = i.add(&holder, &address("raced")).await;
+    let key = new_key();
+    let attempt = || {
+        i.account.request_email_contact_code(Installation::request(
+            &holder,
+            &key,
+            RequestEmailContactCodeRequest {
+                email_id: Some(email.clone()),
+            },
+        ))
+    };
+    let (a, b) = tokio::join!(attempt(), attempt());
+    let mut sessions = Vec::new();
+    for result in [a, b] {
+        match result {
+            Ok(answer) => sessions.push(answer.into_inner().otp_session_id),
+            Err(status) => assert_eq!(reason(&status), "OPERATION_OUTCOME_UNKNOWN"),
+        }
+    }
+    let retried = attempt().await.expect("the retry answers").into_inner();
+    sessions.push(retried.otp_session_id.clone());
+    assert!(sessions.iter().all(|s| *s == retried.otp_session_id));
+    let session = sid_ids_proto::required(retried.otp_session_id.as_ref())
+        .unwrap()
+        .into_uuid();
+    let owed = i
+        .storage
+        .claim_work(
+            &[WorkKind::new(sid_authn::otp::OTP_EMAIL_KIND).unwrap()],
+            "test",
+            1000,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    // Earlier scenarios' mails were claimed already: what is owed now is
+    // this request's alone, one code under its one session.
+    assert_eq!(owed.len(), 1, "one code is mailed for the request");
+    assert_eq!(owed[0].payload[..16], *session.as_bytes());
+}
+
 /// A wrong code is refused on `code` and leaves the contact unconfirmed.
 async fn a_wrong_code_confirms_nothing(i: Installation) {
     let holder = i.holder(0).await;
@@ -364,6 +412,32 @@ async fn a_stale_sign_in_requests_no_code(i: Installation) {
     assert_eq!(
         refused.get_error_details().error_info().unwrap().metadata["continuation"],
         "reauthenticate"
+    );
+}
+
+/// An account protected by a passkey, which the installation's policy counts
+/// as a second factor, changes its contacts only from a sign-in at that
+/// assurance: a fresh password-only sign-in gets no code and must step up.
+async fn a_sign_in_below_the_accounts_passkey_requests_no_code(i: Installation) {
+    let holder = i.holder(0).await;
+    i.storage
+        .create_credential(
+            &sid_core::models::Credential::new(
+                holder.profile.id,
+                sid_core::models::CredentialType::WebAuthn,
+                vec![7],
+                None,
+            ),
+            AuditEntry::system("test", "credential").into(),
+        )
+        .await
+        .unwrap();
+    let email = i.add(&holder, &address("passkey")).await;
+    let refused = i.request_code(&holder, &email).await.unwrap_err();
+    assert_eq!(reason(&refused), "MFA_REQUIRED");
+    assert_eq!(
+        refused.get_error_details().error_info().unwrap().metadata["continuation"],
+        "step_up"
     );
 }
 

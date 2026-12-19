@@ -2307,6 +2307,39 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
         }
         Ok(())
     }
+    // Checked and written apart: the double serves one test caller at a
+    // time; the real stores decide it in one transaction (conformance).
+    async fn create_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: std::time::Duration,
+        limit: &sid_plugin::WindowLimit<'_>,
+        ctx: MutationContext,
+    ) -> SidResult<sid_plugin::Creation> {
+        if self
+            .ceremonies
+            .read_ceremony_state(namespace, key)
+            .await?
+            .is_some()
+        {
+            return Ok(sid_plugin::Creation::Held);
+        }
+        if self
+            .ceremonies
+            .count_in_window(limit.namespace, limit.key, limit.window)
+            .await?
+            > limit.max
+        {
+            return Ok(sid_plugin::Creation::Limited);
+        }
+        self.inner.lock().unwrap().owe(&ctx)?;
+        self.ceremonies
+            .put_ceremony_state(namespace, key, value, ttl)
+            .await?;
+        Ok(sid_plugin::Creation::Created)
+    }
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,

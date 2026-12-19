@@ -224,6 +224,223 @@ pub async fn test_concurrent_replacements_owe_once(backend: &dyn StorageBackend)
     assert!(backend.get_work(loser.id).await.unwrap().is_none());
 }
 
+/// A limit no other scenario counts against.
+fn own_limit(key: &str, max: u64) -> sid_plugin::WindowLimit<'_> {
+    sid_plugin::WindowLimit {
+        namespace: "test-ceremony-limit",
+        key,
+        window: TTL,
+        max,
+    }
+}
+
+/// A keyed command's completion recorded with a creation.
+fn completion(namespace: &str, key: &OperationKey) -> OperationCompletion {
+    OperationCompletion::new(
+        namespace,
+        key.clone(),
+        "sid.v1.test/Create",
+        b"inputs",
+        b"result".to_vec(),
+    )
+}
+
+/// A state created with its work and audit commits them only while no live
+/// state holds its key, counted once: a live one is never replaced, and the
+/// late creation owes and counts nothing; an expired one is no state and is
+/// replaced. Past the limit nothing is created, owed or counted.
+pub async fn test_a_creation_never_replaces_a_live_state(backend: &dyn StorageBackend) {
+    use sid_plugin::Creation;
+    let key = Uuid::now_v7().to_string();
+    let counted = Uuid::now_v7().to_string();
+    let kind = own_kind();
+    let first = NewWork::new(kind.clone(), b"first".to_vec());
+    let late = NewWork::new(kind.clone(), b"late".to_vec());
+    let limit = own_limit(&counted, 2);
+    let create = |value: &'static [u8], work: &NewWork, key: &str| {
+        let ctx = test_audit().with_work(work.clone());
+        let key = key.to_owned();
+        async move {
+            backend
+                .create_ceremony_state(NAMESPACE, &key, value, TTL, &limit, ctx)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(create(b"first", &first, &key).await, Creation::Created);
+    assert_eq!(create(b"late", &late, &key).await, Creation::Held);
+    assert_eq!(
+        backend.read_ceremony_state(NAMESPACE, &key).await.unwrap(),
+        Some(b"first".to_vec())
+    );
+    assert!(backend.get_work(first.id).await.unwrap().is_some());
+    assert!(backend.get_work(late.id).await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .read_count("test-ceremony-limit", &counted)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let expired = Uuid::now_v7().to_string();
+    backend
+        .put_ceremony_state(NAMESPACE, &expired, b"old", Duration::from_millis(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let fresh = NewWork::new(kind.clone(), b"fresh".to_vec());
+    assert_eq!(create(b"fresh", &fresh, &expired).await, Creation::Created);
+    assert_eq!(
+        backend
+            .read_ceremony_state(NAMESPACE, &expired)
+            .await
+            .unwrap(),
+        Some(b"fresh".to_vec())
+    );
+    assert!(backend.get_work(fresh.id).await.unwrap().is_some());
+
+    // The limit of two is spent: a third creation writes and counts nothing.
+    let over = NewWork::new(kind, b"over".to_vec());
+    let third = Uuid::now_v7().to_string();
+    assert_eq!(create(b"over", &over, &third).await, Creation::Limited);
+    assert!(
+        backend
+            .read_ceremony_state(NAMESPACE, &third)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(backend.get_work(over.id).await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .read_count("test-ceremony-limit", &counted)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+/// A creation whose keyed completion is already recorded commits nothing,
+/// even once its state expired: a command whose session outlived its state
+/// is answered by its record, never by a second state, count or work.
+pub async fn test_a_recorded_creation_is_not_made_again_after_its_state_expired(
+    backend: &dyn StorageBackend,
+) {
+    let key = Uuid::now_v7().to_string();
+    let counted = Uuid::now_v7().to_string();
+    let namespace = format!("profile:{}", Uuid::now_v7().simple());
+    let operation = OperationKey::parse(&Uuid::new_v4().to_string()).unwrap();
+    let limit = own_limit(&counted, 5);
+    let kind = own_kind();
+    let first = NewWork::new(kind.clone(), b"first".to_vec());
+    assert_eq!(
+        backend
+            .create_ceremony_state(
+                NAMESPACE,
+                &key,
+                b"first",
+                Duration::from_millis(1),
+                &limit,
+                test_audit()
+                    .with_work(first.clone())
+                    .with_operation(completion(&namespace, &operation)),
+            )
+            .await
+            .unwrap(),
+        sid_plugin::Creation::Created
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let again = NewWork::new(kind, b"again".to_vec());
+    let refused = backend
+        .create_ceremony_state(
+            NAMESPACE,
+            &key,
+            b"again",
+            TTL,
+            &limit,
+            test_audit()
+                .with_work(again.clone())
+                .with_operation(completion(&namespace, &operation)),
+        )
+        .await
+        .expect_err("a recorded command creates nothing again");
+    assert!(
+        matches!(refused, Error::OperationCompleted(_)),
+        "{refused:?}"
+    );
+    assert!(backend.get_work(again.id).await.unwrap().is_none());
+    assert!(
+        backend
+            .read_ceremony_state(NAMESPACE, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        backend
+            .read_count("test-ceremony-limit", &counted)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// Of two concurrent creations of one key exactly one commits, with its own
+/// work and count: the other owes and counts nothing.
+pub async fn test_concurrent_creations_owe_once(backend: &dyn StorageBackend) {
+    use sid_plugin::Creation;
+    let key = Uuid::now_v7().to_string();
+    let counted = Uuid::now_v7().to_string();
+    let limit = own_limit(&counted, 5);
+    let kind = own_kind();
+    let (a, b) = (
+        NewWork::new(kind.clone(), b"a".to_vec()),
+        NewWork::new(kind, b"b".to_vec()),
+    );
+    let (ra, rb) = tokio::join!(
+        backend.create_ceremony_state(
+            NAMESPACE,
+            &key,
+            b"a",
+            TTL,
+            &limit,
+            test_audit().with_work(a.clone())
+        ),
+        backend.create_ceremony_state(
+            NAMESPACE,
+            &key,
+            b"b",
+            TTL,
+            &limit,
+            test_audit().with_work(b.clone())
+        ),
+    );
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert!(
+        (ra == Creation::Created) ^ (rb == Creation::Created),
+        "first: {ra:?}, second: {rb:?}"
+    );
+    let (winner, loser) = if ra == Creation::Created {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    assert_eq!(
+        backend.read_ceremony_state(NAMESPACE, &key).await.unwrap(),
+        Some(winner.payload.clone())
+    );
+    assert!(backend.get_work(winner.id).await.unwrap().is_some());
+    assert!(backend.get_work(loser.id).await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .read_count("test-ceremony-limit", &counted)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
 /// A retry of a keyed command whose completion already committed is
 /// answered as completed, although its ceremony is gone: a lost response is
 /// resolved by the recorded outcome, never by another use of the ceremony.

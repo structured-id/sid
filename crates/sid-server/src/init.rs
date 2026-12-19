@@ -1456,7 +1456,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         history_authority,
     )
     .with_browser_cookie(browser_cookie);
-    let auth_svc = match host.login_policy {
+    let auth_svc = match host.login_policy.clone() {
         Some(source) => auth_svc.with_login_policy(source),
         None => auth_svc,
     };
@@ -1701,12 +1701,17 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         audit_log.clone(),
         cache_backend.clone(),
     ));
-    let account_svc = Arc::new(crate::grpc::account_service::AccountServiceImpl::new(
+    let account_svc = crate::grpc::account_service::AccountServiceImpl::new(
         storage.clone(),
         otp_service.clone(),
         tokens.clone(),
         revocation_cache.clone(),
-    ));
+    );
+    // A contact change is authorized at the assurance the sign-ins judge.
+    let account_svc = Arc::new(match host.login_policy.clone() {
+        Some(source) => account_svc.with_login_policy(source),
+        None => account_svc,
+    });
 
     let audit_storage = if store_of_host {
         sid::AuditStorage::Host

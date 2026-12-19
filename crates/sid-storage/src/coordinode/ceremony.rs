@@ -110,6 +110,36 @@ fn count_of(key: &str, count: i64) -> SidResult<u64> {
     u64::try_from(count).map_err(|_| SidError::Storage(format!("count of {key} is {count}")))
 }
 
+/// Count one more event under `slot` in `tx`: the first opens a window of
+/// `window` from now, a later one within it adds to it. The count after it.
+fn count_once(tx: &Statements<'_>, slot: &[u8], key: &str, window: Duration) -> SidResult<u64> {
+    let now = now();
+    let held = counted(tx, slot)?;
+    let (count, ends) = match held {
+        Some((count, ends)) if ends > now => (
+            count
+                .checked_add(1)
+                .ok_or_else(|| SidError::Storage(format!("count of {key} overflows")))?,
+            ends,
+        ),
+        _ => (1, deadline(now, window)?),
+    };
+    let query = if held.is_some() {
+        "MATCH (c:SidCeremonyCount) WHERE c.slot = $slot
+         SET c.count = $count, c.window_end = $window_end"
+    } else {
+        "CREATE (c:SidCeremonyCount {slot: $slot, count: $count, window_end: $window_end})"
+    };
+    tx.run(
+        query,
+        Params::default()
+            .with("slot", Value::Binary(slot.to_vec()))
+            .with("count", Value::Int(count))
+            .with("window_end", Value::Int(ends)),
+    )?;
+    count_of(key, count)
+}
+
 /// Delete every node of `label` whose `deadline` property passed.
 fn purge(tx: &Statements<'_>, label: &str, deadline: &str) -> SidResult<u64> {
     let rows = tx.run(
@@ -202,6 +232,36 @@ impl CeremonyStateStore for CoordinodeBackend {
         .await
     }
 
+    async fn create_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        limit: &sid_plugin::WindowLimit<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<sid_plugin::Creation> {
+        let (state, value) = (slot(namespace, key)?, value.to_vec());
+        let (count, count_key) = (slot(limit.namespace, limit.key)?, limit.key.to_owned());
+        let (window, max) = (limit.window, limit.max);
+        let chain = format!("ceremony:{namespace}:{key}");
+        self.transaction(move |tx| {
+            let now = now();
+            // An expired state is no state: it is replaced; a live one stays.
+            let held = stored(tx, &state)?;
+            if held.as_ref().is_some_and(|(_, expires)| *expires > now) {
+                return Ok(Decision::Abandon(sid_plugin::Creation::Held));
+            }
+            if count_once(tx, &count, &count_key, window)? > max {
+                return Ok(Decision::Abandon(sid_plugin::Creation::Limited));
+            }
+            write(tx, &state, held.is_some(), &value, deadline(now, ttl)?)?;
+            super::finalize(tx, &chain, ctx.clone())?;
+            Ok(Decision::Commit(sid_plugin::Creation::Created))
+        })
+        .await
+    }
+
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,
@@ -282,31 +342,8 @@ impl CeremonyStateStore for CoordinodeBackend {
     ) -> SidResult<u64> {
         let (slot, key) = (slot(namespace, key)?, key.to_owned());
         self.transaction(move |tx| {
-            let now = now();
-            let held = counted(tx, &slot)?;
-            let (count, ends) = match held {
-                Some((count, ends)) if ends > now => (
-                    count
-                        .checked_add(1)
-                        .ok_or_else(|| SidError::Storage(format!("count of {key} overflows")))?,
-                    ends,
-                ),
-                _ => (1, deadline(now, window)?),
-            };
-            let query = if held.is_some() {
-                "MATCH (c:SidCeremonyCount) WHERE c.slot = $slot
-                 SET c.count = $count, c.window_end = $window_end"
-            } else {
-                "CREATE (c:SidCeremonyCount {slot: $slot, count: $count, window_end: $window_end})"
-            };
-            tx.run(
-                query,
-                Params::default()
-                    .with("slot", Value::Binary(slot.clone()))
-                    .with("count", Value::Int(count))
-                    .with("window_end", Value::Int(ends)),
-            )?;
-            Ok(Decision::Commit(count_of(&key, count)?))
+            let count = count_once(tx, &slot, &key, window)?;
+            Ok(Decision::Commit(count))
         })
         .await
     }

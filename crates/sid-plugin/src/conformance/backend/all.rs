@@ -135,6 +135,9 @@ macro_rules! __storage_conformance {
                 test_a_ceremony_state_commits_with_its_owed_work
                 test_a_replacement_commits_with_its_owed_work
                 test_concurrent_replacements_owe_once
+                test_a_creation_never_replaces_a_live_state
+                test_a_recorded_creation_is_not_made_again_after_its_state_expired
+                test_concurrent_creations_owe_once
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],cleanup:
                 test_delete_outbound_dlq_entry

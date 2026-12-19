@@ -66,6 +66,17 @@ pub struct OtpRequestResult {
     pub resend_available_in: u32,
 }
 
+/// What [`OtpService::request_otp_recorded`] did for its command.
+#[derive(Debug)]
+pub enum Issuance {
+    /// This attempt issued the code, counted and mailed it and recorded the
+    /// command's result.
+    Issued(OtpRequestResult),
+    /// Another attempt of the command stored its session first: its record
+    /// is the answer.
+    Held,
+}
+
 /// Result of verifying an OTP code.
 #[derive(Debug)]
 pub enum OtpVerifyResult {
@@ -95,6 +106,10 @@ pub enum OtpError {
     /// The stored code is not sealed to its issue: it can never be sent.
     #[error("sealed code: {0}")]
     Sealed(String),
+    /// The store refused or failed the code's commit, as it reported it: a
+    /// repeated keyed completion stays recognizable to its command.
+    #[error("store: {0}")]
+    Store(sid_core::Error),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -234,6 +249,58 @@ impl OtpService {
             .await
             .map_err(store_error("store the session with its email"))?;
         Ok((Self::requested(session_id), code))
+    }
+
+    /// Request a code for `purpose` and `target` under `session_id`, the
+    /// identifier its caller's keyed command holds for every attempt, with
+    /// the command's own result and audit `record` builds from the answer.
+    /// The session, its count against the target's limit, its email and
+    /// that record commit in one transaction: a code is issued, counted and
+    /// mailed exactly once for the command, and its result outlives the
+    /// session, so a retry at any time is answered by the command's record,
+    /// never by a second code. [`Issuance::Held`] when another attempt of
+    /// the command stored the session; its record answers this one. A new
+    /// code for the session is only an explicit resend.
+    pub async fn request_otp_recorded(
+        &self,
+        purpose: OtpPurpose,
+        session_id: Uuid,
+        target: &str,
+        destination: CodeDestination<'_>,
+        record: impl FnOnce(&OtpRequestResult) -> sid_core::models::MutationContext,
+    ) -> Result<Issuance, OtpError> {
+        let destination = match destination {
+            CodeDestination::Email(address) => Some(address.to_string()),
+            CodeDestination::None => None,
+        };
+        let (session, _code) = self.issue(purpose, session_id, target, destination).await?;
+        let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
+        let requested = Self::requested(session_id);
+        let ctx = record(&requested).with_work(Self::email(session_id, &session));
+        match self
+            .ceremonies
+            .create_ceremony_state(
+                SESSIONS,
+                &session_id.to_string(),
+                &data,
+                OTP_RETENTION,
+                &sid_plugin::WindowLimit {
+                    namespace: REQUESTS,
+                    key: target,
+                    window: RATE_LIMIT_WINDOW,
+                    max: RATE_LIMIT_MAX,
+                },
+                ctx,
+            )
+            .await
+            .map_err(OtpError::Store)?
+        {
+            sid_plugin::Creation::Created => Ok(Issuance::Issued(requested)),
+            sid_plugin::Creation::Held => Ok(Issuance::Held),
+            sid_plugin::Creation::Limited => Err(OtpError::RateLimited {
+                wait_seconds: RATE_LIMIT_WINDOW.as_secs(),
+            }),
+        }
     }
 
     /// The live session under `key` requested for `purpose`: `None` when it

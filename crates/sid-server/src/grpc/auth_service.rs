@@ -178,6 +178,7 @@ pub(crate) fn otp_refusal(e: sid_authn::otp::OtpError) -> Status {
         e @ (sid_authn::otp::OtpError::Internal(_) | sid_authn::otp::OtpError::Sealed(_)) => {
             internal("request email code", e)
         }
+        sid_authn::otp::OtpError::Store(e) => storage_failure(e),
     }
 }
 
