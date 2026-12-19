@@ -323,6 +323,8 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     decided.profile_id,
                     replacement,
                     id.into(),
+                    // The decision's values were checked above, held.
+                    None,
                     now,
                 )? != sid_core::models::binding_disclosure::DisclosureCommit::Committed
             {
@@ -370,6 +372,7 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         profile: sid_core::models::ProfileId,
         replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
         decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<sid_core::models::binding_disclosure::DisclosureCommit> {
@@ -378,6 +381,7 @@ impl AuthorizationOperationStore for CoordinodeBackend {
             profile,
             replacement,
             decided_by,
+            shown,
             now,
             ctx,
         )

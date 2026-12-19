@@ -30,6 +30,30 @@ impl From<AuthorizationOperationId> for BindingDisclosureDecisionId {
     }
 }
 
+/// What a replacement reviewed over revision `reviewed` and decided by `by`
+/// meets when the relationship holds `held` (its revision and deciding
+/// decision; none before any approval): `None` while it may commit, else
+/// the outcome that writes nothing: replayed when `by` itself committed
+/// exactly the next revision, stale otherwise.
+pub fn commit_standing(
+    reviewed: u64,
+    held: Option<(u64, BindingDisclosureDecisionId)>,
+    by: BindingDisclosureDecisionId,
+) -> Option<DisclosureCommit> {
+    let current = held.map_or(0, |(revision, _)| revision);
+    if current == reviewed {
+        return None;
+    }
+    let own = held.is_some_and(|(revision, decided)| {
+        Some(revision) == reviewed.checked_add(1) && decided == by
+    });
+    Some(if own {
+        DisclosureCommit::Replayed
+    } else {
+        DisclosureCommit::Stale
+    })
+}
+
 /// What committing a replacement did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisclosureCommit {

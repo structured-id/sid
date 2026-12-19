@@ -127,7 +127,7 @@ async fn locked(
 /// contacts' rows share-locked for the rest of `tx`, so none of them changes
 /// before the decision commits. Every move of a primary contact, a first
 /// one included, locks the profile row first, so it waits for this commit.
-async fn shared_values(
+pub(super) async fn shared_values(
     tx: &mut Tx<'_>,
     profile: sid_core::models::ProfileId,
 ) -> SidResult<Vec<(&'static str, sid_core::models::DisclosedValue)>> {
@@ -484,6 +484,8 @@ impl AuthorizationOperationStore for PostgresBackend {
                 decided.profile_id,
                 replacement,
                 id.into(),
+                // The decision's values were checked above under share locks.
+                None,
                 now,
             )
             .await?
@@ -531,10 +533,11 @@ impl AuthorizationOperationStore for PostgresBackend {
         profile: sid_core::models::ProfileId,
         replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
         decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DisclosureCommit> {
-        self.commit_binding_disclosure_impl(profile, replacement, decided_by, now, ctx)
+        self.commit_binding_disclosure_impl(profile, replacement, decided_by, shown, now, ctx)
             .await
     }
 

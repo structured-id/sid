@@ -617,17 +617,52 @@ pub async fn test_a_verified_decision_commits_its_binding_disclosure_once(
         sealed: vec![sealed; 40],
         absent: Vec::new(),
     };
-    let commit = |replacement: BindingDisclosureReplacement, by: BindingDisclosureDecisionId| async move {
-        backend
-            .commit_binding_disclosure(profile, &replacement, by, Timestamp::now(), test_audit())
-            .await
-            .unwrap()
-    };
+    // A value the holder saw that the Profile no longer holds.
+    let changed = vec![(
+        "given_name".to_owned(),
+        Some(sid_core::models::DisclosedValue {
+            value: format!("not-{}", Uuid::now_v7().simple()),
+            verified: None,
+        }),
+    )];
+    let commit_shown =
+        |replacement: BindingDisclosureReplacement,
+         by: BindingDisclosureDecisionId,
+         shown: Vec<(String, Option<sid_core::models::DisclosedValue>)>| async move {
+            backend
+                .commit_binding_disclosure(
+                    profile,
+                    &replacement,
+                    by,
+                    &shown,
+                    Timestamp::now(),
+                    test_audit(),
+                )
+                .await
+                .unwrap()
+        };
+    let commit = |replacement, by| commit_shown(replacement, by, Vec::new());
     let first = BindingDisclosureDecisionId(Uuid::now_v7());
     let other = BindingDisclosureDecisionId(Uuid::now_v7());
 
+    // Reviewed over values that changed since: stale, nothing written.
+    assert_eq!(
+        commit_shown(at(0, 1), first, changed.clone()).await,
+        DisclosureCommit::Stale
+    );
+    assert!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Committed);
-    assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Replayed);
+    // Its own commit is recognised before any value is compared.
+    assert_eq!(
+        commit_shown(at(0, 1), first, changed).await,
+        DisclosureCommit::Replayed
+    );
     assert_eq!(commit(at(0, 2), other).await, DisclosureCommit::Stale);
     let kept = backend
         .approved_binding_disclosure(profile, &recipient)

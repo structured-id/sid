@@ -544,6 +544,30 @@ fn local_claim_values(
     values
 }
 
+/// What a review that showed `shown` shows from `values` now, claim by
+/// claim: a claim of `requests` as its request discloses it, any other
+/// reviewed claim as its value. A commit compares it with `shown`: equal
+/// only while every value the holder saw still holds.
+pub fn reshown(
+    requests: &[ClaimRequest],
+    shown: &[(String, Option<DisclosedValue>)],
+    values: &[(&'static str, DisclosedValue)],
+) -> Vec<(String, Option<DisclosedValue>)> {
+    shown
+        .iter()
+        .map(|(name, _)| {
+            let value = match requests.iter().find(|r| r.claim_name == *name) {
+                Some(request) => disclosed_for(request, values),
+                None => disclosed_for(
+                    &ClaimRequest::optional(name.clone(), ClaimType::Data),
+                    values,
+                ),
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
 /// The value `request` discloses from `values` ([`claim_values`]): the value
 /// itself for a data request, only its verification for an attestation.
 pub fn disclosed_for(

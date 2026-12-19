@@ -7,7 +7,7 @@ use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
     ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
-    DisclosureCommit,
+    DisclosureCommit, commit_standing,
 };
 use sid_core::models::{BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
@@ -53,13 +53,16 @@ fn read(
 /// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`.
 /// Nothing is written when the relationship's disclosure is no longer at
 /// the revision the review read: replayed when this decision itself
-/// committed the next one, stale otherwise. The node held for the commit
-/// makes a concurrent replacement conflict and run again.
+/// committed the next one, stale otherwise. When `shown` is given, the
+/// values the holder saw are checked again, held, once the decision's own
+/// commit is ruled out: a source changed since is stale too. The node held
+/// for the commit makes a concurrent replacement conflict and run again.
 pub(super) fn replace_in_tx(
     tx: &Statements<'_>,
     profile: ProfileId,
     replacement: &BindingDisclosureReplacement,
     decided_by: BindingDisclosureDecisionId,
+    shown: Option<&[(String, Option<sid_core::models::DisclosedValue>)]>,
     now: Timestamp,
 ) -> SidResult<DisclosureCommit> {
     replacement.check()?;
@@ -70,27 +73,31 @@ pub(super) fn replace_in_tx(
         ),
         Params::default().with("key", node.clone()),
     )?;
-    let (current, by) = match rows.first() {
+    let held = match rows.first() {
         Some(row) => {
             if !hold_first(tx, &rows)? {
                 return Ok(DisclosureCommit::Stale);
             }
-            (
+            Some((
                 u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,
-                Some(super::get_uuid(row, "decided_by")?),
-            )
+                BindingDisclosureDecisionId(super::get_uuid(row, "decided_by")?),
+            ))
         }
-        None => (0, None),
+        None => None,
     };
-    if current != replacement.reviewed_revision {
-        let own = Some(current) == replacement.reviewed_revision.checked_add(1)
-            && by == Some(decided_by.0);
-        return Ok(if own {
-            DisclosureCommit::Replayed
-        } else {
-            DisclosureCommit::Stale
-        });
+    if let Some(outcome) = commit_standing(replacement.reviewed_revision, held, decided_by) {
+        return Ok(outcome);
     }
+    if let Some(shown) = shown
+        && sid_core::models::consent::reshown(
+            &[],
+            shown,
+            &super::profile::held_claim_values(tx, profile)?,
+        ) != shown
+    {
+        return Ok(DisclosureCommit::Stale);
+    }
+    let current = replacement.reviewed_revision;
     let next = i64::try_from(
         current
             .checked_add(1)
@@ -140,13 +147,15 @@ impl CoordinodeBackend {
         profile: ProfileId,
         replacement: &BindingDisclosureReplacement,
         decided_by: BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<DisclosureCommit> {
         let replacement = replacement.clone();
+        let shown = shown.to_vec();
         let chain = format!("profile:{profile}:binding_disclosure");
         self.transaction(move |tx| {
-            let outcome = replace_in_tx(tx, profile, &replacement, decided_by, now)?;
+            let outcome = replace_in_tx(tx, profile, &replacement, decided_by, Some(&shown), now)?;
             if outcome != DisclosureCommit::Committed {
                 return Ok(super::Decision::Abandon(outcome));
             }

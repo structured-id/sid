@@ -2097,6 +2097,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         _: ProfileId,
         _: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
         _: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        _: &[(String, Option<sid_core::models::DisclosedValue>)],
         _: jiff::Timestamp,
         _: MutationContext,
     ) -> SidResult<sid_core::models::binding_disclosure::DisclosureCommit> {

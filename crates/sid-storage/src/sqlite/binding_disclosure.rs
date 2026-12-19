@@ -6,7 +6,7 @@
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
     ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
-    DisclosureCommit,
+    DisclosureCommit, commit_standing,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{BindingScope, ProfileId};
@@ -20,6 +20,10 @@ fn storage(what: &'static str) -> impl Fn(sqlx::Error) -> SidError {
     move |e| SidError::Storage(format!("{what}: {e}"))
 }
 
+fn corrupt_disclosure(what: &str) -> SidError {
+    SidError::Storage(format!("stored binding disclosure: {what}"))
+}
+
 /// The claims reviewed without a value, in the encoding the operation's
 /// claim requests are kept in.
 fn absent_json(absent: &[ClaimRequest]) -> SidResult<String> {
@@ -30,12 +34,16 @@ fn absent_json(absent: &[ClaimRequest]) -> SidResult<String> {
 /// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`,
 /// which holds the write lock. Nothing is written when the relationship's
 /// disclosure is no longer at the revision the review read: replayed when
-/// this decision itself committed the next one, stale otherwise.
+/// this decision itself committed the next one, stale otherwise. When
+/// `shown` is given, the values the holder saw are checked again under the
+/// same lock once the decision's own commit is ruled out: a source changed
+/// since is stale too.
 pub(super) async fn replace_in_tx(
     tx: &mut Tx,
     profile: ProfileId,
     replacement: &BindingDisclosureReplacement,
     decided_by: BindingDisclosureDecisionId,
+    shown: Option<&[(String, Option<sid_core::models::DisclosedValue>)]>,
     now: Timestamp,
 ) -> SidResult<DisclosureCommit> {
     replacement.check()?;
@@ -49,20 +57,27 @@ pub(super) async fn replace_in_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("read a binding disclosure"))?;
-    let reviewed = i64::try_from(replacement.reviewed_revision)
-        .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
-    let current = held.as_ref().map_or(0, |(revision, _)| *revision);
-    if current != reviewed {
-        let own = held.is_some_and(|(revision, by)| {
-            Some(revision) == reviewed.checked_add(1)
-                && by.as_slice() == decided_by.0.as_bytes().as_slice()
-        });
-        return Ok(if own {
-            DisclosureCommit::Replayed
-        } else {
-            DisclosureCommit::Stale
-        });
+    let held = held
+        .map(|(revision, by)| {
+            Ok::<_, SidError>((
+                u64::try_from(revision).map_err(|_| corrupt_disclosure("revision"))?,
+                BindingDisclosureDecisionId(
+                    uuid::Uuid::from_slice(&by).map_err(|_| corrupt_disclosure("decided_by"))?,
+                ),
+            ))
+        })
+        .transpose()?;
+    if let Some(outcome) = commit_standing(replacement.reviewed_revision, held, decided_by) {
+        return Ok(outcome);
     }
+    if let Some(shown) = shown {
+        let values = SqliteBackend::claim_values_on(tx, profile).await?;
+        if sid_core::models::consent::reshown(&[], shown, &values) != shown {
+            return Ok(DisclosureCommit::Stale);
+        }
+    }
+    let current = i64::try_from(replacement.reviewed_revision)
+        .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
     let next = current
         .checked_add(1)
         .ok_or_else(|| SidError::Validation("a disclosure revision".into()))?;
@@ -95,11 +110,13 @@ impl SqliteBackend {
         profile: ProfileId,
         replacement: &BindingDisclosureReplacement,
         decided_by: BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<DisclosureCommit> {
         let mut tx = self.begin_write().await?;
-        let outcome = replace_in_tx(&mut tx, profile, replacement, decided_by, now).await?;
+        let outcome =
+            replace_in_tx(&mut tx, profile, replacement, decided_by, Some(shown), now).await?;
         if outcome != DisclosureCommit::Committed {
             tx.rollback()
                 .await

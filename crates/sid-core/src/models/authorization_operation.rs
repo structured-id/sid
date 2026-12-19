@@ -265,22 +265,7 @@ impl AuthorizationOperation {
         shown: &[(String, Option<DisclosedValue>)],
         values: &[(&'static str, DisclosedValue)],
     ) -> Vec<(String, Option<DisclosedValue>)> {
-        shown
-            .iter()
-            .map(|(name, _)| {
-                let value = match self.claim_requests.iter().find(|r| r.claim_name == *name) {
-                    Some(request) => super::consent::disclosed_for(request, values),
-                    None => super::consent::disclosed_for(
-                        &super::consent::ClaimRequest::optional(
-                            name.clone(),
-                            super::consent::ClaimType::Data,
-                        ),
-                        values,
-                    ),
-                };
-                (name.clone(), value)
-            })
-            .collect()
+        super::consent::reshown(&self.claim_requests, shown, values)
     }
 
     /// Whether the issuer may complete this operation at `now`: decided,

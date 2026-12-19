@@ -94,10 +94,12 @@ pub trait AuthorizationOperationStore: Send + Sync {
     /// recipient, one revision on, decided by `decided_by`, a holder's
     /// decision its owner verified outside this issuer's authorization
     /// operations, with `ctx` in the same commit. It commits only while that
-    /// disclosure is at the revision the review was built on; the same
-    /// decision that already committed exactly the next revision answers
-    /// [`DisclosureCommit::Replayed`], any other state
-    /// [`DisclosureCommit::Stale`], and nothing is written.
+    /// disclosure is at the revision the review was built on and every value
+    /// in `shown` (each reviewed claim as the holder saw it, none for one
+    /// without a value) still holds under the commit; the same decision that
+    /// already committed exactly the next revision answers
+    /// [`DisclosureCommit::Replayed`] before any value is compared, any other
+    /// state [`DisclosureCommit::Stale`], and nothing is written.
     ///
     /// [`DisclosureCommit::Replayed`]: sid_core::models::binding_disclosure::DisclosureCommit::Replayed
     /// [`DisclosureCommit::Stale`]: sid_core::models::binding_disclosure::DisclosureCommit::Stale
@@ -106,6 +108,7 @@ pub trait AuthorizationOperationStore: Send + Sync {
         profile: sid_core::models::ProfileId,
         replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
         decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: MutationContext,
     ) -> Result<sid_core::models::binding_disclosure::DisclosureCommit>;

@@ -339,26 +339,7 @@ impl AuthorizationOperationStore for SqliteBackend {
                     .map_err(storage("roll back an approval for an inactive client"))?;
                 return Ok(DecisionOutcome::NotFound);
             }
-            let values = match Self::profile_contacts_on(&mut tx, decided.profile_id).await? {
-                Some(found) => {
-                    // A Federated reference answers only from the disclosure
-                    // its identity proved, read under the same write lock.
-                    let admitted =
-                        if found.profile.profile_type == sid_core::models::ProfileType::Federated {
-                            super::admitted_disclosure::kept(&mut *tx, decided.profile_id).await?
-                        } else {
-                            None
-                        };
-                    sid_core::models::consent::claim_values(
-                        &found.profile,
-                        found.email.as_ref(),
-                        found.phone.as_ref(),
-                        admitted.as_ref(),
-                    )
-                    .values
-                }
-                None => Vec::new(),
-            };
+            let values = Self::claim_values_on(&mut tx, decided.profile_id).await?;
             if decided.reshown(shown, &values) != shown {
                 tx.rollback()
                     .await
@@ -395,6 +376,8 @@ impl AuthorizationOperationStore for SqliteBackend {
                 decided.profile_id,
                 replacement,
                 id.into(),
+                // The decision's values were checked above under this lock.
+                None,
                 now,
             )
             .await?
@@ -447,10 +430,11 @@ impl AuthorizationOperationStore for SqliteBackend {
         profile: sid_core::models::ProfileId,
         replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
         decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DisclosureCommit> {
-        self.commit_binding_disclosure_impl(profile, replacement, decided_by, now, ctx)
+        self.commit_binding_disclosure_impl(profile, replacement, decided_by, shown, now, ctx)
             .await
     }
 

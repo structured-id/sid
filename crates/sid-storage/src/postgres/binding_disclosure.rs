@@ -6,7 +6,7 @@
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
     ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
-    DisclosureCommit,
+    DisclosureCommit, commit_standing,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{BindingScope, ProfileId};
@@ -24,12 +24,15 @@ fn storage(what: &'static str) -> impl Fn(sqlx::Error) -> SidError {
 /// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`.
 /// Nothing is written when the relationship's disclosure is no longer at
 /// the revision the review read: replayed when this decision itself
-/// committed the next one, stale otherwise.
+/// committed the next one, stale otherwise. When `shown` is given, the
+/// values the holder saw are checked again under share locks once the
+/// decision's own commit is ruled out: a source changed since is stale too.
 pub(super) async fn replace_in_tx(
     tx: &mut Tx<'_>,
     profile: ProfileId,
     replacement: &BindingDisclosureReplacement,
     decided_by: BindingDisclosureDecisionId,
+    shown: Option<&[(String, Option<sid_core::models::DisclosedValue>)]>,
     now: Timestamp,
 ) -> SidResult<DisclosureCommit> {
     replacement.check()?;
@@ -42,19 +45,23 @@ pub(super) async fn replace_in_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("read a binding disclosure"))?;
-    let current = held.map_or(0, |(revision, _)| revision);
-    let reviewed = i64::try_from(replacement.reviewed_revision)
-        .map_err(|_| SidError::Validation("a disclosure revision".into()))?;
-    if current != reviewed {
-        let own = held.is_some_and(|(revision, by)| {
-            Some(revision) == reviewed.checked_add(1) && by == decided_by.0
-        });
-        return Ok(if own {
-            DisclosureCommit::Replayed
-        } else {
-            DisclosureCommit::Stale
-        });
+    let held_at = held
+        .map(|(revision, by)| {
+            u64::try_from(revision)
+                .map(|revision| (revision, BindingDisclosureDecisionId(by)))
+                .map_err(|_| SidError::Storage("a negative disclosure revision".into()))
+        })
+        .transpose()?;
+    if let Some(outcome) = commit_standing(replacement.reviewed_revision, held_at, decided_by) {
+        return Ok(outcome);
     }
+    if let Some(shown) = shown {
+        let values = super::authorization_operation::shared_values(tx, profile).await?;
+        if sid_core::models::consent::reshown(&[], shown, &values) != shown {
+            return Ok(DisclosureCommit::Stale);
+        }
+    }
+    let current = held.map_or(0, |(revision, _)| revision);
     let next = current
         .checked_add(1)
         .ok_or_else(|| SidError::Validation("a disclosure revision".into()))?;
@@ -155,6 +162,7 @@ impl PostgresBackend {
         profile: ProfileId,
         replacement: &BindingDisclosureReplacement,
         decided_by: BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         now: Timestamp,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<DisclosureCommit> {
@@ -163,7 +171,8 @@ impl PostgresBackend {
             .begin()
             .await
             .map_err(storage("begin a binding disclosure commit"))?;
-        let outcome = replace_in_tx(&mut tx, profile, replacement, decided_by, now).await?;
+        let outcome =
+            replace_in_tx(&mut tx, profile, replacement, decided_by, Some(shown), now).await?;
         if outcome != DisclosureCommit::Committed {
             return Ok(outcome);
         }

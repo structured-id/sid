@@ -419,6 +419,31 @@ impl SqliteBackend {
         Ok(found)
     }
 
+    /// The claim values of Profile `id` read on `conn`, which a caller holds
+    /// in one transaction under the write lock: none for a Profile that is
+    /// gone. A Federated reference answers only from the disclosure its
+    /// identity proved, read under the same lock.
+    pub(crate) async fn claim_values_on(
+        conn: &mut sqlx::SqliteConnection,
+        id: ProfileId,
+    ) -> SidResult<Vec<(&'static str, sid_core::models::DisclosedValue)>> {
+        let Some(found) = Self::profile_contacts_on(conn, id).await? else {
+            return Ok(Vec::new());
+        };
+        let admitted = if found.profile.profile_type == sid_core::models::ProfileType::Federated {
+            super::admitted_disclosure::kept(&mut *conn, id).await?
+        } else {
+            None
+        };
+        Ok(sid_core::models::consent::claim_values(
+            &found.profile,
+            found.email.as_ref(),
+            found.phone.as_ref(),
+            admitted.as_ref(),
+        )
+        .values)
+    }
+
     /// Profile `id` with its primary contacts read on `conn`, which a caller
     /// holds in one transaction.
     pub(crate) async fn profile_contacts_on(
