@@ -26,13 +26,17 @@ fn only_the_stated_transitions_are_issued() {
         Issued::PersonalPassport,
         Issued::CorporatePassport,
         Issued::FederationParticipant,
+        Issued::PersonalFieldSigner,
+        Issued::WorkFieldSigner,
     ];
     let allowed = [
         (PlatformIntermediate, Issued::Ca(OrganizationCa)),
         (PlatformIntermediate, Issued::PersonalPassport),
         (PlatformIntermediate, Issued::FederationParticipant),
+        (PlatformIntermediate, Issued::PersonalFieldSigner),
         (OrganizationCa, Issued::CorporatePassport),
         (OrganizationCa, Issued::Ca(AgentMemberIssuer)),
+        (OrganizationCa, Issued::WorkFieldSigner),
     ];
     for role in [PlatformIntermediate, OrganizationCa, AgentMemberIssuer] {
         for what in issued {
@@ -43,6 +47,37 @@ fn only_the_stated_transitions_are_issued() {
             );
         }
     }
+}
+
+// A field attestation signer holds that one purpose, under an allocation
+// that assigns it; without the assignment no certificate is one, and the
+// development allocation assigns none. Bug prevented: a signer accepted
+// under an assumed number, or a certificate with another purpose beside it
+// signing field statements.
+#[test]
+fn a_field_signer_holds_only_its_assigned_purpose() {
+    let isolated = ObjectIdentifier::new_unwrap("2.25.1771063200");
+    let profile = PurposeProfile {
+        field_attestation: Some(isolated),
+        ..DEVELOPMENT_PURPOSES
+    };
+    assert_eq!(
+        DEVELOPMENT_PURPOSES.is_field_signer(&holding(vec![purposes(&[isolated])])),
+        Err(PurposeError::NoAllocation)
+    );
+    assert_eq!(DEVELOPMENT_PURPOSES.field_signer_usage(), None);
+    assert_eq!(
+        profile.is_field_signer(&holding(vec![purposes(&[isolated])])),
+        Ok(true)
+    );
+    assert_eq!(
+        profile.is_field_signer(&holding(vec![purposes(&[
+            isolated,
+            DEVELOPMENT_PURPOSES.federation_participant
+        ])])),
+        Ok(false)
+    );
+    assert_eq!(profile.is_field_signer(&holding(vec![])), Ok(false));
 }
 
 // A certificate's roles are the SID purposes its extended key usage names:
@@ -171,6 +206,7 @@ fn development_purposes_stay_in_development() {
         key_association: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.4"),
         agent_part: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.5"),
         federation_participant: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.6"),
+        field_attestation: Some(ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.7")),
     };
     // The participant purpose stays in its allocation like every other.
     let enrolled = holding(vec![purposes(&[
