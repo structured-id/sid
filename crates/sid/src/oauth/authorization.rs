@@ -29,7 +29,7 @@ use sid_proto::sid::v1::{
 };
 use tracing::info;
 
-use super::{OAuth, OAuthError, PresentationRefused};
+use super::{OAuth, OAuthError};
 use crate::sign_in::SignIn;
 
 /// Why an authorization request is refused or failed.
@@ -692,52 +692,42 @@ impl OAuth {
             Some(signed) => signed.iter().filter(|r| provable(r)).cloned().collect(),
             None => admitted.review_requests(client, super::consent::held_grants(Some(consent))),
         };
-        let undecided: Vec<ClaimRequest> = asked
+        let mut undecided: Vec<ClaimRequest> = asked
             .into_iter()
             .filter(|request| matches!(standing(Some(consent), request), GrantStanding::Undecided))
             .collect();
         if undecided.is_empty() {
             return Ok(false);
         }
+        // At a foreign recipient's site, a claim its approved disclosure
+        // reviewed without a value under the same conditions stays omitted,
+        // a value added since included: that absence describes the reviewed
+        // revision, and a later review offers the value. A changed type,
+        // level or subscription is a changed request and is reviewed.
+        // Only the conditions are read, never the sealed snapshot, which the
+        // owner reads for the presentation itself.
+        if admitted.site_request.is_some() && self.evidence_owner(issuer).is_some() {
+            let recipient = sid_authn::subject::binding_scope(client)
+                .map_err(|e| OAuthError::unavailable("approved disclosure", e))?;
+            let absent = self
+                .storage
+                .approved_absent_claims(profile, &recipient)
+                .await
+                .map_err(|e| OAuthError::unavailable("approved disclosure", e))?;
+            undecided.retain(|request| {
+                !sid_core::models::binding_disclosure::holds_absent(&absent, request)
+            });
+            if undecided.is_empty() {
+                return Ok(false);
+            }
+        }
         // A claim the Profile has no value for offers no choice, so it needs
         // no decision until a value exists; its absence is not a refusal.
         // The Profile is read only here, where that changes the answer.
         let values = self.current_values(profile).await?.values;
-        let valued: Vec<&ClaimRequest> = undecided
+        Ok(undecided
             .iter()
-            .filter(|request| sid_core::models::consent::disclosed_for(request, &values).is_some())
-            .collect();
-        if valued.is_empty() {
-            return Ok(false);
-        }
-        // At a foreign recipient's site, a claim its approved disclosure
-        // reviewed as absent stays omitted for the unchanged request, a value
-        // added since included: that absence describes the reviewed revision
-        // and a later review offers the value. Only the owner of the
-        // evidence reads that disclosure.
-        let (Some(owner), Some(_)) = (self.evidence_owner(issuer), &admitted.site_request) else {
-            return Ok(true);
-        };
-        let Some(approved) = self
-            .approved_disclosure(profile, client)
-            .await
-            .map_err(|e| OAuthError::unavailable("approved disclosure", e))?
-        else {
-            return Ok(true);
-        };
-        let absent = match owner
-            .review(profile, issuer.recipient_org, Some(&approved))
-            .await
-        {
-            Ok(reviewed) => reviewed.absent,
-            Err(PresentationRefused::Denied(_)) => return Ok(true),
-            Err(PresentationRefused::Unavailable(cause)) => {
-                return Err(OAuthError::unavailable("approved disclosure", cause).into());
-            }
-        };
-        Ok(valued
-            .iter()
-            .any(|request| !absent.contains(&request.claim_name)))
+            .any(|request| sid_core::models::consent::disclosed_for(request, &values).is_some()))
     }
 
     /// What the holder's consent `held` to `client` decides for a site's

@@ -182,10 +182,6 @@ pub struct ReviewedSource {
     /// owner opened it: a review replaces that disclosure as a whole, so it
     /// shows them beside what the requesting client asks.
     pub kept: Vec<sid_core::models::consent::ClaimRequest>,
-    /// The claims among `kept` that disclosure records as reviewed without a
-    /// value: they stay omitted for an unchanged request, a value added
-    /// since included, until a later review.
-    pub absent: Vec<String>,
 }
 
 /// An approval to seal: the holder's whole reviewed disclosure to one

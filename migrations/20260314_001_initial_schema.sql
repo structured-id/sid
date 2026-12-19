@@ -1147,13 +1147,15 @@ CREATE TABLE registration_sources (
 
 -- The approved disclosure each of the installation's Profiles holds for one
 -- recipient, committed with the holder's consent decision: the snapshot
--- sealed by the owner of the Profile's evidence, opaque here.
+-- sealed by the owner of the Profile's evidence, opaque here, and the claims
+-- its review showed without a value, with their request conditions.
 CREATE TABLE binding_disclosures (
     profile_id uuid NOT NULL,
     recipient text NOT NULL,
     revision bigint NOT NULL,
     source bytea NOT NULL,
     sealed bytea NOT NULL,
+    absent jsonb NOT NULL,
     decided_by uuid NOT NULL,
     updated_at timestamp with time zone NOT NULL,
     CONSTRAINT binding_disclosures_revision_check CHECK ((revision > 0)),

@@ -601,6 +601,11 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
         reviewed_revision: reviewed,
         source: vec![1, 2, 3],
         sealed: vec![sealed; 40],
+        // Reviewed without a value, with the conditions it was asked under.
+        absent: vec![ClaimRequest {
+            subscription: sid_core::models::ClaimSubscription::Preferred,
+            ..ClaimRequest::optional("middle_name", ClaimType::Data)
+        }],
     };
     let first = replacement(0, 7);
     let recipient = first.recipient.clone();
@@ -616,6 +621,13 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
             .await
             .unwrap()
             .is_none()
+    );
+    assert!(
+        backend
+            .approved_absent_claims(profile, &recipient)
+            .await
+            .unwrap()
+            .is_empty()
     );
     let decide = |operation: &AuthorizationOperation,
                   session: &Session,
@@ -653,6 +665,21 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
     assert_eq!(kept.sealed, vec![7; 40]);
     assert_eq!(kept.source, vec![1, 2, 3]);
     assert_eq!(kept.decided_by, operation.id);
+    assert_eq!(kept.absent.len(), 1);
+    assert_eq!(kept.absent[0].claim_name, "middle_name");
+    assert_eq!(
+        kept.absent[0].subscription,
+        sid_core::models::ClaimSubscription::Preferred,
+        "the absent claim keeps its conditions"
+    );
+    // Read alone, without the sealed snapshot, the same conditions.
+    assert_eq!(
+        backend
+            .approved_absent_claims(profile, &recipient)
+            .await
+            .unwrap(),
+        kept.absent
+    );
 
     // Another operation of the same Profile, reviewed over nothing: stale,
     // nothing written, the operation still awaiting.

@@ -13,6 +13,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::consent::ClaimRequest;
 use super::{AuthorizationOperationId, BindingScope, ProfileId};
 
 /// The largest sealed snapshot kept, in bytes: the values, decisions and
@@ -21,6 +22,9 @@ pub const MAX_SEALED: usize = 1 << 18;
 
 /// The largest reference to the reviewed source version kept, in bytes.
 pub const MAX_SOURCE: usize = 256;
+
+/// The most claims one revision keeps as reviewed without a value.
+pub const MAX_ABSENT: usize = 256;
 
 /// The disclosure a Profile's relationship with one recipient holds now.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,9 +40,25 @@ pub struct ApprovedBindingDisclosure {
     /// The approved snapshot, sealed by the owner of the Profile's
     /// evidence: values, decisions and their proof material. Opaque here.
     pub sealed: Vec<u8>,
+    /// The claims the review showed without a value, with the conditions
+    /// they were requested under and no value: absent in this revision for
+    /// a request under the same conditions, a value added since included.
+    pub absent: Vec<ClaimRequest>,
     /// The consent decision that committed it.
     pub decided_by: AuthorizationOperationId,
     pub updated_at: Timestamp,
+}
+
+/// Whether a revision's `absent` claims hold `request`'s claim as reviewed
+/// without a value under the same type, level and subscription: an
+/// unchanged request that owes no new review for it.
+pub fn holds_absent(absent: &[ClaimRequest], request: &ClaimRequest) -> bool {
+    absent.iter().any(|absent| {
+        absent.claim_name == request.claim_name
+            && absent.claim_type == request.claim_type
+            && absent.level == request.level
+            && absent.subscription == request.subscription
+    })
 }
 
 // The sealed snapshot is the owner's protected material.
@@ -65,6 +85,8 @@ pub struct BindingDisclosureReplacement {
     pub source: Vec<u8>,
     /// The approved snapshot, sealed by its owner.
     pub sealed: Vec<u8>,
+    /// The reviewed claims shown without a value, with their conditions.
+    pub absent: Vec<ClaimRequest>,
 }
 
 impl std::fmt::Debug for BindingDisclosureReplacement {
@@ -89,6 +111,14 @@ impl BindingDisclosureReplacement {
                 "a source version reference of 1 to 256 bytes".into(),
             ));
         }
+        if self.absent.len() > MAX_ABSENT {
+            return Err(crate::Error::Validation(
+                "at most 256 claims reviewed without a value".into(),
+            ));
+        }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
     ApprovedBindingDisclosure, BindingDisclosureReplacement,
 };
+use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -16,6 +17,13 @@ type Tx = sqlx::Transaction<'static, sqlx::Sqlite>;
 
 fn storage(what: &'static str) -> impl Fn(sqlx::Error) -> SidError {
     move |e| SidError::Storage(format!("{what}: {e}"))
+}
+
+/// The claims reviewed without a value, in the encoding the operation's
+/// claim requests are kept in.
+fn absent_json(absent: &[ClaimRequest]) -> SidResult<String> {
+    serde_json::to_string(absent)
+        .map_err(|e| SidError::Internal(format!("encode absent claims: {e}")))
 }
 
 /// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`,
@@ -49,18 +57,19 @@ pub(super) async fn replace_in_tx(
         .ok_or_else(|| SidError::Validation("a disclosure revision".into()))?;
     sqlx::query(
         "INSERT INTO binding_disclosures
-            (profile_id, recipient, revision, source, sealed, decided_by, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+            (profile_id, recipient, revision, source, sealed, absent, decided_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (profile_id, recipient) DO UPDATE SET
             revision = excluded.revision, source = excluded.source,
-            sealed = excluded.sealed, decided_by = excluded.decided_by,
-            updated_at = excluded.updated_at",
+            sealed = excluded.sealed, absent = excluded.absent,
+            decided_by = excluded.decided_by, updated_at = excluded.updated_at",
     )
     .bind(&profile_bytes)
     .bind(replacement.recipient.as_str())
     .bind(next)
     .bind(&replacement.source)
     .bind(&replacement.sealed)
+    .bind(absent_json(&replacement.absent)?)
     .bind(decided_by.into_uuid().as_bytes().as_slice())
     .bind(fmt_dt(&now))
     .execute(&mut **tx)
@@ -103,8 +112,8 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         let written = sqlx::query(
             "INSERT INTO binding_disclosures
-                (profile_id, recipient, revision, source, sealed, decided_by, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+                (profile_id, recipient, revision, source, sealed, absent, decided_by, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (profile_id, recipient) DO NOTHING",
         )
         .bind(disclosure.profile_id.into_uuid().as_bytes().as_slice())
@@ -115,6 +124,7 @@ impl SqliteBackend {
         )
         .bind(&disclosure.source)
         .bind(&disclosure.sealed)
+        .bind(absent_json(&disclosure.absent)?)
         .bind(disclosure.decided_by.into_uuid().as_bytes().as_slice())
         .bind(fmt_dt(&disclosure.updated_at))
         .execute(&mut *tx)
@@ -138,15 +148,36 @@ impl SqliteBackend {
         Ok(true)
     }
 
+    pub(crate) async fn approved_absent_claims_impl(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+    ) -> SidResult<Vec<ClaimRequest>> {
+        let absent: Option<String> = sqlx::query_scalar(
+            "SELECT absent FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
+        )
+        .bind(profile.into_uuid().as_bytes().as_slice())
+        .bind(recipient.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage("read a binding disclosure's absent claims"))?;
+        absent
+            .map(|absent| serde_json::from_str(&absent))
+            .transpose()
+            .map_err(|_| SidError::Storage("stored binding disclosure: absent".into()))
+            .map(Option::unwrap_or_default)
+    }
+
     pub(crate) async fn approved_binding_disclosure_impl(
         &self,
         profile: ProfileId,
         recipient: &BindingScope,
     ) -> SidResult<Option<ApprovedBindingDisclosure>> {
-        // Revision, source, sealed, deciding operation and time, as stored.
-        type Row = (i64, Vec<u8>, Vec<u8>, Vec<u8>, String);
+        // Revision, source, sealed, absent claims, deciding operation and
+        // time, as stored.
+        type Row = (i64, Vec<u8>, Vec<u8>, String, Vec<u8>, String);
         let row: Option<Row> = sqlx::query_as(
-            "SELECT revision, source, sealed, decided_by, updated_at
+            "SELECT revision, source, sealed, absent, decided_by, updated_at
              FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
         )
         .bind(profile.into_uuid().as_bytes().as_slice())
@@ -155,20 +186,23 @@ impl SqliteBackend {
         .await
         .map_err(storage("read a binding disclosure"))?;
         let corrupt = |what: &str| SidError::Storage(format!("stored binding disclosure: {what}"));
-        row.map(|(revision, source, sealed, decided_by, updated_at)| {
-            Ok(ApprovedBindingDisclosure {
-                profile_id: profile,
-                recipient: recipient.clone(),
-                revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
-                source,
-                sealed,
-                decided_by: uuid::Uuid::from_slice(&decided_by)
-                    .ok()
-                    .and_then(|id| AuthorizationOperationId::from_uuid(id).ok())
-                    .ok_or_else(|| corrupt("decided_by"))?,
-                updated_at: updated_at.parse().map_err(|_| corrupt("updated_at"))?,
-            })
-        })
+        row.map(
+            |(revision, source, sealed, absent, decided_by, updated_at)| {
+                Ok(ApprovedBindingDisclosure {
+                    profile_id: profile,
+                    recipient: recipient.clone(),
+                    revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
+                    source,
+                    sealed,
+                    absent: serde_json::from_str(&absent).map_err(|_| corrupt("absent"))?,
+                    decided_by: uuid::Uuid::from_slice(&decided_by)
+                        .ok()
+                        .and_then(|id| AuthorizationOperationId::from_uuid(id).ok())
+                        .ok_or_else(|| corrupt("decided_by"))?,
+                    updated_at: updated_at.parse().map_err(|_| corrupt("updated_at"))?,
+                })
+            },
+        )
         .transpose()
     }
 }

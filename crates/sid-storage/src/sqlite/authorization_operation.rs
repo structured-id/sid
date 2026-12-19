@@ -432,6 +432,14 @@ impl AuthorizationOperationStore for SqliteBackend {
             .await
     }
 
+    async fn approved_absent_claims(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        self.approved_absent_claims_impl(profile, recipient).await
+    }
+
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,

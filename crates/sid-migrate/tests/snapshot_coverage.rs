@@ -1356,6 +1356,10 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                     revision: 2,
                     source: vec![0x31; 32],
                     sealed: vec![0x5d; 96],
+                    absent: vec![sid_core::models::consent::ClaimRequest::optional(
+                        "middle_name",
+                        sid_core::models::consent::ClaimType::Data,
+                    )],
                     decided_by: AuthorizationOperationId::generate(),
                     updated_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
                 },

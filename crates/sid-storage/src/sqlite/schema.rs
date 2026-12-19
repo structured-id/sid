@@ -2149,6 +2149,7 @@ CREATE TABLE IF NOT EXISTS binding_disclosures (
     revision    INTEGER NOT NULL CHECK (revision > 0),
     source      BLOB NOT NULL,
     sealed      BLOB NOT NULL,
+    absent      TEXT NOT NULL,
     decided_by  BLOB NOT NULL CHECK (length(decided_by) = 16),
     updated_at  TEXT NOT NULL,
     PRIMARY KEY (profile_id, recipient)

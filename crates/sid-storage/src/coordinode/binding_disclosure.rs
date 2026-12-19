@@ -30,7 +30,7 @@ fn node_key(profile: ProfileId, recipient: &BindingScope) -> SidResult<Value> {
 }
 
 const FIELDS: &str = "d.revision AS revision, d.source AS source, d.sealed AS sealed,
-     d.decided_by AS decided_by, d.updated_at AS updated_at";
+     d.absent AS absent, d.decided_by AS decided_by, d.updated_at AS updated_at";
 
 fn read(
     row: &super::Row,
@@ -43,6 +43,7 @@ fn read(
         revision: u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,
         source: get_bytes(row, "source")?,
         sealed: get_bytes(row, "sealed")?,
+        absent: super::get_document(row, "absent")?,
         decided_by: AuthorizationOperationId::from_uuid(super::get_uuid(row, "decided_by")?)
             .map_err(|_| corrupt("decided_by"))?,
         updated_at: get_time(row, "updated_at")?,
@@ -96,6 +97,10 @@ pub(super) fn replace_in_tx(
         .with("revision", Value::Int(next))
         .with("source", Value::Binary(replacement.source.clone()))
         .with("sealed", Value::Binary(replacement.sealed.clone()))
+        .with(
+            "absent",
+            super::document(&replacement.absent, "disclosure absent claims")?,
+        )
         .with("decided_by", uuid(decided_by.as_uuid()))
         .with("now", time(now));
     if current == 0 {
@@ -104,14 +109,15 @@ pub(super) fn replace_in_tx(
         tx.create_absent(
             "CREATE (d:SidBindingDisclosure {key: $key, profile_id: $profile_id,
                  recipient: $recipient, revision: $revision, source: $source,
-                 sealed: $sealed, decided_by: $decided_by, updated_at: $now})",
+                 sealed: $sealed, absent: $absent, decided_by: $decided_by,
+                 updated_at: $now})",
             params,
         )?;
     } else {
         tx.run(
             "MATCH (d:SidBindingDisclosure) WHERE d.key = $key
              SET d.revision = $revision, d.source = $source, d.sealed = $sealed,
-                 d.decided_by = $decided_by, d.updated_at = $now",
+                 d.absent = $absent, d.decided_by = $decided_by, d.updated_at = $now",
             params,
         )?;
     }
@@ -169,7 +175,8 @@ impl CoordinodeBackend {
             tx.create_absent(
                 "CREATE (d:SidBindingDisclosure {key: $key, profile_id: $profile_id,
                      recipient: $recipient, revision: $revision, source: $source,
-                     sealed: $sealed, decided_by: $decided_by, updated_at: $now})",
+                     sealed: $sealed, absent: $absent, decided_by: $decided_by,
+                     updated_at: $now})",
                 Params::default()
                     .with("key", node)
                     .with("profile_id", profile_value(disclosure.profile_id))
@@ -186,11 +193,34 @@ impl CoordinodeBackend {
                     )
                     .with("source", Value::Binary(disclosure.source.clone()))
                     .with("sealed", Value::Binary(disclosure.sealed.clone()))
+                    .with(
+                        "absent",
+                        super::document(&disclosure.absent, "disclosure absent claims")?,
+                    )
                     .with("decided_by", uuid(disclosure.decided_by.as_uuid()))
                     .with("now", time(disclosure.updated_at)),
             )?;
             super::finalize(tx, &chain, ctx.clone())?;
             Ok(super::Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn approved_absent_claims(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        let recipient = recipient.clone();
+        self.read(move |tx| {
+            let rows = tx.run(
+                "MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN d.absent AS absent",
+                Params::default().with("key", node_key(profile, &recipient)?),
+            )?;
+            match rows.first() {
+                Some(row) => super::get_document(row, "absent"),
+                None => Ok(Vec::new()),
+            }
         })
         .await
     }

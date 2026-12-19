@@ -402,15 +402,7 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
                 request
             })
             .collect();
-        let absent = tokens()
-            .filter_map(|token| token.strip_prefix('?'))
-            .map(str::to_owned)
-            .collect();
-        Ok(crate::oauth::ReviewedSource {
-            source,
-            kept,
-            absent,
-        })
+        Ok(crate::oauth::ReviewedSource { source, kept })
     }
 
     async fn seal(
@@ -1515,6 +1507,32 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         presented.asked.lock().unwrap().last().unwrap(),
         &ann_only,
         "the value added since is not presented"
+    );
+    // The same claim asked under other conditions (still optional, now with
+    // updates required) is a changed request: the recorded absence does not
+    // answer it, so the holder reviews it.
+    let subscribed = vec![
+        ClaimRequest::required("given_name", ClaimType::Data),
+        ClaimRequest {
+            subscription: sid_core::models::ClaimSubscription::Required,
+            ..ClaimRequest::optional("family_name", ClaimType::Data)
+        },
+    ];
+    assert!(
+        matches!(
+            oauth
+                .authorize_with(
+                    &client,
+                    &issuer,
+                    &session,
+                    request_for("s-21b", subscribed).await,
+                    false,
+                )
+                .await
+                .unwrap(),
+            crate::oauth::authorization::Authorized::ConsentOwed(_)
+        ),
+        "changed conditions are reviewed"
     );
     let held = owed(
         oauth

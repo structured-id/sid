@@ -98,6 +98,15 @@ pub trait AuthorizationOperationStore: Send + Sync {
         recipient: &sid_core::models::BindingScope,
     ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>>;
 
+    /// The claims that disclosure holds as reviewed without a value, with
+    /// their request conditions, without its sealed snapshot: what deciding
+    /// whether a request owes a review needs. Empty before any approval.
+    async fn approved_absent_claims(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> Result<Vec<sid_core::models::consent::ClaimRequest>>;
+
     /// Every approved disclosure of `profile`, by recipient (instance
     /// transfer).
     async fn binding_disclosures_of(

@@ -459,19 +459,20 @@ impl OAuth {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
-        (choices, absent): (&[sid_core::models::ClaimChoice], &[String]),
+        (choices, absent): (&[sid_core::models::ClaimChoice], Vec<ClaimRequest>),
         basis: ReviewBasis,
     ) -> Result<sid_core::models::binding_disclosure::BindingDisclosureReplacement, ConsentError>
     {
         let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
         let approved: Vec<_> = operation.approved_consent(None, choices).grants;
+        let absent_names: Vec<String> = absent.iter().map(|r| r.claim_name.clone()).collect();
         let sealed = owner
             .seal(crate::oauth::ApprovalToSeal {
                 profile: operation.profile_id,
                 recipient: issuer.recipient_org,
                 source: &basis.source,
                 approved: &approved,
-                absent,
+                absent: &absent_names,
             })
             .await
             .map_err(|e| match e {
@@ -488,6 +489,7 @@ impl OAuth {
             reviewed_revision: basis.revision,
             source: basis.source,
             sealed,
+            absent,
         };
         replacement.check()?;
         Ok(replacement)
@@ -654,12 +656,21 @@ impl OAuth {
                     reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
                 let replacement = match reviewed.basis {
                     None => None,
+                    // The absent claims with the conditions the review showed.
                     Some(basis) => Some(
                         self.sealed_replacement(
                             issuer,
                             &client,
                             &operation,
-                            (&reviewed_all, &absent),
+                            (
+                                &reviewed_all,
+                                reviewed
+                                    .requests
+                                    .iter()
+                                    .filter(|r| absent.contains(&r.claim_name))
+                                    .cloned()
+                                    .collect(),
+                            ),
                             basis,
                         )
                         .await?,

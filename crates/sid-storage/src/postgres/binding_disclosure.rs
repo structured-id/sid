@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
     ApprovedBindingDisclosure, BindingDisclosureReplacement,
 };
+use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{AuthorizationOperationId, BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -48,12 +49,13 @@ pub(super) async fn replace_in_tx(
     let next = current
         .checked_add(1)
         .ok_or_else(|| SidError::Validation("a disclosure revision".into()))?;
+    let absent = absent_json(&replacement.absent)?;
     let written = if held.is_none() {
         // A first approval racing another: the row's key admits one.
         sqlx::query(
             "INSERT INTO binding_disclosures
-                (profile_id, recipient, revision, source, sealed, decided_by, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (profile_id, recipient, revision, source, sealed, absent, decided_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (profile_id, recipient) DO NOTHING",
         )
         .bind(profile)
@@ -61,6 +63,7 @@ pub(super) async fn replace_in_tx(
         .bind(next)
         .bind(&replacement.source)
         .bind(&replacement.sealed)
+        .bind(&absent)
         .bind(decided_by)
         .bind(now.pg())
         .execute(&mut **tx)
@@ -68,14 +71,16 @@ pub(super) async fn replace_in_tx(
     } else {
         sqlx::query(
             "UPDATE binding_disclosures
-             SET revision = $3, source = $4, sealed = $5, decided_by = $6, updated_at = $7
-             WHERE profile_id = $1 AND recipient = $2 AND revision = $8",
+             SET revision = $3, source = $4, sealed = $5, absent = $6, decided_by = $7,
+                 updated_at = $8
+             WHERE profile_id = $1 AND recipient = $2 AND revision = $9",
         )
         .bind(profile)
         .bind(replacement.recipient.as_str())
         .bind(next)
         .bind(&replacement.source)
         .bind(&replacement.sealed)
+        .bind(&absent)
         .bind(decided_by)
         .bind(now.pg())
         .bind(current)
@@ -86,17 +91,35 @@ pub(super) async fn replace_in_tx(
     Ok(written.rows_affected() == 1)
 }
 
+/// The claims reviewed without a value, in the encoding the operation's
+/// claim requests are kept in.
+fn absent_json(absent: &[ClaimRequest]) -> SidResult<serde_json::Value> {
+    serde_json::to_value(absent)
+        .map_err(|e| SidError::Internal(format!("encode absent claims: {e}")))
+}
+
 type Row = (
     String,
     i64,
     Vec<u8>,
     Vec<u8>,
+    serde_json::Value,
     AuthorizationOperationId,
     PgTime,
 );
 
+macro_rules! select_disclosures {
+    ($filter:literal) => {
+        concat!(
+            "SELECT recipient, revision, source, sealed, absent, decided_by, updated_at
+             FROM binding_disclosures WHERE ",
+            $filter
+        )
+    };
+}
+
 fn disclosure_of(profile: ProfileId, row: Row) -> SidResult<ApprovedBindingDisclosure> {
-    let (recipient, revision, source, sealed, decided_by, updated_at) = row;
+    let (recipient, revision, source, sealed, absent, decided_by, updated_at) = row;
     Ok(ApprovedBindingDisclosure {
         profile_id: profile,
         recipient: BindingScope::try_from(recipient)
@@ -105,6 +128,8 @@ fn disclosure_of(profile: ProfileId, row: Row) -> SidResult<ApprovedBindingDiscl
             .map_err(|_| SidError::Storage("a negative disclosure revision".into()))?,
         source,
         sealed,
+        absent: serde_json::from_value(absent)
+            .map_err(|e| SidError::Storage(format!("a binding disclosure's absent claims: {e}")))?,
         decided_by,
         updated_at: updated_at.jiff(),
     })
@@ -115,14 +140,12 @@ impl PostgresBackend {
         &self,
         profile: ProfileId,
     ) -> SidResult<Vec<ApprovedBindingDisclosure>> {
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT recipient, revision, source, sealed, decided_by, updated_at
-             FROM binding_disclosures WHERE profile_id = $1 ORDER BY recipient",
-        )
-        .bind(profile)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage("list binding disclosures"))?;
+        let rows: Vec<Row> =
+            sqlx::query_as(select_disclosures!("profile_id = $1 ORDER BY recipient"))
+                .bind(profile)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage("list binding disclosures"))?;
         rows.into_iter()
             .map(|row| disclosure_of(profile, row))
             .collect()
@@ -140,8 +163,8 @@ impl PostgresBackend {
             .map_err(storage("begin a binding disclosure import"))?;
         let written = sqlx::query(
             "INSERT INTO binding_disclosures
-                (profile_id, recipient, revision, source, sealed, decided_by, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (profile_id, recipient, revision, source, sealed, absent, decided_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (profile_id, recipient) DO NOTHING",
         )
         .bind(disclosure.profile_id)
@@ -152,6 +175,7 @@ impl PostgresBackend {
         )
         .bind(&disclosure.source)
         .bind(&disclosure.sealed)
+        .bind(absent_json(&disclosure.absent)?)
         .bind(disclosure.decided_by)
         .bind(disclosure.updated_at.pg())
         .execute(&mut *tx)
@@ -176,20 +200,38 @@ impl PostgresBackend {
         Ok(true)
     }
 
-    pub(super) async fn approved_binding_disclosure_impl(
+    pub(super) async fn approved_absent_claims_impl(
         &self,
         profile: ProfileId,
         recipient: &BindingScope,
-    ) -> SidResult<Option<ApprovedBindingDisclosure>> {
-        let row: Option<Row> = sqlx::query_as(
-            "SELECT recipient, revision, source, sealed, decided_by, updated_at
-             FROM binding_disclosures WHERE profile_id = $1 AND recipient = $2",
+    ) -> SidResult<Vec<ClaimRequest>> {
+        let absent: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT absent FROM binding_disclosures WHERE profile_id = $1 AND recipient = $2",
         )
         .bind(profile)
         .bind(recipient.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(storage("read a binding disclosure"))?;
+        .map_err(storage("read a binding disclosure's absent claims"))?;
+        absent
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("a binding disclosure's absent claims: {e}")))
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(super) async fn approved_binding_disclosure_impl(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+    ) -> SidResult<Option<ApprovedBindingDisclosure>> {
+        let row: Option<Row> =
+            sqlx::query_as(select_disclosures!("profile_id = $1 AND recipient = $2"))
+                .bind(profile)
+                .bind(recipient.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage("read a binding disclosure"))?;
         row.map(|row| disclosure_of(profile, row)).transpose()
     }
 }

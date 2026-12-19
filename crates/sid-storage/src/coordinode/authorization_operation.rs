@@ -357,6 +357,14 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         CoordinodeBackend::approved_binding_disclosure(self, profile, recipient).await
     }
 
+    async fn approved_absent_claims(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        CoordinodeBackend::approved_absent_claims(self, profile, recipient).await
+    }
+
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,
