@@ -564,9 +564,9 @@ impl OAuth {
         operation: &AuthorizationOperation,
     ) -> Result<(crate::oauth::HeldPresentation, Vec<String>), ConsentError> {
         let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
-        let (held, names) = self.presented_from(client, operation).await?;
+        let (held, granted) = self.presented_from(client, operation).await?;
         let presentation = owner
-            .held_presentation(operation.profile_id, issuer.recipient_org, &held, &names)
+            .held_presentation(operation.profile_id, issuer.recipient_org, &held, &granted)
             .await
             .map_err(|e| match e {
                 crate::oauth::PresentationRefused::Denied(reason) => {
@@ -577,6 +577,30 @@ impl OAuth {
                     ConsentError::Store(SidError::Unavailable(cause))
                 }
             })?;
+        // The recipient's latest disclosure decides what is presented: a value
+        // the client's grant still names but a later whole replacement refused
+        // is omitted, and a required one refuses the entry. The owner opens
+        // nothing beyond what was asked.
+        let names: Vec<String> = presentation.shared.iter().map(|o| o.name.clone()).collect();
+        if names.iter().any(|name| !granted.contains(name)) {
+            return Err(ConsentError::Presentation(
+                "the held disclosure opens a value not asked for".into(),
+            ));
+        }
+        let required_refused = operation.site_request.as_deref().is_some_and(|requested| {
+            requested.iter().any(|r| {
+                r.level == sid_core::models::ClaimLevel::Required
+                    && granted.contains(&r.claim_name)
+                    && !names.contains(&r.claim_name)
+            })
+        });
+        if required_refused {
+            tracing::info!(
+                client = %client.client_id,
+                "the latest disclosure refuses a required claim of the site's request"
+            );
+            return Err(ConsentError::NotFound);
+        }
         Ok((presentation, names))
     }
 

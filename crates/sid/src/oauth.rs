@@ -301,9 +301,11 @@ pub trait OwnPresentations: Send + Sync {
     /// installation, which keeps it with the decision.
     async fn seal(&self, approval: ApprovalToSeal<'_>) -> Result<Vec<u8>, SealRefused>;
 
-    /// The openings of `names`, the values a sign-in presents from `held`,
-    /// the recipient's approved disclosure of `profile` as committed, for
-    /// the holder's client to check and present.
+    /// The openings of those of `names` that `held`, the recipient's
+    /// approved disclosure of `profile` as committed, shares, for the
+    /// holder's client to check and present. A name it does not share (a
+    /// later whole replacement through another application refused or
+    /// omitted it) is left out: the latest decision stands.
     async fn held_presentation(
         &self,
         profile: ProfileId,

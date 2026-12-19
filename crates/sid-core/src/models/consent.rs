@@ -818,6 +818,12 @@ impl ConsentRecord {
         if !current.whole && self.grants.iter().any(|g| g.is_active() && unknown(g)) {
             return None;
         }
+        // A subscription delivers the value with its verification as it is
+        // now: a replacement that lost verification arrives marked unverified,
+        // and the site applies its own verification policy to it (a strict
+        // site asks for re-verification). The issuer exposes the fact; it does
+        // not withhold the subscribed value (consent-flow.md, verification
+        // freshness; identity-model.md, verification lost).
         self.subscribed_delivery(|grant| {
             disclosed_for(
                 &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),

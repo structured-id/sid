@@ -492,7 +492,8 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         })
     }
 
-    // The sealed source's lines name each value of the approved version.
+    // The sealed source's lines name each value of the approved version;
+    // only a name its decisions share is opened.
     async fn held_presentation(
         &self,
         _: sid_core::models::ProfileId,
@@ -501,14 +502,23 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         names: &[String],
     ) -> Result<crate::oauth::HeldPresentation, crate::oauth::PresentationRefused> {
         let sealed = String::from_utf8(held.sealed.clone()).unwrap();
-        let source = sealed
+        let (source, decisions) = sealed
             .rsplit_once('\n')
-            .map(|(lines, _)| format!("{lines}\n").into_bytes())
+            .map(|(lines, decisions)| (format!("{lines}\n").into_bytes(), decisions))
             .unwrap_or_default();
+        let shared: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                decisions
+                    .split(';')
+                    .any(|token| token.trim_start_matches('+') == name.as_str())
+            })
+            .cloned()
+            .collect();
         Ok(crate::oauth::HeldPresentation {
             revision: held.revision,
             root: fake_root(&source),
-            shared: fake_openings(&source, Some(names)),
+            shared: fake_openings(&source, Some(&shared)),
         })
     }
 
@@ -1626,6 +1636,115 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         String::from_utf8(x_sealed)
             .unwrap()
             .contains("given_name=Vasilii")
+    );
+
+    // Y's review asked for again refuses the given name in a whole
+    // replacement. X's consent still grants it, but the organization's
+    // latest disclosure no longer shares it: X's next entry asking for it
+    // as optional presents it no more and completes, and one asking for it
+    // as required is refused. Bug prevented: X's entries failing for good
+    // because the presentation still demanded the refused value.
+    let held = owed(
+        oauth
+            .authorize_with(
+                &y,
+                &issuer,
+                &session,
+                request_of(
+                    y.clone(),
+                    "s-16",
+                    vec![ClaimRequest::optional("middle_name", ClaimType::Data)],
+                )
+                .await,
+                true,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    let review = oauth
+        .review_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            id,
+        )
+        .await
+        .unwrap();
+    oauth
+        .submit_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            crate::oauth::consent::Submission {
+                operation: id,
+                revision: review.operation.revision,
+                csrf: review.csrf.to_vec(),
+                decision: client_opened(
+                    &review,
+                    approve(vec![
+                        ("middle_name", ClaimSharing::Static),
+                        ("family_name", ClaimSharing::None),
+                        ("given_name", ClaimSharing::None),
+                    ]),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+        .await
+        .unwrap();
+    let continued = present_held(
+        oauth
+            .authorize_with(
+                &client,
+                &issuer,
+                &session,
+                request_for(
+                    "s-17",
+                    vec![ClaimRequest::optional("given_name", ClaimType::Data)],
+                )
+                .await,
+                false,
+            )
+            .await
+            .unwrap(),
+        session.clone(),
+    )
+    .await;
+    assert!(matches!(
+        continued.outcome,
+        crate::oauth::authorization::BrowserAuthorization::Answer(_)
+    ));
+    assert_eq!(
+        presented.opened.lock().unwrap().last().unwrap(),
+        &Vec::<(String, String)>::new(),
+        "the refused value is not presented"
+    );
+    let required = oauth
+        .authorize_with(&client, &issuer, &session, request("s-18").await, false)
+        .await
+        .unwrap();
+    let crate::oauth::authorization::Authorized::PresentationOwed(held) = required else {
+        panic!("the held disclosure is presented by the holder's page");
+    };
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    assert!(
+        oauth
+            .review_consent(
+                &sign_in,
+                &issuer,
+                Some(&session),
+                crate::oauth::consent::Interaction::InProcess,
+                id,
+            )
+            .await
+            .is_err(),
+        "a required value the latest disclosure refuses is not presented"
     );
     let presented_count = presented.asked.lock().unwrap().len();
 
