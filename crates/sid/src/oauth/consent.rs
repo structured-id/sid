@@ -118,7 +118,8 @@ pub struct Submission {
 }
 
 /// A client's claim requests as registered: each named once, with a known
-/// level, subscription and type, a demanded one with its justification.
+/// level, subscription and type, a demanded one with its justification and
+/// no other with one.
 /// The refusal says which request and why.
 pub fn claim_requests_from_wire(
     wire: Vec<common::ClaimRequest>,
@@ -153,8 +154,17 @@ pub fn claim_requests_from_wire(
             .justification
             .map(|j| j.trim().to_owned())
             .filter(|j| !j.is_empty());
-        if level == ClaimLevel::Demanded && justification.is_none() {
-            return Err(format!("claim {name}: a demanded claim states why"));
+        // A demanded claim states why and no other carries a reason: the
+        // site's signed request admits exactly that, so a reason the signed
+        // request would refuse is refused here, at registration.
+        match (level == ClaimLevel::Demanded, justification.is_some()) {
+            (true, false) => return Err(format!("claim {name}: a demanded claim states why")),
+            (false, true) => {
+                return Err(format!(
+                    "claim {name}: only a demanded claim states a reason"
+                ));
+            }
+            _ => {}
         }
         requests.push(ClaimRequest {
             claim_name: name,

@@ -340,3 +340,39 @@ fn the_review_key_follows_who_presents_it() {
     assert!(Interaction::Browser.key(&session) == Some(token));
     assert!(Interaction::InProcess.key(&session) == Some(in_process));
 }
+
+// A registered request states a reason exactly for a demanded claim, as the
+// site's signed request carries it: a reason on a required or optional claim
+// is refused at registration, never kept to make every federated entry for
+// that claim invalid. Bug prevented: a client registered with an explained
+// optional claim whose every federated sign-in the issuer then refuses.
+#[test]
+fn a_reason_is_registered_only_for_a_demanded_claim() {
+    let request =
+        |level: common::ClaimRequestLevel, justification: Option<&str>| common::ClaimRequest {
+            name: "email".into(),
+            level: level as i32,
+            subscription: common::ClaimSubscription::None as i32,
+            r#type: common::ClaimType::Data as i32,
+            justification: justification.map(str::to_owned),
+        };
+    for level in [
+        common::ClaimRequestLevel::Required,
+        common::ClaimRequestLevel::Optional,
+    ] {
+        assert!(
+            claim_requests_from_wire(vec![request(level, Some("to reach you"))]).is_err(),
+            "{level:?}"
+        );
+        assert!(claim_requests_from_wire(vec![request(level, None)]).is_ok());
+    }
+    let demanded = claim_requests_from_wire(vec![request(
+        common::ClaimRequestLevel::Demanded,
+        Some("to reach you"),
+    )])
+    .unwrap();
+    assert_eq!(demanded[0].justification.as_deref(), Some("to reach you"));
+    assert!(
+        claim_requests_from_wire(vec![request(common::ClaimRequestLevel::Demanded, None)]).is_err()
+    );
+}
