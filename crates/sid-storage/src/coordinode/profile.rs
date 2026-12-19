@@ -48,6 +48,10 @@ const OWNED: &[&str] = &[
     "SidIssuedSubject",
     // Sites' reports of the profile's sessions, kept past a session's end.
     "SidReportedSession",
+    // What an admitted outside identity disclosed, kept with its reference.
+    "SidAdmittedDisclosure",
+    // The disclosures the Profile approved for its recipients.
+    "SidBindingDisclosure",
 ];
 
 /// Reserve `subject` as the one this issuer issues for `profile`; a subject
@@ -347,7 +351,9 @@ fn phone(row: &Row) -> SidResult<ProfilePhone> {
         extension: get_opt_int(row, "extension")?
             .map(|e| u32::try_from(e).map_err(|_| SidError::Storage(format!("extension: {e}"))))
             .transpose()?,
-        label: PhoneLabel::from_str_lossy(&get_text(row, "contact_label")?),
+        label: get_text(row, "contact_label")?
+            .parse::<PhoneLabel>()
+            .map_err(|e| SidError::Storage(format!("contact_label: {e}")))?,
         custom_label: get_opt_text(row, "custom_label")?,
         is_primary: get_bool(row, "is_primary")?,
         can_receive_sms: get_bool(row, "can_receive_sms")?,
@@ -366,7 +372,9 @@ fn email(row: &Row) -> SidResult<ProfileEmail> {
         profile_id: ProfileId::from_uuid(get_uuid(row, "profile_id")?)
             .map_err(|e| SidError::Storage(format!("email profile: {e}")))?,
         email: get_text(row, "email")?,
-        label: EmailLabel::from_str_lossy(&get_text(row, "contact_label")?),
+        label: get_text(row, "contact_label")?
+            .parse::<EmailLabel>()
+            .map_err(|e| SidError::Storage(format!("contact_label: {e}")))?,
         custom_label: get_opt_text(row, "custom_label")?,
         is_primary: get_bool(row, "is_primary")?,
         verified: get_bool(row, "verified")?,
@@ -708,11 +716,20 @@ pub(super) fn held_claim_values(
     }
     let email = primary(tx, "SidEmail", EMAIL, profile, email)?;
     let phone = primary(tx, "SidPhone", PHONE, profile, phone)?;
+    // A Federated reference answers only from the disclosure its identity
+    // proved; its writer claims the profile node too, so it conflicts.
+    let admitted = if found.profile_type == sid_core::models::ProfileType::Federated {
+        super::admitted_disclosure::kept_in(tx, profile)?
+    } else {
+        None
+    };
     Ok(sid_core::models::consent::claim_values(
         &found,
         email.as_ref(),
         phone.as_ref(),
-    ))
+        admitted.as_ref(),
+    )
+    .values)
 }
 
 /// Make `id` of `label` `profile`'s primary contact at `at`; false when the

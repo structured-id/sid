@@ -56,6 +56,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod change;
 mod enrollment;
 mod purge;
 pub mod relayed;
@@ -84,7 +85,7 @@ use sid_ids::PasswordOperationId;
 use sid_pake_core::prover::BoundProof;
 use sid_pake_core::types::ZkppProof;
 use sid_plugin::CeremonyStateStore;
-use sid_plugin::crypto::{CurveId, LoginState};
+use sid_plugin::crypto::{LoginState, OpaqueSetupId, StoredCredential};
 use sid_plugin::history_keys::HistoryKeyStore;
 use sid_plugin::{CredentialStore, OperationResultStore, WorkStore};
 use sid_proto::sid::v1::authn::{
@@ -191,6 +192,9 @@ pub struct PendingOperation<O, P> {
     /// newest first: the newest `depth` of the history it read.
     pub window: Vec<(HistoryEpochId, i64)>,
     pub policy_version: u32,
+    /// The OPAQUE server setup the operation began under: its registration
+    /// response and its record run under this setup or not at all.
+    pub setup: OpaqueSetupId,
     /// The OPRF credential identifier of the password this operation installs:
     /// the key under which its registration request is evaluated and, once
     /// committed, its logins are.
@@ -208,8 +212,11 @@ pub struct PendingOperation<O, P> {
 /// What execute's KE3 established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurrentPasswordCheck {
-    /// The change proved the current password.
+    /// This KE3 proved the current password now.
     Proven,
+    /// A repeat of an execute that already proved it (its reply was lost):
+    /// the same answer is owed, its effects are not repeated.
+    AlreadyProven,
     /// The change began no sign-in and sent no KE3.
     NotBegun,
     /// KE3 did not verify: a wrong current password.
@@ -298,7 +305,8 @@ pub struct Prepared {
 /// What a finished operation hands its purpose to commit.
 pub struct FinishedOperation<O, P> {
     pub operation: PendingOperation<O, P>,
-    pub password_file: Vec<u8>,
+    /// The registered password file with the suite and setup it records.
+    pub record: StoredCredential,
     /// What an accepted proof, if any, established about this password.
     pub evidence: PolicyEvidence,
     /// The accepted password's history, for a verified proof.
@@ -309,10 +317,11 @@ pub struct FinishedOperation<O, P> {
 
 impl<O, P> FinishedOperation<O, P> {
     /// The credential this operation installs for `owner`, with the
-    /// evidence its proof gave it, over the sealed `data`.
+    /// evidence its proof gave it, over the sealed `data` (the sealed
+    /// [`record`](Self::record)).
     pub fn credential(&self, owner: O, data: Vec<u8>) -> Credential<O> {
         let mut credential = Credential::new(owner, CredentialType::Opaque, data, None);
-        credential.opaque_curve = Some(CurveId::Pallas as u8);
+        credential.opaque_curve = Some(self.record.curve as u8);
         credential.policy_evidence = self.evidence;
         credential.opaque_credential_identifier = Some(self.operation.credential_identifier);
         credential
@@ -631,6 +640,11 @@ pub enum PasswordOperationError {
     /// The operation was prepared under a policy no longer accepted.
     #[error("the password operation's policy is no longer accepted")]
     PolicyChanged,
+    /// The OPAQUE server setup the operation began under is no longer the
+    /// one registrations run under; a new operation runs under the current
+    /// one. Nothing was installed.
+    #[error("the password operation's server setup changed; start a new operation")]
+    ServerSetupChanged,
     /// The owner's history changed since the operation read it.
     #[error("the password history changed; start a new operation")]
     HistoryChanged,
@@ -1078,6 +1092,7 @@ where
             depth: self.depth,
             window: Vec::new(),
             policy_version: zkpp.config().policy_version,
+            setup: zkpp.setup_id(),
             credential_identifier: rand::random(),
             registration_request: None,
             current_password: CurrentPassword::Absent,
@@ -1169,6 +1184,9 @@ where
         op: &mut PendingOperation<S::Owner, P>,
         request: Vec<u8>,
     ) -> Result<Vec<u8>, PasswordOperationError> {
+        if op.setup != zkpp.setup_id() {
+            return Err(PasswordOperationError::ServerSetupChanged);
+        }
         if let Some(sent) = &op.registration_request
             && sent != &request
         {
@@ -1273,7 +1291,7 @@ where
                 }
                 (CurrentPassword::Proven, _) => {
                     op.current_password = CurrentPassword::Proven;
-                    Ok(CurrentPasswordCheck::Proven)
+                    Ok(CurrentPasswordCheck::AlreadyProven)
                 }
             }
         });
@@ -1398,6 +1416,9 @@ where
         if op.policy_version != zkpp.config().policy_version {
             return Err(PasswordOperationError::PolicyChanged);
         }
+        if op.setup != zkpp.setup_id() {
+            return Err(PasswordOperationError::ServerSetupChanged);
+        }
         if op.epochs.is_empty() {
             return Err(step_missing(
                 "the operation's history domains were not selected",
@@ -1408,7 +1429,7 @@ where
             .registration_request
             .clone()
             .ok_or_else(|| step_missing("the operation has no OPAQUE start"))?;
-        let password_file = zkpp.opaque_finish(record).map_err(|e| {
+        let registered = zkpp.opaque_finish(record).map_err(|e| {
             warn!("OPAQUE finish failed: {e}");
             invalid_field("registration_record", "not an OPAQUE registration record")
         })?;
@@ -1421,7 +1442,7 @@ where
             }
             return Ok(Finish::Ready(Box::new(FinishedOperation {
                 operation: op,
-                password_file,
+                record: registered,
                 evidence: PolicyEvidence::Unverified,
                 history: None,
                 command,
@@ -1502,7 +1523,7 @@ where
             // Verified like any proof; the purpose refuses the commit.
             return Ok(Finish::Ready(Box::new(FinishedOperation {
                 operation: op,
-                password_file,
+                record: registered,
                 evidence,
                 history: None,
                 command,
@@ -1567,7 +1588,7 @@ where
         };
         Ok(Finish::Ready(Box::new(FinishedOperation {
             operation: op,
-            password_file,
+            record: registered,
             evidence,
             history: Some(commit),
             command,

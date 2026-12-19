@@ -229,105 +229,15 @@ impl PhoneLabel {
             Self::Custom => "custom",
         }
     }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "mobile" | "cell" => Self::Mobile,
-            "home" => Self::Home,
-            "work" => Self::Work,
-            "fax" => Self::Fax,
-            "pager" => Self::Pager,
-            "main" => Self::Main,
-            "other" => Self::Other,
-            "custom" => Self::Custom,
-            _ => Self::Other,
-        }
-    }
 }
+
+// A stored label reads back as exactly what was stored; any other text is
+// damage, never "other".
+parse_stored!(
+    PhoneLabel,
+    "phone label",
+    [Mobile, Home, Work, Fax, Pager, Main, Other, Custom]
+);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_formatted_e164_without_extension() {
-        let phone = ProfilePhone {
-            id: ProfilePhoneId::new(),
-            profile_id: ProfileId::generate(),
-            e164: 380501234567,
-            extension: None,
-            label: PhoneLabel::Mobile,
-            custom_label: None,
-            is_primary: true,
-            can_receive_sms: true,
-            can_receive_fax: false,
-            can_receive_voice: true,
-            verified: true,
-            verified_at: Some(Timestamp::now()),
-            created_at: Timestamp::now(),
-            updated_at: Timestamp::now(),
-        };
-        assert_eq!(phone.formatted_e164(), "+380501234567");
-    }
-
-    #[test]
-    fn test_formatted_e164_with_extension() {
-        let phone = ProfilePhone {
-            id: ProfilePhoneId::new(),
-            profile_id: ProfileId::generate(),
-            e164: 14185551234,
-            extension: Some(102),
-            label: PhoneLabel::Work,
-            custom_label: None,
-            is_primary: false,
-            can_receive_sms: false,
-            can_receive_fax: true,
-            can_receive_voice: true,
-            verified: false,
-            verified_at: None,
-            created_at: Timestamp::now(),
-            updated_at: Timestamp::now(),
-        };
-        assert_eq!(phone.formatted_e164(), "+14185551234;ext=102");
-    }
-
-    #[test]
-    fn test_phone_label_roundtrip() {
-        for label in [
-            PhoneLabel::Mobile,
-            PhoneLabel::Home,
-            PhoneLabel::Work,
-            PhoneLabel::Fax,
-            PhoneLabel::Pager,
-            PhoneLabel::Main,
-            PhoneLabel::Other,
-            PhoneLabel::Custom,
-        ] {
-            let s = label.as_str();
-            let parsed = PhoneLabel::from_str_lossy(s);
-            assert_eq!(parsed, label);
-        }
-    }
-
-    #[test]
-    fn test_phone_label_from_scim_type() {
-        assert_eq!(PhoneLabel::from_str_lossy("cell"), PhoneLabel::Mobile);
-        assert_eq!(PhoneLabel::from_str_lossy("WORK"), PhoneLabel::Work);
-        assert_eq!(PhoneLabel::from_str_lossy("unknown"), PhoneLabel::Other);
-    }
-
-    #[test]
-    fn test_phone_label_serde() {
-        let json = serde_json::to_string(&PhoneLabel::Mobile).unwrap();
-        assert_eq!(json, r#""mobile""#);
-        let parsed: PhoneLabel = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, PhoneLabel::Mobile);
-    }
-
-    #[test]
-    fn test_profile_phone_id_unique() {
-        let a = ProfilePhoneId::new();
-        let b = ProfilePhoneId::new();
-        assert_ne!(a, b);
-    }
-}
+mod tests;

@@ -8,14 +8,12 @@
 //! records keep verifying wherever a login lands; rotating the key manager
 //! re-encrypts only the DEK.
 
-use std::collections::HashMap;
-
 use sid_core::models::{AuditEntry, InstanceSecret};
 use sid_keys::KeyManager;
-use sid_plugin::InstanceSecretStore;
-use sid_plugin::crypto::{CurveId, OpaqueError, OpaqueOperations, OpaqueSetupHandle};
+use sid_plugin::crypto::{OpaqueError, OpaqueOperations, OpaqueSetupHandle};
+use sid_plugin::{CredentialStore, InstanceSecretStore};
 
-use super::{OpaqueRouter, P256Opaque, P384Opaque, P521Opaque, PallasOpaque, RistrettoOpaque};
+use super::{OpaqueRouter, PallasOpaque};
 use crate::installation_dek::{self, InstallationDekError, InstallationDekWrapping};
 use crate::instance_secret;
 
@@ -32,23 +30,51 @@ pub enum ServerSetupError {
     Storage(#[from] sid_core::Error),
     #[error("OPAQUE setup missing right after it was stored")]
     Missing,
+    /// The store holds passwords but no server setup: the setup they were
+    /// registered under was lost. Restoring it lets them sign in again; a
+    /// new one would only refuse them, so none is made.
+    #[error("the OPAQUE server setup is missing while passwords depend on it; restore it")]
+    Lost,
 }
 
 /// The stored server setup for `primary`, created and stored first when this
-/// is the instance's first start. A stored setup whose key is unavailable is
-/// an error, never replaced: every stored password depends on it. The store
-/// holds one current format only: a setup sealed any other way (an earlier
-/// build's) is refused, not converted, and that installation is initialized
-/// again.
-pub async fn load_or_create(
+/// is the instance's first start. A first start is one whose store holds no
+/// password yet; it may be repeated after an interruption and run by
+/// replicas together. A store that holds passwords but no setup lost the one
+/// they need, and no setup is made in its place. A stored setup whose key is
+/// unavailable is an error, never replaced: every stored password depends on
+/// it. The store holds one current format only: a setup sealed any other way
+/// (an earlier build's) is refused, not converted, and that installation is
+/// initialized again.
+pub async fn load_or_create<C: CredentialStore + ?Sized>(
     storage: &dyn InstanceSecretStore,
+    credentials: &C,
     keys: &dyn KeyManager,
     wrapping: InstallationDekWrapping,
     primary: &dyn OpaqueOperations,
 ) -> Result<OpaqueSetupHandle, ServerSetupError> {
-    let dek = installation_dek::open(storage, keys, wrapping).await?;
+    let mut stored = storage.get_instance_secret(SECRET).await?.is_some();
+    // Before the installation key is touched: a lost setup leaves the store
+    // as it found it. A setup is stored before any password is registered
+    // under it, so a password found means one was stored: read it again, as
+    // the first read may have come just before another replica's first start
+    // stored it. Still none is a lost setup.
+    if !stored && credentials.holds_opaque_credentials().await? {
+        stored = storage.get_instance_secret(SECRET).await?.is_some();
+        if !stored {
+            return Err(ServerSetupError::Lost);
+        }
+    }
+    // A stored setup is sealed under the key that exists: open only that
+    // one. A first start (no setup yet, including one interrupted after it
+    // stored the key) may make the key.
+    let dek = if stored {
+        installation_dek::open_existing(storage, keys, wrapping).await?
+    } else {
+        installation_dek::open(storage, keys, wrapping).await?
+    };
     let context = instance_secret::context(SECRET);
-    if storage.get_instance_secret(SECRET).await?.is_none() {
+    if !stored {
         let fresh = zeroize::Zeroizing::new(primary.create_setup(None)?.0);
         let sealed = installation_dek::seal(&dek, &context, &fresh)?;
         // Replicas starting together race here: the first insert is kept and
@@ -69,23 +95,19 @@ pub async fn load_or_create(
     Ok(primary.setup_from_bytes(&setup)?)
 }
 
-/// The router a deployment signs in with over `storage`: new passwords on
-/// Pallas under the stored setup, sign-in on every curve this build
-/// implements, so records registered under an earlier primary keep working.
-pub async fn router(
+/// The router a deployment signs in with over `storage`: Pallas under the
+/// one stored setup, for new passwords and every stored record. A record
+/// registered under any other setup (another suite's, or one lost and
+/// replaced here) is refused rather than run against this one.
+pub async fn router<C: CredentialStore + ?Sized>(
     storage: &dyn InstanceSecretStore,
+    credentials: &C,
     keys: &dyn KeyManager,
     wrapping: InstallationDekWrapping,
 ) -> Result<OpaqueRouter, ServerSetupError> {
     let primary = Box::new(PallasOpaque::new());
-    let setup = load_or_create(storage, keys, wrapping, primary.as_ref()).await?;
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    verifiers.insert(CurveId::P384, Box::new(P384Opaque::new()));
-    verifiers.insert(CurveId::P521, Box::new(P521Opaque::new()));
-    Ok(OpaqueRouter::new(primary, verifiers, setup))
+    let setup = load_or_create(storage, credentials, keys, wrapping, primary.as_ref()).await?;
+    Ok(OpaqueRouter::new(primary, setup))
 }
 
 #[cfg(test)]

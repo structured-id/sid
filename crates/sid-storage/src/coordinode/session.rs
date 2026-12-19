@@ -20,10 +20,10 @@ use sid_core::models::{
     ApplicationSessionReport, AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken,
     BrowserSecretHash, Credential, GrantAuthentication, IssuedSessionState, IssuedSubject,
     MutationContext, NativeExchange, NativeGeneration, NativeGenerationState, NativePresented,
-    NativeRotation, NativeRotationOutcome, ProfileId, REPORT_KEPT_AFTER_EXPIRY, RefreshToken,
-    ReportOutcome, ReportWrite, ReportedApplicationSession, ReportedState, RevocationReason,
-    Session, SessionAuthentication, SessionEnd, SessionGrants, SessionId, SignInProof,
-    StoredNativeGeneration, StoredReport,
+    NativeRotation, NativeRotationDecision, NativeRotationOutcome, ProfileId,
+    REPORT_KEPT_AFTER_EXPIRY, RefreshToken, ReportOutcome, ReportWrite, ReportedApplicationSession,
+    ReportedState, RevocationReason, Session, SessionAuthentication, SessionEnd, SessionGrants,
+    SessionId, SignInProof, StoredNativeGeneration, StoredReport,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use uuid::Uuid;
@@ -1733,8 +1733,9 @@ impl CoordinodeBackend {
             if !claim_live_session(tx, current.session_id)? {
                 return Ok(Decision::Abandon(NativeRotationOutcome::Ended));
             }
-            match current.state {
-                NativeGenerationState::Current => {
+            match current.state.rotation_by(exchange, Timestamp::now()) {
+                NativeRotationDecision::Answer(outcome) => Ok(Decision::Abandon(outcome)),
+                NativeRotationDecision::CommitSuccessor => {
                     // Its predecessor's redelivery ends now that this one is used.
                     tx.run(
                         "MATCH (g:SidNativeGeneration) WHERE g.successor_id = $id SET g.sealed = null",
@@ -1755,17 +1756,6 @@ impl CoordinodeBackend {
                     insert_generation(tx, &successor)?;
                     finalize(tx, &format!("session:{}", current.session_id), ctx.clone())?;
                     Ok(Decision::Commit(NativeRotationOutcome::Rotated))
-                }
-                NativeGenerationState::Rotated {
-                    exchange: rotated_by,
-                    redeliver_until: until,
-                    sealed: Some(stored),
-                    ..
-                } if rotated_by == exchange && Timestamp::now() < until => {
-                    Ok(Decision::Abandon(NativeRotationOutcome::Redeliver(stored)))
-                }
-                NativeGenerationState::Rotated { .. } => {
-                    Ok(Decision::Abandon(NativeRotationOutcome::Retired))
                 }
             }
         })

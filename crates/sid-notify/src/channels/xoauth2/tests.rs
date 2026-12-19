@@ -38,7 +38,7 @@ impl XOAuth2TokenProvider for StubProvider {
             });
         }
         Ok(FetchedToken {
-            access_token: self.token.clone(),
+            access_token: SecretBox::new(Box::new(self.token.clone())),
             expires_in: self.expires_in,
         })
     }
@@ -198,6 +198,19 @@ async fn test_health_unreachable_server_after_token_ok() {
     assert!(health.last_success.is_none());
 }
 
+/// A fetched token's debug form shows its expiry but not the token. Bug
+/// prevented: the bearer token written to logs through a debug print.
+#[test]
+fn fetched_token_debug_hides_the_token() {
+    let fetched = FetchedToken {
+        access_token: SecretBox::new(Box::new("bearer-token-value".to_string())),
+        expires_in: 3599,
+    };
+    let printed = format!("{fetched:?}");
+    assert!(!printed.contains("bearer-token-value"), "{printed}");
+    assert!(printed.contains("3599"), "{printed}");
+}
+
 // ── token cache: second call does not re-fetch ───────────────────────────
 
 #[derive(Debug)]
@@ -210,7 +223,7 @@ impl XOAuth2TokenProvider for CountingProvider {
     async fn fetch_token(&self) -> Result<FetchedToken, XOAuth2Error> {
         self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(FetchedToken {
-            access_token: "cached-token".into(),
+            access_token: SecretBox::new(Box::new("cached-token".to_string())),
             expires_in: 3600,
         })
     }
@@ -252,7 +265,9 @@ async fn test_expired_token_triggers_refresh() {
     // Force-populate cache with an already-expired token (expires_at = past).
     {
         let mut guard = channel.state.lock().await;
-        let transport = channel.build_transport("tok").unwrap();
+        let transport = channel
+            .build_transport(&SecretBox::new(Box::new("tok".to_string())))
+            .unwrap();
         *guard = Some(CachedState {
             expires_at: Instant::now() - Duration::from_secs(1),
             transport: Arc::new(transport),

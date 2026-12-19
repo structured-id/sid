@@ -61,6 +61,7 @@ pub fn claim_request_to_wire(request: &ClaimRequest) -> common::ClaimRequest {
         }
         .into(),
         justification: request.justification.clone(),
+        requires_verification: request.requires_verification,
     }
 }
 

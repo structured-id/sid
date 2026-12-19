@@ -25,6 +25,11 @@ pub trait CredentialStore: Send + Sync {
         credential_type: Option<CredentialType>,
     ) -> Result<Vec<Credential<Self::Owner>>>;
 
+    /// Whether the store holds any OPAQUE password credential, in any status.
+    /// Each was registered under an OPAQUE server setup, so a store holding
+    /// one depends on a setup existing.
+    async fn holds_opaque_credentials(&self) -> Result<bool>;
+
     /// Store a new credential. An existing id is refused with
     /// `Error::Conflict` and nothing is written: a create never replaces a
     /// credential, so it cannot revive a revoked one.

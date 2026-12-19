@@ -11,6 +11,7 @@ use sid_authn::snapshot_rules::AuthnSnapshotRules;
 use sid_core::models::consent::{ClaimType, ConsentMode, ConsentRecord, ConsentStatus};
 use sid_core::models::notification::NotificationPreferences;
 use sid_core::models::*;
+use sid_plugin::authorization_operation::AuthorizationOperationStore;
 use sid_plugin::storage::StorageBackend;
 use sid_plugin::{CredentialStore, GrantStore, IssuerStore, OperationResultStore};
 use sid_storage::snapshot;
@@ -120,6 +121,11 @@ const OWN_COLUMNS: &[(&str, &str, &str)] = &[
         "site_enrollment",
         "updated_at",
         "when this store recorded the enrollment; never read",
+    ),
+    (
+        "admitted_disclosures",
+        "updated_at",
+        "when this store recorded the disclosure; never read",
     ),
     (
         "web_settings",
@@ -1291,6 +1297,77 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             .await
             .unwrap()
     );
+    // A local Federated reference record with what its identity disclosed.
+    let mut reference = Profile::new(None::<&str>);
+    reference.profile_type = ProfileType::Federated;
+    let principal = Principal::new_federated_subject(
+        reference.id,
+        "https://issuer.sid.example.com/i/r",
+        &Uuid::now_v7().to_string(),
+    );
+    source
+        .register_profile(
+            &NewRegistration {
+                profile: reference.clone(),
+                principal,
+                email: None,
+                phone: None,
+                credential: None,
+                source: None,
+                target: RegistrationTarget::NewProfile,
+                history: None,
+                enrollment: None,
+                source_recording: SourceRecording::AsGiven,
+                webauthn_user_handle: None,
+            },
+            ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        source
+            .set_admitted_disclosure(
+                &sid_core::models::admitted_disclosure::AdmittedDisclosure {
+                    local_reference: reference.id,
+                    revision: 3,
+                    complete: false,
+                    root: [0x7a; 32],
+                    assurance: 2,
+                    values: vec![sid_core::models::admitted_disclosure::AdmittedValue {
+                        schema_version: "v1".into(),
+                        name: "given_name".into(),
+                        value: "Дмитрий".into(),
+                    }],
+                },
+                None,
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
+    // A disclosure the Profile approved for one recipient, sealed by its
+    // owner.
+    assert!(
+        source
+            .import_binding_disclosure(
+                &sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+                    profile_id: profile.id,
+                    recipient: BindingScope::try_from("recipient-org".to_owned()).unwrap(),
+                    revision: 2,
+                    source: vec![0x31; 32],
+                    sealed: vec![0x5d; 96],
+                    absent: vec![sid_core::models::consent::ClaimRequest::optional(
+                        "middle_name",
+                        sid_core::models::consent::ClaimType::Data,
+                    )],
+                    decided_by: AuthorizationOperationId::generate().into(),
+                    updated_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
+                },
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
     assert_eq!(
         source.adopt_central_management(ctx()).await.unwrap(),
         CentralAdoption::Adopted
@@ -1477,6 +1554,7 @@ async fn history(source: &SqliteBackend) {
     )
     .unwrap();
     sid_authn::opaque::server_setup::load_or_create(
+        source,
         source,
         &field_keys,
         sid_authn::installation_dek::InstallationDekWrapping::FieldKeys,

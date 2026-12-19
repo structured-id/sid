@@ -60,6 +60,40 @@ pub enum NativeGenerationState {
     },
 }
 
+/// What a rotation by one exchange does to a generation, decided from the
+/// generation as its store holds it inside the rotation's transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeRotationDecision {
+    /// The generation is current: the store commits the successor and the
+    /// sealed result, and the rotation is [`NativeRotationOutcome::Rotated`].
+    CommitSuccessor,
+    /// The generation rotated already: the store commits nothing and
+    /// answers this outcome.
+    Answer(NativeRotationOutcome),
+}
+
+impl NativeGenerationState {
+    /// The decision for a rotation by `exchange` at `now`. Only a retry of
+    /// the exchange that rotated the generation, before its redelivery
+    /// window ends and while its successor is unused, receives the sealed
+    /// result again; another exchange, a passed window or a used successor
+    /// finds the credential retired.
+    pub fn rotation_by(self, exchange: NativeExchange, now: Timestamp) -> NativeRotationDecision {
+        match self {
+            Self::Current => NativeRotationDecision::CommitSuccessor,
+            Self::Rotated {
+                exchange: rotated_by,
+                redeliver_until,
+                sealed: Some(sealed),
+                ..
+            } if rotated_by == exchange && now < redeliver_until => {
+                NativeRotationDecision::Answer(NativeRotationOutcome::Redeliver(sealed))
+            }
+            Self::Rotated { .. } => NativeRotationDecision::Answer(NativeRotationOutcome::Retired),
+        }
+    }
+}
+
 /// The generation a presented credential belongs to, as its store keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePresented {

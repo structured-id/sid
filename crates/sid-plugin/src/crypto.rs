@@ -2,14 +2,18 @@
 //! OPAQUE protocol abstractions.
 //!
 //! [`OpaqueOperations`] is the trait boundary for OPAQUE operations bound to a
-//! specific elliptic curve; implementations live in `sid-authn`, which also
-//! holds the router that dispatches by curve.
+//! specific elliptic curve; implementations live in `sid-authn`. The
+//! [`OpaqueRouter`] dispatching to them with each suite's own setup is here,
+//! so every edition's router is this one.
 //!
 //! The low-level primitives are not here: `CryptoPrimitives` and its errors
 //! belong to `sid-crypto`, independently of field-key management and the
 //! identity engine.
 
 use std::fmt;
+
+mod router;
+pub use router::OpaqueRouter;
 
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Serialize};
@@ -119,6 +123,12 @@ pub enum OpaqueError {
     #[error("invalid server setup: {0}")]
     InvalidSetup(String),
 
+    /// The credential was registered under a server setup this router does
+    /// not hold (lost, replaced or never retained): it cannot sign in here,
+    /// and no other setup is tried in its place.
+    #[error("the credential's server setup {0} is not held")]
+    UnknownSetup(OpaqueSetupId),
+
     #[error("deserialization failed: {0}")]
     Deserialization(String),
 }
@@ -141,12 +151,47 @@ impl fmt::Debug for OpaqueSetupHandle {
     }
 }
 
-/// Stored credential for a profile (curve-erased).
-///
-/// Contains the serialized `ServerRegistration<CS>` + curve identifier.
+/// The exact server setup a credential was registered under: a digest of the
+/// curve and the setup's serialized material. Two setups of one curve have
+/// different ids, so a credential signs in only under its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OpaqueSetupId(pub [u8; 32]);
+
+impl OpaqueSetupId {
+    /// The id of `setup` serving `curve`.
+    pub fn of(curve: CurveId, setup: &OpaqueSetupHandle) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"sid/opaque/server-setup\0");
+        hash.update([curve as u8]);
+        hash.update(&setup.0);
+        Self(hash.finalize().into())
+    }
+}
+
+impl fmt::Display for OpaqueSetupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in &self.0[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for OpaqueSetupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OpaqueSetupId({self})")
+    }
+}
+
+/// Stored credential for a profile (curve-erased): the serialized
+/// `ServerRegistration<CS>` with the suite and the exact setup it was
+/// registered under.
 pub struct StoredCredential {
     /// Which curve this credential was registered under.
     pub curve: CurveId,
+    /// The server setup it was registered under.
+    pub setup: OpaqueSetupId,
     /// Serialized `ServerRegistration<CS>` bytes.
     pub data: Vec<u8>,
 }
@@ -155,6 +200,7 @@ impl fmt::Debug for StoredCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredCredential")
             .field("curve", &self.curve)
+            .field("setup", &self.setup)
             .field(
                 "data",
                 &format_args!("[REDACTED {} bytes]", self.data.len()),
@@ -165,7 +211,8 @@ impl fmt::Debug for StoredCredential {
 
 /// Login state between `login_start` and `login_finish` (curve-erased).
 ///
-/// First byte is the `CurveId` discriminator for dispatch in `login_finish`.
+/// A provider's state starts with its `CurveId` byte; the router's leads with
+/// the setup the exchange began under, then holds that provider's state.
 /// Contains ephemeral server key material — debug prints `[REDACTED]`; kept
 /// between replicas only sealed.
 #[derive(Serialize, Deserialize)]
@@ -252,7 +299,9 @@ pub trait OpaqueOperations: Send + Sync {
     ) -> Result<(Vec<u8>, Vec<u8>), OpaqueError>;
 
     /// OPAQUE registration: finalize with client's `RegistrationUpload`.
-    fn registration_finish(&self, upload_bytes: &[u8]) -> Result<StoredCredential, OpaqueError>;
+    /// Returns the serialized `ServerRegistration<CS>` (the password file);
+    /// the caller records the setup it was registered under.
+    fn registration_finish(&self, upload_bytes: &[u8]) -> Result<Vec<u8>, OpaqueError>;
 
     /// OPAQUE login: process client's `CredentialRequest` under `context`
     /// (RFC 9807 §6: empty for an ordinary sign-in, the purpose's binding for
@@ -295,128 +344,4 @@ pub trait OpaqueOperations: Send + Sync {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_curve_id_display() {
-        assert_eq!(CurveId::Pallas.to_string(), "pallas");
-        assert_eq!(CurveId::Ristretto255.to_string(), "ristretto255");
-        assert_eq!(CurveId::P256.to_string(), "p256");
-        assert_eq!(CurveId::P384.to_string(), "p384");
-        assert_eq!(CurveId::P521.to_string(), "p521");
-    }
-
-    #[test]
-    fn test_curve_id_try_from_u8() {
-        assert_eq!(CurveId::try_from(0u8).unwrap(), CurveId::Pallas);
-        assert_eq!(CurveId::try_from(1u8).unwrap(), CurveId::Ristretto255);
-        assert_eq!(CurveId::try_from(2u8).unwrap(), CurveId::P256);
-        assert_eq!(CurveId::try_from(3u8).unwrap(), CurveId::P384);
-        assert_eq!(CurveId::try_from(4u8).unwrap(), CurveId::P521);
-        assert!(CurveId::try_from(5u8).is_err());
-        assert!(CurveId::try_from(255u8).is_err());
-    }
-
-    #[test]
-    fn test_curve_id_from_str() {
-        assert_eq!("pallas".parse::<CurveId>().unwrap(), CurveId::Pallas);
-        assert_eq!(
-            "ristretto255".parse::<CurveId>().unwrap(),
-            CurveId::Ristretto255
-        );
-        assert_eq!("p256".parse::<CurveId>().unwrap(), CurveId::P256);
-        assert_eq!("P-256".parse::<CurveId>().unwrap(), CurveId::P256);
-        assert_eq!("secp256r1".parse::<CurveId>().unwrap(), CurveId::P256);
-        assert_eq!("p384".parse::<CurveId>().unwrap(), CurveId::P384);
-        assert_eq!("p521".parse::<CurveId>().unwrap(), CurveId::P521);
-        assert!("unknown".parse::<CurveId>().is_err());
-    }
-
-    #[test]
-    fn test_curve_id_security_bits() {
-        assert_eq!(CurveId::Pallas.security_bits(), 128);
-        assert_eq!(CurveId::Ristretto255.security_bits(), 128);
-        assert_eq!(CurveId::P256.security_bits(), 128);
-        assert_eq!(CurveId::P384.security_bits(), 192);
-        assert_eq!(CurveId::P521.security_bits(), 256);
-    }
-
-    #[test]
-    fn test_curve_id_is_fips() {
-        assert!(!CurveId::Pallas.is_fips_curve());
-        assert!(!CurveId::Ristretto255.is_fips_curve());
-        assert!(CurveId::P256.is_fips_curve());
-        assert!(CurveId::P384.is_fips_curve());
-        assert!(CurveId::P521.is_fips_curve());
-    }
-
-    #[test]
-    fn test_curve_id_serde_roundtrip() {
-        let curve = CurveId::P384;
-        let json = serde_json::to_string(&curve).unwrap();
-        let back: CurveId = serde_json::from_str(&json).unwrap();
-        assert_eq!(curve, back);
-    }
-
-    #[test]
-    fn test_curve_id_repr_matches_discriminant() {
-        assert_eq!(CurveId::Pallas as u8, 0);
-        assert_eq!(CurveId::Ristretto255 as u8, 1);
-        assert_eq!(CurveId::P256 as u8, 2);
-        assert_eq!(CurveId::P384 as u8, 3);
-        assert_eq!(CurveId::P521 as u8, 4);
-    }
-
-    #[test]
-    fn test_session_key_expose_secret() {
-        let key = SessionKey::new(vec![1, 2, 3, 4]);
-        assert_eq!(key.expose_secret(), &[1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn test_session_key_debug_redacted() {
-        let key = SessionKey::new(vec![0xAB; 32]);
-        let debug = format!("{:?}", key);
-        assert!(debug.contains("REDACTED"));
-        assert!(!debug.contains("171")); // 0xAB = 171, must not appear
-    }
-
-    #[test]
-    fn test_opaque_setup_handle_debug_redacted() {
-        let handle = OpaqueSetupHandle(vec![0xCD; 128]);
-        let debug = format!("{:?}", handle);
-        assert!(debug.contains("REDACTED"));
-        assert!(debug.contains("128 bytes"));
-    }
-
-    #[test]
-    fn test_login_state_debug_redacted() {
-        let state = LoginState(vec![0xEF; 64]);
-        let debug = format!("{:?}", state);
-        assert!(debug.contains("REDACTED"));
-        assert!(debug.contains("64 bytes"));
-    }
-
-    #[test]
-    fn test_stored_credential_debug_redacted() {
-        let cred = StoredCredential {
-            curve: CurveId::P256,
-            data: vec![0xAB; 64],
-        };
-        let debug = format!("{:?}", cred);
-        assert!(debug.contains("P256"));
-        assert!(debug.contains("REDACTED"));
-        assert!(!debug.contains("171")); // 0xAB = 171
-    }
-
-    #[test]
-    fn test_stored_credential_fields() {
-        let cred = StoredCredential {
-            curve: CurveId::P256,
-            data: vec![0xAB; 64],
-        };
-        assert_eq!(cred.curve, CurveId::P256);
-        assert_eq!(cred.data.len(), 64);
-    }
-}
+mod tests;

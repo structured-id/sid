@@ -164,6 +164,106 @@ async fn settings_changes_keep_the_client_identity() {
     assert!(stored.jwks.unwrap().key("bff-2").is_some());
 }
 
+/// The shared keeping of a host's own UI client: reapplying unchanged
+/// settings writes nothing and keeps the client's identity; changed settings
+/// update only the client they are applied to, as another host's UI client
+/// (an operator UI beside the account UI) keeps its own.
+#[tokio::test]
+async fn a_ui_client_is_kept_to_its_own_settings_only() {
+    let (storage, issuer) = store().await;
+    let account = ensure_account_integration(
+        &storage,
+        &issuer,
+        INSTALLATION,
+        &settings("https://account.sid.example.com", "bff-1"),
+    )
+    .await
+    .unwrap();
+    let operator = settings("https://ops.sid.example.com", "ops-1");
+    let now = Timestamp::now();
+    let app = Application {
+        id: ApplicationId::generate(),
+        project_id: ProjectId::SYSTEM,
+        name: "Operator".to_owned(),
+        system: None,
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let client = ui_web_client(
+        &issuer,
+        &app,
+        &operator,
+        UiClientTerms {
+            resource: account.resource.id,
+            scopes: SIGN_IN_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+            show_federation_button: false,
+        },
+    );
+    storage
+        .create_application(&app, Some(&client), None, ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        client.redirect_uris,
+        ["https://ops.sid.example.com/auth/callback"]
+    );
+    assert!(!client.show_federation_button);
+
+    // The operator UI's own part: its registered callback stays, its
+    // federated entry is held off.
+    let upkeep = UiClientUpkeep {
+        callback: CallbackUpkeep::KeepRegistered,
+        federation_button: FederationButtonUpkeep::Hold(false),
+    };
+
+    // Unchanged settings: nothing written.
+    let kept = keep_ui_client_current(&storage, &client.client_id, &operator, upkeep, "test.keep")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.revision, client.revision);
+
+    // A rotated key with the presentation unchanged and the callback kept:
+    // the key is changed all the same, only on this client, under the same
+    // identity. Bug prevented: a host whose own part did not change keeping
+    // the old key.
+    let rotated = AccountSettings::apart(
+        "https://ops.sid.example.com",
+        "https://moved.sid.example.com",
+        keys("ops-2"),
+    )
+    .unwrap();
+    let changed =
+        keep_ui_client_current(&storage, &client.client_id, &rotated, upkeep, "test.keep")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(changed.client_id, client.client_id);
+    assert_eq!(changed.revision, client.revision + 1);
+    assert_eq!(changed.redirect_uris, client.redirect_uris);
+    assert_eq!(
+        changed.backchannel_logout_uri.as_deref(),
+        Some("https://moved.sid.example.com/auth/backchannel-logout")
+    );
+    assert!(changed.jwks.unwrap().key("ops-2").is_some());
+    let other = storage
+        .get_oauth2_client(&account.client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.revision, account.client.revision);
+    assert!(other.jwks.unwrap().key("bff-1").is_some());
+
+    // A client that is gone is reported, not recreated.
+    assert!(
+        keep_ui_client_current(&storage, "sid_gone", &operator, upkeep, "test.keep")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// An administrator's disabling is not undone by the next start.
 #[tokio::test]
 async fn a_disabled_integration_stays_disabled() {

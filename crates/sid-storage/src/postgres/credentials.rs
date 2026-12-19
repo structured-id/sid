@@ -127,6 +127,16 @@ impl CredentialStore for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
+    async fn holds_opaque_credentials(&self) -> SidResult<bool> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM credentials WHERE credential_type = $1)",
+        )
+        .bind(CredentialType::Opaque.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))
+    }
+
     async fn create_credential(
         &self,
         credential: &Credential,

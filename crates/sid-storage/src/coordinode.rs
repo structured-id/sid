@@ -41,6 +41,8 @@ mod history;
 mod history_keys;
 
 pub use history_keys::CoordinodeHistoryKeyStore;
+mod admitted_disclosure;
+mod binding_disclosure;
 mod instance_secret;
 mod job_lock;
 mod keys;

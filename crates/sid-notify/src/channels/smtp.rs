@@ -21,6 +21,7 @@ use lettre::{
         authentication::{Credentials, Mechanism},
     },
 };
+use secrecy::{ExposeSecret, SecretString};
 use sid_plugin::notification::{
     ChannelHealth, DeliveryError, DeliveryReceipt, NotificationChannel, Recipient, RenderedMessage,
 };
@@ -66,7 +67,7 @@ pub struct SmtpConfig {
     /// SMTP username. Required when `auth_method` is `Plain`.
     pub username: Option<String>,
     /// SMTP password. Required when `auth_method` is `Plain`.
-    pub password: Option<String>,
+    pub password: Option<SecretString>,
     /// Maximum connections in the lettre connection pool.
     pub pool_size: u32,
 }
@@ -209,9 +210,14 @@ impl SmtpChannel {
                     .ok_or_else(|| SmtpBuildError::MissingCredentials("username".into()))?;
                 let password = cfg
                     .password
-                    .clone()
+                    .as_ref()
                     .ok_or_else(|| SmtpBuildError::MissingCredentials("password".into()))?;
-                Ok(Some(Credentials::new(username, password)))
+                // lettre keeps the credentials it authenticates with as a
+                // plain String: the copy is made here, for that transport only.
+                Ok(Some(Credentials::new(
+                    username,
+                    password.expose_secret().to_owned(),
+                )))
             }
             EmailAuthMethod::XOAuth2 => Err(SmtpBuildError::XOAuth2NotYetImplemented),
         }

@@ -13,6 +13,7 @@ use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
 pub mod admin_claim;
+pub mod admitted_disclosure;
 mod all;
 pub mod application;
 pub mod assignment_set;
@@ -3011,6 +3012,8 @@ pub async fn test_oauth2_client_full_roundtrip(backend: &dyn StorageBackend) {
                 subscription: sid_core::models::ClaimSubscription::Required,
                 claim_type: sid_core::models::ClaimType::Data,
                 justification: None,
+                // Kept through every backend as stated.
+                requires_verification: true,
             },
             sid_core::models::ClaimRequest::demanded(
                 "age_verified",

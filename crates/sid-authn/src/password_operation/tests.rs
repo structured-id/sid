@@ -4,6 +4,7 @@ use ff::PrimeField;
 use pasta_curves::pallas;
 use sid_core::models::{MutationContext, ProfileId};
 use sid_plugin::StorageBackend;
+use sid_plugin::crypto::CurveId;
 use sid_storage::sqlite::SqliteBackend;
 
 /// A purpose of the tests' operations: a change, as a host would name it.
@@ -71,12 +72,7 @@ pub(super) fn zkpp_without_proofs() -> ZkppOpaqueServer {
     use sid_plugin::crypto::OpaqueOperations;
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let providers = [(
-        CurveId::Pallas,
-        Box::new(PallasOpaque::new()) as Box<dyn OpaqueOperations>,
-    )]
-    .into();
-    let router = OpaqueRouter::new(primary, providers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     ZkppOpaqueServer::new(
         &router,
         vec![],
@@ -102,6 +98,7 @@ fn pending(purpose: Change) -> PendingOperation<ProfileId, Change> {
         depth: 1,
         window: vec![],
         policy_version: 3,
+        setup: sid_plugin::crypto::OpaqueSetupId([5; 32]),
         credential_identifier: [7; 16],
         registration_request: None,
         current_password: CurrentPassword::Absent,
@@ -129,7 +126,11 @@ fn finished(
     let command = op.finish_command(b"record");
     FinishedOperation {
         operation: op,
-        password_file: vec![],
+        record: StoredCredential {
+            curve: CurveId::P256,
+            setup: sid_plugin::crypto::OpaqueSetupId([5; 32]),
+            data: vec![],
+        },
         evidence,
         history: None,
         command,
@@ -158,8 +159,10 @@ fn a_finish_command_is_keyed_by_the_operation_and_its_record() {
     );
 }
 
-/// The credential an operation installs carries the proof's evidence and the
-/// operation's own OPRF key; without an accepted proof it is policy-unverified.
+/// The credential an operation installs carries the proof's evidence, the
+/// operation's own OPRF key and the curve its record was registered under;
+/// without an accepted proof it is policy-unverified. Bug prevented: every
+/// installed credential was labelled Pallas whatever suite registered it.
 #[test]
 fn an_installed_credential_carries_its_evidence_and_key() {
     let profile = ProfileId::generate();
@@ -170,7 +173,7 @@ fn an_installed_credential_carries_its_evidence_and_key() {
     let credential = finished(pending(change()), evidence).credential(profile, vec![1, 2, 3]);
     assert_eq!(credential.profile_id, profile);
     assert_eq!(credential.credential_type, CredentialType::Opaque);
-    assert_eq!(credential.opaque_curve, Some(CurveId::Pallas as u8));
+    assert_eq!(credential.opaque_curve, Some(CurveId::P256 as u8));
     assert_eq!(credential.policy_evidence, evidence);
     assert_eq!(credential.opaque_credential_identifier, Some([7; 16]));
     assert_eq!(credential.data.expose(), &[1, 2, 3]);
@@ -378,12 +381,7 @@ async fn saturated_finish_preserves_the_operation_for_an_exact_retry() {
     ops.proof_permits = Arc::new(Semaphore::new(1));
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let providers = [(
-        CurveId::Pallas,
-        Box::new(PallasOpaque::new()) as Box<dyn OpaqueOperations>,
-    )]
-    .into();
-    let router = OpaqueRouter::new(primary, providers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     let shape = CircuitShape {
         policy: CE_DEFAULT_POLICY,
         history_domains: 1,
@@ -641,6 +639,77 @@ async fn a_registration_cleanup_is_due_after_its_commit_deadline() {
         ),
         cleanup.not_before
     );
+}
+
+/// An operation keeps the OPAQUE server setup it began under: a registration
+/// response or a finish under any other setup (the stored one lost and a new
+/// one made, even with the same policy) is refused and installs nothing.
+/// Bug prevented: a record the client finished against S1's response was
+/// stored labelled with S2, the setup current at Finish.
+#[tokio::test]
+async fn an_operation_keeps_the_setup_it_began_under() {
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
+    use sid_opaque_ke::{
+        ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse,
+    };
+    use sid_pake_core::pallas_opaque::PallasCipherSuite;
+
+    let (ops, _) = split(
+        sqlite().await,
+        sid_core::models::OrgId::generate(),
+        manager(3),
+        manager(3),
+    );
+    let (began, replaced) = (zkpp_without_proofs(), Arc::new(zkpp_without_proofs()));
+    let owner = ProfileId::generate();
+    let password = b"a password installed under its setup";
+    let mut rng = UnwrapErr(SysRng);
+    let client = ClientRegistration::<PallasCipherSuite>::start(&mut rng, password).unwrap();
+    let prepared = ops
+        .prepare(
+            &began,
+            change(),
+            OperationOwner::New(owner),
+            owner.to_string(),
+            Some(client.message.serialize().to_vec()),
+        )
+        .await
+        .unwrap();
+    let id = operation_id(prepared.context.operation_id.as_ref()).unwrap();
+    let upload = client
+        .state
+        .finish(
+            &mut rng,
+            password,
+            RegistrationResponse::deserialize(&prepared.registration_response.unwrap()).unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap()
+        .message
+        .serialize()
+        .to_vec();
+
+    let restarted = ops
+        .fixed_opaque_start(&replaced, &id, |_| Ok::<(), HostRefusal>(()))
+        .await;
+    assert!(
+        matches!(
+            restarted,
+            Err(StepError::Operation(
+                PasswordOperationError::ServerSetupChanged
+            ))
+        ),
+        "{restarted:?}"
+    );
+    let finished = ops
+        .finish(replaced, &id, "change", &upload, None, allowed)
+        .await;
+    match finished {
+        Err(StepError::Operation(PasswordOperationError::ServerSetupChanged)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a record of another setup installs nothing"),
+    }
 }
 
 /// A host step keeps what it changed in the operation, a refused step leaves
@@ -1151,12 +1220,7 @@ async fn a_depth_edit_compares_its_window_through_committed_changes() {
     // One epoch throughout: every comparison is in one domain.
     let primary = Box::new(PallasOpaque::new());
     let setup = primary.create_setup(None).unwrap();
-    let providers = [(
-        CurveId::Pallas,
-        Box::new(PallasOpaque::new()) as Box<dyn OpaqueOperations>,
-    )]
-    .into();
-    let router = OpaqueRouter::new(primary, providers, setup);
+    let router = OpaqueRouter::new(primary, setup);
     let shape = CircuitShape {
         policy: CE_DEFAULT_POLICY,
         history_domains: 1,

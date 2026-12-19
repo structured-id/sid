@@ -9,7 +9,9 @@ use crate::models::consent::{ClaimRequest, ClaimType, ConsentMode, ConsentRecord
 fn statuses_read_back_exactly() {
     for status in [
         AuthorizationStatus::AwaitingConsent,
+        AuthorizationStatus::AwaitingPresentation,
         AuthorizationStatus::Approved,
+        AuthorizationStatus::Presented,
         AuthorizationStatus::Denied,
         AuthorizationStatus::Completed,
         AuthorizationStatus::Expired,
@@ -58,6 +60,7 @@ fn operation(now: Timestamp) -> AuthorizationOperation {
         scopes: vec!["openid".into(), "read".into()],
         acr_values: None,
         claim_requests: vec![],
+        site_request: None,
         session_id: SessionId::generate(),
         profile_id: ProfileId::generate(),
         status: AuthorizationStatus::AwaitingConsent,
@@ -84,6 +87,9 @@ fn choice(name: &str, sharing: ClaimSharing) -> ClaimChoice {
 fn approve() -> AuthorizationDecision {
     AuthorizationDecision::Approve {
         choices: vec![choice("email", ClaimSharing::Static)],
+        disclosed_only: Vec::new(),
+        absent: Vec::new(),
+        presented: Vec::new(),
     }
 }
 
@@ -142,6 +148,61 @@ fn a_repeat_replays_and_another_decision_conflicts() {
     assert_eq!(
         approved.decide(op.session_id, 0, &approve(), now),
         DecisionStep::Replayed
+    );
+}
+
+fn opening(name: &str) -> crate::models::binding_disclosure::FieldOpening {
+    crate::models::binding_disclosure::FieldOpening {
+        name: name.into(),
+        schema_version: "1".into(),
+        value: b"v".to_vec(),
+        salt: [7; 32],
+        leaf_index: 0,
+        siblings: vec![[1; 32]],
+    }
+}
+
+/// An operation awaiting a presentation takes the presented openings and
+/// nothing else: no approval or denial is recorded over the holder's
+/// standing consent, and one awaiting consent takes no presentation. A
+/// lost reply replays; another set of openings conflicts.
+#[test]
+fn a_presentation_is_taken_only_where_one_is_awaited() {
+    let now = Timestamp::now();
+    let mut op = operation(now);
+    let present = AuthorizationDecision::Present {
+        presented: vec![opening("email")],
+    };
+    assert_eq!(
+        op.decide(op.session_id, 0, &present, now),
+        DecisionStep::NotThisStep
+    );
+
+    op.status = AuthorizationStatus::AwaitingPresentation;
+    for decision in [approve(), AuthorizationDecision::Deny] {
+        assert_eq!(
+            op.decide(op.session_id, 0, &decision, now),
+            DecisionStep::NotThisStep
+        );
+    }
+    let presented = applied(op.decide(op.session_id, 0, &present, now));
+    assert_eq!(presented.status, AuthorizationStatus::Presented);
+    assert_eq!(presented.revision, 1);
+    assert!(presented.completable_at(now));
+    assert_eq!(
+        presented.decide(op.session_id, 0, &present, now),
+        DecisionStep::Replayed
+    );
+    assert_eq!(
+        presented.decide(
+            op.session_id,
+            0,
+            &AuthorizationDecision::Present {
+                presented: vec![opening("name")],
+            },
+            now
+        ),
+        DecisionStep::Conflict
     );
 }
 
@@ -250,6 +311,39 @@ fn an_approval_replaces_the_disclosure() {
         .find(|g| g.claim_name == "name")
         .unwrap();
     assert!(!refused.is_active() && refused.disclosed.is_none());
+}
+
+/// An operation that reviewed no claim (an entry by identity alone) keeps
+/// the client's grants as they are, while a review of claims that leaves no
+/// choice (every value absent) still replaces them: the field no longer
+/// shared is not kept as an active grant. Bug prevented: an identity-only
+/// consent dropping every grant, so the client's next request owes a review
+/// again, or an absent value still disclosed after its review.
+#[test]
+fn an_approval_of_no_claim_keeps_the_grants_a_review_replaces_them() {
+    let now = Timestamp::now();
+    let mut op = operation(now);
+    let held = || {
+        let mut held = ConsentRecord::new(op.profile_id, op.client_id.clone());
+        held.grant_claim("email", ClaimType::Data, ConsentMode::Static);
+        held.as_requested().unwrap().grant();
+        held
+    };
+    op.claim_requests = Vec::new();
+    let kept = op.approved_consent(Some(held()), &[]);
+    assert!(
+        kept.grants
+            .iter()
+            .any(|g| g.claim_name == "email" && g.is_active())
+    );
+    op.claim_requests = vec![ClaimRequest::optional("email", ClaimType::Data)];
+    let replaced = op.approved_consent(Some(held()), &[]);
+    assert!(
+        !replaced
+            .grants
+            .iter()
+            .any(|g| g.claim_name == "email" && g.is_active())
+    );
 }
 
 /// A refusal recorded before stands through a later approval that did not

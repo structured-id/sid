@@ -36,7 +36,7 @@ fn shown() -> Vec<(String, Option<DisclosedValue>)> {
 /// review, never from the browser. A claim not shared carries no value.
 #[test]
 fn choices_follow_the_registered_requests() {
-    let choices = reviewed_choices(
+    let (choices, absent) = reviewed_choices(
         &requests(),
         &shown(),
         vec![
@@ -45,6 +45,7 @@ fn choices_follow_the_registered_requests() {
         ],
     )
     .unwrap();
+    assert!(absent.is_empty());
     assert_eq!(choices.len(), 2);
     assert_eq!(choices[0].name, "email");
     assert_eq!(choices[0].sharing, ClaimSharing::Subscribed);
@@ -77,64 +78,121 @@ fn a_claim_without_a_value_cannot_be_shared() {
 }
 
 /// A retry matches the recorded decision only as a first submission of it
-/// would have passed: one choice per requested claim, the recorded sharing
-/// for a recorded claim, and not sharing for one the review showed without
-/// a value. An extra claim, a duplicate or another sharing is no retry.
+/// would have passed: exactly the reviewed claims, the client's and those
+/// only the recipient's disclosure decided, each once, with the recorded
+/// sharing for a recorded claim and not sharing for one the review showed
+/// without a value. A missing claim, a claim the review did not show, a
+/// duplicate or another sharing is no retry. Bug prevented: a repeat after a
+/// lost reply changing, adding or dropping a reviewed position (a value
+/// shown absent included) and passing as the same decision.
 #[test]
 fn a_retry_matches_only_the_recorded_decision() {
     let mut shown = shown();
     shown[1].1 = None;
-    let submitted = |given: &[(&str, ClaimSharing)]| {
-        SubmittedDecision::Approve(
-            given
-                .iter()
-                .map(|(name, sharing)| ((*name).to_string(), *sharing))
-                .collect(),
-        )
+    let submitted = |given: &[(&str, ClaimSharing)]| SubmittedDecision::Approve {
+        choices: given
+            .iter()
+            .map(|(name, sharing)| ((*name).to_string(), *sharing))
+            .collect(),
+        presented: Vec::new(),
     };
     let first = [
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
     ];
-    let recorded = AuthorizationDecision::Approve {
-        choices: reviewed_choices(
-            &requests(),
-            &shown,
-            first.iter().map(|(n, s)| ((*n).to_string(), *s)).collect(),
-        )
-        .unwrap(),
+    // The review also showed the given name, decided only by the
+    // recipient's approved disclosure: shared, as part of its replacement.
+    let given_name = sid_core::models::ClaimChoice {
+        name: "given_name".into(),
+        claim_type: sid_core::models::consent::ClaimType::Data,
+        sharing: ClaimSharing::Static,
+        disclosed: None,
     };
-    let same =
-        |given: &[(&str, ClaimSharing)]| same_choices(&requests(), &recorded, &submitted(given));
+    let (choices, mut absent) = reviewed_choices(
+        &requests(),
+        &shown,
+        first.iter().map(|(n, s)| ((*n).to_string(), *s)).collect(),
+    )
+    .unwrap();
+    assert_eq!(absent, ["phone"], "the phone was shown without a value");
+    // The disclosure also showed a middle name without a value.
+    absent.push("middle_name".into());
+    let recorded = AuthorizationDecision::Approve {
+        choices,
+        disclosed_only: vec![given_name],
+        absent,
+        presented: Vec::new(),
+    };
+    let same = |given: &[(&str, ClaimSharing)]| same_choices(&recorded, &submitted(given));
+    let whole = [
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
+    ];
 
-    assert!(same(&first));
+    assert!(same(&whole));
     assert!(same(&[
+        ("middle_name", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
         ("phone", ClaimSharing::None),
         ("email", ClaimSharing::Subscribed),
     ]));
     assert!(!same(&[("email", ClaimSharing::Subscribed)]));
+    // The disclosure's own claim is part of the decision: leaving it out or
+    // deciding it otherwise is no repeat.
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
+        ("middle_name", ClaimSharing::None),
+    ]));
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::None),
+        ("middle_name", ClaimSharing::None),
+    ]));
+    // A position shown without a value is part of it too: left out, it is
+    // another decision, and so is one shared in its place.
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+    ]));
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::Static),
+    ]));
+    // A claim the review never showed is no repeat, even unshared.
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
         ("name", ClaimSharing::None),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("email", ClaimSharing::None),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::Static),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Static),
         ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+        ("middle_name", ClaimSharing::None),
     ]));
-    assert!(!same_choices(
-        &requests(),
-        &recorded,
-        &SubmittedDecision::Deny
-    ));
+    assert!(!same_choices(&recorded, &SubmittedDecision::Deny));
 }
 
 /// Claims the scopes ask for (OIDC Core 1.0 §5.4) join the review as
@@ -281,4 +339,61 @@ fn the_review_key_follows_who_presents_it() {
     session.browser_csrf = Some(token);
     assert!(Interaction::Browser.key(&session) == Some(token));
     assert!(Interaction::InProcess.key(&session) == Some(in_process));
+}
+
+// A registered request states a reason exactly for a demanded claim, as the
+// site's signed request carries it: a reason on a required or optional claim
+// is refused at registration, never kept to make every federated entry for
+// that claim invalid. Bug prevented: a client registered with an explained
+// optional claim whose every federated sign-in the issuer then refuses.
+#[test]
+fn a_reason_is_registered_only_for_a_demanded_claim() {
+    let request =
+        |level: common::ClaimRequestLevel, justification: Option<&str>| common::ClaimRequest {
+            name: "email".into(),
+            level: level as i32,
+            subscription: common::ClaimSubscription::None as i32,
+            r#type: common::ClaimType::Data as i32,
+            justification: justification.map(str::to_owned),
+            requires_verification: false,
+        };
+    for level in [
+        common::ClaimRequestLevel::Required,
+        common::ClaimRequestLevel::Optional,
+    ] {
+        assert!(
+            claim_requests_from_wire(vec![request(level, Some("to reach you"))]).is_err(),
+            "{level:?}"
+        );
+        assert!(claim_requests_from_wire(vec![request(level, None)]).is_ok());
+    }
+    let demanded = claim_requests_from_wire(vec![request(
+        common::ClaimRequestLevel::Demanded,
+        Some("to reach you"),
+    )])
+    .unwrap();
+    assert_eq!(demanded[0].justification.as_deref(), Some("to reach you"));
+    assert!(
+        claim_requests_from_wire(vec![request(common::ClaimRequestLevel::Demanded, None)]).is_err()
+    );
+}
+
+// A client may require a value's verification only for a data claim: it is
+// registered as stated; an attestation claim, a verification alone, refuses
+// it. Bug prevented: the requirement dropped at registration, so the value is
+// later presented without the verification the site needs, or a request the
+// site's signed request cannot state accepted.
+#[test]
+fn a_verification_is_required_only_of_a_value() {
+    let request = |kind: common::ClaimType| common::ClaimRequest {
+        name: "email".into(),
+        level: common::ClaimRequestLevel::Required as i32,
+        subscription: common::ClaimSubscription::None as i32,
+        r#type: kind as i32,
+        justification: None,
+        requires_verification: true,
+    };
+    let registered = claim_requests_from_wire(vec![request(common::ClaimType::Data)]).unwrap();
+    assert!(registered[0].requires_verification);
+    assert!(claim_requests_from_wire(vec![request(common::ClaimType::Attestation)]).is_err());
 }

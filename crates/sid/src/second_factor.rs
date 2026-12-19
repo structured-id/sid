@@ -1411,19 +1411,18 @@ impl SecondFactors {
             .validate_access_token(&new_token)
             .map_err(|e| internal("read the stepped-up token", e))?
             .exp;
-        let deadline = jiff::Timestamp::from_second(claims.exp.min(replacement_exp))
-            .unwrap_or_else(|_| jiff::Timestamp::now())
-            .min(elevated.expires_at);
-        let sealed = sid_authn::sign_in_delivery::retain_bearer(
+        let token_expires_at = jiff::Timestamp::from_second(claims.exp.min(replacement_exp))
+            .unwrap_or_else(|_| jiff::Timestamp::now());
+        let (sealed, deadline) = sid_authn::sign_in_delivery::retain_bearer(
             sign_in.keys(),
             &self.step_up_context(claims),
             &elevated,
             sid_authn::sign_in_delivery::BearerCredential {
                 token: &new_token.clone().into(),
-                token_expires_at: deadline,
+                token_expires_at,
                 refresh: None,
             },
-            deadline,
+            token_expires_at,
         )
         .await
         .map_err(|e| internal("seal the stepped-up token", e))?;
@@ -1529,16 +1528,15 @@ impl SecondFactors {
                 .browser_csrf
                 .ok_or_else(|| internal("rotate the browser credential", "no CSRF bound"))?,
         };
-        // Kept for a lost response no longer than a ceremony lasts, nor past
-        // the session it names.
-        let deadline = (jiff::Timestamp::now() + CEREMONY_TTL).min(elevated.expires_at);
+        // Kept for a lost response no longer than a ceremony lasts; sealing
+        // bounds it by the session it names.
         let encoded = sid_authn::browser_session::BrowserCsrf::encode(&csrf);
-        let sealed = credential
+        let (sealed, deadline) = credential
             .retain(
                 sign_in.keys(),
                 &self.browser_step_up_context(&encoded),
                 &elevated,
-                deadline,
+                jiff::Timestamp::now() + CEREMONY_TTL,
             )
             .await
             .map_err(|e| internal("seal the stepped-up cookie", e))?;

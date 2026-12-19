@@ -5,8 +5,8 @@ use serde_json::json;
 
 use super::*;
 use crate::binding_passport::{AssuranceLevel, DEVELOPMENT_PASSPORT, Passport};
-use crate::passport_path::Classical;
 use crate::purpose::DEVELOPMENT_PURPOSES;
+use crate::recipient::ClassicalVerdict;
 use crate::test_certificates::{
     Stated, authority, current, key, name, purposes, signs, signs_certificates,
 };
@@ -48,11 +48,17 @@ fn passport() -> Vec<u8> {
 
 /// The same passport with the key usage `usage`, or with none stated.
 fn passport_with(usage: Option<x509_cert::ext::Extension>) -> Vec<u8> {
+    passport_certifying([7; 32], usage)
+}
+
+/// The passport certifying the Profile root `root`, with the key usage
+/// `usage`, or with none stated.
+fn passport_certifying(root: [u8; 32], usage: Option<x509_cert::ext::Extension>) -> Vec<u8> {
     let stated = Passport {
         binding_id: binding(),
         source_org: None,
         recipient_org: recipient(),
-        merkle_root: [7; 32],
+        merkle_root: root,
         instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     };
@@ -82,6 +88,8 @@ fn statement(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
         "holder": holder,
         "credential": {
             "subject": holder,
+            "disclosure": null,
+            "declined": [],
             "disclosed_fields": {},
             "attestations": {},
             "merkle_root": format!("0x{}", hex::encode([7u8; 32])),
@@ -122,12 +130,30 @@ fn expected() -> Expected<'static> {
         recipient: recipient(),
         challenge: CHALLENGE,
         domain: DOMAIN,
+        claims: &[],
+    }
+}
+
+/// The pending request asking for `names` as optional values.
+fn expected_asking(names: &[&str]) -> Expected<'static> {
+    let claims: Vec<_> = names
+        .iter()
+        .map(|name| {
+            sid_core::models::consent::ClaimRequest::optional(
+                *name,
+                sid_core::models::consent::ClaimType::Data,
+            )
+        })
+        .collect();
+    Expected {
+        claims: Box::leak(claims.into_boxed_slice()),
+        ..expected()
     }
 }
 
 fn verify(jws: &[u8], expected: &Expected<'_>) -> Result<VerifiedPresentation, PresentationError> {
     verify_presentation(
-        &Classical,
+        &ClassicalVerdict,
         &DEVELOPMENT_PASSPORT,
         &DEVELOPMENT_PURPOSES,
         jws,
@@ -369,15 +395,83 @@ fn only_a_version_1_authentication_statement_is_read() {
     ] {
         assert!(matches!(refused(edit), PresentationError::Statement(_)));
     }
+    // A disclosure decision is null for identity alone, else exactly a
+    // revision from 1 within the exact-integer range and a completeness;
+    // fields without a decision are no entry by identity alone.
+    for edit in [
+        &(|v: &mut Value| {
+            v["credential"]["disclosure"] = json!({ "revision": 0, "complete": true })
+        }) as &dyn Fn(&mut Value),
+        &|v| {
+            v["credential"]["disclosure"] =
+                json!({ "revision": 9_007_199_254_740_992_u64, "complete": true })
+        },
+        &|v| v["credential"]["disclosure"] = json!({ "revision": 1, "complete": "yes" }),
+        &|v| v["credential"]["disclosure"] = json!({ "revision": 1 }),
+        &|v| {
+            v["credential"]["disclosure"] =
+                json!({ "revision": 1, "complete": true, "scope": "all" })
+        },
+        &|v| {
+            v["credential"]["disclosed_fields"] = json!({ "given_name": {} });
+        },
+    ] {
+        assert!(matches!(refused(edit), PresentationError::Statement(_)));
+    }
+    // The declined claims are a member of every statement: names, each
+    // once, only under a decision, never one the statement discloses.
+    for edit in [
+        &(|v: &mut Value| {
+            v["credential"].as_object_mut().unwrap().remove("declined");
+        }) as &dyn Fn(&mut Value),
+        &|v| v["credential"]["declined"] = json!({}),
+        &|v| v["credential"]["declined"] = json!(["family_name"]),
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+            v["credential"]["declined"] = json!(["family_name", "family_name"]);
+        },
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+            v["credential"]["declined"] = json!([""]);
+        },
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+            v["credential"]["declined"] = json!([1]);
+        },
+        &|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": false });
+            v["credential"]["declined"] = json!(["f1_email"]);
+            v["credential"]["disclosed_fields"] =
+                json!({ "f1_email": { "value": "alice@sid.example.com" } });
+        },
+    ] {
+        assert!(matches!(refused(edit), PresentationError::Statement(_)));
+    }
+    // One refusal under a decision is read as signed.
+    let declining = Presented::read(&presented(&statement(|v| {
+        v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+        v["credential"]["declined"] = json!(["family_name", "phone_number"]);
+    })))
+    .unwrap();
     assert_eq!(
-        refused(&|v| v["credential"]["disclosed_fields"] = json!({
-            "f1_email": { "value": "alice@sid.example.com" }
-        })),
-        PresentationError::UnsupportedDisclosure
+        declining.statement.declined,
+        ["family_name", "phone_number"]
     );
     assert_eq!(
+        refused(&|v| {
+            v["credential"]["disclosure"] = json!({ "revision": 1, "complete": false });
+            v["credential"]["disclosed_fields"] = json!({
+                "f1_email": { "value": "alice@sid.example.com" }
+            });
+        }),
+        PresentationError::Disclosure(crate::disclosure::DisclosureError::Malformed(
+            "f1_email".into()
+        ))
+    );
+    // A signed Boolean is no source evidence: refused as malformed evidence.
+    assert_eq!(
         refused(&|v| v["credential"]["attestations"] = json!({ "f3": { "verified": true } })),
-        PresentationError::UnsupportedDisclosure
+        PresentationError::Attestation("f3".into(), "not exactly its members".into())
     );
 
     // The same name twice in the signed statement.
@@ -389,4 +483,150 @@ fn only_a_version_1_authentication_statement_is_read() {
         verify(&presented(duplicated.as_bytes()), &expected()),
         Err(PresentationError::Statement(_))
     ));
+}
+
+/// A populated Profile tree built from its written layout by an independent
+/// script: `given_name` "Dmitry" at leaf 0 and `phone_number`
+/// "+380501234567" at leaf 1 of schema `v1`, the rest padding.
+fn populated() -> (crate::test_support::Tree, [[u8; 32]; 16]) {
+    let hex32 = |text: &str| <[u8; 32]>::try_from(hex::decode(text).unwrap()).unwrap();
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[0] = hex32("4d5801528f5765b349574befa9b637783d6418e37df3e124e6260fbc2470b7c9");
+    leaves[1] = hex32("2f5dc03335f0dc17aa15fff4803b0f5551299f14b3954b5371ef68abb9011db0");
+    for (index, leaf) in leaves.iter_mut().enumerate().skip(2) {
+        *leaf = [u8::try_from(index).unwrap() * 0x11; 32];
+    }
+    let tree = crate::test_support::Tree::new(&leaves);
+    assert_eq!(
+        tree.root(),
+        hex32("bdf9199c5034afe269cb5f88891ebce24f409a623f572c8fa47fa2c5bad9de7e"),
+        "the oracle tree reproduces the independently built root"
+    );
+    (tree, leaves)
+}
+
+/// The holder's presentation of the passport certifying `root`, disclosing
+/// `disclosed_fields`.
+fn disclosing(root: [u8; 32], disclosed_fields: Value) -> Vec<u8> {
+    presented(&statement(|v| {
+        v["credential"]["merkle_root"] = json!(format!("0x{}", hex::encode(root)));
+        v["credential"]["proof"]["x5c"] =
+            json!([STANDARD.encode(passport_certifying(root, Some(signs())))]);
+        v["credential"]["disclosed_fields"] = disclosed_fields;
+        v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
+    }))
+}
+
+// A field the holder discloses with its opening and its path to the root the
+// passport certifies is accepted with its exact value and the schema it was
+// committed under. Bug prevented: a recipient that cannot receive any
+// disclosed field, so identity is all a presentation can ever carry.
+#[test]
+fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
+    let (tree, leaves) = populated();
+    let given_name =
+        crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    let verified = verify(&jws, &expected_asking(&["given_name"])).unwrap();
+    assert_eq!(verified.disclosed.len(), 1);
+    assert_eq!(verified.disclosed[0].name, "given_name");
+    assert_eq!(verified.disclosed[0].value, "Dmitry");
+    assert_eq!(
+        verified.disclosure,
+        Some(DisclosureDecision {
+            revision: 1,
+            complete: true
+        }),
+        "the signed decision the fields come from"
+    );
+}
+
+// The same check of the pending request decides every recipient's result,
+// native or federated: a proven field the request did not ask for, a
+// decision for a request of identity alone, or a refusal of a claim the
+// request did not leave to the holder is refused, and a required value not
+// disclosed is named. Bug prevented: a verifier returning signed values or
+// refusals as acceptable for a request they do not answer.
+#[test]
+fn a_presentation_is_accepted_only_as_an_answer_to_the_pending_request() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    let (tree, leaves) = populated();
+    let given_name =
+        crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    assert_eq!(
+        verify(&jws, &expected()).unwrap_err(),
+        PresentationError::BeyondRequest
+    );
+    assert_eq!(
+        verify(&jws, &expected_asking(&["phone_number"])).unwrap_err(),
+        PresentationError::BeyondRequest
+    );
+    let required_phone: &'static [ClaimRequest] = Box::leak(Box::new([
+        ClaimRequest::optional("given_name", ClaimType::Data),
+        ClaimRequest::required("phone_number", ClaimType::Data),
+    ]));
+    assert_eq!(
+        verify(
+            &jws,
+            &Expected {
+                claims: required_phone,
+                ..expected()
+            }
+        )
+        .unwrap_err(),
+        PresentationError::RequiredNotDisclosed("phone_number".into())
+    );
+}
+
+// A presentation read before its passport is accepted prints neither the
+// disclosed value nor its salt, in any of its parts: the envelope's payload,
+// the statement's fields or the two together. Bug prevented: a field's value,
+// and the salt that opens its commitment, written to logs by a debug print
+// of a presentation the recipient had not even accepted.
+#[test]
+fn a_presentations_debug_form_hides_disclosed_values_and_salts() {
+    let (tree, leaves) = populated();
+    let given_name =
+        crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    let presented = Presented::read(&jws).unwrap();
+    let salt = hex::encode([0xa0; 32]);
+    let payload = presented.envelope.encoded_payload.clone();
+    for printed in [
+        format!("{presented:?}"),
+        format!("{:?}", presented.envelope),
+        format!("{:?}", presented.statement),
+    ] {
+        assert!(!printed.contains("Dmitry"), "{printed}");
+        assert!(!printed.contains(&salt), "{printed}");
+        assert!(!printed.contains(&payload), "{printed}");
+    }
+    assert!(format!("{:?}", presented.statement).contains("given_name"));
+}
+
+// The holder's signature is valid, but the field's proof is to a root other
+// than the one the passport certifies: refused, not accepted as identity
+// alone. Bug prevented: a field proven against the holder's own choice of
+// root, or a presentation stripped of its failing field and accepted.
+#[test]
+fn a_signed_field_proven_at_another_root_is_refused() {
+    let (tree, leaves) = populated();
+    let mut other = leaves;
+    other[9] = [0x5a; 32];
+    let given_name = crate::test_support::disclosed(
+        &crate::test_support::Tree::new(&other),
+        "v1",
+        "Dmitry",
+        &[0xa0; 32],
+        0,
+        &leaves[0],
+    );
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    assert_eq!(
+        verify(&jws, &expected()).unwrap_err(),
+        PresentationError::Disclosure(crate::disclosure::DisclosureError::Inclusion(
+            "given_name".into()
+        ))
+    );
 }

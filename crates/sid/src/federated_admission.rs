@@ -22,11 +22,15 @@
 use std::time::SystemTime;
 
 use sid_authn::federated_entry::Returned;
+use sid_core::models::admitted_disclosure::{
+    AdmittedDisclosure, AdmittedValue, MergeError, Merged, Presented,
+};
+use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
     ActorFence, AuditEntry, ConnectionOwner, EntryConnection, OidcIssuer, OrgId, Origin,
-    PrincipalAssignmentFence, PrincipalType, Profile, federated_subject_value,
+    PrincipalAssignmentFence, PrincipalType, Profile, ProfileId, federated_subject_value,
 };
-use sid_fed::binding_passport::Passport;
+use sid_fed::binding_passport::{AssuranceLevel, Passport};
 use sid_fed::presentation::Expected;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
@@ -76,6 +80,20 @@ pub enum Refused {
     /// the assignment the organization confirmed, never as an outside one.
     #[error("the identity is the organization's own")]
     Own,
+    /// The presentation does not prove a claim the entry requires: the
+    /// holder refused it, the source holds no value, or it came without its
+    /// proof.
+    #[error("the presentation does not disclose the required claim {0}")]
+    RequiredNotDisclosed(String),
+    /// The presentation discloses a value the entry did not ask for, or
+    /// states a disclosure decision for an entry that asked for nothing.
+    #[error("the presentation discloses beyond what the entry asked for")]
+    BeyondRequest,
+    /// What the presentation discloses contradicts what this identity's
+    /// earlier entries proved for the same revision, or is more than a
+    /// snapshot keeps.
+    #[error("the disclosure does not join the kept snapshot: {0}")]
+    Disclosure(MergeError),
     /// The connection the entry went through was disabled, changed or
     /// removed since the entry used it: nothing is completed through it.
     #[error("the entry connection was withdrawn or changed")]
@@ -110,6 +128,8 @@ pub struct Pending<'a> {
     pub challenge: &'a str,
     /// The verifier context the entry was started for.
     pub verifier_context: &'a str,
+    /// The claims the entry asked the issuer for.
+    pub claims: &'a [ClaimRequest],
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -118,6 +138,7 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             presentation: returned.presentation.as_deref(),
             challenge: &returned.challenge,
             verifier_context: &returned.verifier_context,
+            claims: &returned.requested.claims,
         }
     }
 }
@@ -135,6 +156,15 @@ pub struct Resolved {
     /// The subject resolved one of the organization's own Profiles by its
     /// confirmed assignment, not an admitted outside identity.
     pub own_profile: bool,
+    /// What the admitted outside identity's presentation decided to
+    /// disclose, kept with its local reference once its session commits
+    /// ([`keep_disclosure`]); none for identity alone and for the
+    /// organization's own Profile.
+    pub disclosure: Option<Presented>,
+    /// The claims of the entry the holder explicitly declined, checked
+    /// against its request ([`Admitted::declined`]); empty for identity
+    /// alone and for the organization's own Profile.
+    pub declined: Vec<String>,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -180,6 +210,8 @@ pub async fn resolve(
                     assignment,
                     admission: None,
                     own_profile: true,
+                    disclosure: None,
+                    declined: Vec::new(),
                 });
             }
         }
@@ -194,11 +226,14 @@ pub async fn resolve(
         at,
     )
     .await?;
+    let disclosure = admitted.presented();
     Ok(Resolved {
         profile: admitted.record.profile,
         assignment: admitted.record.assignment,
         admission: admitted.fence,
         own_profile: false,
+        disclosure,
+        declined: admitted.declined,
     })
 }
 
@@ -210,6 +245,95 @@ pub struct Admitted {
     /// The login-policy epoch read before the settings this admission was
     /// decided on; none while no settings were ever written.
     pub fence: Option<ActorFence>,
+    /// The fields the holder disclosed in the accepted presentation, each
+    /// proven in the Profile its passport certifies; none for identity alone.
+    pub disclosed: Vec<sid_fed::disclosure::DisclosedField>,
+    /// The fields' source evidence, each verified with its signer: a
+    /// confirmation alone or a disclosed value's verification.
+    pub attested: Vec<sid_fed::presentation::VerifiedAttestation>,
+    /// The disclosure decision those fields come from, as the holder
+    /// signed it; none for identity alone.
+    pub disclosure: Option<sid_fed::presentation::DisclosureDecision>,
+    /// The optional claims the holder explicitly declined for this entry,
+    /// in its request's order, checked against it: a refusal, never a
+    /// missing value. OIDC claims omit them like any undisclosed field.
+    pub declined: Vec<String>,
+    /// The Profile root the accepted passport certifies.
+    pub root: [u8; 32],
+    /// The assurance level the accepted passport states.
+    pub assurance: AssuranceLevel,
+}
+
+impl Admitted {
+    /// What the presentation decided to disclose, as the recipient keeps it:
+    /// the proven values in name order under the signed decision; none for
+    /// identity alone.
+    pub fn presented(&self) -> Option<Presented> {
+        let decision = self.disclosure.as_ref()?;
+        let mut values: Vec<AdmittedValue> = self
+            .disclosed
+            .iter()
+            .map(|field| AdmittedValue {
+                schema_version: field.schema_version.clone(),
+                name: field.name.clone(),
+                value: field.value.clone(),
+            })
+            .collect();
+        values.sort_by(|a, b| a.name.cmp(&b.name));
+        Some(Presented {
+            revision: decision.revision,
+            complete: decision.complete,
+            root: self.root,
+            assurance: self.assurance as u8,
+            values,
+        })
+    }
+}
+
+/// Attempts to keep a disclosure while concurrent admissions of the same
+/// identity keep theirs: each lost attempt merges again with what won.
+const KEEP_ATTEMPTS: usize = 4;
+
+/// Keep `presented`, what an admitted outside identity's committed sign-in
+/// disclosed, with its local reference `local_reference`, merged with what
+/// is kept by [`AdmittedDisclosure::merge`]. Called only once the session
+/// committed: a refused or unfinished sign-in keeps nothing. A repeat of
+/// the same completion keeps nothing new, so a lost response repeats it
+/// safely.
+pub async fn keep_disclosure(
+    storage: &dyn StorageBackend,
+    local_reference: ProfileId,
+    presented: &Presented,
+) -> Result<(), Refused> {
+    for _ in 0..KEEP_ATTEMPTS {
+        let kept = storage
+            .admitted_disclosure(local_reference)
+            .await
+            .map_err(unavailable)?;
+        let next =
+            match AdmittedDisclosure::merge(local_reference, kept.as_ref(), presented.clone()) {
+                Ok(Merged::Kept) => return Ok(()),
+                Ok(Merged::Replaced(next)) => next,
+                Err(e) => return Err(Refused::Disclosure(e)),
+            };
+        let ctx = AuditEntry::system(
+            "federated_entry.keep_disclosure",
+            format!("profile/{local_reference}"),
+        )
+        .with_metadata(serde_json::json!({
+            "revision": next.revision,
+            "complete": next.complete,
+        }))
+        .into();
+        if storage
+            .set_admitted_disclosure(&next, kept.as_ref(), ctx)
+            .await
+            .map_err(unavailable)?
+        {
+            return Ok(());
+        }
+    }
+    Err(unavailable("the kept disclosure kept changing"))
 }
 
 /// Admit the outside identity the issuer of `connection` signed in as
@@ -258,21 +382,38 @@ pub async fn admit(
         recipient: organization.into(),
         challenge: returned.challenge,
         domain: returned.verifier_context,
+        // The acceptance answers exactly what the entry asked: a missing
+        // required value or anything beyond the request is refused there,
+        // before any record exists.
+        claims: returned.claims,
     };
     // Verified under the platform intermediates this installation holds:
     // admitting an outside identity needs no organization authority of its
     // own. What must be known of withdrawals is the installation's stored
     // policy, read with the settings for this completion: an issuer that
     // cannot be reached never makes it more permissive.
-    let accepted = identities
+    let sid_fed::recipient::AcceptedPresentation {
+        accepted,
+        disclosed,
+        attested,
+        disclosure,
+        declined,
+    } = identities
         .accept_presentation(presentation, &expected, &settings.status_policy, at)
         .await
         .map_err(|e| {
-            // The evidence to decide on is missing now, not refused.
-            if e.undecided() {
-                unavailable(e)
-            } else {
-                Refused::Presentation(e)
+            use sid_fed::presentation::PresentationError;
+            use sid_fed::recipient::RecipientError;
+            match e {
+                // The evidence to decide on is missing now, not refused.
+                e if e.undecided() => unavailable(e),
+                RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
+                    Refused::RequiredNotDisclosed(claim)
+                }
+                RecipientError::Presentation(PresentationError::BeyondRequest) => {
+                    Refused::BeyondRequest
+                }
+                e => Refused::Presentation(e),
             }
         })?;
     let passport = &accepted.passport;
@@ -311,7 +452,28 @@ pub async fn admit(
             RecordError::SubjectHeld => Refused::SubjectHeld,
             RecordError::Released | RecordError::Storage(_) => unavailable(e),
         })?;
-    Ok(Admitted { record, fence })
+    let admitted = Admitted {
+        record,
+        fence,
+        disclosed,
+        attested,
+        disclosure,
+        declined,
+        root: accepted.passport.merkle_root,
+        assurance: accepted.passport.assurance_level,
+    };
+    // A presentation contradicting what this identity's earlier entries
+    // proved for the same revision signs nothing in; one that only repeats
+    // or adds within it goes on, and is kept once its session commits.
+    if let Some(presented) = admitted.presented() {
+        let kept = storage
+            .admitted_disclosure(admitted.record.profile.id)
+            .await
+            .map_err(unavailable)?;
+        AdmittedDisclosure::merge(admitted.record.profile.id, kept.as_ref(), presented)
+            .map_err(Refused::Disclosure)?;
+    }
+    Ok(admitted)
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use sid_proto::google::api::HttpBody;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Response, Status};
 
-use sid_authn::client_auth::ClientAuthentication;
+use sid_authn::client_auth::{ClientAuthentication, ClientRefusal};
 use sid_authn::grant::GrantFailure;
 use sid_authn::oauth2::TokenError;
 
@@ -115,6 +115,7 @@ pub fn authorize_request(
             .take("sign_in")
             .and_then(|value| sid_proto::sid::v1::SignInEntry::from_str_name(&value))
             .map(|entry| entry as i32),
+        claims: form.take("claims"),
     })
 }
 
@@ -555,6 +556,7 @@ pub fn token_error(error: TokenError, message: impl Into<Cow<'static, str>>) -> 
         TokenError::InvalidRequest
         | TokenError::InvalidGrant
         | TokenError::UnsupportedGrantType
+        | TokenError::UnsupportedTokenType
         | TokenError::InvalidDpopProof
         | TokenError::InvalidTarget => ErrorReason::InvalidFieldValue,
     };
@@ -664,6 +666,96 @@ impl EndpointForm {
     }
 }
 
+/// The request's `authorization` value; one that is not ASCII is none.
+pub fn authorization(metadata: &MetadataMap) -> Option<&str> {
+    metadata
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A token request (RFC 6749 §3.2) as every issuer reads its form: the
+/// required `grant_type` checked before anything else, then the parameters
+/// of every grant the operation may select, and whether the client used
+/// HTTP Basic for the challenge.
+pub fn token_request(
+    metadata: &MetadataMap,
+    body: Option<&HttpBody>,
+    issuer_handle: String,
+) -> Result<(sid_proto::sid::v1::OAuth2TokenRequest, bool), MalformedForm> {
+    let EndpointForm {
+        mut form,
+        required: grant_type,
+        basic,
+    } = endpoint_form(metadata, body, "grant_type")?;
+    let request = sid_proto::sid::v1::OAuth2TokenRequest {
+        grant_type,
+        code: form.take("code"),
+        redirect_uri: form.take("redirect_uri"),
+        client_id: form.take("client_id"),
+        client_secret: form.take("client_secret"),
+        refresh_token: form.take("refresh_token"),
+        code_verifier: form.take("code_verifier"),
+        scope: form.take("scope"),
+        client_assertion: form.take("client_assertion"),
+        client_assertion_type: form.take("client_assertion_type"),
+        subject_token: form.take("subject_token"),
+        subject_token_type: form.take("subject_token_type"),
+        issuer_handle,
+        device_code: form.take("device_code"),
+        resource: form.take_all("resource"),
+        audience: form.take_all("audience"),
+        requested_token_type: form.take("requested_token_type"),
+    };
+    Ok((request, basic))
+}
+
+/// The token endpoint's answer to `issued`, the same at every issuer.
+pub fn token_answer(
+    issued: Result<sid_proto::sid::v1::OAuth2TokenResponse, Status>,
+    basic: bool,
+    realm: &str,
+) -> Response<HttpBody> {
+    match issued {
+        Ok(response) => issued_tokens(response),
+        Err(status) => refusal(&status, basic, realm),
+    }
+}
+
+/// A revocation request (RFC 7009 §2.1) as every issuer reads its form: the
+/// required `token` checked before anything else (the hint only speeds
+/// lookup), and whether the client used HTTP Basic for the challenge.
+pub fn revoke_request(
+    metadata: &MetadataMap,
+    body: Option<&HttpBody>,
+    issuer_handle: String,
+) -> Result<(sid_proto::sid::v1::OAuth2RevokeRequest, bool), MalformedForm> {
+    let EndpointForm {
+        mut form,
+        required: token,
+        basic,
+    } = endpoint_form(metadata, body, "token")?;
+    let request = sid_proto::sid::v1::OAuth2RevokeRequest {
+        token,
+        token_type_hint: form.take("token_type_hint"),
+        issuer_handle,
+        client_id: form.take("client_id"),
+        client_secret: form.take("client_secret"),
+        client_assertion: form.take("client_assertion"),
+        client_assertion_type: form.take("client_assertion_type"),
+    };
+    Ok((request, basic))
+}
+
+/// The revocation endpoint's answer to `revoked`, the same at every issuer:
+/// 200 with no content, also for a token that is unknown or already revoked
+/// (RFC 7009 §2.2).
+pub fn revoke_answer(revoked: Result<(), Status>, basic: bool, realm: &str) -> Response<HttpBody> {
+    match revoked {
+        Ok(()) => raw(200, "", Vec::new()),
+        Err(status) => refusal(&status, basic, realm),
+    }
+}
+
 /// The client authentication a request presents: HTTP Basic in its
 /// `authorization` metadata, or the given body parameters (RFC 6749 §2.3).
 /// An `authorization` value that is not ASCII is no credential.
@@ -674,23 +766,30 @@ pub fn client_authentication(
     client_assertion: Option<&str>,
     client_assertion_type: Option<&str>,
 ) -> Result<ClientAuthentication, Status> {
-    let authorization = metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok());
     ClientAuthentication::from_request(
-        authorization,
+        authorization(metadata),
         client_id,
         client_secret,
         client_assertion,
         client_assertion_type,
     )
-    .map_err(|error| match error {
-        TokenError::InvalidRequest => token_refusal(
-            error,
-            "the client must name itself and use one authentication method",
-        ),
-        _ => client_refused(),
-    })
+    .map_err(client_refusal)
+}
+
+/// The answer to a client the request does not authenticate, as every
+/// issuer answers it: a malformed request `invalid_request`, a credential
+/// that authenticates nobody `invalid_client` (RFC 6749 §5.2), an
+/// unreachable replay record unavailable rather than success.
+pub fn client_refusal(refusal: ClientRefusal) -> Status {
+    match refusal {
+        ClientRefusal::Malformed => {
+            token_refusal(TokenError::InvalidRequest, ClientRefusal::MALFORMED)
+        }
+        ClientRefusal::Refused => client_refused(),
+        ClientRefusal::ReplayRecordUnavailable(e) => {
+            crate::grpc_error::refuse::dependency_unavailable("client assertion replay record", e)
+        }
+    }
 }
 
 /// The token endpoint's answer to an issued grant (RFC 6749 §5.1; RFC 8693
@@ -718,6 +817,7 @@ pub fn issued_tokens(issued: sid_proto::sid::v1::OAuth2TokenResponse) -> Respons
 pub fn grant_refusal(failure: GrantFailure<Status>) -> Status {
     match failure {
         GrantFailure::MissingParameter(field) => missing_parameter(field),
+        GrantFailure::Client(refusal) => client_refusal(refusal),
         GrantFailure::Refused(error, description) => token_refusal(error, description),
         GrantFailure::ProofMismatch => dpop_refusal("refresh token is bound to another key"),
         GrantFailure::Storage(e) => storage_failure(e),

@@ -48,7 +48,7 @@ setup = "engine-database"
 filter = """
 binary_id(sid-storage::postgres_integration) | binary_id(sid-storage::field_encryption_pg)
 | (binary_id(sid-storage::host_mutation) & test(/^postgres::/))
-| (binary_id(sid-storage) & (test(/^audit_log::/) | test(/^postgres::work::/)))
+| (binary_id(sid-storage) & (test(/^audit_log::/) | test(/^postgres::work::/) | test(/^postgres::job_lock::/)))
 """
 setup = "storage-database"
 

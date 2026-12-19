@@ -82,8 +82,9 @@ jsonwebtoken = { workspace = true }
 # The process's JWT signature provider, installed at startup.
 sid-crypto = { workspace = true, features = ["jwt", "tls-aws-lc"] }
 
-# Secrets
-secrecy = { workspace = true }
+# Secrets; `serde` reads token-endpoint answers and service account keys
+# straight into secret holders.
+secrecy = { workspace = true, features = ["serde"] }
 
 # NATS JetStream
 async-nats = { workspace = true }

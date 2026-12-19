@@ -21,10 +21,10 @@ const FIELD: InstallationDekWrapping = InstallationDekWrapping::FieldKeys;
 #[tokio::test]
 async fn restart_loads_the_stored_setup() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
-    let first = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
+    let first = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap();
-    let again = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
+    let again = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap();
     assert_eq!(first.0, again.0);
@@ -35,8 +35,8 @@ async fn restart_loads_the_stored_setup() {
 async fn concurrent_starts_agree_on_one_setup() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
     let (a, b) = tokio::join!(
-        load_or_create(&storage, keys.as_ref(), FIELD, &pallas),
-        load_or_create(&storage, keys.as_ref(), FIELD, &pallas),
+        load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas),
+        load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas),
     );
     assert_eq!(a.unwrap().0, b.unwrap().0);
 }
@@ -46,7 +46,7 @@ async fn concurrent_starts_agree_on_one_setup() {
 #[tokio::test]
 async fn setup_is_stored_under_the_installation_key() {
     let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
-    let setup = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
+    let setup = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap();
     let stored = storage
@@ -82,7 +82,7 @@ async fn value_sealed_for_another_record_is_refused() {
         .await
         .unwrap();
 
-    let err = load_or_create(&storage, keys.as_ref(), FIELD, &pallas)
+    let err = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
         .await
         .unwrap_err();
 
@@ -108,22 +108,37 @@ async fn value_sealed_for_another_record_is_refused() {
 async fn a_password_signs_in_across_a_key_rotation() {
     use crate::test_support::key_manager_with;
     let storage = storage().await;
-    let before = router(&storage, key_manager_with([3; 32], &[1]).as_ref(), FIELD)
-        .await
-        .unwrap();
+    let before = router(
+        &storage,
+        &storage,
+        key_manager_with([3; 32], &[1]).as_ref(),
+        FIELD,
+    )
+    .await
+    .unwrap();
     let stored = register(&before, b"credential-1", b"correct horse");
     let setup_before = storage
         .get_instance_secret(InstanceSecret::OpaqueServerSetup)
         .await
         .unwrap();
 
-    let rotated = router(&storage, key_manager_with([3; 32], &[1, 2]).as_ref(), FIELD)
-        .await
-        .unwrap();
+    let rotated = router(
+        &storage,
+        &storage,
+        key_manager_with([3; 32], &[1, 2]).as_ref(),
+        FIELD,
+    )
+    .await
+    .unwrap();
     sign_in(&rotated, &stored, b"credential-1", b"correct horse");
-    let only_new = router(&storage, key_manager_with([3; 32], &[2]).as_ref(), FIELD)
-        .await
-        .unwrap();
+    let only_new = router(
+        &storage,
+        &storage,
+        key_manager_with([3; 32], &[2]).as_ref(),
+        FIELD,
+    )
+    .await
+    .unwrap();
     sign_in(&only_new, &stored, b"credential-1", b"correct horse");
 
     assert_eq!(
@@ -197,9 +212,9 @@ fn sign_in(
         .unwrap();
 }
 
-/// The deployment's router registers new passwords on Pallas and verifies
-/// every curve this build implements; a password registered through one
-/// replica's router signs in through another's over the same store.
+/// The deployment's router registers and verifies on Pallas under the one
+/// stored setup; a password registered through one replica's router signs
+/// in through another's over the same store.
 #[tokio::test]
 async fn replicas_share_the_router_setup() {
     use rand::rand_core::UnwrapErr;
@@ -212,21 +227,15 @@ async fn replicas_share_the_router_setup() {
     use sid_plugin::crypto::CurveId;
 
     let (storage, keys) = (storage().await, key_manager());
-    let first = router(&storage, keys.as_ref(), FIELD).await.unwrap();
-    let second = router(&storage, keys.as_ref(), FIELD).await.unwrap();
+    let first = router(&storage, &storage, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    let second = router(&storage, &storage, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
     assert_eq!(first.primary_curve(), CurveId::Pallas);
-    let mut curves = second.supported_curves();
-    curves.sort_by_key(|c| *c as u8);
-    assert_eq!(
-        curves,
-        vec![
-            CurveId::Pallas,
-            CurveId::Ristretto255,
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521
-        ]
-    );
+    // Only the suite whose setup the store keeps.
+    assert_eq!(second.supported_curves(), vec![CurveId::Pallas]);
 
     let (identifier, password) = (b"credential-1", b"correct horse");
     let mut rng = UnwrapErr(SysRng);
@@ -266,12 +275,240 @@ async fn replicas_share_the_router_setup() {
         .unwrap();
 }
 
+/// `storage` with a password stored for a new Profile, as a store whose
+/// passwords outlived their setup holds one.
+async fn with_a_password(storage: &SqliteBackend) {
+    use sid_core::models::{Credential, CredentialType, Profile};
+    use sid_plugin::storage::StorageBackend;
+    let profile = Profile::new(Some("alice"));
+    let ctx = || AuditEntry::system("test", "password").into();
+    storage.create_profile(&profile, ctx()).await.unwrap();
+    let password = Credential::new(profile.id, CredentialType::Opaque, vec![1; 32], None);
+    CredentialStore::create_credential(storage, &password, ctx())
+        .await
+        .unwrap();
+}
+
+/// A store that holds passwords but no setup lost the setup they need: no
+/// setup and no installation key is made in its place, and every start
+/// refuses until it is restored. Bug prevented: a missing setup was always
+/// read as a first start, so a new setup was stored and new passwords were
+/// registered under it while the old ones could never sign in again.
+#[tokio::test]
+async fn a_lost_setup_is_never_replaced() {
+    let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
+    with_a_password(&storage).await;
+    for _ in 0..2 {
+        let err = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServerSetupError::Lost), "{err:?}");
+    }
+    for secret in [
+        InstanceSecret::OpaqueServerSetup,
+        InstanceSecret::InstallationDek,
+    ] {
+        assert_eq!(storage.get_instance_secret(secret).await.unwrap(), None);
+    }
+}
+
+/// A store whose first read of the setup answers as it stood before another
+/// replica stored it: a start that read "no setup" just before a replica's
+/// first start stored one and a password was registered under it.
+struct ReadBeforeAnotherStart<'a> {
+    inner: &'a SqliteBackend,
+    stale: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl InstanceSecretStore for ReadBeforeAnotherStart<'_> {
+    async fn get_instance_secret(
+        &self,
+        secret: InstanceSecret,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
+        if secret == InstanceSecret::OpaqueServerSetup
+            && self.stale.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        self.inner.get_instance_secret(secret).await
+    }
+    async fn insert_instance_secret(
+        &self,
+        secret: InstanceSecret,
+        sealed: &[u8],
+        ctx: sid_core::models::MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner.insert_instance_secret(secret, sealed, ctx).await
+    }
+    async fn replace_instance_secret(
+        &self,
+        secret: InstanceSecret,
+        expected: &[u8],
+        sealed: &[u8],
+        ctx: sid_core::models::MutationContext,
+    ) -> sid_core::Result<bool> {
+        self.inner
+            .replace_instance_secret(secret, expected, sealed, ctx)
+            .await
+    }
+}
+
+/// A start racing another replica's first start loads that replica's setup:
+/// passwords registered under it mean it exists, even when this start read
+/// the setup just before it was stored. Bug prevented: the race was read as
+/// a lost setup and the replica refused to start.
+#[tokio::test]
+async fn a_start_racing_a_first_start_loads_its_setup() {
+    let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
+    let first = load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
+        .await
+        .unwrap();
+    with_a_password(&storage).await;
+    let racing = ReadBeforeAnotherStart {
+        inner: &storage,
+        stale: std::sync::atomic::AtomicBool::new(true),
+    };
+    let loaded = load_or_create(&racing, &storage, keys.as_ref(), FIELD, &pallas)
+        .await
+        .unwrap();
+    assert_eq!(loaded.0, first.0);
+}
+
+/// A first start interrupted after it stored the installation key, before
+/// the setup, is completed by the next start under that same key.
+#[tokio::test]
+async fn an_interrupted_first_start_completes_under_its_key() {
+    let (storage, keys, pallas) = (storage().await, key_manager(), PallasOpaque::new());
+    crate::installation_dek::open(&storage, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    let key = storage
+        .get_instance_secret(InstanceSecret::InstallationDek)
+        .await
+        .unwrap();
+    load_or_create(&storage, &storage, keys.as_ref(), FIELD, &pallas)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_instance_secret(InstanceSecret::InstallationDek)
+            .await
+            .unwrap(),
+        key,
+        "the key stored before the interruption is kept"
+    );
+}
+
+/// A setup restored without the installation key it is sealed under is
+/// refused, and no key is made in its place: a new one could never open it.
+/// Once that one key is restored too, the passwords sign in again. Bug
+/// prevented: a stored setup whose key row was missing got a new random key
+/// written before the unseal failed, so restoring the right key later
+/// collided with the substitute.
+#[tokio::test]
+async fn a_setup_without_its_key_is_refused_until_the_key_returns() {
+    let keys = key_manager();
+    let original = storage().await;
+    let before = router(&original, &original, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    let stored = register(&before, b"credential-1", b"correct horse");
+
+    let restored = storage().await;
+    with_a_password(&restored).await;
+    let setup = original
+        .get_instance_secret(InstanceSecret::OpaqueServerSetup)
+        .await
+        .unwrap()
+        .unwrap();
+    restored
+        .insert_instance_secret(
+            InstanceSecret::OpaqueServerSetup,
+            &setup,
+            AuditEntry::system("test", "restore").into(),
+        )
+        .await
+        .unwrap();
+    let err = router(&restored, &restored, keys.as_ref(), FIELD)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ServerSetupError::Key(crate::installation_dek::InstallationDekError::Missing)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        restored
+            .get_instance_secret(InstanceSecret::InstallationDek)
+            .await
+            .unwrap(),
+        None,
+        "no substitute key is written"
+    );
+
+    let dek = original
+        .get_instance_secret(InstanceSecret::InstallationDek)
+        .await
+        .unwrap()
+        .unwrap();
+    restored
+        .insert_instance_secret(
+            InstanceSecret::InstallationDek,
+            &dek,
+            AuditEntry::system("test", "restore").into(),
+        )
+        .await
+        .unwrap();
+    let again = router(&restored, &restored, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    sign_in(&again, &stored, b"credential-1", b"correct horse");
+}
+
+/// Once the lost setup (with its installation key) is restored, the
+/// passwords registered under it sign in again.
+#[tokio::test]
+async fn a_restored_setup_signs_its_passwords_in_again() {
+    let keys = key_manager();
+    let original = storage().await;
+    let before = router(&original, &original, keys.as_ref(), FIELD)
+        .await
+        .unwrap();
+    let stored = register(&before, b"credential-1", b"correct horse");
+
+    let lost = storage().await;
+    with_a_password(&lost).await;
+    assert!(matches!(
+        router(&lost, &lost, keys.as_ref(), FIELD).await,
+        Err(ServerSetupError::Lost)
+    ));
+    for secret in [
+        InstanceSecret::InstallationDek,
+        InstanceSecret::OpaqueServerSetup,
+    ] {
+        let sealed = original.get_instance_secret(secret).await.unwrap().unwrap();
+        lost.insert_instance_secret(
+            secret,
+            &sealed,
+            AuditEntry::system("test", "restore").into(),
+        )
+        .await
+        .unwrap();
+    }
+    let restored = router(&lost, &lost, keys.as_ref(), FIELD).await.unwrap();
+    assert_eq!(restored.primary_setup_id(), stored.setup);
+    sign_in(&restored, &stored, b"credential-1", b"correct horse");
+}
+
 /// A replica holding a different master secret cannot open the setup and
 /// fails to start instead of serving logins that could never succeed.
 #[tokio::test]
 async fn different_master_secret_fails_to_start() {
     let (storage, pallas) = (storage().await, PallasOpaque::new());
-    load_or_create(&storage, key_manager().as_ref(), FIELD, &pallas)
+    load_or_create(&storage, &storage, key_manager().as_ref(), FIELD, &pallas)
         .await
         .unwrap();
     let other: std::sync::Arc<dyn KeyManager> = std::sync::Arc::new(
@@ -283,7 +520,7 @@ async fn different_master_secret_fails_to_start() {
         .unwrap(),
     );
 
-    let err = load_or_create(&storage, other.as_ref(), FIELD, &pallas)
+    let err = load_or_create(&storage, &storage, other.as_ref(), FIELD, &pallas)
         .await
         .unwrap_err();
 

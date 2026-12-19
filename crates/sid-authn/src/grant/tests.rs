@@ -42,6 +42,66 @@ fn a_common_grant_is_selected_before_a_served_one() {
     );
 }
 
+/// A token request is decided in one order at every issuer: an unsupported
+/// grant is refused before the client's credentials are read, whatever they
+/// are; a supported grant with unreadable credentials is refused as the
+/// client, before any grant runs; a readable one reaches the grant with that
+/// client. Bug prevented: hosts that each assembled the sequence answered
+/// the same request differently.
+#[tokio::test]
+async fn a_token_request_is_decided_in_one_order() {
+    use crate::client_auth::{ClientAuthentication, ClientRefusal};
+    let unread = std::cell::Cell::new(true);
+    let unsupported = token::<(), (), (), _>(
+        "password",
+        |_| None,
+        || {
+            unread.set(false);
+            Err(ClientRefusal::Malformed)
+        },
+        |_, _| async { Ok(()) },
+    )
+    .await;
+    assert!(matches!(
+        unsupported,
+        Err(GrantFailure::Refused(TokenError::UnsupportedGrantType, _))
+    ));
+    assert!(unread.get(), "an unsupported grant reads no credentials");
+
+    let ran = std::cell::Cell::new(false);
+    let unauthenticated = token::<(), (), (), _>(
+        "refresh_token",
+        |_| None,
+        || Err(ClientRefusal::Malformed),
+        |_, _| async {
+            ran.set(true);
+            Ok(())
+        },
+    )
+    .await;
+    assert!(matches!(
+        unauthenticated,
+        Err(GrantFailure::Client(ClientRefusal::Malformed))
+    ));
+    assert!(!ran.get(), "no grant runs for an unauthenticated client");
+
+    let issued = token::<&str, String, (), _>(
+        "client_credentials",
+        |named| (named == "client_credentials").then_some("served"),
+        || {
+            Ok(ClientAuthentication::None {
+                client_id: "app".into(),
+            })
+        },
+        |grant, auth| async move {
+            assert_eq!(grant, TokenGrant::Served("served"));
+            Ok(auth.client_id().to_owned())
+        },
+    )
+    .await;
+    assert_eq!(issued.ok().as_deref(), Some("app"));
+}
+
 const ORDERS: &str = "https://resources.example/orders";
 const REDIRECT: &str = "https://cabinet.example/callback";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";

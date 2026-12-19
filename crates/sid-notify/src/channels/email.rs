@@ -66,7 +66,7 @@ pub fn smtp_config(cfg: &EmailProviderConfig) -> SmtpConfig {
         password: if cfg.password.expose_secret().is_empty() {
             None
         } else {
-            Some(cfg.password.expose_secret().clone())
+            Some(cfg.password.expose_secret().as_str().into())
         },
         from_address: cfg.from_address.clone(),
         from_name: cfg.from_display_name.clone(),

@@ -26,6 +26,8 @@ pasta_curves = { workspace = true, optional = true }
 group = { workspace = true, optional = true }
 secrecy = { workspace = true }
 zeroize = { workspace = true }
+# Identifies an OPAQUE server setup by its digest (OpaqueSetupId).
+sha2 = { workspace = true }
 
 # Outbound HTTP and the TLS provider it needs (see src/http.rs)
 reqwest = { workspace = true }

@@ -352,6 +352,10 @@ impl CredentialStore for CoordinodeBackend {
         CoordinodeBackend::get_credentials_by_profile(self, profile_id, credential_type).await
     }
 
+    async fn holds_opaque_credentials(&self) -> Result<bool> {
+        CoordinodeBackend::holds_opaque_credentials(self).await
+    }
+
     async fn create_credential(&self, credential: &Credential, ctx: MutationContext) -> Result<()> {
         CoordinodeBackend::create_credential(self, credential, ctx).await
     }
@@ -1460,6 +1464,22 @@ impl StorageBackend for CoordinodeBackend {
         ctx: MutationContext,
     ) -> Result<bool> {
         CoordinodeBackend::set_site_enrollment(self, enrollment, expected, ctx).await
+    }
+
+    async fn admitted_disclosure(
+        &self,
+        profile: ProfileId,
+    ) -> Result<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        CoordinodeBackend::admitted_disclosure(self, profile).await
+    }
+
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::set_admitted_disclosure(self, disclosure, expected, ctx).await
     }
 
     async fn export_login_policy_epoch(&self) -> Result<Option<i64>> {

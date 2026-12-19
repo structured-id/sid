@@ -9,7 +9,7 @@ use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
         MutationContext, NativeExchange, NativeGeneration, NativeGenerationState, NativePresented,
-        NativeRotation, NativeRotationOutcome, SessionId,
+        NativeRotation, NativeRotationDecision, NativeRotationOutcome, SessionId,
     },
 };
 use sqlx::Row;
@@ -142,8 +142,12 @@ impl PostgresBackend {
             return Ok(NativeRotationOutcome::Ended);
         };
         let presented = presented_row(&row)?;
-        match presented.state {
-            NativeGenerationState::Current => {
+        match presented
+            .state
+            .rotation_by(rotation.exchange, jiff::Timestamp::now())
+        {
+            NativeRotationDecision::Answer(outcome) => Ok(outcome),
+            NativeRotationDecision::CommitSuccessor => {
                 // Its predecessor's redelivery ends now that this one is used.
                 sqlx::query("UPDATE native_generations SET sealed = NULL WHERE successor_id = $1")
                     .bind(rotation.presented)
@@ -169,15 +173,6 @@ impl PostgresBackend {
                 tx.commit().await.map_err(storage)?;
                 Ok(NativeRotationOutcome::Rotated)
             }
-            NativeGenerationState::Rotated {
-                exchange,
-                redeliver_until,
-                sealed: Some(sealed),
-                ..
-            } if exchange == rotation.exchange && jiff::Timestamp::now() < redeliver_until => {
-                Ok(NativeRotationOutcome::Redeliver(sealed))
-            }
-            NativeGenerationState::Rotated { .. } => Ok(NativeRotationOutcome::Retired),
         }
     }
 }

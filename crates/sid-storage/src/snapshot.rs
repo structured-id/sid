@@ -391,6 +391,14 @@ pub struct Snapshot {
     #[serde(default)]
     pub site_enrollment: Option<sid_core::models::SiteEnrollment>,
 
+    /// What admitted outside identities disclosed, each under its local
+    /// Federated reference record.
+    pub admitted_disclosures: Vec<sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+
+    /// The disclosures the installation's Profiles approved for their
+    /// recipients, sealed by their owners.
+    pub binding_disclosures: Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
+
     /// The login policy epoch: a decision taken under an earlier policy
     /// never commits after the move.
     pub login_policy_epoch: Option<i64>,
@@ -451,7 +459,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 27;
+pub const FORMAT_VERSION: u32 = 28;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused
@@ -593,6 +601,8 @@ impl Snapshot {
             login_settings: None,
             web_settings: None,
             site_enrollment: None,
+            admitted_disclosures: Vec::new(),
+            binding_disclosures: Vec::new(),
             login_policy_epoch: None,
             platform_cas: Default::default(),
             ip_allowlist: Vec::new(),
@@ -700,6 +710,8 @@ impl Snapshot {
             u64::from(self.login_settings.is_some()),
             u64::from(self.web_settings.is_some()),
             u64::from(self.site_enrollment.is_some()),
+            self.admitted_disclosures.len() as u64,
+            self.binding_disclosures.len() as u64,
             u64::from(self.login_policy_epoch.is_some()),
             self.platform_cas.len() as u64,
             self.ip_allowlist.len() as u64,

@@ -215,6 +215,34 @@ pub async fn credential_deletion<H: CredentialHarness>(h: &H) {
     );
 }
 
+/// The store answers whether it holds any OPAQUE password, store-wide and in
+/// any status: none at first, none while only other factors are stored,
+/// then yes, and still yes once that password is revoked, since a revoked
+/// record was registered under a setup too. Store-wide: run it against a
+/// store of its own.
+pub async fn opaque_credentials_are_seen_store_wide<H: CredentialHarness>(h: &H) {
+    let store = h.store();
+    assert!(!store.holds_opaque_credentials().await.unwrap());
+    let owner = h.owner().await;
+    let passkey = Credential::new(owner.clone(), CredentialType::WebAuthn, vec![1], None);
+    store.create_credential(&passkey, ctx()).await.unwrap();
+    assert!(
+        !store.holds_opaque_credentials().await.unwrap(),
+        "a passkey is no password"
+    );
+    let password = Credential::new(owner, CredentialType::Opaque, vec![2; 32], None);
+    store.create_credential(&password, ctx()).await.unwrap();
+    assert!(store.holds_opaque_credentials().await.unwrap());
+    assert_eq!(
+        store.revoke_credential(password.id, ctx()).await.unwrap(),
+        CredentialRevocation::Revoked
+    );
+    assert!(
+        store.holds_opaque_credentials().await.unwrap(),
+        "a revoked password still depends on its setup"
+    );
+}
+
 /// An account has one password: a second active OPAQUE credential is
 /// refused with Conflict; after the first is revoked a new one may be stored.
 pub async fn single_active_password<H: CredentialHarness>(h: &H) {

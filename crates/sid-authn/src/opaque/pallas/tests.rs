@@ -70,8 +70,11 @@ fn test_full_registration_login_flow() {
         .unwrap();
     let upload_bytes = client_reg_finish.message.serialize().to_vec();
 
-    let stored = p.registration_finish(&upload_bytes).unwrap();
-    assert_eq!(stored.curve, CurveId::Pallas);
+    let stored = StoredCredential {
+        curve: CurveId::Pallas,
+        setup: sid_plugin::crypto::OpaqueSetupId::of(CurveId::Pallas, &setup),
+        data: p.registration_finish(&upload_bytes).unwrap(),
+    };
     assert!(!stored.data.is_empty());
 
     // --- Login ---
@@ -115,6 +118,7 @@ fn test_curve_mismatch_rejected() {
     let setup = p.create_setup(None).unwrap();
     let wrong_curve = StoredCredential {
         curve: CurveId::Ristretto255,
+        setup: sid_plugin::crypto::OpaqueSetupId::of(CurveId::Ristretto255, &setup),
         data: vec![0; 64],
     };
     let result = p.login_start(&setup, &wrong_curve, b"request", b"id", &[]);

@@ -119,11 +119,23 @@ fn ctx() -> sid_core::models::MutationContext {
     AuditEntry::system("test", "sealed_secret").into()
 }
 
-/// A store holding one OPAQUE record of a new Profile, sealed by `km` under
-/// that Profile's context, recorded with `curve`.
-async fn stored_record(
-    km: &SoftwareKeyManager,
+/// The setup the tests' records were registered under.
+const SETUP: sid_plugin::crypto::OpaqueSetupId = sid_plugin::crypto::OpaqueSetupId([9; 32]);
+
+/// A Ristretto255 record of `data` registered under [`SETUP`].
+fn record(data: &[u8]) -> StoredCredential {
+    StoredCredential {
+        curve: CurveId::Ristretto255,
+        setup: SETUP,
+        data: data.to_vec(),
+    }
+}
+
+/// A store holding one Profile's credential over `sealed(profile)`,
+/// recorded with `curve`.
+async fn stored_credential(
     curve: Option<u8>,
+    sealed: impl AsyncFnOnce(ProfileId) -> Vec<u8>,
 ) -> (sid_storage::sqlite::SqliteBackend, Credential) {
     use sid_plugin::{CredentialStore, StorageBackend};
     let store = sid_storage::sqlite::SqliteBackend::new_in_memory()
@@ -131,25 +143,59 @@ async fn stored_record(
         .unwrap();
     let profile = sid_core::models::Profile::new(Some("alice"));
     store.create_profile(&profile, ctx()).await.unwrap();
-    let sealed = seal(km, &opaque_context(profile.id), b"password file")
-        .await
-        .unwrap();
-    let mut credential = Credential::new(profile.id, CredentialType::Opaque, sealed, None);
+    let mut credential = Credential::new(
+        profile.id,
+        CredentialType::Opaque,
+        sealed(profile.id).await,
+        None,
+    );
     credential.opaque_curve = curve;
     store.create_credential(&credential, ctx()).await.unwrap();
     (store, credential)
 }
 
-/// A record opens to its password file, with the curve it records.
+/// A store holding one OPAQUE record of a new Profile, sealed by `km` as a
+/// credential stores it, recorded with `curve`.
+async fn stored_record(
+    km: &SoftwareKeyManager,
+    curve: Option<u8>,
+) -> (sid_storage::sqlite::SqliteBackend, Credential) {
+    stored_credential(curve, async |owner| {
+        seal_password(km, owner, &record(b"password file"))
+            .await
+            .unwrap()
+    })
+    .await
+}
+
+/// A record opens to its password file, with the curve and the setup it
+/// records.
 #[tokio::test]
-async fn password_record_opens_with_its_curve() {
+async fn password_record_opens_with_its_curve_and_setup() {
     let km = manager(7, &[1]);
     let (store, credential) = stored_record(&km, Some(1)).await;
     let (opened, stored) = stored_password(&km, &store, &credential).await.unwrap();
-    assert_eq!(opened.curve, sid_plugin::crypto::CurveId::Ristretto255);
+    assert_eq!(opened.curve, CurveId::Ristretto255);
+    assert_eq!(opened.setup, SETUP);
     assert_eq!(opened.data, b"password file");
     // Nothing rewritten: the form it was read in.
     assert!(stored == credential.data);
+}
+
+/// A sealed value too short to name the setup it was registered under is
+/// refused: it never signs in under whichever setup the router holds.
+#[tokio::test]
+async fn password_record_without_its_setup_is_refused() {
+    let km = manager(7, &[1]);
+    let (store, credential) = stored_credential(Some(1), async |owner| {
+        seal(&km, &opaque_context(owner), &[9; 31]).await.unwrap()
+    })
+    .await;
+    let err = stored_password(&km, &store, &credential).await.unwrap_err();
+    assert!(
+        matches!(err, StoredPasswordError::NoSetup(id) if id == credential.id.0),
+        "{err:?}"
+    );
 }
 
 /// A record without its curve, or with one this build does not know, is
@@ -247,10 +293,10 @@ async fn password_record_changed_meanwhile_returns_the_form_read() {
     use sid_plugin::CredentialStore;
     let (store, credential) = stored_record(&manager(7, &[1]), Some(1)).await;
     let current = manager(7, &[1, 2]);
-    let other = seal(
+    let other = seal_password(
         &current,
-        &opaque_context(credential.profile_id),
-        b"another password file",
+        credential.profile_id,
+        &record(b"another password file"),
     )
     .await
     .unwrap();

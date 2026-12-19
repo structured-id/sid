@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use secrecy::ExposeSecret;
 use sid_authn::caller::CallerError;
-use sid_authn::client_auth::ClientAuthentication;
+use sid_authn::client_auth::{ClientAuthentication, ClientRefusal};
 use sid_authn::dpop::DPopValidator;
 use sid_authn::issuer::{IssuerRegistry, IssuerSigner};
 use sid_authn::jwt::JwtService;
@@ -119,6 +119,34 @@ fn internal(operation: &'static str, cause: impl std::fmt::Display) -> OAuthErro
     OAuthError::Internal
 }
 
+/// This installation admits a federation site's client only while the
+/// admission it was registered on still stands, verified again at each use
+/// before the client's credential is spent.
+impl sid_authn::client_auth::ClientAdmission<OAuthError> for OAuth {
+    fn admit<'a>(
+        &'a self,
+        client: &'a OAuth2Client,
+    ) -> impl std::future::Future<Output = Result<(), OAuthError>> + Send + 'a {
+        self.check_site_evidence(client)
+    }
+}
+
+/// A client the request does not authenticate, in this endpoint's
+/// vocabulary: a malformed request `invalid_request`, a credential that
+/// authenticates nobody `invalid_client` (RFC 6749 §5.2), an unreachable
+/// replay record unavailable rather than success.
+fn client_refusal(refusal: ClientRefusal) -> OAuthError {
+    match refusal {
+        ClientRefusal::Malformed => {
+            OAuthError::token(TokenError::InvalidRequest, ClientRefusal::MALFORMED)
+        }
+        ClientRefusal::Refused => OAuthError::ClientRefused,
+        ClientRefusal::ReplayRecordUnavailable(e) => {
+            OAuthError::unavailable("client assertion replay record", e)
+        }
+    }
+}
+
 /// One sign-in of one of this installation's own Profiles at another
 /// organization's installation, as its authorization request states it.
 #[derive(Debug, Clone, Copy)]
@@ -129,10 +157,108 @@ pub struct PresentedSignIn<'a> {
     pub recipient: OrgId,
     /// The Profile's Binding to that organization: the token's subject.
     pub binding: sid_core::models::BindingId,
+    /// The openings of the values presented, as the holder's client built
+    /// and checked them, in ascending order of name: exactly the values of
+    /// `disclosure`'s `presented`. The owner compares each with its own
+    /// opening of the approved disclosure before it presents anything, and
+    /// presents only these.
+    pub openings: &'a [sid_core::models::binding_disclosure::FieldOpening],
     /// The request's `nonce`, never empty.
     pub challenge: &'a str,
     /// The request's exact `redirect_uri`.
     pub verifier_context: &'a str,
+    /// What the holder decided for the recipient site's signed request; none
+    /// for an entry by identity alone (no site request, or an empty one).
+    /// The evidence owner presents it from the disclosure the holder last
+    /// approved for this recipient, which it reads itself.
+    pub disclosure: Option<&'a SiteDisclosure>,
+}
+
+/// The version of an own Profile's fields the owner of its evidence holds
+/// now, for a review of what a foreign recipient is asked to receive. The
+/// owner keeps it in step with the Profile's values here, which the review
+/// shows and the decision's commit checks again; the seal proves exactly
+/// those values in this version.
+#[derive(Debug, Clone)]
+pub struct ReviewedSource {
+    /// The owner's reference to that version, opaque here.
+    pub source: Vec<u8>,
+    /// Every claim the recipient's approved disclosure decides, with its
+    /// conditions (a subscribed one preferring to stay subscribed), as the
+    /// owner opened it: a review replaces that disclosure as a whole, so it
+    /// shows them beside what the requesting client asks.
+    pub kept: Vec<sid_core::models::consent::ClaimRequest>,
+    /// The root of that version's field tree.
+    pub root: [u8; 32],
+    /// The opening at `root` of each value the version holds for the
+    /// claims reviewed, which the holder's client checks before it approves
+    /// presenting it.
+    pub openings: Vec<sid_core::models::binding_disclosure::FieldOpening>,
+}
+
+/// The recipient's approved disclosure a sign-in presents as it stands,
+/// opened by the owner of its evidence for the holder's client: nothing of
+/// the Profile now is read.
+#[derive(Debug, Clone)]
+pub struct HeldPresentation {
+    /// The approved revision.
+    pub revision: u64,
+    /// The root of the version that revision was approved over.
+    pub root: [u8; 32],
+    /// The opening of each value asked for that the revision shares.
+    pub shared: Vec<sid_core::models::binding_disclosure::FieldOpening>,
+}
+
+/// An approval to seal: the holder's whole reviewed disclosure to one
+/// foreign recipient, approved over one reviewed version.
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovalToSeal<'a> {
+    pub profile: ProfileId,
+    /// The organization that receives it.
+    pub recipient: OrgId,
+    /// The version the review showed ([`ReviewedSource::source`]).
+    pub source: &'a [u8],
+    /// Every reviewed claim with a value, approved with its value and mode
+    /// or refused.
+    pub approved: &'a [sid_core::models::ClaimGrant],
+    /// The reviewed claims the version holds no value for: absent in the
+    /// approved revision, neither shared nor refused, until a later review.
+    pub absent: &'a [String],
+}
+
+/// Why an approval was not sealed.
+#[derive(Debug, thiserror::Error)]
+pub enum SealRefused {
+    /// The reviewed version is no longer the one the owner holds, or the
+    /// approval does not match it: the review is stale.
+    #[error("the reviewed version is no longer current: {0}")]
+    Stale(String),
+    /// The owner cannot seal now; the decision may be submitted again.
+    #[error("the approval cannot be sealed now: {0}")]
+    Unavailable(String),
+}
+
+/// The holder's decision for a recipient site's signed request, from the
+/// consent the holder gave that site here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteDisclosure {
+    /// What the proof discloses: each claim the site asked for that the
+    /// holder approved as the request admits it, with the approved value.
+    pub presented: Vec<sid_core::models::ClaimGrant>,
+    /// The whole disclosure the holder approved for that site, `presented`
+    /// included: a change of it is a confirmed replacement of the snapshot
+    /// the site holds, and an empty one a confirmed replacement with
+    /// nothing shared.
+    pub approved: Vec<sid_core::models::ClaimGrant>,
+    /// The optional claims of the site's request the holder explicitly
+    /// declined, in the request's order: neither a missing value nor an
+    /// undecided claim.
+    pub declined: Vec<String>,
+    /// Every claim the site's signed request names, values and
+    /// verifications alike, in its order: a presentation transfers the whole
+    /// approved disclosure only where this request names every claim that
+    /// disclosure decides and it answers each as decided.
+    pub requested: Vec<String>,
 }
 
 /// Why no proof was made for a sign-in.
@@ -158,6 +284,35 @@ pub enum PresentationRefused {
 #[async_trait::async_trait]
 pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
+
+    /// The current version of `profile`'s fields a review of a disclosure to
+    /// `recipient` is read over, from the owner of its evidence, with the
+    /// claims `held`, the recipient's approved disclosure as committed (none
+    /// before any), decides.
+    async fn review(
+        &self,
+        profile: ProfileId,
+        recipient: OrgId,
+        held: Option<&sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
+    ) -> Result<ReviewedSource, PresentationRefused>;
+
+    /// Seal `approval` for its recipient: the material of exactly the
+    /// reviewed version the approved claims need, opaque to this
+    /// installation, which keeps it with the decision.
+    async fn seal(&self, approval: ApprovalToSeal<'_>) -> Result<Vec<u8>, SealRefused>;
+
+    /// The openings of those of `names` that `held`, the recipient's
+    /// approved disclosure of `profile` as committed, shares, for the
+    /// holder's client to check and present. A name it does not share (a
+    /// later whole replacement through another application refused or
+    /// omitted it) is left out: the latest decision stands.
+    async fn held_presentation(
+        &self,
+        profile: ProfileId,
+        recipient: OrgId,
+        held: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        names: &[String],
+    ) -> Result<HeldPresentation, PresentationRefused>;
 }
 
 /// Whether the federation site `client` was registered from still stands
@@ -302,6 +457,10 @@ impl OAuth {
         profile_id: ProfileId,
         nonce: Option<&str>,
         redirect_uri: &str,
+        (disclosure, openings): (
+            Option<&SiteDisclosure>,
+            &[sid_core::models::binding_disclosure::FieldOpening],
+        ),
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
         if issuer.recipient_org == self.installation_org {
@@ -335,8 +494,10 @@ impl OAuth {
                 profile: profile_id,
                 recipient: issuer.recipient_org,
                 binding,
+                openings,
                 challenge,
                 verifier_context: redirect_uri,
+                disclosure,
             })
             .await
         {
@@ -349,6 +510,29 @@ impl OAuth {
                 Err(OAuthError::unavailable("presentation", cause).into())
             }
         }
+    }
+
+    /// The owner of `issuer`'s own Profiles' evidence when `issuer` serves a
+    /// foreign recipient: a disclosure to it is reviewed and sealed there.
+    pub(crate) fn evidence_owner(&self, issuer: &OidcIssuer) -> Option<&dyn OwnPresentations> {
+        if issuer.recipient_org == self.installation_org {
+            return None;
+        }
+        self.presentations.as_deref()
+    }
+
+    /// The disclosure `profile` last approved for the organization of
+    /// `client`, as committed; none before any.
+    pub(crate) async fn approved_disclosure(
+        &self,
+        profile: ProfileId,
+        client: &OAuth2Client,
+    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>, SidError>
+    {
+        let recipient = sid_authn::subject::binding_scope(client)?;
+        self.storage
+            .approved_binding_disclosure(profile, &recipient)
+            .await
     }
 
     /// Refuse `profile_id` at the foreign recipient `issuer` serves when it
@@ -564,21 +748,23 @@ impl OAuth {
     }
 
     /// The client a request to the endpoint of issuer `issuer_handle`
-    /// authenticates as (RFC 6749 §2.3), with that issuer.
+    /// authenticates as (RFC 6749 §2.3), with that issuer, as every issuer
+    /// establishes it; a federation site's client also while its admission
+    /// still stands, which only this installation verifies.
     pub async fn authenticated_client(
         &self,
         issuer_handle: &str,
         auth: &ClientAuthentication,
     ) -> Result<(OAuth2Client, OidcIssuer), OAuthError> {
-        let client = self
-            .storage
-            .get_oauth2_client(auth.client_id())
-            .await?
-            .ok_or(OAuthError::ClientRefused)?;
-        let issuer = self.client_issuer(issuer_handle, &client).await?;
-        self.check_client_authentication(&client, &issuer, auth)
-            .await?;
-        Ok((client, issuer))
+        sid_authn::client_auth::authenticated_client(
+            self.storage.as_ref(),
+            &self.issuers,
+            (issuer_handle, auth),
+            (&self.oauth2, &self.assertion_jti_log),
+            self,
+        )
+        .await?
+        .map_err(client_refusal)
     }
 
     /// The issuer `issuer_handle` names, when it serves the active `client`
@@ -622,12 +808,7 @@ impl OAuth {
             &self.assertion_jti_log,
         )
         .await
-        .map_err(|refusal| match refusal {
-            sid_authn::client_auth::ClientRefusal::Refused => OAuthError::ClientRefused,
-            sid_authn::client_auth::ClientRefusal::ReplayRecordUnavailable(e) => {
-                OAuthError::unavailable("client assertion replay record", e)
-            }
-        })
+        .map_err(client_refusal)
     }
 
     /// The machine user a token request authenticates as, the `kid` of the

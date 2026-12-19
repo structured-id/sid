@@ -25,7 +25,8 @@ pub mod testing;
 
 #[cfg(feature = "storage-pg")]
 pub use postgres::{
-    PgAuditStore, PgHistoryKeyStore, PgOperationStore, PgWorkStore, PostgresBackend,
+    JobLeaseTable, PgAuditStore, PgHistoryKeyStore, PgOperationStore, PgWorkStore, PostgresBackend,
+    try_job_lease,
 };
 #[cfg(feature = "storage-pg")]
 pub use postgres_blob::PostgresBlobStore;

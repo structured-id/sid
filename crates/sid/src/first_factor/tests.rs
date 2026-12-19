@@ -3,7 +3,7 @@ use std::sync::Arc;
 use sid_authn::opaque::{OpaqueRouter, PallasOpaque};
 use sid_core::models::{AuditEntry, MutationContext, PrincipalType, Profile, ProfileType};
 use sid_plugin::CredentialStore as _;
-use sid_plugin::crypto::{CurveId, OpaqueOperations};
+use sid_plugin::crypto::OpaqueOperations;
 use sid_plugin::storage::StorageBackend;
 use sid_storage::sqlite::SqliteBackend;
 
@@ -23,10 +23,7 @@ fn keys() -> Arc<dyn sid_keys::KeyManager> {
 fn zkpp() -> Arc<ZkppOpaqueServer> {
     let primary = PallasOpaque::new();
     let setup = primary.create_setup(None).expect("setup");
-    let mut verifiers: std::collections::HashMap<CurveId, Box<dyn OpaqueOperations>> =
-        std::collections::HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    let router = OpaqueRouter::new(Box::new(primary), verifiers, setup);
+    let router = OpaqueRouter::new(Box::new(primary), setup);
     let config = sid_authn::opaque_zkpp::ZkppConfig {
         require_proof: false,
         policy_version: 1,

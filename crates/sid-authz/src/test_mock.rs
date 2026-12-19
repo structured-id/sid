@@ -401,9 +401,48 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         _: &sid_core::models::AuthorizationDecision,
         _: &[(String, Option<sid_core::models::DisclosedValue>)],
         _: Option<&sid_core::models::ConsentRecord>,
+        _: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         _: jiff::Timestamp,
         _: MutationContext,
     ) -> Result<sid_core::models::DecisionOutcome> {
+        unimplemented!()
+    }
+    async fn approved_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        unimplemented!()
+    }
+    async fn approved_absent_claims(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+    ) -> Result<Vec<sid_core::models::consent::ClaimRequest>> {
+        unimplemented!()
+    }
+    async fn commit_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        _: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        _: &[(String, Option<sid_core::models::DisclosedValue>)],
+        _: jiff::Timestamp,
+        _: MutationContext,
+    ) -> Result<sid_core::models::binding_disclosure::DisclosureCommit> {
+        unimplemented!()
+    }
+    async fn binding_disclosures_of(
+        &self,
+        _: ProfileId,
+    ) -> Result<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        unimplemented!()
+    }
+    async fn import_binding_disclosure(
+        &self,
+        _: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        _: MutationContext,
+    ) -> Result<bool> {
         unimplemented!()
     }
     async fn complete_authorization_operation(
@@ -735,6 +774,9 @@ impl sid_plugin::CredentialStore for MockStorage {
         _: ProfileId,
         _: Option<CredentialType>,
     ) -> Result<Vec<Credential>> {
+        unimplemented!()
+    }
+    async fn holds_opaque_credentials(&self) -> Result<bool> {
         unimplemented!()
     }
     async fn mark_credential_used(
@@ -2684,6 +2726,20 @@ impl sid_plugin::StorageBackend for MockStorage {
         &self,
         _: &sid_core::models::SiteEnrollment,
         _: Option<&sid_core::models::SiteEnrollment>,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn admitted_disclosure(
+        &self,
+        _: ProfileId,
+    ) -> Result<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        unimplemented!()
+    }
+    async fn set_admitted_disclosure(
+        &self,
+        _: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        _: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
         _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()

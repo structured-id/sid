@@ -21,10 +21,12 @@
 //! key of that exact passport, and that the statement names this recipient,
 //! this pending challenge and this verifier context.
 //!
+//! Which signatures it relies on is the recipient's verdict
+//! ([`crate::recipient::Verdict`]): the classical one checks the `ES256`
+//! proof; another composition supplies its own, through the same sequence.
+//!
 //! What it leaves to its caller: revocation and status, consuming the
 //! challenge once, and whether the recipient admits this identity at all.
-//! It gives a classical verdict only: a signature of another algorithm in
-//! the envelope is carried and not looked at.
 
 use std::time::SystemTime;
 
@@ -36,8 +38,10 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::binding_passport::{Passport, PassportProfile};
-use crate::passport_path::{AcceptedPassport, PathError, PathPolicy, accept_passport};
+use crate::disclosure::{DisclosedField, verify_disclosed};
+use crate::passport_path::{AcceptedPassport, PathError, accept_passport};
 use crate::purpose::PurposeProfile;
+use crate::recipient::Verdict;
 
 /// The `typ` of a version 1 protected header: the profile's discriminator.
 pub const PRESENTATION_TYP: &str = "sid-binding-presentation+jws";
@@ -69,10 +73,9 @@ pub enum PresentationError {
     /// The signed statement is not a version 1 authentication statement.
     #[error("the presentation statement is {0}")]
     Statement(&'static str),
-    /// The statement discloses content this verifier cannot check, so none
-    /// of it may become an accepted claim.
-    #[error("the presentation discloses content this verifier does not check")]
-    UnsupportedDisclosure,
+    /// A disclosed field is not proven part of the certified Profile.
+    #[error(transparent)]
+    Disclosure(#[from] crate::disclosure::DisclosureError),
     /// The passport the statement presents was not accepted.
     #[error(transparent)]
     Path(#[from] PathError),
@@ -85,6 +88,211 @@ pub enum PresentationError {
     /// The statement is for another request, recipient or connection.
     #[error("the presentation is for another {0}")]
     Context(&'static str),
+    /// A claim the pending request requires is not disclosed.
+    #[error("the required claim {0} is not disclosed")]
+    RequiredNotDisclosed(String),
+    /// The statement discloses, decides or declines what the pending
+    /// request did not ask for.
+    #[error("the presentation answers beyond the pending request")]
+    BeyondRequest,
+    /// A field's source evidence is malformed, signed by a key that may not
+    /// attest it, for another field or source, or not within its time.
+    #[error("the evidence for {0} is not accepted: {1}")]
+    Attestation(String, String),
+}
+
+/// One field's source evidence as presented: the source's signed statement,
+/// the signer's chain apart from the passport's and, for a confirmation
+/// alone, the statement's commitment's place at the certified root.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PresentedAttestation {
+    /// The field it attests: the map key and the statement's name.
+    pub name: String,
+    pub envelope: Envelope,
+    pub attestation: crate::field_attestation::FieldAttestation,
+    /// The signer certificate (DER): the entry's `x5c[0]`.
+    pub signer: Vec<u8>,
+    /// The certificates above the signer (DER), its issuer first.
+    pub chain: Vec<Vec<u8>>,
+    /// For a confirmation alone, the commitment's leaf index and siblings
+    /// at the certified root; none for a verified value, which takes the
+    /// disclosed field's one path.
+    pub inclusion: Option<(u64, Vec<[u8; 32]>)>,
+}
+
+impl std::fmt::Debug for PresentedAttestation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresentedAttestation")
+            .field("name", &self.name)
+            .field("attestation", &self.attestation)
+            .field("alone", &self.inclusion.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A field's source evidence verified for one presentation: what the
+/// recipient may use of it. No value travels in it; a verified value's
+/// value is its disclosed field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAttestation {
+    pub name: String,
+    pub source: crate::field_attestation::FieldSource,
+    pub method: String,
+    pub assurance_level: String,
+    pub verified_at: i64,
+    pub valid_until: Option<i64>,
+    /// Whether it confirms the field without its value.
+    pub alone: bool,
+}
+
+/// Verify each of `statement`'s attestations at `at`, with `signers` the
+/// signer accepted for each, in the same order: the source is the passport's
+/// own (the platform for a Personal one, its source organization for a
+/// Corporate one), the field is one its schema defines, the method,
+/// assurance and time hold, the signer's ES256 signature verifies, and the
+/// signed commitment is the certified field's: at the passport's root on the
+/// entry's own path for a confirmation alone, or the disclosed field's
+/// commitment, on that field's one path, for a verified value.
+pub fn verify_attestations(
+    statement: &Statement,
+    passport: &Passport,
+    signers: &[&[u8]],
+    at: SystemTime,
+) -> Result<Vec<VerifiedAttestation>, PresentationError> {
+    use crate::field_attestation::FieldSource;
+    if signers.len() != statement.attestations.len() {
+        return Err(PresentationError::Statement("evidence without its signer"));
+    }
+    let own_source = match passport.source_org {
+        None => FieldSource::Platform,
+        Some(organization) => FieldSource::Organization(organization),
+    };
+    statement
+        .attestations
+        .iter()
+        .zip(signers)
+        .map(|(presented, signer)| {
+            let refused =
+                |why: &str| PresentationError::Attestation(presented.name.clone(), why.into());
+            let attestation = &presented.attestation;
+            if attestation.source != own_source {
+                return Err(refused("from another source than the passport's"));
+            }
+            if !sid_crypto::profile_tree::is_field(&attestation.schema_version, &attestation.name) {
+                return Err(refused("for a field its schema does not define"));
+            }
+            attestation
+                .holds_at(at)
+                .map_err(|e| refused(&e.to_string()))?;
+            let proof = presented
+                .envelope
+                .required("ES256")
+                .map_err(|e| refused(&e.to_string()))?;
+            verify_es256(
+                signer,
+                &presented.envelope.signing_input(proof),
+                &proof.signature,
+            )
+            .map_err(|_| refused("its signature does not verify"))?;
+            match &presented.inclusion {
+                Some((index, siblings)) => {
+                    if !sid_crypto::profile_tree::included(
+                        &passport.merkle_root,
+                        &attestation.commitment,
+                        *index,
+                        siblings,
+                    ) {
+                        return Err(refused("its commitment is not at the certified root"));
+                    }
+                }
+                None => {
+                    let disclosed = &statement.disclosed_fields[&presented.name];
+                    let same = disclosed["schema_version"].as_str()
+                        == Some(attestation.schema_version.as_str())
+                        && crate::disclosure::hash(&disclosed["hash"])
+                            == Some(attestation.commitment);
+                    if !same {
+                        return Err(refused("for another value than the one disclosed"));
+                    }
+                }
+            }
+            Ok(VerifiedAttestation {
+                name: presented.name.clone(),
+                source: attestation.source,
+                method: attestation.method.clone(),
+                assurance_level: attestation.assurance_level.clone(),
+                verified_at: attestation.verified_at,
+                valid_until: attestation.valid_until,
+                alone: presented.inclusion.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// The entry `name` of `credential.attestations`: exactly a statement and
+/// its signer chain, with the commitment's path for a confirmation alone
+/// (`alone`) and without it beside a disclosed value. Nothing is verified.
+fn read_attestation(
+    name: &str,
+    entry: &Value,
+    alone: bool,
+) -> Result<PresentedAttestation, PresentationError> {
+    let refused = |why: &str| PresentationError::Attestation(name.to_owned(), why.to_owned());
+    let members: &[&str] = if alone {
+        &["statement", "x5c", "leaf_index", "merkle_proof"]
+    } else {
+        &["statement", "x5c"]
+    };
+    let entry = exactly(entry, members).ok_or_else(|| refused("not exactly its members"))?;
+    let jws = serde_json::to_vec(&entry["statement"]).map_err(|_| refused("not JSON"))?;
+    let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
+        .map_err(|e| refused(&e.to_string()))?;
+    let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
+        .map_err(|e| refused(&e.to_string()))?;
+    if attestation.name != name {
+        return Err(refused("signed for another field"));
+    }
+    // Certificates in `x5c` are base64, not base64url (RFC 7515 §4.1.6).
+    let mut certificates = entry["x5c"]
+        .as_array()
+        .ok_or_else(|| refused("without a signer chain"))?
+        .iter()
+        .map(|certificate| {
+            certificate
+                .as_str()
+                .and_then(|text| STANDARD.decode(text).ok())
+                .ok_or_else(|| refused("a certificate that is not base64"))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    let signer = certificates
+        .next()
+        .ok_or_else(|| refused("without a signer"))?;
+    let inclusion = if alone {
+        let index = entry["leaf_index"]
+            .as_u64()
+            .filter(|index| i64::try_from(*index).is_ok_and(|i| i <= MAX_EXACT_INTEGER))
+            .ok_or_else(|| refused("without a leaf index"))?;
+        let siblings = entry["merkle_proof"]
+            .as_array()
+            .filter(|siblings| siblings.len() <= sid_crypto::profile_tree::MAX_DEPTH)
+            .ok_or_else(|| refused("without its path"))?
+            .iter()
+            .map(crate::disclosure::hash)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refused("a path that is not 32-byte hashes"))?;
+        Some((index, siblings))
+    } else {
+        None
+    };
+    Ok(PresentedAttestation {
+        name: name.to_owned(),
+        envelope,
+        attestation,
+        signer,
+        chain: certificates.collect(),
+        inclusion,
+    })
 }
 
 /// A JSON value read with duplicate property names refused: with a
@@ -170,13 +378,24 @@ pub struct Proof {
 
 /// The envelope of a presentation: one payload and its signatures, kept as
 /// they were received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Envelope {
     /// The payload as received: `BASE64URL(P)`.
     pub encoded_payload: String,
     /// The payload's bytes `P`.
     pub payload: Vec<u8>,
     pub proofs: Vec<Proof>,
+}
+
+// The payload carries the disclosed values and the salts that open their
+// commitments: a debug print gives its length only.
+impl std::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Envelope")
+            .field("payload_len", &self.payload.len())
+            .field("proofs", &self.proofs)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The bytes a signature covers (RFC 7515 §5.1).
@@ -286,7 +505,7 @@ impl Envelope {
 /// What a version 1 authentication statement says, as parsed from the
 /// payload. Parsed is not verified: nothing here is trusted until the
 /// passport's path and the holder's signature were checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
     /// When the holder signed, in Unix seconds. Signed, and not a freshness
     /// rule: the pending challenge is what makes a presentation current.
@@ -301,6 +520,52 @@ pub struct Statement {
     pub certificate: Vec<u8>,
     /// The certificates presented above it (DER), its issuer first.
     pub chain: Vec<Vec<u8>>,
+    /// The fields disclosed, as signed and not yet proven: each is checked
+    /// against the certified root when the statement is admitted.
+    pub disclosed_fields: Map<String, Value>,
+    /// The disclosure decision the fields come from; none for an entry by
+    /// identity alone, which discloses nothing and changes no snapshot.
+    pub disclosure: Option<DisclosureDecision>,
+    /// The claims the holder explicitly declined for this request, as
+    /// signed: each once, none also disclosed, none without a decision.
+    /// Their place in the pending request is checked against it.
+    pub declined: Vec<String>,
+    /// The source evidence for fields, as signed and not yet verified: each
+    /// is checked with its signer and against the certified root when the
+    /// statement is admitted.
+    pub attestations: Vec<PresentedAttestation>,
+}
+
+/// The holder's disclosure decision a presentation's fields come from, as
+/// its protected signer states it for the recipient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisclosureDecision {
+    /// The revision of the Binding's approved snapshot the fields belong
+    /// to: from 1, rising with every whole replacement of that Binding.
+    pub revision: u64,
+    /// The presentation transfers that whole approved snapshot (the empty
+    /// one included), not only a subset of it: what the recipient holds of
+    /// an earlier revision is replaced, and a field absent here is gone.
+    pub complete: bool,
+}
+
+// The disclosed fields hold their values and the salts that open their
+// commitments: a debug print names the fields only.
+impl std::fmt::Debug for Statement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Statement")
+            .field("created", &self.created)
+            .field("challenge", &self.challenge)
+            .field("domain", &self.domain)
+            .field("recipient_org", &self.recipient_org)
+            .field("binding", &self.binding)
+            .field("merkle_root", &self.merkle_root)
+            .field(
+                "disclosed",
+                &self.disclosed_fields.keys().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// The UUID `text` spells in its canonical form (RFC 9562 §4).
@@ -313,7 +578,8 @@ impl Statement {
     /// Parse the payload `P`: exactly the members of a version 1
     /// authentication statement, each in its exact form. A member this
     /// verifier does not know is refused, since it could not check what it
-    /// means; so is disclosed content, which it does not check.
+    /// means; so are attestations, whose source evidence it does not check.
+    /// Disclosed fields are kept to be proven at admission.
     pub fn read(payload: &[u8]) -> Result<Self, PresentationError> {
         let malformed = PresentationError::Statement;
         let Strict(document) = serde_json::from_slice(payload)
@@ -364,6 +630,8 @@ impl Statement {
             &statement["credential"],
             &[
                 "subject",
+                "disclosure",
+                "declined",
                 "disclosed_fields",
                 "attestations",
                 "merkle_root",
@@ -371,16 +639,75 @@ impl Statement {
             ],
         )
         .ok_or(malformed("without exactly the credential members"))?;
+        let disclosure = match &credential["disclosure"] {
+            Value::Null => None,
+            decision => {
+                let decision = exactly(decision, &["revision", "complete"])
+                    .ok_or(malformed("with a disclosure decision of other members"))?;
+                Some(DisclosureDecision {
+                    revision: decision["revision"]
+                        .as_u64()
+                        .filter(|revision| {
+                            (1..=MAX_EXACT_INTEGER.unsigned_abs()).contains(revision)
+                        })
+                        .ok_or(malformed("with a disclosure revision out of range"))?,
+                    complete: decision["complete"]
+                        .as_bool()
+                        .ok_or(malformed("with a disclosure completeness not a boolean"))?,
+                })
+            }
+        };
         if text(credential, "subject")? != holder {
             return Err(malformed("for a subject other than its holder"));
         }
-        for disclosed in ["disclosed_fields", "attestations"] {
-            let content = credential[disclosed]
-                .as_object()
-                .ok_or(malformed("without its disclosure maps"))?;
-            if !content.is_empty() {
-                return Err(PresentationError::UnsupportedDisclosure);
+        let disclosed_fields = credential["disclosed_fields"]
+            .as_object()
+            .ok_or(malformed("without its disclosure maps"))?
+            .clone();
+        // An entry by identity alone discloses nothing.
+        if disclosure.is_none() && !disclosed_fields.is_empty() {
+            return Err(malformed("disclosing fields without a disclosure decision"));
+        }
+        // An explicit refusal belongs to a decision and names a claim once,
+        // never one the same statement discloses.
+        let declined = credential["declined"]
+            .as_array()
+            .ok_or(malformed("without its declined claims"))?
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .ok_or(malformed("declining a claim that is not named"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if disclosure.is_none() && !declined.is_empty() {
+            return Err(malformed("declining claims without a disclosure decision"));
+        }
+        for (at, name) in declined.iter().enumerate() {
+            if declined[..at].contains(name) {
+                return Err(malformed("declining a claim twice"));
             }
+            if disclosed_fields.contains_key(name) {
+                return Err(malformed("declining a claim it discloses"));
+            }
+        }
+        // Evidence for a field disclosed here is the value's verification,
+        // proven on that field's one path; any other is a confirmation
+        // alone, with its own path and no value.
+        let attestations = credential["attestations"]
+            .as_object()
+            .ok_or(malformed("without its disclosure maps"))?
+            .iter()
+            .map(|(name, entry)| {
+                if declined.contains(name) {
+                    return Err(malformed("declining a claim it attests"));
+                }
+                read_attestation(name, entry, !disclosed_fields.contains_key(name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if disclosure.is_none() && !attestations.is_empty() {
+            return Err(malformed("attesting fields without a disclosure decision"));
         }
         let merkle_root = text(credential, "merkle_root")?
             .strip_prefix("0x")
@@ -417,20 +744,28 @@ impl Statement {
             merkle_root,
             certificate,
             chain: certificates.collect(),
+            disclosed_fields,
+            disclosure,
+            declined,
+            attestations,
         })
     }
 
     /// The statement is the accepted `passport`'s own, for the request the
     /// recipient is holding: the same Binding, recipient and root as the
-    /// certificate, and the pending challenge and verifier context exactly.
-    /// The challenge is compared in constant time; the caller consumes it.
-    /// `passport` is the one read from this statement's certificate on an
-    /// accepted path, validated now or kept from an earlier acceptance.
+    /// certificate, and the pending challenge and verifier context exactly;
+    /// then every disclosed field is proven at that certified root, and the
+    /// proven fields are returned. The challenge is compared in constant
+    /// time; the caller consumes it. `passport` is the one read from this
+    /// statement's certificate on an accepted path, validated now or kept
+    /// from an earlier acceptance: a kept path saves certificate work, never
+    /// the proof of this request's fields.
     pub fn admit(
         &self,
         passport: &Passport,
         expected: &Expected<'_>,
-    ) -> Result<(), PresentationError> {
+        (signers, at): (&[&[u8]], SystemTime),
+    ) -> Result<Admitted, PresentationError> {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
         }
@@ -452,12 +787,31 @@ impl Statement {
         if self.domain != expected.domain {
             return Err(PresentationError::Context("verifier"));
         }
-        Ok(())
+        let disclosed = verify_disclosed(&self.disclosed_fields, &passport.merkle_root)?;
+        let attested = verify_attestations(self, passport, signers, at)?;
+        answers_request(
+            expected.claims,
+            (&disclosed, &attested),
+            self.disclosure.as_ref(),
+            &self.declined,
+        )?;
+        Ok(Admitted {
+            disclosed,
+            attested,
+        })
     }
 }
 
+/// What an admitted statement establishes for its request: the disclosed
+/// fields proven at the certified root and the fields' verified evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    pub disclosed: Vec<DisclosedField>,
+    pub attested: Vec<VerifiedAttestation>,
+}
+
 /// The request a recipient is holding, which a presentation must answer.
-/// All three come from the recipient's own pending entry, never from the
+/// All of it comes from the recipient's own pending entry, never from the
 /// presentation.
 #[derive(Debug, Clone, Copy)]
 pub struct Expected<'a> {
@@ -467,6 +821,89 @@ pub struct Expected<'a> {
     pub challenge: &'a str,
     /// The verifier context recorded with that entry.
     pub domain: &'a str,
+    /// The claims the pending entry asked for, in whatever order it kept
+    /// them; none for an entry by identity alone.
+    pub claims: &'a [sid_core::models::consent::ClaimRequest],
+}
+
+/// Whether what a presentation `disclosed` (proven), decided and
+/// `declined` answers exactly the pending request's `claims`, the one
+/// check every recipient applies to the result it reads. An entry that
+/// asked for nothing takes identity alone: no decision, field or refusal,
+/// so no signed replacement reaches a recipient that asked for none. Every
+/// required value claim is disclosed by its exact name; no proven field
+/// answers a verification, or a value asked for only with its verification.
+/// Every disclosed field is a value asked for by its exact name, without a
+/// verification requirement. Every refusal names a claim asked for that the holder
+/// may decline (any but a required one), in the signed request's order,
+/// the order of the names; the statement already refused a repeated
+/// refusal, one beside a value of the same name and one without a
+/// decision.
+pub fn answers_request(
+    claims: &[sid_core::models::consent::ClaimRequest],
+    (disclosed, attested): (&[DisclosedField], &[VerifiedAttestation]),
+    disclosure: Option<&DisclosureDecision>,
+    declined: &[String],
+) -> Result<(), PresentationError> {
+    use sid_core::models::consent::{ClaimLevel, ClaimRequest, ClaimType};
+    if claims.is_empty() {
+        return if disclosure.is_none()
+            && disclosed.is_empty()
+            && attested.is_empty()
+            && declined.is_empty()
+        {
+            Ok(())
+        } else {
+            Err(PresentationError::BeyondRequest)
+        };
+    }
+    let has_value = |name: &str| disclosed.iter().any(|field| field.name == name);
+    let evidence = |name: &str| attested.iter().find(|a| a.name == name);
+    // How each claim is answered (pairwise-binding, the three forms): a
+    // value alone by its disclosed field; a confirmation by its source's
+    // evidence alone, with no value; a value with its verification by the
+    // disclosed field and the source's evidence for that same value. A
+    // disclosed field is a self-declared value: it answers no claim that
+    // asks for its verification on its own.
+    let answered = |claim: &ClaimRequest| match claim.claim_type {
+        ClaimType::Attestation => evidence(&claim.claim_name).is_some_and(|a| a.alone),
+        ClaimType::Data if claim.requires_verification => {
+            has_value(&claim.claim_name) && evidence(&claim.claim_name).is_some_and(|a| !a.alone)
+        }
+        ClaimType::Data => has_value(&claim.claim_name),
+    };
+    if let Some(required) = claims
+        .iter()
+        .filter(|claim| claim.level == ClaimLevel::Required)
+        .find(|claim| !answered(claim))
+    {
+        return Err(PresentationError::RequiredNotDisclosed(
+            required.claim_name.clone(),
+        ));
+    }
+    let asked = |name: &str| claims.iter().find(|claim| claim.claim_name == name);
+    let values_asked = disclosed.iter().all(|field| {
+        asked(&field.name).is_some_and(|claim| {
+            claim.claim_type == ClaimType::Data
+                && (!claim.requires_verification || evidence(&field.name).is_some())
+        })
+    }) && attested.iter().all(|evidence| {
+        asked(&evidence.name).is_some_and(|claim| match claim.claim_type {
+            ClaimType::Attestation => evidence.alone,
+            ClaimType::Data => claim.requires_verification && !evidence.alone,
+        })
+    });
+    let refusals_asked = declined.windows(2).all(|pair| pair[0] < pair[1])
+        && declined.iter().all(|name| {
+            claims
+                .iter()
+                .any(|claim| claim.claim_name == *name && claim.level != ClaimLevel::Required)
+        });
+    if values_asked && refusals_asked {
+        Ok(())
+    } else {
+        Err(PresentationError::BeyondRequest)
+    }
 }
 
 /// A presentation verified for one pending request.
@@ -476,6 +913,16 @@ pub struct VerifiedPresentation {
     pub accepted: AcceptedPassport,
     /// When the holder signed, in Unix seconds.
     pub created: i64,
+    /// The fields the holder disclosed, each proven in the certified Profile.
+    pub disclosed: Vec<DisclosedField>,
+    /// The fields' source evidence, each verified.
+    pub attested: Vec<VerifiedAttestation>,
+    /// The disclosure decision those fields come from, as signed; none for
+    /// an entry by identity alone.
+    pub disclosure: Option<DisclosureDecision>,
+    /// The claims the holder explicitly declined for this request, as
+    /// signed ([`Statement::declined`]).
+    pub declined: Vec<String>,
 }
 
 /// The passport `certificate` certifies its keys to sign. A stated key usage
@@ -517,14 +964,51 @@ pub fn verify_es256(
         .map_err(|_| PresentationError::Signature)
 }
 
+/// A presentation as received, read before its passport is accepted: the
+/// envelope and the statement it carries. Every recipient completes it the
+/// same way once that passport is accepted, by [`Self::complete`].
+#[derive(Debug, Clone)]
+pub struct Presented {
+    pub envelope: Envelope,
+    pub statement: Statement,
+}
+
+impl Presented {
+    /// The envelope `jws` and its statement, in this profile's form.
+    pub fn read(jws: &[u8]) -> Result<Self, PresentationError> {
+        let envelope = Envelope::parse(jws)?;
+        let statement = Statement::read(&envelope.payload)?;
+        Ok(Self {
+            envelope,
+            statement,
+        })
+    }
+
+    /// Completes it for the pending request `expected` once its `passport`
+    /// is accepted: the holder's proof the `verdict` requires, with that
+    /// passport's key, then that the statement is the passport's own for
+    /// exactly that request, returning the disclosed fields proven at its
+    /// certified root.
+    pub fn complete(
+        &self,
+        verdict: &impl Verdict,
+        passport: &Passport,
+        expected: &Expected<'_>,
+        (signers, at): (&[&[u8]], SystemTime),
+    ) -> Result<Admitted, PresentationError> {
+        verdict.holder(&self.envelope, &self.statement.certificate)?;
+        self.statement.admit(passport, expected, (signers, at))
+    }
+}
+
 /// Verify the presentation `jws` for the pending request `expected` at
-/// `at`, to one of the `anchors` the recipient admits: the passport's path
-/// under `policy`, the holder's ES256 signature with that passport's key,
-/// then the statement's context. Only what the verified payload states is
-/// returned.
+/// `at`, to one of the `anchors` the recipient admits, under `verdict`: the
+/// passport's path by the verdict's path policy, then the presentation
+/// completed as [`Presented::complete`] does. Only what the verified payload
+/// states is returned. Status is the caller's.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_presentation(
-    policy: &impl PathPolicy,
+    verdict: &impl Verdict,
     profile: &PassportProfile,
     purposes: &PurposeProfile,
     jws: &[u8],
@@ -532,29 +1016,46 @@ pub fn verify_presentation(
     expected: &Expected<'_>,
     at: SystemTime,
 ) -> Result<VerifiedPresentation, PresentationError> {
-    let envelope = Envelope::parse(jws)?;
-    let proof = envelope.required(ES256)?;
-    let statement = Statement::read(&envelope.payload)?;
+    let presented = Presented::read(jws)?;
     let accepted = accept_passport(
-        policy,
+        &verdict.path(),
         profile,
         purposes,
         crate::passport_path::Trust::Platform,
-        &statement.certificate,
-        &statement.chain,
+        &presented.statement.certificate,
+        &presented.statement.chain,
         anchors,
         expected.recipient,
         at,
     )?;
-    verify_es256(
-        &statement.certificate,
-        &envelope.signing_input(proof),
-        &proof.signature,
-    )?;
-    statement.admit(&accepted.passport, expected)?;
+    // Each attestation's signer on its own path, apart from the passport's,
+    // for the source the statement names (checked against the passport's
+    // when the statement is admitted).
+    for attestation in &presented.statement.attestations {
+        crate::passport_path::accept_field_signer(
+            &verdict.path(),
+            purposes,
+            (&attestation.signer, &attestation.chain),
+            anchors,
+            attestation.attestation.source,
+            at,
+        )
+        .map_err(|e| PresentationError::Attestation(attestation.name.clone(), e.to_string()))?;
+    }
+    let signers: Vec<&[u8]> = presented
+        .statement
+        .attestations
+        .iter()
+        .map(|a| a.signer.as_slice())
+        .collect();
+    let admitted = presented.complete(verdict, &accepted.passport, expected, (&signers, at))?;
     Ok(VerifiedPresentation {
         accepted,
-        created: statement.created,
+        created: presented.statement.created,
+        disclosed: admitted.disclosed,
+        attested: admitted.attested,
+        disclosure: presented.statement.disclosure,
+        declined: presented.statement.declined,
     })
 }
 

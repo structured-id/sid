@@ -271,6 +271,12 @@ pub struct ClaimRequest {
 
     /// The site's reason, shown to the user; required for a demanded claim.
     pub justification: Option<String>,
+
+    /// For a data claim, whether the site accepts the value only together
+    /// with its source's verification of that very value
+    /// (`arch/identity/identity-model.md`, site claim requirements). Never
+    /// set for an attestation claim, which is a verification alone.
+    pub requires_verification: bool,
 }
 
 impl ClaimRequest {
@@ -281,6 +287,7 @@ impl ClaimRequest {
             subscription: ClaimSubscription::None,
             claim_type,
             justification: None,
+            requires_verification: false,
         }
     }
 
@@ -291,6 +298,7 @@ impl ClaimRequest {
             subscription: ClaimSubscription::None,
             claim_type,
             justification: None,
+            requires_verification: false,
         }
     }
 
@@ -305,7 +313,21 @@ impl ClaimRequest {
             subscription: ClaimSubscription::None,
             claim_type,
             justification: Some(justification.into()),
+            requires_verification: false,
         }
+    }
+
+    /// This data claim, its value accepted only with its source's
+    /// verification of that value.
+    pub fn verified(mut self) -> Self {
+        self.requires_verification = true;
+        self
+    }
+
+    /// Whether the request is one a site may state: a verification is
+    /// required only of a data claim's value.
+    pub fn is_coherent(&self) -> bool {
+        !(self.requires_verification && self.claim_type == ClaimType::Attestation)
     }
 
     /// Whether an approval may share this claim as `sharing`: a required
@@ -431,10 +453,78 @@ pub fn allowed_sharing(request: &ClaimRequest, has_value: bool) -> Vec<ClaimShar
     .collect()
 }
 
-/// The value each claim this issuer discloses has in `profile` with its
-/// primary `email` and `phone`: its names, its username and those contacts
-/// (OIDC Core 1.0 §5.1). A claim without a value is absent.
+/// The claims an admitted outside identity's kept disclosure can answer, by
+/// the field name its presentation proved. The formatted `name` is no
+/// proven field: it is never answered from a disclosure.
+const ADMITTED_CLAIMS: [&str; 6] = [
+    "given_name",
+    "family_name",
+    "middle_name",
+    "preferred_username",
+    "email",
+    "phone_number",
+];
+
+/// What a recipient knows of a Profile's claim values now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimValues {
+    /// Each claim with its value; a claim without one is absent.
+    pub values: Vec<(&'static str, DisclosedValue)>,
+    /// Whether an absent claim is known to have no value. False for an
+    /// admitted outside identity whose kept disclosure is only part of its
+    /// revision: a claim it does not show may still hold one.
+    pub whole: bool,
+}
+
+/// The value each claim this issuer discloses has in `profile` now.
+///
+/// A local Profile answers from its own names, username and primary `email`
+/// and `phone` (OIDC Core 1.0 §5.1). A Federated reference answers only from
+/// `admitted`, the disclosure its identity proved and this installation
+/// kept: never from local contacts or names, which the reference does not
+/// hold. Its fields are self-declared by the source Profile, so no claim
+/// states a verification.
 pub fn claim_values(
+    profile: &super::Profile,
+    email: Option<&super::ProfileEmail>,
+    phone: Option<&super::ProfilePhone>,
+    admitted: Option<&super::admitted_disclosure::AdmittedDisclosure>,
+) -> ClaimValues {
+    if profile.profile_type == super::ProfileType::Federated {
+        let Some(admitted) = admitted else {
+            // Nothing disclosed yet: nothing is known of any claim.
+            return ClaimValues {
+                values: Vec::new(),
+                whole: false,
+            };
+        };
+        let values = admitted
+            .values
+            .iter()
+            .filter_map(|field| {
+                let name = ADMITTED_CLAIMS.iter().find(|name| **name == field.name)?;
+                Some((
+                    *name,
+                    DisclosedValue {
+                        value: field.value.clone(),
+                        verified: None,
+                    },
+                ))
+            })
+            .collect();
+        return ClaimValues {
+            values,
+            whole: admitted.complete,
+        };
+    }
+    ClaimValues {
+        values: local_claim_values(profile, email, phone),
+        whole: true,
+    }
+}
+
+/// The values of a local Profile's own names, username and contacts.
+fn local_claim_values(
     profile: &super::Profile,
     email: Option<&super::ProfileEmail>,
     phone: Option<&super::ProfilePhone>,
@@ -476,6 +566,30 @@ pub fn claim_values(
     values
 }
 
+/// What a review that showed `shown` shows from `values` now, claim by
+/// claim: a claim of `requests` as its request discloses it, any other
+/// reviewed claim as its value. A commit compares it with `shown`: equal
+/// only while every value the holder saw still holds.
+pub fn reshown(
+    requests: &[ClaimRequest],
+    shown: &[(String, Option<DisclosedValue>)],
+    values: &[(&'static str, DisclosedValue)],
+) -> Vec<(String, Option<DisclosedValue>)> {
+    shown
+        .iter()
+        .map(|(name, _)| {
+            let value = match requests.iter().find(|r| r.claim_name == *name) {
+                Some(request) => disclosed_for(request, values),
+                None => disclosed_for(
+                    &ClaimRequest::optional(name.clone(), ClaimType::Data),
+                    values,
+                ),
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
 /// The value `request` discloses from `values` ([`claim_values`]): the value
 /// itself for a data request, only its verification for an attestation.
 pub fn disclosed_for(
@@ -486,6 +600,11 @@ pub fn disclosed_for(
         .iter()
         .find(|(name, _)| *name == request.claim_name)?;
     Some(match request.claim_type {
+        // A value requested with its verification is answered only by one
+        // its source verified; any other is no value for that request.
+        ClaimType::Data if request.requires_verification && value.verified != Some(true) => {
+            return None;
+        }
         ClaimType::Data => value.clone(),
         ClaimType::Attestation => DisclosedValue {
             value: String::new(),
@@ -672,11 +791,44 @@ impl ConsentRecord {
         claims.iter().all(|request| {
             self.grants.iter().any(|g| {
                 g.is_active()
-                    && g.disclosed.is_some()
+                    && g.disclosed
+                        .as_ref()
+                        .is_some_and(|d| !request.requires_verification || d.verified == Some(true))
                     && g.claim_name == request.claim_name
                     && g.claim_type == request.claim_type
                     && request.admits(g.mode.sharing())
             })
+        })
+    }
+
+    /// What this consent's subscriptions deliver from `current`, the claim
+    /// values the Profile holds now ([`claim_values`]). When `current` is
+    /// only part of a revision (an outside identity's partial disclosure),
+    /// a grant whose claim it does not show leaves the whole consent as it
+    /// is: absence there is no deletion, and the earlier value is no value
+    /// of the new revision, so nothing is rewritten until a whole snapshot
+    /// replaces it.
+    pub fn subscribed_delivery_from(&self, current: &ClaimValues) -> Option<Vec<DisclosureUpdate>> {
+        let unknown = |grant: &ClaimGrant| {
+            !current
+                .values
+                .iter()
+                .any(|(name, _)| *name == grant.claim_name)
+        };
+        if !current.whole && self.grants.iter().any(|g| g.is_active() && unknown(g)) {
+            return None;
+        }
+        // A subscription delivers the value with its verification as it is
+        // now: a replacement that lost verification arrives marked unverified,
+        // and the site applies its own verification policy to it (a strict
+        // site asks for re-verification). The issuer exposes the fact; it does
+        // not withhold the subscribed value (consent-flow.md, verification
+        // freshness; identity-model.md, verification lost).
+        self.subscribed_delivery(|grant| {
+            disclosed_for(
+                &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
+                &current.values,
+            )
         })
     }
 

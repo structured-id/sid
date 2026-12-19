@@ -364,6 +364,45 @@ pub fn accept_participant(
     })
 }
 
+/// A field attestation signer accepted on a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedFieldSigner {
+    /// The signer's public key (DER `SubjectPublicKeyInfo`).
+    pub public_key: Vec<u8>,
+    /// The path it was accepted on, for the caller's status checks.
+    pub path: ValidatedPath,
+}
+
+/// Verify and accept the field attestation signer `certificate` (DER) of
+/// `source` at `at` on a path to one of the platform intermediates
+/// `anchors`: the same path validation and SID roles as a passport's, and
+/// the signer profile. A Personal signer is the platform intermediate's
+/// own; a Work signer is issued by the authority of exactly the source
+/// organization. A relay's, another organization's or a site's key never
+/// attests a source's field.
+pub fn accept_field_signer(
+    policy: &impl PathPolicy,
+    purposes: &PurposeProfile,
+    (certificate, chain): (&[u8], &[Vec<u8>]),
+    anchors: &[Vec<u8>],
+    source: crate::field_attestation::FieldSource,
+    at: SystemTime,
+) -> Result<AcceptedFieldSigner, PathError> {
+    use crate::field_attestation::FieldSource;
+    let path = validate_path(policy, certificate, chain, anchors, at)?;
+    let leaf = read(certificate)?;
+    crate::field_attestation::read_field_signer(purposes, &leaf)
+        .map_err(|e| PathError::Rejected(e.to_string()))?;
+    let (issued, organization) = match source {
+        FieldSource::Platform => (Issued::PersonalFieldSigner, None),
+        FieldSource::Organization(organization) => (Issued::WorkFieldSigner, Some(organization)),
+    };
+    admit_roles(purposes, Trust::Platform, &path, issued, organization)?;
+    let public_key = der::Encode::to_der(leaf.tbs_certificate().subject_public_key_info())
+        .map_err(|e| PathError::Encoding(e.to_string()))?;
+    Ok(AcceptedFieldSigner { public_key, path })
+}
+
 /// Verify `certificate` (DER) at `at` on a path to one of `anchors` (RFC
 /// 5280 §6.1 with the anchor's own certificate constraints, under
 /// `policy`): `chain` holds the authorities above it, its issuer first, and

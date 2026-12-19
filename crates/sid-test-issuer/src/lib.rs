@@ -1104,8 +1104,8 @@ fn auth_service(
     keys: Arc<dyn sid_keys::KeyManager>,
     password_history: sid_authn::password_operation::PasswordHistoryAuthority,
 ) -> Arc<sid_server::grpc::auth_service::AuthServiceImpl> {
-    use sid_authn::opaque::{OpaqueRouter, P256Opaque, PallasOpaque, RistrettoOpaque};
-    use sid_plugin::crypto::{CurveId, OpaqueOperations};
+    use sid_authn::opaque::{OpaqueRouter, PallasOpaque};
+    use sid_plugin::crypto::OpaqueOperations;
     let primary = Box::new(PallasOpaque::new());
     // Every issuer of the test installation derives the same OPAQUE server
     // setup, so a registration or a login started at one replica finishes at
@@ -1113,12 +1113,7 @@ fn auth_service(
     let setup = primary
         .create_setup(Some(b"sid-test-issuer OPAQUE server setup"))
         .expect("OPAQUE setup");
-    let mut verifiers: std::collections::HashMap<CurveId, Box<dyn OpaqueOperations>> =
-        std::collections::HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    let opaque_router = Arc::new(OpaqueRouter::new(primary, verifiers, setup));
+    let opaque_router = Arc::new(OpaqueRouter::new(primary, setup));
     let zkpp = Arc::new(
         sid_authn::opaque_zkpp::ZkppOpaqueServer::new(
             &opaque_router,

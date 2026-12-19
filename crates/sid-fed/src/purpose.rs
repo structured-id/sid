@@ -43,6 +43,10 @@ pub struct PurposeProfile {
     /// `id-sid-federation-participant`: an enrolled site's own statements
     /// about whom it admits; it issues no certificate.
     pub federation_participant: ObjectIdentifier,
+    /// `id-sid-field-attestation`: a source's signer of its statements that
+    /// it verified a field. None until the allocation assigns it: then no
+    /// such signer is issued or accepted under it.
+    pub field_attestation: Option<ObjectIdentifier>,
 }
 
 /// The temporary allocation of development installations, continuing the
@@ -54,6 +58,9 @@ pub const DEVELOPMENT_PURPOSES: PurposeProfile = PurposeProfile {
     key_association: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.9"),
     agent_part: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.10"),
     federation_participant: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.11"),
+    // Not assigned in this allocation yet: field attestation is unavailable
+    // until it is, and no number is assumed for it.
+    field_attestation: None,
 };
 
 /// The registered structured.id allocation: none until the enterprise number
@@ -94,6 +101,10 @@ pub enum Issued {
     CorporatePassport,
     /// An enrolled site's participant certificate.
     FederationParticipant,
+    /// The platform's signer of Personal field attestations.
+    PersonalFieldSigner,
+    /// An organization's signer of its Work field attestations.
+    WorkFieldSigner,
 }
 
 impl IssuerRole {
@@ -110,9 +121,12 @@ impl IssuerRole {
                 Issued::Ca(Self::OrganizationCa)
                     | Issued::PersonalPassport
                     | Issued::FederationParticipant
+                    | Issued::PersonalFieldSigner
             ) | (
                 Self::OrganizationCa,
-                Issued::CorporatePassport | Issued::Ca(Self::AgentMemberIssuer)
+                Issued::CorporatePassport
+                    | Issued::Ca(Self::AgentMemberIssuer)
+                    | Issued::WorkFieldSigner
             )
         )
     }
@@ -130,7 +144,7 @@ impl PurposeProfile {
         }
     }
 
-    fn identifiers(&self) -> [ObjectIdentifier; 6] {
+    fn identifiers(&self) -> Vec<ObjectIdentifier> {
         [
             self.platform_intermediate,
             self.organization_ca,
@@ -139,6 +153,26 @@ impl PurposeProfile {
             self.agent_part,
             self.federation_participant,
         ]
+        .into_iter()
+        .chain(self.field_attestation)
+        .collect()
+    }
+
+    /// The extended key usage of a field attestation signer; none while the
+    /// allocation assigns no such purpose.
+    pub fn field_signer_usage(&self) -> Option<ExtendedKeyUsage> {
+        self.field_attestation
+            .map(|oid| ExtendedKeyUsage(vec![oid]))
+    }
+
+    /// Whether `certificate` is a field attestation signer and nothing else:
+    /// exactly that one extended key usage. Without that purpose in this
+    /// allocation, no certificate is one ([`PurposeError::NoAllocation`]).
+    pub fn is_field_signer(&self, certificate: &Certificate) -> Result<bool, PurposeError> {
+        let purpose = self.field_attestation.ok_or(PurposeError::NoAllocation)?;
+        let usages = usages(certificate)?;
+        self.refuse_development(&usages)?;
+        Ok(usages == [purpose])
     }
 
     /// The extended key usage of an enrolled site's participant certificate.
@@ -157,7 +191,13 @@ impl PurposeProfile {
     }
 
     fn refuse_development(&self, usages: &[ObjectIdentifier]) -> Result<(), PurposeError> {
-        if *self != DEVELOPMENT_PURPOSES
+        // The development allocation, with or without a field attestation
+        // purpose a test assigns it.
+        let development = Self {
+            field_attestation: None,
+            ..*self
+        } == DEVELOPMENT_PURPOSES;
+        if !development
             && usages
                 .iter()
                 .any(|oid| DEVELOPMENT_PURPOSES.identifiers().contains(oid))

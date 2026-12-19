@@ -1009,10 +1009,14 @@ async fn a_password_replaced_before_completion_signs_nobody_in() {
         .await
         .unwrap()
         .remove(0);
-    credential.data = sid_authn::sealed_secret::seal(
+    credential.data = sid_authn::sealed_secret::seal_password(
         common::test_key_manager().as_ref(),
-        &sid_authn::sealed_secret::opaque_context(profile),
-        b"the replacement password file",
+        profile,
+        &sid_plugin::crypto::StoredCredential {
+            curve: sid_plugin::crypto::CurveId::Pallas,
+            setup: sid_plugin::crypto::OpaqueSetupId([0; 32]),
+            data: b"the replacement password file".to_vec(),
+        },
     )
     .await
     .unwrap()
@@ -1418,6 +1422,7 @@ async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
                 deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
                 continuation: "https://sid.example.com/oauth2/authorize?request=1",
                 own_profile: true,
+                disclosure: None,
             }),
         )
         .await

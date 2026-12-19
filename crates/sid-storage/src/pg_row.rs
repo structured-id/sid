@@ -144,13 +144,16 @@ pub struct ProfilePhoneRow {
 }
 
 impl ProfilePhoneRow {
-    pub fn into_domain(self) -> ProfilePhone {
-        ProfilePhone {
+    pub fn into_domain(self) -> SidResult<ProfilePhone> {
+        Ok(ProfilePhone {
             id: ProfilePhoneId(self.id),
             profile_id: self.profile_id,
             e164: self.e164 as u64,
             extension: self.extension.map(|e| e as u32),
-            label: PhoneLabel::from_str_lossy(&self.label),
+            label: self
+                .label
+                .parse::<PhoneLabel>()
+                .map_err(|e| SidError::Storage(format!("column label: {e}")))?,
             custom_label: self.custom_label,
             is_primary: self.is_primary,
             can_receive_sms: self.can_receive_sms,
@@ -160,7 +163,7 @@ impl ProfilePhoneRow {
             verified_at: self.verified_at.jiff(),
             created_at: self.created_at.jiff(),
             updated_at: self.updated_at.jiff(),
-        }
+        })
     }
 }
 
@@ -183,19 +186,22 @@ pub struct ProfileEmailRow {
 }
 
 impl ProfileEmailRow {
-    pub fn into_domain(self) -> ProfileEmail {
-        ProfileEmail {
+    pub fn into_domain(self) -> SidResult<ProfileEmail> {
+        Ok(ProfileEmail {
             id: ProfileEmailId(self.id),
             profile_id: self.profile_id,
             email: self.email,
-            label: EmailLabel::from_str_lossy(&self.label),
+            label: self
+                .label
+                .parse::<EmailLabel>()
+                .map_err(|e| SidError::Storage(format!("column label: {e}")))?,
             custom_label: self.custom_label,
             is_primary: self.is_primary,
             verified: self.verified,
             verified_at: self.verified_at.jiff(),
             created_at: self.created_at.jiff(),
             updated_at: self.updated_at.jiff(),
-        }
+        })
     }
 }
 
