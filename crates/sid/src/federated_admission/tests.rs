@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
     ClientCredential, EntryHandle, IssuerAuthority, IssuerHandle, IssuerId, LoginSettings,
     MutationContext, ProfileType,
@@ -217,6 +218,36 @@ fn the_origin_is_the_organization_the_passport_names() {
     );
 }
 
+/// Whether the acceptance's request check passes what a presentation
+/// disclosed, decided and declined for `claims`.
+fn answers_request(
+    claims: &[ClaimRequest],
+    disclosed: &[sid_fed::disclosure::DisclosedField],
+    disclosure: Option<&sid_fed::presentation::DisclosureDecision>,
+    declined: &[String],
+) -> bool {
+    sid_fed::presentation::answers_request(claims, disclosed, disclosure, declined).is_ok()
+}
+
+/// The required claim of `claims` the acceptance's request check finds
+/// `disclosed` does not answer, under a decision.
+fn unanswered<'c>(
+    claims: &'c [ClaimRequest],
+    disclosed: &[sid_fed::disclosure::DisclosedField],
+) -> Option<&'c str> {
+    let decision = sid_fed::presentation::DisclosureDecision {
+        revision: 1,
+        complete: true,
+    };
+    match sid_fed::presentation::answers_request(claims, disclosed, Some(&decision), &[]) {
+        Err(sid_fed::presentation::PresentationError::RequiredNotDisclosed(name)) => claims
+            .iter()
+            .find(|claim| claim.claim_name == name)
+            .map(|claim| claim.claim_name.as_str()),
+        _ => None,
+    }
+}
+
 // A required value claim is answered only by the proven field of exactly
 // its name: a given name does not answer the formatted `name`, an optional
 // claim left out answers nothing it needs to, and no proven field answers a
@@ -297,13 +328,17 @@ fn a_presentation_answers_only_what_the_entry_asked() {
 }
 
 // The claims a holder declined answer the entry only where it asked for
-// them as optional, each in the request's order: an unrequested or a
-// required claim declined, or two refusals out of the request's order, are
-// refused, and an entry that asked for nothing takes no refusal. Bug
-// prevented: a refusal of a required claim passing as an answer, or a
-// refusal recorded for a claim the recipient never asked about.
+// them and a refusal is the holder's to make (an optional claim, or a
+// demanded one, which the holder may deny), each in the signed request's
+// order, the order of the names, whatever order the entry kept its claims
+// in: an unrequested or a required claim declined, or two refusals out of
+// that order, are refused, and an entry that asked for nothing takes no
+// refusal. Bug prevented: a refusal of a required claim passing as an
+// answer, a refusal recorded for a claim the recipient never asked about,
+// a demanded claim's refusal turning the entry away, or a valid pair of
+// refusals refused because the entry kept another order than the signer.
 #[test]
-fn a_presentation_declines_only_optional_claims_the_entry_asked_in_order() {
+fn a_presentation_declines_only_claims_the_entry_left_to_the_holder() {
     use sid_core::models::consent::{ClaimRequest, ClaimType};
     use sid_fed::presentation::DisclosureDecision;
     let whole = DisclosureDecision {
@@ -311,20 +346,27 @@ fn a_presentation_declines_only_optional_claims_the_entry_asked_in_order() {
         complete: true,
     };
     let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    // Kept in another order than the signed one, which is by name.
     let asked = [
         ClaimRequest::required("given_name", ClaimType::Data),
-        ClaimRequest::optional("family_name", ClaimType::Data),
         ClaimRequest::optional("phone_number", ClaimType::Data),
+        ClaimRequest::demanded("family_name", ClaimType::Data, "addressing letters"),
     ];
+    // The required given name is disclosed.
+    let given = [sid_fed::disclosure::DisclosedField {
+        schema_version: "v1".into(),
+        name: "given_name".into(),
+        value: "Dmitry".into(),
+    }];
     assert!(answers_request(
         &asked,
-        &[],
+        &given,
         Some(&whole),
         &names(&["family_name"])
     ));
     assert!(answers_request(
         &asked,
-        &[],
+        &given,
         Some(&whole),
         &names(&["family_name", "phone_number"])
     ));
@@ -334,7 +376,7 @@ fn a_presentation_declines_only_optional_claims_the_entry_asked_in_order() {
         names(&["email"]),
     ] {
         assert!(
-            !answers_request(&asked, &[], Some(&whole), &declined),
+            !answers_request(&asked, &given, Some(&whole), &declined),
             "{declined:?}"
         );
     }

@@ -269,6 +269,14 @@ impl AuthorizationOperation {
             consent.revoked_at = None;
         }
         consent.grant_scopes(self.resource_id, &self.scopes);
+        // An operation that reviewed no claim (an entry by identity alone)
+        // decides no disclosure: the grants stand as they are. A review of
+        // claims replaces them even when no choice is left (every value
+        // absent): a field gone from it is no longer granted.
+        if self.claim_requests.is_empty() && choices.is_empty() {
+            consent.updated_at = jiff::Timestamp::now();
+            return consent;
+        }
         let id = consent.id;
         let now = jiff::Timestamp::now();
         // A refusal of a claim this review did not ask about stands: an

@@ -130,6 +130,24 @@ fn expected() -> Expected<'static> {
         recipient: recipient(),
         challenge: CHALLENGE,
         domain: DOMAIN,
+        claims: &[],
+    }
+}
+
+/// The pending request asking for `names` as optional values.
+fn expected_asking(names: &[&str]) -> Expected<'static> {
+    let claims: Vec<_> = names
+        .iter()
+        .map(|name| {
+            sid_core::models::consent::ClaimRequest::optional(
+                *name,
+                sid_core::models::consent::ClaimType::Data,
+            )
+        })
+        .collect();
+    Expected {
+        claims: Box::leak(claims.into_boxed_slice()),
+        ..expected()
     }
 }
 
@@ -508,7 +526,7 @@ fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
     let given_name =
         crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
     let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
-    let verified = verify(&jws, &expected()).unwrap();
+    let verified = verify(&jws, &expected_asking(&["given_name"])).unwrap();
     assert_eq!(verified.disclosed.len(), 1);
     assert_eq!(verified.disclosed[0].name, "given_name");
     assert_eq!(verified.disclosed[0].value, "Dmitry");
@@ -519,6 +537,44 @@ fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
             complete: true
         }),
         "the signed decision the fields come from"
+    );
+}
+
+// The same check of the pending request decides every recipient's result,
+// native or federated: a proven field the request did not ask for, a
+// decision for a request of identity alone, or a refusal of a claim the
+// request did not leave to the holder is refused, and a required value not
+// disclosed is named. Bug prevented: a verifier returning signed values or
+// refusals as acceptable for a request they do not answer.
+#[test]
+fn a_presentation_is_accepted_only_as_an_answer_to_the_pending_request() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    let (tree, leaves) = populated();
+    let given_name =
+        crate::test_support::disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]);
+    let jws = disclosing(tree.root(), json!({ "given_name": given_name }));
+    assert_eq!(
+        verify(&jws, &expected()).unwrap_err(),
+        PresentationError::BeyondRequest
+    );
+    assert_eq!(
+        verify(&jws, &expected_asking(&["phone_number"])).unwrap_err(),
+        PresentationError::BeyondRequest
+    );
+    let required_phone: &'static [ClaimRequest] = Box::leak(Box::new([
+        ClaimRequest::optional("given_name", ClaimType::Data),
+        ClaimRequest::required("phone_number", ClaimType::Data),
+    ]));
+    assert_eq!(
+        verify(
+            &jws,
+            &Expected {
+                claims: required_phone,
+                ..expected()
+            }
+        )
+        .unwrap_err(),
+        PresentationError::RequiredNotDisclosed("phone_number".into())
     );
 }
 

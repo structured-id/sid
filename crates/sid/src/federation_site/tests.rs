@@ -1067,6 +1067,15 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         approved_before,
         "identity alone replaces no disclosure"
     );
+    // That consent kept the client's grants: the next request for the
+    // given name is answered at once, with no review.
+    assert!(matches!(
+        oauth
+            .authorize_with(&client, &issuer, &session, request("s-12b").await, false)
+            .await
+            .unwrap(),
+        crate::oauth::authorization::Authorized::Code(_)
+    ));
 
     // The holder refuses the optional family name on a review: the
     // replacement is committed one revision on, and the proof tells the

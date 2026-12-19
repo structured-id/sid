@@ -975,6 +975,7 @@ fn expected() -> Expected<'static> {
         recipient: recipient_org(),
         challenge: CHALLENGE,
         domain: DOMAIN,
+        claims: &[],
     }
 }
 

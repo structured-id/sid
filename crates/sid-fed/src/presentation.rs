@@ -92,6 +92,13 @@ pub enum PresentationError {
     /// The statement is for another request, recipient or connection.
     #[error("the presentation is for another {0}")]
     Context(&'static str),
+    /// A claim the pending request requires is not disclosed.
+    #[error("the required claim {0} is not disclosed")]
+    RequiredNotDisclosed(String),
+    /// The statement discloses, decides or declines what the pending
+    /// request did not ask for.
+    #[error("the presentation answers beyond the pending request")]
+    BeyondRequest,
 }
 
 /// A JSON value read with duplicate property names refused: with a
@@ -569,15 +576,19 @@ impl Statement {
         if self.domain != expected.domain {
             return Err(PresentationError::Context("verifier"));
         }
-        Ok(verify_disclosed(
-            &self.disclosed_fields,
-            &passport.merkle_root,
-        )?)
+        let disclosed = verify_disclosed(&self.disclosed_fields, &passport.merkle_root)?;
+        answers_request(
+            expected.claims,
+            &disclosed,
+            self.disclosure.as_ref(),
+            &self.declined,
+        )?;
+        Ok(disclosed)
     }
 }
 
 /// The request a recipient is holding, which a presentation must answer.
-/// All three come from the recipient's own pending entry, never from the
+/// All of it comes from the recipient's own pending entry, never from the
 /// presentation.
 #[derive(Debug, Clone, Copy)]
 pub struct Expected<'a> {
@@ -587,6 +598,65 @@ pub struct Expected<'a> {
     pub challenge: &'a str,
     /// The verifier context recorded with that entry.
     pub domain: &'a str,
+    /// The claims the pending entry asked for, in whatever order it kept
+    /// them; none for an entry by identity alone.
+    pub claims: &'a [sid_core::models::consent::ClaimRequest],
+}
+
+/// Whether what a presentation `disclosed` (proven), decided and
+/// `declined` answers exactly the pending request's `claims`, the one
+/// check every recipient applies to the result it reads. An entry that
+/// asked for nothing takes identity alone: no decision, field or refusal,
+/// so no signed replacement reaches a recipient that asked for none. Every
+/// required value claim is disclosed by its exact name; no proven field
+/// answers a verification. Every disclosed field is a value asked for by
+/// its exact name. Every refusal names a claim asked for that the holder
+/// may decline (any but a required one), in the signed request's order,
+/// the order of the names; the statement already refused a repeated
+/// refusal, one beside a value of the same name and one without a
+/// decision.
+pub fn answers_request(
+    claims: &[sid_core::models::consent::ClaimRequest],
+    disclosed: &[DisclosedField],
+    disclosure: Option<&DisclosureDecision>,
+    declined: &[String],
+) -> Result<(), PresentationError> {
+    use sid_core::models::consent::{ClaimLevel, ClaimType};
+    if claims.is_empty() {
+        return if disclosure.is_none() && disclosed.is_empty() && declined.is_empty() {
+            Ok(())
+        } else {
+            Err(PresentationError::BeyondRequest)
+        };
+    }
+    if let Some(required) = claims
+        .iter()
+        .filter(|claim| claim.level == ClaimLevel::Required)
+        .find(|claim| {
+            claim.claim_type != ClaimType::Data
+                || !disclosed.iter().any(|field| field.name == claim.claim_name)
+        })
+    {
+        return Err(PresentationError::RequiredNotDisclosed(
+            required.claim_name.clone(),
+        ));
+    }
+    let values_asked = disclosed.iter().all(|field| {
+        claims
+            .iter()
+            .any(|claim| claim.claim_type == ClaimType::Data && claim.claim_name == field.name)
+    });
+    let refusals_asked = declined.windows(2).all(|pair| pair[0] < pair[1])
+        && declined.iter().all(|name| {
+            claims
+                .iter()
+                .any(|claim| claim.claim_name == *name && claim.level != ClaimLevel::Required)
+        });
+    if values_asked && refusals_asked {
+        Ok(())
+    } else {
+        Err(PresentationError::BeyondRequest)
+    }
 }
 
 /// A presentation verified for one pending request.

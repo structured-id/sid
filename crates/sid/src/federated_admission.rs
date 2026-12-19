@@ -25,10 +25,10 @@ use sid_authn::federated_entry::Returned;
 use sid_core::models::admitted_disclosure::{
     AdmittedDisclosure, AdmittedValue, MergeError, Merged, Presented,
 };
-use sid_core::models::consent::{ClaimRequest, ClaimType};
+use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
-    ActorFence, AuditEntry, ClaimLevel, ConnectionOwner, EntryConnection, OidcIssuer, OrgId,
-    Origin, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId, federated_subject_value,
+    ActorFence, AuditEntry, ConnectionOwner, EntryConnection, OidcIssuer, OrgId, Origin,
+    PrincipalAssignmentFence, PrincipalType, Profile, ProfileId, federated_subject_value,
 };
 use sid_fed::binding_passport::{AssuranceLevel, Passport};
 use sid_fed::presentation::Expected;
@@ -143,62 +143,6 @@ impl<'a> From<&'a Returned> for Pending<'a> {
     }
 }
 
-/// Whether what the accepted presentation discloses answers exactly the
-/// entry's `claims`: an entry that asked for nothing gets an entry by
-/// identity alone (no decision, no field, no refusal), so no signed
-/// replacement reaches a recipient that asked for none; every disclosed
-/// field is a value the entry asked for by exactly its name, a field asked
-/// only for its verification being no value asked for; and every claim
-/// the holder `declined` is one the entry asked for as optional, named in
-/// the request's order. The statement already refused a repeated refusal,
-/// one beside a value of the same name and one without a decision.
-fn answers_request(
-    claims: &[ClaimRequest],
-    disclosed: &[sid_fed::disclosure::DisclosedField],
-    disclosure: Option<&sid_fed::presentation::DisclosureDecision>,
-    declined: &[String],
-) -> bool {
-    if claims.is_empty() {
-        return disclosure.is_none() && disclosed.is_empty() && declined.is_empty();
-    }
-    let values_asked = disclosed.iter().all(|field| {
-        claims
-            .iter()
-            .any(|claim| claim.claim_type == ClaimType::Data && claim.claim_name == field.name)
-    });
-    // Each refusal's place in the request, rising: an unrequested or
-    // required claim has none, an out-of-order one does not rise.
-    let mut after = None;
-    let refusals_asked = declined.iter().all(|name| {
-        let place = claims
-            .iter()
-            .position(|claim| claim.claim_name == *name && claim.level == ClaimLevel::Optional);
-        let rises = place.is_some_and(|at| after.is_none_or(|before| at > before));
-        after = place;
-        rises
-    });
-    values_asked && refusals_asked
-}
-
-/// The first required claim of `claims` that `disclosed`, the fields the
-/// accepted presentation proved, does not answer. A value claim is answered
-/// only by the proven field of exactly its name. The formatted `name` is an
-/// OIDC projection, not a committed field: no opened component proves it.
-/// No proven field answers an attestation.
-fn unanswered<'c>(
-    claims: &'c [ClaimRequest],
-    disclosed: &[sid_fed::disclosure::DisclosedField],
-) -> Option<&'c str> {
-    claims
-        .iter()
-        .filter(|claim| claim.level == ClaimLevel::Required)
-        .find(|claim| {
-            claim.claim_type != ClaimType::Data
-                || !disclosed.iter().any(|field| field.name == claim.claim_name)
-        })
-        .map(|claim| claim.claim_name.as_str())
-}
-
 /// Who a returned entry signs in and what its session commits under.
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -217,6 +161,10 @@ pub struct Resolved {
     /// ([`keep_disclosure`]); none for identity alone and for the
     /// organization's own Profile.
     pub disclosure: Option<Presented>,
+    /// The claims of the entry the holder explicitly declined, checked
+    /// against its request ([`Admitted::declined`]); empty for identity
+    /// alone and for the organization's own Profile.
+    pub declined: Vec<String>,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -263,6 +211,7 @@ pub async fn resolve(
                     admission: None,
                     own_profile: true,
                     disclosure: None,
+                    declined: Vec::new(),
                 });
             }
         }
@@ -284,6 +233,7 @@ pub async fn resolve(
         admission: admitted.fence,
         own_profile: false,
         disclosure,
+        declined: admitted.declined,
     })
 }
 
@@ -429,6 +379,10 @@ pub async fn admit(
         recipient: organization.into(),
         challenge: returned.challenge,
         domain: returned.verifier_context,
+        // The acceptance answers exactly what the entry asked: a missing
+        // required value or anything beyond the request is refused there,
+        // before any record exists.
+        claims: returned.claims,
     };
     // Verified under the platform intermediates this installation holds:
     // admitting an outside identity needs no organization authority of its
@@ -444,11 +398,18 @@ pub async fn admit(
         .accept_presentation(presentation, &expected, &settings.status_policy, at)
         .await
         .map_err(|e| {
-            // The evidence to decide on is missing now, not refused.
-            if e.undecided() {
-                unavailable(e)
-            } else {
-                Refused::Presentation(e)
+            use sid_fed::presentation::PresentationError;
+            use sid_fed::recipient::RecipientError;
+            match e {
+                // The evidence to decide on is missing now, not refused.
+                e if e.undecided() => unavailable(e),
+                RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
+                    Refused::RequiredNotDisclosed(claim)
+                }
+                RecipientError::Presentation(PresentationError::BeyondRequest) => {
+                    Refused::BeyondRequest
+                }
+                e => Refused::Presentation(e),
             }
         })?;
     let passport = &accepted.passport;
@@ -469,16 +430,6 @@ pub async fn admit(
     }
     if !settings.admits(origin) {
         return Err(Refused::NotAdmitted);
-    }
-    // What the entry requires, proven before any record exists: a refused or
-    // missing required claim leaves nothing behind.
-    if let Some(claim) = unanswered(returned.claims, &disclosed) {
-        return Err(Refused::RequiredNotDisclosed(claim.to_owned()));
-    }
-    // Nothing beyond what was asked, nor a decision the entry did not ask
-    // for.
-    if !answers_request(returned.claims, &disclosed, disclosure.as_ref(), &declined) {
-        return Err(Refused::BeyondRequest);
     }
     // The record of the admission says what was known of withdrawals and
     // under which policy: stale or unknown status the policy admitted is

@@ -253,6 +253,39 @@ fn an_approval_replaces_the_disclosure() {
     assert!(!refused.is_active() && refused.disclosed.is_none());
 }
 
+/// An operation that reviewed no claim (an entry by identity alone) keeps
+/// the client's grants as they are, while a review of claims that leaves no
+/// choice (every value absent) still replaces them: the field no longer
+/// shared is not kept as an active grant. Bug prevented: an identity-only
+/// consent dropping every grant, so the client's next request owes a review
+/// again, or an absent value still disclosed after its review.
+#[test]
+fn an_approval_of_no_claim_keeps_the_grants_a_review_replaces_them() {
+    let now = Timestamp::now();
+    let mut op = operation(now);
+    let held = || {
+        let mut held = ConsentRecord::new(op.profile_id, op.client_id.clone());
+        held.grant_claim("email", ClaimType::Data, ConsentMode::Static);
+        held.as_requested().unwrap().grant();
+        held
+    };
+    op.claim_requests = Vec::new();
+    let kept = op.approved_consent(Some(held()), &[]);
+    assert!(
+        kept.grants
+            .iter()
+            .any(|g| g.claim_name == "email" && g.is_active())
+    );
+    op.claim_requests = vec![ClaimRequest::optional("email", ClaimType::Data)];
+    let replaced = op.approved_consent(Some(held()), &[]);
+    assert!(
+        !replaced
+            .grants
+            .iter()
+            .any(|g| g.claim_name == "email" && g.is_active())
+    );
+}
+
 /// A refusal recorded before stands through a later approval that did not
 /// review that claim: approving `profile` claims after refusing the email
 /// keeps the email refusal, so a later email request is not asked again.
