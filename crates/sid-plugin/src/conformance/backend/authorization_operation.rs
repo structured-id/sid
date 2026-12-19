@@ -312,6 +312,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
             is_primary: true,
             verified: false,
             verified_at: None,
+            code_confirmed_at: None,
             created_at: at,
             updated_at: at,
         }
@@ -512,6 +513,7 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
                 is_primary: true,
                 verified: true,
                 verified_at: Some(at),
+                code_confirmed_at: None,
                 created_at: at,
                 updated_at: at,
             },

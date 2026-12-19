@@ -61,6 +61,13 @@ pub struct ProfileEmail {
     /// When verification was last confirmed.
     pub verified_at: Option<Timestamp>,
 
+    /// When this contact's mailbox last returned a code delivered to it for
+    /// this contact: the `email_code` evidence its source signs. `None` when
+    /// no such code confirmed it, whatever `verified` says (an import, an
+    /// administrator or an upstream claim). A replacement address is a new
+    /// contact and inherits nothing.
+    pub code_confirmed_at: Option<Timestamp>,
+
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

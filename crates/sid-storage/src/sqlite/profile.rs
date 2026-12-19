@@ -383,6 +383,7 @@ pub(super) fn row_to_profile_email(row: &sqlx::sqlite::SqliteRow) -> SidResult<P
         is_primary: row.get::<bool, _>("is_primary"),
         verified: row.get::<bool, _>("verified"),
         verified_at: dt_col_opt(row, "verified_at")?,
+        code_confirmed_at: dt_col_opt(row, "code_confirmed_at")?,
         created_at: dt_col(row, "created_at")?,
         updated_at: dt_col(row, "updated_at")?,
     })
@@ -682,8 +683,8 @@ impl SqliteBackend {
 
         if let Some(email) = email {
             sqlx::query(
-                "INSERT INTO profile_emails (id, profile_id, email, label, custom_label, is_primary, verified, verified_at, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO profile_emails (id, profile_id, email, label, custom_label, is_primary, verified, verified_at, code_confirmed_at, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(email.id.0)
             .bind(email.profile_id)
@@ -693,6 +694,7 @@ impl SqliteBackend {
             .bind(email.is_primary)
             .bind(email.verified)
             .bind(fmt_dt_opt(email.verified_at))
+            .bind(fmt_dt_opt(email.code_confirmed_at))
             .bind(fmt_dt(&email.created_at))
             .bind(fmt_dt(&email.updated_at))
             .execute(&mut *tx)

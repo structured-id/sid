@@ -358,6 +358,21 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
+    /// Record that `profile_id`'s email `id`, still holding exactly
+    /// `address`, returned a code delivered to it at `at`: verified, and
+    /// confirmed by that code at that time. The email as the write leaves it
+    /// is recorded ([`MutationContext::record_effect`]). `false`, writing
+    /// nothing, when the profile has no such email or its address is no
+    /// longer `address`.
+    async fn confirm_profile_email_by_code(
+        &self,
+        profile_id: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: jiff::Timestamp,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
     /// Make `profile_id`'s email `id` its primary email, taking the flag from
     /// the current one in the same write and recording the email as it leaves
     /// it; `false` when there is no such email.

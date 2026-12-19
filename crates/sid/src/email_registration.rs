@@ -34,7 +34,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::passkey::{PasskeyError, Passkeys};
-use crate::registration::{PendingRegistration, Registration, RegistrationError};
+use crate::registration::{FirstPasskey, PendingRegistration, Registration, RegistrationError};
 use crate::wire::{FieldError, wire_id};
 
 /// How long a started registration waits for its address to be confirmed:
@@ -123,6 +123,9 @@ struct Context {
     name: String,
     /// The CSRF token of a browser context; a native context has none.
     csrf: Option<[u8; 32]>,
+    /// When the address's code was accepted: the confirmation the account
+    /// commits with, however later its passkey finishes.
+    confirmed_at: jiff::Timestamp,
     /// When the context stops admitting its passkey.
     expires_at: jiff::Timestamp,
     /// When a finish took the context: until [`FINISH_HOLD`] after it, a
@@ -362,6 +365,7 @@ impl EmailRegistrations {
                 return Err(EmailRegistrationError::CodeSessionExpired);
             }
         }
+        let confirmed_at = jiff::Timestamp::now();
         // The code was spent by this verification alone, so its started
         // registration is this one's to open.
         self.pending
@@ -398,6 +402,7 @@ impl EmailRegistrations {
                     user_handle: rand::random(),
                     name,
                     csrf: csrf.as_ref().map(|token| *token.as_bytes()),
+                    confirmed_at,
                     expires_at,
                     finishing_since: None,
                 },
@@ -618,9 +623,12 @@ impl EmailRegistrations {
             .commit_first_passkey(
                 read.value.pending.clone(),
                 stored,
-                NewUserHandle {
-                    rp_id: passkeys.rp_id().to_owned(),
-                    handle: user_handle,
+                FirstPasskey {
+                    user_handle: NewUserHandle {
+                        rp_id: passkeys.rp_id().to_owned(),
+                        handle: user_handle,
+                    },
+                    confirmed_at: read.value.confirmed_at,
                 },
                 completion,
                 self.contexts.consumption(key, read),

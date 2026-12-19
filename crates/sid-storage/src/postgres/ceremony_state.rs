@@ -200,6 +200,72 @@ impl CeremonyStateStore for PostgresBackend {
         Ok(())
     }
 
+    async fn create_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        limit: &sid_plugin::WindowLimit<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<sid_plugin::Creation> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(failure("create ceremony state"))?;
+        // An expired state is no state: it is replaced; a live one stays.
+        let created = sqlx::query(
+            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
+             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
+             ON CONFLICT (namespace, state_key) DO UPDATE SET
+                 value = EXCLUDED.value,
+                 expires_at = clock_timestamp() + make_interval(secs => $4)
+             WHERE ceremony_states.expires_at <= clock_timestamp()",
+        )
+        .bind(namespace)
+        .bind(key)
+        .bind(value)
+        .bind(seconds(ttl))
+        .execute(&mut *tx)
+        .await
+        .map_err(failure("create ceremony state"))?
+        .rows_affected()
+            == 1;
+        if !created {
+            return Ok(sid_plugin::Creation::Held);
+        }
+        // Counted in the same transaction: a limited or failed creation
+        // rolls its count back with it.
+        let count: i64 = sqlx::query_scalar(
+            "INSERT INTO ceremony_counts (namespace, count_key, count, window_ends)
+             VALUES ($1, $2, 1, clock_timestamp() + make_interval(secs => $3))
+             ON CONFLICT (namespace, count_key) DO UPDATE SET
+                 count = CASE WHEN ceremony_counts.window_ends <= clock_timestamp() THEN 1
+                              ELSE ceremony_counts.count + 1 END,
+                 window_ends = CASE WHEN ceremony_counts.window_ends <= clock_timestamp()
+                                    THEN clock_timestamp() + make_interval(secs => $3)
+                                    ELSE ceremony_counts.window_ends END
+             RETURNING count",
+        )
+        .bind(limit.namespace)
+        .bind(limit.key)
+        .bind(seconds(limit.window))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failure("count in window"))?;
+        if u64::try_from(count).map_err(|_| SidError::Storage(format!("count is {count}")))?
+            > limit.max
+        {
+            return Ok(sid_plugin::Creation::Limited);
+        }
+        Self::audit_in_tx(&mut tx, &format!("ceremony:{namespace}:{key}"), ctx).await?;
+        tx.commit()
+            .await
+            .map_err(failure("create ceremony state"))?;
+        Ok(sid_plugin::Creation::Created)
+    }
+
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,

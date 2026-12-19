@@ -13,7 +13,29 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sid_core::Result;
-use sid_core::models::NewWork;
+use sid_core::models::{MutationContext, NewWork};
+
+/// The limit one more creation is counted against: at most `max` within the
+/// window of `window` under `key` in `namespace`, as
+/// [`CeremonyStateStore::count_in_window`] counts.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowLimit<'a> {
+    pub namespace: &'a str,
+    pub key: &'a str,
+    pub window: Duration,
+    pub max: u64,
+}
+
+/// What [`CeremonyStateStore::create_ceremony_state`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Creation {
+    /// The state, the count and the mutation committed together.
+    Created,
+    /// A live state holds the key: nothing was written or counted.
+    Held,
+    /// The limit is reached: nothing was written or counted.
+    Limited,
+}
 
 /// Single-use admissions: the atomic replay record a verifier needs to
 /// accept a one-time value (a proof's `jti`) exactly once across every
@@ -85,6 +107,27 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     ) -> Result<()> {
         Err(sid_core::Error::Internal(
             "this ceremony state store keeps no durable work".into(),
+        ))
+    }
+
+    /// Hold `value` under `key` for `ttl` from now, only while `key` holds
+    /// no live state, counted once against `limit`, with `ctx`'s work,
+    /// operation result and audit in the same commit: all of them or none.
+    /// Of concurrent callers on any replica at most one creates it, a late
+    /// one never replaces it, and a held or limited creation counts nothing.
+    /// A completion `ctx` names that is already recorded refuses the commit
+    /// as the store refuses any repeated completion.
+    async fn create_ceremony_state(
+        &self,
+        _namespace: &str,
+        _key: &str,
+        _value: &[u8],
+        _ttl: Duration,
+        _limit: &WindowLimit<'_>,
+        _ctx: MutationContext,
+    ) -> Result<Creation> {
+        Err(sid_core::Error::Internal(
+            "this ceremony state store keeps no mutation beside its state".into(),
         ))
     }
 

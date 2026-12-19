@@ -954,6 +954,7 @@ pub async fn bind_mailbox(
         is_primary: true,
         verified: true,
         verified_at: Some(now),
+        code_confirmed_at: None,
         created_at: now,
         updated_at: now,
     };
@@ -2167,6 +2168,12 @@ impl TestServices {
         );
         let account = sid_server::grpc::account_service::AccountServiceImpl::new(
             storage.clone(),
+            Arc::new(sid_authn::otp::OtpService::new(
+                storage.clone(),
+                sid_authn::otp::CodeDelivery {
+                    keys: test_key_manager(),
+                },
+            )),
             tokens.clone(),
             revocation_cache.clone(),
         );

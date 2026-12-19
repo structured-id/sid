@@ -1293,6 +1293,18 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn confirm_profile_email_by_code(
+        &self,
+        profile_id: sid_core::models::ProfileId,
+        id: sid_core::models::ProfileEmailId,
+        address: &str,
+        at: Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        self.confirm_profile_email_by_code_impl(profile_id, id, address, at, audit)
+            .await
+    }
+
     async fn set_primary_profile_email(
         &self,
         profile_id: sid_core::models::ProfileId,

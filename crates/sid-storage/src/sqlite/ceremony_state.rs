@@ -193,6 +193,69 @@ impl CeremonyStateStore for SqliteBackend {
         Ok(())
     }
 
+    async fn create_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        limit: &sid_plugin::WindowLimit<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<sid_plugin::Creation> {
+        let mut tx = self.begin_write().await?;
+        // Read holding the write lock, as `ceremony_write` does. An expired
+        // state is no state: it is replaced; a live one stays.
+        let now = now_ms();
+        let created = sqlx::query(
+            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at_ms)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (namespace, state_key) DO UPDATE SET
+                 value = excluded.value, expires_at_ms = excluded.expires_at_ms
+             WHERE ceremony_states.expires_at_ms <= ?",
+        )
+        .bind(namespace)
+        .bind(key)
+        .bind(value)
+        .bind(deadline(now, ttl)?)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failure("create ceremony state"))?
+        .rows_affected()
+            == 1;
+        if !created {
+            return Ok(sid_plugin::Creation::Held);
+        }
+        // Counted in the same transaction: a limited or failed creation
+        // rolls its count back with it.
+        let count: i64 = sqlx::query_scalar(
+            "INSERT INTO ceremony_counts (namespace, count_key, count, window_ends_ms)
+             VALUES (?, ?, 1, ?)
+             ON CONFLICT (namespace, count_key) DO UPDATE SET
+                 count = CASE WHEN ceremony_counts.window_ends_ms <= ? THEN 1
+                              ELSE ceremony_counts.count + 1 END,
+                 window_ends_ms = CASE WHEN ceremony_counts.window_ends_ms <= ?
+                                       THEN excluded.window_ends_ms
+                                       ELSE ceremony_counts.window_ends_ms END
+             RETURNING count",
+        )
+        .bind(limit.namespace)
+        .bind(limit.key)
+        .bind(deadline(now, limit.window)?)
+        .bind(now)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failure("count in window"))?;
+        if u64::try_from(count).map_err(|_| SidError::Storage(format!("count is {count}")))?
+            > limit.max
+        {
+            return Ok(sid_plugin::Creation::Limited);
+        }
+        Self::commit_mutation(tx, &format!("ceremony:{namespace}:{key}"), ctx).await?;
+        Ok(sid_plugin::Creation::Created)
+    }
+
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,

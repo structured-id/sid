@@ -34,6 +34,12 @@ async fn harness(storage: Arc<dyn StorageBackend>) -> Harness {
     Harness {
         account: Arc::new(AccountServiceImpl::new(
             storage.clone(),
+            Arc::new(sid_authn::otp::OtpService::new(
+                storage.clone(),
+                sid_authn::otp::CodeDelivery {
+                    keys: common::test_key_manager(),
+                },
+            )),
             common::test_jwt().shared_verifier(),
             common::test_revocation(),
         )),

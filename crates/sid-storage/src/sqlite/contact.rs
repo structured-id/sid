@@ -180,8 +180,8 @@ impl SqliteBackend {
         }
         sqlx::query(
             "INSERT INTO profile_emails (id, profile_id, email, label, custom_label, is_primary,
-                verified, verified_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                verified, verified_at, code_confirmed_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(email.id.0)
         .bind(email.profile_id)
@@ -191,6 +191,7 @@ impl SqliteBackend {
         .bind(email.is_primary)
         .bind(email.verified)
         .bind(fmt_dt_opt(email.verified_at))
+        .bind(fmt_dt_opt(email.code_confirmed_at))
         .bind(fmt_dt(&email.created_at))
         .bind(&at)
         .execute(&mut *tx)
@@ -223,6 +224,40 @@ impl SqliteBackend {
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("update email: {e}")))?
+        .rows_affected()
+            == 1;
+        if !updated {
+            return Ok(false);
+        }
+        ctx.record_effect(&email_in_tx(&mut tx, id).await?)?;
+        Self::commit_mutation(tx, &format!("profile_email:{}", id.0), ctx).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn confirm_profile_email_by_code_impl(
+        &self,
+        profile_id: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: Timestamp,
+        mut ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let at = fmt_dt(&at);
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE profile_emails SET verified = 1, verified_at = ?,
+                code_confirmed_at = ?, updated_at = ?
+             WHERE id = ? AND profile_id = ? AND email = ?",
+        )
+        .bind(&at)
+        .bind(&at)
+        .bind(&at)
+        .bind(id.0)
+        .bind(profile_id)
+        .bind(address)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("confirm email: {e}")))?
         .rows_affected()
             == 1;
         if !updated {

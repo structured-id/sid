@@ -172,6 +172,7 @@ pub async fn test_profile_with_contacts_reads_one_state(backend: &dyn StorageBac
                 is_primary: true,
                 verified: false,
                 verified_at: None,
+                code_confirmed_at: None,
                 created_at: now,
                 updated_at: now,
             };

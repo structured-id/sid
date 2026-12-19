@@ -135,6 +135,9 @@ macro_rules! __storage_conformance {
                 test_a_ceremony_state_commits_with_its_owed_work
                 test_a_replacement_commits_with_its_owed_work
                 test_concurrent_replacements_owe_once
+                test_a_creation_never_replaces_a_live_state
+                test_a_recorded_creation_is_not_made_again_after_its_state_expired
+                test_concurrent_creations_owe_once
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],cleanup:
                 test_delete_outbound_dlq_entry
@@ -213,6 +216,7 @@ macro_rules! __storage_conformance {
                 test_directory_user_create_taken_login_writes_nothing
                 test_directory_user_concurrent_create_single_winner
                 test_directory_user_update_applies_every_change
+                test_directory_rewrite_keeps_code_evidence_only_with_its_address
                 test_directory_user_update_missing_writes_nothing
                 test_directory_user_deprovision_ends_access
                 test_directory_group_writes
@@ -520,6 +524,7 @@ macro_rules! __storage_shared_scenarios {
             test_profile_lifecycle_scans test_set_primary_profile_email
             test_register_profile_concurrent_single_winner
             test_register_profile_with_confirmed_email_and_user_handle
+            test_confirm_profile_email_by_code
         );
     };
     (@tests $setup:path, $finish:tt; $($scenario:ident)*) => {

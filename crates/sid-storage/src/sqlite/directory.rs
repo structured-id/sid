@@ -547,7 +547,13 @@ pub(super) async fn upsert_email(tx: &mut WriteTx, email: &ProfileEmail) -> SidR
          ON CONFLICT(id) DO UPDATE SET
             email=excluded.email, label=excluded.label, custom_label=excluded.custom_label,
             is_primary=excluded.is_primary, verified=excluded.verified,
-            verified_at=excluded.verified_at, updated_at=excluded.updated_at",
+            verified_at=excluded.verified_at,
+            -- A directory write never confirms a mailbox: the code evidence
+            -- stays with the address it confirmed, and a new address in its
+            -- place inherits none.
+            code_confirmed_at=CASE WHEN profile_emails.email = excluded.email
+                THEN profile_emails.code_confirmed_at END,
+            updated_at=excluded.updated_at",
     )
     .bind(email.id.0)
     .bind(email.profile_id)

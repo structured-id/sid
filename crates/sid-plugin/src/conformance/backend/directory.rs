@@ -30,6 +30,7 @@ fn email(profile_id: ProfileId, address: &str) -> ProfileEmail {
         is_primary: true,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: now,
         updated_at: now,
     }
@@ -181,6 +182,74 @@ pub async fn test_directory_user_concurrent_create_single_winner(backend: &dyn S
             .unwrap()
             .is_none()
     );
+}
+
+/// A directory rewrite of a contact never confirms its mailbox: a contact
+/// written again with its address keeps the code evidence it has, and one
+/// whose address the directory replaces in place keeps none, whatever the
+/// write carries.
+pub async fn test_directory_rewrite_keeps_code_evidence_only_with_its_address(
+    backend: &dyn StorageBackend,
+) {
+    let (profile, _, _) = provision(backend).await;
+    let mut contact = backend.list_profile_emails(profile.id).await.unwrap()[0].clone();
+    let at = Timestamp::from_second(Timestamp::now().as_second() - 60).unwrap();
+    assert!(
+        backend
+            .confirm_profile_email_by_code(profile.id, contact.id, &contact.email, at, test_audit())
+            .await
+            .unwrap()
+    );
+
+    // Each directory write updates the profile as it stands.
+    let current = |id| async move { backend.get_profile(id).await.unwrap().unwrap() };
+
+    // The same address written again, carrying no evidence: the evidence stays.
+    contact.code_confirmed_at = None;
+    contact.label = EmailLabel::Other;
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Update, current(profile.id).await);
+    write.add_emails.push(contact.clone());
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+    let kept = backend
+        .get_profile_email(contact.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.label, EmailLabel::Other);
+    assert_eq!(kept.code_confirmed_at, Some(at));
+
+    // Another address in its place, even claiming evidence: none is kept.
+    contact.email = format!("moved{}@sid.example.com", tag());
+    contact.code_confirmed_at = Some(at);
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Update, current(profile.id).await);
+    write.add_emails.push(contact.clone());
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+    let moved = backend
+        .get_profile_email(contact.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.email, contact.email);
+    assert_eq!(moved.code_confirmed_at, None);
+
+    // A new contact the directory adds claiming evidence holds none.
+    let mut added = email(profile.id, &format!("added{}@sid.example.com", tag()));
+    added.is_primary = false;
+    added.code_confirmed_at = Some(at);
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Update, current(profile.id).await);
+    write.add_emails.push(added.clone());
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+    let stored = backend.get_profile_email(added.id).await.unwrap().unwrap();
+    assert_eq!(stored.code_confirmed_at, None);
 }
 
 /// An update replaces contacts and metadata and moves principals in one step.

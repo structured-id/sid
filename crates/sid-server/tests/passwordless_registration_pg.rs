@@ -375,7 +375,9 @@ async fn passwordless_registration() {
 /// by its address and as a discoverable credential.
 async fn the_page_registers_a_passkey_account_that_then_signs_in(i: Installation) {
     let principal = address("page");
+    let before_code = jiff::Timestamp::now();
     let context = i.open(Client::Page, &principal).await;
+    let code_accepted_by = jiff::Timestamp::now();
     assert!(
         i.holder(&principal).await.is_none(),
         "nothing before finish"
@@ -395,13 +397,19 @@ async fn the_page_registers_a_passkey_account_that_then_signs_in(i: Installation
         .expect("the account holds its address");
     let principals = i.storage.get_principals_by_profile(profile).await.unwrap();
     assert!(principals[0].verified, "the confirmed address is verified");
+    let contact = i
+        .storage
+        .get_primary_profile_email(profile)
+        .await
+        .unwrap()
+        .expect("its contact");
+    assert!(contact.verified);
+    // The contact keeps when its code was accepted, before the passkey
+    // finished the account, as the evidence its source signs.
+    let confirmed = contact.code_confirmed_at.expect("confirmed by its code");
     assert!(
-        i.storage
-            .get_primary_profile_email(profile)
-            .await
-            .unwrap()
-            .expect("its contact")
-            .verified
+        before_code <= confirmed && confirmed <= code_accepted_by,
+        "{before_code} <= {confirmed} <= {code_accepted_by}"
     );
     let passkeys = i
         .storage

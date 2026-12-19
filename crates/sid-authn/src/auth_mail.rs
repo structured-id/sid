@@ -22,6 +22,9 @@ pub enum AuthMessage {
     /// A code confirming a new registration's address; the secret is the
     /// code.
     RegistrationCode,
+    /// A code confirming that an existing contact's mailbox receives mail;
+    /// the secret is the code.
+    ContactConfirmationCode,
     /// A password reset link; the secret is the link.
     PasswordReset,
 }

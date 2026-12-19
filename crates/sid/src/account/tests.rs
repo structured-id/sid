@@ -141,6 +141,7 @@ fn email(id: ProfileEmailId, label: EmailLabel) -> ProfileEmail {
         is_primary: false,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: now,
         updated_at: now,
     }

@@ -66,6 +66,32 @@ pub struct OtpRequestResult {
     pub resend_available_in: u32,
 }
 
+/// What [`OtpService::request_otp_recorded`] did for its command.
+#[derive(Debug)]
+pub enum Issuance {
+    /// This attempt issued the code, counted and mailed it and recorded the
+    /// command's result.
+    Issued(OtpRequestResult),
+    /// Another attempt of the command stored its session first: its record
+    /// is the answer.
+    Held,
+}
+
+/// What [`OtpService::check_otp`] found.
+#[derive(Debug)]
+pub enum OtpCheck {
+    /// The code is correct: its session's target, and the consumption that
+    /// spends the code with the caller's mutation, which only that commit
+    /// does.
+    Accepted {
+        target: String,
+        consumption: sid_core::models::CeremonyConsumption,
+    },
+    /// The code does not confirm anything, as [`OtpService::verify_otp`]
+    /// would report it.
+    Refused(OtpVerifyResult),
+}
+
 /// Result of verifying an OTP code.
 #[derive(Debug)]
 pub enum OtpVerifyResult {
@@ -95,6 +121,10 @@ pub enum OtpError {
     /// The stored code is not sealed to its issue: it can never be sent.
     #[error("sealed code: {0}")]
     Sealed(String),
+    /// The store refused or failed the code's commit, as it reported it: a
+    /// repeated keyed completion stays recognizable to its command.
+    #[error("store: {0}")]
+    Store(sid_core::Error),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -134,6 +164,10 @@ pub enum OtpPurpose {
     SignIn,
     /// Confirming the address of a new registration.
     Registration,
+    /// Confirming that an existing contact's mailbox receives mail. Its
+    /// target binds the code to that contact and its address; it signs in
+    /// nobody and confirms no login name.
+    ContactConfirmation,
 }
 
 /// An OTP session as the store holds it.
@@ -230,6 +264,58 @@ impl OtpService {
             .await
             .map_err(store_error("store the session with its email"))?;
         Ok((Self::requested(session_id), code))
+    }
+
+    /// Request a code for `purpose` and `target` under `session_id`, the
+    /// identifier its caller's keyed command holds for every attempt, with
+    /// the command's own result and audit `record` builds from the answer.
+    /// The session, its count against the target's limit, its email and
+    /// that record commit in one transaction: a code is issued, counted and
+    /// mailed exactly once for the command, and its result outlives the
+    /// session, so a retry at any time is answered by the command's record,
+    /// never by a second code. [`Issuance::Held`] when another attempt of
+    /// the command stored the session; its record answers this one. A new
+    /// code for the session is only an explicit resend.
+    pub async fn request_otp_recorded(
+        &self,
+        purpose: OtpPurpose,
+        session_id: Uuid,
+        target: &str,
+        destination: CodeDestination<'_>,
+        record: impl FnOnce(&OtpRequestResult) -> sid_core::models::MutationContext,
+    ) -> Result<Issuance, OtpError> {
+        let destination = match destination {
+            CodeDestination::Email(address) => Some(address.to_string()),
+            CodeDestination::None => None,
+        };
+        let (session, _code) = self.issue(purpose, session_id, target, destination).await?;
+        let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
+        let requested = Self::requested(session_id);
+        let ctx = record(&requested).with_work(Self::email(session_id, &session));
+        match self
+            .ceremonies
+            .create_ceremony_state(
+                SESSIONS,
+                &session_id.to_string(),
+                &data,
+                OTP_RETENTION,
+                &sid_plugin::WindowLimit {
+                    namespace: REQUESTS,
+                    key: target,
+                    window: RATE_LIMIT_WINDOW,
+                    max: RATE_LIMIT_MAX,
+                },
+                ctx,
+            )
+            .await
+            .map_err(OtpError::Store)?
+        {
+            sid_plugin::Creation::Created => Ok(Issuance::Issued(requested)),
+            sid_plugin::Creation::Held => Ok(Issuance::Held),
+            sid_plugin::Creation::Limited => Err(OtpError::RateLimited {
+                wait_seconds: RATE_LIMIT_WINDOW.as_secs(),
+            }),
+        }
     }
 
     /// The live session under `key` requested for `purpose`: `None` when it
@@ -448,6 +534,56 @@ impl OtpService {
             expires_in_seconds: OTP_EXPIRY.as_secs() as u32,
             resend_available_in: 120,
         }
+    }
+
+    /// Check `code` against session `session_id` of `purpose` without
+    /// spending it: a correct code is answered with the session's target
+    /// and its consumption, which the caller's mutation commits
+    /// ([`sid_core::models::MutationContext::consuming`]), so the code is
+    /// spent exactly when that mutation commits and stays usable when it
+    /// does not. Every check counts one attempt, and the session ends at the
+    /// limit and at expiry, as [`Self::verify_otp`].
+    pub async fn check_otp(
+        &self,
+        purpose: OtpPurpose,
+        session_id: &Uuid,
+        code: &str,
+    ) -> Result<OtpCheck, OtpError> {
+        let key = session_id.to_string();
+        let Some(read) = self.live_for(&key, purpose).await? else {
+            return Ok(OtpCheck::Refused(OtpVerifyResult::SessionNotFound));
+        };
+        if Timestamp::now() >= read.session.expires_at {
+            self.end(&key, &read).await?;
+            return Ok(OtpCheck::Refused(OtpVerifyResult::Expired));
+        }
+        let attempt = self
+            .ceremonies
+            .count_in_window(ATTEMPTS, &key, OTP_RETENTION)
+            .await
+            .map_err(store_error("count attempt"))?;
+        if attempt > MAX_ATTEMPTS {
+            self.end(&key, &read).await?;
+            return Ok(OtpCheck::Refused(OtpVerifyResult::MaxAttempts));
+        }
+        if !verify_code(code, &read.session.code_hash) {
+            let remaining = MAX_ATTEMPTS - attempt;
+            if remaining == 0 {
+                self.end(&key, &read).await?;
+                return Ok(OtpCheck::Refused(OtpVerifyResult::MaxAttempts));
+            }
+            return Ok(OtpCheck::Refused(OtpVerifyResult::InvalidCode {
+                remaining_attempts: remaining as u32,
+            }));
+        }
+        Ok(OtpCheck::Accepted {
+            target: read.session.target,
+            consumption: sid_core::models::CeremonyConsumption {
+                namespace: SESSIONS,
+                key,
+                stored: read.bytes,
+            },
+        })
     }
 
     /// Verify an OTP code against a session. Each call counts one attempt

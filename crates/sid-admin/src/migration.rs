@@ -182,6 +182,8 @@ impl MigrationImportService {
             is_primary: true,
             verified: user.email_verified,
             verified_at: None,
+            // An imported flag is no code the mailbox returned here.
+            code_confirmed_at: None,
             created_at: now,
             updated_at: now,
         };

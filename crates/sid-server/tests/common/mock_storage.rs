@@ -2307,6 +2307,39 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
         }
         Ok(())
     }
+    // Checked and written apart: the double serves one test caller at a
+    // time; the real stores decide it in one transaction (conformance).
+    async fn create_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: std::time::Duration,
+        limit: &sid_plugin::WindowLimit<'_>,
+        ctx: MutationContext,
+    ) -> SidResult<sid_plugin::Creation> {
+        if self
+            .ceremonies
+            .read_ceremony_state(namespace, key)
+            .await?
+            .is_some()
+        {
+            return Ok(sid_plugin::Creation::Held);
+        }
+        if self
+            .ceremonies
+            .count_in_window(limit.namespace, limit.key, limit.window)
+            .await?
+            > limit.max
+        {
+            return Ok(sid_plugin::Creation::Limited);
+        }
+        self.inner.lock().unwrap().owe(&ctx)?;
+        self.ceremonies
+            .put_ceremony_state(namespace, key, value, ttl)
+            .await?;
+        Ok(sid_plugin::Creation::Created)
+    }
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,
@@ -3666,6 +3699,32 @@ impl StorageBackend for MockStorage {
         if let Some(custom) = &settings.custom_label {
             email.custom_label = custom.clone();
         }
+        email.updated_at = at;
+        audit.record_effect(&email)?;
+        inner.owe(&audit)?;
+        inner.profile_emails.insert(id.0, email);
+        Ok(true)
+    }
+    async fn confirm_profile_email_by_code(
+        &self,
+        profile_id: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: jiff::Timestamp,
+        mut audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(mut email) = inner
+            .profile_emails
+            .get(&id.0)
+            .filter(|e| e.profile_id == profile_id && e.email == address)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        email.verified = true;
+        email.verified_at = Some(at);
+        email.code_confirmed_at = Some(at);
         email.updated_at = at;
         audit.record_effect(&email)?;
         inner.owe(&audit)?;

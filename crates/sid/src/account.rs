@@ -11,14 +11,17 @@ use std::sync::Arc;
 
 use prost::Message;
 use sid_authn::caller::Caller;
+use sid_authn::credential_enrollment::{EnrollmentError, authorize_binding, binding_fence};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
+use sid_authn::otp::{CodeDestination, Issuance, OtpCheck, OtpError, OtpPurpose, OtpService};
 use sid_core::Error as SidError;
 use sid_core::models::consent::{ClaimDecision, ClaimGrantChange, ClaimType as DomainClaimType};
 use sid_core::models::profile_email::{EmailLabel, ProfileEmailId};
 use sid_core::models::profile_phone::{PhoneLabel, ProfilePhoneId};
+use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuditEntry, EmailSettings, MutationContext, OperationContext, PhoneSettings, ProfileEmail,
-    ProfileId, ProfilePhone,
+    ProfileId, ProfilePhone, Session,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::account::account_service as keyed;
@@ -60,6 +63,18 @@ pub enum AccountError {
     /// The caller's Profile has no such email.
     #[error("email {} not found", .0.0)]
     EmailNotFound(ProfileEmailId),
+    /// The caller's sign-in may not change the account's contacts now.
+    #[error(transparent)]
+    Authority(#[from] EnrollmentError),
+    /// A contact's code was refused (its limit, the delivery backlog).
+    #[error(transparent)]
+    Code(#[from] OtpError),
+    /// The code is wrong, expired, spent or of another contact.
+    #[error("the code is not valid for this contact")]
+    CodeInvalid,
+    /// The contact changed or was removed since its code was sent.
+    #[error("email {} changed since its code was sent", .0.0)]
+    ContactChanged(ProfileEmailId),
 }
 
 impl From<AccountError> for Effect<AccountError> {
@@ -101,14 +116,75 @@ fn email_id(id: Option<&sid_ids_proto::ProfileEmailId>) -> Result<ProfileEmailId
     Ok(ProfileEmailId(wire_id(id, "email_id")?.into_uuid()))
 }
 
+/// The code-session target of a contact confirmation: the code is bound to
+/// the caller's Profile, the contact and the exact address it is sent to,
+/// and its request limit counts per contact address.
+fn confirmation_target(profile_id: ProfileId, email: &ProfileEmail) -> String {
+    format!("contact:{profile_id}:{}:{}", email.id.0, email.email)
+}
+
 /// The self-service account of one installation.
 pub struct Account {
     storage: Arc<dyn StorageBackend>,
+    /// The shared email code verifier, used with the contact-confirmation
+    /// purpose.
+    codes: Arc<OtpService>,
+    /// The login requirements the installation's sign-ins follow: whether a
+    /// passkey counts as a second factor decides the account's established
+    /// assurance.
+    login_policy: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
 }
 
 impl Account {
-    pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
-        Self { storage }
+    /// The account over `storage`, with the installation's default login
+    /// requirements until the host states its own
+    /// ([`Self::with_login_policy`]).
+    pub fn new(storage: Arc<dyn StorageBackend>, codes: Arc<OtpService>) -> Self {
+        Self {
+            storage,
+            codes,
+            login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(
+                &sid_core::models::SecurityPolicy::ce_default(),
+            )),
+        }
+    }
+
+    /// Read the login requirements from `source`, the host's policy, as the
+    /// installation's sign-ins do.
+    pub fn with_login_policy(
+        mut self,
+        source: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+    ) -> Self {
+        self.login_policy = source;
+        self
+    }
+
+    /// Refuse unless the caller's own sign-in may change the account's
+    /// contacts now: not provisional, at the account's established
+    /// assurance (a second factor where the account has one) and fresh, as
+    /// for binding a credential. Contact proof alone never refreshes it. The
+    /// sign-in as checked, whose fence a change commits under.
+    async fn contact_authority(&self, caller: &Caller) -> Result<Session, AccountError> {
+        caller
+            .require_interactive()
+            .map_err(EnrollmentError::Caller)?;
+        let session = sid_core::models::SessionId::parse(&caller.session_id)
+            .map_err(|_| EnrollmentError::SessionInvalid)?;
+        // Whether a passkey is a second factor, by the policy in force, as
+        // every sign-in judges it.
+        let passkey_satisfies_mfa =
+            crate::sign_in::organization_requirements(self.login_policy.as_ref())
+                .await
+                .map_err(|e| internal("read the login policy", e))?
+                .passkey_satisfies_mfa;
+        Ok(authorize_binding(
+            self.storage.as_ref(),
+            caller.profile_id,
+            session,
+            AuthLevel::Standard,
+            passkey_satisfies_mfa,
+        )
+        .await?)
     }
 
     /// `profile_id`'s phone `id` as stored; not found for another profile's.
@@ -604,6 +680,7 @@ impl Account {
                     is_primary: req.is_primary,
                     verified: false,
                     verified_at: None,
+                    code_confirmed_at: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -709,6 +786,155 @@ impl Account {
                 {
                     return Err(AccountError::EmailNotFound(email_id).into());
                 }
+                Ok(command.recorded_effect(&*self.storage).await?)
+            })
+            .await
+            .map_err(CommandError::refusal)?;
+        email_to_proto(&email)
+    }
+
+    /// Send a single-use code to one of the caller's own contacts, bound to
+    /// that contact and the address it holds now. Refused unless the
+    /// caller's sign-in may change the account's contacts now. A retry with
+    /// the same key answers the code request the first attempt made.
+    pub async fn request_email_contact_code(
+        &self,
+        caller: &Caller,
+        operation: OperationContext,
+        req: v1a::RequestEmailContactCodeRequest,
+    ) -> Result<v1a::RequestEmailContactCodeResponse, AccountError> {
+        let email_id = email_id(req.email_id.as_ref())?;
+        let profile_id = caller.profile_id;
+        let signed_in = self.contact_authority(caller).await?;
+        let command =
+            KeyedCommand::by_profile::<keyed::RequestEmailContactCode>(profile_id, operation, &req);
+        // Every attempt of this command names one code session, bound before
+        // any code or email exists.
+        let session = command
+            .resource_id(&*self.storage)
+            .await
+            .map_err(AccountError::Operation)?;
+        let answer = |requested: &sid_authn::otp::OtpRequestResult| {
+            sid_ids::OtpSessionId::from_uuid(requested.session_id)
+                .map(|id| v1a::RequestEmailContactCodeResponse {
+                    otp_session_id: Some(id.into()),
+                    expires_in_seconds: requested.expires_in_seconds,
+                    code_length: requested.code_length,
+                })
+                .map_err(|e| internal("email code session id", e))
+        };
+        command
+            .execute(&*self.storage, || async {
+                let email = self.owned_email(profile_id, email_id).await?;
+                let mut response = None;
+                // The session, its count, its email, this command's result
+                // and its audit commit together: one code for the command,
+                // whose record answers every later attempt.
+                let issued = self
+                    .codes
+                    .request_otp_recorded(
+                        OtpPurpose::ContactConfirmation,
+                        session,
+                        &confirmation_target(profile_id, &email),
+                        CodeDestination::Email(&email.email),
+                        |requested| {
+                            let answered = answer(requested);
+                            let result = answered
+                                .as_ref()
+                                .map(Message::encode_to_vec)
+                                .unwrap_or_default();
+                            response = Some(answered);
+                            own_ctx(
+                                profile_id,
+                                "email.confirmation_code_requested",
+                                email_id.0.to_string(),
+                            )
+                            .fenced_by(binding_fence(&signed_in))
+                            .with_operation(command.completion(result))
+                        },
+                    )
+                    .await;
+                match issued {
+                    Ok(Issuance::Issued(_)) => {
+                        info!("Confirmation code requested for email {}", email_id.0);
+                        Ok(response
+                            .ok_or_else(|| internal("email code request", "no answer"))??)
+                    }
+                    // Another attempt stored the command's session with its
+                    // record, which answers this one.
+                    Ok(Issuance::Held) => {
+                        Err(AccountError::Operation(OperationError::OutcomeUnknown).into())
+                    }
+                    Err(OtpError::Store(e)) => Err(Effect::Store(e)),
+                    Err(other) => Err(AccountError::Code(other).into()),
+                }
+            })
+            .await
+            .map_err(CommandError::refusal)
+    }
+
+    /// Confirm one of the caller's own contacts with the code its mailbox
+    /// returned: verified, and confirmed by that code at the time it was
+    /// accepted, in one audited write that also spends the code: a
+    /// confirmation that does not commit leaves its code usable. The code
+    /// binds the contact and the address it was sent to; a contact changed
+    /// or removed since is not confirmed. A retry with the same key answers
+    /// the contact as that confirmation left it, its time unmoved.
+    pub async fn confirm_email_contact_code(
+        &self,
+        caller: &Caller,
+        operation: OperationContext,
+        req: v1a::ConfirmEmailContactCodeRequest,
+    ) -> Result<v1::ProfileEmail, AccountError> {
+        let email_id = email_id(req.email_id.as_ref())?;
+        let session = wire_id(req.otp_session_id.as_ref(), "otp_session_id")?.into_uuid();
+        if req.code.is_empty() {
+            return Err(AccountError::MissingField("code"));
+        }
+        let profile_id = caller.profile_id;
+        let signed_in = self.contact_authority(caller).await?;
+        let command =
+            KeyedCommand::by_profile::<keyed::ConfirmEmailContactCode>(profile_id, operation, &req);
+        let email: ProfileEmail = command
+            .execute_recorded(&*self.storage, || async {
+                let (target, consumption) = match self
+                    .codes
+                    .check_otp(OtpPurpose::ContactConfirmation, &session, &req.code)
+                    .await
+                    .map_err(AccountError::from)?
+                {
+                    OtpCheck::Accepted {
+                        target,
+                        consumption,
+                    } => (target, consumption),
+                    OtpCheck::Refused(_) => return Err(AccountError::CodeInvalid.into()),
+                };
+                let accepted_at = jiff::Timestamp::now();
+                // The code names the contact and the exact address it went
+                // to: a code of another contact confirms nothing here.
+                let prefix = format!("contact:{profile_id}:{}:", email_id.0);
+                let Some(address) = target.strip_prefix(&prefix) else {
+                    return Err(AccountError::CodeInvalid.into());
+                };
+                // The code is spent by this commit alone: one that writes
+                // nothing leaves it usable, and of two confirmations with
+                // it one commits.
+                let ctx = own_ctx(profile_id, "email.confirmed", email_id.0.to_string())
+                    .fenced_by(binding_fence(&signed_in))
+                    .with_operation(command.effect_completion())
+                    .consuming(consumption);
+                match self
+                    .storage
+                    .confirm_profile_email_by_code(profile_id, email_id, address, accepted_at, ctx)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Err(AccountError::ContactChanged(email_id).into()),
+                    // Spent or ended meanwhile by another confirmation.
+                    Err(SidError::Expired(_)) => return Err(AccountError::CodeInvalid.into()),
+                    Err(e) => return Err(e.into()),
+                }
+                info!("Email {} confirmed by code", email_id.0);
                 Ok(command.recorded_effect(&*self.storage).await?)
             })
             .await

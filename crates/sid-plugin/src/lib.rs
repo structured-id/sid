@@ -51,8 +51,8 @@ pub use auth::{AuthContext, AuthProvider, AuthResult};
 pub use blob_store::BlobStore;
 pub use cache::{CacheBackend, CacheError, CacheResult, NoCacheBackend};
 pub use ceremony_state::{
-    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, InProcessCeremonyState,
-    SingleUseAdmissions,
+    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, Creation,
+    InProcessCeremonyState, SingleUseAdmissions, WindowLimit,
 };
 pub use client_registry::ClientResourceRegistry;
 pub use credential_store::CredentialStore;
