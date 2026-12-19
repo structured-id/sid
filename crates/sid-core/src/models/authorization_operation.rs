@@ -117,7 +117,17 @@ impl ClaimChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorizationDecision {
     /// Grant the reviewed scopes with these claim choices.
-    Approve { choices: Vec<ClaimChoice> },
+    Approve {
+        /// The choices on the claims the client asked for: what it is
+        /// granted.
+        choices: Vec<ClaimChoice>,
+        /// The choices on the claims only the recipient's approved
+        /// disclosure decided, which the review showed as part of that
+        /// disclosure's whole replacement: they replace the disclosure,
+        /// never grant the client. Kept with the decision so a repeat is
+        /// judged on the whole decision.
+        disclosed_only: Vec<ClaimChoice>,
+    },
     /// Refuse this request; earlier grants are not affected.
     Deny,
 }

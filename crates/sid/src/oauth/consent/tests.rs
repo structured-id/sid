@@ -77,9 +77,12 @@ fn a_claim_without_a_value_cannot_be_shared() {
 }
 
 /// A retry matches the recorded decision only as a first submission of it
-/// would have passed: one choice per requested claim, the recorded sharing
-/// for a recorded claim, and not sharing for one the review showed without
-/// a value. A missing claim, a duplicate or another sharing is no retry.
+/// would have passed: one choice per reviewed claim, the client's and those
+/// only the recipient's disclosure decided, the recorded sharing for a
+/// recorded claim, and not sharing for one the review showed without a
+/// value. A missing claim, a duplicate or another sharing is no retry. Bug
+/// prevented: a repeat after a lost reply changing or dropping the decision
+/// on another application's disclosed field and passing as the same one.
 #[test]
 fn a_retry_matches_only_the_recorded_decision() {
     let mut shown = shown();
@@ -96,6 +99,14 @@ fn a_retry_matches_only_the_recorded_decision() {
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
     ];
+    // The review also showed the given name, decided only by the
+    // recipient's approved disclosure: shared, as part of its replacement.
+    let given_name = sid_core::models::ClaimChoice {
+        name: "given_name".into(),
+        claim_type: sid_core::models::consent::ClaimType::Data,
+        sharing: ClaimSharing::Static,
+        disclosed: None,
+    };
     let recorded = AuthorizationDecision::Approve {
         choices: reviewed_choices(
             &requests(),
@@ -103,35 +114,53 @@ fn a_retry_matches_only_the_recorded_decision() {
             first.iter().map(|(n, s)| ((*n).to_string(), *s)).collect(),
         )
         .unwrap(),
+        disclosed_only: vec![given_name],
     };
     let same =
         |given: &[(&str, ClaimSharing)]| same_choices(&requests(), &recorded, &submitted(given));
+    let whole = [
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
+    ];
 
-    assert!(same(&first));
+    assert!(same(&whole));
     assert!(same(&[
+        ("given_name", ClaimSharing::Static),
         ("phone", ClaimSharing::None),
         ("email", ClaimSharing::Subscribed),
     ]));
     assert!(!same(&[("email", ClaimSharing::Subscribed)]));
-    // A claim outside the operation's own request is one only the
-    // recipient's approved disclosure decided: it went into that disclosure,
-    // not into the client's decision, so a retry is judged without it.
+    // The disclosure's own claim is part of the decision: leaving it out or
+    // deciding it otherwise is no repeat.
+    assert!(!same(&first));
+    assert!(!same(&[
+        ("email", ClaimSharing::Subscribed),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::None),
+    ]));
+    // A further claim not shared is one the review showed without a value.
     assert!(same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
         ("name", ClaimSharing::None),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("email", ClaimSharing::None),
+        ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Subscribed),
         ("phone", ClaimSharing::Static),
+        ("given_name", ClaimSharing::Static),
     ]));
     assert!(!same(&[
         ("email", ClaimSharing::Static),
         ("phone", ClaimSharing::None),
+        ("given_name", ClaimSharing::Static),
     ]));
     assert!(!same_choices(
         &requests(),

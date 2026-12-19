@@ -168,11 +168,6 @@ pub struct PresentedSignIn<'a> {
     /// the evidence owner at that approval: the latest committed one, read
     /// for this sign-in; none before any.
     pub approved: Option<&'a sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
-    /// This sign-in is the one whose approval committed `approved`: it may
-    /// deliver that disclosure as the whole replacement it authorized. A
-    /// later sign-in answers only its own request, never a whole
-    /// replacement, however many fields it asks.
-    pub replaces: bool,
 }
 
 /// The version of an own Profile's fields the owner of its evidence holds
@@ -232,14 +227,11 @@ pub struct SiteDisclosure {
     /// declined, in the request's order: neither a missing value nor an
     /// undecided claim.
     pub declined: Vec<String>,
-}
-
-/// How one sign-in answers a site's request: the holder's decision for it,
-/// and the operation that completes the sign-in, if any.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SiteAnswer<'a> {
-    pub(crate) disclosure: Option<&'a SiteDisclosure>,
-    pub(crate) operation: Option<sid_core::models::AuthorizationOperationId>,
+    /// Every claim the site's signed request names, values and
+    /// verifications alike, in its order: a presentation transfers the whole
+    /// approved disclosure only where this request names every claim that
+    /// disclosure decides and it answers each as decided.
+    pub requested: Vec<String>,
 }
 
 /// Why no proof was made for a sign-in.
@@ -425,13 +417,9 @@ impl OAuth {
         profile_id: ProfileId,
         nonce: Option<&str>,
         redirect_uri: &str,
-        answer: SiteAnswer<'_>,
+        disclosure: Option<&SiteDisclosure>,
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
-        let SiteAnswer {
-            disclosure,
-            operation,
-        } = answer;
         if issuer.recipient_org == self.installation_org {
             return Ok(None);
         }
@@ -470,10 +458,6 @@ impl OAuth {
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,
-                // Only the operation whose approval committed the disclosure
-                // delivers it as the whole replacement it authorized.
-                replaces: operation.is_some()
-                    && approved.as_ref().map(|a| a.decided_by) == operation,
                 approved: approved.as_ref(),
             })
             .await

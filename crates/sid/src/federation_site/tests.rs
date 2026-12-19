@@ -330,9 +330,8 @@ struct RecordedPresentations {
     approved: std::sync::Mutex<Vec<Given>>,
     /// The claims each proof was told the holder declined.
     declined: std::sync::Mutex<Vec<Vec<String>>>,
-    /// Whether each proof delivered the replacement its own approval
-    /// committed.
-    replaces: std::sync::Mutex<Vec<bool>>,
+    /// The claims each proof's site request named.
+    requested: std::sync::Mutex<Vec<Vec<String>>>,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -342,7 +341,7 @@ impl RecordedPresentations {
             asked: Default::default(),
             approved: Default::default(),
             declined: Default::default(),
-            replaces: Default::default(),
+            requested: Default::default(),
             storage,
         }
     }
@@ -456,7 +455,12 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             .lock()
             .unwrap()
             .push(sign_in.approved.map(|a| (a.revision, a.sealed.clone())));
-        self.replaces.lock().unwrap().push(sign_in.replaces);
+        self.requested.lock().unwrap().push(
+            sign_in
+                .disclosure
+                .map(|d| d.requested.clone())
+                .unwrap_or_default(),
+        );
         self.declined.lock().unwrap().push(
             sign_in
                 .disclosure
@@ -1303,9 +1307,10 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         [("middle_name".to_owned(), "Petrovich".to_owned())],
         "Y is presented only what it asked for"
     );
-    assert!(
-        presented.replaces.lock().unwrap().last().copied().unwrap(),
-        "Y's approval committed the replacement it delivers"
+    // Y's request names only its own claim: no whole transfer for B.
+    assert_eq!(
+        presented.requested.lock().unwrap().last().unwrap(),
+        &["middle_name".to_owned()]
     );
     let (y_revision, y_sealed) = presented
         .approved
@@ -1350,9 +1355,9 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .flatten()
         .unwrap();
     assert_eq!(x_revision, y_revision);
-    assert!(
-        !presented.replaces.lock().unwrap().last().copied().unwrap(),
-        "a later entry answers only its own request"
+    assert_eq!(
+        presented.requested.lock().unwrap().last().unwrap(),
+        &["given_name".to_owned()]
     );
     assert!(
         String::from_utf8(x_sealed)

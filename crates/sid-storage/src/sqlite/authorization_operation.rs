@@ -415,7 +415,8 @@ impl AuthorizationOperationStore for SqliteBackend {
         .execute(&mut *tx)
         .await
         .map_err(storage("record an authorization decision"))?;
-        if let AuthorizationDecision::Approve { choices } = decision {
+        // The client is granted its own choices only.
+        if let AuthorizationDecision::Approve { choices, .. } = decision {
             store_consent(&mut tx, &decided.approved_consent(current, choices)).await?;
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;

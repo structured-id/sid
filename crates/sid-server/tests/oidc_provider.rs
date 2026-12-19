@@ -2460,7 +2460,10 @@ async fn decide(
 }
 
 fn approval() -> sid_core::models::AuthorizationDecision {
-    sid_core::models::AuthorizationDecision::Approve { choices: vec![] }
+    sid_core::models::AuthorizationDecision::Approve {
+        choices: vec![],
+        disclosed_only: vec![],
+    }
 }
 
 /// An authorization no stored consent covers is held for the user's decision
@@ -3670,7 +3673,10 @@ async fn only_the_holders_decision_lets_a_client_without_claims_in() {
     decide(
         &browser,
         operation,
-        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+        sid_core::models::AuthorizationDecision::Approve {
+            choices: vec![],
+            disclosed_only: vec![],
+        },
     )
     .await;
     assert!(redirect_query(&browser.get(&continuation).await, REDIRECT_URI).contains_key("code"));
@@ -3703,7 +3709,10 @@ async fn a_decided_request_reads_no_profile_values() {
     decide(
         &browser,
         operation,
-        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+        sid_core::models::AuthorizationDecision::Approve {
+            choices: vec![],
+            disclosed_only: vec![],
+        },
     )
     .await;
     assert!(redirect_query(&browser.get(&continuation).await, REDIRECT_URI).contains_key("code"));
@@ -3894,7 +3903,10 @@ async fn the_continuation_keeps_the_requested_assurance() {
     decide(
         &browser,
         raised.id,
-        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+        sid_core::models::AuthorizationDecision::Approve {
+            choices: vec![],
+            disclosed_only: vec![],
+        },
     )
     .await;
     let issuer = browser.authorize.trim_end_matches("/oauth2/authorize");
@@ -3951,7 +3963,10 @@ async fn an_approved_operation_that_expired_issues_no_code() {
     decide(
         &browser,
         live.id,
-        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+        sid_core::models::AuthorizationDecision::Approve {
+            choices: vec![],
+            disclosed_only: vec![],
+        },
     )
     .await;
     let continued =
@@ -3975,7 +3990,10 @@ async fn an_approved_operation_that_expired_issues_no_code() {
     decide(
         &browser,
         lapsing.id,
-        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+        sid_core::models::AuthorizationDecision::Approve {
+            choices: vec![],
+            disclosed_only: vec![],
+        },
     )
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
@@ -4039,7 +4057,10 @@ async fn the_consent_page_reads_its_context_by_the_operations_continuation() {
     decide(
         &browser,
         operation,
-        sid_core::models::AuthorizationDecision::Approve { choices: vec![] },
+        sid_core::models::AuthorizationDecision::Approve {
+            choices: vec![],
+            disclosed_only: vec![],
+        },
     )
     .await;
     assert!(sign_in_context(svc, &rd, None).await.is_ok());

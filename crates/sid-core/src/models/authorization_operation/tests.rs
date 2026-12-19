@@ -85,6 +85,7 @@ fn choice(name: &str, sharing: ClaimSharing) -> ClaimChoice {
 fn approve() -> AuthorizationDecision {
     AuthorizationDecision::Approve {
         choices: vec![choice("email", ClaimSharing::Static)],
+        disclosed_only: Vec::new(),
     }
 }
 

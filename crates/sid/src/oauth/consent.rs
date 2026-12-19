@@ -658,18 +658,20 @@ impl OAuth {
                     ),
                 };
                 // The client is granted only what it asked for; the rest of
-                // the review replaced the recipient's disclosure alone.
-                let choices: Vec<_> = reviewed_all
-                    .into_iter()
-                    .filter(|c| {
+                // the review replaced the recipient's disclosure alone. Both
+                // are kept with the decision.
+                let (choices, disclosed_only): (Vec<_>, Vec<_>) =
+                    reviewed_all.into_iter().partition(|c| {
                         operation
                             .claim_requests
                             .iter()
                             .any(|r| r.claim_name == c.name)
-                    })
-                    .collect();
+                    });
                 (
-                    AuthorizationDecision::Approve { choices },
+                    AuthorizationDecision::Approve {
+                        choices,
+                        disclosed_only,
+                    },
                     reviewed.shown,
                     held,
                     replacement,
@@ -753,26 +755,33 @@ fn same_choices(
 ) -> bool {
     match (recorded, submitted) {
         (AuthorizationDecision::Deny, SubmittedDecision::Deny) => true,
-        // Compared on the operation's own claims: a claim only the
-        // recipient's disclosure decided went into that disclosure, not
-        // into the client's decision.
-        (AuthorizationDecision::Approve { choices }, SubmittedDecision::Approve(submitted)) => {
-            submitted
-                .iter()
-                .filter(|(name, _)| requests.iter().any(|r| r.claim_name == *name))
-                .count()
-                == requests.len()
-                && requests.iter().all(|request| {
-                    let mut given = submitted
-                        .iter()
-                        .filter(|(name, _)| *name == request.claim_name);
-                    let (Some((_, sharing)), None) = (given.next(), given.next()) else {
-                        return false;
-                    };
-                    match choices.iter().find(|c| c.name == request.claim_name) {
-                        Some(choice) => choice.sharing == *sharing,
-                        None => *sharing == ClaimSharing::None,
-                    }
+        // The whole decision of the review: every claim of the operation and
+        // every claim only the recipient's disclosure decided, each once with
+        // its recorded sharing. A further claim may only be one the review
+        // showed without a value, which recorded no choice.
+        (
+            AuthorizationDecision::Approve {
+                choices,
+                disclosed_only,
+            },
+            SubmittedDecision::Approve(submitted),
+        ) => {
+            let recorded = |name: &str| {
+                choices
+                    .iter()
+                    .chain(disclosed_only)
+                    .find(|c| c.name == name)
+                    .map(|c| c.sharing)
+            };
+            let once = |name: &str| submitted.iter().filter(|(n, _)| n == name).count() == 1;
+            requests.iter().all(|r| once(&r.claim_name))
+                && disclosed_only.iter().all(|c| once(&c.name))
+                && submitted.iter().all(|(name, sharing)| {
+                    once(name)
+                        && match recorded(name) {
+                            Some(recorded) => recorded == *sharing,
+                            None => *sharing == ClaimSharing::None,
+                        }
                 })
         }
         _ => false,

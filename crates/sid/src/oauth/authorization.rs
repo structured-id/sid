@@ -770,6 +770,7 @@ impl OAuth {
             presented,
             approved,
             declined,
+            requested: requested.iter().map(|r| r.claim_name.clone()).collect(),
         }))
     }
 
@@ -919,10 +920,7 @@ impl OAuth {
                 profile_id,
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
-                super::SiteAnswer {
-                    disclosure: disclosure.as_ref(),
-                    operation,
-                },
+                disclosure.as_ref(),
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(

@@ -493,7 +493,10 @@ impl AuthorizationOperationStore for PostgresBackend {
             return Ok(DecisionOutcome::Stale);
         }
         store_decided(&mut tx, &decided).await?;
-        if let (AuthorizationDecision::Approve { choices }, Some(current)) = (decision, current) {
+        // The client is granted its own choices only; the rest replaced the
+        // recipient's disclosure.
+        if let (AuthorizationDecision::Approve { choices, .. }, Some(current)) = (decision, current)
+        {
             let consent = decided.approved_consent(Some(current), choices);
             store_consent(&mut tx, &consent).await?;
         }

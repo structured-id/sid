@@ -2051,7 +2051,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                 return Ok(DecisionOutcome::Stale);
             }
         }
-        if let AuthorizationDecision::Approve { choices } = decision {
+        if let AuthorizationDecision::Approve { choices, .. } = decision {
             let held_consent = inner
                 .consents
                 .values()
