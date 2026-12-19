@@ -26,6 +26,29 @@ pr_branch_prefix = "release-plz-"
 # Publish only when the release PR is merged, not on every push.
 release_always = false
 
+# release-plz's default entries, plus what breaks under a breaking one: the
+# text of its BREAKING CHANGE footer, wrapped lines joined. Each entry links
+# the pull request its squash commit names. The GitHub release takes its
+# notes from the changelog, so whoever upgrades reads it there. Without a
+# footer the description is the title again and is not repeated.
+[changelog]
+body = '''
+
+## [{{ version }}]{%- if release_link -%}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+
+{% for commit in commits %}
+{%- if commit.scope -%}
+- *({{commit.scope}})* {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{link.text}}]({{link.href}}) {% endfor -%}){% endif %}
+{% else -%}
+- {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{link.text}}]({{link.href}}) {% endfor -%}){% endif %}
+{% endif -%}
+{% if commit.breaking and commit.breaking_description and commit.breaking_description != commit.message %}  - {{ commit.breaking_description | trim | split(pat="\n") | join(sep=" ") }}
+{% endif -%}
+{% endfor -%}
+{% endfor %}'''
+
 [[package]]
 name = "sid-server"
 release = true
