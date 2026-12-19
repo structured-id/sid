@@ -4074,6 +4074,8 @@ fn email_request() -> sid_proto::sid::v1::common::ClaimRequest {
         subscription: ClaimSubscription::Preferred as i32,
         r#type: ClaimType::Data as i32,
         justification: Some("Receipts are sent there.".into()),
+        // Read back as registered.
+        requires_verification: true,
     }
 }
 

@@ -166,13 +166,23 @@ pub fn claim_requests_from_wire(
             }
             _ => {}
         }
-        requests.push(ClaimRequest {
+        let request = ClaimRequest {
             claim_name: name,
             level,
             subscription,
             claim_type,
             justification,
-        });
+            requires_verification: request.requires_verification,
+        };
+        // A verification is required only of a value: an attestation claim
+        // is a verification already.
+        if !request.is_coherent() {
+            return Err(format!(
+                "claim {}: only a data claim requires its verification",
+                request.claim_name
+            ));
+        }
+        requests.push(request);
     }
     Ok(requests)
 }

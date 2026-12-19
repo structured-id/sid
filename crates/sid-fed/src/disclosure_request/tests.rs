@@ -83,6 +83,7 @@ fn claim(name: &str, level: ClaimLevel) -> RequestedClaim {
         level,
         subscription: ClaimSubscription::None,
         justification: None,
+        requires_verification: false,
     }
 }
 
@@ -267,6 +268,42 @@ fn a_request_has_one_spelling() {
     extra["scope"] = json!("profile");
     assert!(matches!(
         DisclosureRequest::read(&serde_json::to_vec(&extra).unwrap()),
+        Err(DisclosureRequestError::Statement(_))
+    ));
+}
+
+// A value required with its verification is signed and read back as one
+// claim that requires it; the requirement has one spelling (written only as
+// `true`) and is refused for an attestation, which is a verification alone.
+// Bug prevented: the requirement lost on its way to the issuer, so the value
+// is disclosed without the verification the site needs, or one claim
+// carried with two spellings that verify differently.
+#[test]
+fn a_value_s_verification_is_signed_with_its_claim() {
+    let verified_email = RequestedClaim {
+        requires_verification: true,
+        ..claim("email", ClaimLevel::Required)
+    };
+    let request = requested(vec![verified_email.clone()]);
+    let read = verify(&signed_by(&request.payload(), SITE_KEY), &ENTRY).unwrap();
+    assert_eq!(read.claims, vec![verified_email.clone()]);
+
+    let statement: serde_json::Value = serde_json::from_slice(&request.payload()).unwrap();
+    let written = |member: serde_json::Value| {
+        let mut changed = statement.clone();
+        changed["claims"][0]["requires_verification"] = member;
+        serde_json::to_vec(&changed).unwrap()
+    };
+    assert!(matches!(
+        DisclosureRequest::read(&written(json!(false))),
+        Err(DisclosureRequestError::Statement(_))
+    ));
+    let attestation = requested(vec![RequestedClaim {
+        kind: ClaimKind::Attestation,
+        ..verified_email
+    }]);
+    assert!(matches!(
+        DisclosureRequest::read(&attestation.payload()),
         Err(DisclosureRequestError::Statement(_))
     ));
 }

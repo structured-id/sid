@@ -271,6 +271,12 @@ pub struct ClaimRequest {
 
     /// The site's reason, shown to the user; required for a demanded claim.
     pub justification: Option<String>,
+
+    /// For a data claim, whether the site accepts the value only together
+    /// with its source's verification of that very value
+    /// (`arch/identity/identity-model.md`, site claim requirements). Never
+    /// set for an attestation claim, which is a verification alone.
+    pub requires_verification: bool,
 }
 
 impl ClaimRequest {
@@ -281,6 +287,7 @@ impl ClaimRequest {
             subscription: ClaimSubscription::None,
             claim_type,
             justification: None,
+            requires_verification: false,
         }
     }
 
@@ -291,6 +298,7 @@ impl ClaimRequest {
             subscription: ClaimSubscription::None,
             claim_type,
             justification: None,
+            requires_verification: false,
         }
     }
 
@@ -305,7 +313,21 @@ impl ClaimRequest {
             subscription: ClaimSubscription::None,
             claim_type,
             justification: Some(justification.into()),
+            requires_verification: false,
         }
+    }
+
+    /// This data claim, its value accepted only with its source's
+    /// verification of that value.
+    pub fn verified(mut self) -> Self {
+        self.requires_verification = true;
+        self
+    }
+
+    /// Whether the request is one a site may state: a verification is
+    /// required only of a data claim's value.
+    pub fn is_coherent(&self) -> bool {
+        !(self.requires_verification && self.claim_type == ClaimType::Attestation)
     }
 
     /// Whether an approval may share this claim as `sharing`: a required

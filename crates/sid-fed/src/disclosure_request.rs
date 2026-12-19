@@ -107,6 +107,9 @@ pub struct RequestedClaim {
     pub subscription: ClaimSubscription,
     /// Why a demanded claim is asked for; present exactly for one.
     pub justification: Option<String>,
+    /// For a data claim, whether the value is accepted only with its
+    /// source's verification of that very value; never for an attestation.
+    pub requires_verification: bool,
 }
 
 /// The entry a statement belongs to, as the issuer received its
@@ -173,6 +176,10 @@ impl RequestedClaim {
         }
         claim.insert("level".into(), json!(level_name(self.level)));
         claim.insert("name".into(), json!(self.name));
+        // Written only when required: one statement has one encoding.
+        if self.requires_verification {
+            claim.insert("requires_verification".into(), json!(true));
+        }
         claim.insert(
             "subscription".into(),
             json!(subscription_name(self.subscription)),
@@ -183,12 +190,16 @@ impl RequestedClaim {
 
     fn read(value: &Value) -> Result<Self, DisclosureRequestError> {
         let malformed = DisclosureRequestError::Statement;
-        let members: &[&str] = if value.get("justification").is_some() {
-            &["justification", "level", "name", "subscription", "type"]
-        } else {
-            &["level", "name", "subscription", "type"]
-        };
-        let claim = exactly(value, members).ok_or(malformed("a claim of unknown members"))?;
+        let mut members = Vec::with_capacity(6);
+        if value.get("justification").is_some() {
+            members.push("justification");
+        }
+        members.extend(["level", "name"]);
+        if value.get("requires_verification").is_some() {
+            members.push("requires_verification");
+        }
+        members.extend(["subscription", "type"]);
+        let claim = exactly(value, &members).ok_or(malformed("a claim of unknown members"))?;
         let name = claim["name"]
             .as_str()
             .filter(|name| !name.is_empty() && name.len() <= MAX_NAME)
@@ -226,12 +237,24 @@ impl RequestedClaim {
                 "a claim whose justification does not fit its level",
             ));
         }
+        // Present only as `true`, and only for a value: an attestation is a
+        // verification already, and `false` is written by leaving it out.
+        let requires_verification = match claim.get("requires_verification") {
+            None => false,
+            Some(Value::Bool(true)) if kind == ClaimKind::Data => true,
+            Some(_) => {
+                return Err(malformed(
+                    "a claim whose verification requirement does not fit its type",
+                ));
+            }
+        };
         Ok(Self {
             name,
             kind,
             level,
             subscription,
             justification,
+            requires_verification,
         })
     }
 }

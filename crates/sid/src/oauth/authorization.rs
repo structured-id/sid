@@ -503,6 +503,7 @@ fn site_claim(claim: &sid_fed::disclosure_request::RequestedClaim) -> ClaimReque
             signed::ClaimKind::Attestation => ClaimType::Attestation,
         },
         justification: claim.justification.clone(),
+        requires_verification: claim.requires_verification,
     }
 }
 

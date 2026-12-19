@@ -355,6 +355,7 @@ fn a_reason_is_registered_only_for_a_demanded_claim() {
             subscription: common::ClaimSubscription::None as i32,
             r#type: common::ClaimType::Data as i32,
             justification: justification.map(str::to_owned),
+            requires_verification: false,
         };
     for level in [
         common::ClaimRequestLevel::Required,
@@ -375,4 +376,24 @@ fn a_reason_is_registered_only_for_a_demanded_claim() {
     assert!(
         claim_requests_from_wire(vec![request(common::ClaimRequestLevel::Demanded, None)]).is_err()
     );
+}
+
+// A client may require a value's verification only for a data claim: it is
+// registered as stated; an attestation claim, a verification alone, refuses
+// it. Bug prevented: the requirement dropped at registration, so the value is
+// later presented without the verification the site needs, or a request the
+// site's signed request cannot state accepted.
+#[test]
+fn a_verification_is_required_only_of_a_value() {
+    let request = |kind: common::ClaimType| common::ClaimRequest {
+        name: "email".into(),
+        level: common::ClaimRequestLevel::Required as i32,
+        subscription: common::ClaimSubscription::None as i32,
+        r#type: kind as i32,
+        justification: None,
+        requires_verification: true,
+    };
+    let registered = claim_requests_from_wire(vec![request(common::ClaimType::Data)]).unwrap();
+    assert!(registered[0].requires_verification);
+    assert!(claim_requests_from_wire(vec![request(common::ClaimType::Attestation)]).is_err());
 }

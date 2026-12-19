@@ -450,6 +450,9 @@ impl FederationSite {
                     Subscription::Required => request::ClaimSubscription::Required,
                 },
                 justification: claim.justification.clone(),
+                // The site's own client requirement, signed in this very
+                // claim: never inferred from a scope or a grant.
+                requires_verification: claim.requires_verification,
             })
             .collect();
         claims.sort_by(|a, b| a.name.cmp(&b.name));
