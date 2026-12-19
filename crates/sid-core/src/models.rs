@@ -19,6 +19,7 @@ macro_rules! parse_stored {
 }
 
 pub mod access_request;
+pub mod admitted_disclosure;
 pub mod anomaly_event;
 pub mod application;
 pub mod audit;
@@ -27,6 +28,7 @@ pub mod auth_flow;
 pub mod authorization_operation;
 pub mod authz;
 pub mod backchannel_logout;
+pub mod binding_disclosure;
 pub mod blob;
 pub mod bootstrap_policy;
 pub mod branding;
@@ -46,7 +48,6 @@ pub mod enforcement;
 pub mod enterprise_registration;
 pub mod entry_connection;
 pub mod event;
-pub mod incident;
 pub mod instance_secret;
 pub mod invite;
 pub mod ip_reputation;
@@ -180,10 +181,6 @@ pub use event::{
     EventDelivery, EventFamily, EventFanout, EventFilter, EventRoute, RequiredReceiver,
     WorkRecipient, event_route,
 };
-pub use incident::{
-    AffectedEntity, AffectedEntityType, ContainmentAction, DetectionSource, Impact, Incident,
-    IncidentCategory, IncidentData, IncidentId, PostMortemReport, Severity, TimelineEntry,
-};
 pub use instance_secret::InstanceSecret;
 pub use invite::{
     INVITE_CODE_LENGTH, Invite, InviteCreator, InviteFilter, InviteId, InviteRedemption,
@@ -211,8 +208,8 @@ pub use mfa::{
 pub use mutation::{ActorFence, CeremonyConsumption, CredentialSpend, MutationContext};
 pub use native_session::{
     NATIVE_EXCHANGE_LEN, NATIVE_GENERATION_SIZE_MAX, NativeExchange, NativeGeneration,
-    NativeGenerationState, NativePresented, NativeRotation, NativeRotationOutcome, SessionGrants,
-    StoredNativeGeneration,
+    NativeGenerationState, NativePresented, NativeRotation, NativeRotationDecision,
+    NativeRotationOutcome, SessionGrants, StoredNativeGeneration,
 };
 pub use notification::{
     DeliveryResult, DeliveryStatus, NotificationChannel, NotificationId, NotificationPriority,

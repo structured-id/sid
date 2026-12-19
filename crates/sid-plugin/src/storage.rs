@@ -1216,6 +1216,30 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
+    /// The disclosure kept for the admitted outside identity whose local
+    /// Federated reference record is `local_reference`; `None` before its
+    /// first entry disclosing anything. The id is this installation's own
+    /// and is never sent to a federation partner.
+    async fn admitted_disclosure(
+        &self,
+        local_reference: ProfileId,
+    ) -> Result<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>>;
+
+    /// Keep `disclosure` for its local reference record in place of `expected`,
+    /// the one the caller read (`None`: none kept), with its audit entry in
+    /// the same transaction. `false`, with nothing written, when the kept
+    /// disclosure is no longer `expected`: of two concurrent admissions one
+    /// is kept and the other merges again. A disclosure outside
+    /// [`sid_core::models::admitted_disclosure::AdmittedDisclosure::check`]
+    /// is refused (`Error::Validation`); one for an account that is not a
+    /// Federated reference is refused (`Error::Validation`) too.
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
     /// The installation's login policy epoch, advanced by every change of a
     /// policy a login is admitted under; `None` until the first change.
     async fn export_login_policy_epoch(&self) -> Result<Option<i64>>;

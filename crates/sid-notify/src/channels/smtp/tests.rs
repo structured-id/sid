@@ -120,6 +120,21 @@ fn test_smtp_config_default() {
     assert_eq!(config.pool_size, 5);
 }
 
+/// A configuration's debug form names its account but not its password.
+/// Bug prevented: the SMTP password written to logs through a debug print.
+#[test]
+fn smtp_config_debug_hides_the_password() {
+    let config = SmtpConfig {
+        auth_method: EmailAuthMethod::Plain,
+        username: Some("mailer".into()),
+        password: Some("smtp-password-value".into()),
+        ..SmtpConfig::default()
+    };
+    let printed = format!("{config:?}");
+    assert!(!printed.contains("smtp-password-value"), "{printed}");
+    assert!(printed.contains("mailer"), "{printed}");
+}
+
 // ── deliver: pre-network error paths ─────────────────────────────────────
 
 #[tokio::test]

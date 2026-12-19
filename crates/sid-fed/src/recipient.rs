@@ -59,11 +59,12 @@ use crate::admission::{ADMISSION_TYP, Admission, VerifiedAdmission, verify_site_
 use crate::admitted_paths::{self, AnchorView};
 use crate::allocation::ContextAllocation;
 use crate::binding_passport::{Passport, PassportProfile};
+use crate::disclosure::DisclosedField;
 use crate::passport_path::{
     AcceptedParticipant, Classical, PathError, PathPolicy, Trust, ValidatedPath,
     accept_organization_ca, accept_participant, accept_passport,
 };
-use crate::presentation::{ES256, Envelope, Expected, PresentationError, Statement, verify_es256};
+use crate::presentation::{ES256, Envelope, Expected, PresentationError, Presented, verify_es256};
 use crate::purpose::{IssuerRole, PurposeProfile};
 use crate::status::{IssuedStatus, StatusError, verify_status};
 
@@ -104,10 +105,27 @@ pub struct Accepted {
     pub authorities: Option<StatusEvidence>,
 }
 
+/// An accepted presentation: its passport, as [`Accepted`], and the fields
+/// the holder disclosed in it, each proven in the Profile the passport
+/// certifies. A presentation of identity alone discloses none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedPresentation {
+    pub accepted: Accepted,
+    pub disclosed: Vec<DisclosedField>,
+    /// The fields' source evidence, each verified with its signer.
+    pub attested: Vec<crate::presentation::VerifiedAttestation>,
+    /// The disclosure decision the fields come from; none for an entry by
+    /// identity alone.
+    pub disclosure: Option<crate::presentation::DisclosureDecision>,
+    /// The claims the holder explicitly declined for this request, as
+    /// signed: neither a value nor an absence.
+    pub declined: Vec<String>,
+}
+
 /// How a composition checks the signatures of what is presented: of a
-/// certificate path, of a published revocation list, and of the holder over
-/// a presentation. The admission rules around them are the same for every
-/// verdict.
+/// certificate path, of a published revocation list, and of a signed
+/// statement (the holder's presentation, a source's field statement). The
+/// admission rules around them are the same for every verdict.
 pub trait Verdict: Send + Sync {
     /// The policy a path's signatures are verified under.
     type Path<'a>: PathPolicy
@@ -119,13 +137,14 @@ pub trait Verdict: Send + Sync {
     /// The DER list `crl` accepted under the DER certificate `issuer`.
     fn status(&self, crl: &[u8], issuer: &[u8]) -> Result<IssuedStatus, StatusError>;
 
-    /// The holder's proof in `envelope` verifies with the key of the passport
-    /// `certificate` (DER).
-    fn holder(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError>;
+    /// The proof this verdict requires in `envelope` verifies with the key of
+    /// `certificate` (DER): the holder's over a presentation, a source
+    /// signer's over its field statement.
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError>;
 }
 
 /// The classical verdict: ECDSA P-256 signatures on the path and on a
-/// revocation list, and the holder's `ES256` proof.
+/// revocation list, and an `ES256` proof of a signed statement.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClassicalVerdict;
 
@@ -140,7 +159,7 @@ impl Verdict for ClassicalVerdict {
         verify_status(crl, issuer)
     }
 
-    fn holder(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
         let proof = envelope.required(ES256)?;
         verify_es256(
             certificate,
@@ -376,14 +395,15 @@ fn authorities_standing(
 pub trait PresentedIdentities: Send + Sync {
     /// The passport of the presentation `jws`, accepted as its holder's
     /// answer to `expected` under the installation's `policy`, with what
-    /// was known of withdrawals; see [`Recipient::accept_presentation`].
+    /// was known of withdrawals and the fields it proves; see
+    /// [`Recipient::accept_presentation`].
     async fn accept_presentation(
         &self,
         jws: &[u8],
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<Accepted, RecipientError>;
+    ) -> Result<AcceptedPresentation, RecipientError>;
 
     /// The enrolled site of the participant `certificate`, accepted under
     /// the installation's `policy`; see [`Recipient::accept_participant`].
@@ -461,6 +481,9 @@ pub struct Recipient<V = ClassicalVerdict> {
     /// When reading an organization's publication last failed (seconds
     /// since the epoch), so a failing one is not asked on every sign-in.
     publication_failed_at: std::sync::Mutex<std::collections::HashMap<Uuid, i64>>,
+    /// A field attestation purpose a test assigns, while its allocation
+    /// assigns none; never set outside tests.
+    isolated_field_purpose: Option<der::asn1::ObjectIdentifier>,
 }
 
 impl<V: Verdict> Recipient<V> {
@@ -474,7 +497,17 @@ impl<V: Verdict> Recipient<V> {
             failed_at: AtomicI64::new(i64::MIN),
             publications: None,
             publication_failed_at: std::sync::Mutex::default(),
+            isolated_field_purpose: None,
         }
+    }
+
+    /// The recipient accepting field attestation signers under `purpose`, an
+    /// identifier a test assigns in isolation while the allocation assigns
+    /// none. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_isolated_field_purpose(mut self, purpose: der::asn1::ObjectIdentifier) -> Self {
+        self.isolated_field_purpose = Some(purpose);
+        self
     }
 
     /// The recipient reading an issuing organization's own publication
@@ -932,6 +965,125 @@ impl<V: Verdict> Recipient<V> {
         })
     }
 
+    /// The standing of the certificate `serial` issued at the foot of `path`
+    /// by its issuer's status. Issued by an authority below the platform:
+    /// that authority's own published status, as this installation holds
+    /// it; missing or past its time, the source organization's own
+    /// publication is read once, where the installation knows it, and the
+    /// list it gives decides. That happens whatever the policy: an offline
+    /// allowance decides what happens when no current list can be had, it
+    /// never stops a reachable one, which may revoke the certificate, from
+    /// being read. Issued by the platform generation itself: that
+    /// generation's.
+    async fn issued_standing(
+        &self,
+        view: &AnchorView,
+        (allocation, source_org): (ContextAllocation, Option<Uuid>),
+        path: &ValidatedPath,
+        serial: &[u8],
+        (policy, at): (&StatusPolicy, SystemTime),
+    ) -> Result<Result<(StatusEvidence, Option<i64>), StatusRefusal>, RecipientError> {
+        let now = seconds(at)?;
+        Ok(match path.issuers.first() {
+            Some(issuer) => {
+                let mut status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
+                let mut decided = standing(&status, serial, policy.issuer, now);
+                let not_current = matches!(
+                    standing(
+                        &status,
+                        serial,
+                        sid_core::models::StatusRequirement::Fresh,
+                        now
+                    ),
+                    Err(StatusRefusal::Unavailable)
+                );
+                if not_current
+                    && let Some(organization) = source_org
+                    && self
+                        .refresh_issuer_status(
+                            allocation,
+                            organization,
+                            issuer,
+                            &path.issuers[1..],
+                            at,
+                        )
+                        .await
+                {
+                    status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
+                    decided = standing(&status, serial, policy.issuer, now);
+                }
+                decided
+            }
+            None => {
+                let unknown = AnchorStatus::default();
+                let status = anchor_status(&view.held, path).unwrap_or(&unknown);
+                standing(status, serial, policy.issuer, now)
+            }
+        })
+    }
+
+    /// Accepts the field attestation signer `certificate` (DER) of `source`,
+    /// with the `chain` presented above it, at `at`: on a complete path to a
+    /// platform intermediate the held set admits, issued as that source's
+    /// signer, with the authorities above standing and the signer itself
+    /// not withdrawn, as `policy` requires of what the platform or the
+    /// organization issued.
+    pub async fn accept_field_signer(
+        &self,
+        (certificate, chain): (&[u8], &[Vec<u8>]),
+        source: crate::field_attestation::FieldSource,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<(), RecipientError> {
+        let now = seconds(at)?;
+        let view = self.view(now).await?;
+        if view.held.anchors.is_empty() {
+            return Err(RecipientError::Path(PathError::NoAnchor));
+        }
+        let allocation = allocation_of(&view.held.anchors, IssuerRole::PlatformIntermediate)?
+            .ok_or(RecipientError::Invalid {
+                field: "platform CA set",
+                reason: "its generations name no single allocation".into(),
+            })?;
+        let accepted = crate::passport_path::accept_field_signer(
+            &self.verdict.path(),
+            &self.purposes(allocation)?,
+            (certificate, chain),
+            &view.held.anchors,
+            source,
+            at,
+        )
+        .map_err(RecipientError::Path)?;
+        authorities_standing(&view.held, &accepted.path, None, policy.authorities, now)?;
+        let organization = match source {
+            crate::field_attestation::FieldSource::Platform => None,
+            crate::field_attestation::FieldSource::Organization(organization) => Some(organization),
+        };
+        self.issued_standing(
+            &view,
+            (allocation, organization),
+            &accepted.path,
+            &serial_of(certificate)?,
+            (policy, at),
+        )
+        .await?
+        .map_err(RecipientError::Status)?;
+        Ok(())
+    }
+
+    /// The SID purposes read under `allocation`, with the isolated field
+    /// attestation purpose a test assigned.
+    fn purposes(&self, allocation: ContextAllocation) -> Result<PurposeProfile, RecipientError> {
+        let profile = PurposeProfile::of(allocation).map_err(no_profile)?;
+        Ok(match self.isolated_field_purpose {
+            Some(purpose) => PurposeProfile {
+                field_attestation: Some(purpose),
+                ..profile
+            },
+            None => profile,
+        })
+    }
+
     /// Accepts a passport issued elsewhere on a complete path to a platform
     /// intermediate the held set admits. What must be known of withdrawals
     /// is `policy`'s: of the passport by its issuer's status (the platform
@@ -982,50 +1134,15 @@ impl<V: Verdict> Recipient<V> {
         let (authorities, authorities_until) =
             authorities_standing(&view.held, &path.path, None, policy.authorities, now)?;
         let serial = serial_of(certificate)?;
-        let leaf = match path.path.issuers.first() {
-            // Issued by an authority below the platform: its own published
-            // status, as this installation holds it. Missing or past its
-            // time, the organization's own publication is read once, where
-            // the installation knows it, and the list it gives decides. That
-            // happens whatever the policy: an offline allowance decides what
-            // happens when no current list can be had, it never stops a
-            // reachable one, which may revoke this passport, from being read.
-            Some(issuer) => {
-                let mut status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
-                let mut decided = standing(&status, &serial, policy.issuer, now);
-                let not_current = matches!(
-                    standing(
-                        &status,
-                        &serial,
-                        sid_core::models::StatusRequirement::Fresh,
-                        now
-                    ),
-                    Err(StatusRefusal::Unavailable)
-                );
-                if not_current
-                    && let Some(organization) = path.passport.source_org
-                    && self
-                        .refresh_issuer_status(
-                            allocation,
-                            organization,
-                            issuer,
-                            &path.path.issuers[1..],
-                            at,
-                        )
-                        .await
-                {
-                    status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
-                    decided = standing(&status, &serial, policy.issuer, now);
-                }
-                decided
-            }
-            // Issued by the platform generation itself: that generation's.
-            None => {
-                let unknown = AnchorStatus::default();
-                let status = anchor_status(&view.held, &path.path).unwrap_or(&unknown);
-                standing(status, &serial, policy.issuer, now)
-            }
-        };
+        let leaf = self
+            .issued_standing(
+                &view,
+                (allocation, path.passport.source_org),
+                &path.path,
+                &serial,
+                (policy, at),
+            )
+            .await?;
         let (issuer, issuer_until) = leaf.map_err(|refusal| match refusal {
             StatusRefusal::Revoked => RecipientError::PassportRevoked,
             StatusRefusal::Unavailable => RecipientError::PassportStatusUnavailable,
@@ -1046,34 +1163,56 @@ impl<V: Verdict> Recipient<V> {
     /// Accepts the Binding presentation `jws` as its holder's answer to the
     /// pending request `expected` at `at`: the passport it carries is
     /// accepted as [`Self::accept_passport`] accepts one; the holder's proof
-    /// is verified with that passport's key every time; and the statement is
+    /// is verified with that passport's key every time; the statement is
     /// the passport's own for exactly the pending challenge and verifier
-    /// context. The caller consumes the challenge.
+    /// context; and every field it discloses is proven at the passport's
+    /// certified root. A passport kept from an earlier acceptance saves the
+    /// path work only. The caller consumes the challenge.
     pub async fn accept_presentation(
         &self,
         jws: &[u8],
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<Accepted, RecipientError> {
-        let envelope = Envelope::parse(jws).map_err(RecipientError::Presentation)?;
-        let statement = Statement::read(&envelope.payload).map_err(RecipientError::Presentation)?;
+    ) -> Result<AcceptedPresentation, RecipientError> {
+        let presented = Presented::read(jws).map_err(RecipientError::Presentation)?;
         let accepted = self
             .accept_passport(
-                &statement.certificate,
-                &statement.chain,
+                &presented.statement.certificate,
+                &presented.statement.chain,
                 expected.recipient,
                 policy,
                 at,
             )
             .await?;
-        self.verdict
-            .holder(&envelope, &statement.certificate)
+        // Each attestation's signer on its own path and status, for the
+        // source the statement names; the statement's admission checks that
+        // source is the passport's.
+        for attestation in &presented.statement.attestations {
+            self.accept_field_signer(
+                (&attestation.signer, &attestation.chain),
+                attestation.attestation.source,
+                policy,
+                at,
+            )
+            .await
+            .map_err(|e| {
+                RecipientError::Presentation(PresentationError::Attestation(
+                    attestation.name.clone(),
+                    e.to_string(),
+                ))
+            })?;
+        }
+        let admitted = presented
+            .complete(&self.verdict, &accepted.passport, expected, at)
             .map_err(RecipientError::Presentation)?;
-        statement
-            .admit(&accepted.passport, expected)
-            .map_err(RecipientError::Presentation)?;
-        Ok(accepted)
+        Ok(AcceptedPresentation {
+            accepted,
+            disclosed: admitted.disclosed,
+            attested: admitted.attested,
+            disclosure: presented.statement.disclosure,
+            declined: presented.statement.declined,
+        })
     }
 
     /// The identifier allocation the platform intermediates this
@@ -1259,7 +1398,7 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<Accepted, RecipientError> {
+    ) -> Result<AcceptedPresentation, RecipientError> {
         Recipient::accept_presentation(self, jws, expected, policy, at).await
     }
 
@@ -1320,3 +1459,6 @@ fn allocation_of(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod field_attestation_tests;

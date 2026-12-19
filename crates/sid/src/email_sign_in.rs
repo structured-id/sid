@@ -12,8 +12,7 @@ use sid_authn::otp::{CodeDestination, OtpError, OtpPurpose, OtpService, OtpVerif
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::AttemptAuthentication;
 use sid_core::Error as SidError;
-use sid_core::models::session::AuthLevel;
-use sid_core::models::{ActorFence, Profile, ProfileId, ProfileType, Session};
+use sid_core::models::{Profile, ProfileType};
 use sid_proto::sid::v1::{
     RequestMagicLinkResponse, RequestOtpResponse, ResendOtpResponse, VerifyMagicLinkRequest,
     VerifyOtpRequest,
@@ -330,52 +329,22 @@ impl<'a> EmailSignIn<'a> {
         method: &str,
         attempt: Attempt<'_>,
     ) -> Result<SignedIn, EmailSignInError> {
-        // The mailbox is confirmed over a second channel: `mca` (RFC 8176
-        // §2), not `otp`, which names a code generator.
-        let amr = ["mca".to_string()];
-        let policy = self
-            .admitted(profile.id, attempt.client_ip, method, &amr, attempt.context)
-            .await?;
-        let mut session = Session::new_provisional(profile.id, attempt.client_ip);
-        session.user_agent_fingerprint = attempt
-            .context
-            .user_agent
-            .map(sid_authn::sign_in_security::device_id);
-        session.amr = amr.to_vec();
-        Ok(self
-            .sign_in
-            .sign_in(profile, session, attempt.client, None, None, policy, None)
-            .await?)
-    }
-
-    /// The sign-in rules for `profile_id`'s mailbox sign-in under the
-    /// organization's requirements: the policy fence the session commits
-    /// under.
-    async fn admitted(
-        &self,
-        profile_id: ProfileId,
-        client_ip: Option<std::net::IpAddr>,
-        method: &str,
-        amr: &[String],
-        context: AttemptContext<'_>,
-    ) -> Result<Option<ActorFence>, EmailSignInError> {
         let requirements = crate::sign_in::organization_requirements(self.login_policy).await?;
-        self.sign_in
+        // The rules decide the mailbox continuation this proof admits, with
+        // the policy fence it commits under: never a full session.
+        let admitted = self
+            .sign_in
             .evaluate(
-                profile_id,
-                client_ip,
-                (
-                    AttemptAuthentication::Local {
-                        method,
-                        assurance: AuthLevel::Basic,
-                        amr,
-                    },
-                    context,
-                ),
+                profile.id,
+                attempt.client_ip,
+                (AttemptAuthentication::Mailbox { method }, attempt.context),
                 &requirements,
             )
             .await?;
-        Ok(requirements.fence)
+        Ok(self
+            .sign_in
+            .sign_in(profile, admitted, attempt.client, None, None, None)
+            .await?)
     }
 }
 

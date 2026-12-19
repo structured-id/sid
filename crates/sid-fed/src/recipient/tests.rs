@@ -941,6 +941,8 @@ fn statement(
         "holder": holder,
         "credential": {
             "subject": holder,
+            "disclosure": null,
+            "declined": [],
             "disclosed_fields": {},
             "attestations": {},
             "merkle_root": format!("0x{}", hex::encode([7u8; 32])),
@@ -973,6 +975,7 @@ fn expected() -> Expected<'static> {
         recipient: recipient_org(),
         challenge: CHALLENGE,
         domain: DOMAIN,
+        claims: &[],
     }
 }
 
@@ -1004,8 +1007,12 @@ async fn a_presentation_answers_one_pending_request() {
     };
     let payload = statement(&personal(), &[], |_| {});
     let accepted = accept(presented(&payload, &key(HOLDER))).await.unwrap();
-    assert_eq!(accepted.passport, stated(None));
-    assert_eq!(accepted.issuer, StatusEvidence::Fresh);
+    assert_eq!(accepted.accepted.passport, stated(None));
+    assert_eq!(accepted.accepted.issuer, StatusEvidence::Fresh);
+    assert!(
+        accepted.disclosed.is_empty(),
+        "identity alone discloses no field"
+    );
     // Signed by another key than the passport certifies.
     assert!(matches!(
         accept(presented(&payload, &key(ORGANIZATION))).await,

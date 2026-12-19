@@ -524,18 +524,14 @@ async fn configured_sod_warnings_reach_the_conflict_check() {
     // The administrator's own sign-in: the verified token is the caller.
     let engine: Arc<dyn StorageBackend> = storage.clone();
     let sign_in = crate::test_support::sign_in(engine);
-    let signed_in = sign_in
-        .sign_in(
-            &root,
-            sign_in.new_session(root.id, None),
-            sid_authn::sign_in_delivery::CeremonyClient::Native,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let signed_in = crate::test_support::password_sign_in(
+        &sign_in,
+        &root,
+        None,
+        sid_authn::sign_in_delivery::CeremonyClient::Native,
+        None,
+    )
+    .await;
     let sid_authn::sign_in_delivery::Delivery::Bearer { token, .. } = signed_in.delivery else {
         panic!("a native sign-in delivers a bearer token");
     };

@@ -282,6 +282,13 @@ debug = "line-tables-only"
 inherits = "dev"
 debug = "full"
 
+# Dependencies are optimized in dev builds. Unoptimized, the CoordiNode test
+# binaries carry more unwind data than the 16 MB the macOS linker's compact
+# unwind table addresses, and every macOS link of them warns. The crates
+# named below keep their higher levels.
+[profile.dev.package."*"]
+opt-level = 1
+
 # Optimize ZK crates even in dev/test builds — Halo2 ECC arithmetic is
 # 10-20× slower without optimizations, making tests painfully slow.
 [profile.dev.package.halo2_proofs]

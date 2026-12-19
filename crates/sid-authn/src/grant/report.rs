@@ -60,6 +60,69 @@ impl<'a> SiteReport<'a> {
     }
 }
 
+/// Whether `auth` may report at all: a site reports as the client it
+/// authenticates as by its registered method, and a public client only
+/// names itself, which proves nothing, so it is refused (`invalid_client`,
+/// RFC 6749 §5.2) before any lookup.
+pub fn may_report(
+    auth: &crate::client_auth::ClientAuthentication,
+) -> Result<(), crate::client_auth::ClientRefusal> {
+    match auth {
+        crate::client_auth::ClientAuthentication::None { .. } => {
+            Err(crate::client_auth::ClientRefusal::Refused)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A site's report `req` in the order every issuer decides it: the client
+/// authentication the request presents, read by `credentials`; a public
+/// client refused ([`may_report`]); the client it authenticates as at the
+/// issuer the request addresses, with the issuer's own `admitted` check
+/// before the credential is spent; then [`record`] in that issuer's `store`.
+#[cfg(feature = "keyed")]
+pub async fn report<S, E>(
+    (clients, issuers): (
+        &dyn sid_plugin::ClientResourceRegistry,
+        &crate::issuer::IssuerRegistry,
+    ),
+    store: &S,
+    (oauth2, jti_log): (
+        &crate::oauth2::OAuth2Server,
+        &crate::client_assertion::AssertionJtiLog,
+    ),
+    req: &sid_proto::sid::v1::authn::ReportApplicationSessionRequest,
+    credentials: impl FnOnce() -> Result<
+        crate::client_auth::ClientAuthentication,
+        crate::client_auth::ClientRefusal,
+    >,
+    admitted: &impl crate::client_auth::ClientAdmission<E>,
+) -> Result<ReportOutcome, super::GrantFailure<E>>
+where
+    S: GrantStore + ?Sized,
+    E: From<sid_core::Error>,
+{
+    use super::GrantFailure;
+    let auth = credentials().map_err(GrantFailure::Client)?;
+    may_report(&auth).map_err(GrantFailure::Client)?;
+    let (client, _) = crate::client_auth::authenticated_client(
+        clients,
+        issuers,
+        (&req.issuer_handle, &auth),
+        (oauth2, jti_log),
+        admitted,
+    )
+    .await
+    .map_err(GrantFailure::Host)?
+    .map_err(GrantFailure::Client)?;
+    record(store, SiteReport::from_request(req, &client.client_id))
+        .await
+        .map_err(|failure| match failure {
+            ReportFailure::Missing(field) => GrantFailure::MissingParameter(field),
+            ReportFailure::Storage(e) => GrantFailure::Storage(e),
+        })
+}
+
 /// Why a report was not decided.
 #[derive(Debug, thiserror::Error)]
 pub enum ReportFailure {

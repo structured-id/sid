@@ -4,10 +4,10 @@
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        Credential, CredentialData, CredentialId, CredentialType, EmailLabel, HistoryCommit,
-        MutationContext, NewRegistration, PhoneLabel, Principal, PrincipalId, PrincipalType,
-        Profile, ProfileEmail, ProfileEmailId, ProfileId, ProfileMetadata, ProfilePhone,
-        ProfilePhoneId, RegistrationTarget,
+        Credential, CredentialData, CredentialId, CredentialType, HistoryCommit, MutationContext,
+        NewRegistration, Principal, PrincipalId, PrincipalType, Profile, ProfileEmail,
+        ProfileEmailId, ProfileId, ProfileMetadata, ProfilePhone, ProfilePhoneId,
+        RegistrationTarget,
     },
 };
 use sqlx::Row;
@@ -265,10 +265,10 @@ fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> SidResult<Principal> {
         assigned_profile_id: col(row, "assigned_profile_id")?,
         assignment_revision: col(row, "assignment_revision")?,
         email_policy_revision: col(row, "email_policy_revision")?,
-        is_primary: row.try_get::<bool, _>("pb_is_primary").unwrap_or(false),
-        source_field: row
-            .try_get::<Option<String>, _>("pb_source_field")
-            .unwrap_or(None),
+        // A binding's flag and source field are read as stored: one that
+        // does not decode is damage, never "not primary" or "no source".
+        is_primary: col(row, "pb_is_primary")?,
+        source_field: col(row, "pb_source_field")?,
         source_email_id: opt_binding_source(row, "pb_source_email_id")?.map(ProfileEmailId),
         source_phone_id: opt_binding_source(row, "pb_source_phone_id")?.map(ProfilePhoneId),
         created_at: dt_col(row, "created_at")?,
@@ -360,7 +360,7 @@ pub(super) fn row_to_profile_phone(row: &sqlx::sqlite::SqliteRow) -> SidResult<P
         profile_id: col(row, "profile_id")?,
         e164: row.get::<i64, _>("e164") as u64,
         extension: row.get::<Option<i32>, _>("extension").map(|e| e as u32),
-        label: PhoneLabel::from_str_lossy(&row.get::<String, _>("label")),
+        label: parsed_col(row, "label")?,
         custom_label: row.get("custom_label"),
         is_primary: row.get::<bool, _>("is_primary"),
         can_receive_sms: row.get::<bool, _>("can_receive_sms"),
@@ -378,7 +378,7 @@ pub(super) fn row_to_profile_email(row: &sqlx::sqlite::SqliteRow) -> SidResult<P
         id: ProfileEmailId(uuid_col(row, "id")?),
         profile_id: col(row, "profile_id")?,
         email: row.get("email"),
-        label: EmailLabel::from_str_lossy(&row.get::<String, _>("label")),
+        label: parsed_col(row, "label")?,
         custom_label: row.get("custom_label"),
         is_primary: row.get::<bool, _>("is_primary"),
         verified: row.get::<bool, _>("verified"),
@@ -387,6 +387,9 @@ pub(super) fn row_to_profile_email(row: &sqlx::sqlite::SqliteRow) -> SidResult<P
         updated_at: dt_col(row, "updated_at")?,
     })
 }
+
+#[cfg(test)]
+mod tests;
 
 // ─── SqliteBackend impl methods ───
 
@@ -414,6 +417,35 @@ impl SqliteBackend {
         let found = Self::profile_contacts_on(&mut tx, id).await?;
         tx.rollback().await.map_err(storage)?;
         Ok(found)
+    }
+
+    /// The claim values of Profile `id` read on `conn`, which a caller holds
+    /// in one transaction under the write lock: none for a Profile that is
+    /// gone. A Federated reference answers only from the disclosure its
+    /// identity proved, read under the same lock.
+    pub(crate) async fn claim_values_on(
+        conn: &mut sqlx::SqliteConnection,
+        id: ProfileId,
+    ) -> SidResult<sid_core::models::consent::ClaimValues> {
+        let Some(found) = Self::profile_contacts_on(conn, id).await? else {
+            return Ok(sid_core::models::consent::ClaimValues {
+                values: Vec::new(),
+                confirmed: Vec::new(),
+                whole: false,
+            });
+        };
+        let admitted = if found.profile.profile_type == sid_core::models::ProfileType::Federated {
+            super::admitted_disclosure::kept(&mut *conn, id).await?
+        } else {
+            None
+        };
+        Ok(sid_core::models::consent::claim_values(
+            &found.profile,
+            found.email.as_ref(),
+            found.phone.as_ref(),
+            admitted.as_ref(),
+            jiff::Timestamp::now(),
+        ))
     }
 
     /// Profile `id` with its primary contacts read on `conn`, which a caller

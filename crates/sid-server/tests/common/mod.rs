@@ -20,7 +20,7 @@ use sid_authn::data_export::DataExportService;
 use sid_authn::jwt::JwtService;
 use sid_authn::magic_link::MagicLinkService;
 use sid_authn::oauth2::OAuth2Server;
-use sid_authn::opaque::{OpaqueRouter, P256Opaque, PallasOpaque, RistrettoOpaque};
+use sid_authn::opaque::{OpaqueRouter, PallasOpaque};
 use sid_authn::opaque_zkpp::{ZkppConfig, ZkppOpaqueServer};
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::revocation_cascade::RevocationCascadeService;
@@ -30,7 +30,7 @@ use sid_pake_core::verifier::ZkppVerifier;
 use sid_plugin::StorageBackend;
 use sid_plugin::audit::{AuditLog, VerifyResult};
 use sid_plugin::cache::NoCacheBackend;
-use sid_plugin::crypto::{CurveId, OpaqueOperations};
+use sid_plugin::crypto::OpaqueOperations;
 use sid_plugin::event_bus::InProcessEventBus;
 use sid_server::feature_flags::FeatureFlagService;
 use sid_server::grpc::{
@@ -41,7 +41,6 @@ use sid_server::grpc::{
     project_service::ProjectServiceImpl,
     security_service::SecurityServiceImpl,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
 
@@ -291,6 +290,7 @@ pub async fn stored_opaque_router(storage: &dyn StorageBackend) -> Arc<OpaqueRou
     let primary = Box::new(PallasOpaque::new());
     let setup = sid_authn::opaque::server_setup::load_or_create(
         storage,
+        storage,
         test_key_manager().as_ref(),
         sid_authn::installation_dek::InstallationDekWrapping::FieldKeys,
         primary.as_ref(),
@@ -304,11 +304,7 @@ fn opaque_router(
     primary: Box<PallasOpaque>,
     setup: sid_plugin::crypto::OpaqueSetupHandle,
 ) -> Arc<OpaqueRouter> {
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    Arc::new(OpaqueRouter::new(primary, verifiers, setup))
+    Arc::new(OpaqueRouter::new(primary, setup))
 }
 
 pub fn test_profile() -> Profile {
@@ -1603,6 +1599,10 @@ pub struct TestServices {
     pub issuers: Arc<sid_authn::issuer::IssuerRegistry>,
     #[allow(dead_code)]
     pub oidc_issuer: sid_server::grpc::oidc_issuer_service::OidcIssuerServiceImpl,
+    /// The OPAQUE setup this installation runs under: a restart runs under
+    /// it too, as a server start loads its stored setup.
+    #[allow(dead_code)]
+    opaque_router: Arc<OpaqueRouter>,
 }
 
 impl TestServices {
@@ -1916,7 +1916,13 @@ impl TestServices {
     /// a cache that restarted empty, or one this replica cannot reach.
     #[allow(dead_code)]
     pub async fn restarted_with(&self, cache: Arc<dyn sid_plugin::cache::CacheBackend>) -> Self {
-        Self::replica(self.mock_storage.clone(), cache).await
+        Self::replica_under(
+            self.mock_storage.clone(),
+            cache,
+            None,
+            self.opaque_router.clone(),
+        )
+        .await
     }
 
     /// [`Self::restarted_with`], deciding sign-ins under `login_policy` as
@@ -1927,14 +1933,26 @@ impl TestServices {
         cache: Arc<dyn sid_plugin::cache::CacheBackend>,
         login_policy: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
     ) -> Self {
-        Self::replica_under(self.mock_storage.clone(), cache, Some(login_policy)).await
+        Self::replica_under(
+            self.mock_storage.clone(),
+            cache,
+            Some(login_policy),
+            self.opaque_router.clone(),
+        )
+        .await
     }
 
     /// Another replica over this one's database and cache, started now: a
     /// restart, or a replica added later.
     #[allow(dead_code)]
     pub async fn restarted(&self) -> Self {
-        Self::replica(self.mock_storage.clone(), self.cache.clone()).await
+        Self::replica_under(
+            self.mock_storage.clone(),
+            self.cache.clone(),
+            None,
+            self.opaque_router.clone(),
+        )
+        .await
     }
 
     /// One replica starting over `storage` and `cache`: it loads the stored
@@ -1943,16 +1961,19 @@ impl TestServices {
         storage: Arc<MockStorage>,
         cache: Arc<dyn sid_plugin::cache::CacheBackend>,
     ) -> Self {
-        Self::replica_under(storage, cache, None).await
+        let opaque_router = stored_opaque_router(storage.as_ref()).await;
+        Self::replica_under(storage, cache, None, opaque_router).await
     }
 
-    /// [`Self::replica`] under `login_policy` when given.
+    /// A replica over `storage` running under `opaque_router`, the setup its
+    /// installation runs under (a restart runs under the one it ran under),
+    /// and under `login_policy` when given.
     async fn replica_under(
         storage: Arc<MockStorage>,
         cache: Arc<dyn sid_plugin::cache::CacheBackend>,
         login_policy: Option<Arc<dyn sid_authn::login_policy::LoginPolicySource>>,
+        opaque_router: Arc<OpaqueRouter>,
     ) -> Self {
-        let opaque_router = stored_opaque_router(storage.as_ref()).await;
         let replica = Self::assemble(
             storage,
             cache,
@@ -1980,6 +2001,8 @@ impl TestServices {
         feature_flags: FeatureFlagService,
         options: Options,
     ) -> Self {
+        // Kept so a restart of this installation runs under the same setup.
+        let installation_router = opaque_router.clone();
         let Options {
             zkpp,
             magic_links,
@@ -2204,6 +2227,7 @@ impl TestServices {
             issuer,
             oidc_issuer,
             issuers,
+            opaque_router: installation_router,
         }
     }
 

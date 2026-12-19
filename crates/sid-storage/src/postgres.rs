@@ -728,8 +728,8 @@ impl PostgresBackend {
         .bind(id.0)
         .fetch_one(&mut **tx)
         .await
-        .map(crate::pg_row::ProfilePhoneRow::into_domain)
-        .map_err(|e| SidError::Storage(format!("read phone: {e}")))
+        .map_err(|e| SidError::Storage(format!("read phone: {e}")))?
+        .into_domain()
     }
 
     /// Email `id` as the transaction leaves it.
@@ -743,8 +743,8 @@ impl PostgresBackend {
         .bind(id.0)
         .fetch_one(&mut **tx)
         .await
-        .map(crate::pg_row::ProfileEmailRow::into_domain)
-        .map_err(|e| SidError::Storage(format!("read email: {e}")))
+        .map_err(|e| SidError::Storage(format!("read email: {e}")))?
+        .into_domain()
     }
 
     /// Lock `profile_id`'s row for a session commit and refuse an owner that
@@ -3095,8 +3095,8 @@ impl StorageBackend for PostgresBackend {
         tx.rollback().await.map_err(storage)?;
         Ok(Some(sid_plugin::storage::ProfileContacts {
             profile: profile.into_domain()?,
-            email: email.map(|r| r.into_domain()),
-            phone: phone.map(|r| r.into_domain()),
+            email: email.map(|r| r.into_domain()).transpose()?,
+            phone: phone.map(|r| r.into_domain()).transpose()?,
         }))
     }
 
@@ -3453,7 +3453,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn list_profile_phones(&self, profile_id: ProfileId) -> SidResult<Vec<ProfilePhone>> {
@@ -3463,7 +3463,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(rows.into_iter().map(|r| r.into_domain()).collect())
+        rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
     async fn get_primary_profile_phone(
@@ -3477,7 +3477,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn primary_profile_phones(
@@ -3492,7 +3492,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(rows.into_iter().map(|r| r.into_domain()).collect())
+        rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
     async fn create_profile_phone(
@@ -3620,7 +3620,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn list_profile_emails(&self, profile_id: ProfileId) -> SidResult<Vec<ProfileEmail>> {
@@ -3630,7 +3630,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(rows.into_iter().map(|r| r.into_domain()).collect())
+        rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
     async fn get_primary_profile_email(
@@ -3644,7 +3644,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn primary_profile_emails(
@@ -3659,7 +3659,7 @@ impl StorageBackend for PostgresBackend {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(rows.into_iter().map(|r| r.into_domain()).collect())
+        rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
     async fn create_profile_email(
@@ -4915,7 +4915,7 @@ impl StorageBackend for PostgresBackend {
         .map_err(failed)?
         .into_iter()
         .map(|r| r.into_domain())
-        .collect();
+        .collect::<SidResult<_>>()?;
         let phones: Vec<ProfilePhone> = sqlx::query_as::<_, crate::pg_row::ProfilePhoneRow>(
             "SELECT * FROM profile_phones WHERE profile_id = ANY($1)
              ORDER BY profile_id, is_primary DESC, created_at",
@@ -4926,7 +4926,7 @@ impl StorageBackend for PostgresBackend {
         .map_err(failed)?
         .into_iter()
         .map(|r| r.into_domain())
-        .collect();
+        .collect::<SidResult<_>>()?;
         let metadata: Vec<ProfileMetadata> =
             sqlx::query_as::<_, crate::pg_row::ProfileMetadataRow>(
                 "SELECT * FROM profile_metadata WHERE profile_id = ANY($1)",
@@ -5534,6 +5534,23 @@ impl StorageBackend for PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.set_site_enrollment_impl(enrollment, expected, ctx)
+            .await
+    }
+
+    async fn admitted_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        self.admitted_disclosure_impl(profile).await
+    }
+
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_admitted_disclosure_impl(disclosure, expected, ctx)
             .await
     }
 
@@ -11406,6 +11423,9 @@ pub use history_keys::PgHistoryKeyStore;
 mod entry_connection;
 mod instance_secret;
 mod job_lock;
+pub use job_lock::{JobLeaseTable, try_job_lease};
+mod admitted_disclosure;
+mod binding_disclosure;
 mod login_policy;
 mod machine_credential;
 mod maintenance;

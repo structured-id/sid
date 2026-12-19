@@ -57,8 +57,8 @@ pub use ceremony_state::{
 pub use client_registry::ClientResourceRegistry;
 pub use credential_store::CredentialStore;
 pub use crypto::{
-    CurveId, LoginState, OpaqueError, OpaqueOperations, OpaqueSetupHandle, SessionKey,
-    StoredCredential,
+    CurveId, LoginState, OpaqueError, OpaqueOperations, OpaqueSetupHandle, OpaqueSetupId,
+    SessionKey, StoredCredential,
 };
 pub use event_bus::{EventBus, EventBusError, EventBusResult, InProcessEventBus};
 pub use geoip::{GeoIpError, GeoIpProvider, GeoLocation};

@@ -1092,7 +1092,9 @@ impl Served {
             // the review itself and records their decision in process, then
             // the issuer continues the operation (authz/consent-flow.md,
             // holder consent authority).
-            Authorized::ConsentOwed(operation) => {
+            // A standing consent that presents held values: the host presents
+            // them as the review opened them, without a decision.
+            Authorized::ConsentOwed(operation) | Authorized::PresentationOwed(operation) => {
                 let id = self.oauth.hold_for_consent(&operation).await?;
                 let review = self
                     .oauth
@@ -1106,7 +1108,7 @@ impl Served {
                     .await?;
                 // One choice per claim the review shows: its value where the
                 // profile has one, nothing where it has none.
-                let choices = review
+                let choices: Vec<_> = review
                     .shown
                     .iter()
                     .map(|(name, value)| {
@@ -1117,6 +1119,26 @@ impl Served {
                         (name.clone(), sharing)
                     })
                     .collect();
+                let decision = match &review.presentation {
+                    Some(held) => SubmittedDecision::Present(held.shared.clone()),
+                    // Each shared value the review opened for a federation
+                    // site is presented with its opening.
+                    None => SubmittedDecision::Approve {
+                        presented: review
+                            .presentable
+                            .iter()
+                            .flat_map(|(_, openings)| openings)
+                            .filter(|opening| {
+                                choices.iter().any(|(name, sharing)| {
+                                    *name == opening.name
+                                        && *sharing != sid_core::models::ClaimSharing::None
+                                })
+                            })
+                            .cloned()
+                            .collect(),
+                        choices,
+                    },
+                };
                 self.oauth
                     .submit_consent(
                         &self.sign_in,
@@ -1127,7 +1149,7 @@ impl Served {
                             operation: id,
                             revision: review.operation.revision,
                             csrf: review.csrf.to_vec(),
-                            decision: SubmittedDecision::Approve(choices),
+                            decision,
                         },
                     )
                     .await?;

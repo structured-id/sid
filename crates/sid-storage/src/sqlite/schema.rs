@@ -1820,10 +1820,11 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     scopes                  TEXT NOT NULL,
     acr_values              TEXT,
     claim_requests          TEXT NOT NULL,
+    site_request            TEXT,
     session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL
-                                CHECK (status IN ('awaiting_consent', 'approved', 'denied', 'completed', 'expired')),
+                                CHECK (status IN ('awaiting_consent', 'awaiting_presentation', 'approved', 'presented', 'denied', 'completed', 'expired')),
     revision                INTEGER NOT NULL CHECK (revision >= 0),
     decision                TEXT,
     created_at              TEXT NOT NULL,
@@ -2138,6 +2139,37 @@ CREATE TABLE IF NOT EXISTS web_settings (
 
 -- The certificate the platform issued for this installation's site, and the
 -- certificates above it: each behind its four-byte length, in order.
+-- The approved disclosure each of the installation's Profiles holds for one
+-- recipient, committed with the holder's consent decision: the snapshot
+-- sealed by the owner of the Profile's evidence, opaque here.
+CREATE TABLE IF NOT EXISTS binding_disclosures (
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16)
+                REFERENCES profiles(id) ON DELETE CASCADE,
+    recipient   TEXT NOT NULL,
+    revision    INTEGER NOT NULL CHECK (revision > 0),
+    source      BLOB NOT NULL,
+    sealed      BLOB NOT NULL,
+    absent      TEXT NOT NULL,
+    decided_by  BLOB NOT NULL CHECK (length(decided_by) = 16),
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (profile_id, recipient)
+) STRICT;
+
+-- What the installation keeps of the disclosure an admitted outside
+-- identity presented, under its reference account: the values, each as
+-- schema version, name and value behind their four-byte lengths, of one
+-- revision of the holder's approved snapshot, proven at `root`.
+CREATE TABLE IF NOT EXISTS admitted_disclosures (
+    profile_id  BLOB PRIMARY KEY CHECK (length(profile_id) = 16)
+                REFERENCES profiles(id) ON DELETE CASCADE,
+    revision    INTEGER NOT NULL CHECK (revision > 0),
+    complete    INTEGER NOT NULL CHECK (complete IN (0, 1)),
+    root        BLOB NOT NULL CHECK (length(root) = 32),
+    assurance   INTEGER NOT NULL CHECK (assurance BETWEEN 0 AND 255),
+    "values"    BLOB NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS site_enrollment (
     scope       TEXT PRIMARY KEY CHECK (scope = 'installation'),
     certificate BLOB NOT NULL CHECK (length(certificate) > 0),

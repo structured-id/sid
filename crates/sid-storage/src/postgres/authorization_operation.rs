@@ -8,6 +8,7 @@
 
 use async_trait::async_trait;
 use jiff::Timestamp;
+use sid_core::models::binding_disclosure::DisclosureCommit;
 use sid_core::models::consent::{ConsentId, ConsentRecord};
 use sid_core::models::{
     AuthorizationCode, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
@@ -69,6 +70,12 @@ fn operation_of(row: &sqlx::postgres::PgRow) -> SidResult<AuthorizationOperation
         acr_values: row.try_get("acr_values").map_err(column("acr_values"))?,
         claim_requests: serde_json::from_value(claim_requests)
             .map_err(|e| SidError::Storage(format!("operation claim requests: {e}")))?,
+        site_request: row
+            .try_get::<Option<serde_json::Value>, _>("site_request")
+            .map_err(column("site_request"))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
         session_id: row.try_get("session_id").map_err(column("session_id"))?,
         profile_id: row.try_get("profile_id").map_err(column("profile_id"))?,
         status: status.parse().map_err(SidError::Storage)?,
@@ -120,10 +127,10 @@ async fn locked(
 /// contacts' rows share-locked for the rest of `tx`, so none of them changes
 /// before the decision commits. Every move of a primary contact, a first
 /// one included, locks the profile row first, so it waits for this commit.
-async fn shared_values(
+pub(super) async fn shared_values(
     tx: &mut Tx<'_>,
     profile: sid_core::models::ProfileId,
-) -> SidResult<Vec<(&'static str, sid_core::models::DisclosedValue)>> {
+) -> SidResult<sid_core::models::consent::ClaimValues> {
     let Some(found) = sqlx::query_as::<_, crate::pg_row::ProfileRow>(
         "SELECT * FROM profiles WHERE id = $1 FOR SHARE",
     )
@@ -132,7 +139,12 @@ async fn shared_values(
     .await
     .map_err(storage("lock the reviewed profile"))?
     else {
-        return Ok(Vec::new());
+        // No Profile: nothing is known of any claim.
+        return Ok(sid_core::models::consent::ClaimValues {
+            values: Vec::new(),
+            confirmed: Vec::new(),
+            whole: false,
+        });
     };
     let email = sqlx::query_as::<_, crate::pg_row::ProfileEmailRow>(
         "SELECT * FROM profile_emails WHERE profile_id = $1 AND is_primary = true FOR SHARE",
@@ -141,7 +153,8 @@ async fn shared_values(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("lock the reviewed email"))?
-    .map(|r| r.into_domain());
+    .map(|r| r.into_domain())
+    .transpose()?;
     let phone = sqlx::query_as::<_, crate::pg_row::ProfilePhoneRow>(
         "SELECT * FROM profile_phones WHERE profile_id = $1 AND is_primary = true FOR SHARE",
     )
@@ -149,11 +162,23 @@ async fn shared_values(
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage("lock the reviewed phone"))?
-    .map(|r| r.into_domain());
+    .map(|r| r.into_domain())
+    .transpose()?;
+    let found = found.into_domain()?;
+    // A Federated reference answers only from the disclosure its identity
+    // proved; its writer locks the profile row, so it too holds until this
+    // decision commits.
+    let admitted = if found.profile_type == sid_core::models::ProfileType::Federated {
+        super::admitted_disclosure::kept(&mut **tx, profile).await?
+    } else {
+        None
+    };
     Ok(sid_core::models::consent::claim_values(
-        &found.into_domain()?,
+        &found,
         email.as_ref(),
         phone.as_ref(),
+        admitted.as_ref(),
+        jiff::Timestamp::now(),
     ))
 }
 
@@ -317,9 +342,9 @@ impl AuthorizationOperationStore for PostgresBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests)
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21)",
+                $18, $19, $20, $21, $22)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -344,6 +369,14 @@ impl AuthorizationOperationStore for PostgresBackend {
         .bind(
             serde_json::to_value(&operation.claim_requests)
                 .map_err(|e| SidError::Validation(format!("operation claim requests: {e}")))?,
+        )
+        .bind(
+            operation
+                .site_request
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
         .execute(&mut *tx)
         .await
@@ -376,6 +409,7 @@ impl AuthorizationOperationStore for PostgresBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         held: Option<&ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -394,6 +428,7 @@ impl AuthorizationOperationStore for PostgresBackend {
                 return Ok(DecisionOutcome::Replayed(stored));
             }
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
+            DecisionStep::NotThisStep => return Ok(DecisionOutcome::NotThisStep),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         // An approval grants a reusable consent: its client must still be
@@ -415,8 +450,11 @@ impl AuthorizationOperationStore for PostgresBackend {
                 return Ok(DecisionOutcome::NotFound);
             }
         }
+        // The values shown, checked again under the commit: a replacement's
+        // evidence owner sealed exactly them, so a source changed since is
+        // a stale approval here too.
         if matches!(decision, AuthorizationDecision::Approve { .. })
-            && decided.shown(&shared_values(&mut tx, decided.profile_id).await?) != shown
+            && decided.reshown(shown, &shared_values(&mut tx, decided.profile_id).await?) != shown
         {
             tx.rollback()
                 .await
@@ -442,10 +480,34 @@ impl AuthorizationOperationStore for PostgresBackend {
                 }
                 Some(current)
             }
-            AuthorizationDecision::Deny => None,
+            // A denial grants nothing; a presentation decides nothing.
+            AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
         };
+        // The relationship's approved disclosure, replaced with the decision
+        // only over the revision its review read.
+        if let (AuthorizationDecision::Approve { .. }, Some(replacement)) = (decision, replacement)
+            && super::binding_disclosure::replace_in_tx(
+                &mut tx,
+                decided.profile_id,
+                replacement,
+                id.into(),
+                // The decision's values were checked above under share locks.
+                None,
+                now,
+            )
+            .await?
+                != DisclosureCommit::Committed
+        {
+            tx.rollback()
+                .await
+                .map_err(storage("roll back an approval over a changed disclosure"))?;
+            return Ok(DecisionOutcome::Stale);
+        }
         store_decided(&mut tx, &decided).await?;
-        if let (AuthorizationDecision::Approve { choices }, Some(current)) = (decision, current) {
+        // The client is granted its own choices only; the rest replaced the
+        // recipient's disclosure.
+        if let (AuthorizationDecision::Approve { choices, .. }, Some(current)) = (decision, current)
+        {
             let consent = decided.approved_consent(Some(current), choices);
             store_consent(&mut tx, &consent).await?;
         }
@@ -454,6 +516,51 @@ impl AuthorizationOperationStore for PostgresBackend {
             .await
             .map_err(storage("commit an authorization decision"))?;
         Ok(DecisionOutcome::Recorded(decided))
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        self.approved_binding_disclosure_impl(profile, recipient)
+            .await
+    }
+
+    async fn approved_absent_claims(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        self.approved_absent_claims_impl(profile, recipient).await
+    }
+
+    async fn commit_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        now: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<DisclosureCommit> {
+        self.commit_binding_disclosure_impl(profile, replacement, decided_by, shown, now, ctx)
+            .await
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        self.binding_disclosures_of_impl(profile).await
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_binding_disclosure_impl(disclosure, ctx).await
     }
 
     async fn complete_authorization_operation(

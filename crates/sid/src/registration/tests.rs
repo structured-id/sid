@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use sid_core::models::{CredentialData, CredentialType};
+
 use super::*;
 
 async fn storage() -> Arc<dyn StorageBackend> {
@@ -98,7 +100,9 @@ async fn claim_registration_commits_then_identifier_is_held() {
         .unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].id, credential_id);
-    assert_ne!(stored[0].data.expose(), b"password file");
+    // The commit stores the credential as given: an OPAQUE record is sealed
+    // by the operation that registered it, with the setup it records.
+    assert_eq!(stored[0].data.expose(), b"password file");
 
     assert!(matches!(
         registration
@@ -147,13 +151,10 @@ fn operations(backend: &Arc<sid_storage::sqlite::SqliteBackend>) -> PasswordOper
 /// server setup.
 fn zkpp() -> Arc<ZkppOpaqueServer> {
     use sid_authn::opaque::{OpaqueRouter, PallasOpaque};
-    use sid_plugin::crypto::{CurveId, OpaqueOperations};
+    use sid_plugin::crypto::OpaqueOperations;
     let primary = PallasOpaque::new();
     let setup = primary.create_setup(None).expect("setup");
-    let mut verifiers: std::collections::HashMap<CurveId, Box<dyn OpaqueOperations>> =
-        std::collections::HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    let router = OpaqueRouter::new(Box::new(primary), verifiers, setup);
+    let router = OpaqueRouter::new(Box::new(primary), setup);
     let config = sid_authn::opaque_zkpp::ZkppConfig {
         require_proof: false,
         policy_version: 1,

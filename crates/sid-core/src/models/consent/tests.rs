@@ -146,6 +146,264 @@ fn test_subscribed_delivery_replaces_the_snapshot_or_nothing() {
     );
 }
 
+/// The kept disclosure of a Federated reference at `revision`, whole or a
+/// part, with the given `values` (name, value).
+fn admitted(
+    reference: &super::super::Profile,
+    revision: u64,
+    complete: bool,
+    values: &[(&str, &str)],
+) -> super::super::admitted_disclosure::AdmittedDisclosure {
+    super::super::admitted_disclosure::AdmittedDisclosure {
+        local_reference: reference.id,
+        revision,
+        complete,
+        root: [1; 32],
+        assurance: 0,
+        values: values
+            .iter()
+            .map(
+                |(name, value)| super::super::admitted_disclosure::AdmittedValue {
+                    schema_version: "v1".into(),
+                    name: (*name).into(),
+                    value: Some((*value).into()),
+                    verification: None,
+                },
+            )
+            .collect(),
+    }
+}
+
+/// `claim_values` read now.
+fn claim_values(
+    profile: &super::super::Profile,
+    email: Option<&super::super::ProfileEmail>,
+    phone: Option<&super::super::ProfilePhone>,
+    admitted: Option<&super::super::admitted_disclosure::AdmittedDisclosure>,
+) -> ClaimValues {
+    super::claim_values(profile, email, phone, admitted, jiff::Timestamp::now())
+}
+
+/// Claim values holding `values` alone, as a local Profile's are.
+fn held(values: Vec<(&'static str, DisclosedValue)>) -> ClaimValues {
+    ClaimValues {
+        values,
+        confirmed: Vec::new(),
+        whole: true,
+    }
+}
+
+// A Federated reference states a verification only from its source's
+// verified evidence, while it stands: a verified email answers a value
+// request, a verification request and one requiring the verification; an
+// email confirmed alone answers only the verification request, with no
+// address; an expired confirmation answers the verification as not
+// standing and no request requiring it. Bug prevented: a confirmation
+// alone answered as an empty address, a bare value read as verified, or a
+// confirmation used after its end.
+#[test]
+fn test_a_federated_reference_states_only_its_sources_verification() {
+    use super::super::admitted_disclosure::{AdmittedValue, AdmittedVerification};
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let now = jiff::Timestamp::now().as_second();
+    let verification = |valid_until: Option<i64>| AdmittedVerification {
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: now - 3600,
+        valid_until,
+    };
+    let kept = |email: AdmittedValue| {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![email];
+        kept
+    };
+    let email = |value: Option<&str>, verification| AdmittedValue {
+        schema_version: "v1".into(),
+        name: "email".into(),
+        value: value.map(str::to_owned),
+        verification,
+    };
+    let data = ClaimRequest::optional("email", ClaimType::Data);
+    let attestation = ClaimRequest::optional("email", ClaimType::Attestation);
+    let verified_data = ClaimRequest::optional("email", ClaimType::Data).verified();
+    let answers = |values: &ClaimValues| {
+        [&data, &attestation, &verified_data].map(|request| disclosed_for(request, values))
+    };
+    let address = "alice@sid.example.com";
+    let shown = |verified| {
+        Some(DisclosedValue {
+            value: address.into(),
+            verified,
+        })
+    };
+    let confirmation = |stands| {
+        Some(DisclosedValue {
+            value: String::new(),
+            verified: Some(stands),
+        })
+    };
+
+    let verified = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(Some(address), Some(verification(None))))),
+    );
+    assert_eq!(
+        answers(&verified),
+        [shown(Some(true)), confirmation(true), shown(Some(true))]
+    );
+    let bare = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(Some(address), None))),
+    );
+    assert_eq!(
+        answers(&bare),
+        [
+            shown(None),
+            Some(DisclosedValue {
+                value: String::new(),
+                verified: None
+            }),
+            None
+        ]
+    );
+    let alone = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(None, Some(verification(None))))),
+    );
+    assert!(alone.values.is_empty());
+    assert_eq!(answers(&alone), [None, confirmation(true), None]);
+    let expired = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&kept(email(
+            Some(address),
+            Some(verification(Some(now - 60))),
+        ))),
+    );
+    assert_eq!(
+        answers(&expired),
+        [shown(Some(false)), confirmation(false), None]
+    );
+}
+
+/// A Federated reference answers only from the disclosure its identity
+/// proved: never from names held on the reference itself, never the
+/// formatted `name`, and nothing before a disclosure is kept; its absence of
+/// a claim is known only when the kept snapshot is whole. Bug prevented:
+/// a local value mixed into what the outside identity disclosed, or the
+/// OIDC `name` projection answered without a proven field.
+#[test]
+fn test_a_federated_reference_answers_only_from_its_kept_disclosure() {
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    reference.given_name = Some("Local".into());
+    reference.family_name = Some("Name".into());
+
+    let none = claim_values(&reference, None, None, None);
+    assert!(none.values.is_empty() && !none.whole);
+
+    let kept = admitted(
+        &reference,
+        1,
+        false,
+        &[("given_name", "Dmitry"), ("name", "Dmitry P")],
+    );
+    let part = claim_values(&reference, None, None, Some(&kept));
+    assert_eq!(part.values, vec![("given_name", value("Dmitry"))]);
+    assert!(!part.whole);
+    let whole = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(&reference, 1, true, &[("given_name", "Dmitry")])),
+    );
+    assert!(whole.whole);
+
+    // A local Profile is unchanged: its own values, whole.
+    let mut local = super::super::Profile::new(None::<&str>);
+    local.given_name = Some("Alice".into());
+    let own = claim_values(&local, None, None, Some(&kept));
+    assert_eq!(
+        own.values,
+        vec![("name", value("Alice")), ("given_name", value("Alice"))]
+    );
+    assert!(own.whole);
+}
+
+/// A subscription of an admitted outside identity follows only a whole
+/// snapshot: after a lost whole answer, a part of a newer revision showing
+/// only the phone rewrites nothing, neither erasing the subscribed name nor
+/// answering it from the older revision; a whole snapshot of that revision
+/// delivers the new phone and the name's removal together. Bug prevented: a
+/// partial disclosure read as the deletion of what it did not show.
+#[test]
+fn test_a_partial_disclosure_rewrites_no_subscription() {
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let mut c = make_consent();
+    share(
+        &mut c,
+        "given_name",
+        ClaimType::Data,
+        ConsentMode::Subscribed,
+        "Dmitry",
+    );
+    share(
+        &mut c,
+        "phone_number",
+        ClaimType::Data,
+        ConsentMode::Subscribed,
+        "+380501234567",
+    );
+
+    let part = admitted(&reference, 2, false, &[("phone_number", "+380507654321")]);
+    assert_eq!(
+        c.subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part))),
+        None
+    );
+
+    let whole = admitted(&reference, 2, true, &[("phone_number", "+380507654321")]);
+    let delivered = c
+        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&whole)))
+        .unwrap();
+    assert_eq!(
+        delivered,
+        vec![
+            DisclosureUpdate {
+                claim_name: "given_name".into(),
+                prior: Some(value("Dmitry")),
+                next: None,
+            },
+            DisclosureUpdate {
+                claim_name: "phone_number".into(),
+                prior: Some(value("+380501234567")),
+                next: Some(value("+380507654321")),
+            },
+        ]
+    );
+
+    // A part of the same revision showing every subscribed claim delivers.
+    let part_with_all = admitted(
+        &reference,
+        3,
+        false,
+        &[("given_name", "Vasily"), ("phone_number", "+380501234567")],
+    );
+    let delivered = c
+        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part_with_all)))
+        .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].next, Some(value("Vasily")));
+}
+
 #[test]
 fn test_consent_new_is_requested() {
     let c = make_consent_requested();
@@ -367,6 +625,49 @@ fn test_revoke_all() {
     assert_eq!(c.status(), ConsentStatus::Revoked);
     assert!(c.revoked_at.is_some());
     assert!(!c.has_active_grants());
+}
+
+/// A value requested with its verification is answered only by a value its
+/// source verified: an unverified one is no value for that request, so a
+/// required one cannot be approved, and a grant of an unverified value does
+/// not cover it on a later authorization. Bug prevented: an ordinary client
+/// that requires a verified email receiving an unverified one.
+#[test]
+fn test_a_verified_request_is_answered_only_by_a_verified_value() {
+    let value = |verified| DisclosedValue {
+        value: "alice@sid.example.com".into(),
+        verified,
+    };
+    let verified = ClaimRequest::required("email", ClaimType::Data).verified();
+    for unverified in [None, Some(false)] {
+        assert_eq!(
+            disclosed_for(&verified, &held(vec![("email", value(unverified))])),
+            None
+        );
+    }
+    assert_eq!(
+        disclosed_for(&verified, &held(vec![("email", value(Some(true)))])),
+        Some(value(Some(true)))
+    );
+    // A bare request still takes the value as it is.
+    let bare = ClaimRequest::required("email", ClaimType::Data);
+    assert_eq!(
+        disclosed_for(&bare, &held(vec![("email", value(Some(false)))])),
+        Some(value(Some(false)))
+    );
+
+    let mut c = make_consent();
+    c.grant_claim("email", ClaimType::Data, ConsentMode::Static);
+    let grant = c
+        .grants
+        .iter_mut()
+        .find(|g| g.claim_name == "email")
+        .unwrap();
+    grant.disclosed = Some(value(Some(false)));
+    assert!(!c.covers_claims(&[&verified]));
+    assert!(c.covers_claims(&[&bare]));
+    c.grants[0].disclosed = Some(value(Some(true)));
+    assert!(c.covers_claims(&[&verified]));
 }
 
 #[test]

@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A Binding's one approved disclosure, as its source owner commits it with
+//! the holder's consent decision.
+//!
+//! In plain words: when the holder confirms what a recipient organization
+//! may see of one of their Profiles, that confirmation is the recipient
+//! relationship's current disclosure, whichever application of that
+//! organization asked. It is kept with the decision, sealed by the owner of
+//! the Profile's evidence, and serves every later presentation to that
+//! recipient until the holder confirms another one. A Profile edit alone
+//! changes nothing here.
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use uuid::Uuid;
+
+use super::consent::ClaimRequest;
+use super::{AuthorizationOperationId, BindingScope, ProfileId};
+
+/// A field value opened at a Profile version's root, as the holder's client
+/// built and checked it: its schema, name, value, salt, leaf index and path.
+/// The owner of the Profile's evidence compares it with its own opening of
+/// the same value before it presents it; it supplies none itself.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldOpening {
+    pub name: String,
+    pub schema_version: String,
+    /// The value in the schema's canonical representation.
+    pub value: Vec<u8>,
+    pub salt: [u8; 32],
+    pub leaf_index: u32,
+    /// The sibling hashes from the leaf up to the root.
+    pub siblings: Vec<[u8; 32]>,
+}
+
+// The value and salt are the holder's: only the field is printed.
+impl std::fmt::Debug for FieldOpening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldOpening")
+            .field("name", &self.name)
+            .field("leaf_index", &self.leaf_index)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The holder's decision that committed a disclosure revision, as the
+/// operation that made it names it: an authorization operation of this
+/// issuer, or another decision its owner verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BindingDisclosureDecisionId(pub Uuid);
+
+impl From<AuthorizationOperationId> for BindingDisclosureDecisionId {
+    fn from(operation: AuthorizationOperationId) -> Self {
+        Self(operation.into_uuid())
+    }
+}
+
+/// What a replacement reviewed over revision `reviewed` and decided by `by`
+/// meets when the relationship holds `held` (its revision and deciding
+/// decision; none before any approval): `None` while it may commit, else
+/// the outcome that writes nothing: replayed when `by` itself committed
+/// exactly the next revision, stale otherwise.
+pub fn commit_standing(
+    reviewed: u64,
+    held: Option<(u64, BindingDisclosureDecisionId)>,
+    by: BindingDisclosureDecisionId,
+) -> Option<DisclosureCommit> {
+    let current = held.map_or(0, |(revision, _)| revision);
+    if current == reviewed {
+        return None;
+    }
+    let own = held.is_some_and(|(revision, decided)| {
+        Some(revision) == reviewed.checked_add(1) && decided == by
+    });
+    Some(if own {
+        DisclosureCommit::Replayed
+    } else {
+        DisclosureCommit::Stale
+    })
+}
+
+/// What committing a replacement did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisclosureCommit {
+    /// Committed, one revision on.
+    Committed,
+    /// The same decision already committed exactly this replacement's
+    /// revision: nothing written.
+    Replayed,
+    /// The disclosure moved on under another decision since the review:
+    /// nothing written.
+    Stale,
+}
+
+/// The largest sealed snapshot kept, in bytes: the values, decisions and
+/// openings of one disclosure, a few kilobytes.
+pub const MAX_SEALED: usize = 1 << 18;
+
+/// The largest reference to the reviewed source version kept, in bytes.
+pub const MAX_SOURCE: usize = 256;
+
+/// The most claims one revision keeps as reviewed without a value.
+pub const MAX_ABSENT: usize = 256;
+
+/// The disclosure a Profile's relationship with one recipient holds now.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedBindingDisclosure {
+    pub profile_id: ProfileId,
+    /// The recipient organization (or contour) the relationship is with.
+    pub recipient: BindingScope,
+    /// Counts the committed replacements from 1: a Profile edit, a narrower
+    /// request, a retry or a renewal does not advance it.
+    pub revision: u64,
+    /// The source version the holder reviewed, as its owner names it.
+    pub source: Vec<u8>,
+    /// The approved snapshot, sealed by the owner of the Profile's
+    /// evidence: values, decisions and their proof material. Opaque here.
+    pub sealed: Vec<u8>,
+    /// The claims the review showed without a value, with the conditions
+    /// they were requested under and no value: absent in this revision for
+    /// a request under the same conditions, a value added since included.
+    pub absent: Vec<ClaimRequest>,
+    /// The holder's decision that committed it.
+    pub decided_by: BindingDisclosureDecisionId,
+    pub updated_at: Timestamp,
+}
+
+/// Whether a revision's `absent` claims hold `request`'s claim as reviewed
+/// without a value under the same type, level, subscription and
+/// verification requirement: an unchanged request that owes no new review
+/// for it.
+pub fn holds_absent(absent: &[ClaimRequest], request: &ClaimRequest) -> bool {
+    absent.iter().any(|absent| {
+        absent.claim_name == request.claim_name
+            && absent.claim_type == request.claim_type
+            && absent.level == request.level
+            && absent.subscription == request.subscription
+            && absent.requires_verification == request.requires_verification
+    })
+}
+
+// The sealed snapshot is the owner's protected material.
+impl std::fmt::Debug for ApprovedBindingDisclosure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovedBindingDisclosure")
+            .field("profile_id", &self.profile_id)
+            .field("recipient", &self.recipient)
+            .field("revision", &self.revision)
+            .field("decided_by", &self.decided_by)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The replacement an approval commits for the relationship with
+/// `recipient`, over the disclosure revision the holder reviewed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BindingDisclosureReplacement {
+    pub recipient: BindingScope,
+    /// The revision the review was built on; 0 when none was held. The
+    /// approval is stale when another replacement committed since.
+    pub reviewed_revision: u64,
+    /// The source version the holder reviewed.
+    pub source: Vec<u8>,
+    /// The approved snapshot, sealed by its owner.
+    pub sealed: Vec<u8>,
+    /// The reviewed claims shown without a value, with their conditions.
+    pub absent: Vec<ClaimRequest>,
+}
+
+impl std::fmt::Debug for BindingDisclosureReplacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindingDisclosureReplacement")
+            .field("recipient", &self.recipient)
+            .field("reviewed_revision", &self.reviewed_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BindingDisclosureReplacement {
+    /// Whether it is within what a store keeps.
+    pub fn check(&self) -> crate::Result<()> {
+        if self.sealed.is_empty() || self.sealed.len() > MAX_SEALED {
+            return Err(crate::Error::Validation(
+                "a sealed disclosure of 1 to 256 KiB".into(),
+            ));
+        }
+        if self.source.is_empty() || self.source.len() > MAX_SOURCE {
+            return Err(crate::Error::Validation(
+                "a source version reference of 1 to 256 bytes".into(),
+            ));
+        }
+        if self.absent.len() > MAX_ABSENT {
+            return Err(crate::Error::Validation(
+                "at most 256 claims reviewed without a value".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

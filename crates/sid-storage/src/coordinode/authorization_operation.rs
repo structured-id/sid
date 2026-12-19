@@ -29,6 +29,7 @@ const FIELDS: &str = "o.id AS id, o.issuer_id AS issuer_id, o.client_id AS clien
     o.code_challenge AS code_challenge, o.code_challenge_method AS code_challenge_method,
     o.nonce AS nonce, o.resource_id AS resource_id, o.scopes AS scopes,
     o.acr_values AS acr_values, o.claim_requests AS claim_requests,
+    o.site_request AS site_request,
     o.session_id AS session_id, o.profile_id AS profile_id, o.status AS status,
     o.revision AS revision, o.decision AS decision,
     o.created_at AS created_at, o.expires_at AS expires_at, o.decided_at AS decided_at";
@@ -68,6 +69,10 @@ fn operation_of(row: &Row) -> SidResult<AuthorizationOperation> {
         scopes: get_texts(row, "scopes")?,
         acr_values: get_opt_text(row, "acr_values")?,
         claim_requests: super::get_document(row, "claim_requests")?,
+        site_request: get_opt_text(row, "site_request")?
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
         session_id: get_id(row, "session_id")?,
         profile_id: sid_core::models::ProfileId::from_slice(&profile)
             .map_err(|e| SidError::Storage(format!("profile_id: {e}")))?,
@@ -172,7 +177,8 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     code_challenge: $code_challenge,
                     code_challenge_method: $code_challenge_method, nonce: $nonce,
                     resource_id: $resource_id, scopes: $scopes, acr_values: $acr_values,
-                    claim_requests: $claim_requests, session_id: $session_id,
+                    claim_requests: $claim_requests, site_request: $site_request,
+                    session_id: $session_id,
                     profile_id: $profile_id, status: $status, revision: $revision,
                     decision: $decision, created_at: $created_at,
                     expires_at: $expires_at, decided_at: $decided_at})",
@@ -195,6 +201,19 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     .with(
                         "claim_requests",
                         super::document(&o.claim_requests, "operation claim requests")?,
+                    )
+                    .with(
+                        "site_request",
+                        opt_text(
+                            o.site_request
+                                .as_ref()
+                                .map(serde_json::to_string)
+                                .transpose()
+                                .map_err(|e| {
+                                    SidError::Validation(format!("operation site request: {e}"))
+                                })?
+                                .as_deref(),
+                        ),
                     )
                     .with("session_id", uuid(o.session_id.as_uuid()))
                     .with("profile_id", profile_value(o.profile_id))
@@ -225,12 +244,14 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
         let decision = decision.clone();
         let shown = shown.to_vec();
         let reviewed = reviewed.cloned();
+        let replacement = replacement.cloned();
         self.transaction(move |tx| {
             let Some(held) = stored(tx, id)? else {
                 return Ok(Decision::Abandon(DecisionOutcome::NotFound));
@@ -247,6 +268,9 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     };
                 }
                 DecisionStep::Conflict => return Ok(Decision::Abandon(DecisionOutcome::Conflict)),
+                DecisionStep::NotThisStep => {
+                    return Ok(Decision::Abandon(DecisionOutcome::NotThisStep));
+                }
                 DecisionStep::NotFound => return Ok(Decision::Abandon(DecisionOutcome::NotFound)),
             };
             // An approval grants a reusable consent: its client must still be
@@ -267,8 +291,10 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                 }
             }
             if matches!(decision, AuthorizationDecision::Approve { .. })
-                && decided.shown(&super::profile::held_claim_values(tx, decided.profile_id)?)
-                    != shown
+                && decided.reshown(
+                    &shown,
+                    &super::profile::held_claim_values(tx, decided.profile_id)?,
+                ) != shown
             {
                 return Ok(Decision::Abandon(DecisionOutcome::Stale));
             }
@@ -289,8 +315,25 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     }
                     current
                 }
-                AuthorizationDecision::Deny => None,
+                // A denial grants nothing; a presentation decides nothing.
+                AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
             };
+            // The relationship's approved disclosure, replaced with the
+            // decision only over the revision its review read.
+            if let (AuthorizationDecision::Approve { .. }, Some(replacement)) =
+                (&decision, replacement.as_ref())
+                && super::binding_disclosure::replace_in_tx(
+                    tx,
+                    decided.profile_id,
+                    replacement,
+                    id.into(),
+                    // The decision's values were checked above, held.
+                    None,
+                    now,
+                )? != sid_core::models::binding_disclosure::DisclosureCommit::Committed
+            {
+                return Ok(Decision::Abandon(DecisionOutcome::Stale));
+            }
             tx.run(
                 "MATCH (o:SidAuthorizationOperation) WHERE o.id = $id
                  SET o.status = $status, o.revision = $revision, o.decision = $decision,
@@ -302,13 +345,66 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     .with("decision", decision_value(&decided.decision)?)
                     .with("decided_at", opt_time(decided.decided_at)),
             )?;
-            if let AuthorizationDecision::Approve { choices } = &decision {
+            // The client is granted its own choices only.
+            if let AuthorizationDecision::Approve { choices, .. } = &decision {
                 store_consent(tx, &decided.approved_consent(current, choices))?;
             }
             finalize(tx, &chain(id), ctx.clone())?;
             Ok(Decision::Commit(DecisionOutcome::Recorded(decided)))
         })
         .await
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        CoordinodeBackend::approved_binding_disclosure(self, profile, recipient).await
+    }
+
+    async fn approved_absent_claims(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        CoordinodeBackend::approved_absent_claims(self, profile, recipient).await
+    }
+
+    async fn commit_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        now: Timestamp,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<sid_core::models::binding_disclosure::DisclosureCommit> {
+        CoordinodeBackend::commit_binding_disclosure(
+            self,
+            profile,
+            replacement,
+            decided_by,
+            shown,
+            now,
+            ctx,
+        )
+        .await
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        CoordinodeBackend::binding_disclosures_of(self, profile).await
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        CoordinodeBackend::import_binding_disclosure(self, disclosure, ctx).await
     }
 
     async fn complete_authorization_operation(

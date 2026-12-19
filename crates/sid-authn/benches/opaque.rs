@@ -16,31 +16,24 @@ use sid_opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters,
 };
-use sid_plugin::crypto::{CurveId, OpaqueOperations};
-use std::collections::HashMap;
+use sid_plugin::crypto::OpaqueOperations;
+
+/// A router serving `primary` alone, under a fresh setup of its suite.
+fn build_router(primary: Box<dyn OpaqueOperations>) -> OpaqueRouter {
+    let setup = primary.create_setup(None).unwrap();
+    OpaqueRouter::new(primary, setup)
+}
 
 fn build_ristretto_router() -> OpaqueRouter {
-    let primary = Box::new(RistrettoOpaque::new());
-    let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+    build_router(Box::new(RistrettoOpaque::new()))
 }
 
 fn build_pallas_router() -> OpaqueRouter {
-    let primary = Box::new(PallasOpaque::new());
-    let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+    build_router(Box::new(PallasOpaque::new()))
 }
 
 fn build_p256_router() -> OpaqueRouter {
-    let primary = Box::new(P256Opaque::new());
-    let setup = primary.create_setup(None).unwrap();
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::P256, Box::new(P256Opaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+    build_router(Box::new(P256Opaque::new()))
 }
 
 // ── Registration benchmarks ──

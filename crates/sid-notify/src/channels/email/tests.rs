@@ -24,7 +24,10 @@ fn test_smtp_config_mapping() {
     assert_eq!(smtp.tls_mode, SmtpTlsMode::Tls);
     assert_eq!(smtp.auth_method, EmailAuthMethod::Plain);
     assert_eq!(smtp.username, Some("user".to_string()));
-    assert_eq!(smtp.password, Some("pass".to_string()));
+    assert_eq!(
+        smtp.password.as_ref().map(|p| p.expose_secret()),
+        Some("pass")
+    );
 }
 
 /// An XOAUTH2 configuration without its provider settings is one an

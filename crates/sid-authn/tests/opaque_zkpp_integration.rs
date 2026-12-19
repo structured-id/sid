@@ -7,7 +7,6 @@
 //! Keygen is expensive, so params/keys are generated once per circuit shape
 //! and shared across all tests.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -41,7 +40,7 @@ use sid_pake_core::{
     types::CE_DEFAULT_POLICY,
     verifier::ZkppVerifier,
 };
-use sid_plugin::crypto::{CurveId, OpaqueOperations, StoredCredential};
+use sid_plugin::crypto::{OpaqueOperations, StoredCredential};
 
 /// Cheap KSF: these tests check the relation, not the KSF cost.
 const KSF: HistoryKsf = HistoryKsf {
@@ -101,9 +100,7 @@ fn key_manager() -> std::sync::Arc<dyn KeyManager> {
 fn router() -> OpaqueRouter {
     let primary = PallasOpaque::new();
     let setup = primary.create_setup(None).expect("setup");
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    OpaqueRouter::new(Box::new(primary), verifiers, setup)
+    OpaqueRouter::new(Box::new(primary), setup)
 }
 
 /// A ZKPP server on `router`'s setup verifying `domains` shapes.
@@ -158,18 +155,14 @@ fn client_finish(
         .to_vec()
 }
 
-/// Sign in with `password` against `password_file` through `router`; true
-/// when both sides end with the same session key.
-fn signs_in(router: &OpaqueRouter, password_file: &[u8], password: &[u8], id: &[u8]) -> bool {
-    let stored = StoredCredential {
-        curve: CurveId::Pallas,
-        data: password_file.to_vec(),
-    };
+/// Sign in with `password` against the registered `stored` record through
+/// `router`; true when both sides end with the same session key.
+fn signs_in(router: &OpaqueRouter, stored: &StoredCredential, password: &[u8], id: &[u8]) -> bool {
     let login =
         sid_opaque_ke::ClientLogin::<PallasCipherSuite>::start(&mut UnwrapErr(SysRng), password)
             .unwrap();
     let (response, state) = router
-        .login_start(&stored, &login.message.serialize(), id, &[])
+        .login_start(stored, &login.message.serialize(), id, &[])
         .expect("login start");
     let Ok(finished) = login.state.finish(
         &mut UnwrapErr(SysRng),

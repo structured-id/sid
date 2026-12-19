@@ -183,6 +183,9 @@ impl CredentialStore for ResealedFirst {
             .get_credentials_by_profile(profile_id, credential_type)
             .await
     }
+    async fn holds_opaque_credentials(&self) -> sid_core::Result<bool> {
+        self.inner.holds_opaque_credentials().await
+    }
     async fn create_credential(
         &self,
         credential: &Credential<ProfileId>,

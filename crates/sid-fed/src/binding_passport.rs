@@ -127,7 +127,9 @@ pub struct Passport {
     /// The registered OrgId of the recipient organization: a domain change
     /// leaves it, and so the certificate, unchanged.
     pub recipient_org: uuid::Uuid,
-    /// The Profile's Merkle root, the same in all its Bindings' passports.
+    /// The root of one certified revision of the source Profile: the
+    /// revision this Binding's data was approved at. Passports of different
+    /// Bindings share it only when they certify the same revision.
     pub merkle_root: [u8; 32],
     /// The issuing instance.
     pub instance_id: String,

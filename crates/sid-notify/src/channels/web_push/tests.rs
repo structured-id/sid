@@ -23,7 +23,7 @@ fn vapid() -> (VapidConfig, SecretKey) {
     let config = VapidConfig {
         subject: "mailto:admin@sid.example.com".into(),
         public_key: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
-        private_key: URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+        private_key: URL_SAFE_NO_PAD.encode(secret.to_bytes()).into(),
     };
     (config, secret)
 }
@@ -564,7 +564,10 @@ async fn an_empty_location_is_no_receipt() {
 fn diagnostics_name_no_secret() {
     let (config, _) = vapid();
     let printed = format!("{config:?}");
-    assert!(!printed.contains(&config.private_key), "{printed}");
+    assert!(
+        !printed.contains(secrecy::ExposeSecret::expose_secret(&config.private_key)),
+        "{printed}"
+    );
     assert!(printed.contains(&config.public_key));
     let (subscription, _, _) = browser("https://push.sid.example.com/push/secret-path");
     let printed = format!("{subscription:?}");

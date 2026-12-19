@@ -407,6 +407,73 @@ impl FederationSite {
         Ok(platform.admit(&invitation).await?)
     }
 
+    /// Whether a site certificate is held: only an enrolled site signs what
+    /// an entry requires of the identity it brings back.
+    pub async fn is_enrolled(&self) -> Result<bool, FederationSiteError> {
+        Ok(self.storage.site_enrollment().await?.is_some())
+    }
+
+    /// The site's signed disclosure request for exactly `entry`: its claim
+    /// requests as retained with the entry, in name order, bound to the
+    /// entry's parameters and end, under the held certificate accepted now.
+    pub async fn sign_disclosure_request(
+        &self,
+        entry: &sid_authn::federated_entry::SignedEntry<'_>,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_core::models::ClaimLevel as Level;
+        use sid_core::models::consent::{ClaimSubscription as Subscription, ClaimType};
+        use sid_fed::disclosure_request as request;
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        let mut claims: Vec<request::RequestedClaim> = entry
+            .claims
+            .iter()
+            .map(|claim| request::RequestedClaim {
+                name: claim.claim_name.clone(),
+                kind: match claim.claim_type {
+                    ClaimType::Data => request::ClaimKind::Data,
+                    ClaimType::Attestation => request::ClaimKind::Attestation,
+                },
+                level: match claim.level {
+                    Level::Required => request::ClaimLevel::Required,
+                    Level::Demanded => request::ClaimLevel::Demanded,
+                    Level::Optional => request::ClaimLevel::Optional,
+                },
+                subscription: match claim.subscription {
+                    Subscription::None => request::ClaimSubscription::None,
+                    Subscription::Preferred => request::ClaimSubscription::Preferred,
+                    Subscription::Required => request::ClaimSubscription::Required,
+                },
+                justification: claim.justification.clone(),
+                // The site's own client requirement, signed in this very
+                // claim: never inferred from a scope or a grant.
+                requires_verification: claim.requires_verification,
+            })
+            .collect();
+        claims.sort_by(|a, b| a.name.cmp(&b.name));
+        let statement = request::DisclosureRequest {
+            organization: accepted.participant.organization,
+            site: accepted.participant.site,
+            issuer: entry.issuer.to_owned(),
+            client_id: entry.client_id.to_owned(),
+            redirect_uri: entry.redirect_uri.to_owned(),
+            nonce: entry.nonce.to_owned(),
+            state: entry.state.to_owned(),
+            code_challenge: entry.code_challenge.to_owned(),
+            not_after: entry.not_after.as_second(),
+            claims,
+        };
+        let key = self.key().await?;
+        request::sealed(&statement.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
     /// The statements of every entry the held certificate lists, signed now
     /// from the stored settings: what the platform is owed. None before a
     /// certificate is held.
@@ -464,6 +531,18 @@ impl FederationSite {
         sealed(&statement.payload(), |input| {
             Ok::<_, FederationSiteError>(key.sign(input))
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl sid_authn::federated_entry::EntrySigner for FederationSite {
+    async fn disclosure_request(
+        &self,
+        entry: &sid_authn::federated_entry::SignedEntry<'_>,
+    ) -> Result<Vec<u8>, String> {
+        self.sign_disclosure_request(entry)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

@@ -8,15 +8,17 @@
 
 use std::sync::Arc;
 
+use sid_authn::anomaly::AnomalyDetector;
 use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::{EnrollmentError, EnrollmentRefusal};
 use sid_authn::login_policy::LoginPolicySource;
+use sid_authn::opaque::OpaqueRouter;
 use sid_authn::opaque_zkpp::ZkppOpaqueServer;
-use sid_authn::password_operation::{
-    CurrentPasswordCheck, OperationOwner, PasswordOperationError, StepError, change_context,
-};
+use sid_authn::password_operation::change::{self, OwnChange, PasswordChangeHost};
+use sid_authn::password_operation::{OperationOwner, PasswordOperationError, StepError};
 use sid_authn::password_reset::PasswordResetService;
+use sid_authn::password_sign_in::PasswordSignInError;
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::SignInRefusal;
 use sid_core::Error as SidError;
@@ -26,6 +28,8 @@ use sid_core::models::{
     MutationContext, PasswordResetSession, ProfileId, ResetSessionId, ResetSessionStatus,
     SessionEnd,
 };
+use sid_plugin::StoredCredential;
+use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
     CompletePasswordResetRequest, ExecutePasswordResetRequest, ExecutePasswordResetResponse,
     LegacyMigrateFinishRequest, LegacyMigrateStartRequest, LegacyMigrateStartResponse,
@@ -35,7 +39,7 @@ use sid_proto::sid::v1::{
 };
 use tracing::{info, warn};
 
-use crate::password_operation::{Finish, OperationPurpose, PasswordOperations, PendingOperation};
+use crate::password_operation::{Finish, OperationPurpose, PasswordOperations};
 use crate::sign_in::{AttemptContext, FirstFactorSignedIn, LoginMethod, SignIn, SignInError};
 use crate::wire::{FieldError, wire_id};
 
@@ -105,57 +109,128 @@ impl From<EnrollmentRefusal> for PasswordError {
     }
 }
 
+/// A lockout of the current password's guesses, or its unreadable counters.
+impl From<SignInRefusal> for PasswordError {
+    fn from(refusal: SignInRefusal) -> Self {
+        Self::SignIn(refusal.into())
+    }
+}
+
+/// A current password that did not prove answers as the change's own
+/// authentication failure.
+impl From<PasswordSignInError> for PasswordError {
+    fn from(e: PasswordSignInError) -> Self {
+        match e {
+            PasswordSignInError::AuthenticationFailed => Self::AuthenticationFailed,
+            e => Self::SignIn(e.into()),
+        }
+    }
+}
+
 fn internal(operation: &'static str, cause: impl std::fmt::Display) -> PasswordError {
     tracing::error!(operation, error = %cause, "internal failure");
     PasswordError::Internal
 }
 
-/// The OPAQUE password file `data` sealed for `profile_id` under `sign_in`'s
-/// keys, as it is stored.
+/// The OPAQUE `record` sealed for `profile_id` under `sign_in`'s keys, as it
+/// is stored.
 async fn seal(
     sign_in: &SignIn,
     profile_id: ProfileId,
-    data: &[u8],
+    record: &StoredCredential,
 ) -> Result<Vec<u8>, PasswordError> {
-    sid_authn::sealed_secret::seal(
-        sign_in.keys(),
-        &sid_authn::sealed_secret::opaque_context(profile_id),
-        data,
-    )
-    .await
-    .map_err(|e| internal("seal OPAQUE envelope", e))
+    sid_authn::sealed_secret::seal_password(sign_in.keys(), profile_id, record)
+        .await
+        .map_err(|e| internal("seal OPAQUE envelope", e))
 }
 
-/// The attempt counter of the current-password sign-ins `profile`'s password
-/// changes begin, apart from its sign-in counter.
-fn current_password_guesses(profile: ProfileId) -> String {
-    format!("current-password:{profile}")
-}
+/// This installation's side of a local Profile's change of its own password.
+#[async_trait::async_trait]
+impl PasswordChangeHost for Passwords<'_> {
+    type Owner = ProfileId;
+    type Purpose = OperationPurpose;
+    type Store = dyn StorageBackend;
+    type Error = PasswordError;
 
-/// Accept `op` as the caller's change of `credential` as it stands now; any
-/// other operation reads as not pending, so a caller learns nothing about
-/// others'. An operation begun on a password another change has since
-/// replaced is refused: its authority (a sign-in with that password, or a
-/// fresh session then) is over the replaced one and must not overwrite the
-/// newer.
-fn own_change(
-    op: &PendingOperation,
-    caller: ProfileId,
-    credential: &Credential,
-) -> Result<(), PasswordError> {
-    match op.purpose {
+    const CHANGED: &'static str = "credential.password_change";
+
+    fn operations(&self) -> &PasswordOperations {
+        self.operations
+    }
+
+    fn opaque(&self) -> &OpaqueRouter {
+        self.sign_in.opaque()
+    }
+
+    fn anomaly(&self) -> &AnomalyDetector {
+        self.sign_in.anomaly()
+    }
+
+    async fn stored_password(
+        &self,
+        credential: &Credential,
+    ) -> Result<StoredCredential, PasswordError> {
+        let (stored, _) = self.sign_in.stored_password(credential).await?;
+        Ok(stored)
+    }
+
+    async fn seal_password(
+        &self,
+        owner: ProfileId,
+        record: &StoredCredential,
+    ) -> Result<Vec<u8>, PasswordError> {
+        seal(self.sign_in, owner, record).await
+    }
+
+    fn opaque_credential_identifier(&self, credential: &Credential) -> [u8; 16] {
+        credential.opaque_credential_identifier()
+    }
+
+    fn change_purpose(
+        &self,
+        owner: ProfileId,
+        credential: &Credential,
+        password: [u8; 16],
+    ) -> OperationPurpose {
         OperationPurpose::Change {
-            profile_id,
-            credential_id,
+            profile_id: owner,
+            credential_id: credential.id,
             password,
-        } if profile_id == caller && credential_id == credential.id => {
-            if password == credential.opaque_credential_identifier() {
-                Ok(())
-            } else {
-                Err(PasswordError::ChangedConcurrently)
-            }
         }
-        _ => Err(PasswordOperationError::NotPending.into()),
+    }
+
+    /// An operation begun on a password another change has since replaced
+    /// is refused: its authority (a sign-in with that password, or a fresh
+    /// session then) is over the replaced one and must not overwrite the
+    /// newer.
+    fn own_change(
+        &self,
+        purpose: &OperationPurpose,
+        owner: ProfileId,
+        credential: &Credential,
+    ) -> Result<(), PasswordError> {
+        match *purpose {
+            OperationPurpose::Change {
+                profile_id,
+                credential_id,
+                password,
+            } if profile_id == owner && credential_id == credential.id => {
+                if password == credential.opaque_credential_identifier() {
+                    Ok(())
+                } else {
+                    Err(PasswordError::ChangedConcurrently)
+                }
+            }
+            _ => Err(PasswordOperationError::NotPending.into()),
+        }
+    }
+
+    fn actor(&self, owner: ProfileId) -> String {
+        format!("profile:{owner}")
+    }
+
+    async fn record_failed_proof_from(&self, client_ip: Option<std::net::IpAddr>) {
+        self.sign_in.record_failed_reputation(client_ip).await;
     }
 }
 
@@ -239,10 +314,9 @@ impl<'a> Passwords<'a> {
         })
     }
 
-    /// Prepare a change of `caller`'s own password: the operation with the
-    /// owner's history domains, which the client evaluates and proves over,
-    /// and, when the request proves the current password, the KE2 of that
-    /// sign-in, counted against the change's own budget.
+    /// Prepare a change of `caller`'s own password through the common change
+    /// sequence, proving the current password when its session may no
+    /// longer change it without.
     pub async fn change_challenge(
         &self,
         zkpp: &ZkppOpaqueServer,
@@ -250,104 +324,26 @@ impl<'a> Passwords<'a> {
         request: PasswordChangeChallengeRequest,
     ) -> Result<PasswordChangeChallengeResponse, PasswordError> {
         let required = self.change_authority(caller).await?;
-        let caller = caller.profile_id;
+        let owner = caller.profile_id;
         let credential = self
-            .own_password(request.credential_id.as_ref(), caller)
+            .own_password(request.credential_id.as_ref(), owner)
             .await?;
-        // The challenge fixes the new password's request: the current
-        // password is confirmed for it, and execute starts no other.
-        if request.registration_request.is_empty() {
-            return Err(PasswordError::MissingField("registration_request"));
-        }
-        let proves = !request.credential_request.is_empty();
-        if required && !proves {
-            return Err(EnrollmentRefusal::CurrentPasswordRequired.into());
-        }
-        let guesses = current_password_guesses(caller);
-        if proves {
-            // As at sign-in: during a lockout the current password is not tried.
-            self.sign_in.refuse_if_locked(&caller.to_string()).await?;
-            self.sign_in.refuse_if_locked(&guesses).await?;
-        }
-        // The current password's sign-in starts first, under the operation it
-        // confirms: a malformed one is refused before any history is
-        // prepared for it, and charges nothing.
-        let id = sid_ids::PasswordOperationId::generate();
-        let started = if proves {
-            let (stored, _) = self.sign_in.stored_password(&credential).await?;
-            Some(
-                self.sign_in
-                    .opaque()
-                    .login_start(
-                        &stored,
-                        &request.credential_request,
-                        &credential.opaque_credential_identifier(),
-                        &change_context(&id, &request.registration_request),
-                    )
-                    .map_err(|e| {
-                        warn!("current-password sign-in start failed: {e}");
-                        PasswordError::InvalidField {
-                            field: "credential_request",
-                            reason: "not an OPAQUE credential request".to_string(),
-                        }
-                    })?,
-            )
-        } else {
-            None
-        };
-        let prepared = self
-            .operations
-            .prepare_as(
-                id,
-                zkpp,
-                OperationPurpose::Change {
-                    profile_id: caller,
-                    credential_id: credential.id,
-                    password: credential.opaque_credential_identifier(),
-                },
-                OperationOwner::Existing(caller),
-                format!("profile:{caller}"),
-                // Fixed now; its response is withheld until execute confirms.
-                Some(request.registration_request),
-            )
-            .await?;
-
-        let credential_response = if let Some((response, state)) = started {
-            // A wrong guess fails on the client at KE2 and need never reach
-            // execute, so each KE2 is counted just before it is issued,
-            // against the change's own budget: a stolen session cannot guess
-            // the password through changes, and the account's sign-in budget
-            // is untouched. A challenge refused earlier taught nothing.
-            let anomaly = self.sign_in.anomaly();
-            if !anomaly
-                .count_attempt(&guesses)
-                .await
-                .map_err(crate::sign_in::unavailable)?
-            {
-                return Err(SignInError::from(SignInRefusal::TooManyAttempts(
-                    anomaly.lockout_duration(),
-                ))
-                .into());
-            }
-            self.operations
-                .begin_current_password(&id, state, |op| own_change(op, caller, &credential))
-                .await
-                .map_err(StepError::refusal)?;
-            response
-        } else {
-            Vec::new()
-        };
-
-        Ok(PasswordChangeChallengeResponse {
-            history: Some(prepared.context),
-            credential_response,
-        })
+        change::challenge(
+            self,
+            zkpp,
+            OwnChange {
+                owner,
+                credential: &credential,
+                current_password_required: required,
+            },
+            request,
+        )
+        .await
     }
 
-    /// The OPAQUE start of the new password, under the operation's own OPRF
-    /// key, once the current password is proven when it must be: the
-    /// request the proof is bound to. A wrong current password is counted
-    /// against `client_ip`.
+    /// The OPAQUE start of the new password once the current password is
+    /// proven when it must be. A wrong current password is counted against
+    /// `client_ip`.
     pub async fn change_execute(
         &self,
         zkpp: &ZkppOpaqueServer,
@@ -356,62 +352,22 @@ impl<'a> Passwords<'a> {
         request: PasswordChangeExecuteRequest,
     ) -> Result<PasswordChangeExecuteResponse, PasswordError> {
         let required = self.change_authority(caller).await?;
-        let caller = caller.profile_id;
+        let owner = caller.profile_id;
         let credential = self
-            .own_password(request.credential_id.as_ref(), caller)
+            .own_password(request.credential_id.as_ref(), owner)
             .await?;
-        let id = sid_authn::password_operation::operation_id(request.operation_id.as_ref())?;
-        if !request.credential_finalization.is_empty() {
-            // As at sign-in: during a lockout a right and a wrong password
-            // get the same answer.
-            self.sign_in.refuse_if_locked(&caller.to_string()).await?;
-        }
-        let opaque = self.sign_in.opaque();
-        let check = self
-            .operations
-            .prove_current_password(
-                &id,
-                &request.credential_finalization,
-                |op| own_change(op, caller, &credential),
-                |state, finalization, context| {
-                    opaque
-                        .login_finish(state, finalization, context)
-                        .inspect_err(|e| warn!("current-password sign-in failed: {e}"))
-                        .is_ok()
-                },
-            )
-            .await
-            .map_err(StepError::refusal)?;
-        match check {
-            CurrentPasswordCheck::Failed => {
-                // The guess was charged to the change's own budget when its
-                // KE2 was issued; the account's sign-in budget stays apart.
-                self.sign_in.record_failed_from(client_ip).await?;
-                return Err(PasswordError::AuthenticationFailed);
-            }
-            CurrentPasswordCheck::NotBegun if required => {
-                return Err(EnrollmentRefusal::CurrentPasswordRequired.into());
-            }
-            CurrentPasswordCheck::NotBegun => {}
-            CurrentPasswordCheck::Proven => {
-                // The budget limits guesses, not the owner: the right
-                // password clears it, while abandoned and wrong guesses stay
-                // charged until one is proven.
-                self.sign_in
-                    .anomaly()
-                    .clear_lockout(&current_password_guesses(caller))
-                    .await
-                    .map_err(crate::sign_in::unavailable)?;
-            }
-        }
-        let registration_response = self
-            .operations
-            .fixed_opaque_start(zkpp, &id, |op| own_change(op, caller, &credential))
-            .await
-            .map_err(StepError::refusal)?;
-        Ok(PasswordChangeExecuteResponse {
-            registration_response,
-        })
+        change::execute(
+            self,
+            zkpp,
+            OwnChange {
+                owner,
+                credential: &credential,
+                current_password_required: required,
+            },
+            client_ip,
+            request,
+        )
+        .await
     }
 
     /// Finish the change: verify the proof and the history over the final
@@ -532,58 +488,31 @@ impl<'a> Passwords<'a> {
     ) -> Result<Option<ReadyChange>, PasswordError> {
         // Rechecked at the commit: time may have run out since the challenge.
         let required = self.change_authority(caller).await?;
-        let caller = caller.profile_id;
+        let owner = caller.profile_id;
         let credential = self
-            .own_password(request.credential_id.as_ref(), caller)
+            .own_password(request.credential_id.as_ref(), owner)
             .await?;
-        let id = sid_authn::password_operation::operation_id(request.operation_id.as_ref())?;
-        let done = match self
-            .operations
-            .finish(
-                zkpp,
-                &id,
-                "change",
-                &request.registration_record,
-                request.proof,
-                |op| {
-                    own_change(op, caller, &credential)?;
-                    if required && !op.current_password_proven() {
-                        return Err(PasswordError::from(
-                            EnrollmentRefusal::CurrentPasswordRequired,
-                        ));
-                    }
-                    Ok(())
-                },
-            )
-            .await
-            .map_err(StepError::refusal)?
-        {
-            Finish::Completed(_) => return Ok(None),
-            Finish::Ready(done) => *done,
+        let Some(ready) = change::finish(
+            self,
+            zkpp,
+            OwnChange {
+                owner,
+                credential: &credential,
+                current_password_required: required,
+            },
+            request,
+            |_| Ok(()),
+        )
+        .await?
+        else {
+            return Ok(None);
         };
-
-        // The new password, the evidence its proof gave it, its OPRF key and
-        // the history entry are one write: none is ever the old password's.
-        let current = credential.data.expose().to_vec();
-        let sealed = seal(self.sign_in, caller, &done.password_file).await?;
-        let mut new = done.credential(caller, sealed);
-        new.id = credential.id;
-        new.label = credential.label.clone();
-        new.created_at = credential.created_at;
-        let ctx = MutationContext::from(AuditEntry::user(
-            caller.to_string(),
-            "credential.password_change",
-            credential.id.0.to_string(),
-        ))
-        // The change answers with nothing; its retry finds the same.
-        .with_operation(done.completion(Vec::new()));
-
         Ok(Some(ReadyChange {
             credential: credential.id,
-            current,
-            new,
-            history: self.with_history_age(done.history),
-            ctx,
+            current: credential.data.expose().to_vec(),
+            new: ready.credential,
+            history: self.with_history_age(ready.finished.history),
+            ctx: ready.ctx,
         }))
     }
 
@@ -870,7 +799,7 @@ impl<'a> PasswordResets<'a> {
         // gets here.
         let new_password = done.credential(
             profile_id,
-            seal(self.sign_in(), profile_id, &done.password_file).await?,
+            seal(self.sign_in(), profile_id, &done.record).await?,
         );
         let completed = sid_core::models::event::Event::new(
             format!("profile/{}", profile_id),
@@ -976,7 +905,7 @@ impl<'a> PasswordResets<'a> {
         let method = LoginMethod::Password;
         let assurance = method.auth_level(requirements.passkey_satisfies_mfa);
         let amr = method.amr();
-        match self
+        let admitted = match self
             .sign_in()
             .evaluate(
                 profile_id,
@@ -996,7 +925,7 @@ impl<'a> PasswordResets<'a> {
             )
             .await
         {
-            Ok(_) => {}
+            Ok(admitted) => admitted,
             Err(refused @ crate::sign_in::SignInError::Rules(_)) => {
                 info!(
                     "Password reset completed for profile {}; sign-in not admitted: {}",
@@ -1005,28 +934,26 @@ impl<'a> PasswordResets<'a> {
                 return Ok(None);
             }
             Err(failed) => return Err(failed.into()),
-        }
-        let policy = requirements.fence;
+        };
         let profile = storage
             .get_profile(profile_id)
             .await?
             // Deleted meanwhile: the password is replaced, no one signs in.
             .ok_or(PasswordError::AuthenticationFailed)?;
+        // Another reset committed meanwhile signs this one in no more.
+        let new_password = CredentialFence {
+            id: new_password.id,
+            data: new_password.data.clone(),
+        };
         let signed_in = self
             .sign_in()
-            .sign_in_by(
+            .sign_in(
                 &profile,
-                (method, assurance),
-                user_agent.map(sid_authn::sign_in_security::device_id),
-                client_ip,
+                admitted,
                 client,
                 None,
-                // Another reset committed meanwhile signs this one in no more.
-                Some(&CredentialFence {
-                    id: new_password.id,
-                    data: new_password.data.clone(),
-                }),
-                policy,
+                Some(sid_core::models::SignInProof::Credential(&new_password)),
+                None,
             )
             .await?;
         info!("Password reset completed for profile {}", profile_id);
@@ -1060,6 +987,9 @@ struct UpgradeState {
     profile_id: ProfileId,
     /// The OPRF credential identifier of the password being registered.
     credential_identifier: [u8; 16],
+    /// The server setup the registration response was made under: the
+    /// record is installed under this setup or not at all.
+    setup: sid_plugin::crypto::OpaqueSetupId,
 }
 
 /// How long a started upgrade may be finished.
@@ -1156,6 +1086,7 @@ impl ImportedPasswordUpgrades {
                 &UpgradeState {
                     profile_id: profile.id,
                     credential_identifier,
+                    setup: sign_in.opaque().primary_setup_id(),
                 },
             )
             .await
@@ -1191,6 +1122,12 @@ impl ImportedPasswordUpgrades {
             .await
             .map_err(SignInError::from)?
             .ok_or(PasswordError::UpgradeExpired)?;
+        // The response the client finished was made under the setup kept at
+        // the start; under any other the record cannot be this setup's.
+        if upgrade.setup != sign_in.opaque().primary_setup_id() {
+            warn!("an imported password upgrade outlived its OPAQUE server setup");
+            return Err(PasswordError::UpgradeExpired);
+        }
         let stored = sign_in
             .opaque()
             .registration_finish(&request.opaque_registration_record)
@@ -1205,7 +1142,7 @@ impl ImportedPasswordUpgrades {
         let mut credential = Credential::new(
             upgrade.profile_id,
             CredentialType::Opaque,
-            seal(sign_in, upgrade.profile_id, &stored.data).await?,
+            seal(sign_in, upgrade.profile_id, &stored).await?,
             None,
         );
         credential.opaque_curve = Some(stored.curve as u8);

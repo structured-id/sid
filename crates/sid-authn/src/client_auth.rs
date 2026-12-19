@@ -4,22 +4,33 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use secrecy::SecretBox;
-use sid_core::models::{OAuth2Client, TokenEndpointAuthMethod};
+use sid_core::models::{OAuth2Client, OidcIssuer, TokenEndpointAuthMethod};
 
 use crate::client_assertion::{
     AssertionJtiLog, JWT_BEARER_ASSERTION_TYPE, validate_client_assertion_with_keys,
 };
-use crate::oauth2::{OAuth2Server, TokenError};
+use crate::oauth2::OAuth2Server;
 
-/// Why a token request's credential does not authenticate its client.
+/// Why a token request does not authenticate its client: the one
+/// classification every endpoint answers in its own vocabulary.
 #[derive(Debug)]
 pub enum ClientRefusal {
+    /// The request names no client, or presents more than one method of
+    /// authenticating it or two different client IDs: `invalid_request`
+    /// (RFC 6749 §5.2), described by [`Self::MALFORMED`].
+    Malformed,
     /// The credential does not authenticate this client: `invalid_client`
     /// (RFC 6749 §5.2).
     Refused,
     /// The assertion replay record cannot be reached, so a replay cannot be
     /// ruled out; this is never success.
     ReplayRecordUnavailable(String),
+}
+
+impl ClientRefusal {
+    /// The description of a [`Self::Malformed`] request.
+    pub const MALFORMED: &'static str =
+        "the client must name itself and use one authentication method";
 }
 
 /// The client identity and credential a token request presents.
@@ -57,7 +68,7 @@ impl ClientAuthentication {
         client_secret: Option<&str>,
         client_assertion: Option<&str>,
         client_assertion_type: Option<&str>,
-    ) -> Result<Self, TokenError> {
+    ) -> Result<Self, ClientRefusal> {
         let basic = authorization.and_then(basic_credentials);
         let client_id = present(client_id);
         let client_secret = present(client_secret);
@@ -69,14 +80,14 @@ impl ClientAuthentication {
             + usize::from(client_secret.is_some())
             + usize::from(client_assertion.is_some());
         if methods > 1 {
-            return Err(TokenError::InvalidRequest);
+            return Err(ClientRefusal::Malformed);
         }
 
         if let Some(basic) = basic {
             let (id, secret) = basic?;
             // The body may repeat the client_id, never contradict it.
             if client_id.is_some_and(|body| body != id) {
-                return Err(TokenError::InvalidRequest);
+                return Err(ClientRefusal::Malformed);
             }
             return Ok(Self::Basic {
                 client_id: id,
@@ -84,12 +95,12 @@ impl ClientAuthentication {
             });
         }
 
-        let client_id = client_id.ok_or(TokenError::InvalidRequest)?.to_owned();
+        let client_id = client_id.ok_or(ClientRefusal::Malformed)?.to_owned();
         if let Some(assertion) = client_assertion {
             // RFC 7521 §4.2.1: an assertion that cannot authenticate the
             // client is `invalid_client`.
             if present(client_assertion_type) != Some(JWT_BEARER_ASSERTION_TYPE) {
-                return Err(TokenError::InvalidClient);
+                return Err(ClientRefusal::Refused);
             }
             return Ok(Self::Assertion {
                 client_id,
@@ -183,6 +194,70 @@ impl ClientAuthentication {
     }
 }
 
+/// What an issuer requires of a client beyond the common sequence, decided
+/// once the client and its issuer are known and before its credential is
+/// spent; `E` is the issuer's refusal or failure.
+pub trait ClientAdmission<E>: Sync {
+    fn admit<'a>(
+        &'a self,
+        client: &'a OAuth2Client,
+    ) -> impl std::future::Future<Output = Result<(), E>> + Send + 'a;
+}
+
+/// An issuer that admits every client it serves.
+pub struct EveryServedClient;
+
+impl<E: Send + 'static> ClientAdmission<E> for EveryServedClient {
+    fn admit<'a>(
+        &'a self,
+        _: &'a OAuth2Client,
+    ) -> impl std::future::Future<Output = Result<(), E>> + Send + 'a {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// The client `auth` authenticates as at the endpoint of issuer
+/// `issuer_handle`, with that issuer: the active client `auth` names, at the
+/// issuer serving its organization, proved by `auth` (RFC 6749 §2.3). An
+/// unknown, inactive or elsewhere-served client is refused exactly like a
+/// wrong credential (`invalid_client`, RFC 6749 §5.2). The one sequence
+/// every issuer's token, revocation, report and device endpoints establish
+/// their client by. What an issuer requires of a client beyond it,
+/// `admitted`, runs once the client and issuer are known and before the
+/// credential is verified, so a client it refuses spends no assertion
+/// (RFC 7523 §3 `jti`). The outer error is the issuer's: a store that cannot
+/// answer, or `admitted`'s own.
+pub async fn authenticated_client<E>(
+    clients: &dyn sid_plugin::ClientResourceRegistry,
+    issuers: &crate::issuer::IssuerRegistry,
+    (issuer_handle, auth): (&str, &ClientAuthentication),
+    (oauth2, jti_log): (&OAuth2Server, &AssertionJtiLog),
+    admitted: &impl ClientAdmission<E>,
+) -> Result<Result<(OAuth2Client, OidcIssuer), ClientRefusal>, E>
+where
+    E: From<sid_core::Error>,
+{
+    let Some(client) = clients
+        .get_oauth2_client(auth.client_id())
+        .await?
+        .filter(|client| client.active)
+    else {
+        return Ok(Err(ClientRefusal::Refused));
+    };
+    let Some(issuer) = issuers
+        .by_handle(issuer_handle)
+        .await?
+        .filter(|issuer| issuer.serves(client.org_id))
+    else {
+        return Ok(Err(ClientRefusal::Refused));
+    };
+    admitted.admit(&client).await?;
+    Ok(auth
+        .verify(&client, &issuer.canonical_url, oauth2, jti_log)
+        .await
+        .map(|()| (client, issuer)))
+}
+
 /// A parameter value, `None` when omitted or empty.
 fn present(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty())
@@ -190,13 +265,13 @@ fn present(value: Option<&str>) -> Option<&str> {
 
 /// The `(client_id, secret)` of a `Basic` authorization value, `None` for
 /// another scheme, `Some(Err)` for a malformed one.
-fn basic_credentials(authorization: &str) -> Option<Result<(String, String), TokenError>> {
+fn basic_credentials(authorization: &str) -> Option<Result<(String, String), ClientRefusal>> {
     let (scheme, credentials) = authorization.split_once(' ')?;
     // RFC 9110 §11.1: the scheme name is case-insensitive.
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    Some(decode_basic(credentials.trim()).ok_or(TokenError::InvalidClient))
+    Some(decode_basic(credentials.trim()).ok_or(ClientRefusal::Refused))
 }
 
 fn decode_basic(credentials: &str) -> Option<(String, String)> {

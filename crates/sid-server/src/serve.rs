@@ -570,7 +570,15 @@ pub fn federated_entry(
         )
         .with_host_continuations(c.entry_continuations.clone())
         .with_console(c.web_settings.clone())
-        .with_sign_in_page(c.sign_in_page.clone()),
+        .with_sign_in_page(c.sign_in_page.clone())
+        .with_site(std::sync::Arc::new(
+            sid::federation_site::FederationSite::new(
+                c.storage.clone(),
+                c.key_manager.clone(),
+                c.identities.clone(),
+                c.organization.id,
+            ),
+        )),
     )
 }
 

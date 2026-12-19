@@ -1145,6 +1145,43 @@ CREATE TABLE registration_sources (
     CONSTRAINT registration_sources_referrer_id_fkey FOREIGN KEY (referrer_id) REFERENCES profiles(id)
 );
 
+-- The approved disclosure each of the installation's Profiles holds for one
+-- recipient, committed with the holder's consent decision: the snapshot
+-- sealed by the owner of the Profile's evidence, opaque here, and the claims
+-- its review showed without a value, with their request conditions.
+CREATE TABLE binding_disclosures (
+    profile_id uuid NOT NULL,
+    recipient text NOT NULL,
+    revision bigint NOT NULL,
+    source bytea NOT NULL,
+    sealed bytea NOT NULL,
+    absent jsonb NOT NULL,
+    decided_by uuid NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    CONSTRAINT binding_disclosures_revision_check CHECK ((revision > 0)),
+    CONSTRAINT binding_disclosures_pkey PRIMARY KEY (profile_id, recipient),
+    CONSTRAINT binding_disclosures_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
+-- What the installation keeps of the disclosure an admitted outside
+-- identity presented, under its reference account: the values, each as
+-- schema version, name and value behind their four-byte lengths, of one
+-- revision of the holder's approved snapshot, proven at `root`.
+CREATE TABLE admitted_disclosures (
+    profile_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    complete boolean NOT NULL,
+    root bytea NOT NULL,
+    assurance smallint NOT NULL,
+    "values" bytea NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT admitted_disclosures_revision_check CHECK ((revision > 0)),
+    CONSTRAINT admitted_disclosures_root_check CHECK ((octet_length(root) = 32)),
+    CONSTRAINT admitted_disclosures_assurance_check CHECK ((assurance >= 0 AND assurance <= 255)),
+    CONSTRAINT admitted_disclosures_pkey PRIMARY KEY (profile_id),
+    CONSTRAINT admitted_disclosures_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 CREATE TABLE service_bindings (
     binding_id uuid NOT NULL,
     profile_id uuid NOT NULL,
@@ -1665,6 +1702,7 @@ CREATE TABLE authorization_operations (
     scopes text NOT NULL,
     acr_values text,
     claim_requests jsonb NOT NULL,
+    site_request jsonb,
     session_id uuid NOT NULL,
     profile_id uuid NOT NULL,
     status text NOT NULL,
@@ -1674,7 +1712,7 @@ CREATE TABLE authorization_operations (
     expires_at timestamp with time zone NOT NULL,
     decided_at timestamp with time zone,
     CONSTRAINT authorization_operations_pkey PRIMARY KEY (id),
-    CONSTRAINT authorization_operations_status_check CHECK ((status = ANY (ARRAY['awaiting_consent'::text, 'approved'::text, 'denied'::text, 'completed'::text, 'expired'::text]))),
+    CONSTRAINT authorization_operations_status_check CHECK ((status = ANY (ARRAY['awaiting_consent'::text, 'awaiting_presentation'::text, 'approved'::text, 'presented'::text, 'denied'::text, 'completed'::text, 'expired'::text]))),
     CONSTRAINT authorization_operations_revision_check CHECK ((revision >= 0)),
     CONSTRAINT authorization_operations_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT authorization_operations_resource_id_fkey FOREIGN KEY (resource_id) REFERENCES protected_resources(id),

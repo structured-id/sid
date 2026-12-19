@@ -42,6 +42,23 @@ impl From<sid_authn::sign_in_security::SignInRefusal> for SignInStatus {
     }
 }
 
+/// A password operation's refusal, for a host of
+/// [`sid_authn::password_operation::change::PasswordChangeHost`] that
+/// answers with a status.
+impl From<sid_authn::password_operation::PasswordOperationError> for SignInStatus {
+    fn from(e: sid_authn::password_operation::PasswordOperationError) -> Self {
+        Self(e.into_status())
+    }
+}
+
+/// A refused credential change of the caller's session (the current
+/// password it must prove), for a host that answers with a status.
+impl From<sid_authn::credential_enrollment::EnrollmentRefusal> for SignInStatus {
+    fn from(e: sid_authn::credential_enrollment::EnrollmentRefusal) -> Self {
+        Self(e.into_status())
+    }
+}
+
 impl From<SignInStatus> for Status {
     fn from(e: SignInStatus) -> Self {
         e.0

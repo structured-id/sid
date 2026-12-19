@@ -452,7 +452,34 @@ mod coordinode {
         /// The host's handle on the same database.
         pub db: Arc<Database>,
         // Dropped last: the files outlive both handles.
-        _dir: tempfile::TempDir,
+        _dir: CopyDir,
+    }
+
+    /// A test's own directory for a copy of the template, under the system's
+    /// temporary directory, removed with everything in it when dropped.
+    pub struct CopyDir(PathBuf);
+
+    impl CopyDir {
+        fn new() -> std::io::Result<Self> {
+            let path =
+                std::env::temp_dir().join(format!("sid-coordinode-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for CopyDir {
+        fn drop(&mut self) {
+            // A copy left behind is the test machine's scratch, never a
+            // reason to fail the test that dropped it.
+            if let Err(e) = std::fs::remove_dir_all(&self.0) {
+                tracing::warn!(copy = %self.0.display(), error = %e, "the store copy was not removed");
+            }
+        }
     }
 
     /// A copy of the template the run prepared, opened.
@@ -465,7 +492,7 @@ mod coordinode {
             "the CoordiNode template is not prepared: run the tests through \
              `cargo nextest run`, whose setup script makes it once",
         );
-        let dir = tempfile::tempdir().expect("a directory for the copy");
+        let dir = CopyDir::new().expect("a directory for the copy");
         copy_dir(Path::new(&template), dir.path()).expect("a copy of the template store");
         let db = open(dir.path().to_path_buf())
             .await
@@ -482,7 +509,7 @@ mod coordinode {
 
     /// The copies [`coordinode_copy`] handed out as a bare backend, each kept
     /// until its database closes.
-    static COPIES: Mutex<Vec<(Weak<Database>, tempfile::TempDir)>> = Mutex::new(Vec::new());
+    static COPIES: Mutex<Vec<(Weak<Database>, CopyDir)>> = Mutex::new(Vec::new());
 
     /// A backend on a copy of the template, for a harness that can hold
     /// nothing but the backend; [`release_coordinode_copies`] removes the copy

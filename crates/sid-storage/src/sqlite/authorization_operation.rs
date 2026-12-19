@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use jiff::Timestamp;
+use sid_core::models::binding_disclosure::DisclosureCommit;
 use sid_core::models::consent::{ConsentRecord, ScopeGrant};
 use sid_core::models::{
     AuthorizationCode, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
@@ -54,6 +55,10 @@ fn operation_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<AuthorizationOperati
         acr_values: col(row, "acr_values")?,
         claim_requests: serde_json::from_str(&col::<String>(row, "claim_requests")?)
             .map_err(|e| SidError::Storage(format!("operation claim requests: {e}")))?,
+        site_request: col::<Option<String>>(row, "site_request")?
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
         session_id: col(row, "session_id")?,
         profile_id: col(row, "profile_id")?,
         status: col::<String>(row, "status")?
@@ -237,8 +242,8 @@ impl AuthorizationOperationStore for SqliteBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -263,6 +268,14 @@ impl AuthorizationOperationStore for SqliteBackend {
         .bind(
             serde_json::to_string(&operation.claim_requests)
                 .map_err(|e| SidError::Validation(format!("operation claim requests: {e}")))?,
+        )
+        .bind(
+            operation
+                .site_request
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
         .execute(&mut *tx)
         .await
@@ -292,6 +305,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -306,6 +320,7 @@ impl AuthorizationOperationStore for SqliteBackend {
                 return Ok(DecisionOutcome::Replayed(held));
             }
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
+            DecisionStep::NotThisStep => return Ok(DecisionOutcome::NotThisStep),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         // Under the write lock of `BEGIN IMMEDIATE` no other writer commits,
@@ -325,17 +340,8 @@ impl AuthorizationOperationStore for SqliteBackend {
                     .map_err(storage("roll back an approval for an inactive client"))?;
                 return Ok(DecisionOutcome::NotFound);
             }
-            let values = Self::profile_contacts_on(&mut tx, decided.profile_id)
-                .await?
-                .map(|found| {
-                    sid_core::models::consent::claim_values(
-                        &found.profile,
-                        found.email.as_ref(),
-                        found.phone.as_ref(),
-                    )
-                })
-                .unwrap_or_default();
-            if decided.shown(&values) != shown {
+            let values = Self::claim_values_on(&mut tx, decided.profile_id).await?;
+            if decided.reshown(shown, &values) != shown {
                 tx.rollback()
                     .await
                     .map_err(storage("roll back a stale authorization decision"))?;
@@ -361,8 +367,29 @@ impl AuthorizationOperationStore for SqliteBackend {
                 }
                 current
             }
-            AuthorizationDecision::Deny => None,
+            // A denial grants nothing; a presentation decides nothing.
+            AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
         };
+        // The relationship's approved disclosure, replaced with the decision
+        // only over the revision its review read.
+        if let (AuthorizationDecision::Approve { .. }, Some(replacement)) = (decision, replacement)
+            && super::binding_disclosure::replace_in_tx(
+                &mut tx,
+                decided.profile_id,
+                replacement,
+                id.into(),
+                // The decision's values were checked above under this lock.
+                None,
+                now,
+            )
+            .await?
+                != DisclosureCommit::Committed
+        {
+            tx.rollback()
+                .await
+                .map_err(storage("roll back an approval over a changed disclosure"))?;
+            return Ok(DecisionOutcome::Stale);
+        }
         sqlx::query(
             "UPDATE authorization_operations
              SET status = ?, revision = ?, decision = ?, decided_at = ? WHERE id = ?",
@@ -375,11 +402,57 @@ impl AuthorizationOperationStore for SqliteBackend {
         .execute(&mut *tx)
         .await
         .map_err(storage("record an authorization decision"))?;
-        if let AuthorizationDecision::Approve { choices } = decision {
+        // The client is granted its own choices only.
+        if let AuthorizationDecision::Approve { choices, .. } = decision {
             store_consent(&mut tx, &decided.approved_consent(current, choices)).await?;
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;
         Ok(DecisionOutcome::Recorded(decided))
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        self.approved_binding_disclosure_impl(profile, recipient)
+            .await
+    }
+
+    async fn approved_absent_claims(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        self.approved_absent_claims_impl(profile, recipient).await
+    }
+
+    async fn commit_binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        replacement: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        decided_by: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        shown: &[(String, Option<sid_core::models::DisclosedValue>)],
+        now: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<DisclosureCommit> {
+        self.commit_binding_disclosure_impl(profile, replacement, decided_by, shown, now, ctx)
+            .await
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        self.binding_disclosures_of_impl(profile).await
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_binding_disclosure_impl(disclosure, ctx).await
     }
 
     async fn complete_authorization_operation(

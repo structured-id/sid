@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -7,7 +6,7 @@ use sid_opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
-use sid_plugin::crypto::{OpaqueOperations, StoredCredential};
+use sid_plugin::crypto::OpaqueOperations;
 
 use crate::opaque::{PallasOpaque, RistrettoOpaque};
 
@@ -15,10 +14,7 @@ use crate::opaque::{PallasOpaque, RistrettoOpaque};
 /// fresh server setup, as `load_or_create` gives a new installation.
 fn router_on(primary: Box<dyn OpaqueOperations>) -> OpaqueRouter {
     let setup = primary.create_setup(None).expect("setup");
-    let mut verifiers: HashMap<CurveId, Box<dyn OpaqueOperations>> = HashMap::new();
-    verifiers.insert(CurveId::Pallas, Box::new(PallasOpaque::new()));
-    verifiers.insert(CurveId::Ristretto255, Box::new(RistrettoOpaque::new()));
-    OpaqueRouter::new(primary, verifiers, setup)
+    OpaqueRouter::new(primary, setup)
 }
 
 fn router() -> OpaqueRouter {
@@ -161,10 +157,9 @@ fn an_installed_password_signs_in_through_the_router() {
             ClientRegistrationFinishParameters::default(),
         )
         .unwrap();
-    let stored = StoredCredential {
-        curve: CurveId::Pallas,
-        data: server.opaque_finish(&upload.message.serialize()).unwrap(),
-    };
+    let stored = server.opaque_finish(&upload.message.serialize()).unwrap();
+    assert_eq!(stored.curve, CurveId::Pallas);
+    assert_eq!(stored.setup, router.primary_setup_id());
 
     let login = ClientLogin::<PallasCipherSuite>::start(&mut rng, password).unwrap();
     let (response, state) = router

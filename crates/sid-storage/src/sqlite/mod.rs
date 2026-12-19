@@ -14,6 +14,7 @@ mod migrations;
 mod schema;
 
 // Domain implementation modules
+mod admitted_disclosure;
 mod application;
 mod assignment_set;
 mod attestation;
@@ -22,6 +23,7 @@ mod audit_retention;
 mod auth;
 mod authorization_operation;
 mod binding;
+mod binding_disclosure;
 mod branding;
 mod ceremony_state;
 mod consent;
@@ -951,6 +953,16 @@ impl sid_plugin::CredentialStore for SqliteBackend {
     ) -> SidResult<Vec<sid_core::models::Credential>> {
         self.get_credentials_by_profile_impl(profile_id, credential_type)
             .await
+    }
+
+    async fn holds_opaque_credentials(&self) -> SidResult<bool> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM credentials WHERE credential_type = ?)",
+        )
+        .bind(sid_core::models::CredentialType::Opaque.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))
     }
 
     async fn create_credential(
@@ -2170,6 +2182,23 @@ impl StorageBackend for SqliteBackend {
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.set_site_enrollment_impl(enrollment, expected, ctx)
+            .await
+    }
+
+    async fn admitted_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        self.admitted_disclosure_impl(profile).await
+    }
+
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_admitted_disclosure_impl(disclosure, expected, ctx)
             .await
     }
 

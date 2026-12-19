@@ -289,6 +289,7 @@ mod credential_store {
         history_of_another_owner_is_refused,
         history_write_cutoff_fences_commits,
         history_write_cutoff_races_a_commit,
+        opaque_credentials_are_seen_store_wide,
         user_handle_is_created_once,
         concurrent_enrollments_agree_on_one_handle,
         user_handle_resolves_only_at_its_rp,

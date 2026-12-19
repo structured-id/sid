@@ -118,6 +118,14 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
             snapshot.history_keys.push(archive);
         }
         snapshot
+            .binding_disclosures
+            .extend(backend.binding_disclosures_of(pid).await?);
+        if profile.profile_type == sid_core::models::ProfileType::Federated {
+            snapshot
+                .admitted_disclosures
+                .extend(backend.admitted_disclosure(pid).await?);
+        }
+        snapshot
             .profile_emails
             .extend(backend.list_profile_emails(pid).await?);
         snapshot

@@ -50,6 +50,13 @@ impl IntoStatus for PasswordOperationError {
                     "start a new operation under the current policy",
                 )
                 .into(),
+            E::ServerSetupChanged => ApiError::new(ErrorReason::InvalidState, message)
+                .with_precondition(
+                    "OPAQUE_SERVER_SETUP",
+                    "password_operation",
+                    "start a new operation under the current server setup",
+                )
+                .into(),
             E::HistoryChanged => ApiError::new(ErrorReason::ConcurrentModification, message).into(),
             E::InvalidProof => ApiError::new(ErrorReason::PasswordProofInvalid, message).into(),
             E::Reused => ApiError::new(ErrorReason::PasswordReused, message).into(),

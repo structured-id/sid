@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
     ClientCredential, EntryHandle, IssuerAuthority, IssuerHandle, IssuerId, LoginSettings,
     MutationContext, ProfileType,
@@ -39,7 +40,9 @@ struct Installed {
 
 async fn installed(owner: ConnectionOwner, source: Option<OrgId>) -> Installed {
     let storage = storage().await;
-    let recipient = Recipient::new(storage.clone(), ClassicalVerdict);
+    // Field signers are accepted under the isolated test purpose only.
+    let recipient = Recipient::new(storage.clone(), ClassicalVerdict)
+        .with_isolated_field_purpose(sid_fed::test_support::ISOLATED_FIELD_PURPOSE);
     hold_platform(&recipient, 1, &[]).await;
     let handle = IssuerHandle::generate();
     let issuer = OidcIssuer {
@@ -140,6 +143,7 @@ impl Installed {
                 presentation,
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
+                claims: &[],
             },
             SystemTime::now(),
         )
@@ -159,6 +163,7 @@ impl Installed {
                 presentation: Some(presentation),
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
+                claims: &[],
             },
             SystemTime::now(),
         )
@@ -213,6 +218,501 @@ fn the_origin_is_the_organization_the_passport_names() {
         matches!(no_organization, Err(Refused::NotAdmitted)),
         "{no_organization:?}"
     );
+}
+
+/// Whether the acceptance's request check passes what a presentation
+/// disclosed, decided and declined for `claims`.
+fn answers_request(
+    claims: &[ClaimRequest],
+    disclosed: &[sid_fed::disclosure::DisclosedField],
+    disclosure: Option<&sid_fed::presentation::DisclosureDecision>,
+    declined: &[String],
+) -> bool {
+    sid_fed::presentation::answers_request(claims, (disclosed, &[]), disclosure, declined).is_ok()
+}
+
+/// The required claim of `claims` the acceptance's request check finds
+/// `disclosed` does not answer, under a decision.
+fn unanswered<'c>(
+    claims: &'c [ClaimRequest],
+    disclosed: &[sid_fed::disclosure::DisclosedField],
+) -> Option<&'c str> {
+    let decision = sid_fed::presentation::DisclosureDecision {
+        revision: 1,
+        complete: true,
+    };
+    match sid_fed::presentation::answers_request(claims, (disclosed, &[]), Some(&decision), &[]) {
+        Err(sid_fed::presentation::PresentationError::RequiredNotDisclosed(name)) => claims
+            .iter()
+            .find(|claim| claim.claim_name == name)
+            .map(|claim| claim.claim_name.as_str()),
+        _ => None,
+    }
+}
+
+// A required value claim is answered only by the proven field of exactly
+// its name: a given name does not answer the formatted `name`, an optional
+// claim left out answers nothing it needs to, and no proven field answers a
+// required attestation. Bug prevented: an entry admitted on the OIDC `name`
+// projection with no committed field behind it, or a required claim taken
+// as met because another field of the same scope was disclosed.
+#[test]
+fn a_required_claim_is_answered_only_by_its_own_proven_field() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::disclosure::DisclosedField;
+    let given = vec![DisclosedField {
+        schema_version: "v1".into(),
+        name: "given_name".into(),
+        value: "Dmitry".into(),
+    }];
+    let required = |name: &str, claim_type| ClaimRequest::required(name, claim_type);
+    assert_eq!(
+        unanswered(&[required("given_name", ClaimType::Data)], &given),
+        None
+    );
+    assert_eq!(
+        unanswered(&[required("name", ClaimType::Data)], &given),
+        Some("name")
+    );
+    assert_eq!(
+        unanswered(
+            &[
+                required("given_name", ClaimType::Data),
+                ClaimRequest::optional("phone_number", ClaimType::Data),
+            ],
+            &given
+        ),
+        None
+    );
+    assert_eq!(
+        unanswered(&[required("phone_number", ClaimType::Data)], &given),
+        Some("phone_number")
+    );
+    assert_eq!(
+        unanswered(&[required("given_name", ClaimType::Attestation)], &given),
+        Some("given_name")
+    );
+    // A bare value is self-declared: it answers no claim that requires the
+    // source's verification of it.
+    assert_eq!(
+        unanswered(
+            &[required("given_name", ClaimType::Data).verified()],
+            &given
+        ),
+        Some("given_name")
+    );
+    assert_eq!(unanswered(&[], &[]), None);
+}
+
+// What a presentation discloses answers exactly what the entry asked: an
+// entry that asked for nothing accepts only identity alone (a signed
+// complete replacement with empty maps is refused, as it would clear what
+// the recipient holds), and a value is accepted only where the entry asked
+// for that value by its name, not where it asked only for its verification.
+// Bug prevented: an identity-only entry clearing the recipient's snapshot,
+// or a value received that the entry never asked for.
+#[test]
+fn a_presentation_answers_only_what_the_entry_asked() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::disclosure::DisclosedField;
+    use sid_fed::presentation::DisclosureDecision;
+    let given = vec![DisclosedField {
+        schema_version: "v1".into(),
+        name: "given_name".into(),
+        value: "Dmitry".into(),
+    }];
+    let whole = DisclosureDecision {
+        revision: 3,
+        complete: true,
+    };
+    assert!(answers_request(&[], &[], None, &[]));
+    assert!(!answers_request(&[], &[], Some(&whole), &[]));
+    assert!(!answers_request(&[], &given, Some(&whole), &[]));
+    let value = [ClaimRequest::optional("given_name", ClaimType::Data)];
+    assert!(answers_request(&value, &given, Some(&whole), &[]));
+    // A confirmed replacement with nothing shared, for an entry that asked.
+    assert!(answers_request(&value, &[], Some(&whole), &[]));
+    let verification = [ClaimRequest::optional("given_name", ClaimType::Attestation)];
+    assert!(!answers_request(&verification, &given, Some(&whole), &[]));
+    // Nor is a bare value an answer where the entry asked for the value
+    // only with its verification.
+    let verified = [ClaimRequest::optional("given_name", ClaimType::Data).verified()];
+    assert!(!answers_request(&verified, &given, Some(&whole), &[]));
+    assert!(answers_request(&verified, &[], Some(&whole), &[]));
+    let other = [ClaimRequest::optional("phone_number", ClaimType::Data)];
+    assert!(!answers_request(&other, &given, Some(&whole), &[]));
+}
+
+// The claims a holder declined answer the entry only where it asked for
+// them and a refusal is the holder's to make (an optional claim, or a
+// demanded one, which the holder may deny), each in the signed request's
+// order, the order of the names, whatever order the entry kept its claims
+// in: an unrequested or a required claim declined, or two refusals out of
+// that order, are refused, and an entry that asked for nothing takes no
+// refusal. Bug prevented: a refusal of a required claim passing as an
+// answer, a refusal recorded for a claim the recipient never asked about,
+// a demanded claim's refusal turning the entry away, or a valid pair of
+// refusals refused because the entry kept another order than the signer.
+#[test]
+fn a_presentation_declines_only_claims_the_entry_left_to_the_holder() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_fed::presentation::DisclosureDecision;
+    let whole = DisclosureDecision {
+        revision: 2,
+        complete: true,
+    };
+    let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    // Kept in another order than the signed one, which is by name.
+    let asked = [
+        ClaimRequest::required("given_name", ClaimType::Data),
+        ClaimRequest::optional("phone_number", ClaimType::Data),
+        ClaimRequest::demanded("family_name", ClaimType::Data, "addressing letters"),
+    ];
+    // The required given name is disclosed.
+    let given = [sid_fed::disclosure::DisclosedField {
+        schema_version: "v1".into(),
+        name: "given_name".into(),
+        value: "Dmitry".into(),
+    }];
+    assert!(answers_request(
+        &asked,
+        &given,
+        Some(&whole),
+        &names(&["family_name"])
+    ));
+    assert!(answers_request(
+        &asked,
+        &given,
+        Some(&whole),
+        &names(&["family_name", "phone_number"])
+    ));
+    for declined in [
+        names(&["phone_number", "family_name"]),
+        names(&["given_name"]),
+        names(&["email"]),
+    ] {
+        assert!(
+            !answers_request(&asked, &given, Some(&whole), &declined),
+            "{declined:?}"
+        );
+    }
+    assert!(!answers_request(&[], &[], None, &names(&["family_name"])));
+}
+
+/// A Profile tree of schema `v1` holding `given_name` at leaf 0 and
+/// `phone_number` at leaf 1, the rest padding.
+fn profile_tree(given_name: &str, phone: &str) -> (sid_fed::test_support::Tree, [[u8; 32]; 16]) {
+    use sid_crypto::profile_tree::field_leaf;
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[0] = field_leaf("v1", "given_name", &[0xa0; 32], given_name.as_bytes());
+    leaves[1] = field_leaf("v1", "phone_number", &[0xb1; 32], phone.as_bytes());
+    for (index, leaf) in leaves.iter_mut().enumerate().skip(2) {
+        *leaf = [u8::try_from(index).unwrap() * 0x11; 32];
+    }
+    (sid_fed::test_support::Tree::new(&leaves), leaves)
+}
+
+impl Installed {
+    /// Admit `subject`, whose Personal passport certifies `tree`, on an entry
+    /// asking for its given name and phone, with a presentation disclosing
+    /// `fields` (`given_name`, `phone_number`) under `decision`.
+    async fn admit_disclosing(
+        &self,
+        subject: Uuid,
+        tree: &(sid_fed::test_support::Tree, [[u8; 32]; 16]),
+        values: (&str, &str),
+        fields: &[&str],
+        decision: serde_json::Value,
+    ) -> Result<Admitted, Refused> {
+        use sid_core::models::consent::{ClaimRequest, ClaimType};
+        use sid_fed::test_support::{disclosed, personal_at};
+        let (tree, leaves) = tree;
+        let mut disclosed_fields = serde_json::Map::new();
+        if fields.contains(&"given_name") {
+            disclosed_fields.insert(
+                "given_name".into(),
+                disclosed(tree, "v1", values.0, &[0xa0; 32], 0, &leaves[0]),
+            );
+        }
+        if fields.contains(&"phone_number") {
+            disclosed_fields.insert(
+                "phone_number".into(),
+                disclosed(tree, "v1", values.1, &[0xb1; 32], 1, &leaves[1]),
+            );
+        }
+        let jws = personal_at(subject, self.organization(), tree.root()).presentation_deciding(
+            CHALLENGE,
+            &self.connection.callback,
+            serde_json::Value::Object(disclosed_fields),
+            decision,
+        );
+        let claims = [
+            ClaimRequest::optional("given_name", ClaimType::Data),
+            ClaimRequest::optional("phone_number", ClaimType::Data),
+        ];
+        admit(
+            self.storage.as_ref(),
+            &self.recipient,
+            self.issuer.recipient_org,
+            &self.connection,
+            subject,
+            Pending {
+                presentation: Some(&jws),
+                challenge: CHALLENGE,
+                verifier_context: &self.connection.callback,
+                claims: &claims,
+            },
+            SystemTime::now(),
+        )
+        .await
+    }
+}
+
+// The source's confirmation of an email is kept with what it confirms: an
+// entry asking for the confirmation alone keeps the email confirmed with no
+// address, which answers an application's request for the verification and
+// none for the value; a later entry of the same revision asking for the
+// verified address joins it, which then answers a value request requiring
+// its verification. Bug prevented: a verified address kept as a bare one,
+// or a confirmation alone read as an empty address.
+#[tokio::test]
+async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType, claim_values, disclosed_for};
+    use sid_fed::field_attestation::{FieldAttestation, FieldSource};
+    use sid_fed::test_support::{attested, disclosed, personal_at};
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let subject = Uuid::now_v7();
+    let address = "alice@sid.example.com";
+    let salt = [0xc2; 32];
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[1] = sid_crypto::profile_tree::field_leaf("v1", "email", &salt, address.as_bytes());
+    for (index, leaf) in leaves.iter_mut().enumerate() {
+        if index != 1 {
+            *leaf = [u8::try_from(index).unwrap() * 0x11; 32];
+        }
+    }
+    let tree = sid_fed::test_support::Tree::new(&leaves);
+    let statement = FieldAttestation {
+        source: FieldSource::Platform,
+        name: "email".into(),
+        schema_version: "v1".into(),
+        commitment: leaves[1],
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: Timestamp::now().as_second() - 3600,
+        valid_until: None,
+    };
+    let entry = |maps: (serde_json::Value, serde_json::Value),
+                 decision: serde_json::Value,
+                 claims: Vec<ClaimRequest>| {
+        let jws = personal_at(subject, i.organization(), tree.root()).presentation_attesting(
+            CHALLENGE,
+            &i.connection.callback,
+            maps,
+            decision,
+        );
+        let i = &i;
+        async move {
+            let admitted = admit(
+                i.storage.as_ref(),
+                &i.recipient,
+                i.issuer.recipient_org,
+                &i.connection,
+                subject,
+                Pending {
+                    presentation: Some(&jws),
+                    challenge: CHALLENGE,
+                    verifier_context: &i.connection.callback,
+                    claims: &claims,
+                },
+                SystemTime::now(),
+            )
+            .await
+            .unwrap();
+            let reference = admitted.record.profile.id;
+            keep_disclosure(
+                i.storage.as_ref(),
+                reference,
+                &admitted.presented().unwrap(),
+            )
+            .await
+            .unwrap();
+            let profile = i.storage.get_profile(reference).await.unwrap().unwrap();
+            let kept = i.storage.admitted_disclosure(reference).await.unwrap();
+            claim_values(&profile, None, None, kept.as_ref(), Timestamp::now())
+        }
+    };
+    let value = ClaimRequest::optional("email", ClaimType::Data);
+    let verification = ClaimRequest::optional("email", ClaimType::Attestation);
+    let verified_value = ClaimRequest::optional("email", ClaimType::Data).verified();
+
+    let alone = entry(
+        (
+            serde_json::json!({}),
+            serde_json::json!({ "email": attested(&statement, Some((&tree, 1))) }),
+        ),
+        serde_json::json!({ "revision": 1, "complete": false }),
+        vec![verification.clone()],
+    )
+    .await;
+    assert_eq!(disclosed_for(&value, &alone), None, "no address");
+    assert_eq!(
+        disclosed_for(&verification, &alone).map(|v| (v.value, v.verified)),
+        Some((String::new(), Some(true)))
+    );
+
+    let verified = entry(
+        (
+            serde_json::json!({ "email": disclosed(&tree, "v1", address, &salt, 1, &leaves[1]) }),
+            serde_json::json!({ "email": attested(&statement, None) }),
+        ),
+        serde_json::json!({ "revision": 1, "complete": false }),
+        vec![verified_value.clone()],
+    )
+    .await;
+    for request in [&value, &verified_value] {
+        assert_eq!(
+            disclosed_for(request, &verified).map(|v| (v.value, v.verified)),
+            Some((address.to_owned(), Some(true)))
+        );
+    }
+}
+
+// What an admitted outside identity discloses is kept with its local
+// reference only once its sign-in committed, then follows the holder's
+// decisions: admitting alone keeps nothing; a whole set of revision 1 is
+// kept as proven; identity alone leaves it; a part of a newer revision
+// replaces it with only what it proves; a presentation contradicting the
+// kept revision (another value at another root under the same revision) is
+// refused before any session. Bug prevented: values kept for a sign-in that
+// never committed, an identity-only entry erasing them, or a contradicting
+// answer overwriting what was proven.
+#[tokio::test]
+async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let subject = Uuid::now_v7();
+    let first_tree = profile_tree("Dmitry", "+380501234567");
+    let whole = serde_json::json!({ "revision": 1, "complete": true });
+
+    let admitted = i
+        .admit_disclosing(
+            subject,
+            &first_tree,
+            ("Dmitry", "+380501234567"),
+            &["given_name", "phone_number"],
+            whole.clone(),
+        )
+        .await
+        .unwrap();
+    let reference = admitted.record.profile.id;
+    // Admitted, but its sign-in has not committed: nothing is kept.
+    assert_eq!(
+        i.storage.admitted_disclosure(reference).await.unwrap(),
+        None
+    );
+    let presented = admitted.presented().expect("a decision with values");
+    keep_disclosure(i.storage.as_ref(), reference, &presented)
+        .await
+        .unwrap();
+    let kept = i
+        .storage
+        .admitted_disclosure(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.complete), (1, true));
+    assert_eq!(kept.root, first_tree.0.root());
+    let names: Vec<_> = kept
+        .values
+        .iter()
+        .map(|v| (&*v.name, v.value.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("given_name", Some("Dmitry")),
+            ("phone_number", Some("+380501234567"))
+        ]
+    );
+    // The completion repeated (a lost response) keeps nothing new.
+    keep_disclosure(i.storage.as_ref(), reference, &presented)
+        .await
+        .unwrap();
+    assert_eq!(
+        i.storage.admitted_disclosure(reference).await.unwrap(),
+        Some(kept.clone())
+    );
+
+    // Identity alone: nothing to keep, nothing changed.
+    let alone = i
+        .admit_disclosing(
+            subject,
+            &first_tree,
+            ("Dmitry", "+380501234567"),
+            &[],
+            serde_json::Value::Null,
+        )
+        .await;
+    // The entry asked for optional values only: identity alone is admitted
+    // and decides nothing to keep.
+    assert!(alone.unwrap().presented().is_none());
+    assert_eq!(
+        i.storage.admitted_disclosure(reference).await.unwrap(),
+        Some(kept.clone())
+    );
+
+    // Revision 1 again, at another root with another name: refused before
+    // any session, nothing changed.
+    let edited = profile_tree("Vasily", "+380501234567");
+    let contradiction = i
+        .admit_disclosing(
+            subject,
+            &edited,
+            ("Vasily", "+380501234567"),
+            &["given_name"],
+            whole,
+        )
+        .await;
+    assert!(
+        matches!(
+            contradiction,
+            Err(Refused::Disclosure(
+                sid_core::models::admitted_disclosure::MergeError::Contradicts
+            ))
+        ),
+        "{contradiction:?}"
+    );
+
+    // Revision 2, a part with the new name: kept alone, the phone of
+    // revision 1 is not carried over.
+    let newer = i
+        .admit_disclosing(
+            subject,
+            &edited,
+            ("Vasily", "+380501234567"),
+            &["given_name"],
+            serde_json::json!({ "revision": 2, "complete": false }),
+        )
+        .await
+        .unwrap();
+    keep_disclosure(i.storage.as_ref(), reference, &newer.presented().unwrap())
+        .await
+        .unwrap();
+    let kept = i
+        .storage
+        .admitted_disclosure(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.complete), (2, false));
+    let names: Vec<_> = kept
+        .values
+        .iter()
+        .map(|v| (&*v.name, v.value.as_deref()))
+        .collect();
+    assert_eq!(names, [("given_name", Some("Vasily"))]);
 }
 
 /// The same passport statement naming `source` as its organization.

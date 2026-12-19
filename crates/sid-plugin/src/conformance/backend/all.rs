@@ -150,6 +150,9 @@ macro_rules! __storage_conformance {
                 test_authorization_operation_roundtrip
                 test_approval_commits_its_consent
                 test_approval_of_changed_values_is_stale
+                test_an_admitted_identitys_decision_reads_its_kept_disclosure
+                test_an_approval_commits_its_binding_disclosure
+                test_a_verified_decision_commits_its_binding_disclosure_once
                 test_reapproval_after_revocation_grants_only_the_approval
                 test_denial_grants_nothing
                 test_approval_for_a_disabled_client_grants_nothing
@@ -280,6 +283,11 @@ macro_rules! __storage_conformance {
                 test_site_enrollment_held_and_renewed
                 test_site_enrollment_replaces_only_what_was_read
                 test_site_enrollment_is_bounded_and_apart
+            );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],admitted_disclosure:
+                test_admitted_disclosure_keeps_the_holders_decisions
+                test_admitted_disclosure_replaces_only_what_was_read
+                test_admitted_disclosure_belongs_to_a_federated_reference
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],export_job:
                 test_export_job_roundtrip

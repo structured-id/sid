@@ -146,6 +146,60 @@ fn browser_sign_in_binds_the_cookie_to_the_session() {
     assert_ne!(again.browser_secret_hash, session.browser_secret_hash);
 }
 
+fn keys() -> sid_keys::SoftwareKeyManager {
+    sid_keys::SoftwareKeyManager::new(
+        secrecy::SecretBox::new(Box::new([9u8; 32])),
+        vec![sid_keys::KeyVersionParams::new(1, vec![1u8; 16], "key-v1")],
+        std::sync::Arc::new(sid_crypto::RustCryptoPrimitives::new()),
+    )
+    .unwrap()
+}
+
+/// A delivery kept for a lost response ends with the session it delivers
+/// when the operation would keep it longer, and the end it reports is the
+/// one it was sealed with: the operation's result is kept exactly as long.
+/// Bug prevented: each authority bounded the retention itself, so the
+/// sealed answer and the kept result could disagree or outlive the session.
+#[tokio::test]
+async fn a_retained_delivery_ends_no_later_than_its_session() {
+    let keys = keys();
+    let session_end = Timestamp::now() + SignedDuration::from_mins(5);
+    let mut session = Session::new(ProfileId::generate(), None, session_end);
+    let credential = BrowserCredential::bind(&mut session);
+
+    let later = Timestamp::now() + SignedDuration::from_hours(1);
+    let (sealed, until) = credential
+        .retain(&keys, "context", &session, later)
+        .await
+        .unwrap();
+    assert_eq!(until, session_end);
+    let opened = RetainedDelivery::open(&keys, "context", &sealed)
+        .await
+        .unwrap();
+    assert_eq!(opened.deadline, until);
+
+    let sooner = Timestamp::now() + SignedDuration::from_mins(1);
+    let token = SecretString::from("token".to_string());
+    let (sealed, until) = retain_bearer(
+        &keys,
+        "context",
+        &session,
+        BearerCredential {
+            token: &token,
+            token_expires_at: later,
+            refresh: None,
+        },
+        sooner,
+    )
+    .await
+    .unwrap();
+    assert_eq!(until, sooner, "an earlier operation end is kept");
+    let opened = RetainedDelivery::open(&keys, "context", &sealed)
+        .await
+        .unwrap();
+    assert_eq!(opened.deadline, sooner);
+}
+
 /// Binding a browser gives the session its own CSRF token, and a new
 /// sign-in a new one: a replaced session's token is not carried over.
 #[test]

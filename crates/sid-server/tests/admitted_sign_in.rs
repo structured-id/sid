@@ -343,6 +343,7 @@ fn completion(
         deadline,
         continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
         own_profile: true,
+        disclosure: None,
     }
 }
 
@@ -401,6 +402,237 @@ async fn a_repeated_operation_gets_the_same_session_again() {
     assert_eq!(cookie(&again), cookie(&first));
     let sessions = storage.list_sessions(&profile.id).await.unwrap();
     assert_eq!(sessions.len(), 1);
+}
+
+/// The local Federated reference record of a fresh outside identity, with
+/// the assignment its sessions commit under.
+async fn outside_identity(storage: &dyn StorageBackend) -> sid::federated_record::Record {
+    sid::federated_record::record_of(
+        storage,
+        "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef",
+        uuid::Uuid::now_v7(),
+        AuditEntry::system("test", "outside identity").into(),
+    )
+    .await
+    .unwrap()
+}
+
+/// What a presentation of revision `revision` disclosed, whole or a part.
+fn presented(
+    revision: u64,
+    complete: bool,
+    values: &[(&str, &str)],
+) -> sid_core::models::admitted_disclosure::Presented {
+    sid_core::models::admitted_disclosure::Presented {
+        revision,
+        complete,
+        root: [u8::try_from(revision).unwrap(); 32],
+        assurance: 1,
+        values: values
+            .iter()
+            .map(
+                |(name, value)| sid_core::models::admitted_disclosure::AdmittedValue {
+                    schema_version: "v1".into(),
+                    name: (*name).into(),
+                    value: Some((*value).into()),
+                    verification: None,
+                },
+            )
+            .collect(),
+    }
+}
+
+/// The return `operation` of an outside identity disclosing `disclosure`.
+fn outside_return<'a>(
+    operation: &'a str,
+    deadline: Timestamp,
+    disclosure: Option<&'a sid_core::models::admitted_disclosure::Presented>,
+) -> sid_server::grpc::auth_service::AdmittedCompletion<'a> {
+    sid_server::grpc::auth_service::AdmittedCompletion {
+        own_profile: false,
+        disclosure,
+        ..completion(operation, deadline)
+    }
+}
+
+/// The names and values kept for `record`, with its revision and whether
+/// it is whole.
+async fn kept(
+    storage: &dyn StorageBackend,
+    record: &sid::federated_record::Record,
+) -> Option<(u64, bool, Vec<(String, String)>)> {
+    storage
+        .admitted_disclosure(record.profile.id)
+        .await
+        .unwrap()
+        .map(|kept| {
+            (
+                kept.revision,
+                kept.complete,
+                // Every value these entries keep was disclosed with it.
+                kept.values
+                    .into_iter()
+                    .map(|v| (v.name, v.value.expect("a disclosed value")))
+                    .collect(),
+            )
+        })
+}
+
+fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
+    values
+        .iter()
+        .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+// An outside identity's return committed its session, but the disclosure
+// was not kept before the response was lost: the browser's repeat of the
+// same return gets the same session and keeps the disclosure then. A late
+// repeat of that return after a newer revision was kept delivers the same
+// session again and rolls nothing back. Bug prevented: a lost response
+// leaving a committed sign-in without what it disclosed, or an old return
+// undoing a newer decision.
+#[tokio::test]
+async fn a_lost_response_keeps_the_disclosure_with_the_same_session() {
+    let (storage, _installation) = storage().await;
+    let auth = authority(storage.clone(), AuthLevel::Basic);
+    let record = outside_identity(storage.as_ref()).await;
+    let deadline = Timestamp::now() + Duration::from_mins(10);
+    let request = tonic::Request::new(());
+    let whole = presented(
+        1,
+        true,
+        &[("given_name", "Dmitry"), ("phone_number", "+380501234567")],
+    );
+    let op = operation();
+    let authentication = basic();
+    let complete = |disclosure| {
+        auth.complete_admitted_sign_in(
+            &request,
+            &record.profile,
+            record.assignment,
+            None,
+            &authentication,
+            CLIENT,
+            Some(outside_return(&op, deadline, disclosure)),
+        )
+    };
+
+    // The commit landed; what it disclosed was not kept.
+    let first = complete(None).await.unwrap().signed_in;
+    assert_eq!(kept(storage.as_ref(), &record).await, None);
+    // The repeat: the same session, and now the disclosure.
+    let again = complete(Some(&whole)).await.unwrap().signed_in;
+    assert_eq!(again.session_id, first.session_id);
+    assert_eq!(
+        kept(storage.as_ref(), &record).await,
+        Some((
+            1,
+            true,
+            pairs(&[("given_name", "Dmitry"), ("phone_number", "+380501234567")])
+        ))
+    );
+
+    // Revision 2 of another return: a part with the new phone only.
+    let newer = presented(2, false, &[("phone_number", "+380507654321")]);
+    let other = operation();
+    auth.complete_admitted_sign_in(
+        &request,
+        &record.profile,
+        record.assignment,
+        None,
+        &basic(),
+        CLIENT,
+        Some(outside_return(&other, deadline, Some(&newer))),
+    )
+    .await
+    .unwrap();
+    let after_newer = Some((2, false, pairs(&[("phone_number", "+380507654321")])));
+    assert_eq!(kept(storage.as_ref(), &record).await, after_newer);
+
+    // A late repeat of the first return: its session, nothing rolled back.
+    let late = complete(Some(&whole)).await.unwrap().signed_in;
+    assert_eq!(late.session_id, first.session_id);
+    assert_eq!(kept(storage.as_ref(), &record).await, after_newer);
+    assert_eq!(
+        storage
+            .list_sessions(&record.profile.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+// A part of revision 2 was received first and the whole set of that
+// revision followed in a return whose response was lost: the repeat of that
+// return gets its session again and the whole set stands, the part's values
+// within it. A later whole revision at the same root removes a field the
+// holder withdrew. Bug prevented: a lost whole replacement leaving only the
+// part, or a removal never reaching the recipient.
+#[tokio::test]
+async fn a_lost_whole_replacement_completes_the_part_received_first() {
+    let (storage, _installation) = storage().await;
+    let auth = authority(storage.clone(), AuthLevel::Basic);
+    let record = outside_identity(storage.as_ref()).await;
+    let deadline = Timestamp::now() + Duration::from_mins(10);
+    let request = tonic::Request::new(());
+    let complete = |op: String, disclosure: sid_core::models::admitted_disclosure::Presented| {
+        let auth = auth.clone();
+        let record = record.clone();
+        let request = &request;
+        async move {
+            auth.complete_admitted_sign_in(
+                request,
+                &record.profile,
+                record.assignment,
+                None,
+                &basic(),
+                CLIENT,
+                Some(outside_return(&op, deadline, Some(&disclosure))),
+            )
+            .await
+            .unwrap()
+            .signed_in
+        }
+    };
+
+    complete(
+        operation(),
+        presented(2, false, &[("phone_number", "+380501234567")]),
+    )
+    .await;
+    assert_eq!(
+        kept(storage.as_ref(), &record).await,
+        Some((2, false, pairs(&[("phone_number", "+380501234567")])))
+    );
+
+    let whole = presented(
+        2,
+        true,
+        &[("given_name", "Dmitry"), ("phone_number", "+380501234567")],
+    );
+    let lost = operation();
+    let first = complete(lost.clone(), whole.clone()).await;
+    let again = complete(lost, whole).await;
+    assert_eq!(again.session_id, first.session_id);
+    assert_eq!(
+        kept(storage.as_ref(), &record).await,
+        Some((
+            2,
+            true,
+            pairs(&[("given_name", "Dmitry"), ("phone_number", "+380501234567")])
+        ))
+    );
+
+    // Revision 3, whole: the given name the holder withdrew is removed.
+    let mut withdrawn = presented(3, true, &[("phone_number", "+380501234567")]);
+    withdrawn.root = [2; 32];
+    complete(operation(), withdrawn).await;
+    assert_eq!(
+        kept(storage.as_ref(), &record).await,
+        Some((3, true, pairs(&[("phone_number", "+380501234567")])))
+    );
 }
 
 // The sealed delivery an admitted sign-in keeps for a lost response is kept

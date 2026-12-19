@@ -166,6 +166,59 @@ async fn upgrade_of_unknown_principal_fails_like_a_wrong_password() {
     ));
 }
 
+/// An upgrade started under another server setup (the setup lost and a new
+/// one made since its start) installs nothing: its finish answers as an
+/// ended upgrade before the record is read. Bug prevented: the record the
+/// client finished against the old setup's response was stored as the new
+/// setup's.
+#[tokio::test]
+async fn an_upgrade_of_another_setup_installs_nothing() {
+    let backend = storage().await;
+    let storage: Arc<dyn StorageBackend> = backend.clone();
+    let sign_in = sign_in(storage.clone());
+    let upgrades = ImportedPasswordUpgrades::new(storage.clone(), keys());
+    let alice = stored_profile(storage.as_ref(), "alice").await;
+    let upgrade = sid_ids::ImportedPasswordUpgradeId::generate();
+    upgrades
+        .upgrades
+        .insert(
+            &upgrade.to_string(),
+            &UpgradeState {
+                profile_id: alice,
+                credential_identifier: [3; 16],
+                setup: sid_plugin::crypto::OpaqueSetupId([9; 32]),
+            },
+        )
+        .await
+        .unwrap();
+    let policy = fixed_policy();
+    let finished = upgrades
+        .finish(
+            &sign_in,
+            &policy,
+            CeremonyClient::Native,
+            None,
+            AttemptContext::default(),
+            LegacyMigrateFinishRequest {
+                upgrade_id: Some(upgrade.into()),
+                opaque_registration_record: vec![1, 2, 3],
+            },
+        )
+        .await;
+    assert!(
+        matches!(finished, Err(PasswordError::UpgradeExpired)),
+        "{:?}",
+        finished.err()
+    );
+    assert!(
+        storage
+            .get_credentials_by_profile(alice, Some(CredentialType::Opaque))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A finish of an upgrade that was never started, or names none, completes
 /// nothing: an unknown one answers as expired, a missing id as invalid.
 #[tokio::test]
@@ -199,14 +252,4 @@ async fn upgrade_finish_needs_a_started_upgrade() {
             ..
         })
     ));
-}
-
-/// The current password's guesses during changes are counted apart from the
-/// account's sign-in budget: a change cannot lock the owner's sign-in, and a
-/// sign-in lockout does not reuse the change's count.
-#[test]
-fn change_guesses_have_their_own_counter() {
-    let profile = ProfileId::generate();
-    assert_ne!(current_password_guesses(profile), profile.to_string());
-    assert!(current_password_guesses(profile).ends_with(&profile.to_string()));
 }

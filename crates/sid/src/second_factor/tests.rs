@@ -230,24 +230,35 @@ async fn an_unserved_totp_delivery_spends_no_code() {
     // clients are served (another host on the same store).
     let profile = storage.get_profile(alice).await.unwrap().unwrap();
     let signer = sign_in_with_signer(storage.clone());
-    let (started, _) = signer
-        .sign_in_pending(
-            &profile,
-            Session::new_awaiting_second_factor(
-                alice,
-                None,
+    // The pending context the rules decide for a password sign-in of an
+    // account that enabled TOTP.
+    let requirements = {
+        use sid_authn::login_policy::LoginPolicySource as _;
+        crate::test_support::fixed_policy()
+            .requirements(None)
+            .await
+            .unwrap()
+    };
+    let decision = signer
+        .first_factor(
+            alice,
+            None,
+            (
+                crate::sign_in::LoginMethod::Password,
                 sid_core::models::session::AuthLevel::Basic,
-                vec!["pwd".to_string()],
             ),
-            CeremonyClient::Native,
-            None,
-            None,
-            None,
+            crate::sign_in::AttemptContext::default(),
+            &requirements,
         )
         .await
         .unwrap();
+    let started = signer
+        .complete_first_factor(&profile, CeremonyClient::Native, None, None, decision)
+        .await
+        .unwrap();
+    assert!(!started.second_factors.is_empty(), "the sign-in owes TOTP");
     let pending = storage
-        .get_session(started.session_id)
+        .get_session(started.signed_in.session_id)
         .await
         .unwrap()
         .expect("the pending context");

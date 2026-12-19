@@ -81,6 +81,34 @@ pub struct TrustedIssuer {
     pub client_secret: SecretString,
 }
 
+/// The member of the presentation claim's request that carries the
+/// requesting site's signed disclosure request (OpenID Connect Core 1.0
+/// §5.5.1 permits members beyond `essential`).
+pub const DISCLOSURE_REQUEST_MEMBER: &str = "sid_disclosure";
+
+/// One entry as its requesting site signs its disclosure request for it.
+#[derive(Debug, Clone, Copy)]
+pub struct SignedEntry<'a> {
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub nonce: &'a str,
+    pub state: &'a str,
+    /// The PKCE S256 challenge (RFC 7636 §4.2).
+    pub code_challenge: &'a str,
+    /// The entry's end.
+    pub not_after: Timestamp,
+    /// The claims the entry asks for, exactly as retained with it.
+    pub claims: &'a [sid_core::models::consent::ClaimRequest],
+}
+
+/// The requesting site's key signing an entry's disclosure request: the
+/// signed statement (a General JWS JSON object) for exactly `entry`.
+#[async_trait::async_trait]
+pub trait EntrySigner: Send + Sync {
+    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<Vec<u8>, String>;
+}
+
 /// What the request asks the issuer for, beyond the subject.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryRequest {
@@ -90,6 +118,10 @@ pub struct EntryRequest {
     /// The longest time since the holder's authentication at the issuer
     /// (`max_age`, §3.1.2.1). Every returned ID Token must state `auth_time`.
     pub max_age: Option<Duration>,
+    /// The claims the continued request asks for, retained with the entry
+    /// exactly as asked: the entry admits nobody whose presentation does not
+    /// prove the required ones.
+    pub claims: Vec<sid_core::models::consent::ClaimRequest>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry
@@ -137,8 +169,12 @@ enum Progress {
         presentation: Option<Vec<u8>>,
     },
     /// An exchange may have spent the code without a retained answer: the
-    /// entry can only be started again, continuing where it would have.
-    Ambiguous { continuation: String },
+    /// entry can only be started again, continuing where it would have and
+    /// asking for what it asked.
+    Ambiguous {
+        continuation: String,
+        request: EntryRequest,
+    },
     /// Ended before its exchange (an error return, or a return to another
     /// redirect URI): nothing completes it. Stored in place of the pending
     /// entry only while that is unchanged, so a concurrent return keeps what
@@ -208,13 +244,20 @@ pub enum EntryError {
     Token(String),
     /// An exchange of this entry's code may have happened without a kept
     /// answer: its code is never redeemed again, and sign-in starts anew at
-    /// the entry's continuation.
+    /// the entry's continuation, asking for exactly what the entry asked
+    /// (`request`), under a fresh context and signature.
     #[error("the entry's exchange outcome is unknown")]
-    Ambiguous { continuation: String },
+    Ambiguous {
+        continuation: String,
+        request: EntryRequest,
+    },
     /// Another return of this entry is exchanging its code right now: this
     /// return is retried, and then completes the same entry.
     #[error("the entry's exchange is in progress")]
     InProgress,
+    /// The requesting site could not sign the entry's disclosure request.
+    #[error("the disclosure request: {0}")]
+    Signer(String),
     #[error(transparent)]
     Store(#[from] ChallengeStoreError),
 }
@@ -304,11 +347,17 @@ impl FederatedEntry {
     /// Start an entry returning to `redirect_uri`, continuing at
     /// `continuation`: the authorization URL to send the browser to, and the
     /// cookie that binds the entry to that browser (RFC 9700 §4.7.1).
+    ///
+    /// With `signer`, the requesting site signs the entry's exact claim
+    /// requests for this one entry, the empty set included, and the request
+    /// carries that statement in the presentation claim's request (OpenID
+    /// Connect Core 1.0 §5.5).
     pub async fn start(
         &self,
         redirect_uri: &str,
         continuation: &str,
         request: &EntryRequest,
+        signer: Option<&dyn EntrySigner>,
     ) -> Result<Started, EntryError> {
         let discovery = discover(&self.http, &self.trusted.issuer)
             .await
@@ -320,6 +369,39 @@ impl FederatedEntry {
         let nonce = random_token();
         let code_verifier = random_token();
         let challenge = pkce_challenge(&code_verifier);
+        let deadline = Timestamp::now()
+            + SignedDuration::try_from(PENDING_TTL).expect("the pending lifetime fits");
+        let claims = match signer {
+            Some(signer) => {
+                let statement = signer
+                    .disclosure_request(&SignedEntry {
+                        issuer: &self.trusted.issuer,
+                        client_id: &self.trusted.client_id,
+                        redirect_uri,
+                        nonce: &nonce,
+                        state: &state,
+                        code_challenge: &challenge,
+                        not_after: deadline,
+                        claims: &request.claims,
+                    })
+                    .await
+                    .map_err(EntryError::Signer)?;
+                let statement: serde_json::Value = serde_json::from_slice(&statement)
+                    .map_err(|e| EntryError::Signer(format!("the signed request: {e}")))?;
+                Some(
+                    serde_json::json!({
+                        "id_token": {
+                            PRESENTATION_CLAIM: {
+                                "essential": true,
+                                DISCLOSURE_REQUEST_MEMBER: statement,
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+            None => None,
+        };
         let mut params = vec![
             ("response_type", "code".to_owned()),
             ("client_id", self.trusted.client_id.clone()),
@@ -330,6 +412,9 @@ impl FederatedEntry {
             ("code_challenge", challenge),
             ("code_challenge_method", "S256".to_owned()),
         ];
+        if let Some(claims) = claims {
+            params.push(("claims", claims));
+        }
         if let Some(acr) = request.acr {
             params.push(("acr_values", acr.acr_value().to_owned()));
         }
@@ -339,8 +424,6 @@ impl FederatedEntry {
         let url = reqwest::Url::parse_with_params(&discovery.authorization_endpoint, &params)
             .map_err(|e| EntryError::Issuer(format!("authorization endpoint: {e}")))?;
         let browser = BrowserSecret::generate();
-        let deadline = Timestamp::now()
-            + SignedDuration::try_from(PENDING_TTL).expect("the pending lifetime fits");
         self.pending
             .insert_until(
                 &self.key(&state, &browser),
@@ -477,18 +560,23 @@ impl FederatedEntry {
                             return Err(e);
                         }
                         Exchange::Unknown => {
-                            let continuation = pending.continuation.clone();
+                            let (continuation, request) =
+                                (pending.continuation.clone(), pending.request.clone());
                             self.pending
                                 .replace(
                                     &key,
                                     &owned,
                                     &Progress::Ambiguous {
                                         continuation: continuation.clone(),
+                                        request: request.clone(),
                                     },
                                     pending.deadline,
                                 )
                                 .await?;
-                            return Err(EntryError::Ambiguous { continuation });
+                            return Err(EntryError::Ambiguous {
+                                continuation,
+                                request,
+                            });
                         }
                     };
                     if self
@@ -500,6 +588,7 @@ impl FederatedEntry {
                         // Only the owning attempt moves an exchanging entry.
                         return Err(EntryError::Ambiguous {
                             continuation: pending.continuation,
+                            request: pending.request,
                         });
                     }
                 }
@@ -513,9 +602,11 @@ impl FederatedEntry {
                     if *owned_until > Timestamp::now() {
                         return Err(EntryError::InProgress);
                     }
-                    let continuation = pending.continuation.clone();
+                    let (continuation, request) =
+                        (pending.continuation.clone(), pending.request.clone());
                     let lost = Progress::Ambiguous {
                         continuation: continuation.clone(),
+                        request: request.clone(),
                     };
                     if self
                         .pending
@@ -523,12 +614,19 @@ impl FederatedEntry {
                         .await?
                         .is_some()
                     {
-                        return Err(EntryError::Ambiguous { continuation });
+                        return Err(EntryError::Ambiguous {
+                            continuation,
+                            request,
+                        });
                     }
                 }
-                Progress::Ambiguous { continuation } => {
+                Progress::Ambiguous {
+                    continuation,
+                    request,
+                } => {
                     return Err(EntryError::Ambiguous {
                         continuation: continuation.clone(),
+                        request: request.clone(),
                     });
                 }
                 Progress::Ended => return Err(EntryError::Unknown),

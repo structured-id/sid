@@ -110,55 +110,15 @@ impl EmailLabel {
             Self::Custom => "custom",
         }
     }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "personal" | "home" => Self::Personal,
-            "work" => Self::Work,
-            "school" => Self::School,
-            "other" => Self::Other,
-            "custom" => Self::Custom,
-            _ => Self::Other,
-        }
-    }
 }
+
+// A stored label reads back as exactly what was stored; any other text is
+// damage, never "other".
+parse_stored!(
+    EmailLabel,
+    "email label",
+    [Personal, Work, School, Other, Custom]
+);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_email_label_roundtrip() {
-        for label in [
-            EmailLabel::Personal,
-            EmailLabel::Work,
-            EmailLabel::School,
-            EmailLabel::Other,
-            EmailLabel::Custom,
-        ] {
-            let s = label.as_str();
-            let parsed = EmailLabel::from_str_lossy(s);
-            assert_eq!(parsed, label);
-        }
-    }
-
-    #[test]
-    fn test_email_label_scim_home_maps_to_personal() {
-        assert_eq!(EmailLabel::from_str_lossy("home"), EmailLabel::Personal);
-    }
-
-    #[test]
-    fn test_email_label_serde() {
-        let json = serde_json::to_string(&EmailLabel::Work).unwrap();
-        assert_eq!(json, r#""work""#);
-        let parsed: EmailLabel = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, EmailLabel::Work);
-    }
-
-    #[test]
-    fn test_profile_email_id_unique() {
-        let a = ProfileEmailId::new();
-        let b = ProfileEmailId::new();
-        assert_ne!(a, b);
-    }
-}
+mod tests;

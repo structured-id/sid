@@ -32,8 +32,9 @@ use sid_authn::second_factor::pending::{
 use sid_authn::second_factor::{FactorError, FactorSpend};
 use sid_authn::sign_in_delivery::{BrowserCredential, CeremonyClient, Delivery, SignedIn};
 use sid_authn::sign_in_security::{
-    Admission, AttemptAuthentication, FirstFactor, FirstFactorRefusal, Judged, SignInAttempt,
-    SignInRefusal, SignInSecurityHost, implied_auth_level,
+    Admission, AdmittedKind, AdmittedSession, AttemptAuthentication, Evaluated, FirstFactor,
+    FirstFactorRefusal, Judged, SignInAttempt, SignInRefusal, SignInSecurityHost, device_id,
+    implied_auth_level,
 };
 use sid_core::Error as SidError;
 use sid_core::models::event::{Event, event_types};
@@ -461,25 +462,59 @@ impl SignIn {
     }
 
     /// Run the rules for `profile_id`'s verified sign-in under
-    /// `requirements` and record it, once admitted, as evidence for later
-    /// sign-ins; what admitted it.
+    /// `requirements`: the session they admit, of the kind its
+    /// authentication may become. A sign-in becomes evidence for later ones
+    /// only once its full session commits.
     pub async fn evaluate(
         &self,
         profile_id: ProfileId,
         client_ip: Option<IpAddr>,
         (authentication, context): (AttemptAuthentication<'_>, AttemptContext<'_>),
         requirements: &LoginRequirements,
-    ) -> Result<Admission, SignInError> {
+    ) -> Result<AdmittedSession<ProfileId>, SignInError> {
         let requirements = self.for_account(requirements, profile_id).await?;
+        let device = context.user_agent.map(device_id);
+        let attempt = attempt(client_ip, authentication, context);
+        let (_, admitted) = sid_authn::sign_in_security::evaluate(
+            &Rules(self),
+            &profile_id,
+            attempt,
+            &requirements,
+        )
+        .await?;
+        Ok(admitted.from_device(device, None))
+    }
+
+    /// [`Self::evaluate`] for a sign-in that may wait for a step-up it owes:
+    /// the session the rules admit, or the step-up owed with the pending
+    /// context they decided for it.
+    pub async fn evaluate_or_await(
+        &self,
+        profile_id: ProfileId,
+        client_ip: Option<IpAddr>,
+        (authentication, context): (AttemptAuthentication<'_>, AttemptContext<'_>),
+        requirements: &LoginRequirements,
+    ) -> Result<Evaluated<ProfileId>, SignInError> {
+        let requirements = self.for_account(requirements, profile_id).await?;
+        let device = context.user_agent.map(device_id);
         let attempt = attempt(client_ip, authentication, context);
         Ok(
-            sid_authn::sign_in_security::evaluate(
+            match sid_authn::sign_in_security::evaluate_or_await(
                 &Rules(self),
                 &profile_id,
                 attempt,
                 &requirements,
             )
-            .await?,
+            .await?
+            {
+                Evaluated::Admitted(admission, admitted) => {
+                    Evaluated::Admitted(admission, admitted.from_device(device, None))
+                }
+                Evaluated::Owed { owed, pending } => Evaluated::Owed {
+                    owed,
+                    pending: pending.from_device(device, None),
+                },
+            },
         )
     }
 
@@ -519,23 +554,23 @@ impl SignIn {
         .await?)
     }
 
-    /// The same rules for a local sign-in that proved its first factor with
-    /// `method` at `assurance` with `amr`, under `requirements`: admitted,
-    /// or, when it owes the requirements or an anomaly rule's step-up and a
-    /// second factor the account has enrolled (or may enroll first) answers
-    /// that, awaiting the factor.
+    /// The same rules for a sign-in that proved its first factor by `method`
+    /// at `assurance`, under `requirements`: admitted, or, when it owes the
+    /// requirements or an anomaly rule's step-up and a second factor the
+    /// account has enrolled (or may enroll first) answers that, awaiting the
+    /// factor.
     pub async fn first_factor(
         &self,
         profile_id: ProfileId,
         client_ip: Option<IpAddr>,
-        (method, assurance, amr): (&str, AuthLevel, &[String]),
+        (method, assurance): (LoginMethod, AuthLevel),
         context: AttemptContext<'_>,
         requirements: &LoginRequirements,
-    ) -> Result<FirstFactor, SignInError> {
+    ) -> Result<FirstFactor<ProfileId>, SignInError> {
         self.judge_first_factor(
             profile_id,
             client_ip,
-            (method, assurance, amr),
+            (method, assurance),
             context,
             requirements,
             Judged::Fresh,
@@ -552,20 +587,28 @@ impl SignIn {
         &self,
         profile_id: ProfileId,
         client_ip: Option<IpAddr>,
-        (method, assurance, amr): (&str, AuthLevel, &[String]),
+        (method, assurance): (LoginMethod, AuthLevel),
         context: AttemptContext<'_>,
         requirements: &LoginRequirements,
         judged: Judged,
-    ) -> Result<(FirstFactor, Admission), SignInError> {
+    ) -> Result<(FirstFactor<ProfileId>, Admission), SignInError> {
         // The factors are chosen under the same requirements the rules
         // decide on: with the account's protection.
         let requirements = &self.for_account(requirements, profile_id).await?;
-        let authentication = AttemptAuthentication::Local {
-            method,
-            assurance,
-            amr,
+        let amr = method.amr();
+        let authentication = match method {
+            LoginMethod::Upstream => AttemptAuthentication::Upstream {
+                assurance,
+                amr: &amr,
+            },
+            LoginMethod::Password | LoginMethod::Passkey { .. } => AttemptAuthentication::Local {
+                method: method.name(),
+                assurance,
+                amr: &amr,
+            },
         };
         let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
+        let device = context.user_agent.map(device_id);
         sid_authn::sign_in_security::first_factor(
             &Rules(self),
             credentials,
@@ -578,6 +621,23 @@ impl SignIn {
             judged,
         )
         .await
+        .map(|(decision, admission)| {
+            let decision = match decision {
+                FirstFactor::Admitted(session) => {
+                    FirstFactor::Admitted(session.from_device(device, None))
+                }
+                FirstFactor::AwaitsSecondFactor {
+                    factors,
+                    enrollable,
+                    pending,
+                } => FirstFactor::AwaitsSecondFactor {
+                    factors,
+                    enrollable,
+                    pending: pending.from_device(device, None),
+                },
+            };
+            (decision, admission)
+        })
         .map_err(|refusal| match refusal {
             FirstFactorRefusal::Rules(refusal) => refusal.into(),
             FirstFactorRefusal::Factors(e) => factor_failure(e),
@@ -625,6 +685,12 @@ impl SignIn {
     /// limit and the address's reputation, not any account's sign-in budget.
     pub async fn record_failed_from(&self, client_ip: Option<IpAddr>) -> Result<(), SignInError> {
         self.record_ip_attempt(client_ip).await?;
+        self.record_failed_reputation(client_ip).await;
+        Ok(())
+    }
+
+    /// Record a failed proof from `client_ip` in the address's reputation.
+    pub async fn record_failed_reputation(&self, client_ip: Option<IpAddr>) {
         if let Some(ip) = client_ip
             && let Err(e) = self
                 .storage
@@ -634,7 +700,6 @@ impl SignIn {
             // Reputation is advisory evidence for later scoring, not a limit.
             warn!(error = %e, "failed to record IP reputation event");
         }
-        Ok(())
     }
 
     /// Count an attempt from `client_ip` against the stuffing limit.
@@ -848,7 +913,8 @@ impl SignIn {
         Ok(resolve_handle(self.storage.as_ref(), &handle).await?)
     }
 
-    /// The OPAQUE password file of `credential`, opened, with its curve, and
+    /// The OPAQUE password file of `credential`, opened, with its curve and
+    /// setup, and
     /// the credential's data as the store holds it afterwards.
     pub async fn stored_password(
         &self,
@@ -863,9 +929,9 @@ impl SignIn {
         .await
         .map_err(|e| match e {
             StoredPasswordError::Storage(e) => SignInError::Store(e),
-            e @ (StoredPasswordError::NoCurve(_) | StoredPasswordError::UnknownCurve { .. }) => {
-                internal("read OPAQUE curve", e)
-            }
+            e @ (StoredPasswordError::NoCurve(_)
+            | StoredPasswordError::UnknownCurve { .. }
+            | StoredPasswordError::NoSetup(_)) => internal("read OPAQUE configuration", e),
             StoredPasswordError::Sealed(e) => internal("open OPAQUE envelope", e),
         })
     }
@@ -903,52 +969,43 @@ impl SignIn {
         sid_authn::password_sign_in::finish(&host, login, credential_finalization).await
     }
 
-    /// Complete a local first-factor sign-in of `profile` by `method` as
-    /// `admission` decided: the session, or its pending context with the
-    /// second factors that complete it and, for a browser, the CSRF token the
-    /// completion sends. A session of a native client that proved the
-    /// application key `native_key` gets its refresh generation; a pending
-    /// context gets none.
-    #[allow(clippy::too_many_arguments)]
+    /// Complete a first-factor sign-in of `profile` as `decision` decided:
+    /// the session, or its pending context with the second factors that
+    /// complete it and, for a browser, the CSRF token the completion sends.
+    /// A session of a native client that proved the application key
+    /// `native_key` gets its refresh generation; a pending context gets none.
     pub async fn complete_first_factor(
         &self,
         profile: &Profile,
-        (method, assurance): (LoginMethod, AuthLevel),
-        device_id: Option<uuid::Uuid>,
-        client_ip: Option<IpAddr>,
         client: CeremonyClient,
         native_key: Option<&str>,
         proved_by: Option<&CredentialFence>,
-        admission: FirstFactor,
+        decision: FirstFactor<ProfileId>,
     ) -> Result<FirstFactorSignedIn, SignInError> {
-        match admission {
-            FirstFactor::Admitted(policy) => Ok(FirstFactorSignedIn::signed_in(
-                self.sign_in_by(
+        match decision {
+            FirstFactor::Admitted(admitted) => Ok(FirstFactorSignedIn::signed_in(
+                self.sign_in(
                     profile,
-                    (method, assurance),
-                    device_id,
-                    client_ip,
+                    admitted,
                     client,
                     native_key,
-                    proved_by,
-                    policy,
+                    proved_by.map(SignInProof::Credential),
+                    None,
                 )
                 .await?,
             )),
             FirstFactor::AwaitsSecondFactor {
                 factors,
                 enrollable,
-                fence,
-                requires_anomaly_step_up,
+                pending,
             } => {
-                let mut session = Session::new_awaiting_second_factor(
-                    profile.id,
-                    client_ip,
-                    assurance,
-                    method.amr(),
+                let requires_anomaly_step_up = matches!(
+                    pending.kind(),
+                    AdmittedKind::AwaitingSecondFactor {
+                        requires_anomaly_step_up: true
+                    }
                 );
-                session.user_agent_fingerprint = device_id;
-                session.external_sign_in = method.external_sign_in();
+                let (session, fence) = self.decided_session(profile, pending)?;
                 // Kept for as long as the context lives, with the step-up the
                 // decision owes; a completion that finds none completes
                 // nothing.
@@ -980,37 +1037,21 @@ impl SignIn {
         }
     }
 
-    /// Sign `profile` in with a full session authenticated by `method` at
-    /// `assurance`, the level the policy it was admitted under gives it, with
-    /// the `amr` it establishes, recording the client's address and device:
-    /// the history the new-device rule compares later sign-ins with.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn sign_in_by(
+    /// The session `admitted` decided for `profile`, with the fence its
+    /// commit is held to: a full one takes this installation's lifetime and
+    /// scopes. An admission of another account delivers nothing.
+    fn decided_session(
         &self,
         profile: &Profile,
-        (method, assurance): (LoginMethod, AuthLevel),
-        device_id: Option<uuid::Uuid>,
-        client_ip: Option<IpAddr>,
-        client: CeremonyClient,
-        native_key: Option<&str>,
-        proved_by: Option<&CredentialFence>,
-        policy: Option<ActorFence>,
-    ) -> Result<SignedIn, SignInError> {
-        let mut session = self.new_session(profile.id, client_ip);
-        session.user_agent_fingerprint = device_id;
-        session.assurance_level = assurance;
-        session.amr = method.amr();
-        session.external_sign_in = method.external_sign_in();
-        self.sign_in(
-            profile,
-            session,
-            client,
-            native_key,
-            proved_by.map(SignInProof::Credential),
-            policy,
-            None,
-        )
-        .await
+        admitted: AdmittedSession<ProfileId>,
+    ) -> Result<(Session, Option<ActorFence>), SignInError> {
+        if *admitted.owner() != profile.id {
+            return Err(internal(
+                "deliver a session",
+                "the admission is another account's",
+            ));
+        }
+        Ok(admitted.into_session(|owner, ip| self.new_session(owner, ip)))
     }
 
     /// What `pending`'s first factor proved, while it still holds: it
@@ -1070,17 +1111,24 @@ impl SignIn {
     /// completion, its sealed delivery. A native client whose ceremony
     /// proved the application key `native_key` (its JWK thumbprint) also
     /// gets the session's first refresh generation, bound to that key.
-    #[allow(clippy::too_many_arguments)]
+    /// `admitted` must be a full session or a mailbox continuation: a pending
+    /// context goes through its first factor's keeping, never here.
     pub async fn sign_in(
         &self,
         profile: &Profile,
-        session: Session,
+        admitted: AdmittedSession<ProfileId>,
         client: CeremonyClient,
         native_key: Option<&str>,
         proved_by: Option<SignInProof<'_>>,
-        policy: Option<ActorFence>,
         retained: Option<RetainedSignIn<'_>>,
     ) -> Result<SignedIn, SignInError> {
+        if matches!(admitted.kind(), AdmittedKind::AwaitingSecondFactor { .. }) {
+            return Err(internal(
+                "deliver a session",
+                "a pending context is no session to sign in with",
+            ));
+        }
+        let (session, policy) = self.decided_session(profile, admitted)?;
         let limit = self.policy.session.max_concurrent_sessions;
         let (owner, client_ip) = (session.profile_id, session.ip_address);
         // A provisional session only continues a sign-in: it is no completed
@@ -1099,28 +1147,31 @@ impl SignIn {
         Ok(signed_in)
     }
 
-    /// Sign `profile` in as [`Self::sign_in`] does with `session`, the
-    /// completion of the pending second-factor context `pending`: the
-    /// context ends (owing what its end names) in the session's own commit,
-    /// which applies only while the context exists, spends `spend` and
-    /// stores the passkey `binds` when given. Its access tokens stop at once
-    /// in every process.
-    #[allow(clippy::too_many_arguments)]
+    /// Sign `profile` in as [`Self::sign_in`] does with the full session
+    /// `admitted`, the completion of the pending second-factor context
+    /// `pending`: the context ends (owing what its end names) in the
+    /// session's own commit, which applies only while the context exists,
+    /// spends `spend` and stores the passkey `binds` when given. Its access
+    /// tokens stop at once in every process.
     pub async fn complete_pending(
         &self,
         profile: &Profile,
         (pending, end): (&Session, &SessionEnd),
-        session: Session,
-        client: CeremonyClient,
-        native_key: Option<&str>,
-        proved_by: Option<SignInProof<'_>>,
-        policy: Option<ActorFence>,
+        admitted: AdmittedSession<ProfileId>,
+        (client, native_key, proved_by): (CeremonyClient, Option<&str>, Option<SignInProof<'_>>),
         (spend, binds, retained): (
             Option<FactorSpend>,
             Option<sid_core::models::Credential>,
             Option<RetainedSignIn<'_>>,
         ),
     ) -> Result<SignedIn, SignInError> {
+        if admitted.kind() != AdmittedKind::Full || *admitted.owner() != pending.profile_id {
+            return Err(internal(
+                "complete a pending sign-in",
+                "the completion is no full session of the pending context's account",
+            ));
+        }
+        let (session, policy) = self.decided_session(profile, admitted)?;
         let limit = self.policy.session.max_concurrent_sessions;
         let (signed_in, _) = self
             .deliver(
@@ -1416,7 +1467,7 @@ impl SignIn {
     /// it gets no refresh generation, the session completing it does. With
     /// `retained`, the context commits with that operation's completion, its
     /// delivery sealed for a lost response.
-    pub async fn sign_in_pending(
+    async fn sign_in_pending(
         &self,
         profile: &Profile,
         session: Session,
@@ -1448,8 +1499,8 @@ impl SignIn {
         pending: Option<Completing<'_>>,
         retained: Option<RetainedSignIn<'_>>,
     ) -> Result<(SignedIn, Option<String>), SignInError> {
-        // Kept no longer than it can be delivered again.
-        let completion = |retained: RetainedSignIn<'_>, sealed: Vec<u8>| {
+        // Kept exactly as long as the sealed delivery can be delivered again.
+        let completion = |retained: RetainedSignIn<'_>, (sealed, until): (Vec<u8>, Timestamp)| {
             OperationCompletion::new(
                 retained.namespace,
                 retained.completion_key,
@@ -1457,7 +1508,7 @@ impl SignIn {
                 &retained.inputs,
                 sealed,
             )
-            .retained_until(retained.deadline)
+            .retained_until(until)
         };
         match client {
             CeremonyClient::Browser => {
@@ -1991,10 +2042,6 @@ impl PendingSignInHost for PendingHost<'_> {
             .is_some_and(|profile| profile.status.can_authenticate()))
     }
 
-    fn new_session(&self, owner: ProfileId, ip_address: Option<IpAddr>) -> Session {
-        self.sign_in.new_session(owner, ip_address)
-    }
-
     async fn commit(
         &self,
         completion: Completion<'_, ProfileId>,
@@ -2021,11 +2068,12 @@ impl PendingSignInHost for PendingHost<'_> {
             .complete_pending(
                 &profile,
                 (completion.pending, &completion.end),
-                completion.session,
-                completion.client,
-                completion.native_key,
-                completion.proved_by.as_ref().map(FirstFactorFence::proof),
-                completion.policy,
+                completion.admitted,
+                (
+                    completion.client,
+                    completion.native_key,
+                    completion.proved_by.as_ref().map(FirstFactorFence::proof),
+                ),
                 (completion.spend, completion.binds, retained),
             )
             .await

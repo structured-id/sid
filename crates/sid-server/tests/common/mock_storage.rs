@@ -62,6 +62,8 @@ pub struct MockStorageInner {
     maintenance: Option<MaintenanceState>,
     web_settings: Option<sid_core::models::WebSettings>,
     site_enrollment: Option<sid_core::models::SiteEnrollment>,
+    admitted_disclosures:
+        HashMap<ProfileId, sid_core::models::admitted_disclosure::AdmittedDisclosure>,
     machine_users: HashMap<MachineUserId, sid_core::models::MachineUser>,
     machine_credentials: Vec<sid_core::models::MachineUserCredential>,
     provisioning_connectors: HashMap<ProvisioningConnectorId, ProvisioningConnector>,
@@ -1992,10 +1994,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         decision: &sid_core::models::AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
+        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
         now: jiff::Timestamp,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::DecisionOutcome> {
         use sid_core::models::{AuthorizationDecision, DecisionOutcome, DecisionStep};
+        assert!(
+            replacement.is_none(),
+            "a Binding's approved disclosure is tested against the real backends"
+        );
         // The one lock orders it as the stores' row lock does.
         let mut inner = self.inner.lock().unwrap();
         let Some(held) = inner.authorization_operations.get(&id).cloned() else {
@@ -2008,6 +2015,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                 return Ok(DecisionOutcome::Replayed(held));
             }
             DecisionStep::Conflict => return Ok(DecisionOutcome::Conflict),
+            DecisionStep::NotThisStep => return Ok(DecisionOutcome::NotThisStep),
             DecisionStep::NotFound => return Ok(DecisionOutcome::NotFound),
         };
         if matches!(decision, AuthorizationDecision::Approve { .. }) {
@@ -2035,14 +2043,20 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                             .profile_phones
                             .values()
                             .find(|p| p.profile_id == owner && p.is_primary),
+                        inner.admitted_disclosures.get(&owner),
+                        jiff::Timestamp::now(),
                     )
                 })
-                .unwrap_or_default();
+                .unwrap_or(sid_core::models::consent::ClaimValues {
+                    values: Vec::new(),
+                    confirmed: Vec::new(),
+                    whole: false,
+                });
             if decided.shown(&values) != shown {
                 return Ok(DecisionOutcome::Stale);
             }
         }
-        if let AuthorizationDecision::Approve { choices } = decision {
+        if let AuthorizationDecision::Approve { choices, .. } = decision {
             let held_consent = inner
                 .consents
                 .values()
@@ -2063,6 +2077,51 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         inner.complete(&ctx)?;
         inner.authorization_operations.insert(id, decided.clone());
         Ok(DecisionOutcome::Recorded(decided))
+    }
+
+    async fn approved_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        // Never written here: see decide_authorization_operation.
+        Ok(None)
+    }
+
+    async fn approved_absent_claims(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
+        // Never written here: see decide_authorization_operation.
+        Ok(Vec::new())
+    }
+
+    async fn commit_binding_disclosure(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::binding_disclosure::BindingDisclosureReplacement,
+        _: sid_core::models::binding_disclosure::BindingDisclosureDecisionId,
+        _: &[(String, Option<sid_core::models::DisclosedValue>)],
+        _: jiff::Timestamp,
+        _: MutationContext,
+    ) -> SidResult<sid_core::models::binding_disclosure::DisclosureCommit> {
+        unimplemented!("no coordinated disclosure is committed through the mock")
+    }
+
+    async fn binding_disclosures_of(
+        &self,
+        _: ProfileId,
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        Ok(Vec::new())
+    }
+
+    async fn import_binding_disclosure(
+        &self,
+        _: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("instance transfer is tested against the real backends")
     }
 
     async fn complete_authorization_operation(
@@ -2723,6 +2782,14 @@ impl CredentialStore for MockStorage {
             })
             .cloned()
             .collect())
+    }
+
+    async fn holds_opaque_credentials(&self) -> SidResult<bool> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .credentials
+            .values()
+            .any(|c| c.credential_type == CredentialType::Opaque))
     }
 
     async fn mark_credential_used(
@@ -7211,6 +7278,47 @@ impl StorageBackend for MockStorage {
             return Ok(false);
         }
         inner.site_enrollment = Some(enrollment.clone());
+        inner.owe(&ctx)?;
+        Ok(true)
+    }
+    async fn admitted_disclosure(
+        &self,
+        local_reference: ProfileId,
+    ) -> SidResult<Option<sid_core::models::admitted_disclosure::AdmittedDisclosure>> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .admitted_disclosures
+            .get(&local_reference)
+            .cloned())
+    }
+    async fn set_admitted_disclosure(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        disclosure
+            .check()
+            .map_err(|e| sid_core::Error::Validation(e.to_string()))?;
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .profiles
+            .get(&disclosure.local_reference)
+            .map(|p| p.profile_type)
+            != Some(sid_core::models::ProfileType::Federated)
+        {
+            return Err(sid_core::Error::Validation(
+                "an admitted disclosure belongs to a Federated reference".into(),
+            ));
+        }
+        if inner.admitted_disclosures.get(&disclosure.local_reference) != expected {
+            return Ok(false);
+        }
+        inner
+            .admitted_disclosures
+            .insert(disclosure.local_reference, disclosure.clone());
         inner.owe(&ctx)?;
         Ok(true)
     }

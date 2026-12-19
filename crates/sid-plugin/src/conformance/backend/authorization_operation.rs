@@ -29,6 +29,19 @@ async fn awaiting(backend: &dyn StorageBackend) -> (AuthorizationOperation, Sess
         .create_profile(&profile, test_audit())
         .await
         .unwrap();
+    awaiting_for(backend, profile.id).await
+}
+
+/// A stored operation awaiting consent through a stored session of the
+/// stored Profile `profile`, with that session.
+async fn awaiting_for(
+    backend: &dyn StorageBackend,
+    profile: sid_core::models::ProfileId,
+) -> (AuthorizationOperation, Session) {
+    let profile = sid_core::models::Profile {
+        id: profile,
+        ..create_test_profile("authorization")
+    };
     let mut session = create_test_session(profile.id);
     session.amr = vec!["pwd".into()];
     session.assurance_level = AuthLevel::Basic;
@@ -55,6 +68,8 @@ async fn awaiting(backend: &dyn StorageBackend) -> (AuthorizationOperation, Sess
             ClaimRequest::demanded("email", ClaimType::Data, "Receipts are sent there."),
             ClaimRequest::optional("phone", ClaimType::Data),
         ],
+        // A federation site's signed request, kept apart from the review.
+        site_request: Some(vec![ClaimRequest::optional("phone", ClaimType::Data)]),
         session_id: session.id,
         profile_id: profile.id,
         status: AuthorizationStatus::AwaitingConsent,
@@ -73,6 +88,9 @@ async fn awaiting(backend: &dyn StorageBackend) -> (AuthorizationOperation, Sess
 
 fn approve() -> AuthorizationDecision {
     AuthorizationDecision::Approve {
+        disclosed_only: Vec::new(),
+        absent: Vec::new(),
+        presented: Vec::new(),
         choices: vec![
             ClaimChoice {
                 name: "email".into(),
@@ -142,6 +160,7 @@ pub async fn test_authorization_operation_roundtrip(backend: &dyn StorageBackend
     assert_eq!(stored.scopes, operation.scopes);
     assert_eq!(stored.acr_values, operation.acr_values);
     assert_eq!(stored.claim_requests, operation.claim_requests);
+    assert_eq!(stored.site_request, operation.site_request);
     assert_eq!(stored.session_id, operation.session_id);
     assert_eq!(stored.profile_id, operation.profile_id);
     assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);
@@ -178,6 +197,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             now,
             test_audit(),
@@ -235,6 +255,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -261,6 +282,7 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
                     revision,
                     &decision,
                     &reviewed(),
+                    None,
                     None,
                     now,
                     test_audit()
@@ -307,6 +329,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 now,
                 test_audit(),
             )
@@ -337,6 +360,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -361,6 +385,7 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 now,
                 test_audit(),
             )
@@ -368,6 +393,505 @@ pub async fn test_approval_of_changed_values_is_stale(backend: &dyn StorageBacke
             .unwrap(),
         DecisionOutcome::Replayed(_)
     ));
+}
+
+/// A local Federated reference record of a fresh outside identity, keeping
+/// `email` as the whole disclosure of revision 1.
+async fn federated_reference(
+    backend: &dyn StorageBackend,
+    email: &str,
+) -> sid_core::models::ProfileId {
+    use sid_core::models::admitted_disclosure::{AdmittedDisclosure, AdmittedValue};
+    let mut profile = sid_core::models::Profile::new(None::<&str>);
+    profile.profile_type = sid_core::models::ProfileType::Federated;
+    let principal = sid_core::models::Principal::new_federated_subject(
+        profile.id,
+        &format!(
+            "https://issuer{}.sid.example.com/i/r",
+            Uuid::now_v7().simple()
+        ),
+        &Uuid::now_v7().to_string(),
+    );
+    backend
+        .register_profile(
+            &sid_core::models::NewRegistration {
+                profile: profile.clone(),
+                principal,
+                email: None,
+                phone: None,
+                credential: None,
+                source: None,
+                target: sid_core::models::RegistrationTarget::NewProfile,
+                history: None,
+                enrollment: None,
+                source_recording: sid_core::models::SourceRecording::AsGiven,
+                webauthn_user_handle: None,
+            },
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let kept = AdmittedDisclosure {
+        local_reference: profile.id,
+        revision: 1,
+        complete: true,
+        root: [1; 32],
+        assurance: 0,
+        values: vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: Some(email.into()),
+            verification: None,
+        }],
+    };
+    assert!(
+        backend
+            .set_admitted_disclosure(&kept, None, test_audit())
+            .await
+            .unwrap()
+    );
+    profile.id
+}
+
+/// An admitted outside identity's decision is judged on the disclosure its
+/// identity proved, read again inside the commit, and on nothing local: a
+/// contact held on the reference record is never mixed in, and a disclosure
+/// kept after the review makes the approval stale. Bug prevented: a local
+/// contact shown or granted as the outside identity's value, or an approval
+/// of a value the identity no longer discloses.
+pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
+    backend: &dyn StorageBackend,
+) {
+    let kept = format!("kept-{}@sid.example.com", Uuid::now_v7().simple());
+    let reference = federated_reference(backend, &kept).await;
+    let shown = || {
+        vec![
+            (
+                "email".to_owned(),
+                Some(DisclosedValue {
+                    value: kept.clone(),
+                    verified: None,
+                }),
+            ),
+            ("phone".to_owned(), None),
+        ]
+    };
+    let approve_kept = AuthorizationDecision::Approve {
+        disclosed_only: Vec::new(),
+        absent: Vec::new(),
+        presented: Vec::new(),
+        choices: vec![
+            ClaimChoice {
+                name: "email".into(),
+                claim_type: ClaimType::Data,
+                sharing: ClaimSharing::Subscribed,
+                disclosed: Some(DisclosedValue {
+                    value: kept.clone(),
+                    verified: None,
+                }),
+            },
+            ClaimChoice {
+                name: "phone".into(),
+                claim_type: ClaimType::Data,
+                sharing: ClaimSharing::None,
+                disclosed: None,
+            },
+        ],
+    };
+
+    // A contact held on the reference itself is not the identity's.
+    let at = Timestamp::now();
+    backend
+        .create_profile_email(
+            &sid_core::models::ProfileEmail {
+                id: sid_core::models::ProfileEmailId::new(),
+                profile_id: reference,
+                email: format!("local-{}@sid.example.com", Uuid::now_v7().simple()),
+                label: sid_core::models::EmailLabel::Personal,
+                custom_label: None,
+                is_primary: true,
+                verified: true,
+                verified_at: Some(at),
+                created_at: at,
+                updated_at: at,
+            },
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let (operation, session) = awaiting_for(backend, reference).await;
+    let recorded = backend
+        .decide_authorization_operation(
+            operation.id,
+            session.id,
+            0,
+            &approve_kept,
+            &shown(),
+            None,
+            None,
+            Timestamp::now(),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(recorded, DecisionOutcome::Recorded(_)),
+        "{recorded:?}"
+    );
+    let granted = backend
+        .get_consent_by_client(reference, &operation.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let email = granted
+        .grants
+        .iter()
+        .find(|g| g.claim_name == "email")
+        .unwrap();
+    assert_eq!(email.disclosed.as_ref().map(|v| &v.value), Some(&kept));
+
+    // A newer disclosure kept after the review: the approval is stale.
+    let other = federated_reference(backend, &kept).await;
+    let (operation, session) = awaiting_for(backend, other).await;
+    let held = backend.admitted_disclosure(other).await.unwrap().unwrap();
+    let newer = sid_core::models::admitted_disclosure::AdmittedDisclosure {
+        revision: 2,
+        values: Vec::new(),
+        ..held.clone()
+    };
+    assert!(
+        backend
+            .set_admitted_disclosure(&newer, Some(&held), test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend
+            .decide_authorization_operation(
+                operation.id,
+                session.id,
+                0,
+                &approve_kept,
+                &shown(),
+                None,
+                None,
+                Timestamp::now(),
+                test_audit(),
+            )
+            .await
+            .unwrap(),
+        DecisionOutcome::Stale
+    );
+}
+
+/// An approval commits the relationship's approved disclosure with it, one
+/// revision on, only over the revision its review read: a first approval
+/// makes revision 1, a stale one (another approval landed since) is
+/// [`DecisionOutcome::Stale`] and writes neither the disclosure nor the
+/// decision, the next one over revision 1 makes revision 2, and a denial
+/// changes nothing. The disclosure is the Profile's for that recipient,
+/// whichever client's operation committed it. Bug prevented: a delayed
+/// approval overwriting a newer disclosure, or a disclosure written apart
+/// from the decision that authorized it.
+/// A holder's decision verified outside an authorization operation commits
+/// its replacement one revision on, only over the revision it reviewed: the
+/// same decision repeated after its commit is replayed without a write, so a
+/// lost reply is recognised rather than refused; another decision over the
+/// same revision, or a late repeat once a later replacement landed, is stale
+/// and restores nothing; of two decisions racing over one revision exactly
+/// one commits. Bug prevented: a retried coordinated use failing on its own
+/// commit, a late one overwriting a newer disclosure, or two concurrent uses
+/// both committing.
+pub async fn test_a_verified_decision_commits_its_binding_disclosure_once(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::binding_disclosure::{
+        BindingDisclosureDecisionId, BindingDisclosureReplacement, DisclosureCommit,
+    };
+    let (operation, _) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    let recipient =
+        sid_core::models::BindingScope::try_from(format!("org-{}", Uuid::now_v7().simple()))
+            .unwrap();
+    let at = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        reviewed_revision: reviewed,
+        source: vec![4, 5, 6],
+        sealed: vec![sealed; 40],
+        absent: Vec::new(),
+    };
+    // A value the holder saw that the Profile no longer holds.
+    let changed = vec![(
+        "given_name".to_owned(),
+        Some(sid_core::models::DisclosedValue {
+            value: format!("not-{}", Uuid::now_v7().simple()),
+            verified: None,
+        }),
+    )];
+    let commit_shown =
+        |replacement: BindingDisclosureReplacement,
+         by: BindingDisclosureDecisionId,
+         shown: Vec<(String, Option<sid_core::models::DisclosedValue>)>| async move {
+            backend
+                .commit_binding_disclosure(
+                    profile,
+                    &replacement,
+                    by,
+                    &shown,
+                    Timestamp::now(),
+                    test_audit(),
+                )
+                .await
+                .unwrap()
+        };
+    let commit = |replacement, by| commit_shown(replacement, by, Vec::new());
+    let first = BindingDisclosureDecisionId(Uuid::now_v7());
+    let other = BindingDisclosureDecisionId(Uuid::now_v7());
+
+    // Reviewed over values that changed since: stale, nothing written.
+    assert_eq!(
+        commit_shown(at(0, 1), first, changed.clone()).await,
+        DisclosureCommit::Stale
+    );
+    assert!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Committed);
+    // Its own commit is recognised before any value is compared.
+    assert_eq!(
+        commit_shown(at(0, 1), first, changed).await,
+        DisclosureCommit::Replayed
+    );
+    assert_eq!(commit(at(0, 2), other).await, DisclosureCommit::Stale);
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.decided_by), (1, first));
+    assert_eq!(kept.sealed, vec![1; 40]);
+
+    assert_eq!(commit(at(1, 3), other).await, DisclosureCommit::Committed);
+    // The first decision repeated late: neither its own commit any more
+    // nor over the revision it reviewed.
+    assert_eq!(commit(at(0, 1), first).await, DisclosureCommit::Stale);
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.decided_by), (2, other));
+
+    let (left, right) = (
+        BindingDisclosureDecisionId(Uuid::now_v7()),
+        BindingDisclosureDecisionId(Uuid::now_v7()),
+    );
+    let (a, b) = tokio::join!(commit(at(2, 4), left), commit(at(2, 5), right));
+    let mut outcomes = [a, b];
+    outcomes.sort_by_key(|o| *o == DisclosureCommit::Committed);
+    assert_eq!(
+        outcomes,
+        [DisclosureCommit::Stale, DisclosureCommit::Committed],
+        "exactly one concurrent decision commits"
+    );
+    assert_eq!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        3
+    );
+}
+
+pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn StorageBackend) {
+    use sid_core::models::binding_disclosure::BindingDisclosureReplacement;
+    let replacement = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: sid_core::models::BindingScope::try_from(format!(
+            "org-{}",
+            Uuid::now_v7().simple()
+        ))
+        .unwrap(),
+        reviewed_revision: reviewed,
+        source: vec![1, 2, 3],
+        sealed: vec![sealed; 40],
+        // Reviewed without a value, with the conditions it was asked under.
+        absent: vec![ClaimRequest {
+            subscription: sid_core::models::ClaimSubscription::Preferred,
+            ..ClaimRequest::optional("middle_name", ClaimType::Data)
+        }],
+    };
+    let first = replacement(0, 7);
+    let recipient = first.recipient.clone();
+    let at = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        ..replacement(reviewed, sealed)
+    };
+    let (operation, session) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    assert!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        backend
+            .approved_absent_claims(profile, &recipient)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let decide = |operation: &AuthorizationOperation,
+                  session: &Session,
+                  decision: AuthorizationDecision,
+                  replacement: Option<BindingDisclosureReplacement>| {
+        let (id, session) = (operation.id, session.id);
+        async move {
+            backend
+                .decide_authorization_operation(
+                    id,
+                    session,
+                    0,
+                    &decision,
+                    &reviewed(),
+                    None,
+                    replacement.as_ref(),
+                    Timestamp::now(),
+                    test_audit(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    assert!(matches!(
+        decide(&operation, &session, approve(), Some(first)).await,
+        DecisionOutcome::Recorded(_)
+    ));
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.revision, 1);
+    assert_eq!(kept.sealed, vec![7; 40]);
+    assert_eq!(kept.source, vec![1, 2, 3]);
+    assert_eq!(kept.decided_by, operation.id.into());
+    assert_eq!(kept.absent.len(), 1);
+    assert_eq!(kept.absent[0].claim_name, "middle_name");
+    assert_eq!(
+        kept.absent[0].subscription,
+        sid_core::models::ClaimSubscription::Preferred,
+        "the absent claim keeps its conditions"
+    );
+    // Read alone, without the sealed snapshot, the same conditions.
+    assert_eq!(
+        backend
+            .approved_absent_claims(profile, &recipient)
+            .await
+            .unwrap(),
+        kept.absent
+    );
+
+    // Another operation of the same Profile, reviewed over nothing: stale,
+    // nothing written, the operation still awaiting.
+    let (late, late_session) = awaiting_for(backend, profile).await;
+    assert_eq!(
+        decide(&late, &late_session, approve(), Some(at(0, 9))).await,
+        DecisionOutcome::Stale
+    );
+    assert_eq!(
+        backend
+            .authorization_operation(late.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AuthorizationStatus::AwaitingConsent
+    );
+    assert_eq!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .unwrap()
+            .sealed,
+        vec![7; 40]
+    );
+
+    // Reviewed over revision 1: revision 2. A denial writes nothing.
+    let (next, next_session) = awaiting_for(backend, profile).await;
+    assert!(matches!(
+        decide(&next, &next_session, approve(), Some(at(1, 8))).await,
+        DecisionOutcome::Recorded(_)
+    ));
+    let (denied, denied_session) = awaiting_for(backend, profile).await;
+    assert!(matches!(
+        decide(
+            &denied,
+            &denied_session,
+            AuthorizationDecision::Deny,
+            Some(at(2, 6))
+        )
+        .await,
+        DecisionOutcome::Recorded(_)
+    ));
+    let kept = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((kept.revision, kept.sealed.clone()), (2, vec![8; 40]));
+    assert_eq!(kept.decided_by, next.id.into());
+    assert_eq!(
+        backend.binding_disclosures_of(profile).await.unwrap(),
+        vec![kept.clone()]
+    );
+
+    // Moved to another Profile's installation: held as moved, a repeat
+    // writes nothing, another one for the same pair is a conflict.
+    let (moved_to, _) = awaiting(backend).await;
+    let moved = sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+        profile_id: moved_to.profile_id,
+        updated_at: Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap(),
+        ..kept.clone()
+    };
+    assert!(
+        backend
+            .import_binding_disclosure(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !backend
+            .import_binding_disclosure(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    let other = sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+        sealed: vec![1; 40],
+        ..moved.clone()
+    };
+    assert!(matches!(
+        backend
+            .import_binding_disclosure(&other, test_audit())
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        backend
+            .approved_binding_disclosure(moved.profile_id, &recipient)
+            .await
+            .unwrap(),
+        Some(moved)
+    );
 }
 
 /// A consent revoked and then approved again holds only what the new
@@ -403,6 +927,7 @@ pub async fn test_reapproval_after_revocation_grants_only_the_approval(
             &approve(),
             &reviewed(),
             held.as_ref(),
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -442,6 +967,7 @@ pub async fn test_denial_grants_nothing(backend: &dyn StorageBackend) {
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             None,
             Timestamp::now(),
             test_audit(),
@@ -495,6 +1021,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -524,6 +1051,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             &AuthorizationDecision::Deny,
             &[],
             None,
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -544,6 +1072,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -562,6 +1091,7 @@ pub async fn test_approval_for_a_disabled_client_grants_nothing(backend: &dyn St
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 None,
                 now,
                 test_audit(),
@@ -613,6 +1143,7 @@ pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn Sto
                 &approve(),
                 &reviewed(),
                 Some(&held),
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -643,6 +1174,7 @@ pub async fn test_delayed_approval_after_a_disconnect_is_stale(backend: &dyn Sto
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             Timestamp::now(),
             test_audit(),
@@ -688,6 +1220,7 @@ pub async fn test_delayed_approval_after_a_claim_revocation_is_stale(backend: &d
                 &approve(),
                 &reviewed(),
                 Some(&held),
+                None,
                 Timestamp::now(),
                 test_audit(),
             )
@@ -743,6 +1276,7 @@ pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
             &approve(),
             &reviewed(),
             None,
+            None,
             now,
             test_audit(),
         )
@@ -771,6 +1305,7 @@ pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             Timestamp::now(),
             test_audit(),
@@ -802,6 +1337,7 @@ pub async fn test_delayed_approval_after_a_grant_and_disconnect_is_refused(
             &approve(),
             &reviewed(),
             None,
+            None,
             Timestamp::now(),
             test_audit(),
         )
@@ -826,6 +1362,7 @@ pub async fn test_decision_needs_its_session_and_lifetime(backend: &dyn StorageB
                     &approve(),
                     &reviewed(),
                     None,
+                    None,
                     at,
                     test_audit()
                 )
@@ -842,6 +1379,7 @@ pub async fn test_decision_needs_its_session_and_lifetime(backend: &dyn StorageB
                 0,
                 &approve(),
                 &reviewed(),
+                None,
                 None,
                 Timestamp::now(),
                 test_audit()
@@ -873,6 +1411,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             &approval,
             &shown,
             None,
+            None,
             now,
             test_audit()
         ),
@@ -882,6 +1421,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             None,
             now,
             test_audit()
@@ -909,6 +1449,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             &approval,
             &shown,
             None,
+            None,
             now,
             test_audit()
         ),
@@ -918,6 +1459,7 @@ pub async fn test_concurrent_decisions_record_one(backend: &dyn StorageBackend) 
             0,
             &approval,
             &shown,
+            None,
             None,
             now,
             test_audit()
@@ -967,6 +1509,7 @@ pub async fn test_completion_issues_one_code(backend: &dyn StorageBackend) {
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             now,
             test_audit(),
@@ -1019,6 +1562,7 @@ pub async fn test_completion_issues_one_code(backend: &dyn StorageBackend) {
                 &approve(),
                 &reviewed(),
                 None,
+                None,
                 now,
                 test_audit()
             )
@@ -1039,6 +1583,7 @@ pub async fn test_denial_and_expiry_at_completion(backend: &dyn StorageBackend) 
             0,
             &AuthorizationDecision::Deny,
             &[],
+            None,
             None,
             now,
             test_audit(),
@@ -1061,6 +1606,7 @@ pub async fn test_denial_and_expiry_at_completion(backend: &dyn StorageBackend) 
             0,
             &approve(),
             &reviewed(),
+            None,
             None,
             now,
             test_audit(),

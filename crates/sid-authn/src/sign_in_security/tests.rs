@@ -303,6 +303,7 @@ async fn redecided(host: &Host, admitted: Admission) -> Result<Admission, Refuse
         admitted,
     )
     .await
+    .map(|(admission, _)| admission)
 }
 
 /// Regression: a sign-in decided again after a policy write that now asks

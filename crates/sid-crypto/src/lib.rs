@@ -24,3 +24,6 @@ pub mod jwt;
 pub use symmetric::aws_lc::AwsLcPrimitives;
 #[cfg(feature = "alloc")]
 pub mod rsa_key;
+
+#[cfg(feature = "profile-tree")]
+pub mod profile_tree;
