@@ -600,6 +600,11 @@ pub fn disclosed_for(
         .iter()
         .find(|(name, _)| *name == request.claim_name)?;
     Some(match request.claim_type {
+        // A value requested with its verification is answered only by one
+        // its source verified; any other is no value for that request.
+        ClaimType::Data if request.requires_verification && value.verified != Some(true) => {
+            return None;
+        }
         ClaimType::Data => value.clone(),
         ClaimType::Attestation => DisclosedValue {
             value: String::new(),
@@ -786,7 +791,9 @@ impl ConsentRecord {
         claims.iter().all(|request| {
             self.grants.iter().any(|g| {
                 g.is_active()
-                    && g.disclosed.is_some()
+                    && g.disclosed
+                        .as_ref()
+                        .is_some_and(|d| !request.requires_verification || d.verified == Some(true))
                     && g.claim_name == request.claim_name
                     && g.claim_type == request.claim_type
                     && request.admits(g.mode.sharing())

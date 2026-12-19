@@ -506,6 +506,49 @@ fn test_revoke_all() {
     assert!(!c.has_active_grants());
 }
 
+/// A value requested with its verification is answered only by a value its
+/// source verified: an unverified one is no value for that request, so a
+/// required one cannot be approved, and a grant of an unverified value does
+/// not cover it on a later authorization. Bug prevented: an ordinary client
+/// that requires a verified email receiving an unverified one.
+#[test]
+fn test_a_verified_request_is_answered_only_by_a_verified_value() {
+    let value = |verified| DisclosedValue {
+        value: "alice@sid.example.com".into(),
+        verified,
+    };
+    let verified = ClaimRequest::required("email", ClaimType::Data).verified();
+    for unverified in [None, Some(false)] {
+        assert_eq!(
+            disclosed_for(&verified, &[("email", value(unverified))]),
+            None
+        );
+    }
+    assert_eq!(
+        disclosed_for(&verified, &[("email", value(Some(true)))]),
+        Some(value(Some(true)))
+    );
+    // A bare request still takes the value as it is.
+    let bare = ClaimRequest::required("email", ClaimType::Data);
+    assert_eq!(
+        disclosed_for(&bare, &[("email", value(Some(false)))]),
+        Some(value(Some(false)))
+    );
+
+    let mut c = make_consent();
+    c.grant_claim("email", ClaimType::Data, ConsentMode::Static);
+    let grant = c
+        .grants
+        .iter_mut()
+        .find(|g| g.claim_name == "email")
+        .unwrap();
+    grant.disclosed = Some(value(Some(false)));
+    assert!(!c.covers_claims(&[&verified]));
+    assert!(c.covers_claims(&[&bare]));
+    c.grants[0].disclosed = Some(value(Some(true)));
+    assert!(c.covers_claims(&[&verified]));
+}
+
 #[test]
 fn test_gateway_returns_none_after_revoke() {
     let mut c = make_consent();
