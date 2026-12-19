@@ -163,11 +163,9 @@ pub struct PresentedSignIn<'a> {
     pub verifier_context: &'a str,
     /// What the holder decided for the recipient site's signed request; none
     /// for an entry by identity alone (no site request, or an empty one).
+    /// The evidence owner presents it from the disclosure the holder last
+    /// approved for this recipient, which it reads itself.
     pub disclosure: Option<&'a SiteDisclosure>,
-    /// The disclosure the holder last approved for this recipient, sealed by
-    /// the evidence owner at that approval: the latest committed one, read
-    /// for this sign-in; none before any.
-    pub approved: Option<&'a sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
 }
 
 /// The version of an own Profile's fields the owner of its evidence holds
@@ -446,10 +444,6 @@ impl OAuth {
             tracing::error!(error = %e, "a foreign recipient's subject is no Binding");
             AuthorizationError::Internal
         })?;
-        let approved = self
-            .approved_disclosure(profile_id, client)
-            .await
-            .map_err(|e| OAuthError::unavailable("approved disclosure", e))?;
         match presentations
             .present(PresentedSignIn {
                 profile: profile_id,
@@ -458,7 +452,6 @@ impl OAuth {
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,
-                approved: approved.as_ref(),
             })
             .await
         {

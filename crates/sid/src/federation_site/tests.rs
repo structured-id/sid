@@ -451,10 +451,21 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
                 .disclosure
                 .map(|d| (pairs(&d.presented), pairs(&d.approved))),
         );
+        // The latest committed disclosure, read by this owner itself.
+        let scope =
+            sid_core::models::BindingScope::try_from(sign_in.recipient.to_string()).unwrap();
+        let approved =
+            sid_plugin::authorization_operation::AuthorizationOperationStore::approved_binding_disclosure(
+                self.storage.as_ref(),
+                sign_in.profile,
+                &scope,
+            )
+            .await
+            .unwrap();
         self.approved
             .lock()
             .unwrap()
-            .push(sign_in.approved.map(|a| (a.revision, a.sealed.clone())));
+            .push(approved.map(|a| (a.revision, a.sealed)));
         self.requested.lock().unwrap().push(
             sign_in
                 .disclosure
