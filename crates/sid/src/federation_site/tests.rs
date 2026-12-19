@@ -1260,10 +1260,11 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         vec![("family_name".to_owned(), "Prudnikov".to_owned())]
     );
 
-    // A required verification: this source makes no proof of one, so the
-    // entry is refused before any review, decision or grant: the consent
-    // and the disclosure held before stay as they were, and the family name
-    // is still presented as its value without a new review.
+    // A required verification: this source's evidence owner signs the
+    // confirmation, so the holder is asked to decide it; until then nothing
+    // is granted, presented or allocated, the consent and the disclosure
+    // held before stay as they were, and the family name is still presented
+    // as its value without a new review.
     let before = i
         .storage
         .get_consent_by_client(profile.id, &client.client_id)
@@ -1284,10 +1285,9 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                 request_for("s-9", verified).await,
                 false,
             )
-            .await,
-        Err(crate::oauth::authorization::AuthorizationError::Request(
-            sid_authn::oauth2::AuthorizeError::AccessDenied
-        ))
+            .await
+            .unwrap(),
+        crate::oauth::authorization::Authorized::ConsentOwed(_)
     ));
     let unchanged = |after: sid_core::models::ConsentRecord| after.same_state(&before);
     assert!(unchanged(
@@ -1326,8 +1326,10 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         vec![("family_name".to_owned(), "Prudnikov".to_owned())],
         "the value held before, as a value"
     );
-    // An optional verification is not offered: it could not be proven, and
-    // offering it would replace the value grant held for the same field.
+    // An optional verification is offered too: the value grant held for the
+    // same field does not answer it, so the holder decides it, and nothing
+    // is presented before that decision.
+    let count = presented.asked.lock().unwrap().len();
     let optional = vec![ClaimRequest::optional(
         "family_name",
         ClaimType::Attestation,
@@ -1343,21 +1345,9 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             )
             .await
             .unwrap(),
-        crate::oauth::authorization::Authorized::Code(_)
+        crate::oauth::authorization::Authorized::ConsentOwed(_)
     ));
-    assert!(
-        presented
-            .asked
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .0
-            .is_empty(),
-        "no value presented for a verification"
-    );
+    assert_eq!(presented.asked.lock().unwrap().len(), count);
     assert!(unchanged(
         i.storage
             .get_consent_by_client(profile.id, &client.client_id)
