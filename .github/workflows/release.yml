@@ -44,11 +44,29 @@ jobs:
       - name: Latest stable toolchain
         run: rustup update stable --no-self-update
       - name: Release PR
+        id: release-pr
         uses: release-plz/action@v0.5
         with:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+      # The release PR is named by the edition's version, the server's: the
+      # one its v<version> tag and release carry. release-plz names it only
+      # when every released package shares a version, and the crates.io
+      # crates keep their own, so the title is set from the server's entry
+      # of the PR it opened or updated. Without the server in it, the
+      # template's title stands.
+      - name: Name the release PR by the edition's version
+        if: steps.release-pr.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ steps.release-pr.outputs.pr }}
+        run: |
+          number=$(jq -r '.number' <<<"$PR")
+          version=$(jq -r '.releases[] | select(.package_name == "sid-server") | .version' <<<"$PR")
+          if [ -n "$version" ]; then
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --title "chore(release): v$version"
+          fi
       - name: Release
         uses: release-plz/action@v0.5
         with:

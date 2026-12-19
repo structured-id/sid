@@ -19,11 +19,35 @@ git_tag_enable = false
 git_release_enable = false
 # Named by the version when every released package shares one; release-plz
 # leaves `version` unset when a crate with its own version (sid-crypto, the
-# protocol crates) releases in the same PR, and an unguarded use fails.
+# protocol crates) releases in the same PR, and an unguarded use fails. The
+# release workflow then names the PR by the server's version.
 pr_name = "chore(release): {% if version %}v{{ version }}{% else %}release{% endif %}"
 pr_branch_prefix = "release-plz-"
 # Publish only when the release PR is merged, not on every push.
 release_always = false
+
+# release-plz's default entries, plus what breaks under a breaking one: the
+# text of its BREAKING CHANGE footer, wrapped lines joined. Each entry links
+# the pull request its squash commit names. The GitHub release takes its
+# notes from the changelog, so whoever upgrades reads it there. Without a
+# footer the description is the title again and is not repeated.
+[changelog]
+body = '''
+
+## [{{ version }}]{%- if release_link -%}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+
+{% for commit in commits %}
+{%- if commit.scope -%}
+- *({{commit.scope}})* {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{link.text}}]({{link.href}}) {% endfor -%}){% endif %}
+{% else -%}
+- {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{link.text}}]({{link.href}}) {% endfor -%}){% endif %}
+{% endif -%}
+{% if commit.breaking and commit.breaking_description and commit.breaking_description != commit.message %}  - {{ commit.breaking_description | trim | split(pat="\n") | join(sep=" ") }}
+{% endif -%}
+{% endfor -%}
+{% endfor %}'''
 
 [[package]]
 name = "sid-server"
