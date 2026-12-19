@@ -126,6 +126,19 @@ pub struct ApprovedBindingDisclosure {
     pub updated_at: Timestamp,
 }
 
+/// Source evidence signed for an approved revision since it was committed:
+/// the same snapshot sealed again with it, kept only over exactly the
+/// revision, decision and sealed bytes it was signed from.
+#[derive(Debug, Clone, Copy)]
+pub struct DisclosureEvidence<'a> {
+    pub revision: u64,
+    pub decided_by: BindingDisclosureDecisionId,
+    /// The sealed snapshot as read when the evidence was signed.
+    pub expected: &'a [u8],
+    /// The same snapshot with the evidence.
+    pub sealed: &'a [u8],
+}
+
 /// Whether a revision's `absent` claims hold `request`'s claim as reviewed
 /// without a value under the same type, level, subscription and
 /// verification requirement: an unchanged request that owes no new review

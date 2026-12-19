@@ -127,6 +127,43 @@ impl SqliteBackend {
         Ok(outcome)
     }
 
+    pub(crate) async fn keep_binding_disclosure_evidence_impl(
+        &self,
+        profile: ProfileId,
+        recipient: &BindingScope,
+        evidence: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        ctx: sid_core::models::MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let kept = sqlx::query(
+            "UPDATE binding_disclosures SET sealed = ?
+             WHERE profile_id = ? AND recipient = ? AND revision = ? AND decided_by = ?
+               AND sealed = ?",
+        )
+        .bind(evidence.sealed)
+        .bind(profile.into_uuid().as_bytes().as_slice())
+        .bind(recipient.as_str())
+        .bind(
+            i64::try_from(evidence.revision)
+                .map_err(|_| SidError::Validation("a disclosure revision".into()))?,
+        )
+        .bind(evidence.decided_by.0.as_bytes().as_slice())
+        .bind(evidence.expected)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage("keep disclosure evidence"))?
+        .rows_affected()
+            == 1;
+        if !kept {
+            tx.rollback()
+                .await
+                .map_err(storage("roll back keeping disclosure evidence"))?;
+            return Ok(false);
+        }
+        Self::commit_mutation(tx, &format!("profile:{profile}:binding_disclosure"), ctx).await?;
+        Ok(true)
+    }
+
     pub(crate) async fn binding_disclosures_of_impl(
         &self,
         profile: ProfileId,

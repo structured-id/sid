@@ -440,6 +440,17 @@ impl AuthorizationOperationStore for SqliteBackend {
             .await
     }
 
+    async fn keep_binding_disclosure_evidence(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+        evidence: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.keep_binding_disclosure_evidence_impl(profile, recipient, evidence, ctx)
+            .await
+    }
+
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,

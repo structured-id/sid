@@ -711,6 +711,131 @@ pub async fn test_a_verified_decision_commits_its_binding_disclosure_once(
     );
 }
 
+/// Source evidence signed for an approved revision is kept in that same
+/// revision: its number, decision and time stay as they were. It is kept
+/// only over exactly the sealed snapshot it was signed from: a second keeper
+/// that read the same snapshot writes nothing, and once the revision was
+/// replaced a late keeper changes nothing. Of two keepers at once one
+/// writes. Bug prevented: evidence that bumps the revision as a new
+/// approval, overwrites another keeper's, or lands on a replacing snapshot.
+pub async fn test_disclosure_evidence_is_kept_in_its_own_revision(backend: &dyn StorageBackend) {
+    use sid_core::models::binding_disclosure::{
+        BindingDisclosureDecisionId, BindingDisclosureReplacement, DisclosureCommit,
+        DisclosureEvidence,
+    };
+    let (operation, _) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    let recipient =
+        sid_core::models::BindingScope::try_from(format!("org-{}", Uuid::now_v7().simple()))
+            .unwrap();
+    let at = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        reviewed_revision: reviewed,
+        source: vec![4, 5, 6],
+        sealed: vec![sealed; 40],
+        absent: Vec::new(),
+    };
+    let first = BindingDisclosureDecisionId(Uuid::now_v7());
+    assert_eq!(
+        backend
+            .commit_binding_disclosure(
+                profile,
+                &at(0, 1),
+                first,
+                &[],
+                Timestamp::now(),
+                test_audit()
+            )
+            .await
+            .unwrap(),
+        DisclosureCommit::Committed
+    );
+    let approved = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    let recipient = &recipient;
+    let keep = |revision: u64,
+                by: BindingDisclosureDecisionId,
+                expected: Vec<u8>,
+                sealed: Vec<u8>| async move {
+        backend
+            .keep_binding_disclosure_evidence(
+                profile,
+                recipient,
+                &DisclosureEvidence {
+                    revision,
+                    decided_by: by,
+                    expected: &expected,
+                    sealed: &sealed,
+                },
+                test_audit(),
+            )
+            .await
+            .unwrap()
+    };
+    let read = || async {
+        backend
+            .approved_binding_disclosure(profile, recipient)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    assert!(keep(1, first, vec![1; 40], vec![7; 44]).await);
+    let kept = read().await;
+    assert_eq!(kept.sealed, vec![7; 44]);
+    assert_eq!(
+        (kept.revision, kept.decided_by, kept.updated_at),
+        (1, first, approved.updated_at),
+        "the evidence is no new approval"
+    );
+
+    // Signed from the snapshot as it was before: another keeper wrote first.
+    assert!(!keep(1, first, vec![1; 40], vec![8; 44]).await);
+    // Another decision or revision is not this approval.
+    assert!(
+        !keep(
+            1,
+            BindingDisclosureDecisionId(Uuid::now_v7()),
+            vec![7; 44],
+            vec![9; 44]
+        )
+        .await
+    );
+    assert!(!keep(2, first, vec![7; 44], vec![9; 44]).await);
+    assert_eq!(read().await.sealed, vec![7; 44]);
+
+    // Two keepers at once over the same snapshot: one writes.
+    let (a, b) = tokio::join!(
+        keep(1, first, vec![7; 44], vec![10; 48]),
+        keep(1, first, vec![7; 44], vec![11; 48])
+    );
+    assert!(a ^ b, "exactly one keeper writes: {a} {b}");
+
+    // Replaced: a late keeper of the earlier revision changes nothing.
+    let current = read().await.sealed;
+    let other = BindingDisclosureDecisionId(Uuid::now_v7());
+    assert_eq!(
+        backend
+            .commit_binding_disclosure(
+                profile,
+                &at(1, 12),
+                other,
+                &[],
+                Timestamp::now(),
+                test_audit()
+            )
+            .await
+            .unwrap(),
+        DisclosureCommit::Committed
+    );
+    assert!(!keep(1, first, current, vec![13; 48]).await);
+    let replaced = read().await;
+    assert_eq!((replaced.revision, replaced.sealed), (2, vec![12; 40]));
+}
+
 pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn StorageBackend) {
     use sid_core::models::binding_disclosure::BindingDisclosureReplacement;
     let replacement = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {

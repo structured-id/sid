@@ -432,6 +432,15 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
     ) -> Result<sid_core::models::binding_disclosure::DisclosureCommit> {
         unimplemented!()
     }
+    async fn keep_binding_disclosure_evidence(
+        &self,
+        _: ProfileId,
+        _: &sid_core::models::BindingScope,
+        _: &sid_core::models::binding_disclosure::DisclosureEvidence<'_>,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
     async fn binding_disclosures_of(
         &self,
         _: ProfileId,
