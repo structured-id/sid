@@ -73,10 +73,6 @@ pub enum PresentationError {
     /// The signed statement is not a version 1 authentication statement.
     #[error("the presentation statement is {0}")]
     Statement(&'static str),
-    /// The statement discloses content this verifier cannot check, so none
-    /// of it may become an accepted claim.
-    #[error("the presentation discloses content this verifier does not check")]
-    UnsupportedDisclosure,
     /// A disclosed field is not proven part of the certified Profile.
     #[error(transparent)]
     Disclosure(#[from] crate::disclosure::DisclosureError),
@@ -99,6 +95,204 @@ pub enum PresentationError {
     /// request did not ask for.
     #[error("the presentation answers beyond the pending request")]
     BeyondRequest,
+    /// A field's source evidence is malformed, signed by a key that may not
+    /// attest it, for another field or source, or not within its time.
+    #[error("the evidence for {0} is not accepted: {1}")]
+    Attestation(String, String),
+}
+
+/// One field's source evidence as presented: the source's signed statement,
+/// the signer's chain apart from the passport's and, for a confirmation
+/// alone, the statement's commitment's place at the certified root.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PresentedAttestation {
+    /// The field it attests: the map key and the statement's name.
+    pub name: String,
+    pub envelope: Envelope,
+    pub attestation: crate::field_attestation::FieldAttestation,
+    /// The signer certificate (DER): the entry's `x5c[0]`.
+    pub signer: Vec<u8>,
+    /// The certificates above the signer (DER), its issuer first.
+    pub chain: Vec<Vec<u8>>,
+    /// For a confirmation alone, the commitment's leaf index and siblings
+    /// at the certified root; none for a verified value, which takes the
+    /// disclosed field's one path.
+    pub inclusion: Option<(u64, Vec<[u8; 32]>)>,
+}
+
+impl std::fmt::Debug for PresentedAttestation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresentedAttestation")
+            .field("name", &self.name)
+            .field("attestation", &self.attestation)
+            .field("alone", &self.inclusion.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A field's source evidence verified for one presentation: what the
+/// recipient may use of it. No value travels in it; a verified value's
+/// value is its disclosed field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAttestation {
+    pub name: String,
+    pub source: crate::field_attestation::FieldSource,
+    pub method: String,
+    pub assurance_level: String,
+    pub verified_at: i64,
+    pub valid_until: Option<i64>,
+    /// Whether it confirms the field without its value.
+    pub alone: bool,
+}
+
+/// Verify each of `statement`'s attestations at `at`, with `signers` the
+/// signer accepted for each, in the same order: the source is the passport's
+/// own (the platform for a Personal one, its source organization for a
+/// Corporate one), the field is one its schema defines, the method,
+/// assurance and time hold, the signer's ES256 signature verifies, and the
+/// signed commitment is the certified field's: at the passport's root on the
+/// entry's own path for a confirmation alone, or the disclosed field's
+/// commitment, on that field's one path, for a verified value.
+pub fn verify_attestations(
+    statement: &Statement,
+    passport: &Passport,
+    signers: &[&[u8]],
+    at: SystemTime,
+) -> Result<Vec<VerifiedAttestation>, PresentationError> {
+    use crate::field_attestation::FieldSource;
+    if signers.len() != statement.attestations.len() {
+        return Err(PresentationError::Statement("evidence without its signer"));
+    }
+    let own_source = match passport.source_org {
+        None => FieldSource::Platform,
+        Some(organization) => FieldSource::Organization(organization),
+    };
+    statement
+        .attestations
+        .iter()
+        .zip(signers)
+        .map(|(presented, signer)| {
+            let refused =
+                |why: &str| PresentationError::Attestation(presented.name.clone(), why.into());
+            let attestation = &presented.attestation;
+            if attestation.source != own_source {
+                return Err(refused("from another source than the passport's"));
+            }
+            if !sid_crypto::profile_tree::is_field(&attestation.schema_version, &attestation.name) {
+                return Err(refused("for a field its schema does not define"));
+            }
+            attestation
+                .holds_at(at)
+                .map_err(|e| refused(&e.to_string()))?;
+            let proof = presented
+                .envelope
+                .required("ES256")
+                .map_err(|e| refused(&e.to_string()))?;
+            verify_es256(
+                signer,
+                &presented.envelope.signing_input(proof),
+                &proof.signature,
+            )
+            .map_err(|_| refused("its signature does not verify"))?;
+            match &presented.inclusion {
+                Some((index, siblings)) => {
+                    if !sid_crypto::profile_tree::included(
+                        &passport.merkle_root,
+                        &attestation.commitment,
+                        *index,
+                        siblings,
+                    ) {
+                        return Err(refused("its commitment is not at the certified root"));
+                    }
+                }
+                None => {
+                    let disclosed = &statement.disclosed_fields[&presented.name];
+                    let same = disclosed["schema_version"].as_str()
+                        == Some(attestation.schema_version.as_str())
+                        && crate::disclosure::hash(&disclosed["hash"])
+                            == Some(attestation.commitment);
+                    if !same {
+                        return Err(refused("for another value than the one disclosed"));
+                    }
+                }
+            }
+            Ok(VerifiedAttestation {
+                name: presented.name.clone(),
+                source: attestation.source,
+                method: attestation.method.clone(),
+                assurance_level: attestation.assurance_level.clone(),
+                verified_at: attestation.verified_at,
+                valid_until: attestation.valid_until,
+                alone: presented.inclusion.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// The entry `name` of `credential.attestations`: exactly a statement and
+/// its signer chain, with the commitment's path for a confirmation alone
+/// (`alone`) and without it beside a disclosed value. Nothing is verified.
+fn read_attestation(
+    name: &str,
+    entry: &Value,
+    alone: bool,
+) -> Result<PresentedAttestation, PresentationError> {
+    let refused = |why: &str| PresentationError::Attestation(name.to_owned(), why.to_owned());
+    let members: &[&str] = if alone {
+        &["statement", "x5c", "leaf_index", "merkle_proof"]
+    } else {
+        &["statement", "x5c"]
+    };
+    let entry = exactly(entry, members).ok_or_else(|| refused("not exactly its members"))?;
+    let jws = serde_json::to_vec(&entry["statement"]).map_err(|_| refused("not JSON"))?;
+    let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
+        .map_err(|e| refused(&e.to_string()))?;
+    let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
+        .map_err(|e| refused(&e.to_string()))?;
+    if attestation.name != name {
+        return Err(refused("signed for another field"));
+    }
+    // Certificates in `x5c` are base64, not base64url (RFC 7515 §4.1.6).
+    let mut certificates = entry["x5c"]
+        .as_array()
+        .ok_or_else(|| refused("without a signer chain"))?
+        .iter()
+        .map(|certificate| {
+            certificate
+                .as_str()
+                .and_then(|text| STANDARD.decode(text).ok())
+                .ok_or_else(|| refused("a certificate that is not base64"))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    let signer = certificates
+        .next()
+        .ok_or_else(|| refused("without a signer"))?;
+    let inclusion = if alone {
+        let index = entry["leaf_index"]
+            .as_u64()
+            .filter(|index| i64::try_from(*index).is_ok_and(|i| i <= MAX_EXACT_INTEGER))
+            .ok_or_else(|| refused("without a leaf index"))?;
+        let siblings = entry["merkle_proof"]
+            .as_array()
+            .filter(|siblings| siblings.len() <= sid_crypto::profile_tree::MAX_DEPTH)
+            .ok_or_else(|| refused("without its path"))?
+            .iter()
+            .map(crate::disclosure::hash)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refused("a path that is not 32-byte hashes"))?;
+        Some((index, siblings))
+    } else {
+        None
+    };
+    Ok(PresentedAttestation {
+        name: name.to_owned(),
+        envelope,
+        attestation,
+        signer,
+        chain: certificates.collect(),
+        inclusion,
+    })
 }
 
 /// A JSON value read with duplicate property names refused: with a
@@ -336,6 +530,10 @@ pub struct Statement {
     /// signed: each once, none also disclosed, none without a decision.
     /// Their place in the pending request is checked against it.
     pub declined: Vec<String>,
+    /// The source evidence for fields, as signed and not yet verified: each
+    /// is checked with its signer and against the certified root when the
+    /// statement is admitted.
+    pub attestations: Vec<PresentedAttestation>,
 }
 
 /// The holder's disclosure decision a presentation's fields come from, as
@@ -494,11 +692,22 @@ impl Statement {
                 return Err(malformed("declining a claim it discloses"));
             }
         }
+        // Evidence for a field disclosed here is the value's verification,
+        // proven on that field's one path; any other is a confirmation
+        // alone, with its own path and no value.
         let attestations = credential["attestations"]
             .as_object()
-            .ok_or(malformed("without its disclosure maps"))?;
-        if !attestations.is_empty() {
-            return Err(PresentationError::UnsupportedDisclosure);
+            .ok_or(malformed("without its disclosure maps"))?
+            .iter()
+            .map(|(name, entry)| {
+                if declined.contains(name) {
+                    return Err(malformed("declining a claim it attests"));
+                }
+                read_attestation(name, entry, !disclosed_fields.contains_key(name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if disclosure.is_none() && !attestations.is_empty() {
+            return Err(malformed("attesting fields without a disclosure decision"));
         }
         let merkle_root = text(credential, "merkle_root")?
             .strip_prefix("0x")
@@ -538,6 +747,7 @@ impl Statement {
             disclosed_fields,
             disclosure,
             declined,
+            attestations,
         })
     }
 
@@ -554,7 +764,8 @@ impl Statement {
         &self,
         passport: &Passport,
         expected: &Expected<'_>,
-    ) -> Result<Vec<DisclosedField>, PresentationError> {
+        (signers, at): (&[&[u8]], SystemTime),
+    ) -> Result<Admitted, PresentationError> {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
         }
@@ -577,14 +788,26 @@ impl Statement {
             return Err(PresentationError::Context("verifier"));
         }
         let disclosed = verify_disclosed(&self.disclosed_fields, &passport.merkle_root)?;
+        let attested = verify_attestations(self, passport, signers, at)?;
         answers_request(
             expected.claims,
-            &disclosed,
+            (&disclosed, &attested),
             self.disclosure.as_ref(),
             &self.declined,
         )?;
-        Ok(disclosed)
+        Ok(Admitted {
+            disclosed,
+            attested,
+        })
     }
+}
+
+/// What an admitted statement establishes for its request: the disclosed
+/// fields proven at the certified root and the fields' verified evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    pub disclosed: Vec<DisclosedField>,
+    pub attested: Vec<VerifiedAttestation>,
 }
 
 /// The request a recipient is holding, which a presentation must answer.
@@ -618,39 +841,57 @@ pub struct Expected<'a> {
 /// decision.
 pub fn answers_request(
     claims: &[sid_core::models::consent::ClaimRequest],
-    disclosed: &[DisclosedField],
+    (disclosed, attested): (&[DisclosedField], &[VerifiedAttestation]),
     disclosure: Option<&DisclosureDecision>,
     declined: &[String],
 ) -> Result<(), PresentationError> {
-    use sid_core::models::consent::{ClaimLevel, ClaimType};
+    use sid_core::models::consent::{ClaimLevel, ClaimRequest, ClaimType};
     if claims.is_empty() {
-        return if disclosure.is_none() && disclosed.is_empty() && declined.is_empty() {
+        return if disclosure.is_none()
+            && disclosed.is_empty()
+            && attested.is_empty()
+            && declined.is_empty()
+        {
             Ok(())
         } else {
             Err(PresentationError::BeyondRequest)
         };
     }
-    // A disclosed field is a self-declared value: it answers a value claim
-    // only where the entry accepts that value without its source's
-    // verification. A verification is no such answer either.
-    let bare_value = |claim: &sid_core::models::consent::ClaimRequest| {
-        claim.claim_type == ClaimType::Data && !claim.requires_verification
+    let has_value = |name: &str| disclosed.iter().any(|field| field.name == name);
+    let evidence = |name: &str| attested.iter().find(|a| a.name == name);
+    // How each claim is answered (pairwise-binding, the three forms): a
+    // value alone by its disclosed field; a confirmation by its source's
+    // evidence alone, with no value; a value with its verification by the
+    // disclosed field and the source's evidence for that same value. A
+    // disclosed field is a self-declared value: it answers no claim that
+    // asks for its verification on its own.
+    let answered = |claim: &ClaimRequest| match claim.claim_type {
+        ClaimType::Attestation => evidence(&claim.claim_name).is_some_and(|a| a.alone),
+        ClaimType::Data if claim.requires_verification => {
+            has_value(&claim.claim_name) && evidence(&claim.claim_name).is_some_and(|a| !a.alone)
+        }
+        ClaimType::Data => has_value(&claim.claim_name),
     };
     if let Some(required) = claims
         .iter()
         .filter(|claim| claim.level == ClaimLevel::Required)
-        .find(|claim| {
-            !bare_value(claim) || !disclosed.iter().any(|field| field.name == claim.claim_name)
-        })
+        .find(|claim| !answered(claim))
     {
         return Err(PresentationError::RequiredNotDisclosed(
             required.claim_name.clone(),
         ));
     }
+    let asked = |name: &str| claims.iter().find(|claim| claim.claim_name == name);
     let values_asked = disclosed.iter().all(|field| {
-        claims
-            .iter()
-            .any(|claim| bare_value(claim) && claim.claim_name == field.name)
+        asked(&field.name).is_some_and(|claim| {
+            claim.claim_type == ClaimType::Data
+                && (!claim.requires_verification || evidence(&field.name).is_some())
+        })
+    }) && attested.iter().all(|evidence| {
+        asked(&evidence.name).is_some_and(|claim| match claim.claim_type {
+            ClaimType::Attestation => evidence.alone,
+            ClaimType::Data => claim.requires_verification && !evidence.alone,
+        })
     });
     let refusals_asked = declined.windows(2).all(|pair| pair[0] < pair[1])
         && declined.iter().all(|name| {
@@ -674,6 +915,8 @@ pub struct VerifiedPresentation {
     pub created: i64,
     /// The fields the holder disclosed, each proven in the certified Profile.
     pub disclosed: Vec<DisclosedField>,
+    /// The fields' source evidence, each verified.
+    pub attested: Vec<VerifiedAttestation>,
     /// The disclosure decision those fields come from, as signed; none for
     /// an entry by identity alone.
     pub disclosure: Option<DisclosureDecision>,
@@ -751,9 +994,10 @@ impl Presented {
         verdict: &impl Verdict,
         passport: &Passport,
         expected: &Expected<'_>,
-    ) -> Result<Vec<DisclosedField>, PresentationError> {
+        (signers, at): (&[&[u8]], SystemTime),
+    ) -> Result<Admitted, PresentationError> {
         verdict.holder(&self.envelope, &self.statement.certificate)?;
-        self.statement.admit(passport, expected)
+        self.statement.admit(passport, expected, (signers, at))
     }
 }
 
@@ -784,11 +1028,32 @@ pub fn verify_presentation(
         expected.recipient,
         at,
     )?;
-    let disclosed = presented.complete(verdict, &accepted.passport, expected)?;
+    // Each attestation's signer on its own path, apart from the passport's,
+    // for the source the statement names (checked against the passport's
+    // when the statement is admitted).
+    for attestation in &presented.statement.attestations {
+        crate::passport_path::accept_field_signer(
+            &verdict.path(),
+            purposes,
+            (&attestation.signer, &attestation.chain),
+            anchors,
+            attestation.attestation.source,
+            at,
+        )
+        .map_err(|e| PresentationError::Attestation(attestation.name.clone(), e.to_string()))?;
+    }
+    let signers: Vec<&[u8]> = presented
+        .statement
+        .attestations
+        .iter()
+        .map(|a| a.signer.as_slice())
+        .collect();
+    let admitted = presented.complete(verdict, &accepted.passport, expected, (&signers, at))?;
     Ok(VerifiedPresentation {
         accepted,
         created: presented.statement.created,
-        disclosed,
+        disclosed: admitted.disclosed,
+        attested: admitted.attested,
         disclosure: presented.statement.disclosure,
         declined: presented.statement.declined,
     })

@@ -468,9 +468,10 @@ fn only_a_version_1_authentication_statement_is_read() {
             "f1_email".into()
         ))
     );
+    // A signed Boolean is no source evidence: refused as malformed evidence.
     assert_eq!(
         refused(&|v| v["credential"]["attestations"] = json!({ "f3": { "verified": true } })),
-        PresentationError::UnsupportedDisclosure
+        PresentationError::Attestation("f3".into(), "not exactly its members".into())
     );
 
     // The same name twice in the signed statement.

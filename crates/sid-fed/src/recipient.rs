@@ -112,6 +112,8 @@ pub struct Accepted {
 pub struct AcceptedPresentation {
     pub accepted: Accepted,
     pub disclosed: Vec<DisclosedField>,
+    /// The fields' source evidence, each verified with its signer.
+    pub attested: Vec<crate::presentation::VerifiedAttestation>,
     /// The disclosure decision the fields come from; none for an entry by
     /// identity alone.
     pub disclosure: Option<crate::presentation::DisclosureDecision>,
@@ -478,6 +480,9 @@ pub struct Recipient<V = ClassicalVerdict> {
     /// When reading an organization's publication last failed (seconds
     /// since the epoch), so a failing one is not asked on every sign-in.
     publication_failed_at: std::sync::Mutex<std::collections::HashMap<Uuid, i64>>,
+    /// A field attestation purpose a test assigns, while its allocation
+    /// assigns none; never set outside tests.
+    isolated_field_purpose: Option<der::asn1::ObjectIdentifier>,
 }
 
 impl<V: Verdict> Recipient<V> {
@@ -491,7 +496,17 @@ impl<V: Verdict> Recipient<V> {
             failed_at: AtomicI64::new(i64::MIN),
             publications: None,
             publication_failed_at: std::sync::Mutex::default(),
+            isolated_field_purpose: None,
         }
+    }
+
+    /// The recipient accepting field attestation signers under `purpose`, an
+    /// identifier a test assigns in isolation while the allocation assigns
+    /// none. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_isolated_field_purpose(mut self, purpose: der::asn1::ObjectIdentifier) -> Self {
+        self.isolated_field_purpose = Some(purpose);
+        self
     }
 
     /// The recipient reading an issuing organization's own publication
@@ -949,6 +964,125 @@ impl<V: Verdict> Recipient<V> {
         })
     }
 
+    /// The standing of the certificate `serial` issued at the foot of `path`
+    /// by its issuer's status. Issued by an authority below the platform:
+    /// that authority's own published status, as this installation holds
+    /// it; missing or past its time, the source organization's own
+    /// publication is read once, where the installation knows it, and the
+    /// list it gives decides. That happens whatever the policy: an offline
+    /// allowance decides what happens when no current list can be had, it
+    /// never stops a reachable one, which may revoke the certificate, from
+    /// being read. Issued by the platform generation itself: that
+    /// generation's.
+    async fn issued_standing(
+        &self,
+        view: &AnchorView,
+        (allocation, source_org): (ContextAllocation, Option<Uuid>),
+        path: &ValidatedPath,
+        serial: &[u8],
+        (policy, at): (&StatusPolicy, SystemTime),
+    ) -> Result<Result<(StatusEvidence, Option<i64>), StatusRefusal>, RecipientError> {
+        let now = seconds(at)?;
+        Ok(match path.issuers.first() {
+            Some(issuer) => {
+                let mut status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
+                let mut decided = standing(&status, serial, policy.issuer, now);
+                let not_current = matches!(
+                    standing(
+                        &status,
+                        serial,
+                        sid_core::models::StatusRequirement::Fresh,
+                        now
+                    ),
+                    Err(StatusRefusal::Unavailable)
+                );
+                if not_current
+                    && let Some(organization) = source_org
+                    && self
+                        .refresh_issuer_status(
+                            allocation,
+                            organization,
+                            issuer,
+                            &path.issuers[1..],
+                            at,
+                        )
+                        .await
+                {
+                    status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
+                    decided = standing(&status, serial, policy.issuer, now);
+                }
+                decided
+            }
+            None => {
+                let unknown = AnchorStatus::default();
+                let status = anchor_status(&view.held, path).unwrap_or(&unknown);
+                standing(status, serial, policy.issuer, now)
+            }
+        })
+    }
+
+    /// Accepts the field attestation signer `certificate` (DER) of `source`,
+    /// with the `chain` presented above it, at `at`: on a complete path to a
+    /// platform intermediate the held set admits, issued as that source's
+    /// signer, with the authorities above standing and the signer itself
+    /// not withdrawn, as `policy` requires of what the platform or the
+    /// organization issued.
+    pub async fn accept_field_signer(
+        &self,
+        (certificate, chain): (&[u8], &[Vec<u8>]),
+        source: crate::field_attestation::FieldSource,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<(), RecipientError> {
+        let now = seconds(at)?;
+        let view = self.view(now).await?;
+        if view.held.anchors.is_empty() {
+            return Err(RecipientError::Path(PathError::NoAnchor));
+        }
+        let allocation = allocation_of(&view.held.anchors, IssuerRole::PlatformIntermediate)?
+            .ok_or(RecipientError::Invalid {
+                field: "platform CA set",
+                reason: "its generations name no single allocation".into(),
+            })?;
+        let accepted = crate::passport_path::accept_field_signer(
+            &self.verdict.path(),
+            &self.purposes(allocation)?,
+            (certificate, chain),
+            &view.held.anchors,
+            source,
+            at,
+        )
+        .map_err(RecipientError::Path)?;
+        authorities_standing(&view.held, &accepted.path, None, policy.authorities, now)?;
+        let organization = match source {
+            crate::field_attestation::FieldSource::Platform => None,
+            crate::field_attestation::FieldSource::Organization(organization) => Some(organization),
+        };
+        self.issued_standing(
+            &view,
+            (allocation, organization),
+            &accepted.path,
+            &serial_of(certificate)?,
+            (policy, at),
+        )
+        .await?
+        .map_err(RecipientError::Status)?;
+        Ok(())
+    }
+
+    /// The SID purposes read under `allocation`, with the isolated field
+    /// attestation purpose a test assigned.
+    fn purposes(&self, allocation: ContextAllocation) -> Result<PurposeProfile, RecipientError> {
+        let profile = PurposeProfile::of(allocation).map_err(no_profile)?;
+        Ok(match self.isolated_field_purpose {
+            Some(purpose) => PurposeProfile {
+                field_attestation: Some(purpose),
+                ..profile
+            },
+            None => profile,
+        })
+    }
+
     /// Accepts a passport issued elsewhere on a complete path to a platform
     /// intermediate the held set admits. What must be known of withdrawals
     /// is `policy`'s: of the passport by its issuer's status (the platform
@@ -999,50 +1133,15 @@ impl<V: Verdict> Recipient<V> {
         let (authorities, authorities_until) =
             authorities_standing(&view.held, &path.path, None, policy.authorities, now)?;
         let serial = serial_of(certificate)?;
-        let leaf = match path.path.issuers.first() {
-            // Issued by an authority below the platform: its own published
-            // status, as this installation holds it. Missing or past its
-            // time, the organization's own publication is read once, where
-            // the installation knows it, and the list it gives decides. That
-            // happens whatever the policy: an offline allowance decides what
-            // happens when no current list can be had, it never stops a
-            // reachable one, which may revoke this passport, from being read.
-            Some(issuer) => {
-                let mut status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
-                let mut decided = standing(&status, &serial, policy.issuer, now);
-                let not_current = matches!(
-                    standing(
-                        &status,
-                        &serial,
-                        sid_core::models::StatusRequirement::Fresh,
-                        now
-                    ),
-                    Err(StatusRefusal::Unavailable)
-                );
-                if not_current
-                    && let Some(organization) = path.passport.source_org
-                    && self
-                        .refresh_issuer_status(
-                            allocation,
-                            organization,
-                            issuer,
-                            &path.path.issuers[1..],
-                            at,
-                        )
-                        .await
-                {
-                    status = self.store.held_issuer_status(&issuer_name(issuer)).await?;
-                    decided = standing(&status, &serial, policy.issuer, now);
-                }
-                decided
-            }
-            // Issued by the platform generation itself: that generation's.
-            None => {
-                let unknown = AnchorStatus::default();
-                let status = anchor_status(&view.held, &path.path).unwrap_or(&unknown);
-                standing(status, &serial, policy.issuer, now)
-            }
-        };
+        let leaf = self
+            .issued_standing(
+                &view,
+                (allocation, path.passport.source_org),
+                &path.path,
+                &serial,
+                (policy, at),
+            )
+            .await?;
         let (issuer, issuer_until) = leaf.map_err(|refusal| match refusal {
             StatusRefusal::Revoked => RecipientError::PassportRevoked,
             StatusRefusal::Unavailable => RecipientError::PassportStatusUnavailable,
@@ -1085,12 +1184,37 @@ impl<V: Verdict> Recipient<V> {
                 at,
             )
             .await?;
-        let disclosed = presented
-            .complete(&self.verdict, &accepted.passport, expected)
+        // Each attestation's signer on its own path and status, for the
+        // source the statement names; the statement's admission checks that
+        // source is the passport's.
+        for attestation in &presented.statement.attestations {
+            self.accept_field_signer(
+                (&attestation.signer, &attestation.chain),
+                attestation.attestation.source,
+                policy,
+                at,
+            )
+            .await
+            .map_err(|e| {
+                RecipientError::Presentation(PresentationError::Attestation(
+                    attestation.name.clone(),
+                    e.to_string(),
+                ))
+            })?;
+        }
+        let signers: Vec<&[u8]> = presented
+            .statement
+            .attestations
+            .iter()
+            .map(|a| a.signer.as_slice())
+            .collect();
+        let admitted = presented
+            .complete(&self.verdict, &accepted.passport, expected, (&signers, at))
             .map_err(RecipientError::Presentation)?;
         Ok(AcceptedPresentation {
             accepted,
-            disclosed,
+            disclosed: admitted.disclosed,
+            attested: admitted.attested,
             disclosure: presented.statement.disclosure,
             declined: presented.statement.declined,
         })
@@ -1340,3 +1464,6 @@ fn allocation_of(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod field_attestation_tests;

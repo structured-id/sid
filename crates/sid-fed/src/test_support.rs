@@ -347,6 +347,124 @@ pub fn corporate(source: Uuid, binding: Uuid, recipient: Uuid) -> Issued {
     )
 }
 
+/// A Corporate passport of `binding` for `recipient` certifying the Profile
+/// root `root`.
+pub fn corporate_at(source: Uuid, binding: Uuid, recipient: Uuid, root: [u8; 32]) -> Issued {
+    let mut passport = stated(Some(source), binding, recipient);
+    passport.merkle_root = root;
+    issued(
+        passport,
+        &organization_name(source),
+        ORGANIZATION,
+        vec![organization_ca(source)],
+    )
+}
+
+/// The field attestation purpose these tests assign in isolation: an arc of
+/// the documentation enterprise number (RFC 5612) apart from every SID
+/// purpose allocation, never a deployment's.
+pub const ISOLATED_FIELD_PURPOSE: der::asn1::ObjectIdentifier =
+    der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.99.1");
+
+/// The serial every field attestation signer carries.
+pub const FIELD_SIGNER_SERIAL: u32 = 13;
+
+const FIELD_SIGNER: u8 = 5;
+
+/// The signer certificate of `source`'s field attestations under
+/// `purpose`, with the chain above it to the platform intermediate: issued
+/// by that intermediate for the platform, by the organization's authority
+/// for an organization.
+pub fn field_signer_under(
+    source: crate::field_attestation::FieldSource,
+    purpose: der::asn1::ObjectIdentifier,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    use der::oid::AssociatedOid;
+    use x509_cert::ext::pkix::BasicConstraints;
+    let (subject, issuer, issuer_key, chain) = match source {
+        crate::field_attestation::FieldSource::Platform => (
+            "CN=Platform field attestation".to_owned(),
+            INTERMEDIATE_NAME.to_owned(),
+            INTERMEDIATE,
+            Vec::new(),
+        ),
+        crate::field_attestation::FieldSource::Organization(organization) => (
+            format!("CN=Field attestation,{}", organization_name(organization)),
+            organization_name(organization),
+            ORGANIZATION,
+            vec![organization_ca(organization)],
+        ),
+    };
+    let certificate = Stated {
+        subject: name(&subject),
+        serial: FIELD_SIGNER_SERIAL,
+        validity: current(),
+        extensions: vec![
+            crate::test_certificates::extension(
+                BasicConstraints::OID,
+                true,
+                &BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                },
+            ),
+            signs(),
+            purposes(&[purpose]),
+        ],
+    }
+    .signed(&key(FIELD_SIGNER), &name(&issuer), &key(issuer_key));
+    (certificate, chain)
+}
+
+/// The source evidence `attestation`, signed by the fixture's signer of its
+/// source under [`ISOLATED_FIELD_PURPOSE`]: the member a presentation's
+/// `attestations` carries for the field, with the commitment's path at
+/// `index` of `tree` for a confirmation alone.
+pub fn attested(
+    attestation: &crate::field_attestation::FieldAttestation,
+    alone: Option<(&Tree, usize)>,
+) -> serde_json::Value {
+    let (signer, chain) = field_signer_under(attestation.source, ISOLATED_FIELD_PURPOSE);
+    attested_by(attestation, (&signer, &chain), alone)
+}
+
+/// The same evidence signed by the fixture's signer key with the
+/// certificate `signer` and `chain` above it.
+pub fn attested_by(
+    attestation: &crate::field_attestation::FieldAttestation,
+    (signer, chain): (&[u8], &[Vec<u8>]),
+    alone: Option<(&Tree, usize)>,
+) -> serde_json::Value {
+    let protected = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"sid-field-attestation+jws"}"#);
+    let encoded = URL_SAFE_NO_PAD.encode(attestation.encode());
+    let signature: p256::ecdsa::Signature =
+        key(FIELD_SIGNER).sign(&signing_input(&protected, &encoded));
+    let x5c: Vec<String> = std::iter::once(signer)
+        .chain(chain.iter().map(Vec::as_slice))
+        .map(|der| STANDARD.encode(der))
+        .collect();
+    let mut entry = json!({
+        "statement": {
+            "payload": encoded,
+            "signatures": [{
+                "protected": protected,
+                "signature": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            }]
+        },
+        "x5c": x5c,
+    });
+    if let Some((tree, index)) = alone {
+        entry["leaf_index"] = json!(index);
+        entry["merkle_proof"] = json!(
+            tree.proof(index)
+                .iter()
+                .map(|sibling| format!("0x{}", hex::encode(sibling)))
+                .collect::<Vec<_>>()
+        );
+    }
+    entry
+}
+
 impl Issued {
     /// The holder's presentation of this passport for one pending request:
     /// its `challenge` and the verifier's `domain`.
@@ -380,6 +498,19 @@ impl Issued {
         disclosed_fields: serde_json::Value,
         disclosure: serde_json::Value,
     ) -> Vec<u8> {
+        self.presentation_attesting(challenge, domain, (disclosed_fields, json!({})), disclosure)
+    }
+
+    /// The same presentation disclosing `disclosed_fields` and carrying the
+    /// fields' source evidence `attestations`, under the disclosure decision
+    /// `disclosure`.
+    pub fn presentation_attesting(
+        &self,
+        challenge: &str,
+        domain: &str,
+        (disclosed_fields, attestations): (serde_json::Value, serde_json::Value),
+        disclosure: serde_json::Value,
+    ) -> Vec<u8> {
         let holder = format!("did:sid:{}", self.passport.binding_id);
         let x5c: Vec<String> = std::iter::once(&self.certificate)
             .chain(&self.chain)
@@ -399,7 +530,7 @@ impl Issued {
                 "disclosure": disclosure,
                 "declined": [],
                 "disclosed_fields": disclosed_fields,
-                "attestations": {},
+                "attestations": attestations,
                 "merkle_root": format!("0x{}", hex::encode(self.passport.merkle_root)),
                 "proof": { "type": "X509CertificateChain", "x5c": x5c }
             }

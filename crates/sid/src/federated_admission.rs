@@ -248,6 +248,9 @@ pub struct Admitted {
     /// The fields the holder disclosed in the accepted presentation, each
     /// proven in the Profile its passport certifies; none for identity alone.
     pub disclosed: Vec<sid_fed::disclosure::DisclosedField>,
+    /// The fields' source evidence, each verified with its signer: a
+    /// confirmation alone or a disclosed value's verification.
+    pub attested: Vec<sid_fed::presentation::VerifiedAttestation>,
     /// The disclosure decision those fields come from, as the holder
     /// signed it; none for identity alone.
     pub disclosure: Option<sid_fed::presentation::DisclosureDecision>,
@@ -392,6 +395,7 @@ pub async fn admit(
     let sid_fed::recipient::AcceptedPresentation {
         accepted,
         disclosed,
+        attested,
         disclosure,
         declined,
     } = identities
@@ -452,6 +456,7 @@ pub async fn admit(
         record,
         fence,
         disclosed,
+        attested,
         disclosure,
         declined,
         root: accepted.passport.merkle_root,

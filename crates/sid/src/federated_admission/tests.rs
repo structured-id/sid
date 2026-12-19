@@ -226,7 +226,7 @@ fn answers_request(
     disclosure: Option<&sid_fed::presentation::DisclosureDecision>,
     declined: &[String],
 ) -> bool {
-    sid_fed::presentation::answers_request(claims, disclosed, disclosure, declined).is_ok()
+    sid_fed::presentation::answers_request(claims, (disclosed, &[]), disclosure, declined).is_ok()
 }
 
 /// The required claim of `claims` the acceptance's request check finds
@@ -239,7 +239,7 @@ fn unanswered<'c>(
         revision: 1,
         complete: true,
     };
-    match sid_fed::presentation::answers_request(claims, disclosed, Some(&decision), &[]) {
+    match sid_fed::presentation::answers_request(claims, (disclosed, &[]), Some(&decision), &[]) {
         Err(sid_fed::presentation::PresentationError::RequiredNotDisclosed(name)) => claims
             .iter()
             .find(|claim| claim.claim_name == name)

@@ -62,7 +62,7 @@ fn is_name(text: &str) -> bool {
 }
 
 /// The 32 bytes `text` spells as `0x` and 64 lowercase hex digits.
-fn hash(text: &Value) -> Option<[u8; 32]> {
+pub(crate) fn hash(text: &Value) -> Option<[u8; 32]> {
     let digits = text.as_str()?.strip_prefix("0x")?;
     if digits.bytes().any(|b| b.is_ascii_uppercase()) {
         return None;
