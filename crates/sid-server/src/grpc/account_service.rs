@@ -7,6 +7,7 @@
 use sid::account::{Account, AccountError};
 use sid_authn::caller::Caller;
 use sid_authn::jwt::TokenVerifier;
+use sid_authn::otp::OtpService;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
@@ -43,6 +44,17 @@ fn refusal(e: AccountError) -> Status {
         AccountError::EmailNotFound(id) => {
             not_found(ErrorReason::EmailNotFound, "ProfileEmail", id.0.to_string())
         }
+        AccountError::Authority(e) => e.into_status(),
+        AccountError::Code(e) => super::auth_service::otp_refusal(e),
+        AccountError::CodeInvalid => {
+            invalid_field("code", "the code is wrong, expired or already used")
+        }
+        AccountError::ContactChanged(id) => ApiError::new(
+            ErrorReason::InvalidState,
+            "the email changed or was removed since its code was sent",
+        )
+        .with_precondition("EMAIL_STATE", id.0.to_string(), "changed")
+        .into(),
     }
 }
 
@@ -55,13 +67,14 @@ pub struct AccountServiceImpl {
 impl AccountServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
+        codes: Arc<OtpService>,
         tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
     ) -> Self {
         Self {
             tokens,
             revocation,
-            account: Account::new(storage),
+            account: Account::new(storage, codes),
         }
     }
 
@@ -239,6 +252,32 @@ impl AccountService for AccountServiceImpl {
         let operation = context(&request)?;
         self.account
             .set_primary_email(&caller, operation, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
+    }
+
+    async fn request_email_contact_code(
+        &self,
+        request: Request<RequestEmailContactCodeRequest>,
+    ) -> Result<Response<RequestEmailContactCodeResponse>, Status> {
+        let caller = self.caller(&request).await?;
+        let operation = context(&request)?;
+        self.account
+            .request_email_contact_code(&caller, operation, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
+    }
+
+    async fn confirm_email_contact_code(
+        &self,
+        request: Request<ConfirmEmailContactCodeRequest>,
+    ) -> Result<Response<sid_proto::sid::v1::ProfileEmail>, Status> {
+        let caller = self.caller(&request).await?;
+        let operation = context(&request)?;
+        self.account
+            .confirm_email_contact_code(&caller, operation, request.into_inner())
             .await
             .map(Response::new)
             .map_err(refusal)

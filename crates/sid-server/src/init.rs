@@ -1442,7 +1442,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         revocation_cache.clone(),
         feature_flags.clone(),
         magic_link,
-        otp_service,
+        otp_service.clone(),
         issuers.clone(),
         organization.id,
         issuer.clone(),
@@ -1703,6 +1703,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     ));
     let account_svc = Arc::new(crate::grpc::account_service::AccountServiceImpl::new(
         storage.clone(),
+        otp_service.clone(),
         tokens.clone(),
         revocation_cache.clone(),
     ));

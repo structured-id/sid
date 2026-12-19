@@ -80,6 +80,7 @@ async fn try_add_user(
             is_primary: i == 0,
             verified: false,
             verified_at: None,
+            code_confirmed_at: None,
             created_at: now,
             updated_at: now,
         });

@@ -3313,8 +3313,8 @@ impl StorageBackend for PostgresBackend {
             sqlx::query(
                 "INSERT INTO profile_emails (
                     id, profile_id, email, label, custom_label,
-                    is_primary, verified, verified_at, created_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                    is_primary, verified, verified_at, code_confirmed_at, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             )
             .bind(email.id.0)
             .bind(email.profile_id)
@@ -3324,6 +3324,7 @@ impl StorageBackend for PostgresBackend {
             .bind(email.is_primary)
             .bind(email.verified)
             .bind(email.verified_at.pg())
+            .bind(email.code_confirmed_at.pg())
             .bind(email.created_at.pg())
             .bind(email.updated_at.pg())
             .execute(&mut *tx)
@@ -3717,6 +3718,44 @@ impl StorageBackend for PostgresBackend {
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("update email: {e}")))?
+        .rows_affected()
+            == 1;
+        if !updated {
+            return Ok(false);
+        }
+        audit.record_effect(&Self::email_in_tx(&mut tx, id).await?)?;
+        Self::audit_in_tx(&mut tx, &format!("profile_email:{}", id.0), audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
+    async fn confirm_profile_email_by_code(
+        &self,
+        profile_id: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: Timestamp,
+        mut audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let updated = sqlx::query(
+            "UPDATE profile_emails SET verified = true, verified_at = $4,
+                code_confirmed_at = $4, updated_at = $4
+             WHERE id = $1 AND profile_id = $2 AND email = $3",
+        )
+        .bind(id.0)
+        .bind(profile_id)
+        .bind(address)
+        .bind(at.pg())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("confirm email: {e}")))?
         .rows_affected()
             == 1;
         if !updated {

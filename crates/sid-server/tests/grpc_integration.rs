@@ -5073,6 +5073,7 @@ async fn test_get_profile_returns_primary_email_in_proto() {
         is_primary: true,
         verified: true,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),
     };
@@ -5119,6 +5120,7 @@ async fn test_admin_get_profile_by_email() {
         is_primary: true,
         verified: true,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),
     };
@@ -8226,6 +8228,7 @@ async fn test_verify_otp_wrong_code() {
         is_primary: true,
         verified: true,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),
     };
@@ -8291,6 +8294,7 @@ async fn test_resend_otp_after_request() {
         is_primary: true,
         verified: true,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),
     };

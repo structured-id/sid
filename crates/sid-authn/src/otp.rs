@@ -134,6 +134,10 @@ pub enum OtpPurpose {
     SignIn,
     /// Confirming the address of a new registration.
     Registration,
+    /// Confirming that an existing contact's mailbox receives mail. Its
+    /// target binds the code to that contact and its address; it signs in
+    /// nobody and confirms no login name.
+    ContactConfirmation,
 }
 
 /// An OTP session as the store holds it.

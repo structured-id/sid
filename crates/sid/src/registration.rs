@@ -142,13 +142,22 @@ fn requirement(reason: &EnrollmentDenialReason) -> &'static str {
     }
 }
 
+/// The first passkey of a passwordless registration: the user handle it
+/// registered under, and when the address's code was accepted before it,
+/// the confirmation the account commits with.
+#[derive(Debug, Clone)]
+pub struct FirstPasskey {
+    pub user_handle: sid_core::models::NewUserHandle,
+    pub confirmed_at: jiff::Timestamp,
+}
+
 /// What a registration's commit writes besides the account and its first
 /// credential.
 struct Commit {
     /// The first password's accepted history.
     history: Option<HistoryCommit>,
-    /// The first passkey's user handle; the address was confirmed.
-    first_passkey: Option<sid_core::models::NewUserHandle>,
+    /// The first passkey of a registration whose address was confirmed.
+    first_passkey: Option<FirstPasskey>,
     /// The result a retry of the installing operation gets.
     completion: Option<OperationCompletion>,
     /// The registration context the commit spends.
@@ -461,17 +470,16 @@ impl Registration {
             .await
     }
 
-    /// Commit `pending` with its confirmed email and `passkey`, its first
-    /// credential, registered under `user_handle`, atomically with
-    /// `completion`, the result a retry gets, and `consumption`, the
-    /// registration's context, spent by this commit. A context already
-    /// spent or expired is [`RegistrationError::ContextEnded`] and nothing
-    /// is written.
+    /// Commit `pending` with its email confirmed and `passkey`, its first
+    /// credential, as `first` names them, atomically with `completion`, the
+    /// result a retry gets, and `consumption`, the registration's context,
+    /// spent by this commit. A context already spent or expired is
+    /// [`RegistrationError::ContextEnded`] and nothing is written.
     pub async fn commit_first_passkey(
         &self,
         pending: PendingRegistration,
         passkey: Credential,
-        user_handle: sid_core::models::NewUserHandle,
+        first: FirstPasskey,
         completion: OperationCompletion,
         consumption: sid_core::models::CeremonyConsumption,
         enabled: bool,
@@ -481,7 +489,7 @@ impl Registration {
             passkey,
             Commit {
                 history: None,
-                first_passkey: Some(user_handle),
+                first_passkey: Some(first),
                 completion: Some(completion),
                 consumption: Some(consumption),
             },
@@ -620,9 +628,13 @@ impl Registration {
         }
         // A passwordless registration confirmed its address before its
         // passkey: the account signs in with both from its first commit.
-        if let Some(user_handle) = first_passkey {
+        if let Some(FirstPasskey {
+            user_handle,
+            confirmed_at,
+        }) = first_passkey
+        {
             registration = registration
-                .with_confirmed_email()
+                .with_confirmed_email(confirmed_at)
                 .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
                 .with_webauthn_user_handle(user_handle.rp_id, user_handle.handle);
         }
@@ -716,9 +728,13 @@ impl Registration {
         let mut registration = NewRegistration::new(profile, identifier, Some(credential))
             .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
             .enrolling_assigned_account();
-        if let Some(user_handle) = first_passkey {
+        if let Some(FirstPasskey {
+            user_handle,
+            confirmed_at,
+        }) = first_passkey
+        {
             registration = registration
-                .with_confirmed_email()
+                .with_confirmed_email(confirmed_at)
                 .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
                 .with_webauthn_user_handle(user_handle.rp_id, user_handle.handle);
         }

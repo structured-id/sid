@@ -177,6 +177,7 @@ impl Installation {
             is_primary: true,
             verified: true,
             verified_at: Some(jiff::Timestamp::now()),
+            code_confirmed_at: None,
             created_at: jiff::Timestamp::now(),
             updated_at: jiff::Timestamp::now(),
         };

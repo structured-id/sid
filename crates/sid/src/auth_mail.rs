@@ -184,6 +184,7 @@ impl WorkHandler for CodeMail {
                 message: match pending.purpose {
                     OtpPurpose::SignIn => AuthMessage::SignInCode,
                     OtpPurpose::Registration => AuthMessage::RegistrationCode,
+                    OtpPurpose::ContactConfirmation => AuthMessage::ContactConfirmationCode,
                 },
                 destination: pending.destination,
                 secret: pending.code,

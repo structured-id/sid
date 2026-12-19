@@ -1057,6 +1057,16 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn confirm_profile_email_by_code(
+        &self,
+        _: ProfileId,
+        _: ProfileEmailId,
+        _: &str,
+        _: jiff::Timestamp,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
     async fn set_primary_profile_email(
         &self,
         _: ProfileId,

@@ -260,6 +260,7 @@ pub async fn test_profile_get_by_email(backend: &dyn StorageBackend) {
         is_primary: true,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };
@@ -4473,6 +4474,7 @@ pub async fn test_principal_source_contact_fk_roundtrip(backend: &dyn StorageBac
         is_primary: true,
         verified: true,
         verified_at: Some(Timestamp::now()),
+        code_confirmed_at: None,
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };
@@ -4862,6 +4864,7 @@ pub async fn test_primary_contacts_batch(backend: &dyn StorageBackend) {
         is_primary: primary,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };
@@ -4975,6 +4978,7 @@ pub async fn test_profile_email_roundtrip(backend: &dyn StorageBackend) {
         is_primary: true,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };
@@ -5072,6 +5076,7 @@ pub async fn test_get_profile_by_email_via_join(backend: &dyn StorageBackend) {
         is_primary: true,
         verified: true,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };
@@ -5305,6 +5310,115 @@ pub async fn test_register_profile_commits_all(backend: &dyn StorageBackend) {
     assert_eq!(opaque_credentials(backend, reg.profile.id).await, 1);
 }
 
+/// A code returned by a contact's mailbox confirms that contact only while it
+/// still belongs to the profile and holds the address the code was sent to:
+/// it is then verified, and keeps the time the code was accepted as its code
+/// evidence. Another profile, another address or an unknown contact writes
+/// nothing; a confirmation racing the contact's removal leaves no contact.
+pub async fn test_confirm_profile_email_by_code(backend: &dyn StorageBackend) {
+    use sid_core::models::{EmailLabel, ProfileEmail, ProfileEmailId};
+    let profile = create_test_profile("confirm_code");
+    backend
+        .create_profile(&profile, test_audit())
+        .await
+        .unwrap();
+    let address = unique_email("confirm_code");
+    let now = Timestamp::now();
+    let contact = ProfileEmail {
+        id: ProfileEmailId::new(),
+        profile_id: profile.id,
+        email: address.clone(),
+        label: EmailLabel::Personal,
+        custom_label: None,
+        is_primary: false,
+        verified: false,
+        verified_at: None,
+        code_confirmed_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    backend
+        .create_profile_email(&contact, test_audit())
+        .await
+        .unwrap();
+    // Whole seconds, which every store keeps exactly.
+    let at = Timestamp::from_second(now.as_second() - 60).unwrap();
+
+    let other = create_test_profile("confirm_code_other");
+    backend.create_profile(&other, test_audit()).await.unwrap();
+    assert!(
+        !backend
+            .confirm_profile_email_by_code(other.id, contact.id, &address, at, test_audit())
+            .await
+            .unwrap(),
+        "another profile's code confirms nothing"
+    );
+    assert!(
+        !backend
+            .confirm_profile_email_by_code(
+                profile.id,
+                contact.id,
+                &unique_email("confirm_code_moved"),
+                at,
+                test_audit()
+            )
+            .await
+            .unwrap(),
+        "a code sent to another address confirms nothing"
+    );
+    assert!(
+        !backend
+            .confirm_profile_email_by_code(
+                profile.id,
+                ProfileEmailId::new(),
+                &address,
+                at,
+                test_audit()
+            )
+            .await
+            .unwrap()
+    );
+    let untouched = backend
+        .get_profile_email(contact.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!untouched.verified);
+    assert_eq!(untouched.code_confirmed_at, None);
+
+    assert!(
+        backend
+            .confirm_profile_email_by_code(profile.id, contact.id, &address, at, test_audit())
+            .await
+            .unwrap()
+    );
+    let confirmed = backend
+        .get_profile_email(contact.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(confirmed.verified);
+    assert_eq!(confirmed.verified_at, Some(at));
+    assert_eq!(confirmed.code_confirmed_at, Some(at));
+    assert_eq!(confirmed.email, address, "the address is not rewritten");
+
+    // A confirmation racing the contact's removal: whichever commits first,
+    // no contact is left and neither fails.
+    let (confirmed, removed) = tokio::join!(
+        backend.confirm_profile_email_by_code(profile.id, contact.id, &address, at, test_audit()),
+        backend.delete_profile_email(contact.id, test_audit()),
+    );
+    confirmed.unwrap();
+    removed.unwrap();
+    assert!(
+        backend
+            .get_profile_email(contact.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// A passwordless registration commits its confirmed address and its first
 /// passkey's user handle with the account: the address signs in at once and
 /// the passkey resolves its account as a discoverable credential. A second
@@ -5318,8 +5432,11 @@ pub async fn test_register_profile_with_confirmed_email_and_user_handle(
     let handle = WebAuthnUserHandle(*Uuid::new_v4().as_bytes());
     let mut reg = new_email_registration(&email);
     reg.credential = None;
+    // The code was accepted before the passkey finished: whole seconds, which
+    // every store keeps exactly.
+    let accepted_at = Timestamp::from_second(Timestamp::now().as_second() - 420).unwrap();
     let reg = reg
-        .with_confirmed_email()
+        .with_confirmed_email(accepted_at)
         .expect("an email signup")
         .with_webauthn_user_handle(RP, handle);
 
@@ -5333,13 +5450,16 @@ pub async fn test_register_profile_with_confirmed_email_and_user_handle(
         .await
         .unwrap();
     assert!(principals[0].verified, "the confirmed address is verified");
-    assert!(
-        backend
-            .get_primary_profile_email(reg.profile.id)
-            .await
-            .unwrap()
-            .expect("contact row")
-            .verified
+    let contact = backend
+        .get_primary_profile_email(reg.profile.id)
+        .await
+        .unwrap()
+        .expect("contact row");
+    assert!(contact.verified);
+    assert_eq!(
+        contact.code_confirmed_at,
+        Some(accepted_at),
+        "the contact keeps when its code was accepted, not when the account committed"
     );
     assert_eq!(
         backend
@@ -5739,6 +5859,7 @@ pub async fn test_set_primary_profile_email(backend: &dyn StorageBackend) {
         is_primary: primary,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: Timestamp::now(),
         updated_at: Timestamp::now(),
     };

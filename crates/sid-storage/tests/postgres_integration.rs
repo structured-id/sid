@@ -147,6 +147,7 @@ async fn a_first_primary_contact_waits_for_a_held_profile() {
         is_primary: true,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: now,
         updated_at: now,
     };
@@ -3283,6 +3284,7 @@ async fn stale_contact(
         is_primary: true,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: now,
         updated_at: now,
     };

@@ -166,7 +166,7 @@ use super::convert::wire_id;
 
 /// The refusal of an email code request. The limit counts requests per
 /// address, known or not, so it tells nothing about an account.
-fn otp_refusal(e: sid_authn::otp::OtpError) -> Status {
+pub(crate) fn otp_refusal(e: sid_authn::otp::OtpError) -> Status {
     match e {
         sid_authn::otp::OtpError::RateLimited { wait_seconds } => ApiError::new(
             ErrorReason::RateLimitExceeded,

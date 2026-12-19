@@ -66,6 +66,7 @@ async fn bind_mailbox(svc: &TestServices, holder: &Profile, key: &str, mailbox: 
         is_primary: true,
         verified: true,
         verified_at: Some(jiff::Timestamp::now()),
+        code_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),
     };
@@ -273,6 +274,7 @@ async fn code_signs_in_the_assigned_holder() {
                 is_primary: true,
                 verified: false,
                 verified_at: None,
+                code_confirmed_at: None,
                 created_at: jiff::Timestamp::now(),
                 updated_at: jiff::Timestamp::now(),
             },

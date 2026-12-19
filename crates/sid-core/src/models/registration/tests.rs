@@ -161,13 +161,17 @@ fn admission_records_the_source_its_policy_decides() {
     assert!(invited.admit(Some(untracked)).unwrap().source().is_none());
 }
 
-/// A confirmed email signup writes its principal and contact verified; a
-/// username or phone signup has no confirmed address and is refused, so a
+/// A confirmed email signup writes its principal and contact verified at the
+/// time its code was accepted, which the contact keeps as code evidence: not
+/// the account's creation time, which a later passkey step sets. A username
+/// or phone signup has no confirmed address and is refused, so a
 /// confirmation never marks a contact it did not deliver to.
 #[test]
 fn only_an_email_signup_is_written_confirmed() {
+    let profile = Profile::new(None::<String>);
+    let accepted_at = profile.created_at - jiff::SignedDuration::from_mins(7);
     let confirmed = NewRegistration::new(
-        Profile::new(None::<String>),
+        profile,
         SignupIdentifier::Email {
             key: "kim@sid.example.com",
             address: "Kim@sid.example.com",
@@ -176,11 +180,27 @@ fn only_an_email_signup_is_written_confirmed() {
         None,
     )
     .unwrap()
-    .with_confirmed_email()
+    .with_confirmed_email(accepted_at)
     .unwrap();
-    assert!(confirmed.principal.verified && confirmed.principal.verified_at.is_some());
+    assert!(confirmed.principal.verified);
+    assert_eq!(confirmed.principal.verified_at, Some(accepted_at));
     let email = confirmed.email.as_ref().unwrap();
-    assert!(email.verified && email.verified_at.is_some());
+    assert!(email.verified);
+    assert_eq!(email.verified_at, Some(accepted_at));
+    assert_eq!(email.code_confirmed_at, Some(accepted_at));
+
+    // An unconfirmed signup's contact carries no code evidence.
+    let plain = NewRegistration::new(
+        Profile::new(None::<String>),
+        SignupIdentifier::Email {
+            key: "kim@sid.example.com",
+            address: "Kim@sid.example.com",
+            revision: 1,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(plain.email.as_ref().unwrap().code_confirmed_at, None);
 
     for identifier in [
         SignupIdentifier::Username("kim"),
@@ -189,7 +209,7 @@ fn only_an_email_signup_is_written_confirmed() {
         assert!(
             NewRegistration::new(Profile::new(None::<String>), identifier, None)
                 .unwrap()
-                .with_confirmed_email()
+                .with_confirmed_email(accepted_at)
                 .is_err()
         );
     }

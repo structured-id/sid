@@ -319,17 +319,20 @@ impl NewRegistration {
             is_primary: true,
             verified: false,
             verified_at: None,
+            code_confirmed_at: None,
             created_at: now,
             updated_at: now,
         });
         self
     }
 
-    /// The signup email was confirmed before the account is committed (its
-    /// code was delivered to it and returned): the principal and its contact
-    /// are written verified. Only an email signup has an address to confirm.
-    pub fn with_confirmed_email(mut self) -> Result<Self> {
-        let now = self.profile.created_at;
+    /// The signup email was confirmed before the account is committed: its
+    /// code was delivered to it and returned at `accepted_at`. The principal
+    /// and its contact are written verified at that time, which a later step
+    /// of the registration (its passkey) does not move. Only an email signup
+    /// has an address to confirm.
+    pub fn with_confirmed_email(mut self, accepted_at: jiff::Timestamp) -> Result<Self> {
+        let now = accepted_at;
         let Some(email) = self
             .email
             .as_mut()
@@ -341,6 +344,7 @@ impl NewRegistration {
         };
         email.verified = true;
         email.verified_at = Some(now);
+        email.code_confirmed_at = Some(now);
         self.principal.verified = true;
         self.principal.verified_at = Some(now);
         Ok(self)

@@ -213,6 +213,7 @@ macro_rules! __storage_conformance {
                 test_directory_user_create_taken_login_writes_nothing
                 test_directory_user_concurrent_create_single_winner
                 test_directory_user_update_applies_every_change
+                test_directory_rewrite_keeps_code_evidence_only_with_its_address
                 test_directory_user_update_missing_writes_nothing
                 test_directory_user_deprovision_ends_access
                 test_directory_group_writes
@@ -520,6 +521,7 @@ macro_rules! __storage_shared_scenarios {
             test_profile_lifecycle_scans test_set_primary_profile_email
             test_register_profile_concurrent_single_winner
             test_register_profile_with_confirmed_email_and_user_handle
+            test_confirm_profile_email_by_code
         );
     };
     (@tests $setup:path, $finish:tt; $($scenario:ident)*) => {

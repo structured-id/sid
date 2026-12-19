@@ -624,6 +624,11 @@ pub(super) async fn upsert_email(tx: &mut Tx<'_>, email: &ProfileEmail) -> SidRe
             is_primary = EXCLUDED.is_primary,
             verified = EXCLUDED.verified,
             verified_at = EXCLUDED.verified_at,
+            -- A directory write never confirms a mailbox: the code evidence
+            -- stays with the address it confirmed, and a new address in its
+            -- place inherits none.
+            code_confirmed_at = CASE WHEN profile_emails.email = EXCLUDED.email
+                THEN profile_emails.code_confirmed_at END,
             updated_at = EXCLUDED.updated_at",
     )
     .bind(email.id.0)

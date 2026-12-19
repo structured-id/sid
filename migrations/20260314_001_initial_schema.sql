@@ -986,6 +986,7 @@ CREATE TABLE profile_emails (
     is_primary boolean DEFAULT false NOT NULL,
     verified boolean DEFAULT false NOT NULL,
     verified_at timestamp with time zone,
+    code_confirmed_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT profile_emails_pkey PRIMARY KEY (id),

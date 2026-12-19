@@ -183,8 +183,8 @@ pub(super) async fn insert_email(tx: &mut Tx<'_>, email: &ProfileEmail) -> SidRe
     sqlx::query(
         "INSERT INTO profile_emails (
             id, profile_id, email, label, custom_label,
-            is_primary, verified, verified_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            is_primary, verified, verified_at, code_confirmed_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(email.id.0)
     .bind(email.profile_id)
@@ -194,6 +194,7 @@ pub(super) async fn insert_email(tx: &mut Tx<'_>, email: &ProfileEmail) -> SidRe
     .bind(email.is_primary)
     .bind(email.verified)
     .bind(email.verified_at.pg())
+    .bind(email.code_confirmed_at.pg())
     .bind(email.created_at.pg())
     .bind(email.updated_at.pg())
     .execute(&mut **tx)

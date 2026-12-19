@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS profile_emails (
     is_primary      INTEGER NOT NULL DEFAULT 0,
     verified        INTEGER NOT NULL DEFAULT 0,
     verified_at     TEXT,
+    code_confirmed_at TEXT,
     created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;

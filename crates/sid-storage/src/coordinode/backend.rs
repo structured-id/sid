@@ -782,6 +782,18 @@ impl StorageBackend for CoordinodeBackend {
             .await
     }
 
+    async fn confirm_profile_email_by_code(
+        &self,
+        profile_id: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: Timestamp,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::confirm_profile_email_by_code(self, profile_id, id, address, at, ctx)
+            .await
+    }
+
     async fn set_primary_profile_email(
         &self,
         profile_id: ProfileId,

@@ -38,7 +38,8 @@ const PHONE: &str = "c.id AS id, c.profile_id AS profile_id, c.e164 AS e164,
 
 const EMAIL: &str = "c.id AS id, c.profile_id AS profile_id, c.email AS email,
     c.contact_label AS contact_label, c.custom_label AS custom_label, c.is_primary AS is_primary,
-    c.verified AS verified, c.verified_at AS verified_at, c.created_at AS created_at,
+    c.verified AS verified, c.verified_at AS verified_at,
+    c.code_confirmed_at AS code_confirmed_at, c.created_at AS created_at,
     c.updated_at AS updated_at";
 
 /// Labels of the nodes a profile owns, deleted with it.
@@ -379,6 +380,7 @@ fn email(row: &Row) -> SidResult<ProfileEmail> {
         is_primary: get_bool(row, "is_primary")?,
         verified: get_bool(row, "verified")?,
         verified_at: get_opt_time(row, "verified_at")?,
+        code_confirmed_at: get_opt_time(row, "code_confirmed_at")?,
         created_at: get_time(row, "created_at")?,
         updated_at: get_time(row, "updated_at")?,
     })
@@ -488,7 +490,8 @@ pub(super) fn insert_email(tx: &Statements<'_>, email: &ProfileEmail) -> SidResu
         "CREATE (c:SidEmail {id: $id, profile_id: $profile_id, address_key: $address_key,
             primary_of: $primary_of, email: $email, contact_label: $label,
             custom_label: $custom_label, is_primary: $is_primary, verified: $verified,
-            verified_at: $verified_at, created_at: $created_at, updated_at: $updated_at})",
+            verified_at: $verified_at, code_confirmed_at: $code_confirmed_at,
+            created_at: $created_at, updated_at: $updated_at})",
         Params::default()
             .with("id", uuid(&email.id.0))
             .with("profile_id", profile_value(email.profile_id))
@@ -503,6 +506,7 @@ pub(super) fn insert_email(tx: &Statements<'_>, email: &ProfileEmail) -> SidResu
             .with("is_primary", Value::Bool(email.is_primary))
             .with("verified", Value::Bool(email.verified))
             .with("verified_at", opt_time(email.verified_at))
+            .with("code_confirmed_at", opt_time(email.code_confirmed_at))
             .with("created_at", time(email.created_at))
             .with("updated_at", time(email.updated_at)),
     )?;
@@ -512,6 +516,16 @@ pub(super) fn insert_email(tx: &Statements<'_>, email: &ProfileEmail) -> SidResu
 /// Store `email`, or write it over the stored email with its id; its
 /// creation time and profile stay as stored.
 pub(super) fn upsert_email(tx: &Statements<'_>, email: &ProfileEmail) -> SidResult<()> {
+    // A directory write never confirms a mailbox: the code evidence stays
+    // with the address it confirmed, and a new address in its place
+    // inherits none.
+    tx.run(
+        "MATCH (c:SidEmail) WHERE c.id = $id AND c.email <> $email
+         SET c.code_confirmed_at = null",
+        Params::default()
+            .with("id", uuid(&email.id.0))
+            .with("email", Value::String(email.email.clone())),
+    )?;
     let updated = tx.run(
         "MATCH (c:SidEmail) WHERE c.id = $id
          SET c.email = $email, c.address_key = $address_key, c.contact_label = $label,
@@ -535,7 +549,13 @@ pub(super) fn upsert_email(tx: &Statements<'_>, email: &ProfileEmail) -> SidResu
             .with("updated_at", time(email.updated_at)),
     )?;
     if updated.is_empty() {
-        insert_email(tx, email)?;
+        insert_email(
+            tx,
+            &ProfileEmail {
+                code_confirmed_at: None,
+                ..email.clone()
+            },
+        )?;
     } else if email.is_primary {
         touch_profile(tx, email.profile_id)?;
     }
@@ -1147,6 +1167,42 @@ impl CoordinodeBackend {
                     .with("id", uuid(&id.0))
                     .with("label", Value::String(stored.label.as_str().into()))
                     .with("custom_label", opt_text(stored.custom_label.as_deref()))
+                    .with("at", time(at)),
+            )?;
+            let mut ctx = ctx.clone();
+            ctx.record_effect(&stored)?;
+            finalize(tx, &format!("profile_email:{}", id.0), ctx)?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn confirm_profile_email_by_code(
+        &self,
+        owner: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let address = address.to_owned();
+        self.transaction(move |tx| {
+            let Some(mut stored) = contact(tx, "SidEmail", EMAIL, &id.0, email)? else {
+                return Ok(Decision::Abandon(false));
+            };
+            if stored.profile_id != owner || stored.email != address {
+                return Ok(Decision::Abandon(false));
+            }
+            stored.verified = true;
+            stored.verified_at = Some(at);
+            stored.code_confirmed_at = Some(at);
+            stored.updated_at = at;
+            tx.run(
+                "MATCH (c:SidEmail) WHERE c.id = $id
+                 SET c.verified = true, c.verified_at = $at, c.code_confirmed_at = $at,
+                     c.updated_at = $at",
+                Params::default()
+                    .with("id", uuid(&id.0))
                     .with("at", time(at)),
             )?;
             let mut ctx = ctx.clone();

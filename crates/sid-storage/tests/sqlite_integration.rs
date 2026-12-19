@@ -1269,6 +1269,7 @@ async fn stale_contact(
         is_primary: true,
         verified: false,
         verified_at: None,
+        code_confirmed_at: None,
         created_at: now,
         updated_at: now,
     };

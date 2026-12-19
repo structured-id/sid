@@ -181,6 +181,7 @@ pub struct ProfileEmailRow {
     pub is_primary: bool,
     pub verified: bool,
     pub verified_at: Option<PgTime>,
+    pub code_confirmed_at: Option<PgTime>,
     pub created_at: PgTime,
     pub updated_at: PgTime,
 }
@@ -199,6 +200,7 @@ impl ProfileEmailRow {
             is_primary: self.is_primary,
             verified: self.verified,
             verified_at: self.verified_at.jiff(),
+            code_confirmed_at: self.code_confirmed_at.jiff(),
             created_at: self.created_at.jiff(),
             updated_at: self.updated_at.jiff(),
         })

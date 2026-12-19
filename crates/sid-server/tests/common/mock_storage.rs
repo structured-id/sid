@@ -3672,6 +3672,32 @@ impl StorageBackend for MockStorage {
         inner.profile_emails.insert(id.0, email);
         Ok(true)
     }
+    async fn confirm_profile_email_by_code(
+        &self,
+        profile_id: ProfileId,
+        id: ProfileEmailId,
+        address: &str,
+        at: jiff::Timestamp,
+        mut audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(mut email) = inner
+            .profile_emails
+            .get(&id.0)
+            .filter(|e| e.profile_id == profile_id && e.email == address)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        email.verified = true;
+        email.verified_at = Some(at);
+        email.code_confirmed_at = Some(at);
+        email.updated_at = at;
+        audit.record_effect(&email)?;
+        inner.owe(&audit)?;
+        inner.profile_emails.insert(id.0, email);
+        Ok(true)
+    }
     async fn set_primary_profile_email(
         &self,
         profile_id: ProfileId,

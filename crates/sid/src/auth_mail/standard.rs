@@ -100,6 +100,11 @@ pub(super) fn render(mail: &OwedMail) -> RenderedMessage {
             minutes,
             "confirm your email address and finish creating your account",
         ),
+        AuthMessage::ContactConfirmationCode => code(
+            secret,
+            minutes,
+            "confirm that this email address on your account receives mail",
+        ),
         AuthMessage::PasswordReset => (
             "Reset your password".to_owned(),
             format!(
