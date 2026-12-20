@@ -417,14 +417,12 @@ impl HeldAnswer {
             .iter()
             .zip(&fields)
             .map(|(claim, field)| {
-                let evidence = attestations.iter().find(|a| a.name == claim.name);
-                match (field, evidence) {
-                    _ if self.declined.iter().any(|r| r.answers(claim)) => ClaimAnswer::Refused,
-                    (Some(field), Some(evidence)) => ClaimAnswer::VerifiedValue(field, evidence),
-                    (Some(field), None) => ClaimAnswer::Value(field),
-                    (None, Some(evidence)) => ClaimAnswer::Confirmation(evidence),
-                    (None, None) => ClaimAnswer::Absent,
-                }
+                ClaimAnswer::of(
+                    claim,
+                    self.declined.iter().any(|r| r.answers(claim)),
+                    field.as_ref(),
+                    attestations.iter().find(|a| a.name == claim.name),
+                )
             })
             .collect::<Vec<_>>();
         ApprovedAnswer {
@@ -478,6 +476,30 @@ pub enum ClaimAnswer<'a> {
     Value(&'a CommittedField),
     Confirmation(&'a PresentedAttestation),
     VerifiedValue(&'a CommittedField, &'a PresentedAttestation),
+}
+
+impl<'a> ClaimAnswer<'a> {
+    /// How `claim` is answered from what the answer holds for it: refused
+    /// under these terms, its value's place, its source statement. Only the
+    /// form the claim asks for answers it (a value alone, a confirmation
+    /// alone, a value with its verification); anything else is absent. The
+    /// one rule a source and a recipient apply to the same facts.
+    pub fn of(
+        claim: &crate::disclosure_request::RequestedClaim,
+        refused: bool,
+        field: Option<&'a CommittedField>,
+        evidence: Option<&'a PresentedAttestation>,
+    ) -> Self {
+        if refused {
+            return Self::Refused;
+        }
+        match (claim.kind, claim.requires_verification, field, evidence) {
+            (ClaimKind::Attestation, _, None, Some(e)) => Self::Confirmation(e),
+            (ClaimKind::Data, false, Some(f), None) => Self::Value(f),
+            (ClaimKind::Data, true, Some(f), Some(e)) => Self::VerifiedValue(f, e),
+            _ => Self::Absent,
+        }
+    }
 }
 
 /// The answer the holder approved for one request, as the snapshot holds
