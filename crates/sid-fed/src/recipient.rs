@@ -120,6 +120,10 @@ pub struct AcceptedPresentation {
     /// The claims the holder explicitly declined for this request, as
     /// signed: neither a value nor an absence.
     pub declined: Vec<String>,
+    /// The exact evidence this presentation carried inline, for the
+    /// recipient to retain once the entry commits; none for identity alone
+    /// and for an answer by reference, which carried none of its own.
+    pub held: Option<crate::held_disclosure::HeldAnswer>,
 }
 
 /// How a composition checks the signatures of what is presented: of a
@@ -1187,8 +1191,14 @@ impl<V: Verdict> Recipient<V> {
             .await?;
         // Each attestation's signer on its own path and status, for the
         // source the statement names; the statement's admission checks that
-        // source is the passport's.
-        for attestation in &presented.statement.attestations {
+        // source is the passport's. Evidence held under a reference is
+        // checked now as inline evidence is: its signer's standing is never
+        // taken from when it was first accepted.
+        let effective = presented
+            .statement
+            .effective(expected)
+            .map_err(RecipientError::Presentation)?;
+        for attestation in &effective.attestations {
             self.accept_field_signer(
                 (&attestation.signer, &attestation.chain),
                 attestation.attestation.source,
@@ -1206,12 +1216,17 @@ impl<V: Verdict> Recipient<V> {
         let admitted = presented
             .complete(&self.verdict, &accepted.passport, expected, at)
             .map_err(RecipientError::Presentation)?;
+        let held = crate::held_disclosure::HeldAnswer::of(
+            &presented.statement,
+            accepted.passport.source_org,
+        );
         Ok(AcceptedPresentation {
             accepted,
             disclosed: admitted.disclosed,
             attested: admitted.attested,
             disclosure: presented.statement.disclosure,
             declined: presented.statement.declined,
+            held,
         })
     }
 

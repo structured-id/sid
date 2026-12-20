@@ -35,6 +35,7 @@ pub mod cross_instance_linking;
 pub mod disclosure;
 pub mod disclosure_request;
 pub mod field_attestation;
+pub mod held_disclosure;
 pub mod organization_scope;
 pub mod participant;
 pub mod passport_path;
