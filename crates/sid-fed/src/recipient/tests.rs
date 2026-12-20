@@ -511,6 +511,53 @@ async fn a_failing_generation_does_not_hold_back_the_current_one() {
     );
 }
 
+// A passport accepted on unknown status because its organization's
+// publication was down is kept no longer than the next read the backoff
+// permits: once the publication answers again, the next acceptance after
+// the backoff reads it, and the list revoking the passport refuses it.
+// Bug prevented: a recovered publication never read for a passport kept
+// on unknown status until the kept answer ended.
+#[tokio::test]
+async fn an_answer_kept_on_unknown_status_ends_at_the_next_read() {
+    let chain = [organization_ca()];
+    let offline = StatusPolicy {
+        issuer: StatusRequirement::Offline(OfflineLimits::ANY),
+        authorities: StatusRequirement::Offline(OfflineLimits::ANY),
+    };
+    let published = Published::of(Err("the publication is down".into()));
+    let recipient = recipient()
+        .await
+        .with_organization_publications(published.clone());
+    hold(
+        &recipient,
+        1,
+        PlatformCaState::Active,
+        Some(platform_list(1, &[])),
+    )
+    .await
+    .unwrap();
+    let now = SystemTime::now();
+    let at = |at: SystemTime| {
+        let (recipient, chain, offline) = (&recipient, &chain, &offline);
+        async move {
+            recipient
+                .accept_passport(&corporate(), chain, recipient_org(), offline, at)
+                .await
+        }
+    };
+    let accepted = at(now).await.unwrap();
+    assert_eq!(accepted.issuer, StatusEvidence::Unknown);
+    *published.answer.lock().unwrap() = Ok(Some(organization_publication(organization_list(
+        1,
+        &[PASSPORT_SERIAL],
+    ))));
+    let after = now + Duration::from_secs(u64::try_from(SOURCE_BACKOFF).unwrap() + 1);
+    assert!(matches!(
+        at(after).await,
+        Err(RecipientError::PassportRevoked)
+    ));
+}
+
 /// The organization's publication: its authority as generation 1, and
 /// that generation's list `crl` served apart.
 fn organization_publication(crl: Vec<u8>) -> OrganizationPublished {

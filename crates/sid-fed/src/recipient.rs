@@ -1179,10 +1179,21 @@ impl<V: Verdict> Recipient<V> {
             StatusRefusal::Revoked => RecipientError::PassportRevoked,
             StatusRefusal::Unavailable => RecipientError::PassportStatusUnavailable,
         })?;
-        let until = [authorities_until, issuer_until]
+        let mut until = [authorities_until, issuer_until]
             .into_iter()
             .flatten()
             .fold(seconds(path.until)?, i64::min);
+        // Accepted on stale or unknown issuer status where the organization's
+        // publication can be read: the answer is kept no longer than the next
+        // read the backoff permits, so a recovered publication is read again
+        // then, not only when the kept answer ends.
+        if issuer != StatusEvidence::Fresh
+            && path.passport.source_org.is_some()
+            && self.publications.is_some()
+        {
+            // Both are seconds since the epoch: the sum stays in range.
+            until = until.min(now + SOURCE_BACKOFF);
+        }
         let accepted = Accepted {
             passport: path.passport,
             issuer,
