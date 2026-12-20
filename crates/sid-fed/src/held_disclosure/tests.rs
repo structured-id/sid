@@ -26,6 +26,7 @@ fn held(fields: Map<String, Value>) -> HeldAnswer {
         revision: 3,
         complete: true,
         root: [7; 32],
+        answered: Vec::new(),
         declined: Vec::new(),
         disclosed_fields: fields,
         attestations: Map::new(),

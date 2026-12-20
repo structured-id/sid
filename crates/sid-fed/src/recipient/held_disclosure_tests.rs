@@ -554,6 +554,92 @@ async fn a_narrow_repeat_reuses_its_subset_never_as_whole() {
     ));
 }
 
+// A whole snapshot decides reviewed absent fields too: the recipient holds
+// the email and an optional given name the holder had no value for, both
+// in a whole answer. A repeat asking only for the email reuses it as a
+// part, never as the whole, though every held piece of evidence answers
+// that request; a reference claiming it whole is refused. Bug prevented:
+// completeness inferred from the evidence held, so a narrow repeat is
+// passed off as the whole snapshot, or never matches the source's honest
+// partial answer and always resends the fields.
+#[tokio::test]
+async fn a_reviewed_absent_field_keeps_a_narrow_repeat_partial() {
+    let recipient = recipient().await;
+    let s = snapshot();
+    let issued = passport(true, s.tree.root());
+    let wide = vec![
+        ClaimRequest::required("email", ClaimType::Data),
+        ClaimRequest::optional("given_name", ClaimType::Data),
+    ];
+    let held = accept(
+        &recipient,
+        &issued.presentation_attesting(
+            FIRST,
+            DOMAIN,
+            (json!({ "email": s.email() }), json!({})),
+            json!({ "revision": 1, "complete": true }),
+        ),
+        FIRST,
+        &wide,
+        None,
+    )
+    .await
+    .unwrap()
+    .held
+    .unwrap();
+    assert!(held.complete && held.declined.is_empty());
+
+    let narrow = vec![ClaimRequest::required("email", ClaimType::Data)];
+    let unsigned = request(&narrow, REPEAT, "b-site", None);
+    assert!(
+        !held.projected(&unsigned).complete,
+        "the given name was decided outside this request"
+    );
+    let (condition, digest) = offer(&held, &narrow, "b-site");
+    let partial = accept(
+        &recipient,
+        &issued.presentation_attesting(
+            REPEAT,
+            DOMAIN,
+            (json!({}), json!({})),
+            reference(digest, false),
+        ),
+        REPEAT,
+        &narrow,
+        Some(&condition),
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial.disclosed[0].value, EMAIL);
+    let as_whole = issued.presentation_attesting(
+        REPEAT,
+        DOMAIN,
+        (json!({}), json!({})),
+        reference(digest, true),
+    );
+    assert!(matches!(
+        refused(accept(&recipient, &as_whole, REPEAT, &narrow, Some(&condition)).await),
+        PresentationError::Reference(_)
+    ));
+    // Asked again with both claims, it is whole again.
+    let (whole_condition, whole_digest) = offer(&held, &wide, "b-site");
+    let whole = accept(
+        &recipient,
+        &issued.presentation_attesting(
+            REPEAT,
+            DOMAIN,
+            (json!({}), json!({})),
+            reference(whole_digest, true),
+        ),
+        REPEAT,
+        &wide,
+        Some(&whole_condition),
+    )
+    .await
+    .unwrap();
+    assert_eq!(whole.disclosed.len(), 1);
+}
+
 // A held verified address does not answer a request for the confirmation
 // alone: that form needs its own place at the root, so the held answer
 // projects the claim as absent and its condition differs from that of a

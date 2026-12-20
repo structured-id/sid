@@ -43,10 +43,15 @@ pub struct HeldAnswer {
     pub complete: bool,
     /// The certified root the evidence was proven at.
     pub root: [u8; 32],
+    /// The claims of the request the answer was delivered for, with their
+    /// terms. A whole snapshot can include fields reviewed and absent, so
+    /// only a request naming every one of these claims receives it whole;
+    /// the count of held evidence says nothing about it.
+    pub answered: Vec<ClaimTerms>,
     /// The claims the holder explicitly declined, each with the terms it
     /// was asked under: a refusal of a value is no refusal of its
     /// confirmation.
-    pub declined: Vec<HeldRefusal>,
+    pub declined: Vec<ClaimTerms>,
     /// The disclosed fields' openings, as received.
     pub disclosed_fields: Map<String, Value>,
     /// The sources' verifications of disclosed values (statement and signer
@@ -57,15 +62,24 @@ pub struct HeldAnswer {
     pub confirmations: Map<String, Value>,
 }
 
-/// One explicit refusal held, with the terms of the claim it refused.
+/// A claim as it was asked: its name and the terms that decide which form
+/// answers it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct HeldRefusal {
+pub struct ClaimTerms {
     pub name: String,
     pub attestation: bool,
     pub requires_verification: bool,
 }
 
-impl HeldRefusal {
+impl ClaimTerms {
+    fn of(claim: &sid_core::models::consent::ClaimRequest) -> Self {
+        Self {
+            name: claim.claim_name.clone(),
+            attestation: claim.claim_type == sid_core::models::consent::ClaimType::Attestation,
+            requires_verification: claim.requires_verification,
+        }
+    }
+
     fn answers(&self, claim: &crate::disclosure_request::RequestedClaim) -> bool {
         self.name == claim.name
             && self.attestation == (claim.kind == ClaimKind::Attestation)
@@ -154,7 +168,6 @@ impl HeldAnswer {
         source: Option<Uuid>,
         claims: &[sid_core::models::consent::ClaimRequest],
     ) -> Option<Self> {
-        use sid_core::models::consent::ClaimType;
         let decision = statement.disclosure?;
         if decision.reuse.is_some() {
             return None;
@@ -173,12 +186,10 @@ impl HeldAnswer {
             .iter()
             .filter_map(|name| {
                 // The admitted statement refuses only claims it was asked.
-                let claim = claims.iter().find(|c| c.claim_name == *name)?;
-                Some(HeldRefusal {
-                    name: name.clone(),
-                    attestation: claim.claim_type == ClaimType::Attestation,
-                    requires_verification: claim.requires_verification,
-                })
+                claims
+                    .iter()
+                    .find(|c| c.claim_name == *name)
+                    .map(ClaimTerms::of)
             })
             .collect();
         Some(Self {
@@ -187,6 +198,7 @@ impl HeldAnswer {
             revision: decision.revision,
             complete: decision.complete,
             root: statement.merkle_root,
+            answered: claims.iter().map(ClaimTerms::of).collect(),
             declined,
             disclosed_fields: statement.disclosed_fields.clone(),
             attestations,
@@ -241,18 +253,29 @@ impl HeldAnswer {
                 }
             }
         }
-        // Whole only when every held field, evidence and refusal answers
-        // this request.
-        let covers_all = self.disclosed_fields.len() == disclosed_fields.len()
-            && self.attestations.len() == attestations.len()
-            && self.confirmations.len() == confirmations.len()
-            && self.declined.len() == declined.len();
+        // Whole only when the answer was whole for a request whose every
+        // claim this request asks under the same terms: the signed decision
+        // decided absent fields too, so held evidence cannot tell.
+        let asks_all = self
+            .answered
+            .iter()
+            .all(|asked| request.claims.iter().any(|claim| asked.answers(claim)));
         Self {
             source: self.source,
             binding: self.binding,
             revision: self.revision,
-            complete: self.complete && covers_all,
+            complete: self.complete && asks_all,
             root: self.root,
+            answered: request
+                .claims
+                .iter()
+                .filter(|claim| self.answered.iter().any(|asked| asked.answers(claim)))
+                .map(|claim| ClaimTerms {
+                    name: claim.name.clone(),
+                    attestation: claim.kind == ClaimKind::Attestation,
+                    requires_verification: claim.requires_verification,
+                })
+                .collect(),
             declined,
             disclosed_fields,
             attestations,
