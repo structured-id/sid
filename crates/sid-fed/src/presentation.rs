@@ -103,6 +103,11 @@ pub enum PresentationError {
     /// holds under the condition of this request.
     #[error("the reference to held evidence is refused: {0}")]
     Reference(&'static str),
+    /// The entry offered a held answer this recipient no longer holds as
+    /// offered (lost or replaced since): nothing is decided against the
+    /// holder, and a fresh entry receives the ordinary delivery.
+    #[error("the held answer the entry offered is no longer held")]
+    HeldAnswerChanged,
 }
 
 /// One field's source evidence as presented: the source's signed statement,
@@ -835,6 +840,21 @@ impl Statement {
         // One projection of the held answer on this request decides the
         // match, the decision and the evidence carried.
         let held = condition.held.projected(request);
+        // The answer held now is still the one offered; otherwise it was
+        // lost or replaced here since, which refuses nothing to the holder.
+        let derived = held.digest(&crate::held_disclosure::ConditionContext {
+            request,
+            recipient: expected.recipient,
+        });
+        let offered_held = derived.is_some_and(|d| bool::from(offered.ct_eq(&d)));
+        if !offered_held {
+            return Err(PresentationError::HeldAnswerChanged);
+        }
+        // The held answer is the offered one: a reference or decision that
+        // does not match it is a wrong answer, not a lost copy.
+        if !bool::from(reference.ct_eq(&offered)) {
+            return Err(refused("to another answer than the one held"));
+        }
         if held.source != source
             || held.binding != self.binding
             || held.root != self.merkle_root
@@ -843,17 +863,6 @@ impl Statement {
             || held.declined_names() != self.declined
         {
             return Err(refused("under another decision than the held answer's"));
-        }
-        let derived = held
-            .digest(&crate::held_disclosure::ConditionContext {
-                request,
-                recipient: expected.recipient,
-            })
-            .ok_or(refused("to a held answer that cannot be read"))?;
-        let offered_held: bool = offered.ct_eq(&derived).into();
-        let answered_offer: bool = reference.ct_eq(&offered).into();
-        if !(offered_held && answered_offer) {
-            return Err(refused("to another answer than the one held"));
         }
         let attestations = held.presented_attestations()?;
         let attestation_entries = held.attestation_entries();

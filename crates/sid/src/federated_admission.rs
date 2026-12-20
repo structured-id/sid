@@ -107,12 +107,28 @@ pub enum Refused {
     /// A dependency could not answer; the same return may be retried.
     #[error("not decided now: {0}")]
     Unavailable(String),
+    /// The entry offered a held answer and the presentation referred to it,
+    /// but this installation no longer holds that answer as offered: a
+    /// fresh entry receives the ordinary delivery.
+    #[error("the held answer the entry offered is no longer held")]
+    HeldAnswerLost,
 }
 
 impl Refused {
     /// Whether the same return may be retried: nothing was refused.
     pub const fn retryable(&self) -> bool {
         matches!(self, Self::Unavailable(_))
+    }
+
+    /// Whether the return answered by reference to a held answer this
+    /// installation no longer holds as offered (lost or replaced since):
+    /// nothing was refused to the holder, and a fresh entry receives the
+    /// ordinary delivery. A reference that is otherwise wrong is a refusal.
+    pub fn held_answer_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::HeldAnswerLost | Self::Disclosure(MergeError::ReferenceLost)
+        )
     }
 }
 
@@ -574,6 +590,11 @@ pub async fn admit(
             match e {
                 // The evidence to decide on is missing now, not refused.
                 e if e.undecided() => unavailable(e),
+                // A reference this entry invited, to an answer no longer
+                // held as offered: recovered by a fresh entry, not refused.
+                RecipientError::Presentation(PresentationError::HeldAnswerChanged) => {
+                    Refused::HeldAnswerLost
+                }
                 RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
                     Refused::RequiredNotDisclosed(claim)
                 }

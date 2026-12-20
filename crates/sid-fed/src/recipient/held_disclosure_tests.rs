@@ -428,27 +428,22 @@ async fn a_reference_names_only_the_offered_answer() {
         refused(accept(&recipient, &substituted, REPEAT, &claims, Some(&condition)).await),
         PresentationError::Reference(_)
     ));
-    // The held answer swapped under the offered condition.
+    // The held answer replaced here since it was offered: the copy is lost,
+    // not refused, so the entry can start again for the ordinary delivery.
     let swapped = Condition {
         request: condition.request.clone(),
         held: other.clone(),
     };
     assert!(matches!(
         refused(accept(&recipient, &by_reference, REPEAT, &claims, Some(&swapped)).await),
-        PresentationError::Reference(_)
+        PresentationError::HeldAnswerChanged
     ));
 
     // The same answer offered in another request context (another client)
-    // is another condition.
-    let (_, elsewhere) = offer(&held, &claims, "another-client");
+    // is another condition: the reference to the first is refused, though
+    // the recipient still holds the answer.
+    let (other_context, elsewhere) = offer(&held, &claims, "another-client");
     assert_ne!(elsewhere, digest, "the request context is named");
-    let other_context = Condition {
-        request: DisclosureRequest {
-            client_id: "another-client".into(),
-            ..condition.request.clone()
-        },
-        held: held.clone(),
-    };
     assert!(matches!(
         refused(
             accept(

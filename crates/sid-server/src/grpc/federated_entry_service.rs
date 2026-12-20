@@ -327,7 +327,7 @@ impl FederatedEntryServiceImpl {
             // The decision a presentation states belongs to the use the
             // entry was started for (the continued client and its target),
             // kept with the entry; a page of the host continues none.
-            let resolved = resolve(
+            let resolved = match resolve(
                 self.storage.as_ref(),
                 self.identities.as_ref(),
                 &step.issuer,
@@ -337,6 +337,21 @@ impl FederatedEntryServiceImpl {
                 std::time::SystemTime::now(),
             )
             .await
+            {
+                // The answer the entry referred to was lost or replaced
+                // here since it was offered: nothing was decided against the
+                // holder. One further entry asks for the same requirements
+                // with a fresh challenge and no held answer, so the issuer
+                // delivers the ordinary answer; no session exists yet.
+                Err(refused) if refused.held_answer_lost() => {
+                    warn!(error = %refused, "held answer lost before admission");
+                    return self
+                        .begin(step, continuation.url(), &returned.requested)
+                        .await
+                        .ok_or_else(Refusal::retry);
+                }
+                other => other,
+            }
             .map_err(|refused| {
                 if refused.retryable() {
                     warn!(error = %refused, "returned identity not decided");
