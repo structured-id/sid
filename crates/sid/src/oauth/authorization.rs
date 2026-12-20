@@ -643,11 +643,14 @@ impl OAuth {
         let acr_values = request.acr_values.clone();
         let admitted = self.admit(client, issuer, session, request, None).await?;
         // The holder's consent, read once: it decides both whether a review
-        // is owed and what the code is issued on.
-        let held = self
+        // is owed and what the code is issued on. An outside identity's
+        // consent covers only what its kept snapshot still holds: a field a
+        // replacement removed owes a new review.
+        let committed = self
             .storage
             .get_consent_by_client(session.profile_id, &client.client_id)
             .await?;
+        let held = self.as_kept(session.profile_id, committed).await?;
         if consent_asked
             || self
                 .consent_owed(
@@ -1301,11 +1304,13 @@ impl OAuth {
                     )
                     .await?;
                 // The consent the decision committed, read once for both
-                // questions below.
-                let held = self
+                // questions below, as the kept snapshot of an outside
+                // identity still supports it.
+                let committed = self
                     .storage
                     .get_consent_by_client(session.profile_id, &client.client_id)
                     .await?;
+                let held = self.as_kept(session.profile_id, committed).await?;
                 // The holder decided on the site's request: one refusing what
                 // it requires is answered with access_denied, before any
                 // Binding exists.

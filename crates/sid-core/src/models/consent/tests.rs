@@ -196,6 +196,87 @@ fn held(values: Vec<(&'static str, DisclosedValue)>) -> ClaimValues {
     }
 }
 
+// A consent given to a client before a replacement discloses only what the
+// kept snapshot still holds: after a whole replacement at the same root
+// that removed the email, or kept only its confirmation, the static grant
+// for the address discloses nothing; a changed address is not filled in;
+// the given name the snapshot still holds stays disclosed; a part of a new
+// revision supplies no value of the older one. Bug prevented: an earlier
+// grant handing a removed or replaced address to UserInfo, a refresh or a
+// new code after the holder withdrew it.
+#[test]
+fn test_a_consent_discloses_only_what_the_kept_snapshot_holds() {
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let address = "alice@sid.example.com";
+    let mut consent = ConsentRecord::new(reference.id, "app");
+    consent.status = ConsentStatus::Active;
+    for (name, value) in [("email", address), ("given_name", "Alice")] {
+        let mut grant = ClaimGrant::new(consent.id, name, ClaimType::Data, ConsentMode::Static);
+        grant.disclosed = Some(DisclosedValue {
+            value: value.into(),
+            verified: None,
+        });
+        consent.grants.push(grant);
+    }
+    let disclosed = |held: &ConsentRecord, name: &str| {
+        held.grants
+            .iter()
+            .find(|g| g.claim_name == name)
+            .and_then(|g| g.disclosed.clone())
+            .map(|d| d.value)
+    };
+    // Unchanged: both stay.
+    let same = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(
+            &reference,
+            1,
+            true,
+            &[("email", address), ("given_name", "Alice")],
+        )),
+    );
+    let held = consent.within(&same);
+    assert_eq!(disclosed(&held, "email").as_deref(), Some(address));
+    assert_eq!(disclosed(&held, "given_name").as_deref(), Some("Alice"));
+    // The email removed by a whole replacement at the same root.
+    let removed = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(&reference, 2, true, &[("given_name", "Alice")])),
+    );
+    let held = consent.within(&removed);
+    assert_eq!(disclosed(&held, "email"), None);
+    assert_eq!(disclosed(&held, "given_name").as_deref(), Some("Alice"));
+    // A changed address is not filled in for the static grant.
+    let changed = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(
+            &reference,
+            2,
+            true,
+            &[("email", "bob@sid.example.com"), ("given_name", "Alice")],
+        )),
+    );
+    assert_eq!(disclosed(&consent.within(&changed), "email"), None);
+    // A part of a newer revision that does not show the email supplies no
+    // value of the older revision.
+    let part = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(&reference, 3, false, &[("given_name", "Alice")])),
+    );
+    assert_eq!(disclosed(&consent.within(&part), "email"), None);
+    // Nothing is written: the committed consent is unchanged.
+    assert_eq!(disclosed(&consent, "email").as_deref(), Some(address));
+}
+
 // A Federated reference states a verification only from its source's
 // verified evidence, while it stands: a verified email answers a value
 // request, a verification request and one requiring the verification; an

@@ -389,6 +389,42 @@ impl OAuth {
         profile: sid_core::models::ProfileId,
         client_id: &str,
     ) -> Result<Option<sid_core::models::ConsentRecord>, SidError> {
+        let held = self.committed_disclosure(profile, client_id).await?;
+        self.as_kept(profile, held).await
+    }
+
+    /// `held`, the consent of `profile`, as its kept snapshot supports it
+    /// now when `profile` is an outside identity's reference: a grant
+    /// discloses nothing a replacement removed or changed (see
+    /// [`sid_core::models::ConsentRecord::within`]). A local Profile's
+    /// consent is answered as committed.
+    pub(crate) async fn as_kept(
+        &self,
+        profile: sid_core::models::ProfileId,
+        held: Option<sid_core::models::ConsentRecord>,
+    ) -> Result<Option<sid_core::models::ConsentRecord>, SidError> {
+        let Some(consent) = held else {
+            return Ok(None);
+        };
+        let federated = self
+            .storage
+            .get_profile(profile)
+            .await?
+            .is_some_and(|p| p.profile_type == sid_core::models::ProfileType::Federated);
+        if !federated {
+            return Ok(Some(consent));
+        }
+        let current = self.current_values(profile).await?;
+        Ok(Some(consent.within(&current)))
+    }
+
+    /// [`Self::held_disclosure`] as committed, before its kept snapshot is
+    /// applied.
+    async fn committed_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        client_id: &str,
+    ) -> Result<Option<sid_core::models::ConsentRecord>, SidError> {
         let mut held = self
             .storage
             .get_consent_by_client(profile, client_id)

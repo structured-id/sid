@@ -826,6 +826,28 @@ impl ConsentRecord {
         })
     }
 
+    /// This consent as an outside identity's kept snapshot `current` still
+    /// supports it: each grant keeps its approved value only while the
+    /// snapshot answers the grant's claim with that same value and form. A
+    /// field or proof a replacement removed, a value it changed, or a value
+    /// only an earlier revision held is disclosed by no grant, not even one
+    /// given before (identity-model.md, recipient account: removed fields
+    /// are unavailable to that use through an earlier client grant); a new
+    /// value is never filled in for a static grant, and nothing is written.
+    pub fn within(&self, current: &ClaimValues) -> Self {
+        let mut held = self.clone();
+        for grant in held.grants.iter_mut().filter(|g| g.is_active()) {
+            let supported = disclosed_for(
+                &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
+                current,
+            );
+            if grant.disclosed.is_some() && supported != grant.disclosed {
+                grant.disclosed = None;
+            }
+        }
+        held
+    }
+
     /// What this consent's subscriptions deliver from `current`, the claim
     /// values the Profile holds now ([`claim_values`]). When `current` is
     /// only part of a revision (an outside identity's partial disclosure),
