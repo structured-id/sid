@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Mail of the authentication links an installation issues: sign-in links
-//! and password reset links (codes are mailed by
-//! [`sid_authn::auth_mail::CodeMail`]). The delivery work names only its
-//! session; the handler reads that session when it runs, so the token and
-//! the mail exist only in the attempt. A link no longer usable (consumed,
-//! expired) sends nothing; every retry of a usable one sends the same link
-//! to the address bound at the request.
+//! Mail of the authentication messages an installation issues: sign-in
+//! links, password reset links and codes ([`CodeMail`], the one handler
+//! `sid-authn` keeps, named here for a host composing the engine). The
+//! delivery work names only its session; the handler reads that session
+//! when it runs, so the secret and the mail exist only in the attempt. A
+//! link no longer usable (consumed, expired) sends nothing; every retry of
+//! a usable one sends the same link to the address bound at the request.
 //!
 //! Rendering and sending are the host's ([`AuthMailDelivery`]): its
 //! templates and its email provider. What is owed, to whom, until when, and
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use secrecy::ExposeSecret;
+pub use sid_authn::auth_mail::CodeMail;
 use sid_authn::auth_mail::{AuthMailDelivery, AuthMessage, OwedMail, RETRIES, dispatch as send};
 use sid_authn::magic_link::{MagicLinkError, MagicLinkService};
 use sid_authn::otp::OTP_EMAIL_KIND;
