@@ -26,6 +26,10 @@ pub enum InstanceSecret {
     /// Not sealed by the key manager: the key-encryption key protects it, and
     /// rotating that key rewraps the same data key in place.
     InstallationDek,
+    /// HMAC key naming a contact address in the limit on the codes mailed
+    /// to it: every replica counts one address alike, and no count holds
+    /// the address itself.
+    ContactLimitKey,
 }
 
 impl InstanceSecret {
@@ -38,6 +42,7 @@ impl InstanceSecret {
             Self::FederationSiteKey => "federation_site_key",
             Self::AccountClientKey => "account_client_key",
             Self::InstallationDek => "installation_dek",
+            Self::ContactLimitKey => "contact_limit_key",
         }
     }
 }

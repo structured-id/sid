@@ -830,12 +830,16 @@ impl Account {
                 // The session, its count, its email, this command's result
                 // and its audit commit together: one code for the command,
                 // whose record answers every later attempt.
+                // The local contact's target names its address, so the
+                // target is also the limit's key.
+                let target = confirmation_target(profile_id, &email);
                 let issued = self
                     .codes
                     .request_otp_recorded(
                         OtpPurpose::ContactConfirmation,
                         session,
-                        &confirmation_target(profile_id, &email),
+                        &target,
+                        &target,
                         CodeDestination::Email(&email.email),
                         |requested| {
                             let answered = answer(requested);
