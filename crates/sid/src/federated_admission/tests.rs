@@ -726,6 +726,172 @@ async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
     assert_eq!(names, [("given_name", Some("Vasily"))]);
 }
 
+// A held answer offered by the entry and referred to by the holder is told
+// apart at B from a wrong reference: with the copy kept, the reference
+// completes from it; with the copy replaced by a newer revision for that
+// use, or lost, B refuses nothing to the holder and asks for a fresh entry
+// (held answer lost); a reference to another answer than the offered one
+// is refused outright, kept copy or not. Bug prevented: a lost copy read
+// as an answer never asked for (a final refusal and a second login), or a
+// substituted reference starting the entry again.
+#[tokio::test]
+async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
+    use base64::Engine as _;
+    use sid_core::models::consent::{ClaimLevel as CoreLevel, ClaimType};
+    use sid_fed::disclosure_request::{
+        ClaimKind, ClaimLevel, ClaimSubscription, DisclosureRequest, RequestedClaim,
+    };
+    use sid_fed::held_disclosure::ConditionContext;
+    use sid_fed::test_support::{disclosed, personal_at};
+    const REPEAT: &str = "n-repeat-0S6_Wz";
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let subject = Uuid::now_v7();
+    let scope = use_scope("app", None);
+    let claims = [ClaimRequest::optional("given_name", ClaimType::Data)];
+    assert_eq!(claims[0].level, CoreLevel::Optional);
+    let pending = |presentation: &'_ [u8], challenge: &'static str, condition: Option<&'_ [u8]>| {
+        (
+            presentation.to_vec(),
+            challenge,
+            condition.map(<[u8]>::to_vec),
+        )
+    };
+    let run = |(jws, challenge, condition): (Vec<u8>, &'static str, Option<Vec<u8>>)| {
+        let i = &i;
+        let claims = &claims;
+        async move {
+            admit(
+                i.storage.as_ref(),
+                &i.recipient,
+                i.issuer.recipient_org,
+                &i.connection,
+                subject,
+                Pending {
+                    presentation: Some(&jws),
+                    challenge,
+                    verifier_context: &i.connection.callback,
+                    claims,
+                    condition: condition.as_deref(),
+                    use_scope: Some(scope),
+                },
+                SystemTime::now(),
+            )
+            .await
+        }
+    };
+    // The first entry delivers the given name whole for this use; kept.
+    let (tree, leaves) = profile_tree("Dmitry", "+380501234567");
+    let first = personal_at(subject, i.organization(), tree.root()).presentation_deciding(
+        CHALLENGE,
+        &i.connection.callback,
+        serde_json::json!({
+            "given_name": disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]),
+        }),
+        serde_json::json!({ "revision": 1, "complete": true }),
+    );
+    let admitted = run(pending(&first, CHALLENGE, None)).await.unwrap();
+    let reference = admitted.record.profile.id;
+    keep_disclosure(
+        i.storage.as_ref(),
+        reference,
+        &admitted.presented().unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // The repeat entry offers that held answer in its signed request.
+    let kept = i
+        .storage
+        .admitted_disclosure(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    let held = held_answer(&kept, subject, scope).expect("held for this use");
+    let unsigned = DisclosureRequest {
+        organization: i.organization(),
+        site: Uuid::now_v7(),
+        issuer: ISSUER.into(),
+        client_id: "app".into(),
+        redirect_uri: i.connection.callback.clone(),
+        nonce: REPEAT.into(),
+        state: "state-of-the-entry".into(),
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+        not_after: Timestamp::now().as_second() + 300,
+        claims: vec![RequestedClaim {
+            name: "given_name".into(),
+            kind: ClaimKind::Data,
+            level: ClaimLevel::Optional,
+            subscription: ClaimSubscription::None,
+            justification: None,
+            requires_verification: false,
+        }],
+        held_disclosure: None,
+    };
+    let digest = held
+        .condition(&ConditionContext {
+            request: &unsigned,
+            recipient: i.organization(),
+        })
+        .expect("a readable held answer");
+    let offered = DisclosureRequest {
+        held_disclosure: Some(digest),
+        ..unsigned
+    }
+    .payload();
+    let by_reference = |digest: [u8; 32]| {
+        personal_at(subject, i.organization(), tree.root()).presentation_deciding(
+            REPEAT,
+            &i.connection.callback,
+            serde_json::json!({}),
+            serde_json::json!({
+                "revision": 1,
+                "complete": true,
+                "reuse": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest),
+            }),
+        )
+    };
+    let reused = by_reference(digest);
+    let substituted = by_reference([0x5a; 32]);
+
+    // The copy kept: the reference completes from it.
+    let again = run(pending(&reused, REPEAT, Some(&offered))).await.unwrap();
+    assert!(again.presented().is_some_and(|p| p.by_reference));
+    // Another answer than the offered one: refused, not restarted.
+    let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
+    assert!(
+        matches!(&wrong, Err(e) if !e.held_answer_lost() && !e.retryable()),
+        "{wrong:?}"
+    );
+
+    // The copy replaced since the offer: a newer revision kept for the use.
+    let (newer, newer_leaves) = profile_tree("Vasily", "+380501234567");
+    let replacement = personal_at(subject, i.organization(), newer.root()).presentation_deciding(
+        CHALLENGE,
+        &i.connection.callback,
+        serde_json::json!({
+            "given_name": disclosed(&newer, "v1", "Vasily", &[0xa0; 32], 0, &newer_leaves[0]),
+        }),
+        serde_json::json!({ "revision": 2, "complete": true }),
+    );
+    let replaced = run(pending(&replacement, CHALLENGE, None)).await.unwrap();
+    keep_disclosure(
+        i.storage.as_ref(),
+        reference,
+        &replaced.presented().unwrap(),
+    )
+    .await
+    .unwrap();
+    let lost = run(pending(&reused, REPEAT, Some(&offered))).await;
+    assert!(matches!(&lost, Err(e) if e.held_answer_lost()), "{lost:?}");
+    // A wrong reference stays a refusal after the copy changed.
+    let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
+    assert!(
+        matches!(&wrong, Err(e) if !e.held_answer_lost()),
+        "{wrong:?}"
+    );
+}
+
 /// The same passport statement naming `source` as its organization.
 trait WithSource {
     fn with_source(self, source: Option<Uuid>) -> Self;
