@@ -178,6 +178,9 @@ struct StoredOtpSession {
     purpose: OtpPurpose,
     code_hash: String,
     target: String,
+    /// The request limit key the session was requested under; its resends
+    /// count against it too.
+    limit: String,
     expires_at: Timestamp,
     /// The current code's issue: a resent code gets a new one.
     issue: Uuid,
@@ -255,7 +258,9 @@ impl OtpService {
             CodeDestination::Email(address) => Some(address.to_string()),
             CodeDestination::None => None,
         };
-        let (session, code) = self.issue(purpose, session_id, target, destination).await?;
+        let (session, code) = self
+            .issue(purpose, session_id, target, target, destination)
+            .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let email = Self::email(session_id, &session);
         // The session and its mail commit together: a code is never stored
@@ -301,7 +306,9 @@ impl OtpService {
             CodeDestination::Email(address) => Some(address.to_string()),
             CodeDestination::None => None,
         };
-        let (session, _code) = self.issue(purpose, session_id, target, destination).await?;
+        let (session, _code) = self
+            .issue(purpose, session_id, target, limit, destination)
+            .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let requested = Self::requested(session_id);
         let ctx = record(&requested).with_work(Self::email(session_id, &session));
@@ -384,11 +391,11 @@ impl OtpService {
             return Ok(None);
         };
         let previous = &current.session;
-        self.admit_request(&previous.target).await?;
+        self.admit_request(&previous.limit).await?;
         // The new code goes to the mailbox the request bound.
         let to = self.open_delivery(*session_id, previous).await?.to;
         let (session, code) = self
-            .issue(purpose, *session_id, &previous.target, to)
+            .issue(purpose, *session_id, &previous.target, &previous.limit, to)
             .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let email = Self::email(*session_id, &session);
@@ -466,11 +473,11 @@ impl OtpService {
             .map_err(|_| OtpError::Sealed("the sealed delivery is malformed".into()))
     }
 
-    /// Count one request for `target`, refused past the limit.
-    async fn admit_request(&self, target: &str) -> Result<(), OtpError> {
+    /// Count one request under the limit key `limit`, refused past the limit.
+    async fn admit_request(&self, limit: &str) -> Result<(), OtpError> {
         let requests = self
             .ceremonies
-            .count_in_window(REQUESTS, target, RATE_LIMIT_WINDOW)
+            .count_in_window(REQUESTS, limit, RATE_LIMIT_WINDOW)
             .await
             .map_err(store_error("rate limit"))?;
         if requests > RATE_LIMIT_MAX {
@@ -488,6 +495,7 @@ impl OtpService {
         purpose: OtpPurpose,
         session_id: Uuid,
         target: &str,
+        limit: &str,
         destination: Option<String>,
     ) -> Result<(StoredOtpSession, String), OtpError> {
         let code = generate_otp_code();
@@ -527,6 +535,7 @@ impl OtpService {
                 purpose,
                 code_hash,
                 target: target.to_string(),
+                limit: limit.to_string(),
                 expires_at,
                 issue,
                 sealed_delivery,

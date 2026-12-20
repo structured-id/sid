@@ -829,6 +829,43 @@ async fn a_request_counts_against_its_limit_key() {
     assert_eq!(store.read_count(REQUESTS, "contact:a").await.unwrap(), 0);
 }
 
+/// A resend counts against the limit key its session was requested under,
+/// not its target. Bug prevented: a mailbox whose limit is spent still gets
+/// more codes through resends counted against each session's own target.
+#[tokio::test]
+async fn a_resend_counts_against_its_sessions_limit_key() {
+    let store = store().await;
+    let service = replica(&store);
+    let session = Uuid::now_v7();
+    service
+        .request_otp_recorded(
+            OtpPurpose::ContactConfirmation,
+            session,
+            "contact:resent",
+            "limit:resent-mailbox",
+            CodeDestination::Email("box@sid.example.com"),
+            |_| sid_core::models::AuditEntry::system("test", "code").into(),
+        )
+        .await
+        .unwrap();
+    service
+        .resend_otp(OtpPurpose::ContactConfirmation, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .read_count(REQUESTS, "limit:resent-mailbox")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store.read_count(REQUESTS, "contact:resent").await.unwrap(),
+        0
+    );
+}
+
 /// An address that routes to no account gets a session and a mail work like
 /// any other, so neither tells the two apart, but the work sends nothing:
 /// there is no mailbox to send it to.
