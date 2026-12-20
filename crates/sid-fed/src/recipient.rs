@@ -105,6 +105,16 @@ pub struct Accepted {
     pub authorities: Option<StatusEvidence>,
 }
 
+/// What was known of a field signer's withdrawal when its evidence was
+/// accepted: by its issuer's status and by the authorities above it, under
+/// the recipient's policy. Stale or unknown status the policy admitted is
+/// recorded as such, never as shown good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerStanding {
+    pub issuer: StatusEvidence,
+    pub authorities: StatusEvidence,
+}
+
 /// An accepted presentation: its passport, as [`Accepted`], and the fields
 /// the holder disclosed in it, each proven in the Profile the passport
 /// certifies. A presentation of identity alone discloses none.
@@ -124,6 +134,9 @@ pub struct AcceptedPresentation {
     /// recipient to retain once the entry commits; none for identity alone
     /// and for an answer by reference, which carried none of its own.
     pub held: Option<crate::held_disclosure::HeldAnswer>,
+    /// Each field signer's standing, by the attested field's name, for the
+    /// record of the admission.
+    pub signers: Vec<(String, SignerStanding)>,
 }
 
 /// How a composition checks the signatures of what is presented: of a
@@ -1038,7 +1051,7 @@ impl<V: Verdict> Recipient<V> {
         source: crate::field_attestation::FieldSource,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<(), RecipientError> {
+    ) -> Result<SignerStanding, RecipientError> {
         let now = seconds(at)?;
         let view = self.view(now).await?;
         if view.held.anchors.is_empty() {
@@ -1058,21 +1071,26 @@ impl<V: Verdict> Recipient<V> {
             at,
         )
         .map_err(RecipientError::Path)?;
-        authorities_standing(&view.held, &accepted.path, None, policy.authorities, now)?;
+        let (authorities, _) =
+            authorities_standing(&view.held, &accepted.path, None, policy.authorities, now)?;
         let organization = match source {
             crate::field_attestation::FieldSource::Platform => None,
             crate::field_attestation::FieldSource::Organization(organization) => Some(organization),
         };
-        self.issued_standing(
-            &view,
-            (allocation, organization),
-            &accepted.path,
-            &serial_of(certificate)?,
-            (policy, at),
-        )
-        .await?
-        .map_err(RecipientError::Status)?;
-        Ok(())
+        let (issuer, _) = self
+            .issued_standing(
+                &view,
+                (allocation, organization),
+                &accepted.path,
+                &serial_of(certificate)?,
+                (policy, at),
+            )
+            .await?
+            .map_err(RecipientError::Status)?;
+        Ok(SignerStanding {
+            issuer,
+            authorities,
+        })
     }
 
     /// The SID purposes read under `allocation`, with the isolated field
@@ -1198,20 +1216,31 @@ impl<V: Verdict> Recipient<V> {
             .statement
             .effective(expected, accepted.passport.source_org)
             .map_err(RecipientError::Presentation)?;
+        let mut signers = Vec::with_capacity(effective.attestations.len());
         for attestation in &effective.attestations {
-            self.accept_field_signer(
-                (&attestation.signer, &attestation.chain),
-                attestation.attestation.source,
-                policy,
-                at,
-            )
-            .await
-            .map_err(|e| {
-                RecipientError::Presentation(PresentationError::Attestation(
-                    attestation.name.clone(),
-                    e.to_string(),
-                ))
-            })?;
+            let standing = self
+                .accept_field_signer(
+                    (&attestation.signer, &attestation.chain),
+                    attestation.attestation.source,
+                    policy,
+                    at,
+                )
+                .await
+                .map_err(|e| {
+                    // Evidence that cannot be decided now (a signer's
+                    // status not fresh enough and not readable) stays
+                    // undecided, so the same entry may be retried; a known
+                    // withdrawal or an invalid signer is a refusal.
+                    if e.undecided() {
+                        e
+                    } else {
+                        RecipientError::Presentation(PresentationError::Attestation(
+                            attestation.name.clone(),
+                            e.to_string(),
+                        ))
+                    }
+                })?;
+            signers.push((attestation.name.clone(), standing));
         }
         let admitted = presented
             .complete_with(&effective, &self.verdict, &accepted.passport, expected, at)
@@ -1227,6 +1256,7 @@ impl<V: Verdict> Recipient<V> {
             disclosure: presented.statement.disclosure,
             declined: presented.statement.declined,
             held,
+            signers,
         })
     }
 
