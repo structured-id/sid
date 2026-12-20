@@ -113,6 +113,37 @@ parse_stored!(
     [Provisioning, Administration]
 );
 
+/// What the issuer registered this installation's client as, stated by
+/// whoever registered it: an ordinary OpenID Connect client, or the client
+/// of a federation site, whose every entry the issuer serves only with the
+/// site's signed request. It is the registration's purpose, not a right of
+/// admission nor a copy of the site's enrollment, and it never changes
+/// with the connection: another purpose is another registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRegistration {
+    /// An ordinary client: entries carry no site request.
+    Ordinary,
+    /// A federation site's client: each entry carries the site's signed
+    /// request, the empty one included.
+    FederationSite,
+}
+
+impl ClientRegistration {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::FederationSite => "federation_site",
+        }
+    }
+}
+
+parse_stored!(
+    ClientRegistration,
+    "entry connection client registration",
+    [Ordinary, FederationSite]
+);
+
 /// How this installation authenticates as the issuer's client, with the
 /// credential it does so with. The method is the one actually registered at
 /// the issuer.
@@ -214,6 +245,8 @@ pub struct EntryConnection {
     pub use_return: Option<String>,
     /// This installation's client id at the issuer.
     pub client_id: String,
+    /// What the issuer registered that client as; never changes.
+    pub client_registration: ClientRegistration,
     pub credential: ClientCredential,
     /// Whether entries are started and completed through it now.
     pub enabled: bool,
@@ -227,12 +260,14 @@ pub struct EntryConnection {
 impl EntryConnection {
     /// Whether `changed` is this same registration with only what may
     /// change: its name, its client and credential, and whether it is
-    /// enabled. Its handle, owner, issuer, source, recipient issuer,
-    /// callback and use return are its identity.
+    /// enabled. Its handle, owner, issuer, client registration, source,
+    /// recipient issuer, callback and use return are its identity: a client
+    /// replaced within it keeps the registration's purpose.
     pub fn same_registration(&self, changed: &Self) -> bool {
         self.handle == changed.handle
             && self.owner == changed.owner
             && self.issuer == changed.issuer
+            && self.client_registration == changed.client_registration
             && self.source == changed.source
             && self.recipient_issuer == changed.recipient_issuer
             && self.callback == changed.callback

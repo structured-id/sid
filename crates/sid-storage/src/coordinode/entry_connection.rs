@@ -6,8 +6,8 @@
 use async_trait::async_trait;
 use coordinode_core::graph::types::Value;
 use sid_core::models::{
-    ClientCredential, ConnectionOwner, EntryConnection, EntryHandle, IssuerId, MutationContext,
-    OrgId,
+    ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection, EntryHandle, IssuerId,
+    MutationContext, OrgId,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_keys::EncryptedField;
@@ -22,7 +22,8 @@ use super::{
 
 const FIELDS: &str = "c.handle AS handle, c.owner AS owner, c.name AS name, c.issuer AS issuer,
     c.source AS source, c.recipient_issuer AS recipient_issuer, c.callback AS callback,
-    c.use_return AS use_return, c.client_id AS client_id, c.credential_method AS credential_method,
+    c.use_return AS use_return, c.client_id AS client_id,
+    c.client_registration AS client_registration, c.credential_method AS credential_method,
     c.credential AS credential, c.enabled AS enabled, c.revision AS revision,
     c.created_at AS created_at, c.updated_at AS updated_at";
 
@@ -61,6 +62,7 @@ fn connection_of(row: &Row) -> SidResult<EntryConnection> {
         callback: get_text(row, "callback")?,
         use_return: get_opt_text(row, "use_return")?,
         client_id: get_text(row, "client_id")?,
+        client_registration: get_parsed::<ClientRegistration>(row, "client_registration")?,
         credential,
         enabled: get_bool(row, "enabled")?,
         revision: u64::try_from(get_int(row, "revision")?)
@@ -168,6 +170,7 @@ impl EntryConnectionStore for CoordinodeBackend {
                 "CREATE (c:SidEntryConnection {handle: $handle, owner: $owner, name: $name,
                      issuer: $issuer, source: $source, recipient_issuer: $recipient_issuer,
                      callback: $callback, use_return: $use_return, client_id: $client_id,
+                     client_registration: $client_registration,
                      credential_method: $credential_method, credential: $credential,
                      enabled: $enabled, revision: $revision, created_at: $created_at,
                      updated_at: $updated_at})",
@@ -181,6 +184,10 @@ impl EntryConnectionStore for CoordinodeBackend {
                     )
                     .with("callback", Value::String(connection.callback.clone()))
                     .with("use_return", opt_text(connection.use_return.as_deref()))
+                    .with(
+                        "client_registration",
+                        Value::String(connection.client_registration.as_str().to_owned()),
+                    )
                     .with(
                         "revision",
                         Value::Int(i64::try_from(connection.revision).map_err(|e| {

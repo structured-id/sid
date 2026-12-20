@@ -770,6 +770,9 @@ async fn integrations(source: &SqliteBackend, profile: &Profile) {
             callback: format!("https://sid.example.com/i/handle/auth/federation/{handle}/callback"),
             use_return: Some("https://source.sid.example.com/corporate-use/return".into()),
             client_id: "recipient-client".into(),
+            // The purpose that is not the first variant, so a move that
+            // dropped it would not read back as stored.
+            client_registration: sid_core::models::ClientRegistration::FederationSite,
             credential: ClientCredential::SecretBasic(sid_keys::EncryptedField {
                 ciphertext: vec![5; 48],
                 nonce: [5; 12],

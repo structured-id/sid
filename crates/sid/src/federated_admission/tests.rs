@@ -75,6 +75,9 @@ async fn installed(owner: ConnectionOwner, source: Option<OrgId>) -> Installed {
         callback: format!("{}/auth/federation/{handle}/callback", issuer.canonical_url),
         use_return: None,
         client_id: "recipient-client".into(),
+        // Admission reads what the token proves, not the registration's
+        // purpose: these entries hold for either.
+        client_registration: sid_core::models::ClientRegistration::FederationSite,
         credential: ClientCredential::SecretBasic(sid_keys::EncryptedField {
             ciphertext: vec![5; 48],
             nonce: [5; 12],

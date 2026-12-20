@@ -19,6 +19,7 @@ fn connection(issuer: &str, source: Option<OrgId>) -> EntryConnection {
         callback: "https://sid.example.com/auth/federation/callback".into(),
         use_return: None,
         client_id: "client".into(),
+        client_registration: sid_core::models::ClientRegistration::Ordinary,
         credential: ClientCredential::SecretBasic(EncryptedField {
             ciphertext: vec![1; 48],
             nonce: [1; 12],

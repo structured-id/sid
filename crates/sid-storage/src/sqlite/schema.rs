@@ -2201,6 +2201,8 @@ CREATE TABLE IF NOT EXISTS entry_connections (
     callback          TEXT NOT NULL,
     use_return        TEXT,
     client_id         TEXT NOT NULL,
+    client_registration TEXT NOT NULL
+                      CHECK (client_registration IN ('ordinary', 'federation_site')),
     credential_method TEXT NOT NULL CHECK (credential_method IN ('client_secret_basic')),
     credential        BLOB NOT NULL,
     enabled           INTEGER NOT NULL CHECK (enabled IN (0, 1)),

@@ -27,8 +27,9 @@ use sid_core::models::entry_connection::{
     CALLBACK, MAX_NAME, credential_context, is_issuer_identifier, is_use_return,
 };
 use sid_core::models::{
-    AuditEntry, ClientCredential, ConnectionOwner, EntryConnection, EntryHandle, MutationContext,
-    OidcIssuer, OperationCompletion, OperationContext, OperationKey, OrgId,
+    AuditEntry, ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection,
+    EntryHandle, MutationContext, OidcIssuer, OperationCompletion, OperationContext, OperationKey,
+    OrgId,
 };
 use sid_keys::KeyManager;
 use sid_plugin::storage::StorageBackend;
@@ -129,6 +130,24 @@ fn handle_of(text: &str) -> Result<EntryHandle, EntryConnectionError> {
     EntryHandle::parse(text).map_err(|e| invalid("handle", e.to_string()))
 }
 
+/// The client registration a request states; unspecified or unknown is
+/// refused, never read as an ordinary client.
+fn registration_of(wire: i32) -> Result<ClientRegistration, EntryConnectionError> {
+    match v1::EntryClientRegistration::try_from(wire) {
+        Ok(v1::EntryClientRegistration::Ordinary) => Ok(ClientRegistration::Ordinary),
+        Ok(v1::EntryClientRegistration::FederationSite) => Ok(ClientRegistration::FederationSite),
+        _ => Err(EntryConnectionError::MissingField("client_registration")),
+    }
+}
+
+/// The wire form of `registration`.
+fn wire_registration(registration: ClientRegistration) -> v1::EntryClientRegistration {
+    match registration {
+        ClientRegistration::Ordinary => v1::EntryClientRegistration::Ordinary,
+        ClientRegistration::FederationSite => v1::EntryClientRegistration::FederationSite,
+    }
+}
+
 /// The exact redirect URI every connection of `issuer` registers.
 fn callback(issuer: &OidcIssuer) -> String {
     format!("{}{CALLBACK}", issuer.canonical_url)
@@ -146,6 +165,9 @@ pub struct Provisioned {
     pub source: Option<OrgId>,
     /// This installation's client id at the issuer.
     pub client_id: String,
+    /// What the issuer registered that client as, as the provisioning that
+    /// registered it states.
+    pub client_registration: ClientRegistration,
     /// The client secret registered for it.
     pub client_secret: SecretString,
     /// Where a holder returns to the authority's side after authenticating
@@ -287,6 +309,9 @@ impl EntryConnections {
         if req.client_secret.is_empty() {
             return Err(EntryConnectionError::MissingField("client_secret"));
         }
+        // Stated by the administrator who registered the client: an unstated
+        // purpose is never taken for an ordinary client.
+        let client_registration = registration_of(req.client_registration)?;
         let source = req
             .source_organization
             .as_ref()
@@ -321,6 +346,7 @@ impl EntryConnections {
                 // An administrator's connection coordinates no holder use.
                 use_return: None,
                 client_id: req.client_id.clone(),
+                client_registration,
                 credential: self.seal(handle, &req.client_secret).await?,
                 enabled: req.enabled,
                 revision: 0,
@@ -600,8 +626,13 @@ impl EntryConnections {
                 "an https URL without query or fragment",
             ));
         }
+        // The same provisioning again is the same issuer, client and purpose
+        // of its registration; any other is another authority, refused.
         let established = |set: EntryConnection| {
-            if set.issuer == authority.issuer {
+            if set.issuer == authority.issuer
+                && set.client_id == authority.client_id
+                && set.client_registration == authority.client_registration
+            {
                 Ok(set)
             } else {
                 Err(EntryConnectionError::Established)
@@ -622,6 +653,7 @@ impl EntryConnections {
             callback: callback(issuer),
             use_return: authority.use_return.clone(),
             client_id: authority.client_id.clone(),
+            client_registration: authority.client_registration,
             credential: self
                 .seal(handle, authority.client_secret.expose_secret())
                 .await?,
@@ -694,6 +726,7 @@ fn view(connection: &EntryConnection, issuers: &[OidcIssuer]) -> v1::EntryConnec
             .unwrap_or_default(),
         callback: connection.callback.clone(),
         client_id: connection.client_id.clone(),
+        client_registration: wire_registration(connection.client_registration) as i32,
         enabled: connection.enabled,
         revision: connection.revision,
         created_at: Some(to_timestamp(connection.created_at)),

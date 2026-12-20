@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use sid_core::models::{
-    ClientCredential, ConnectionOwner, EntryConnection, EntryHandle, IssuerId, MutationContext,
-    OrgId,
+    ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection, EntryHandle, IssuerId,
+    MutationContext, OrgId,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_keys::EncryptedField;
@@ -29,6 +29,7 @@ fn connection_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<EntryConnection> {
         .map(EntryHandle::from_bytes)
         .map_err(|_| SidError::Storage("a stored entry connection handle".into()))?;
     let owner: String = col(row, "owner")?;
+    let registration: String = col(row, "client_registration")?;
     let method: String = col(row, "credential_method")?;
     let credential: Vec<u8> = col(row, "credential")?;
     let credential = match method.as_str() {
@@ -55,6 +56,9 @@ fn connection_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<EntryConnection> {
         callback: col(row, "callback")?,
         use_return: col::<Option<String>>(row, "use_return")?,
         client_id: col(row, "client_id")?,
+        client_registration: registration
+            .parse::<ClientRegistration>()
+            .map_err(SidError::Storage)?,
         credential,
         enabled: col(row, "enabled")?,
         revision: u64::try_from(revision)
@@ -118,8 +122,8 @@ impl EntryConnectionStore for SqliteBackend {
         sqlx::query(
             "INSERT INTO entry_connections (handle, owner, name, issuer, source,
                  recipient_issuer, callback, use_return, client_id, credential_method,
-                 credential, enabled, revision, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 credential, enabled, revision, created_at, updated_at, client_registration)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(connection.handle.as_bytes().as_slice())
         .bind(connection.owner.as_str())
@@ -136,6 +140,7 @@ impl EntryConnectionStore for SqliteBackend {
         .bind(stored_revision(connection.revision)?)
         .bind(fmt_dt(&connection.created_at))
         .bind(fmt_dt(&connection.updated_at))
+        .bind(connection.client_registration.as_str())
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("entry connection", e))?;

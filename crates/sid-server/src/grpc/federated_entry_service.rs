@@ -21,7 +21,7 @@ use std::sync::Arc;
 use sid::entry_connections::EntryConnections;
 use sid::federated_admission::resolve;
 use sid_authn::federated_entry::{EntryError, EntryRequest, FederatedEntry, TrustedIssuer};
-use sid_core::models::{EntryConnection, EntryHandle, OidcIssuer};
+use sid_core::models::{ClientRegistration, EntryConnection, EntryHandle, OidcIssuer};
 use sid_fed::recipient::PresentedIdentities;
 use sid_infra::authn::ceremony::Deliver as _;
 use sid_infra::oauth_http;
@@ -567,23 +567,24 @@ impl FederatedEntryServiceImpl {
         request: &EntryRequest,
         held_answer: Option<&[u8]>,
     ) -> Option<Response<HttpBody>> {
-        // An entry through a connection an administrator registered brings
-        // back an outside identity: the enrolled site signs what it requires,
-        // the empty set included. The provisioned authority's own Profiles
-        // and a site not enrolled sign nothing.
+        // The issuer registered the client as a federation site's or as an
+        // ordinary one, and serves it only as registered: a site's client
+        // carries the enrolled site's signed request on every entry, the
+        // empty set included, and an ordinary client carries none. A site's
+        // client this installation cannot sign for is not started as an
+        // ordinary entry: the issuer would refuse it, or serve it as
+        // another client than the one registered. Signing reads the held
+        // enrollment once and refuses without one, so nothing is read here.
         let signer: Option<&dyn sid_authn::federated_entry::EntrySigner> =
-            match (&self.site, step.connection.owner) {
-                (Some(site), owner) if owner != sid_core::models::ConnectionOwner::Provisioning => {
-                    match site.is_enrolled().await {
-                        Ok(true) => Some(site.as_ref()),
-                        Ok(false) => None,
-                        Err(e) => {
-                            warn!(error = %e, "the federation site could not be read");
-                            return None;
-                        }
+            match step.connection.client_registration {
+                ClientRegistration::Ordinary => None,
+                ClientRegistration::FederationSite => match &self.site {
+                    Some(site) => Some(site.as_ref()),
+                    None => {
+                        warn!("a federation site's connection without a site to sign");
+                        return None;
                     }
-                }
-                _ => None,
+                },
             };
         let started = match step
             .entry
@@ -845,9 +846,12 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
         // brings back, by its exact (issuer, subject): the entry offers the
         // answer held for this use. Anything less is an ordinary delivery;
         // nothing is looked up by a last sign-in or named in the URL.
-        // An entry asking for no claims, or continuing no application, has
-        // nothing to offer: neither the session nor the snapshot is read.
-        let offerable = !request.claims.is_empty() && request.use_scope.is_some();
+        // An entry asking for no claims, continuing no application, or through
+        // an ordinary client, whose request carries no offer, has nothing to
+        // offer: neither the session nor the snapshot is read.
+        let offerable = !request.claims.is_empty()
+            && request.use_scope.is_some()
+            && step.connection.client_registration == ClientRegistration::FederationSite;
         let session = if offerable {
             self.auth.authorizing_browser_session(&metadata).await
         } else {
