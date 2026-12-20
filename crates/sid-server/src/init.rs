@@ -607,9 +607,30 @@ pub(crate) fn management_setting(setting: Option<&str>) -> anyhow::Result<Option
     }
 }
 
+/// Builds, over the installation's store, the recipient side its edition
+/// verifies other installations' certificates with: the verdict its
+/// delivery requires over the platform set the build carries.
+pub type RecipientSource = Arc<
+    dyn Fn(
+            Arc<dyn StorageBackend>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = anyhow::Result<Arc<dyn sid_fed::recipient::PresentedIdentities>>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 /// What a host binary supplies to the CE components it composes.
 #[derive(Default)]
 pub struct CeHost {
+    /// The recipient side the installation verifies other installations'
+    /// certificates with, as its edition requires, built before any part
+    /// that verifies them (a site client's admission at registration and at
+    /// use); none is the classical recipient of a CE installation.
+    pub recipient: Option<RecipientSource>,
     /// Where the login requirements come from; none keeps the installation's
     /// fixed security policy.
     pub login_policy: Option<Arc<dyn sid_authn::login_policy::LoginPolicySource>>,
@@ -1503,9 +1524,16 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     };
     // The recipient side verifies what other installations present, and
     // the admissions their sites were registered on as clients here.
-    let recipient = classical_recipient(storage.clone())?;
-    hold_build_platform_cas(&recipient).await?;
-    let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = Arc::new(recipient);
+    // Its edition's verdict, when the host states one, so the parts below
+    // verify as the delivery requires from the start.
+    let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
+        Some(source) => source(storage.clone()).await?,
+        None => {
+            let recipient = classical_recipient(storage.clone())?;
+            hold_build_platform_cas(&recipient).await?;
+            Arc::new(recipient)
+        }
+    };
     let auth_svc = auth_svc.with_site_evidence(identities.clone());
     let auth_svc = match &ceremony_page {
         Some(page) => auth_svc.with_sign_in_page(page),
