@@ -1211,7 +1211,12 @@ impl<V: Verdict> Recipient<V> {
         // source the statement names; the statement's admission checks that
         // source is the passport's. Evidence held under a reference is
         // checked now as inline evidence is: its signer's standing is never
-        // taken from when it was first accepted.
+        // taken from when it was first accepted. The holder's proof and the
+        // statement's request are decided first: only the holder's own
+        // answer to this entry may find its held copy lost and start again.
+        presented
+            .holder_answers(&self.verdict, &accepted.passport, expected)
+            .map_err(RecipientError::Presentation)?;
         let effective = presented
             .statement
             .effective(expected, accepted.passport.source_org)

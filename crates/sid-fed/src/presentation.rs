@@ -837,23 +837,25 @@ impl Statement {
         if !request.answers_entry(expected) {
             return Err(refused("for another request than the pending one"));
         }
-        // One projection of the held answer on this request decides the
-        // match, the decision and the evidence carried.
-        let held = condition.held.projected(request);
+        // The reference names exactly what this entry offered; anything
+        // else is a wrong answer whatever is held now.
+        if !bool::from(reference.ct_eq(&offered)) {
+            return Err(refused("to another answer than the one offered"));
+        }
         // The answer held now is still the one offered; otherwise it was
         // lost or replaced here since, which refuses nothing to the holder.
+        let Some(held) = condition.held.as_ref() else {
+            return Err(PresentationError::HeldAnswerChanged);
+        };
+        // One projection of the held answer on this request decides the
+        // match, the decision and the evidence carried.
+        let held = held.projected(request);
         let derived = held.digest(&crate::held_disclosure::ConditionContext {
             request,
             recipient: expected.recipient,
         });
-        let offered_held = derived.is_some_and(|d| bool::from(offered.ct_eq(&d)));
-        if !offered_held {
+        if !derived.is_some_and(|d| bool::from(offered.ct_eq(&d))) {
             return Err(PresentationError::HeldAnswerChanged);
-        }
-        // The held answer is the offered one: a reference or decision that
-        // does not match it is a wrong answer, not a lost copy.
-        if !bool::from(reference.ct_eq(&offered)) {
-            return Err(refused("to another answer than the one held"));
         }
         if held.source != source
             || held.binding != self.binding
@@ -889,19 +891,20 @@ impl Statement {
         expected: &Expected<'_>,
         check: (ProofCheck<'_>, SystemTime),
     ) -> Result<Admitted, PresentationError> {
+        self.for_request(passport, expected)?;
         let effective = self.effective(expected, passport.source_org)?;
         self.admit_with(&effective, passport, expected, check)
     }
 
-    /// [`Self::admit`] with the evidence of `effective`, this statement as
-    /// [`Self::effective`] resolved it once for the same request.
-    pub(crate) fn admit_with(
+    /// The statement is the `passport`'s own for exactly the pending request
+    /// `expected`: the same Binding, recipient and root as the certificate,
+    /// the pending challenge (compared in constant time) and the verifier
+    /// context. Decided before any held evidence it refers to is read.
+    pub(crate) fn for_request(
         &self,
-        effective: &Self,
         passport: &Passport,
         expected: &Expected<'_>,
-        (proof, at): (ProofCheck<'_>, SystemTime),
-    ) -> Result<Admitted, PresentationError> {
+    ) -> Result<(), PresentationError> {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
         }
@@ -923,6 +926,19 @@ impl Statement {
         if self.domain != expected.domain {
             return Err(PresentationError::Context("verifier"));
         }
+        Ok(())
+    }
+
+    /// [`Self::admit`] with the evidence of `effective`, this statement as
+    /// [`Self::effective`] resolved it once for the same request, after
+    /// [`Self::for_request`] accepted it for that request.
+    pub(crate) fn admit_with(
+        &self,
+        effective: &Self,
+        passport: &Passport,
+        expected: &Expected<'_>,
+        (proof, at): (ProofCheck<'_>, SystemTime),
+    ) -> Result<Admitted, PresentationError> {
         // A reference was resolved against the evidence held under this
         // request's condition; that evidence is checked as inline evidence
         // is.
@@ -1140,14 +1156,29 @@ impl Presented {
         expected: &Expected<'_>,
         at: SystemTime,
     ) -> Result<Admitted, PresentationError> {
+        self.holder_answers(verdict, passport, expected)?;
         let effective = self.statement.effective(expected, passport.source_org)?;
         self.complete_with(&effective, verdict, passport, expected, at)
     }
 
+    /// The holder's proof the `verdict` requires, over the statement as
+    /// received, with the `passport`'s key, and the statement is that
+    /// passport's own for exactly the pending request `expected`. Decided
+    /// before any held evidence a reference names is read, so an answer
+    /// that is not the holder's for this entry is refused, not restarted.
+    pub(crate) fn holder_answers(
+        &self,
+        verdict: &impl Verdict,
+        passport: &Passport,
+        expected: &Expected<'_>,
+    ) -> Result<(), PresentationError> {
+        verdict.proof(&self.envelope, &self.statement.certificate)?;
+        self.statement.for_request(passport, expected)
+    }
+
     /// [`Self::complete`] with the evidence of `effective`, the statement
     /// as [`Statement::effective`] resolved it once for the same request
-    /// and passport. The holder's proof is always over the statement as
-    /// received.
+    /// and passport, after [`Self::holder_answers`] accepted it.
     pub(crate) fn complete_with(
         &self,
         effective: &Statement,
@@ -1156,7 +1187,6 @@ impl Presented {
         expected: &Expected<'_>,
         at: SystemTime,
     ) -> Result<Admitted, PresentationError> {
-        verdict.proof(&self.envelope, &self.statement.certificate)?;
         self.statement.admit_with(
             effective,
             passport,
@@ -1196,6 +1226,7 @@ pub fn verify_presentation(
     // Each attestation's signer on its own path, apart from the passport's,
     // for the source the statement names (checked against the passport's
     // when the statement is admitted): inline or held under a reference.
+    presented.holder_answers(verdict, &accepted.passport, expected)?;
     let effective = presented
         .statement
         .effective(expected, accepted.passport.source_org)?;

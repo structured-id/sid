@@ -205,7 +205,7 @@ fn offer(held: &HeldAnswer, claims: &[ClaimRequest], client: &str) -> (Condition
     (
         Condition {
             request,
-            held: held.clone(),
+            held: Some(held.clone()),
         },
         digest,
     )
@@ -432,12 +432,36 @@ async fn a_reference_names_only_the_offered_answer() {
     // not refused, so the entry can start again for the ordinary delivery.
     let swapped = Condition {
         request: condition.request.clone(),
-        held: other.clone(),
+        held: Some(other.clone()),
     };
     assert!(matches!(
         refused(accept(&recipient, &by_reference, REPEAT, &claims, Some(&swapped)).await),
         PresentationError::HeldAnswerChanged
     ));
+    // The held answer lost entirely since the offer: the offer stays, so
+    // the copy is lost, not a reference never asked for.
+    let lost = Condition {
+        request: condition.request.clone(),
+        held: None,
+    };
+    assert!(matches!(
+        refused(accept(&recipient, &by_reference, REPEAT, &claims, Some(&lost)).await),
+        PresentationError::HeldAnswerChanged
+    ));
+    // A statement that is not the holder's answer to this entry (signed for
+    // another challenge) is refused before any lost copy is considered.
+    assert!(matches!(
+        refused(accept(&recipient, &by_reference, FIRST, &claims, Some(&lost)).await),
+        PresentationError::Context(_)
+    ));
+    // A reference to another answer than the offered one is refused even
+    // after the copy was lost or replaced.
+    for gone in [&lost, &swapped] {
+        assert!(matches!(
+            refused(accept(&recipient, &substituted, REPEAT, &claims, Some(gone)).await),
+            PresentationError::Reference(_)
+        ));
+    }
 
     // The same answer offered in another request context (another client)
     // is another condition: the reference to the first is refused, though

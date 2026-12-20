@@ -106,12 +106,14 @@ impl std::fmt::Debug for HeldAnswer {
 
 /// What an entry's condition was derived from, kept with the pending entry
 /// until its return is verified: the verified request it was signed in and
-/// the exact held answer it names. The digest is derived anew from both
-/// when a reference is checked, never taken as stored.
+/// the held answer the recipient holds for that use when the return is
+/// checked, none once it was lost. The offer itself is the request's
+/// member; the digest is derived anew from the held answer, never taken as
+/// stored, so a lost or replaced answer is told apart from a wrong one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
     pub request: DisclosureRequest,
-    pub held: HeldAnswer,
+    pub held: Option<HeldAnswer>,
 }
 
 /// The request context a condition is derived in: the verified signed

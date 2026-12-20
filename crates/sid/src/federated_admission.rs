@@ -680,8 +680,9 @@ pub async fn admit(
 
 /// The condition the entry offered in `offered` (its signed request's
 /// payload), with the answer the identity `issuer` signs in as `subject`
-/// holds now for the use `scope`; none when the request cannot be read or
-/// nothing is held for that use, so a reference finds no answer.
+/// holds now for the use `scope`. The offer stays when that answer is gone
+/// (the reference, snapshot or use decision lost since), so a reference to
+/// it is told apart as a lost copy, not as one never asked for.
 async fn held_condition(
     storage: &dyn StorageBackend,
     issuer: &str,
@@ -692,6 +693,18 @@ async fn held_condition(
     let Ok(request) = sid_fed::disclosure_request::DisclosureRequest::read(offered) else {
         return Ok(None);
     };
+    let held = held_now(storage, issuer, subject, scope).await?;
+    Ok(Some(sid_fed::held_disclosure::Condition { request, held }))
+}
+
+/// The answer the identity `issuer` signs in as `subject` holds now for
+/// the use `scope`, if any.
+async fn held_now(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    subject: Uuid,
+    scope: [u8; 32],
+) -> Result<Option<sid_fed::held_disclosure::HeldAnswer>, Refused> {
     let Some(reference) = storage
         .get_principal_by_value(
             PrincipalType::FederatedSubject,
@@ -711,8 +724,7 @@ async fn held_condition(
     else {
         return Ok(None);
     };
-    Ok(held_answer(&kept, subject, scope)
-        .map(|held| sid_fed::held_disclosure::Condition { request, held }))
+    Ok(held_answer(&kept, subject, scope))
 }
 
 #[cfg(test)]
