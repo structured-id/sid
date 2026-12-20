@@ -93,6 +93,21 @@ impl Drop for OwnedTasks {
     }
 }
 
+/// The installation's federation site over `c`, entered where its host
+/// serves it: one construction for every part of the composition.
+pub fn federation_site(c: &CeComponents) -> sid::federation_site::FederationSite {
+    let site = sid::federation_site::FederationSite::new(
+        c.storage.clone(),
+        c.key_manager.clone(),
+        c.identities.clone(),
+        c.organization.id,
+    );
+    match c.shared_entry.clone() {
+        Some(origin) => site.served_on(origin),
+        None => site,
+    }
+}
+
 /// All initialized CE components and gRPC services.
 pub struct CeComponents {
     /// Its tasks for its whole life, ended with it.
@@ -174,6 +189,9 @@ pub struct CeComponents {
     pub organization: sid_core::models::Organization,
     /// The registered connections federated sign-ins arrive through.
     pub entry_connections: Arc<sid::entry_connections::EntryConnections>,
+    /// The exact origin of the shared host the installation is served on,
+    /// when its host serves it there.
+    pub shared_entry: Option<url::Origin>,
     /// Accepts the Binding Passport and presentation of an identity signed
     /// in through a connection: the classical recipient over the
     /// installation's store, or, set by the host before serving, the one
@@ -635,6 +653,11 @@ pub struct CeHost {
     /// the host for each page origin (a hosted site's routing owner); none
     /// admits it on the installation's own sign-in page only.
     pub local_sign_in: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
+    /// The exact origin of the shared host the host serves the installation
+    /// on, from the platform's approved references: its issuers are entered
+    /// at their addressed mounts there. None for an installation entered at
+    /// its issuers' own URLs.
+    pub shared_entry: Option<url::Origin>,
     /// What the creation of the installation's administrative Work also
     /// owes for its holder, committed with it; none owes nothing beyond the
     /// installation.
@@ -1532,7 +1555,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // build was made for, never another environment's.
     let build_platform =
         sid_infra::platform_ca::build_platform().context("the build's platform")?;
-    let entry_connections = Arc::new(sid::entry_connections::EntryConnections::new(
+    let entry_connections = sid::entry_connections::EntryConnections::new(
         storage.clone(),
         key_manager.clone(),
         issuers.clone(),
@@ -1540,7 +1563,11 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             build_platform.as_ref(),
             &sid_infra::platform_ca::PLATFORMS,
         ),
-    ));
+    );
+    let entry_connections = Arc::new(match host.shared_entry.clone() {
+        Some(origin) => entry_connections.served_on(origin),
+        None => entry_connections,
+    });
     // A sign-in page is offered an issuer's federated entry while its
     // provisioned connection is live, and its local sign-in where the host
     // admits it for the page. A page of the installation's console signs in
@@ -1802,6 +1829,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         account_svc,
         upstream_svc,
         entry_connections,
+        shared_entry: host.shared_entry.clone(),
         identities,
         entry_continuations: Vec::new(),
     })
@@ -1972,12 +2000,7 @@ pub fn engine(
             resets: c.reset_mail.clone(),
         }),
         site_admissions: Some(Arc::new(sid::federation_site::AdmissionPublications::new(
-            Arc::new(sid::federation_site::FederationSite::new(
-                c.storage.clone(),
-                c.key_manager.clone(),
-                c.identities.clone(),
-                c.organization.id,
-            )),
+            Arc::new(federation_site(&c)),
             build_platform_admissions()?,
         ))),
         audit_storage: c.audit_storage,

@@ -106,9 +106,9 @@ pub fn is_scoped(issuer: &OidcIssuer) -> bool {
 /// The address `issuer` is entered at, its admitted endpoint mount: on a
 /// shared host (`shared`, the exact origin the installation is served on)
 /// a scoped issuer's addressed mount there, `{shared}/i/{handle}`, whatever
-/// its canonical URL; otherwise its canonical URL. The canonical `iss` is
-/// never replaced by it (`arch/auth/oidc-issuer-model.md`
-/// §issuer-identity-and-entry-addressing).
+/// its canonical URL; otherwise its canonical URL. The entry address is no
+/// protocol identity: the canonical `iss` stays the issuer's URL wherever
+/// the issuer is entered.
 pub fn entry_mount(issuer: &OidcIssuer, shared: Option<&url::Origin>) -> String {
     match shared {
         Some(origin) if is_scoped(issuer) => {

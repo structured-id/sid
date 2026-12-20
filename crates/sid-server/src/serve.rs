@@ -224,12 +224,7 @@ impl CeServices {
         // The installation's federation site, built here after a host has set
         // the recipient side its composition verifies with. The enrollment
         // API invites visitors to the platform through it.
-        let site = std::sync::Arc::new(sid::federation_site::FederationSite::new(
-            c.storage.clone(),
-            c.key_manager.clone(),
-            c.identities.clone(),
-            c.organization.id,
-        ));
+        let site = std::sync::Arc::new(crate::init::federation_site(&c));
         c.enrollment_svc
             .invite_through(crate::grpc::enrollment_service::PlatformInvitations {
                 site: site.clone(),
@@ -571,14 +566,7 @@ pub fn federated_entry(
         .with_host_continuations(c.entry_continuations.clone())
         .with_console(c.web_settings.clone())
         .with_sign_in_page(c.sign_in_page.clone())
-        .with_site(std::sync::Arc::new(
-            sid::federation_site::FederationSite::new(
-                c.storage.clone(),
-                c.key_manager.clone(),
-                c.identities.clone(),
-                c.organization.id,
-            ),
-        )),
+        .with_site(std::sync::Arc::new(crate::init::federation_site(c))),
     )
 }
 
