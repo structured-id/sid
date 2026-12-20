@@ -289,7 +289,7 @@ impl Browser {
 async fn begin(entry: &FederatedEntry, request: &EntryRequest) -> Browser {
     Browser::of(
         entry
-            .start(REDIRECT, CONTINUATION, request, None)
+            .start(REDIRECT, CONTINUATION, request, None, None)
             .await
             .unwrap(),
     )
@@ -348,7 +348,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
         },
     ] {
         let started = entry
-            .start(REDIRECT, CONTINUATION, &request, Some(&recorder))
+            .start(REDIRECT, CONTINUATION, &request, Some(&recorder), None)
             .await
             .unwrap();
         let url = reqwest::Url::parse(&started.authorization_url).unwrap();
@@ -371,7 +371,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
     assert_eq!(recorder.0.lock().unwrap().len(), 2);
 
     let started = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let url = reqwest::Url::parse(&started.authorization_url).unwrap();
@@ -399,7 +399,6 @@ async fn an_entry_returns_the_subject_and_its_evidence() {
     let request = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(300)),
-        held_answer: None,
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -517,12 +516,10 @@ async fn a_return_names_what_its_entry_requested() {
             acr: Some(AuthLevel::Standard),
             max_age: None,
             claims: Vec::new(),
-            held_answer: None,
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
-            held_answer: None,
             claims: vec![sid_core::models::consent::ClaimRequest::optional(
                 "phone_number",
                 sid_core::models::consent::ClaimType::Data,
@@ -671,7 +668,6 @@ async fn auth_time_is_required() {
             acr: None,
             max_age: Some(Duration::from_secs(60)),
             claims: Vec::new(),
-            held_answer: None,
         },
         EntryRequest::default(),
     ] {
@@ -717,7 +713,6 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
     let asked = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(120)),
-        held_answer: None,
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -1151,7 +1146,7 @@ async fn a_return_completes_only_in_the_browser_that_started_it() {
 async fn an_entry_cookie_is_recognized_by_its_name() {
     let issuer = TestIssuer::start().await;
     let started = entry(&issuer)
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let name = started.set_cookie.split('=').next().unwrap();
@@ -1179,11 +1174,11 @@ async fn entries_started_together_keep_their_own_cookies() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
     let first = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let second = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let name = |started: &Started| started.set_cookie.split('=').next().unwrap().to_owned();

@@ -108,7 +108,9 @@ pub struct SignedEntry<'a> {
 
 /// An entry's signed disclosure request and, when it offers a held answer,
 /// the condition to keep with the entry until its return is verified, as
-/// the signer encodes it. Neither is read here.
+/// the signer encodes it: the offered request, never the held evidence,
+/// which the return reads again from where it is kept. Neither is read
+/// here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedRequest {
     /// The signed statement: a General JWS JSON object.
@@ -136,10 +138,6 @@ pub struct EntryRequest {
     /// exactly as asked: the entry admits nobody whose presentation does not
     /// prove the required ones.
     pub claims: Vec<sid_core::models::consent::ClaimRequest>,
-    /// The answer this installation already holds for the known Binding the
-    /// entry is for, as the site's signer encodes it, offered as the signed
-    /// request's condition; none for an unknown Binding.
-    pub held_answer: Option<Vec<u8>>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry
@@ -374,13 +372,16 @@ impl FederatedEntry {
     /// With `signer`, the requesting site signs the entry's exact claim
     /// requests for this one entry, the empty set included, and the request
     /// carries that statement in the presentation claim's request (OpenID
-    /// Connect Core 1.0 §5.5).
+    /// Connect Core 1.0 §5.5). `held_answer` is the answer the site holds
+    /// now for the known Binding this entry is for, read by the caller for
+    /// this very entry; it is handed to the signer only, never retained.
     pub async fn start(
         &self,
         redirect_uri: &str,
         continuation: &str,
         request: &EntryRequest,
         signer: Option<&dyn EntrySigner>,
+        held_answer: Option<&[u8]>,
     ) -> Result<Started, EntryError> {
         let discovery = discover(&self.http, &self.trusted.issuer)
             .await
@@ -407,7 +408,7 @@ impl FederatedEntry {
                         code_challenge: &challenge,
                         not_after: deadline,
                         claims: &request.claims,
-                        held_answer: request.held_answer.as_deref(),
+                        held_answer,
                     })
                     .await
                     .map_err(EntryError::Signer)?;
