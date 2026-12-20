@@ -80,6 +80,54 @@ fn a_field_signer_holds_only_its_assigned_purpose() {
     assert_eq!(profile.is_field_signer(&holding(vec![])), Ok(false));
 }
 
+// The development environment is recognised by its issuing purposes
+// whatever field attestation purpose either side names: a development
+// allocation that assigns one still accepts development issuers and
+// participants and its own field signer, and a production allocation with
+// the same field purpose still refuses development purposes. Bug
+// prevented: assigning a field purpose to the development allocation
+// turning its own issuers and sites into foreign ones.
+#[test]
+fn the_development_environment_does_not_depend_on_its_field_purpose() {
+    let assigned = ObjectIdentifier::new_unwrap("2.25.1771063201");
+    let development = PurposeProfile {
+        field_attestation: Some(assigned),
+        ..DEVELOPMENT_PURPOSES
+    };
+    assert_eq!(
+        development.issuer_roles(&holding(vec![purposes(&[
+            DEVELOPMENT_PURPOSES.organization_ca
+        ])])),
+        Ok(vec![IssuerRole::OrganizationCa])
+    );
+    assert_eq!(
+        development.is_participant(&holding(vec![purposes(&[
+            DEVELOPMENT_PURPOSES.federation_participant
+        ])])),
+        Ok(true)
+    );
+    assert_eq!(
+        development.is_field_signer(&holding(vec![purposes(&[assigned])])),
+        Ok(true)
+    );
+    // A registered allocation of its own, with the same field purpose.
+    let production = PurposeProfile {
+        platform_intermediate: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.1"),
+        organization_ca: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.2"),
+        agent_member_issuer: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.3"),
+        key_association: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.4"),
+        agent_part: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.5"),
+        federation_participant: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.6"),
+        field_attestation: Some(assigned),
+    };
+    assert_eq!(
+        production.is_participant(&holding(vec![purposes(&[
+            DEVELOPMENT_PURPOSES.federation_participant
+        ])])),
+        Err(PurposeError::DevelopmentPurpose)
+    );
+}
+
 // A certificate's roles are the SID purposes its extended key usage names:
 // none without that extension or with only foreign purposes, each named one
 // otherwise, and a leaf purpose is no issuer role. Bug prevented: an
