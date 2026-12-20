@@ -3276,8 +3276,8 @@ impl StorageBackend for PostgresBackend {
             "INSERT INTO principals (
                 id, principal_type, value, verified, verified_at,
                 verification_expires, assigned_profile_id, assignment_revision,
-                email_policy_revision, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10)
+                email_policy_revision, issuing_organization, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
             ON CONFLICT (principal_type, value) DO NOTHING
             RETURNING id",
         )
@@ -3289,6 +3289,7 @@ impl StorageBackend for PostgresBackend {
         .bind(principal.verification_expires.pg())
         .bind(profile.id)
         .bind(principal.email_policy_revision)
+        .bind(principal.issuing_organization)
         .bind(principal.created_at.pg())
         .bind(principal.updated_at.pg())
         .fetch_optional(&mut *tx)
@@ -3833,7 +3834,7 @@ impl StorageBackend for PostgresBackend {
         let row = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
             "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                     p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                    p.email_policy_revision, p.created_at, p.updated_at,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
                     pb.id AS binding_id, pb.profile_id,
                     pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
              FROM principals p
@@ -3851,7 +3852,7 @@ impl StorageBackend for PostgresBackend {
         let rows = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
             "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                     p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                    p.email_policy_revision, p.created_at, p.updated_at,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
                     pb.id AS binding_id, pb.profile_id,
                     pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
              FROM principals p
@@ -3899,7 +3900,8 @@ impl StorageBackend for PostgresBackend {
             let stored = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
                 "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                         p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                        p.email_policy_revision, p.created_at, p.updated_at,
+                        p.email_policy_revision, p.issuing_organization,
+                        p.created_at, p.updated_at,
                         pb.id AS binding_id, pb.profile_id,
                         pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
                  FROM principals p
@@ -3998,7 +4000,7 @@ impl StorageBackend for PostgresBackend {
         let row = sqlx::query_as::<_, crate::pg_row::PrincipalEntityRow>(
             "SELECT id, principal_type, value, verified, verified_at,
                     verification_expires, assigned_profile_id, assignment_revision,
-                    email_policy_revision, created_at, updated_at
+                    email_policy_revision, issuing_organization, created_at, updated_at
              FROM principals
              WHERE principal_type = $1 AND value = $2",
         )
@@ -4103,7 +4105,8 @@ impl StorageBackend for PostgresBackend {
             let held = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
                 "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                         p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                        p.email_policy_revision, p.created_at, p.updated_at,
+                        p.email_policy_revision, p.issuing_organization,
+                        p.created_at, p.updated_at,
                         pb.id AS binding_id, pb.profile_id,
                         pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
                  FROM principals p
@@ -4943,7 +4946,7 @@ impl StorageBackend for PostgresBackend {
         let principals = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
             "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                     p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                    p.email_policy_revision, p.created_at, p.updated_at,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
                     pb.id AS binding_id, pb.profile_id,
                     pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
              FROM principals p

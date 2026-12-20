@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use sid_core::models::{AuditEntry, ProfileStatus};
+use sid_core::models::{AuditEntry, OrgId, ProfileStatus};
 use sid_plugin::CredentialStore;
 
 use super::*;
@@ -15,6 +15,9 @@ fn subject(n: u128) -> Uuid {
     Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0000 + n)
 }
 
+/// The Personal origin the ordinary cases admit from.
+const PERSONAL: Origin = Origin::Personal;
+
 // The first admitted entry creates the record with its assignment, and every
 // later entry of the same identity gets that same record: no local login
 // name, no credential, no role. Bug prevented: an account per sign-in, or a
@@ -22,7 +25,7 @@ fn subject(n: u128) -> Uuid {
 #[tokio::test]
 async fn the_first_entry_creates_the_record_and_later_ones_reuse_it() {
     let storage = storage().await;
-    let first = record_of(storage.as_ref(), ISSUER, subject(1), ctx())
+    let first = record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx())
         .await
         .unwrap();
     assert!(first.created);
@@ -31,8 +34,9 @@ async fn the_first_entry_creates_the_record_and_later_ones_reuse_it() {
     assert_eq!(first.profile.status, ProfileStatus::Active);
     assert_eq!(first.profile.username, None);
     assert_eq!(first.assignment.profile, first.profile.id);
+    assert_eq!(first.origin, PERSONAL);
 
-    let again = record_of(storage.as_ref(), ISSUER, subject(1), ctx())
+    let again = record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx())
         .await
         .unwrap();
     assert!(!again.created);
@@ -60,22 +64,72 @@ async fn the_first_entry_creates_the_record_and_later_ones_reuse_it() {
     assert!(first.profile.roles.is_empty());
 }
 
+// The record keeps the origin the identity was first admitted from, with its
+// assignment: a Corporate identity of organization A is A's on every later
+// entry, and an entry naming another origin for the same issuer and subject
+// is refused without rewriting it, Personal included. Bug prevented: a
+// withdrawn source escaping by being recorded under another origin, or the
+// first entry's origin lost so a narrowed admission cannot find its
+// sessions.
+#[tokio::test]
+async fn a_record_keeps_the_origin_it_was_admitted_from() {
+    let storage = storage().await;
+    let (a, b) = (OrgId::generate(), OrgId::generate());
+    let first = record_of(
+        storage.as_ref(),
+        ISSUER,
+        subject(1),
+        Origin::Corporate(a),
+        ctx(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.origin, Origin::Corporate(a));
+    let stored = storage
+        .get_principal_by_value(
+            PrincipalType::FederatedSubject,
+            &federated_subject_value(ISSUER, &subject(1).to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.issuing_organization, Some(a.into_uuid()));
+    for other in [Origin::Corporate(b), PERSONAL] {
+        assert!(matches!(
+            record_of(storage.as_ref(), ISSUER, subject(1), other, ctx()).await,
+            Err(RecordError::AnotherOrigin)
+        ));
+    }
+    let again = record_of(
+        storage.as_ref(),
+        ISSUER,
+        subject(1),
+        Origin::Corporate(a),
+        ctx(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.profile.id, first.profile.id);
+    assert_eq!(again.origin, Origin::Corporate(a));
+}
+
 // Each identity has its own record: two subjects of one issuer, or two
 // issuers' different subjects, never share an account here. Bug prevented:
 // two identities answering to one account.
 #[tokio::test]
 async fn each_issuer_and_subject_has_its_own_record() {
     let storage = storage().await;
-    let a = record_of(storage.as_ref(), ISSUER, subject(1), ctx())
+    let a = record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx())
         .await
         .unwrap();
-    let other_subject = record_of(storage.as_ref(), ISSUER, subject(2), ctx())
+    let other_subject = record_of(storage.as_ref(), ISSUER, subject(2), PERSONAL, ctx())
         .await
         .unwrap();
     let other_issuer = record_of(
         storage.as_ref(),
         "https://other.sid.example.com/i/recipient",
         subject(3),
+        PERSONAL,
         ctx(),
     )
     .await
@@ -93,13 +147,14 @@ async fn each_issuer_and_subject_has_its_own_record() {
 #[tokio::test]
 async fn a_subject_held_by_another_issuers_record_is_refused() {
     let storage = storage().await;
-    let first = record_of(storage.as_ref(), ISSUER, subject(1), ctx())
+    let first = record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx())
         .await
         .unwrap();
     let refused = record_of(
         storage.as_ref(),
         "https://other.sid.example.com/i/recipient",
         subject(1),
+        PERSONAL,
         ctx(),
     )
     .await;
@@ -113,23 +168,30 @@ async fn a_subject_held_by_another_issuers_record_is_refused() {
     );
 }
 
-// Entries of one new identity arriving together end at one record. Bug
-// prevented: a duplicate account per concurrent first sign-in, each with its
-// own permissions later.
+// Entries of one new identity arriving together end at one record, with the
+// one origin they all name. Bug prevented: a duplicate account per
+// concurrent first sign-in, each with its own permissions later.
 #[tokio::test]
 async fn concurrent_first_entries_end_at_one_record() {
     let storage = storage().await;
+    let source = Origin::Corporate(OrgId::generate());
     let mut entries = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let storage = storage.clone();
-        entries.spawn(async move { record_of(storage.as_ref(), ISSUER, subject(1), ctx()).await });
+        entries.spawn(async move {
+            record_of(storage.as_ref(), ISSUER, subject(1), source, ctx()).await
+        });
     }
     let mut records = Vec::new();
     while let Some(entry) = entries.join_next().await {
         records.push(entry.unwrap().unwrap());
     }
     let id = records[0].profile.id;
-    assert!(records.iter().all(|r| r.profile.id == id));
+    assert!(
+        records
+            .iter()
+            .all(|r| r.profile.id == id && r.origin == source)
+    );
     assert_eq!(records.iter().filter(|r| r.created).count(), 1);
 }
 
@@ -152,17 +214,17 @@ async fn an_own_identity_gets_no_record_and_a_ban_stays() {
         .await
         .unwrap();
     assert!(matches!(
-        record_of(storage.as_ref(), ISSUER, subject(1), ctx()).await,
+        record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx()).await,
         Err(RecordError::OwnProfile)
     ));
 
-    let visitor = record_of(storage.as_ref(), ISSUER, subject(2), ctx())
+    let visitor = record_of(storage.as_ref(), ISSUER, subject(2), PERSONAL, ctx())
         .await
         .unwrap();
     let mut banned = visitor.profile.clone();
     banned.status = ProfileStatus::Suspended;
     assert!(storage.update_profile(&banned, ctx()).await.unwrap());
-    let returned = record_of(storage.as_ref(), ISSUER, subject(2), ctx())
+    let returned = record_of(storage.as_ref(), ISSUER, subject(2), PERSONAL, ctx())
         .await
         .unwrap();
     assert!(!returned.created);
@@ -177,7 +239,7 @@ async fn an_own_identity_gets_no_record_and_a_ban_stays() {
             .await
             .unwrap()
     );
-    let anew = record_of(storage.as_ref(), ISSUER, subject(2), ctx())
+    let anew = record_of(storage.as_ref(), ISSUER, subject(2), PERSONAL, ctx())
         .await
         .unwrap();
     assert!(anew.created);

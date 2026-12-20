@@ -1297,13 +1297,17 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             .await
             .unwrap()
     );
-    // A local Federated reference record with what its identity disclosed.
+    // A local Federated reference record with what its identity disclosed,
+    // admitted from source organization A: the origin moves with its
+    // assignment, the same A its snapshot names.
+    let source_a = sid_core::models::OrgId::generate();
     let mut reference = Profile::new(None::<&str>);
     reference.profile_type = ProfileType::Federated;
-    let principal = Principal::new_federated_subject(
+    let principal = Principal::new_admitted_subject(
         reference.id,
         "https://issuer.sid.example.com/i/r",
         &Uuid::now_v7().to_string(),
+        sid_core::models::Origin::Corporate(source_a),
     );
     source
         .register_profile(
@@ -1359,7 +1363,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         whole_for: None,
                         declined: Vec::new(),
                     }],
-                    source: Some(uuid::Uuid::from_u128(0x0a0a)),
+                    source: Some(source_a.into_uuid()),
                 },
                 None,
                 ctx(),

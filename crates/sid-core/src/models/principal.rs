@@ -216,6 +216,13 @@ pub struct Principal {
     /// every other type.
     pub email_policy_revision: Option<i64>,
 
+    /// For a trusted issuer's subject assigned to an admitted outside
+    /// identity's reference account, the organization that issued that
+    /// identity, as its accepted passport named it; `None` for a Personal
+    /// one. An attribute of the accepted (issuer, subject) pair, never part
+    /// of its lookup key; meaningless for every other principal.
+    pub issuing_organization: Option<Uuid>,
+
     /// Whether this is the primary principal for its type within the binding.
     /// Populated from PrincipalBinding when loaded by profile.
     pub is_primary: bool,
@@ -253,11 +260,26 @@ pub struct PrincipalEntity {
     pub assignment_revision: i64,
     /// See [`Principal::email_policy_revision`].
     pub email_policy_revision: Option<i64>,
+    /// See [`Principal::issuing_organization`].
+    pub issuing_organization: Option<Uuid>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 impl PrincipalEntity {
+    /// The origin of the admitted outside identity this principal assigns,
+    /// within an established external reference: its issuing organization,
+    /// or Personal when none issued it. A stored organization that is no
+    /// organization identifier is damage.
+    pub fn admitted_origin(&self) -> crate::Result<super::login_settings::Origin> {
+        match self.issuing_organization {
+            Some(org) => super::OrgId::from_uuid(org)
+                .map(super::login_settings::Origin::Corporate)
+                .map_err(|e| crate::Error::Storage(format!("issuing organization: {e}"))),
+            None => Ok(super::login_settings::Origin::Personal),
+        }
+    }
+
     /// Check if verification has expired.
     pub fn is_verification_expired(&self) -> bool {
         match self.verification_expires {
@@ -279,6 +301,7 @@ impl From<&Principal> for PrincipalEntity {
             assigned_profile_id: p.assigned_profile_id,
             assignment_revision: p.assignment_revision,
             email_policy_revision: p.email_policy_revision,
+            issuing_organization: p.issuing_organization,
             created_at: p.created_at,
             updated_at: p.updated_at,
         }
@@ -501,6 +524,7 @@ impl Principal {
             // An email key is derived under the installation's policy.
             email_policy_revision: (principal_type == PrincipalType::Email)
                 .then_some(INSTALLATION_EMAIL_POLICY_REVISION),
+            issuing_organization: None,
             is_primary: false,
             source_field: None,
             source_email_id: None,
@@ -540,6 +564,23 @@ impl Principal {
             federated_subject_value(issuer, subject),
         );
         p.verify(0);
+        p
+    }
+
+    /// The confirmed association of `issuer`'s `subject` with the reference
+    /// account `profile_id` of an admitted outside identity of `origin`, as
+    /// its accepted passport named it.
+    pub fn new_admitted_subject(
+        profile_id: ProfileId,
+        issuer: &str,
+        subject: &str,
+        origin: super::login_settings::Origin,
+    ) -> Self {
+        let mut p = Self::new_federated_subject(profile_id, issuer, subject);
+        p.issuing_organization = match origin {
+            super::login_settings::Origin::Personal => None,
+            super::login_settings::Origin::Corporate(org) => Some(org.into_uuid()),
+        };
         p
     }
 

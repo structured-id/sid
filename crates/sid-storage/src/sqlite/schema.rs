@@ -427,10 +427,17 @@ CREATE TABLE IF NOT EXISTS principals (
     created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     -- The email policy revision an email key was written under.
-    email_policy_revision INTEGER
+    email_policy_revision INTEGER,
+    -- The organization that issued an admitted outside identity, for its
+    -- trusted issuer's subject; NULL for a Personal one or any other kind.
+    issuing_organization BLOB CHECK (length(issuing_organization) = 16),
+    CHECK (issuing_organization IS NULL OR principal_type = 'federated_subject')
 ) STRICT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_principals_type_value ON principals(principal_type, value);
+CREATE INDEX IF NOT EXISTS idx_principals_admitted_source
+    ON principals(issuing_organization, assigned_profile_id)
+    WHERE principal_type = 'federated_subject';
 CREATE INDEX IF NOT EXISTS idx_principals_value ON principals(value);
 CREATE INDEX IF NOT EXISTS idx_principals_assigned ON principals(assigned_profile_id);
 

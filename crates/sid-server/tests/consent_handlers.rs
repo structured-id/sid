@@ -314,6 +314,7 @@ async fn test_get_consent_detail_phone_masking() {
         assigned_profile_id: Some(profile.id),
         assignment_revision: 1,
         email_policy_revision: None,
+        issuing_organization: None,
         is_primary: true,
         source_field: Some("phone".into()),
         source_email_id: None,

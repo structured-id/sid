@@ -202,6 +202,7 @@ impl MigrationImportService {
             principal_type: PrincipalType::Email,
             value: email.key,
             email_policy_revision: Some(email.revision),
+            issuing_organization: None,
             verified: user.email_verified,
             verified_at: None,
             verification_expires: None,

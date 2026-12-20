@@ -149,6 +149,32 @@ impl LoginSettings {
             Origin::Corporate(source) => self.admits_corporate_of(source),
         }
     }
+
+    /// How a write that narrows admission ends the sessions of the outside
+    /// identities it no longer admits: an administrator's decision, owing
+    /// what every ended session owes.
+    pub fn withdrawal_end() -> super::SessionEnd {
+        super::SessionEnd::new(super::RevocationReason::Admin, "login_settings")
+    }
+
+    /// The origins these settings admit and `next` no longer does: the
+    /// sessions of outside identities of those origins end with the write
+    /// that narrows admission. `None` stands for no settings, which admit
+    /// nothing.
+    pub fn withdrawn_by(previous: Option<&Self>, next: &Self) -> Vec<Origin> {
+        let Some(previous) = previous else {
+            return Vec::new();
+        };
+        let personal = (previous.admits(Origin::Personal) && !next.admits(Origin::Personal))
+            .then_some(Origin::Personal);
+        let corporate = previous
+            .admitted_sources
+            .as_slice()
+            .iter()
+            .map(|source| Origin::Corporate(*source))
+            .filter(|origin| previous.admits(*origin) && !next.admits(*origin));
+        personal.into_iter().chain(corporate).collect()
+    }
 }
 
 #[cfg(test)]

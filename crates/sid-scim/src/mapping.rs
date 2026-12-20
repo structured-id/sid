@@ -463,6 +463,7 @@ pub fn corporate_contact(
         assignment_revision: 0,
         // An email key's revision is set by `email_binding`, which derives it.
         email_policy_revision: None,
+        issuing_organization: None,
         is_primary,
         source_field,
         source_email_id: None,

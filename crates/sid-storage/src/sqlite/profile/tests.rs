@@ -12,6 +12,7 @@ async fn principal_row(backend: &SqliteBackend, binding: &str) -> sqlx::sqlite::
                 'a@sid.example.com' AS value, 0 AS verified, NULL AS verified_at,
                 NULL AS verification_expires, NULL AS assigned_profile_id,
                 0 AS assignment_revision, NULL AS email_policy_revision,
+                NULL AS issuing_organization,
                 x'0192f3a47c1e7b2a9d4e3f5a6b7c8d9f' AS pb_profile_id,
                 NULL AS pb_source_email_id, NULL AS pb_source_phone_id,
                 ?1 AS created_at, ?1 AS updated_at, {binding}"

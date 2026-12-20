@@ -375,8 +375,8 @@ async fn upsert_binding(tx: &mut WriteTx, entity_id: uuid::Uuid, p: &Principal) 
 async fn insert_new_principal(tx: &mut WriteTx, p: &Principal) -> SidResult<()> {
     let assigned = Some(p.profile_id);
     sqlx::query(
-        "INSERT INTO principals (id, principal_type, value, verified, verified_at, verification_expires, assigned_profile_id, assignment_revision, email_policy_revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO principals (id, principal_type, value, verified, verified_at, verification_expires, assigned_profile_id, assignment_revision, email_policy_revision, issuing_organization, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(principal_type, value) DO NOTHING",
     )
     .bind(p.id.0)
@@ -388,6 +388,7 @@ async fn insert_new_principal(tx: &mut WriteTx, p: &Principal) -> SidResult<()> 
     .bind(assigned)
     .bind(i64::from(assigned.is_some()))
     .bind(p.email_policy_revision)
+    .bind(p.issuing_organization)
     .bind(fmt_dt(&p.created_at))
     .bind(fmt_dt(&p.updated_at))
     .execute(&mut **tx)
@@ -695,6 +696,40 @@ pub(super) async fn end_sessions(
         .collect::<SidResult<Vec<Session>>>()?;
     super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await?;
     Ok(sessions)
+}
+
+/// End, in one statement, the existing sessions of the outside identities
+/// admitted from `origin`: the assignment of their trusted issuer's subject
+/// names the origin, and only reference accounts are touched, never the
+/// installation's own Profiles. Each ended session's owed work is added to
+/// `ctx`.
+pub(super) async fn end_admitted_sessions(
+    tx: &mut WriteTx,
+    origin: sid_core::models::Origin,
+    end: &SessionEnd,
+    ctx: &mut MutationContext,
+) -> SidResult<()> {
+    let source = match origin {
+        sid_core::models::Origin::Personal => None,
+        sid_core::models::Origin::Corporate(org) => Some(org.into_uuid()),
+    };
+    let sessions = sqlx::query(
+        "DELETE FROM sessions WHERE profile_id IN (
+             SELECT p.assigned_profile_id FROM principals p
+             JOIN profiles prof ON prof.id = p.assigned_profile_id
+             WHERE p.principal_type = 'federated_subject'
+               AND p.issuing_organization IS ?
+               AND prof.profile_type = 'federated')
+         RETURNING *",
+    )
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(storage("end withdrawn sessions"))?
+    .iter()
+    .map(row_to_session)
+    .collect::<SidResult<Vec<Session>>>()?;
+    super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await
 }
 
 /// Revoke every active PAT of `profile_id`; returns how many.

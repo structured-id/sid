@@ -20,8 +20,8 @@
 //! organization confirmed beforehand.
 
 use sid_core::models::{
-    MutationContext, NewRegistration, Principal, PrincipalAssignmentFence, PrincipalType, Profile,
-    ProfileType, RegistrationTarget, SourceRecording, federated_subject_value,
+    MutationContext, NewRegistration, Origin, Principal, PrincipalAssignmentFence, PrincipalType,
+    Profile, ProfileType, RegistrationTarget, SourceRecording, federated_subject_value,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -45,6 +45,10 @@ pub enum RecordError {
     /// record is not created and nothing is written.
     #[error("the received subject is already issued for another account")]
     SubjectHeld,
+    /// The record of the issuer's subject was admitted from another origin
+    /// than the accepted passport names now: the origin is never rewritten.
+    #[error("the identity was admitted from another origin")]
+    AnotherOrigin,
     #[error(transparent)]
     Storage(#[from] sid_core::Error),
 }
@@ -55,27 +59,44 @@ pub enum RecordError {
 pub struct Record {
     pub profile: Profile,
     pub assignment: PrincipalAssignmentFence,
+    /// The origin the identity was admitted from, as its assignment keeps it.
+    pub origin: Origin,
     /// Whether this call created the record.
     pub created: bool,
 }
 
-/// The record of the identity `issuer` signs in as `subject`, created with
-/// its assignment in one transaction the first time. Two first entries at
+impl Record {
+    /// This record, when it was admitted from `origin`.
+    pub fn of_origin(self, origin: Origin) -> Result<Self, RecordError> {
+        if self.origin == origin {
+            Ok(self)
+        } else {
+            Err(RecordError::AnotherOrigin)
+        }
+    }
+}
+
+/// The record of the identity `issuer` signs in as `subject`, admitted from
+/// `origin` (as its accepted passport names it), created with its assignment
+/// and that origin in one transaction the first time. Two first entries at
 /// once end at one record: the assignment's uniqueness decides, and the one
-/// that lost reads the winner's.
+/// that lost reads the winner's. A record admitted from another origin is
+/// refused, never rewritten.
 pub async fn record_of(
     storage: &dyn StorageBackend,
     issuer: &str,
     subject: Uuid,
+    origin: Origin,
     ctx: MutationContext,
 ) -> Result<Record, RecordError> {
     let value = federated_subject_value(issuer, &subject.to_string());
     if let Some(found) = existing(storage, &value).await? {
-        return Ok(found);
+        return found.of_origin(origin);
     }
     let mut profile = Profile::new(None::<&str>);
     profile.profile_type = ProfileType::Federated;
-    let principal = Principal::new_federated_subject(profile.id, issuer, &subject.to_string());
+    let principal =
+        Principal::new_admitted_subject(profile.id, issuer, &subject.to_string(), origin);
     let registration = NewRegistration {
         profile: profile.clone(),
         principal,
@@ -95,7 +116,7 @@ pub async fn record_of(
         // subject is issued for another account already.
         Err(sid_core::Error::Conflict(_)) => {
             if let Some(found) = existing(storage, &value).await? {
-                return Ok(found);
+                return found.of_origin(origin);
             }
             return Err(if storage.issued_subject_owner(subject).await?.is_some() {
                 RecordError::SubjectHeld
@@ -107,7 +128,8 @@ pub async fn record_of(
     }
     let mut created = existing(storage, &value)
         .await?
-        .ok_or(RecordError::Released)?;
+        .ok_or(RecordError::Released)?
+        .of_origin(origin)?;
     created.created = true;
     Ok(created)
 }
@@ -148,6 +170,7 @@ async fn existing(
     Ok(Some(Record {
         profile,
         assignment,
+        origin: principal.admitted_origin()?,
         created: false,
     }))
 }

@@ -467,8 +467,8 @@ async fn bind_login_principal(tx: &mut Tx<'_>, p: &Principal) -> SidResult<()> {
         "INSERT INTO principals (
             id, principal_type, value, verified, verified_at, verification_expires,
             assigned_profile_id, assignment_revision, email_policy_revision,
-            created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            issuing_organization, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (principal_type, value) DO NOTHING
         RETURNING id",
     )
@@ -481,6 +481,7 @@ async fn bind_login_principal(tx: &mut Tx<'_>, p: &Principal) -> SidResult<()> {
     .bind(assigned)
     .bind(i64::from(assigned.is_some()))
     .bind(p.email_policy_revision)
+    .bind(p.issuing_organization)
     .bind(p.created_at.pg())
     .bind(p.updated_at.pg())
     .fetch_optional(&mut **tx)

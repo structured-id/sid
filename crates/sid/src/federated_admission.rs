@@ -600,14 +600,13 @@ pub async fn admit(
         // only where it is already recorded and still admitted, for the
         // host to repeat what committed. No record is created here.
         Err(sid_fed::recipient::RecipientError::HeldAnswerLost(accepted)) => {
-            admitted_origin(&accepted.passport, organization, connection, &settings)?;
+            let origin = admitted_origin(&accepted.passport, organization, connection, &settings)?;
             let existing = existing_record(storage, &connection.issuer, subject)
                 .await
-                .map_err(|e| match e {
-                    RecordError::OwnProfile => Refused::Own,
-                    RecordError::SubjectHeld => Refused::SubjectHeld,
-                    RecordError::Released | RecordError::Storage(_) => unavailable(e),
-                })?;
+                .map_err(record_refusal)?
+                .map(|record| record.of_origin(origin))
+                .transpose()
+                .map_err(record_refusal)?;
             return Err(Refused::HeldAnswerLost(
                 existing.map(|record| Box::new(LostAnswer { record, fence })),
             ));
@@ -640,7 +639,7 @@ pub async fn admit(
             e => Refused::Presentation(e),
         }
     })?;
-    admitted_origin(&accepted.passport, organization, connection, &settings)?;
+    let origin = admitted_origin(&accepted.passport, organization, connection, &settings)?;
     // The record of the admission says what was known of withdrawals and
     // under which policy: stale or unknown status the policy admitted is
     // never recorded as shown good.
@@ -661,25 +660,24 @@ pub async fn admit(
                 .collect::<Vec<_>>(),
         }))
         .into();
-    let record_error = |e: RecordError| match e {
-        RecordError::OwnProfile => Refused::Own,
-        RecordError::SubjectHeld => Refused::SubjectHeld,
-        RecordError::Released | RecordError::Storage(_) => unavailable(e),
-    };
     // An answer by reference completes only for the assignment its held
     // answer was read under: one retired or moved since is refused, never
-    // recreated as a new account nor taken for a lost copy.
+    // recreated as a new account nor taken for a lost copy. Every entry,
+    // identity alone included, holds to the origin the record was admitted
+    // from.
     let by_reference = disclosure.as_ref().is_some_and(|d| d.reuse.is_some());
     let record = if by_reference {
         existing_record(storage, &connection.issuer, subject)
             .await
-            .map_err(record_error)?
+            .map_err(record_refusal)?
             .filter(|record| Some(record.assignment) == held_under)
             .ok_or(Refused::NotAdmitted)?
+            .of_origin(origin)
+            .map_err(record_refusal)?
     } else {
-        record_of(storage, &connection.issuer, subject, ctx)
+        record_of(storage, &connection.issuer, subject, origin, ctx)
             .await
-            .map_err(record_error)?
+            .map_err(record_refusal)?
     };
     let admitted = Admitted {
         // The kept snapshot an answer by reference was resolved against:
@@ -720,6 +718,17 @@ pub async fn admit(
         }
     }
     Ok(admitted)
+}
+
+/// The refusal for a record that cannot be had: another origin than the
+/// record keeps is another source, never a rewrite.
+fn record_refusal(e: RecordError) -> Refused {
+    match e {
+        RecordError::OwnProfile => Refused::Own,
+        RecordError::SubjectHeld => Refused::SubjectHeld,
+        RecordError::AnotherOrigin => Refused::AnotherSource,
+        RecordError::Released | RecordError::Storage(_) => unavailable(e),
+    }
 }
 
 /// The admission rules the settings in force apply to the accepted

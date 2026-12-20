@@ -265,6 +265,7 @@ fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> SidResult<Principal> {
         assigned_profile_id: col(row, "assigned_profile_id")?,
         assignment_revision: col(row, "assignment_revision")?,
         email_policy_revision: col(row, "email_policy_revision")?,
+        issuing_organization: col(row, "issuing_organization")?,
         // A binding's flag and source field are read as stored: one that
         // does not decode is damage, never "not primary" or "no source".
         is_primary: col(row, "pb_is_primary")?,
@@ -629,8 +630,8 @@ impl SqliteBackend {
         // and a taken identifier drops the transaction with nothing written.
         // A new identifier is first used here: it is assigned to the registrant.
         let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
-            "INSERT INTO principals (id, principal_type, value, verified, verified_at, verification_expires, assigned_profile_id, assignment_revision, email_policy_revision, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            "INSERT INTO principals (id, principal_type, value, verified, verified_at, verification_expires, assigned_profile_id, assignment_revision, email_policy_revision, issuing_organization, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
              ON CONFLICT(principal_type, value) DO NOTHING
              RETURNING id",
         )
@@ -642,6 +643,7 @@ impl SqliteBackend {
         .bind(fmt_dt_opt(principal.verification_expires))
         .bind(profile.id)
         .bind(principal.email_policy_revision)
+        .bind(principal.issuing_organization)
         .bind(fmt_dt(&principal.created_at))
         .bind(fmt_dt(&principal.updated_at))
         .fetch_optional(&mut *tx)
@@ -1026,7 +1028,7 @@ impl SqliteBackend {
         let row = sqlx::query(
             "SELECT id, value, verified, verified_at, verification_expires,
                     assigned_profile_id, assignment_revision, email_policy_revision,
-                    created_at, updated_at
+                    issuing_organization, created_at, updated_at
              FROM principals WHERE principal_type = ? AND value = ?",
         )
         .bind(principal_type.as_str())
@@ -1045,6 +1047,7 @@ impl SqliteBackend {
                 assigned_profile_id: col(&row, "assigned_profile_id")?,
                 assignment_revision: col(&row, "assignment_revision")?,
                 email_policy_revision: col(&row, "email_policy_revision")?,
+                issuing_organization: col(&row, "issuing_organization")?,
                 created_at: dt_col(&row, "created_at")?,
                 updated_at: dt_col(&row, "updated_at")?,
             })

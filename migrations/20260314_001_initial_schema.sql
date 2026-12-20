@@ -707,9 +707,18 @@ CREATE TABLE principals (
     assigned_profile_id uuid,
     assignment_revision bigint DEFAULT 0 NOT NULL,
     email_policy_revision bigint,
+    -- The organization that issued an admitted outside identity, for its
+    -- trusted issuer's subject; NULL for a Personal one or any other kind.
+    issuing_organization uuid,
     CONSTRAINT principals_email_policy_revision CHECK ((((principal_type)::text = 'email'::text) = (email_policy_revision IS NOT NULL))),
+    CONSTRAINT principals_issuing_organization CHECK ((issuing_organization IS NULL) OR ((principal_type)::text = 'federated_subject'::text)),
     CONSTRAINT identifiers_pkey PRIMARY KEY (id)
 );
+
+-- The reference accounts admitted from one source, found when the login
+-- settings stop admitting it.
+CREATE INDEX principals_admitted_source ON principals (issuing_organization, assigned_profile_id)
+    WHERE principal_type = 'federated_subject';
 
 CREATE TABLE profiles (
     id uuid NOT NULL,
