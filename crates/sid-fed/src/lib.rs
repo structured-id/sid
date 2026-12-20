@@ -46,10 +46,6 @@ pub mod registration_invitation;
 pub mod site_key;
 pub mod status;
 
-// The fixture uses part of these builders; the crate's own tests use all.
-#[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(not(test), allow(dead_code))]
-mod test_certificates;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
