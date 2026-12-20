@@ -431,11 +431,7 @@ impl Admitted {
                         continue;
                     }
                     // The form the holder decided stays the form reviewed.
-                    let mut request = grant.decided_request();
-                    if grant.mode == sid_core::models::ConsentMode::Subscribed {
-                        request.subscription = sid_core::models::ClaimSubscription::Preferred;
-                    }
-                    requests.push(request);
+                    requests.push(grant.kept_request());
                 }
                 requests
             }

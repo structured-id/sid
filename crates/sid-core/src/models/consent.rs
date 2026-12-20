@@ -436,11 +436,10 @@ pub fn review_requests(
     for name in scope_claims(scopes) {
         add(ClaimRequest::optional(name, ClaimType::Data));
     }
+    // In the form the holder decided it in, a subscribed one offered to
+    // stay subscribed; a refusal is not offered again as a disclosure.
     for grant in held.iter().filter(|g| g.is_active()) {
-        add(ClaimRequest::optional(
-            grant.claim_name.clone(),
-            grant.claim_type,
-        ));
+        add(grant.kept_request());
     }
     requests
 }
@@ -683,6 +682,17 @@ impl ClaimGrant {
         let mut request = ClaimRequest::optional(self.claim_name.clone(), self.claim_type);
         request.requires_verification =
             self.claim_type == ClaimType::Data && self.requires_verification;
+        request
+    }
+
+    /// The request a review of a whole replacement offers for this claim,
+    /// disclosed before and outside the new request: the form decided, a
+    /// subscribed value offered to stay subscribed.
+    pub fn kept_request(&self) -> ClaimRequest {
+        let mut request = self.decided_request();
+        if self.mode == ConsentMode::Subscribed {
+            request.subscription = ClaimSubscription::Preferred;
+        }
         request
     }
 

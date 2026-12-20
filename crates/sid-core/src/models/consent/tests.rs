@@ -33,6 +33,56 @@ fn share(c: &mut ConsentRecord, name: &str, kind: ClaimType, mode: ConsentMode, 
     }
 }
 
+/// A claim disclosed before and left out of a new request is reviewed in the
+/// form the holder decided it in, a subscribed one offered to stay
+/// subscribed; a refusal stays out of the review and an explicit form in the
+/// request wins. Bug prevented: a verified, subscribed email kept beside a
+/// new request for the phone offered as a bare optional email without its
+/// subscription, so its verification and updates were silently dropped.
+#[test]
+fn test_a_review_keeps_a_disclosed_claims_form() {
+    let mut c = make_consent();
+    share(
+        &mut c,
+        "email",
+        ClaimType::Data,
+        ConsentMode::Subscribed,
+        "a@sid.example.com",
+    );
+    if let Some(email) = c.grants.iter_mut().find(|g| g.claim_name == "email") {
+        email.requires_verification = true;
+    }
+    share(
+        &mut c,
+        "given_name",
+        ClaimType::Data,
+        ConsentMode::Static,
+        "Ann",
+    );
+    c.grant_claim("family_name", ClaimType::Data, ConsentMode::Static);
+    c.as_active().unwrap().revoke_claim("family_name");
+    let phone = [ClaimRequest::optional("phone_number", ClaimType::Data)];
+    let reviewed = review_requests(&phone, &[], &c.grants);
+    let email = reviewed
+        .iter()
+        .find(|r| r.claim_name == "email")
+        .expect("the disclosed email is reviewed");
+    assert!(email.requires_verification);
+    assert_eq!(email.subscription, ClaimSubscription::Preferred);
+    let given = reviewed
+        .iter()
+        .find(|r| r.claim_name == "given_name")
+        .expect("the disclosed name is reviewed");
+    assert!(!given.requires_verification);
+    assert_eq!(given.subscription, ClaimSubscription::None);
+    assert!(!reviewed.iter().any(|r| r.claim_name == "family_name"));
+    // The request's own form for a claim wins over the kept one.
+    let bare_email = [ClaimRequest::optional("email", ClaimType::Data)];
+    let reviewed = review_requests(&bare_email, &[], &c.grants);
+    let email = reviewed.iter().find(|r| r.claim_name == "email").unwrap();
+    assert!(!email.requires_verification);
+}
+
 /// A grant re-enabled from account management carries no approved value:
 /// it does not cover a required claim, so the next authorization reviews it
 /// rather than issue a code whose UserInfo lacks the required claim.
