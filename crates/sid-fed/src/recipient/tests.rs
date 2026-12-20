@@ -973,6 +973,7 @@ fn presented(payload: &[u8], signer: &SigningKey) -> Vec<u8> {
 fn expected() -> Expected<'static> {
     Expected {
         recipient: recipient_org(),
+        binding: None,
         challenge: CHALLENGE,
         domain: DOMAIN,
         claims: &[],

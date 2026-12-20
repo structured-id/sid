@@ -108,6 +108,10 @@ pub enum PresentationError {
     /// holder, and a fresh entry receives the ordinary delivery.
     #[error("the held answer the entry offered is no longer held")]
     HeldAnswerChanged,
+    /// The statement is another Binding's than the one the issuer's
+    /// verified token names for this return.
+    #[error("the presentation is another identity's than the token's")]
+    AnotherIdentity,
 }
 
 /// One field's source evidence as presented: the source's signed statement,
@@ -908,6 +912,11 @@ impl Statement {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
         }
+        // The identity the issuer's token already named: another holder's
+        // answer is refused here, before any held copy is looked at.
+        if expected.binding.is_some_and(|named| named != self.binding) {
+            return Err(PresentationError::AnotherIdentity);
+        }
         if self.recipient_org != passport.recipient_org || self.recipient_org != expected.recipient
         {
             return Err(PresentationError::Context("recipient"));
@@ -972,6 +981,9 @@ pub struct Admitted {
 pub struct Expected<'a> {
     /// This recipient's registered organization.
     pub recipient: Uuid,
+    /// The Binding an already verified issuer token names for this return,
+    /// which the statement's must be; none for a direct check without one.
+    pub binding: Option<Uuid>,
     /// The one-time challenge of the pending entry.
     pub challenge: &'a str,
     /// The verifier context recorded with that entry.

@@ -128,6 +128,8 @@ fn presented(payload: &[u8]) -> Vec<u8> {
 fn expected() -> Expected<'static> {
     Expected {
         recipient: recipient(),
+        // A direct offline check: no issuer token names the Binding.
+        binding: None,
         challenge: CHALLENGE,
         domain: DOMAIN,
         claims: &[],

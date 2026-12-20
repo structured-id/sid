@@ -130,6 +130,7 @@ async fn accept(
             jws,
             &Expected {
                 recipient: recipient_org(),
+                binding: None,
                 challenge: CHALLENGE,
                 domain: DOMAIN,
                 claims,
@@ -469,6 +470,7 @@ async fn the_sources_signature_is_checked_by_the_compositions_verdict() {
             &jws,
             &Expected {
                 recipient: recipient_org(),
+                binding: None,
                 challenge: CHALLENGE,
                 domain: DOMAIN,
                 claims: &asking(ClaimRequest::optional("email", ClaimType::Attestation)),

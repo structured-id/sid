@@ -232,6 +232,7 @@ async fn accept(
             jws,
             &Expected {
                 recipient: recipient_org(),
+                binding: None,
                 challenge,
                 domain: DOMAIN,
                 claims,

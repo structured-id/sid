@@ -884,6 +884,27 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     .unwrap();
     let lost = run(pending(&reused, REPEAT, Some(&offered))).await;
     assert!(matches!(&lost, Err(e) if e.held_answer_lost()), "{lost:?}");
+    // The issuer's token names another subject, who holds no copy here,
+    // while the presentation and its reference are this holder's: another
+    // identity is refused, never taken for a lost copy and restarted.
+    let other = admit(
+        i.storage.as_ref(),
+        &i.recipient,
+        i.issuer.recipient_org,
+        &i.connection,
+        Uuid::now_v7(),
+        Pending {
+            presentation: Some(&reused),
+            challenge: REPEAT,
+            verifier_context: &i.connection.callback,
+            claims: &claims,
+            condition: Some(&offered),
+            use_scope: Some(scope),
+        },
+        SystemTime::now(),
+    )
+    .await;
+    assert!(matches!(&other, Err(Refused::AnotherIdentity)), "{other:?}");
     // A wrong reference stays a refusal after the copy changed.
     let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
     assert!(

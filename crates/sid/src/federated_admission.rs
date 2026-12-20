@@ -560,6 +560,9 @@ pub async fn admit(
     };
     let expected = Expected {
         recipient: organization.into(),
+        // The token's subject and the passport's Binding are one identity,
+        // decided before any held copy is looked at.
+        binding: Some(subject),
         challenge: returned.challenge,
         domain: returned.verifier_context,
         // The acceptance answers exactly what the entry asked: a missing
@@ -595,6 +598,9 @@ pub async fn admit(
                 RecipientError::Presentation(PresentationError::HeldAnswerChanged) => {
                     Refused::HeldAnswerLost
                 }
+                RecipientError::Presentation(PresentationError::AnotherIdentity) => {
+                    Refused::AnotherIdentity
+                }
                 RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
                     Refused::RequiredNotDisclosed(claim)
                 }
@@ -605,10 +611,6 @@ pub async fn admit(
             }
         })?;
     let passport = &accepted.passport;
-    // The token's subject and the passport's Binding are one identity.
-    if passport.binding_id != subject {
-        return Err(Refused::AnotherIdentity);
-    }
     // Decided on the settings read for this completion, by the organization
     // the accepted passport names: a Corporate Profile is admitted only from
     // a source the recipient named, whatever the Personal switch says.
