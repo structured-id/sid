@@ -366,7 +366,110 @@ impl HeldAnswer {
     /// by [`Self::projected`].
     pub(crate) fn digest(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
         let attestations = self.presented_attestations().ok()?;
-        let request = context.request;
+        let mut fields = Vec::with_capacity(context.request.claims.len());
+        for claim in &context.request.claims {
+            fields.push(match self.disclosed_fields.get(&claim.name) {
+                Some(field) => Some(CommittedField::read(field)?),
+                None => None,
+            });
+        }
+        let answers = context
+            .request
+            .claims
+            .iter()
+            .zip(&fields)
+            .map(|(claim, field)| {
+                let evidence = attestations.iter().find(|a| a.name == claim.name);
+                match (field, evidence) {
+                    _ if self.declined.iter().any(|r| r.answers(claim)) => ClaimAnswer::Refused,
+                    (Some(field), Some(evidence)) => ClaimAnswer::VerifiedValue(field, evidence),
+                    (Some(field), None) => ClaimAnswer::Value(field),
+                    (None, Some(evidence)) => ClaimAnswer::Confirmation(evidence),
+                    (None, None) => ClaimAnswer::Absent,
+                }
+            })
+            .collect::<Vec<_>>();
+        ApprovedAnswer {
+            source: self.source,
+            binding: self.binding,
+            revision: self.revision,
+            complete: self.complete,
+            root: self.root,
+            answers: &answers,
+        }
+        .condition(context.request, context.recipient)
+    }
+}
+
+/// A requested field's place in the certified snapshot, as a condition
+/// names it: its schema, typed commitment and path. The commitment fixes the
+/// value and salt it was made from, so neither is needed to compare.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommittedField {
+    pub schema_version: String,
+    pub commitment: [u8; 32],
+    pub leaf_index: u64,
+    /// The sibling hashes from the leaf up to the root.
+    pub siblings: Vec<[u8; 32]>,
+}
+
+impl CommittedField {
+    /// The place of a disclosed field as a presentation carries it.
+    fn read(field: &Value) -> Option<Self> {
+        Some(Self {
+            schema_version: field.get("schema_version")?.as_str()?.to_owned(),
+            commitment: crate::disclosure::hash(field.get("hash")?)?,
+            leaf_index: field.get("leaf_index")?.as_u64()?,
+            siblings: field
+                .get("merkle_proof")?
+                .as_array()?
+                .iter()
+                .map(crate::disclosure::hash)
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+/// How one requested claim is answered, each form distinct: a value alone,
+/// a confirmation alone, a value with its verification, an explicit
+/// refusal, or nothing.
+#[derive(Clone, Copy)]
+pub enum ClaimAnswer<'a> {
+    Absent,
+    Refused,
+    Value(&'a CommittedField),
+    Confirmation(&'a PresentedAttestation),
+    VerifiedValue(&'a CommittedField, &'a PresentedAttestation),
+}
+
+/// The answer the holder approved for one request, as the snapshot holds
+/// it: the decision, and each requested claim's answer from the stored
+/// commitments and signed evidence. The source derives its condition from
+/// these before any field is prepared for delivery, and the recipient
+/// derives the same one from the copy it holds.
+#[derive(Clone, Copy)]
+pub struct ApprovedAnswer<'a> {
+    /// The organization that issued the Binding's passport; none for a
+    /// Personal one.
+    pub source: Option<Uuid>,
+    pub binding: Uuid,
+    pub revision: u64,
+    /// Whether the answer is the whole approved snapshot.
+    pub complete: bool,
+    /// The root the passport certifies.
+    pub root: [u8; 32],
+    /// One answer per requested claim, in the request's order.
+    pub answers: &'a [ClaimAnswer<'a>],
+}
+
+impl ApprovedAnswer<'_> {
+    /// The condition naming this answer in the entry of `request` at
+    /// `recipient`: a digest bound to that entry's verifier context and
+    /// nonce. None when the answers do not follow the request's claims.
+    pub fn condition(&self, request: &DisclosureRequest, recipient: Uuid) -> Option<[u8; 32]> {
+        if self.answers.len() != request.claims.len() {
+            return None;
+        }
         let mut e = Encoder(Sha256::new());
         e.bytes(CONDITION_TAG);
         // The entry it is bound to.
@@ -377,7 +480,7 @@ impl HeldAnswer {
         e.fixed(request.site.as_bytes());
         e.bytes(request.issuer.as_bytes());
         e.bytes(request.client_id.as_bytes());
-        e.fixed(context.recipient.as_bytes());
+        e.fixed(recipient.as_bytes());
         e.count(request.claims.len());
         for claim in &request.claims {
             e.bytes(claim.name.as_bytes());
@@ -417,20 +520,19 @@ impl HeldAnswer {
         e.fixed(&self.root);
         e.byte(u8::from(self.complete));
         // Every requested claim's answer, in the request's (name) order.
-        for claim in &request.claims {
-            let name = claim.name.as_str();
-            let value = self.disclosed_fields.get(name);
-            let evidence = attestations.iter().find(|a| a.name == name);
-            let answer = match (value, evidence) {
-                _ if self.declined.iter().any(|r| r.answers(claim)) => Answer::Refused,
-                (Some(_), Some(_)) => Answer::VerifiedValue,
-                (Some(_), None) => Answer::Value,
-                (None, Some(_)) => Answer::Confirmation,
-                (None, None) => Answer::Absent,
+        for answer in self.answers {
+            let (form, field, evidence) = match *answer {
+                ClaimAnswer::Absent => (Answer::Absent, None, None),
+                ClaimAnswer::Refused => (Answer::Refused, None, None),
+                ClaimAnswer::Value(field) => (Answer::Value, Some(field), None),
+                ClaimAnswer::Confirmation(evidence) => (Answer::Confirmation, None, Some(evidence)),
+                ClaimAnswer::VerifiedValue(field, evidence) => {
+                    (Answer::VerifiedValue, Some(field), Some(evidence))
+                }
             };
-            e.byte(answer as u8);
-            if let Some(field) = value {
-                field_evidence(&mut e, field)?;
+            e.byte(form as u8);
+            if let Some(field) = field {
+                field_evidence(&mut e, field);
             }
             if let Some(evidence) = evidence {
                 attestation_evidence(&mut e, evidence);
@@ -440,81 +542,16 @@ impl HeldAnswer {
     }
 }
 
-/// What a source is about to sign for one request: the holder's decision
-/// and refusals and the two evidence maps exactly as its presentation
-/// carries them. Its protected signer derives the condition naming this
-/// answer the way the recipient derives it from the copy it holds, and
-/// answers by reference only when that is the condition the request
-/// offers.
-#[derive(Clone, Copy)]
-pub struct SignedAnswer<'a> {
-    /// The organization that issued the Binding's passport; none for a
-    /// Personal one.
-    pub source: Option<Uuid>,
-    pub binding: Uuid,
-    pub revision: u64,
-    pub complete: bool,
-    /// The root the passport certifies.
-    pub root: [u8; 32],
-    /// The claims the holder declined for this request.
-    pub declined: &'a [String],
-    /// `credential.disclosed_fields`, as it would be signed.
-    pub disclosed_fields: &'a Map<String, Value>,
-    /// `credential.attestations`, as it would be signed.
-    pub attestation_entries: &'a Map<String, Value>,
-}
-
-impl SignedAnswer<'_> {
-    /// The condition naming this answer in the entry of `request` at
-    /// `recipient`: the digest the recipient derives from the same evidence
-    /// once held. None for an answer that cannot be read, which is then
-    /// delivered whole.
-    pub fn condition(&self, request: &DisclosureRequest, recipient: Uuid) -> Option<[u8; 32]> {
-        let mut attestations = Map::new();
-        let mut confirmations = Map::new();
-        for (name, entry) in self.attestation_entries {
-            if self.disclosed_fields.contains_key(name) {
-                attestations.insert(name.clone(), entry.clone());
-            } else {
-                confirmations.insert(name.clone(), entry.clone());
-            }
-        }
-        let held = HeldAnswer {
-            source: self.source,
-            binding: self.binding,
-            revision: self.revision,
-            complete: self.complete,
-            root: self.root,
-            answered: request.claims.iter().map(ClaimTerms::asked).collect(),
-            declined: request
-                .claims
-                .iter()
-                .filter(|claim| self.declined.contains(&claim.name))
-                .map(ClaimTerms::asked)
-                .collect(),
-            disclosed_fields: self.disclosed_fields.clone(),
-            attestations,
-            confirmations,
-        };
-        held.condition(&ConditionContext { request, recipient })
+/// A field's exact place: its schema, typed commitment, leaf index and
+/// path.
+fn field_evidence(e: &mut Encoder, field: &CommittedField) {
+    e.bytes(field.schema_version.as_bytes());
+    e.fixed(&field.commitment);
+    e.fixed(&field.leaf_index.to_be_bytes());
+    e.count(field.siblings.len());
+    for sibling in &field.siblings {
+        e.fixed(sibling);
     }
-}
-
-/// A disclosed field's exact evidence: its schema, value, salt, place and
-/// path, each as a typed fact.
-fn field_evidence(e: &mut Encoder, field: &Value) -> Option<()> {
-    let text = |name: &str| field.get(name)?.as_str().map(str::as_bytes);
-    e.bytes(text("schema_version")?);
-    e.bytes(text("value")?);
-    e.bytes(text("salt")?);
-    e.fixed(&field.get("leaf_index")?.as_u64()?.to_be_bytes());
-    e.fixed(&crate::disclosure::hash(field.get("hash")?)?);
-    let path = field.get("merkle_proof")?.as_array()?;
-    e.count(path.len());
-    for sibling in path {
-        e.fixed(&crate::disclosure::hash(sibling)?);
-    }
-    Some(())
 }
 
 /// An attestation's exact evidence: the signed statement as received (its

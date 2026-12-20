@@ -259,6 +259,40 @@ pub(crate) fn read_attestations(
         .collect()
 }
 
+impl PresentedAttestation {
+    /// The source evidence of field `name` as its owner keeps it: the
+    /// signed statement (General JWS JSON), the signer chain (DER, signer
+    /// first) and, for a confirmation alone, its place at the root. Read
+    /// exactly as a presentation's entry is read; nothing is verified.
+    pub fn stored(
+        name: &str,
+        statement: &Value,
+        x5c: &[Vec<u8>],
+        inclusion: Option<(u64, Vec<[u8; 32]>)>,
+    ) -> Result<Self, PresentationError> {
+        let refused = |why: &str| PresentationError::Attestation(name.to_owned(), why.to_owned());
+        let jws = serde_json::to_vec(statement).map_err(|_| refused("not JSON"))?;
+        let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
+            .map_err(|e| refused(&e.to_string()))?;
+        let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
+            .map_err(|e| refused(&e.to_string()))?;
+        if attestation.name != name {
+            return Err(refused("signed for another field"));
+        }
+        let (signer, chain) = x5c
+            .split_first()
+            .ok_or_else(|| refused("without a signer"))?;
+        Ok(Self {
+            name: name.to_owned(),
+            envelope,
+            attestation,
+            signer: signer.clone(),
+            chain: chain.to_vec(),
+            inclusion,
+        })
+    }
+}
+
 /// The entry `name` of `credential.attestations`: exactly a statement and
 /// its signer chain, with the commitment's path for a confirmation alone
 /// (`alone`) and without it beside a disclosed value. Nothing is verified.

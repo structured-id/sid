@@ -3,6 +3,7 @@
 //! the order of members they were stored in, and the digest is bound to the
 //! entry it was derived for.
 
+use base64::Engine as _;
 use serde_json::json;
 
 use super::*;
@@ -14,7 +15,8 @@ fn field(value: &str, leaf_index: u64) -> Value {
         "value": value,
         "salt": "0x5a5a",
         "leaf_index": leaf_index,
-        "hash": format!("0x{}", hex::encode([0x11u8; 32])),
+        // A commitment made from the value, as every real one is.
+        "hash": format!("0x{}", hex::encode(Sha256::digest(value.as_bytes()))),
         "merkle_proof": [format!("0x{}", hex::encode([0x22u8; 32]))],
     })
 }
@@ -94,54 +96,142 @@ fn the_order_of_stored_members_does_not_change_the_condition() {
     );
 }
 
-// The source derives the condition of the answer it is about to sign from
-// the maps it signs, and gets exactly the recipient's condition for the copy
-// of that answer it holds; a refusal or another value gives another one.
-// Bug prevented: a source that answers by reference to an answer other than
-// the one the recipient holds, or never matches an unchanged one.
+/// The place of `field` as the owner's snapshot stores it.
+fn committed(field: &Value) -> CommittedField {
+    CommittedField::read(field).unwrap()
+}
+
+/// The source's statement confirming email at `leaf`, as the recipient
+/// receives it and as its owner stores it.
+fn confirmation(leaf: [u8; 32], alone: bool) -> (Value, PresentedAttestation) {
+    use crate::field_attestation::{FieldAttestation, FieldSource};
+    use crate::test_support::{Tree, attested};
+    let statement = FieldAttestation {
+        source: FieldSource::Platform,
+        name: "email".into(),
+        schema_version: "v1".into(),
+        commitment: leaf,
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: 1_700_000_000,
+        valid_until: None,
+    };
+    let tree = Tree::new(&[leaf, [0x33; 32]]);
+    let entry = attested(&statement, alone.then_some((&tree, 0)));
+    let x5c: Vec<Vec<u8>> = entry["x5c"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|der| {
+            base64::engine::general_purpose::STANDARD
+                .decode(der.as_str().unwrap())
+                .unwrap()
+        })
+        .collect();
+    let inclusion = alone.then(|| (0, tree.proof(0)));
+    let stored =
+        PresentedAttestation::stored("email", &entry["statement"], &x5c, inclusion).unwrap();
+    (entry, stored)
+}
+
+// The source derives the condition from the stored commitments and signed
+// evidence of the answer the holder approved, before preparing any field,
+// and gets exactly the recipient's condition for its copy of that answer:
+// for a value alone, a confirmation alone and a value with its
+// verification, each its own condition, and a refusal or another value
+// gives another one. Bug prevented: a source that answers by reference to
+// an answer other than the one the recipient holds, that has to open values
+// to compare, or that takes one form of email for another.
 #[test]
 fn the_source_derives_the_condition_the_recipient_holds() {
-    let mut fields = Map::new();
-    fields.insert("email".into(), field("alice@sid.example.com", 1));
-    let request = request("nonce-1");
-    let mut copy = held(fields.clone());
-    copy.answered = request.claims.iter().map(ClaimTerms::asked).collect();
-    copy.declined = vec![ClaimTerms::asked(&request.claims[1])];
     let recipient = Uuid::from_u128(4);
-    let declined = vec!["given_name".to_owned()];
-    let empty = Map::new();
-    let signed = SignedAnswer {
-        source: None,
-        binding: Uuid::from_u128(1),
-        revision: 3,
-        complete: true,
-        root: [7; 32],
-        declined: &declined,
-        disclosed_fields: &fields,
-        attestation_entries: &empty,
+    let email = field("alice@sid.example.com", 1);
+    let place = committed(&email);
+    let leaf = place.commitment;
+    let approved = |answers: &[ClaimAnswer<'_>], request: &DisclosureRequest| {
+        ApprovedAnswer {
+            source: None,
+            binding: Uuid::from_u128(1),
+            revision: 3,
+            complete: true,
+            root: [7; 32],
+            answers,
+        }
+        .condition(request, recipient)
     };
+    let with = |kind: ClaimKind, requires_verification: bool| {
+        let mut request = request("nonce-1");
+        request.claims[0].kind = kind;
+        request.claims[0].requires_verification = requires_verification;
+        request
+    };
+    let copy_of = |request: &DisclosureRequest,
+                   fields: Map<String, Value>,
+                   attested: Map<String, Value>,
+                   confirmed: Map<String, Value>| {
+        let mut copy = held(fields);
+        copy.answered = request.claims.iter().map(ClaimTerms::asked).collect();
+        copy.declined = vec![ClaimTerms::asked(&request.claims[1])];
+        copy.attestations = attested;
+        copy.confirmations = confirmed;
+        digest(&copy, request)
+    };
+
+    // A value alone.
+    let plain = with(ClaimKind::Data, false);
+    let mut fields = Map::new();
+    fields.insert("email".into(), email.clone());
+    let value_copy = copy_of(&plain, fields.clone(), Map::new(), Map::new());
     assert_eq!(
-        signed.condition(&request, recipient),
-        Some(digest(&copy, &request))
+        approved(&[ClaimAnswer::Value(&place), ClaimAnswer::Refused], &plain),
+        Some(value_copy)
     );
-    let undeclined = SignedAnswer {
-        declined: &[],
-        ..signed
+    assert_ne!(
+        approved(&[ClaimAnswer::Value(&place), ClaimAnswer::Absent], &plain),
+        Some(value_copy)
+    );
+    let other = committed(&field("bob@sid.example.com", 1));
+    let other = CommittedField {
+        commitment: [0x44; 32],
+        ..other
     };
     assert_ne!(
-        undeclined.condition(&request, recipient),
-        Some(digest(&copy, &request))
+        approved(&[ClaimAnswer::Value(&other), ClaimAnswer::Refused], &plain),
+        Some(value_copy)
     );
-    let mut other = fields.clone();
-    other.insert("email".into(), field("bob@sid.example.com", 1));
-    let changed = SignedAnswer {
-        disclosed_fields: &other,
-        ..signed
-    };
-    assert_ne!(
-        changed.condition(&request, recipient),
-        Some(digest(&copy, &request))
+
+    // A value with its verification.
+    let verified = with(ClaimKind::Data, true);
+    let (entry, stored) = confirmation(leaf, false);
+    let mut attested = Map::new();
+    attested.insert("email".into(), entry);
+    let verified_copy = copy_of(&verified, fields.clone(), attested, Map::new());
+    assert_eq!(
+        approved(
+            &[
+                ClaimAnswer::VerifiedValue(&place, &stored),
+                ClaimAnswer::Refused
+            ],
+            &verified
+        ),
+        Some(verified_copy)
     );
+
+    // A confirmation alone.
+    let alone = with(ClaimKind::Attestation, false);
+    let (entry, stored) = confirmation(leaf, true);
+    let mut confirmed = Map::new();
+    confirmed.insert("email".into(), entry);
+    let alone_copy = copy_of(&alone, Map::new(), Map::new(), confirmed);
+    assert_eq!(
+        approved(
+            &[ClaimAnswer::Confirmation(&stored), ClaimAnswer::Refused],
+            &alone
+        ),
+        Some(alone_copy)
+    );
+    assert_ne!(value_copy, verified_copy);
+    assert_ne!(verified_copy, alone_copy);
 }
 
 // The condition is bound to its entry: another nonce or another value gives
