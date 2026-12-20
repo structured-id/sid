@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What every installation sending authentication mail (password reset and
 //! sign-in links, codes) decides alike: the link a mail carries, the mail an
-//! attempt owes and how its delivery settles the durable work. Who the mail
-//! goes to, its templates and its transport stay with the sending
-//! composition ([`AuthMailDelivery`]).
+//! attempt owes, how its delivery settles the durable work, and the code
+//! mail's work itself ([`CodeMail`]). Who the mail goes to, its templates
+//! and its transport stay with the sending composition ([`AuthMailDelivery`]).
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
 use secrecy::SecretString;
+use sid_core::models::{ClaimedWork, NewWork, WorkKind};
 use sid_plugin::notification::DeliveryError;
 
-use crate::work_runner::WorkOutcome;
+use crate::otp::{OTP_EMAIL_KIND, OtpError, OtpPurpose, OtpService};
+use crate::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 
 /// Which authentication message a mail carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,89 @@ pub enum MailError {
 pub trait AuthMailDelivery: Send + Sync {
     /// Render `mail` and send it; the provider's message id.
     async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError>;
+}
+
+/// Delays between attempts of an authentication mail, inside its secret's
+/// lifetime (the work expires with it).
+pub const RETRIES: RetrySchedule = RetrySchedule::new(&[
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(120),
+    std::time::Duration::from_secs(300),
+]);
+
+/// Emails requested codes (sign-in, registration, contact confirmation) to
+/// the mailbox each was bound to, through the host's `delivery`. The work
+/// names only the code's session and issue; the code and its mailbox are
+/// read when the attempt runs, so a code no longer current sends nothing and
+/// every retry of a current one sends the same code to the same mailbox.
+pub struct CodeMail {
+    kind: WorkKind,
+    codes: Arc<OtpService>,
+    delivery: Arc<dyn AuthMailDelivery>,
+}
+
+impl CodeMail {
+    pub fn new(codes: Arc<OtpService>, delivery: Arc<dyn AuthMailDelivery>) -> Self {
+        Self {
+            kind: WorkKind::new(OTP_EMAIL_KIND).expect("a valid work kind"),
+            codes,
+            delivery,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkHandler for CodeMail {
+    fn kind(&self) -> &WorkKind {
+        &self.kind
+    }
+
+    fn retry_schedule(&self) -> RetrySchedule {
+        RETRIES
+    }
+
+    fn on_dead(&self, _work: &ClaimedWork, _error: &str) -> Option<NewWork> {
+        None
+    }
+
+    async fn handle(&self, work: &ClaimedWork) -> WorkOutcome {
+        let (Some(session), Some(issue)) = (
+            work.payload
+                .get(..16)
+                .and_then(|b| uuid::Uuid::from_slice(b).ok()),
+            work.payload
+                .get(16..)
+                .and_then(|b| uuid::Uuid::from_slice(b).ok()),
+        ) else {
+            return WorkOutcome::Permanent("the work does not name a code".into());
+        };
+        let pending = match self
+            .codes
+            .pending_delivery(session, issue, Timestamp::now())
+            .await
+        {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return WorkOutcome::Done(Some("the code is no longer current".into())),
+            Err(e @ OtpError::Sealed(_)) => return WorkOutcome::Permanent(e.to_string()),
+            Err(e) => return WorkOutcome::Retry(format!("read the code: {e}")),
+        };
+        dispatch(
+            self.delivery.as_ref(),
+            OwedMail {
+                message: match pending.purpose {
+                    OtpPurpose::SignIn => AuthMessage::SignInCode,
+                    OtpPurpose::Registration => AuthMessage::RegistrationCode,
+                    OtpPurpose::ContactConfirmation => AuthMessage::ContactConfirmationCode,
+                },
+                destination: pending.destination,
+                secret: pending.code,
+                expires_minutes: minutes_left(pending.expires_at),
+            },
+        )
+        .await
+    }
 }
 
 /// Whole minutes until `expires_at`, at least one: what a mail tells about

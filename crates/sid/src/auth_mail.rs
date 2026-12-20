@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Mail of the authentication messages an installation issues: sign-in
-//! links, codes and password reset links. The delivery work names only its
-//! session (and a code's issue); the handler reads that session when it
-//! runs, so the token or code and the mail exist only in the attempt. A link
-//! or code no longer usable (consumed, expired, replaced) sends nothing;
-//! every retry of a usable one sends the same secret to the address bound at
-//! the request.
+//! Mail of the authentication links an installation issues: sign-in links
+//! and password reset links (codes are mailed by
+//! [`sid_authn::auth_mail::CodeMail`]). The delivery work names only its
+//! session; the handler reads that session when it runs, so the token and
+//! the mail exist only in the attempt. A link no longer usable (consumed,
+//! expired) sends nothing; every retry of a usable one sends the same link
+//! to the address bound at the request.
 //!
 //! Rendering and sending are the host's ([`AuthMailDelivery`]): its
 //! templates and its email provider. What is owed, to whom, until when, and
@@ -16,26 +16,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use secrecy::ExposeSecret;
-use sid_authn::auth_mail::{
-    AuthMailDelivery, AuthMessage, OwedMail, dispatch as send, minutes_left,
-};
+use sid_authn::auth_mail::{AuthMailDelivery, AuthMessage, OwedMail, RETRIES, dispatch as send};
 use sid_authn::magic_link::{MagicLinkError, MagicLinkService};
-use sid_authn::otp::{OTP_EMAIL_KIND, OtpError, OtpPurpose, OtpService};
+use sid_authn::otp::OTP_EMAIL_KIND;
 use sid_authn::password_reset::{PasswordResetError, PasswordResetService};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::models::{
     ClaimedWork, MAGIC_LINK_EMAIL_KIND, NewWork, PASSWORD_RESET_EMAIL_KIND, ResetSessionId,
     WorkKind,
 };
-/// Delays between attempts of an authentication mail, inside its secret's
-/// lifetime (the work expires with it).
-const RETRIES: RetrySchedule = RetrySchedule::new(&[
-    std::time::Duration::from_secs(1),
-    std::time::Duration::from_secs(5),
-    std::time::Duration::from_secs(30),
-    std::time::Duration::from_secs(120),
-    std::time::Duration::from_secs(300),
-]);
 
 /// How long an ended authentication mail keeps its record (its outcome, a
 /// failure to review): the record holds only session and issue ids, and its
@@ -120,76 +109,6 @@ impl WorkHandler for MagicLinkMail {
                 pending.destination,
                 pending.expires_at,
             ),
-        )
-        .await
-    }
-}
-
-/// Emails requested codes (sign-in or registration) to the mailbox each was
-/// bound to.
-pub struct CodeMail {
-    kind: WorkKind,
-    codes: Arc<OtpService>,
-    delivery: Arc<dyn AuthMailDelivery>,
-}
-
-impl CodeMail {
-    pub fn new(codes: Arc<OtpService>, delivery: Arc<dyn AuthMailDelivery>) -> Self {
-        Self {
-            kind: WorkKind::new(OTP_EMAIL_KIND).expect("a valid work kind"),
-            codes,
-            delivery,
-        }
-    }
-}
-
-#[async_trait]
-impl WorkHandler for CodeMail {
-    fn kind(&self) -> &WorkKind {
-        &self.kind
-    }
-
-    fn retry_schedule(&self) -> RetrySchedule {
-        RETRIES
-    }
-
-    fn on_dead(&self, _work: &ClaimedWork, _error: &str) -> Option<NewWork> {
-        None
-    }
-
-    async fn handle(&self, work: &ClaimedWork) -> WorkOutcome {
-        let (Some(session), Some(issue)) = (
-            work.payload
-                .get(..16)
-                .and_then(|b| uuid::Uuid::from_slice(b).ok()),
-            work.payload
-                .get(16..)
-                .and_then(|b| uuid::Uuid::from_slice(b).ok()),
-        ) else {
-            return WorkOutcome::Permanent("the work does not name a code".into());
-        };
-        let pending = match self
-            .codes
-            .pending_delivery(session, issue, Timestamp::now())
-            .await
-        {
-            Ok(Some(pending)) => pending,
-            Ok(None) => return WorkOutcome::Done(Some("the code is no longer current".into())),
-            Err(e @ OtpError::Sealed(_)) => return WorkOutcome::Permanent(e.to_string()),
-            Err(e) => return WorkOutcome::Retry(format!("read the code: {e}")),
-        };
-        send(
-            self.delivery.as_ref(),
-            OwedMail {
-                message: match pending.purpose {
-                    OtpPurpose::SignIn => AuthMessage::SignInCode,
-                    OtpPurpose::Registration => AuthMessage::RegistrationCode,
-                    OtpPurpose::ContactConfirmation => AuthMessage::ContactConfirmationCode,
-                },
-                destination: pending.destination,
-                secret: pending.code,
-                expires_minutes: minutes_left(pending.expires_at),
-            },
         )
         .await
     }

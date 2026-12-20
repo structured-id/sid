@@ -12,8 +12,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sid::auth_mail::{CodeMail, StandardMail};
+use sid::auth_mail::StandardMail;
 use sid::work::{CeMail, CeWork, CeWorkParts};
+use sid_authn::auth_mail::CodeMail;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_core::models::{
     AuditEntry, EmailLabel, Principal, PrincipalType, Profile, ProfileEmail, ProfileEmailId,
