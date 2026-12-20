@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
-use crate::test_certificates::{
-    Stated, authority, extension, key, name, permits, read, signs_certificates,
-};
-use der::oid::AssociatedOid;
+use crate::test_support::{ORGANIZATIONS, fixture};
 
-const ORGANIZATION: uuid::Uuid = uuid::Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0a0a);
-const OTHER: uuid::Uuid = uuid::Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c);
-
-fn subject(organization: uuid::Uuid) -> String {
-    format!("O={organization}")
-}
-
-/// An authority named `subject` with the name constraints `constraints`.
-fn scoped(subject: &str, constraints: Option<x509_cert::ext::Extension>) -> Certificate {
-    let mut extensions = vec![authority(Some(0)), signs_certificates()];
-    extensions.extend(constraints);
-    read(&Stated::new(subject, extensions).signed(&key(2), &name("CN=Intermediate"), &key(1)))
+/// The fixed authority certificate `name`, for organization
+/// [`ORGANIZATIONS`]`[0]` unless its name says otherwise.
+fn scoped(name: &str) -> Certificate {
+    use der::Decode;
+    Certificate::from_der(&fixture(&format!("organization_scope/{name}"))).unwrap()
 }
 
 // An organization's authority is one whose subject is the organization and
@@ -26,58 +16,33 @@ fn scoped(subject: &str, constraints: Option<x509_cert::ext::Extension>) -> Cert
 // broadened to a second subtree or paired with an exclusion.
 #[test]
 fn only_an_exactly_scoped_authority_is_the_organizations() {
-    let own = subject(ORGANIZATION);
-    let exact = scoped(&own, Some(permits(&[&own], true)));
-    assert_eq!(check_organization_scope(&exact, ORGANIZATION), Ok(()));
+    let (organization, other) = (ORGANIZATIONS[0], ORGANIZATIONS[2]);
+    let exact = scoped("exact");
+    assert_eq!(check_organization_scope(&exact, organization), Ok(()));
     // The same certificate is not another organization's.
     assert_eq!(
-        check_organization_scope(&exact, OTHER),
+        check_organization_scope(&exact, other),
         Err(ScopeError::Subject)
     );
 
-    let named_otherwise = scoped(&format!("CN=Authority,{own}"), Some(permits(&[&own], true)));
     assert_eq!(
-        check_organization_scope(&named_otherwise, ORGANIZATION),
+        check_organization_scope(&scoped("named-otherwise"), organization),
         Err(ScopeError::Subject)
     );
 
-    for (constraints, why) in [
-        (None, "no constraint"),
-        (Some(permits(&[&own], false)), "not critical"),
+    for (fixture, why) in [
+        ("no-constraint", "no constraint"),
+        ("not-critical", "not critical"),
+        ("other-subtree", "another organization's subtree"),
+        ("second-subtree", "a second subtree"),
         (
-            Some(permits(&[&subject(OTHER)], true)),
-            "another organization's subtree",
-        ),
-        (
-            Some(permits(&[&own, &subject(OTHER)], true)),
-            "a second subtree",
-        ),
-        (
-            Some(permits(&[&format!("OU=Unit,{own}")], true)),
+            "narrower-subtree",
             "a narrower subtree is not the organization's",
         ),
-        (
-            Some(extension(
-                NameConstraints::OID,
-                true,
-                &NameConstraints {
-                    permitted_subtrees: Some(vec![GeneralSubtree {
-                        base: GeneralName::DirectoryName(name(&own)),
-                        minimum: 0,
-                        maximum: None,
-                    }]),
-                    excluded_subtrees: Some(vec![GeneralSubtree {
-                        base: GeneralName::DirectoryName(name(&format!("OU=Unit,{own}"))),
-                        minimum: 0,
-                        maximum: None,
-                    }]),
-                },
-            )),
-            "an exclusion",
-        ),
+        ("exclusion", "an exclusion"),
     ] {
         assert_eq!(
-            check_organization_scope(&scoped(&own, constraints), ORGANIZATION),
+            check_organization_scope(&scoped(fixture), organization),
             Err(ScopeError::Constraints),
             "{why}"
         );

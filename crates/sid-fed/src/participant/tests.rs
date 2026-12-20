@@ -1,69 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use der::oid::AssociatedOid;
-use x509_cert::ext::Extension;
-
 use super::*;
 use crate::purpose::DEVELOPMENT_PURPOSES;
-use crate::test_certificates::{Stated, authority, extension, key, purposes, read, signs};
+use crate::test_support::fixture;
 
 const ORGANIZATION: &str = "0192f3a4-7c1e-7b2a-9d4e-3f5a6b7c8d9e";
 const SITE: &str = "0192f3a4-7c1e-7b2a-9d4e-3f5a6b7c8d9f";
 const MOUNT: &str = "https://hosted.sid.example.com/i/0123456789abcdef0123456789abcdef";
 
-fn end_entity() -> Extension {
-    extension(
-        BasicConstraints::OID,
-        true,
-        &BasicConstraints {
-            ca: false,
-            path_len_constraint: None,
-        },
-    )
-}
-
-fn participant_purpose() -> Extension {
-    purposes(&[DEVELOPMENT_PURPOSES.federation_participant])
-}
-
-fn entered_at(mounts: &[&str]) -> Extension {
-    let names = mounts
-        .iter()
-        .map(|mount| GeneralName::UniformResourceIdentifier(Ia5String::new(mount).unwrap()))
-        .collect();
-    extension(SubjectAltName::OID, false, &SubjectAltName(names))
-}
-
 fn subject() -> String {
     format!("CN={SITE},O={ORGANIZATION}")
 }
 
-/// The certificate of `subject` with `extensions`, read under the
-/// development profile.
-fn stated(subject: &str, extensions: Vec<Extension>) -> Result<Participant, ParticipantError> {
-    let certificate = read(&Stated::new(subject, extensions).self_signed(&key(1)));
-    read_participant(&DEVELOPMENT_PURPOSES, &certificate)
+/// The fixed participant profile certificate `name`.
+fn certificate(name: &str) -> Certificate {
+    use der::Decode;
+    Certificate::from_der(&fixture(&format!("participant/{name}"))).unwrap()
 }
 
-fn well_formed() -> Vec<Extension> {
-    vec![
-        end_entity(),
-        signs(),
-        participant_purpose(),
-        entered_at(&[MOUNT]),
-    ]
-}
-
-/// The well-formed extensions with the one at `position` replaced by
-/// `replacement`, or dropped when there is none.
-fn with(position: usize, replacement: Option<Extension>) -> Vec<Extension> {
-    let mut extensions = well_formed();
-    match replacement {
-        Some(extension) => extensions[position] = extension,
-        None => {
-            extensions.remove(position);
-        }
-    }
-    extensions
+/// The fixed certificate `name`, read under the development profile.
+fn stated(name: &str) -> Result<Participant, ParticipantError> {
+    read_participant(&DEVELOPMENT_PURPOSES, &certificate(name))
 }
 
 // A certificate in the profile states its organization, its site and its
@@ -73,7 +29,7 @@ fn with(position: usize, replacement: Option<Extension>) -> Vec<Extension> {
 #[test]
 fn a_participant_states_its_site_and_mounts() {
     let other = "https://sid.example.com:8443";
-    let read = stated(&subject(), with(3, Some(entered_at(&[MOUNT, other])))).unwrap();
+    let read = stated("two-mounts").unwrap();
     let (organization, site) = (
         uuid::Uuid::parse_str(ORGANIZATION).unwrap(),
         uuid::Uuid::parse_str(SITE).unwrap(),
@@ -88,12 +44,8 @@ fn a_participant_states_its_site_and_mounts() {
         participant_subject(organization, site).unwrap().to_string(),
         subject()
     );
-    let written = extension(
-        SubjectAltName::OID,
-        false,
-        &mounts_name(&read.mounts).unwrap(),
-    );
-    assert_eq!(stated(&subject(), with(3, Some(written))), Ok(read));
+    // The certificate carrying the mounts as `mounts_name` writes them.
+    assert_eq!(stated("written"), Ok(read));
 }
 
 // A site is entered only at an address its certificate lists, compared
@@ -103,7 +55,7 @@ fn a_participant_states_its_site_and_mounts() {
 // claiming another site's address because the host names match.
 #[test]
 fn a_site_is_entered_only_at_its_own_mounts() {
-    let site = stated(&subject(), well_formed()).unwrap();
+    let site = stated("well-formed").unwrap();
     assert!(site.admits(&Mount::parse(MOUNT).unwrap()));
     for elsewhere in [
         "https://hosted.sid.example.com/i/fedcba9876543210fedcba9876543210",
@@ -167,24 +119,17 @@ fn a_mount_has_one_spelling() {
 // The subject is exactly the site and the organization, each once, in that
 // order and in canonical spelling. Bug prevented: a Binding Passport's
 // subject, an organization authority's, or an ambiguous name read as a site.
+// The fixtures `subject-0` to `subject-8` carry, in order: the organization
+// alone, the site alone, the two reversed, a unit between them, the
+// organization twice, a country after them, an upper-case organization, a
+// site that is no identifier and an organization that is none.
 #[test]
 fn only_the_canonical_subject_is_a_site() {
-    let upper = ORGANIZATION.to_uppercase();
-    for refused in [
-        format!("O={ORGANIZATION}"),
-        format!("CN={SITE}"),
-        format!("O={ORGANIZATION},CN={SITE}"),
-        format!("CN={SITE},OU=Pairwise Binding,O={ORGANIZATION}"),
-        format!("CN={SITE},O={ORGANIZATION},O={ORGANIZATION}"),
-        format!("CN={SITE},O={ORGANIZATION},C=US"),
-        format!("CN={SITE},O={upper}"),
-        format!("CN=site,O={ORGANIZATION}"),
-        format!("CN={SITE},O=Example"),
-    ] {
+    for index in 0..9 {
         assert_eq!(
-            stated(&refused, well_formed()),
+            stated(&format!("subject-{index}")),
             Err(ParticipantError::Subject),
-            "{refused}"
+            "subject {index}"
         );
     }
 }
@@ -194,98 +139,40 @@ fn only_the_canonical_subject_is_a_site() {
 // mounts as URIs. Bug prevented: an authority, a TLS or client certificate,
 // a certificate that may also sign certificates, one without any stated
 // address or with a host name in place of an address, accepted as a site's
-// enrollment.
+// enrollment. The fixtures `case-0` to `case-18` replace or drop one part
+// each: the basic constraints (absent, not critical, an authority, an
+// authority with a path length), the key usage (absent, not critical, also
+// signing certificates, also enciphering keys), the purpose (absent, a
+// server's, with a server's beside it, an organization authority's) and the
+// mounts (absent, none, a host name, a host name beside a mount, a repeated
+// mount, a trailing slash, a wildcard).
 #[test]
 fn every_part_of_the_profile_is_required() {
-    use x509_cert::ext::pkix::KeyUsages::{DigitalSignature, KeyCertSign, KeyEncipherment};
-    let usage = |critical: bool, usages| extension(KeyUsage::OID, critical, &KeyUsage(usages));
-    let not_critical = extension(
-        BasicConstraints::OID,
-        false,
-        &BasicConstraints {
-            ca: false,
-            path_len_constraint: None,
-        },
-    );
-    let server_auth = der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
-    let host = extension(
-        SubjectAltName::OID,
-        false,
-        &SubjectAltName(vec![GeneralName::DnsName(
-            Ia5String::new("hosted.sid.example.com").unwrap(),
-        )]),
-    );
-    let mixed = extension(
-        SubjectAltName::OID,
-        false,
-        &SubjectAltName(vec![
-            GeneralName::UniformResourceIdentifier(Ia5String::new(MOUNT).unwrap()),
-            GeneralName::DnsName(Ia5String::new("hosted.sid.example.com").unwrap()),
-        ]),
-    );
-    let cases = [
-        (with(0, None), ParticipantError::Constraints),
-        (with(0, Some(not_critical)), ParticipantError::Constraints),
-        (
-            with(0, Some(authority(None))),
-            ParticipantError::Constraints,
-        ),
-        (
-            with(0, Some(authority(Some(0)))),
-            ParticipantError::Constraints,
-        ),
-        (with(1, None), ParticipantError::KeyUsage),
-        (
-            with(1, Some(usage(false, DigitalSignature.into()))),
-            ParticipantError::KeyUsage,
-        ),
-        (
-            with(1, Some(usage(true, DigitalSignature | KeyCertSign))),
-            ParticipantError::KeyUsage,
-        ),
-        (
-            with(1, Some(usage(true, DigitalSignature | KeyEncipherment))),
-            ParticipantError::KeyUsage,
-        ),
-        (with(2, None), ParticipantError::Purpose),
-        (
-            with(2, Some(purposes(&[server_auth]))),
-            ParticipantError::Purpose,
-        ),
-        (
-            with(
-                2,
-                Some(purposes(&[
-                    DEVELOPMENT_PURPOSES.federation_participant,
-                    server_auth,
-                ])),
-            ),
-            ParticipantError::Purpose,
-        ),
-        (
-            with(2, Some(purposes(&[DEVELOPMENT_PURPOSES.organization_ca]))),
-            ParticipantError::Purpose,
-        ),
-        (with(3, None), ParticipantError::Mounts),
-        (with(3, Some(entered_at(&[]))), ParticipantError::Mounts),
-        (with(3, Some(host)), ParticipantError::Mounts),
-        (with(3, Some(mixed)), ParticipantError::Mounts),
-        (
-            with(3, Some(entered_at(&[MOUNT, MOUNT]))),
-            ParticipantError::Mounts,
-        ),
-        (
-            with(3, Some(entered_at(&["https://hosted.sid.example.com/"]))),
-            ParticipantError::Mounts,
-        ),
-        (
-            with(3, Some(entered_at(&["https://*.sid.example.com"]))),
-            ParticipantError::Mounts,
-        ),
+    use ParticipantError::{Constraints, KeyUsage, Mounts, Purpose};
+    let refusals = [
+        Constraints,
+        Constraints,
+        Constraints,
+        Constraints,
+        KeyUsage,
+        KeyUsage,
+        KeyUsage,
+        KeyUsage,
+        Purpose,
+        Purpose,
+        Purpose,
+        Purpose,
+        Mounts,
+        Mounts,
+        Mounts,
+        Mounts,
+        Mounts,
+        Mounts,
+        Mounts,
     ];
-    for (position, (extensions, refusal)) in cases.into_iter().enumerate() {
+    for (position, refusal) in refusals.into_iter().enumerate() {
         assert_eq!(
-            stated(&subject(), extensions),
+            stated(&format!("case-{position}")),
             Err(refusal),
             "case {position}"
         );
@@ -331,9 +218,8 @@ fn a_development_participant_stays_in_development() {
         federation_participant: der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.6"),
         ..DEVELOPMENT_PURPOSES
     };
-    let certificate = read(&Stated::new(&subject(), well_formed()).self_signed(&key(1)));
     assert_eq!(
-        read_participant(&registered, &certificate),
+        read_participant(&registered, &certificate("well-formed")),
         Err(ParticipantError::Allocation(
             PurposeError::DevelopmentPurpose
         ))
