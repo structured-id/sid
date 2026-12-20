@@ -399,6 +399,8 @@ async fn an_entry_returns_the_subject_and_its_evidence() {
     let request = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(300)),
+        // The continued use too, never sent to the issuer.
+        use_scope: Some([3; 32]),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -516,10 +518,12 @@ async fn a_return_names_what_its_entry_requested() {
             acr: Some(AuthLevel::Standard),
             max_age: None,
             claims: Vec::new(),
+            use_scope: None,
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
+            use_scope: Some([4; 32]),
             claims: vec![sid_core::models::consent::ClaimRequest::optional(
                 "phone_number",
                 sid_core::models::consent::ClaimType::Data,
@@ -668,6 +672,7 @@ async fn auth_time_is_required() {
             acr: None,
             max_age: Some(Duration::from_secs(60)),
             claims: Vec::new(),
+            use_scope: None,
         },
         EntryRequest::default(),
     ] {
@@ -713,6 +718,7 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
     let asked = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(120)),
+        use_scope: Some([5; 32]),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,

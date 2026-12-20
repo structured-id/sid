@@ -138,6 +138,10 @@ pub struct EntryRequest {
     /// exactly as asked: the entry admits nobody whose presentation does not
     /// prove the required ones.
     pub claims: Vec<sid_core::models::consent::ClaimRequest>,
+    /// The use of this installation the entry continues (its local client
+    /// and resource, as a digest kept here only); none for a page of the
+    /// host. Never sent to the issuer.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry

@@ -273,6 +273,7 @@ impl PendingAuthorization {
                 (a, b) => a.or(b),
             },
             claims: Vec::new(),
+            use_scope: None,
         }
     }
 
@@ -370,6 +371,10 @@ pub struct SignInRequirements {
     /// entry's site signs them for its issuer and admits nobody without the
     /// required ones.
     pub claims: Vec<ClaimRequest>,
+    /// The use this request is for: its client and the resource its
+    /// tokens will be for, as a digest kept at this installation only. A
+    /// holder's decisions are kept for this use alone.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 /// A request admitted for a session: the policy fence its code commits
@@ -1568,12 +1573,23 @@ impl Authorizations {
         oauth: &OAuth,
         authorization_request: &str,
     ) -> Result<SignInRequirements, AuthorizationError> {
-        let (_, kept, client, _) = self.kept(oauth, authorization_request, None).await?;
+        let (_, kept, client, issuer) = self.kept(oauth, authorization_request, None).await?;
+        // The resource the request's tokens will be for, selected as its
+        // code will be (the client's default when it names none): one use
+        // per client and resource.
+        let target = oauth
+            .select_target(&issuer, &client, &kept.resource)
+            .await?;
+        let use_scope = crate::federated_admission::use_scope(
+            &client.client_id,
+            Some(&target.resource_id().to_string()),
+        );
         // Exactly the client's registered requests: an ordinary scope asks
         // for its claims in the issuer's OIDC answer, never for a value in
         // the Binding presentation.
         Ok(SignInRequirements {
             claims: client.claim_requests,
+            use_scope: Some(use_scope),
             ..kept.sign_in_requirements(Timestamp::now())
         })
     }

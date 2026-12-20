@@ -324,19 +324,16 @@ impl FederatedEntryServiceImpl {
         let mut attempt = 0;
         let signed_in = loop {
             attempt += 1;
-            // The decision a presentation states belongs to the application
-            // whose authorization the entry continued; a page of the host
-            // continues none.
-            let use_scope = continuation
-                .client_id()
-                .map(|client| sid::federated_admission::use_scope(client, None));
+            // The decision a presentation states belongs to the use the
+            // entry was started for (the continued client and its target),
+            // kept with the entry; a page of the host continues none.
             let resolved = resolve(
                 self.storage.as_ref(),
                 self.identities.as_ref(),
                 &step.issuer,
                 &step.connection,
                 &returned,
-                use_scope,
+                returned.requested.use_scope,
                 std::time::SystemTime::now(),
             )
             .await
@@ -775,6 +772,7 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
                         acr: required.acr,
                         max_age: required.max_age,
                         claims: required.claims,
+                        use_scope: required.use_scope,
                     },
                     Err(status) => {
                         warn!(error = %status, "the continued authorization is not waiting");
