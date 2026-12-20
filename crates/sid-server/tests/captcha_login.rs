@@ -403,6 +403,7 @@ fn completion(operation: &str) -> sid_server::grpc::auth_service::AdmittedComple
         own_profile: true,
         disclosure: None,
         repeat_only: false,
+        held_from: None,
     }
 }
 

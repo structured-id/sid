@@ -98,6 +98,16 @@ pub trait AssignmentHarness: GrantHarness<Owner = sid_core::models::ProfileId> {
 
     /// Release the assignment `fence` read, as retiring the association does.
     async fn release(&self, fence: &sid_core::models::PrincipalAssignmentFence);
+
+    /// A new reference account for an admitted outside identity.
+    async fn federated_owner(&self) -> sid_core::models::ProfileId;
+
+    /// Keep `disclosure` for its reference account in place of `expected`.
+    async fn keep(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+    );
 }
 
 fn ctx() -> MutationContext {
@@ -506,6 +516,72 @@ pub async fn a_session_commits_only_under_its_current_assignment<H: AssignmentHa
         );
         assert!(!exists(h, late.id).await);
     }
+}
+
+/// A session proved by an answer by reference commits only while the kept
+/// snapshot it was resolved against is unchanged: under the same snapshot it
+/// is stored; once another revision replaced it before the commit, it is
+/// refused and nothing is stored. A credential or bare assignment proof is
+/// not held to the snapshot.
+pub async fn a_reference_session_commits_only_while_its_snapshot_holds<H: AssignmentHarness>(
+    h: &H,
+) {
+    use sid_core::models::SignInProof;
+    use sid_core::models::admitted_disclosure::{AdmittedDisclosure, AdmittedValue};
+    let owner = h.federated_owner().await;
+    let fence = h.assign(&owner).await;
+    let snapshot = |revision: u64, value: &str| AdmittedDisclosure {
+        local_reference: owner,
+        revision,
+        complete: true,
+        root: [u8::try_from(revision).unwrap(); 32],
+        assurance: 0,
+        values: vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "given_name".into(),
+            value: Some(value.into()),
+            verification: None,
+            evidence: Default::default(),
+        }],
+        decisions: Vec::new(),
+        source: None,
+    };
+    let first = snapshot(1, "Dmitry");
+    h.keep(&first, None).await;
+    let by_reference = SignInProof::Reference {
+        assignment: fence,
+        kept: &first,
+    };
+    let held = session(owner);
+    h.store()
+        .create_session_atomic(&held, 0, Some(by_reference), ctx())
+        .await
+        .expect("the snapshot it referred to admits its session");
+    assert!(exists(h, held.id).await);
+
+    // Replaced before this commit: refused, nothing stored, though the
+    // assignment is unchanged.
+    let second = snapshot(2, "Vasily");
+    h.keep(&second, Some(&first)).await;
+    for limit in [0, 5] {
+        let late = session(owner);
+        assert!(
+            matches!(
+                h.store()
+                    .create_session_atomic(&late, limit, Some(by_reference), ctx())
+                    .await,
+                Err(Error::Fenced(_))
+            ),
+            "limit {limit}: a replaced snapshot admits nothing"
+        );
+        assert!(!exists(h, late.id).await);
+    }
+    // The bare assignment is not held to the snapshot.
+    let plain = session(owner);
+    h.store()
+        .create_session_atomic(&plain, 0, Some(SignInProof::Assignment(fence)), ctx())
+        .await
+        .expect("an inline answer is not held to the earlier snapshot");
 }
 
 fn under_policy(epoch: i64) -> MutationContext {

@@ -57,6 +57,11 @@ pub struct AdmittedCompletion<'a> {
     /// delivered (its session, under the admission in force now); nothing
     /// new commits, the host starts a fresh entry instead.
     pub repeat_only: bool,
+    /// The kept snapshot the presentation's answer by reference was resolved
+    /// against: the session commits only while it is unchanged, so one
+    /// replaced or lost before the commit stores no session. None for an
+    /// answer carried inline and for the organization's own Profile.
+    pub held_from: Option<&'a sid_core::models::admitted_disclosure::AdmittedDisclosure>,
 }
 
 impl AdmittedCompletion<'_> {
@@ -327,7 +332,10 @@ impl SignIn {
         if completion.as_ref().is_some_and(|c| c.repeat_only) {
             return Err(SignInError::AuthenticationFailed);
         }
-        let proved_by = Some(SignInProof::Assignment(assignment));
+        let proved_by = Some(match completion.as_ref().and_then(|c| c.held_from) {
+            Some(kept) => SignInProof::Reference { assignment, kept },
+            None => SignInProof::Assignment(assignment),
+        });
         // The rules for this verified sign-in, recorded once admitted as
         // evidence for later sign-ins. A step-up they ask may be one of the
         // account's own enrolled factors: that factor is completed here, at

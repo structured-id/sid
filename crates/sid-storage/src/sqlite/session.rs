@@ -315,8 +315,9 @@ impl SqliteBackend {
                 "the profile can no longer authenticate".into(),
             ));
         }
-        match proved_by {
-            Some(sid_core::models::SignInProof::Credential(fence)) => {
+        let assignment = proved_by.and_then(sid_core::models::SignInProof::assignment);
+        match (proved_by, assignment) {
+            (Some(sid_core::models::SignInProof::Credential(fence)), _) => {
                 let current: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM credentials
                      WHERE id = ? AND profile_id = ? AND status = 'active' AND data = ?",
@@ -333,7 +334,7 @@ impl SqliteBackend {
                     ));
                 }
             }
-            Some(sid_core::models::SignInProof::Assignment(fence)) => {
+            (_, Some((fence, kept))) => {
                 let current: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM principals
                      WHERE id = ? AND assigned_profile_id = ? AND assignment_revision = ?",
@@ -349,8 +350,20 @@ impl SqliteBackend {
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));
                 }
+                // The write transaction excludes a write of the kept
+                // snapshot until this commit.
+                if let Some(kept) = kept
+                    && super::admitted_disclosure::kept(&mut *tx, session.profile_id)
+                        .await?
+                        .as_ref()
+                        != Some(kept)
+                {
+                    return Err(SidError::Fenced(
+                        "the held answer the sign-in referred to changed before its session".into(),
+                    ));
+                }
             }
-            None => {}
+            _ => {}
         }
         if let Some((pending, end, binds)) = pending {
             let ended = end_with_dependents(&mut tx, pending).await?;

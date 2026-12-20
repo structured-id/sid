@@ -366,6 +366,7 @@ impl FederatedEntryServiceImpl {
                                 own_profile: false,
                                 disclosure: None,
                                 declined: Vec::new(),
+                                held_from: None,
                             },
                             true,
                         )),
@@ -406,6 +407,7 @@ impl FederatedEntryServiceImpl {
                 // this return, never on a refusal.
                 disclosure: resolved.disclosure.as_ref(),
                 repeat_only,
+                held_from: resolved.held_from.as_ref(),
             };
             let status = match self
                 .auth

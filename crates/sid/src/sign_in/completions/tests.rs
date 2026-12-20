@@ -368,6 +368,7 @@ fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
         own_profile: true,
         disclosure: None,
         repeat_only: false,
+        held_from: None,
     }
 }
 
@@ -942,6 +943,7 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
                 own_profile: true,
                 disclosure: None,
                 repeat_only: false,
+                held_from: None,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),

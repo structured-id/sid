@@ -1509,8 +1509,9 @@ impl MockStorageInner {
         if self.sessions.contains_key(&session.id) {
             return Err(sid_core::Error::Conflict("session already exists".into()));
         }
-        match proved_by {
-            Some(sid_core::models::SignInProof::Credential(fence)) => {
+        let assignment = proved_by.and_then(sid_core::models::SignInProof::assignment);
+        match (proved_by, assignment) {
+            (Some(sid_core::models::SignInProof::Credential(fence)), _) => {
                 let current = self.credentials.get(&fence.id.0).is_some_and(|c| {
                     c.status.is_active()
                         && c.profile_id == session.profile_id
@@ -1522,7 +1523,7 @@ impl MockStorageInner {
                     ));
                 }
             }
-            Some(sid_core::models::SignInProof::Assignment(fence)) => {
+            (_, Some((fence, kept))) => {
                 let current = fence.profile == session.profile_id
                     && self.claims(fence.principal).any(|p| {
                         p.assigned_profile_id == Some(session.profile_id)
@@ -1533,8 +1534,15 @@ impl MockStorageInner {
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));
                 }
+                if kept.is_some_and(|kept| {
+                    self.admitted_disclosures.get(&session.profile_id) != Some(kept)
+                }) {
+                    return Err(sid_core::Error::Fenced(
+                        "the held answer the sign-in referred to changed before its session".into(),
+                    ));
+                }
             }
-            None => {}
+            _ => {}
         }
         let mut evicted = Vec::new();
         if max_sessions > 0 {

@@ -788,8 +788,9 @@ impl PostgresBackend {
         audit: &mut MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         use sid_core::models::SignInProof;
-        match proved_by {
-            Some(SignInProof::Credential(fence)) => {
+        let assignment = proved_by.and_then(SignInProof::assignment);
+        match (proved_by, assignment) {
+            (Some(SignInProof::Credential(fence)), _) => {
                 // FOR SHARE holds the credential row until this commit: a
                 // reset's update waits for it, and one that committed first
                 // is read here with its new data, so the session is refused.
@@ -810,7 +811,7 @@ impl PostgresBackend {
                     ));
                 }
             }
-            Some(SignInProof::Assignment(fence)) => {
+            (_, Some((fence, kept))) => {
                 // The same row lock orders the assignment's release or move
                 // with this commit.
                 let current: Option<i32> = sqlx::query_scalar(
@@ -829,8 +830,20 @@ impl PostgresBackend {
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));
                 }
+                // The owner's row lock taken before this check orders a
+                // write of the kept snapshot with this commit.
+                if let Some(kept) = kept
+                    && admitted_disclosure::kept(&mut **tx, session.profile_id)
+                        .await?
+                        .as_ref()
+                        != Some(kept)
+                {
+                    return Err(SidError::Fenced(
+                        "the held answer the sign-in referred to changed before its session".into(),
+                    ));
+                }
             }
-            None => {}
+            _ => {}
         }
 
         // Count the active (non-expired) sessions that take a place.

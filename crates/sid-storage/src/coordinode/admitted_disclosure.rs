@@ -15,12 +15,12 @@ fn corrupt(what: &str) -> SidError {
     SidError::Storage(format!("stored admitted disclosure: {what}"))
 }
 
-const FIELDS: &str = "d.revision AS revision, d.complete AS complete, d.root AS root,
+pub(super) const FIELDS: &str = "d.revision AS revision, d.complete AS complete, d.root AS root,
      d.assurance AS assurance, d.values AS values, d.decisions AS decisions,
      d.source AS source";
 
 /// The kept disclosure of `profile` in `row`.
-fn kept(row: &super::Row, profile: ProfileId) -> SidResult<AdmittedDisclosure> {
+pub(super) fn kept(row: &super::Row, profile: ProfileId) -> SidResult<AdmittedDisclosure> {
     Ok(AdmittedDisclosure {
         local_reference: profile,
         revision: u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,

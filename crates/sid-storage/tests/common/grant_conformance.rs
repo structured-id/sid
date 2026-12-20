@@ -128,6 +128,31 @@ impl AssignmentHarness for ProfileGrants<'_> {
             "the release applies"
         );
     }
+
+    async fn federated_owner(&self) -> ProfileId {
+        // A reference account carries no user name of its own.
+        let mut profile = sid_core::models::Profile::new(None::<&str>);
+        profile.profile_type = sid_core::models::ProfileType::Federated;
+        self.store
+            .create_profile(&profile, test_audit())
+            .await
+            .expect("a reference account");
+        profile.id
+    }
+
+    async fn keep(
+        &self,
+        disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+        expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+    ) {
+        assert!(
+            self.store
+                .set_admitted_disclosure(disclosure, expected, test_audit())
+                .await
+                .unwrap(),
+            "the snapshot is kept"
+        );
+    }
 }
 
 #[async_trait]

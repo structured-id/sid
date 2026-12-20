@@ -345,6 +345,7 @@ fn completion(
         own_profile: true,
         disclosure: None,
         repeat_only: false,
+        held_from: None,
     }
 }
 

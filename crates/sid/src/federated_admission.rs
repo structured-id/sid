@@ -262,6 +262,9 @@ pub struct Resolved {
     /// against its request ([`Admitted::declined`]); empty for identity
     /// alone and for the organization's own Profile.
     pub declined: Vec<String>,
+    /// The kept snapshot an answer by reference was resolved against
+    /// ([`Admitted::held_from`]), which the session's commit holds to.
+    pub held_from: Option<AdmittedDisclosure>,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -310,6 +313,7 @@ pub async fn resolve(
                     own_profile: true,
                     disclosure: None,
                     declined: Vec::new(),
+                    held_from: None,
                 });
             }
         }
@@ -335,6 +339,7 @@ pub async fn resolve(
         own_profile: false,
         disclosure,
         declined: admitted.declined,
+        held_from: admitted.held_from,
     })
 }
 
@@ -374,6 +379,9 @@ pub struct Admitted {
     pub asked: Vec<ClaimRequest>,
     /// The use the entry continued; none when it continued no application.
     pub use_scope: Option<[u8; 32]>,
+    /// The kept snapshot an answer by reference was resolved against, which
+    /// the session's commit holds to; none for an answer carried inline.
+    pub held_from: Option<AdmittedDisclosure>,
 }
 
 impl Admitted {
@@ -485,6 +493,10 @@ pub async fn keep_disclosure(
             match AdmittedDisclosure::merge(local_reference, kept.as_ref(), presented.clone()) {
                 Ok(Merged::Kept) => return Ok(()),
                 Ok(Merged::Replaced(next)) => next,
+                // The session of an answer by reference committed while its
+                // snapshot held (the commit is fenced on it); a replacement
+                // kept since then stands, and the reference adds nothing to it.
+                Err(MergeError::ReferenceLost) if presented.by_reference => return Ok(()),
                 Err(e) => return Err(Refused::Disclosure(e)),
             };
         let ctx = AuditEntry::system(
@@ -555,6 +567,7 @@ pub async fn admit(
     let HeldCondition {
         condition,
         assignment: held_under,
+        kept: held_from,
     } = match (returned.condition, returned.use_scope) {
         (Some(offered), Some(scope)) => {
             held_condition(storage, &connection.issuer, subject, offered, scope).await?
@@ -656,7 +669,8 @@ pub async fn admit(
     // An answer by reference completes only for the assignment its held
     // answer was read under: one retired or moved since is refused, never
     // recreated as a new account nor taken for a lost copy.
-    let record = if disclosure.as_ref().is_some_and(|d| d.reuse.is_some()) {
+    let by_reference = disclosure.as_ref().is_some_and(|d| d.reuse.is_some());
+    let record = if by_reference {
         existing_record(storage, &connection.issuer, subject)
             .await
             .map_err(record_error)?
@@ -668,6 +682,9 @@ pub async fn admit(
             .map_err(record_error)?
     };
     let admitted = Admitted {
+        // The kept snapshot an answer by reference was resolved against:
+        // its session commits only while that snapshot is unchanged.
+        held_from: held_from.filter(|_| by_reference),
         record,
         fence,
         disclosed,
@@ -743,24 +760,28 @@ async fn held_condition(
     let Ok(request) = sid_fed::disclosure_request::DisclosureRequest::read(offered) else {
         return Ok(HeldCondition::default());
     };
-    let (held, assignment) = held_now(storage, issuer, subject, scope).await?;
+    let (held, assignment, kept) = held_now(storage, issuer, subject, scope).await?;
     Ok(HeldCondition {
         condition: Some(sid_fed::held_disclosure::Condition { request, held }),
         assignment,
+        kept,
     })
 }
 
-/// The offered condition as read for a return, with the assignment the held
-/// answer was read under: an answer by reference completes only for that
-/// same assignment.
+/// The offered condition as read for a return, with the assignment and the
+/// kept snapshot the held answer was read from: an answer by reference
+/// completes only for that same assignment, and its session commits only
+/// while that snapshot is unchanged.
 #[derive(Default)]
 struct HeldCondition {
     condition: Option<sid_fed::held_disclosure::Condition>,
     assignment: Option<PrincipalAssignmentFence>,
+    kept: Option<AdmittedDisclosure>,
 }
 
 /// The answer the identity `issuer` signs in as `subject` holds now for
-/// the use `scope`, if any, and the assignment it was read under.
+/// the use `scope`, if any, with the assignment and kept snapshot it was
+/// read from.
 async fn held_now(
     storage: &dyn StorageBackend,
     issuer: &str,
@@ -770,6 +791,7 @@ async fn held_now(
     (
         Option<sid_fed::held_disclosure::HeldAnswer>,
         Option<PrincipalAssignmentFence>,
+        Option<AdmittedDisclosure>,
     ),
     Refused,
 > {
@@ -783,15 +805,17 @@ async fn held_now(
         .as_ref()
         .and_then(PrincipalAssignmentFence::of)
     else {
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     let kept = storage
         .admitted_disclosure(reference.profile)
         .await
         .map_err(unavailable)?;
     Ok((
-        kept.and_then(|kept| held_answer(&kept, subject, scope)),
+        kept.as_ref()
+            .and_then(|kept| held_answer(kept, subject, scope)),
         Some(reference),
+        kept,
     ))
 }
 
