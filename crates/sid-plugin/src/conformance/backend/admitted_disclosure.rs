@@ -2,7 +2,9 @@
 //! What an installation keeps of the disclosure an admitted outside identity
 //! presented, under its local Federated reference record.
 
-use sid_core::models::admitted_disclosure::{AdmittedDisclosure, AdmittedValue, Merged, Presented};
+use sid_core::models::admitted_disclosure::{
+    AdmittedDisclosure, AdmittedValue, FieldEvidence, Merged, Presented,
+};
 use sid_core::models::{
     NewRegistration, Principal, Profile, ProfileId, ProfileType, RegistrationTarget,
     SourceRecording,
@@ -44,12 +46,18 @@ async fn local_reference(backend: &dyn StorageBackend) -> ProfileId {
     profile.id
 }
 
+/// A value proven with its opening, kept as the presentation carried it:
+/// every scenario below also keeps and reads back that exact evidence.
 fn value(name: &str, value: &str) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: name.into(),
         value: Some(value.into()),
         verification: None,
+        evidence: FieldEvidence {
+            disclosed: Some(format!("{{\"opening\":\"{name}={value}\"}}").into_bytes()),
+            ..FieldEvidence::default()
+        },
     }
 }
 
@@ -137,6 +145,10 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
                 valid_until: None,
             },
         ),
+        evidence: FieldEvidence {
+            confirmed: Some(b"{\"statement\":\"email confirmed\",\"leaf_index\":1}".to_vec()),
+            ..FieldEvidence::default()
+        },
         ..value("email", "")
     };
 
@@ -157,6 +169,25 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
         ))
     );
     let whole = vec![confirmed, name.clone(), empty.clone(), phone.clone()];
+    let kept = admit(backend, reference, presented(1, true, whole.clone())).await;
+    assert_eq!(kept, Some(snapshot(reference, 1, true, whole.clone())));
+
+    // The facts kept, their exact evidence lost: the same revision's
+    // ordinary delivery restores it without changing any fact.
+    let bare: Vec<AdmittedValue> = whole
+        .iter()
+        .map(|field| AdmittedValue {
+            evidence: FieldEvidence::default(),
+            ..field.clone()
+        })
+        .collect();
+    let lost = snapshot(reference, 1, true, bare);
+    assert!(
+        backend
+            .set_admitted_disclosure(&lost, kept.as_ref(), test_audit())
+            .await
+            .unwrap()
+    );
     let kept = admit(backend, reference, presented(1, true, whole.clone())).await;
     assert_eq!(kept, Some(snapshot(reference, 1, true, whole.clone())));
 

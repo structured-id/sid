@@ -29,6 +29,7 @@ fn held(fields: Map<String, Value>) -> HeldAnswer {
         declined: Vec::new(),
         disclosed_fields: fields,
         attestations: Map::new(),
+        confirmations: Map::new(),
     }
 }
 

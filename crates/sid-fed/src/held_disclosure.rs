@@ -43,12 +43,34 @@ pub struct HeldAnswer {
     pub complete: bool,
     /// The certified root the evidence was proven at.
     pub root: [u8; 32],
-    /// The claims the holder explicitly declined, in request order.
-    pub declined: Vec<String>,
-    /// `credential.disclosed_fields` of the verified presentation.
+    /// The claims the holder explicitly declined, each with the terms it
+    /// was asked under: a refusal of a value is no refusal of its
+    /// confirmation.
+    pub declined: Vec<HeldRefusal>,
+    /// The disclosed fields' openings, as received.
     pub disclosed_fields: Map<String, Value>,
-    /// `credential.attestations` of the verified presentation.
+    /// The sources' verifications of disclosed values (statement and signer
+    /// chain, on the value's own path), as received.
     pub attestations: Map<String, Value>,
+    /// The sources' confirmations of fields alone (with their own place at
+    /// the root), as received.
+    pub confirmations: Map<String, Value>,
+}
+
+/// One explicit refusal held, with the terms of the claim it refused.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldRefusal {
+    pub name: String,
+    pub attestation: bool,
+    pub requires_verification: bool,
+}
+
+impl HeldRefusal {
+    fn answers(&self, claim: &crate::disclosure_request::RequestedClaim) -> bool {
+        self.name == claim.name
+            && self.attestation == (claim.kind == ClaimKind::Attestation)
+            && self.requires_verification == claim.requires_verification
+    }
 }
 
 // The maps hold values and salts: a debug print names the fields only.
@@ -63,6 +85,7 @@ impl std::fmt::Debug for HeldAnswer {
                 &self.disclosed_fields.keys().collect::<Vec<_>>(),
             )
             .field("attested", &self.attestations.keys().collect::<Vec<_>>())
+            .field("confirmed", &self.confirmations.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -122,22 +145,52 @@ impl Encoder {
 impl HeldAnswer {
     /// What a verified presentation's `statement` establishes for the
     /// recipient to keep, once its passport from `source` was accepted and
-    /// the statement admitted: none for an entry by identity alone or one
-    /// answered by reference, which carries no evidence of its own.
-    pub fn of(statement: &Statement, source: Option<Uuid>) -> Option<Self> {
+    /// the statement admitted for the pending `claims`: none for an entry by
+    /// identity alone or one answered by reference, which carries no
+    /// evidence of its own. Each attestation is kept in the slot of its
+    /// form; each refusal with the terms it was asked under.
+    pub fn of(
+        statement: &Statement,
+        source: Option<Uuid>,
+        claims: &[sid_core::models::consent::ClaimRequest],
+    ) -> Option<Self> {
+        use sid_core::models::consent::ClaimType;
         let decision = statement.disclosure?;
         if decision.reuse.is_some() {
             return None;
         }
+        let mut attestations = Map::new();
+        let mut confirmations = Map::new();
+        for (name, entry) in &statement.attestation_entries {
+            if statement.disclosed_fields.contains_key(name) {
+                attestations.insert(name.clone(), entry.clone());
+            } else {
+                confirmations.insert(name.clone(), entry.clone());
+            }
+        }
+        let declined = statement
+            .declined
+            .iter()
+            .filter_map(|name| {
+                // The admitted statement refuses only claims it was asked.
+                let claim = claims.iter().find(|c| c.claim_name == *name)?;
+                Some(HeldRefusal {
+                    name: name.clone(),
+                    attestation: claim.claim_type == ClaimType::Attestation,
+                    requires_verification: claim.requires_verification,
+                })
+            })
+            .collect();
         Some(Self {
             source,
             binding: statement.binding,
             revision: decision.revision,
             complete: decision.complete,
             root: statement.merkle_root,
-            declined: statement.declined.clone(),
+            declined,
             disclosed_fields: statement.disclosed_fields.clone(),
-            attestations: statement.attestation_entries.clone(),
+            attestations,
+            confirmations,
         })
     }
 
@@ -157,20 +210,22 @@ impl HeldAnswer {
     /// at the root, so the claim is projected absent, the condition does not
     /// match the source's answer and the delivery is ordinary.
     pub fn projected(&self, request: &DisclosureRequest) -> Self {
-        let asked = |name: &str| request.claims.iter().any(|c| c.name == name);
         let mut disclosed_fields = Map::new();
         let mut attestations = Map::new();
+        let mut confirmations = Map::new();
+        let mut declined = Vec::new();
         for claim in &request.claims {
             let name = &claim.name;
+            // A refusal answers only the claim asked under the same terms.
+            if let Some(refusal) = self.declined.iter().find(|r| r.answers(claim)) {
+                declined.push(refusal.clone());
+                continue;
+            }
             let value = self.disclosed_fields.get(name);
-            let evidence = self.attestations.get(name);
             match (claim.kind, claim.requires_verification) {
                 (ClaimKind::Attestation, _) => {
-                    // Held as a confirmation alone only when no value of
-                    // the same name was held: otherwise it is the value's
-                    // verification, on the value's path.
-                    if let (None, Some(evidence)) = (value, evidence) {
-                        attestations.insert(name.clone(), evidence.clone());
+                    if let Some(evidence) = self.confirmations.get(name) {
+                        confirmations.insert(name.clone(), evidence.clone());
                     }
                 }
                 (ClaimKind::Data, false) => {
@@ -179,37 +234,47 @@ impl HeldAnswer {
                     }
                 }
                 (ClaimKind::Data, true) => {
-                    if let (Some(value), Some(evidence)) = (value, evidence) {
+                    if let (Some(value), Some(evidence)) = (value, self.attestations.get(name)) {
                         disclosed_fields.insert(name.clone(), value.clone());
                         attestations.insert(name.clone(), evidence.clone());
                     }
                 }
             }
         }
-        let covers_all = self
-            .disclosed_fields
-            .keys()
-            .all(|n| disclosed_fields.contains_key(n))
-            && self
-                .attestations
-                .keys()
-                .all(|n| attestations.contains_key(n))
-            && self.declined.iter().all(|n| asked(n));
+        // Whole only when every held field, evidence and refusal answers
+        // this request.
+        let covers_all = self.disclosed_fields.len() == disclosed_fields.len()
+            && self.attestations.len() == attestations.len()
+            && self.confirmations.len() == confirmations.len()
+            && self.declined.len() == declined.len();
         Self {
             source: self.source,
             binding: self.binding,
             revision: self.revision,
             complete: self.complete && covers_all,
             root: self.root,
-            declined: self
-                .declined
-                .iter()
-                .filter(|name| asked(name))
-                .cloned()
-                .collect(),
+            declined,
             disclosed_fields,
             attestations,
+            confirmations,
         }
+    }
+
+    /// The names of the refusals, in the request's order of names.
+    pub fn declined_names(&self) -> Vec<String> {
+        self.declined.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// `credential.attestations` of a presentation carrying this answer:
+    /// every verification and confirmation, each in its own form.
+    pub fn attestation_entries(&self) -> Map<String, Value> {
+        let mut entries = self.attestations.clone();
+        entries.extend(
+            self.confirmations
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.clone())),
+        );
+        entries
     }
 
     /// The decision this answer was accepted under, without a reference.
@@ -224,9 +289,9 @@ impl HeldAnswer {
     /// The attestations of this answer, read as the statement reads them.
     pub fn presented_attestations(&self) -> Result<Vec<PresentedAttestation>, PresentationError> {
         crate::presentation::read_attestations(
-            &self.attestations,
+            &self.attestation_entries(),
             &self.disclosed_fields,
-            &self.declined,
+            &self.declined_names(),
         )
     }
 
@@ -300,7 +365,7 @@ impl HeldAnswer {
             let value = self.disclosed_fields.get(name);
             let evidence = attestations.iter().find(|a| a.name == name);
             let answer = match (value, evidence) {
-                _ if self.declined.iter().any(|d| d == name) => Answer::Refused,
+                _ if self.declined.iter().any(|r| r.answers(claim)) => Answer::Refused,
                 (Some(_), Some(_)) => Answer::VerifiedValue,
                 (Some(_), None) => Answer::Value,
                 (None, Some(_)) => Answer::Confirmation,

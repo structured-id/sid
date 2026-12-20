@@ -46,6 +46,43 @@ impl AdmittedVerification {
     }
 }
 
+/// The longest piece of evidence kept for one field, in bytes: a disclosed
+/// field's opening or a source's signed statement with its signer chain.
+pub const MAX_EVIDENCE: usize = 64 * 1024;
+
+/// The exact evidence a field was proven with, as presentations carried
+/// it, one slot per form, each entry as received: the disclosed field's
+/// opening, the source's verification of that value (its statement and
+/// signer chain, taking the value's own path) and the source's confirmation
+/// of the field alone (with its own place at the root). A form is never
+/// built from another's evidence. Kept so a later entry can refer to it
+/// instead of receiving it again (pairwise-binding, conditional delivery);
+/// losing it loses only that reference, never the admitted fact.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldEvidence {
+    pub disclosed: Option<Vec<u8>>,
+    pub attested: Option<Vec<u8>>,
+    pub confirmed: Option<Vec<u8>>,
+}
+
+impl FieldEvidence {
+    /// This evidence updated by `newer`, verified now for the same facts,
+    /// slot by slot: the newer evidence of a form replaces the older (a
+    /// signer chain renewed for the same event), and a slot `newer` lacks
+    /// keeps what was held. The facts themselves are compared elsewhere.
+    fn updated_by(&self, newer: &Self) -> Self {
+        Self {
+            disclosed: newer.disclosed.clone().or_else(|| self.disclosed.clone()),
+            attested: newer.attested.clone().or_else(|| self.attested.clone()),
+            confirmed: newer.confirmed.clone().or_else(|| self.confirmed.clone()),
+        }
+    }
+
+    fn slots(&self) -> [&Option<Vec<u8>>; 3] {
+        [&self.disclosed, &self.attested, &self.confirmed]
+    }
+}
+
 /// One field proven in the presentation it was admitted from: its value,
 /// its source's verification, or both. A field without a value was
 /// confirmed alone and always carries its verification.
@@ -56,9 +93,13 @@ pub struct AdmittedValue {
     pub name: String,
     pub value: Option<String>,
     pub verification: Option<AdmittedVerification>,
+    /// The exact evidence it was proven with; part of no comparison of
+    /// what the field establishes.
+    pub evidence: FieldEvidence,
 }
 
-// The value is the holder's: a debug print names the field only.
+// The value and its evidence are the holder's: a debug print names the
+// field only.
 impl std::fmt::Debug for AdmittedValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmittedValue")
@@ -93,6 +134,7 @@ impl AdmittedValue {
             name: self.name.clone(),
             value,
             verification,
+            evidence: self.evidence.updated_by(&other.evidence),
         })
     }
 
@@ -103,6 +145,27 @@ impl AdmittedValue {
             && (part.value.is_none() || self.value == part.value)
             && (part.verification.is_none() || self.verification == part.verification)
     }
+}
+
+/// `kept` with the evidence of `presented`, field by field, for the fields
+/// both hold the same facts of: a delivery of the same revision restores
+/// lost evidence and renews held evidence without changing any fact.
+fn restored(kept: &[AdmittedValue], presented: &[AdmittedValue]) -> Vec<AdmittedValue> {
+    kept.iter()
+        .map(|held| {
+            let evidence = presented
+                .iter()
+                .find(|field| field.name == held.name && held.covers(field))
+                .map_or_else(
+                    || held.evidence.clone(),
+                    |field| held.evidence.updated_by(&field.evidence),
+                );
+            AdmittedValue {
+                evidence,
+                ..held.clone()
+            }
+        })
+        .collect()
 }
 
 /// Every field of `inner` is one of `outer`'s, which holds everything it
@@ -190,8 +253,9 @@ impl AdmittedDisclosure {
     /// name, then one kind byte, then its value for a kind with one, then
     /// for a kind with a verification its method, assurance level, verified
     /// time (eight bytes) and a flag byte followed by its end when it has
-    /// one. Each text behind its four-byte big-endian length, each time
-    /// big-endian.
+    /// one, then its disclosed, attested and confirmed evidence, each as a
+    /// flag byte followed by the bytes when held. Each text and evidence behind
+    /// its four-byte big-endian length, each time big-endian.
     pub fn values_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let text = |out: &mut Vec<u8>, part: &str| {
@@ -221,6 +285,17 @@ impl AdmittedDisclosure {
                     Some(end) => {
                         out.push(1);
                         out.extend_from_slice(&end.to_be_bytes());
+                    }
+                    None => out.push(0),
+                }
+            }
+            for evidence in field.evidence.slots() {
+                match evidence {
+                    Some(bytes) => {
+                        out.push(1);
+                        // Bounded by `check`: far below 2^32.
+                        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        out.extend_from_slice(bytes);
                     }
                     None => out.push(0),
                 }
@@ -270,11 +345,19 @@ impl AdmittedDisclosure {
             } else {
                 None
             };
+            let disclosed = take_evidence(&mut rest)?;
+            let attested = take_evidence(&mut rest)?;
+            let confirmed = take_evidence(&mut rest)?;
             values.push(AdmittedValue {
                 schema_version,
                 name,
                 value,
                 verification,
+                evidence: FieldEvidence {
+                    disclosed,
+                    attested,
+                    confirmed,
+                },
             });
         }
         // The values within bounds.
@@ -333,11 +416,20 @@ impl AdmittedDisclosure {
         // parts holds everything they proved, and is then kept as stated.
         if kept.complete {
             let same = !presented.complete || covered(&kept.values, &presented.values);
-            return if covered(&presented.values, &kept.values) && same {
-                Ok(Merged::Kept)
+            if !(covered(&presented.values, &kept.values) && same) {
+                return Err(MergeError::Contradicts);
+            }
+            // Nothing new is established; evidence the store lost is
+            // restored from this delivery of the same revision.
+            let values = restored(&kept.values, &presented.values);
+            return Ok(if values == kept.values {
+                Merged::Kept
             } else {
-                Err(MergeError::Contradicts)
-            };
+                Merged::Replaced(Self {
+                    values,
+                    ..kept.clone()
+                })
+            });
         }
         if presented.complete {
             if !covered(&kept.values, &presented.values) {
@@ -374,6 +466,24 @@ fn take_text(rest: &mut &[u8]) -> Option<String> {
     String::from_utf8(text.to_vec()).ok()
 }
 
+/// The next evidence of `rest`: a flag byte, then, when held, its bytes
+/// behind their four-byte big-endian length; `Some(None)` when not held.
+fn take_evidence(rest: &mut &[u8]) -> Option<Option<Vec<u8>>> {
+    let (flag, tail) = rest.split_first()?;
+    *rest = tail;
+    match *flag {
+        0 => Some(None),
+        1 => {
+            let (len, tail) = rest.split_first_chunk::<4>()?;
+            let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+            let (bytes, tail) = (tail.get(..len)?, tail.get(len..)?);
+            *rest = tail;
+            Some(Some(bytes.to_vec()))
+        }
+        _ => None,
+    }
+}
+
 /// The next eight-byte big-endian time of `rest`.
 fn take_time(rest: &mut &[u8]) -> Option<i64> {
     let (time, tail) = rest.split_first_chunk::<8>()?;
@@ -402,6 +512,12 @@ fn check_values(values: &[AdmittedValue]) -> Result<(), MergeError> {
                     || !text(&v.assurance_level)
                     || v.valid_until.is_some_and(|end| end <= v.verified_at)
             })
+            || field
+                .evidence
+                .slots()
+                .into_iter()
+                .flatten()
+                .any(|bytes| bytes.is_empty() || bytes.len() > MAX_EVIDENCE)
         {
             return Err(MergeError::Bounds("a field outside its bounds"));
         }

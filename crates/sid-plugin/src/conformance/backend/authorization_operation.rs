@@ -444,6 +444,7 @@ async fn federated_reference(
             name: "email".into(),
             value: Some(email.into()),
             verification: None,
+            evidence: Default::default(),
         }],
     };
     assert!(

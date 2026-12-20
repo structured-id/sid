@@ -1248,6 +1248,7 @@ impl<V: Verdict> Recipient<V> {
         let held = crate::held_disclosure::HeldAnswer::of(
             &presented.statement,
             accepted.passport.source_org,
+            expected.claims,
         );
         Ok(AcceptedPresentation {
             accepted,

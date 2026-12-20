@@ -518,7 +518,8 @@ async fn a_narrow_repeat_reuses_its_subset_never_as_whole() {
     .unwrap()
     .held
     .unwrap();
-    assert_eq!(held.declined, vec!["family_name".to_owned()]);
+    assert_eq!(held.declined_names(), vec!["family_name".to_owned()]);
+    assert!(!held.declined[0].attestation, "refused as a value");
 
     let narrow = vec![ClaimRequest::optional("given_name", ClaimType::Data)];
     let (condition, digest) = offer(&held, &narrow, "b-site");

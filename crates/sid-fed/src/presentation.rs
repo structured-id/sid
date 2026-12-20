@@ -840,7 +840,7 @@ impl Statement {
             || held.root != self.merkle_root
             || held.revision != decision.revision
             || held.complete != decision.complete
-            || held.declined != self.declined
+            || held.declined_names() != self.declined
         {
             return Err(refused("under another decision than the held answer's"));
         }
@@ -856,10 +856,11 @@ impl Statement {
             return Err(refused("to another answer than the one held"));
         }
         let attestations = held.presented_attestations()?;
+        let attestation_entries = held.attestation_entries();
         Ok(std::borrow::Cow::Owned(Self {
             disclosed_fields: held.disclosed_fields,
             attestations,
-            attestation_entries: held.attestations,
+            attestation_entries,
             ..self.clone()
         }))
     }

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
+/// A value with its opening as evidence.
 fn value(name: &str, value: &str) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: name.into(),
         value: Some(value.into()),
         verification: None,
+        evidence: FieldEvidence {
+            disclosed: Some(format!("opening of {name}").into_bytes()),
+            ..FieldEvidence::default()
+        },
     }
 }
 
@@ -19,13 +24,18 @@ fn verification(verified_at: i64, valid_until: Option<i64>) -> AdmittedVerificat
     }
 }
 
-/// The email confirmed alone, without its address.
+/// The email confirmed alone, without its address, with its confirmation
+/// at its own place as evidence.
 fn confirmed(verified_at: i64) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: "email".into(),
         value: None,
         verification: Some(verification(verified_at, None)),
+        evidence: FieldEvidence {
+            confirmed: Some(format!("confirmation at {verified_at}").into_bytes()),
+            ..FieldEvidence::default()
+        },
     }
 }
 
@@ -43,7 +53,21 @@ fn a_fields_proofs_in_one_revision_join() {
     let address = value("email", "alice@sid.example.com");
     let verified = AdmittedValue {
         verification: Some(verification(100, None)),
+        evidence: FieldEvidence {
+            attested: Some(b"verification of the address".to_vec()),
+            ..address.evidence.clone()
+        },
         ..address.clone()
+    };
+    // What a field establishes, apart from the evidence it was proven with.
+    let facts = |values: &[AdmittedValue]| -> Vec<AdmittedValue> {
+        values
+            .iter()
+            .map(|v| AdmittedValue {
+                evidence: FieldEvidence::default(),
+                ..v.clone()
+            })
+            .collect()
     };
     for (first, then) in [
         (confirmed(100), address.clone()),
@@ -53,20 +77,37 @@ fn a_fields_proofs_in_one_revision_join() {
         (verified.clone(), confirmed(100)),
     ] {
         let part = kept(
-            AdmittedDisclosure::merge(local_reference, None, presented(1, false, 7, vec![first]))
-                .unwrap(),
+            AdmittedDisclosure::merge(
+                local_reference,
+                None,
+                presented(1, false, 7, vec![first.clone()]),
+            )
+            .unwrap(),
         );
         let joined = match AdmittedDisclosure::merge(
             local_reference,
             Some(&part),
-            presented(1, false, 7, vec![then]),
+            presented(1, false, 7, vec![then.clone()]),
         )
         .unwrap()
         {
             Merged::Replaced(joined) => joined,
             Merged::Kept => part,
         };
-        assert_eq!(joined.values, std::slice::from_ref(&verified));
+        assert_eq!(
+            facts(&joined.values),
+            facts(std::slice::from_ref(&verified))
+        );
+        // Each part's evidence stays in the slot of its own form: a
+        // confirmation alone is never glued to the value as its verification.
+        let evidence = &joined.values[0].evidence;
+        let parts = [&first, &then];
+        let had = |slot: fn(&FieldEvidence) -> &Option<Vec<u8>>| {
+            parts.iter().find_map(|p| slot(&p.evidence).clone())
+        };
+        assert_eq!(evidence.disclosed, had(|e| &e.disclosed));
+        assert_eq!(evidence.attested, had(|e| &e.attested));
+        assert_eq!(evidence.confirmed, had(|e| &e.confirmed));
     }
     // Another address, or another confirmation event, for the confirmed
     // field contradicts it.

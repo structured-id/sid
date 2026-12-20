@@ -168,6 +168,7 @@ fn admitted(
                     name: (*name).into(),
                     value: Some((*value).into()),
                     verification: None,
+                    evidence: Default::default(),
                 },
             )
             .collect(),
@@ -223,6 +224,7 @@ fn test_a_federated_reference_states_only_its_sources_verification() {
         name: "email".into(),
         value: value.map(str::to_owned),
         verification,
+        evidence: Default::default(),
     };
     let data = ClaimRequest::optional("email", ClaimType::Data);
     let attestation = ClaimRequest::optional("email", ClaimType::Attestation);
