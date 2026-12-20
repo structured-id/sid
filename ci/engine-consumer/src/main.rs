@@ -1119,21 +1119,32 @@ impl Served {
                         (name.clone(), sharing)
                     })
                     .collect();
+                let chosen = |name: &str| {
+                    choices.iter().any(|(n, sharing)| {
+                        n == name && *sharing != sid_core::models::ClaimSharing::None
+                    })
+                };
                 let decision = match &review.presentation {
-                    Some(held) => SubmittedDecision::Present(held.shared.clone()),
+                    Some(held) => SubmittedDecision::Present {
+                        presented: held.shared.clone(),
+                        attested: held.attested.clone(),
+                    },
                     // Each shared value the review opened for a federation
-                    // site is presented with its opening.
+                    // site is presented with its opening, and each approved
+                    // confirmation without value with its place.
                     None => SubmittedDecision::Approve {
                         presented: review
                             .presentable
                             .iter()
-                            .flat_map(|(_, openings)| openings)
-                            .filter(|opening| {
-                                choices.iter().any(|(name, sharing)| {
-                                    *name == opening.name
-                                        && *sharing != sid_core::models::ClaimSharing::None
-                                })
-                            })
+                            .flat_map(|p| &p.openings)
+                            .filter(|opening| chosen(&opening.name))
+                            .cloned()
+                            .collect(),
+                        attested: review
+                            .presentable
+                            .iter()
+                            .flat_map(|p| &p.inclusions)
+                            .filter(|inclusion| chosen(&inclusion.name))
                             .cloned()
                             .collect(),
                         choices,

@@ -44,6 +44,23 @@ impl std::fmt::Debug for FieldOpening {
     }
 }
 
+/// A field's place at a Profile version's root without its value or salt,
+/// as the holder's client built and checked it: what a confirmation of the
+/// field without its value is presented with. Its commitment is the typed
+/// field commitment the source's statement names; the owner compares it
+/// with its own opening of the field before it presents anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldInclusion {
+    pub name: String,
+    pub schema_version: String,
+    /// The field's typed commitment: its leaf before the tree's leaf node
+    /// hashing.
+    pub commitment: [u8; 32],
+    pub leaf_index: u32,
+    /// The sibling hashes from the leaf up to the root.
+    pub siblings: Vec<[u8; 32]>,
+}
+
 /// The holder's decision that committed a disclosure revision, as the
 /// operation that made it names it: an authorization operation of this
 /// issuer, or another decision its owner verified.

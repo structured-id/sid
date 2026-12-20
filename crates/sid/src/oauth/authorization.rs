@@ -383,6 +383,9 @@ struct Admitted {
     /// registration or the request's scopes, is what the site asks of the
     /// holder: reviewed, required and presented.
     site_request: Option<Vec<ClaimRequest>>,
+    /// Whether the issuer's own Profiles' evidence owner presents
+    /// verifications to this recipient: see [`provable`].
+    verifiable: bool,
 }
 
 impl Admitted {
@@ -413,8 +416,11 @@ impl Admitted {
                 // Only what this source can present is offered. A claim
                 // disclosed before keeps its conditions in the review of the
                 // whole replacement: a subscribed one may stay subscribed.
-                let mut requests: Vec<ClaimRequest> =
-                    signed.iter().filter(|r| provable(r)).cloned().collect();
+                let mut requests: Vec<ClaimRequest> = signed
+                    .iter()
+                    .filter(|r| provable(r, self.verifiable))
+                    .cloned()
+                    .collect();
                 for grant in held.iter().filter(|g| g.is_active()) {
                     if requests.iter().any(|r| r.claim_name == grant.claim_name) {
                         continue;
@@ -437,13 +443,25 @@ impl Admitted {
     }
 }
 
-/// Whether this source can present `request` bare: a value from the
-/// approved snapshot, but neither a verification nor a value required with
-/// its verification, which only a signed proof of that verification
-/// answers.
-pub(super) fn provable(request: &ClaimRequest) -> bool {
-    request.claim_type == sid_core::models::consent::ClaimType::Data
-        && !request.requires_verification
+/// Whether this source can present `request`: a value from the approved
+/// snapshot always; a verification, or a value asked with its verification,
+/// only where `verifiable`, the issuer's own Profiles' evidence owner, signs
+/// the source's statement of the confirmation (`arch/identity/
+/// pairwise-binding.md` §channel-field-attestation). That owner refuses the
+/// approval or the presentation when it holds no such confirmation; nothing
+/// here claims one.
+pub(super) fn provable(request: &ClaimRequest, verifiable: bool) -> bool {
+    verifiable
+        || (request.claim_type == sid_core::models::consent::ClaimType::Data
+            && !request.requires_verification)
+}
+
+/// Whether `request` is answered with the source's statement of its
+/// confirmation: a confirmation without the value, or a value asked with
+/// its verification.
+pub(super) fn verifies(request: &ClaimRequest) -> bool {
+    request.claim_type == sid_core::models::consent::ClaimType::Attestation
+        || request.requires_verification
 }
 
 /// How the holder's consent stands on one claim request.
@@ -650,8 +668,13 @@ impl OAuth {
         // An entry by identity alone, and any other client, present none.
         if let Some(requested) = &admitted.site_request
             && self.evidence_owner(issuer).is_some()
-            && Self::site_disclosure(held.as_ref(), &client.client_id, requested)?
-                .is_some_and(|d| !d.presented.is_empty())
+            && Self::site_disclosure(
+                held.as_ref(),
+                &client.client_id,
+                requested,
+                admitted.verifiable,
+            )?
+            .is_some_and(|d| !d.presented.is_empty())
         {
             return Ok(Authorized::PresentationOwed(Box::new(
                 Self::held_operation(
@@ -668,7 +691,7 @@ impl OAuth {
             admitted,
             held.as_ref(),
             None,
-            &[],
+            (&[], &[]),
         )
         .await
         .map(Authorized::Code)
@@ -745,7 +768,11 @@ impl OAuth {
         // claim disclosed before is reviewed with the whole replacement when
         // one is owed, never a reason for one by itself.
         let asked = match &admitted.site_request {
-            Some(signed) => signed.iter().filter(|r| provable(r)).cloned().collect(),
+            Some(signed) => signed
+                .iter()
+                .filter(|r| provable(r, admitted.verifiable))
+                .cloned()
+                .collect(),
             None => admitted.review_requests(client, super::consent::held_grants(Some(consent))),
         };
         let mut undecided: Vec<ClaimRequest> = asked
@@ -794,25 +821,28 @@ impl OAuth {
     /// approval replaces. A required claim refused, undecided or without a
     /// value refuses the entry with `access_denied` before anything is
     /// allocated for it; a demanded or optional one left out is not
-    /// presented. `client_id` names the client in the log.
+    /// presented. `client_id` names the client in the log; `verifiable`
+    /// tells whether this source presents verifications ([`provable`]).
     pub(super) fn site_disclosure(
         held: Option<&sid_core::models::ConsentRecord>,
         client_id: &str,
         requested: &[ClaimRequest],
+        verifiable: bool,
     ) -> Result<Option<super::SiteDisclosure>, AuthorizationError> {
         if requested.is_empty() {
             return Ok(None);
         }
         let mut presented = Vec::new();
         let mut declined = Vec::new();
+        let mut verified = Vec::new();
         for request in requested {
-            // A verification is presented only as its own signed proof; this
-            // source makes none yet, so a required one cannot be met and is
-            // refused before any Binding exists, and an optional one is not
-            // presented as a value. The holder's standing refusal of an
-            // optional one is still told as a refusal; no evidence here is
-            // none.
-            if !provable(request) {
+            // A verification is presented only as the source's signed
+            // statement; a source that makes none cannot meet a required one,
+            // which is refused before any Binding exists, and an optional
+            // one is not presented as a value. The holder's standing refusal
+            // of an optional one is still told as a refusal; no evidence
+            // here is none.
+            if !provable(request, verifiable) {
                 if request.level == ClaimLevel::Required {
                     info!(
                         client = %client_id,
@@ -827,7 +857,12 @@ impl OAuth {
                 continue;
             }
             match standing(held, request) {
-                GrantStanding::Approved(grant) => presented.push(grant.clone()),
+                GrantStanding::Approved(grant) => {
+                    if verifies(request) {
+                        verified.push(request.claim_name.clone());
+                    }
+                    presented.push(grant.clone());
+                }
                 GrantStanding::Refused | GrantStanding::Undecided
                     if request.level == ClaimLevel::Required =>
                 {
@@ -859,6 +894,7 @@ impl OAuth {
             approved,
             declined,
             requested: requested.iter().map(|r| r.claim_name.clone()).collect(),
+            verified,
         }))
     }
 
@@ -931,15 +967,16 @@ impl OAuth {
             _ => site_disclosure_request(issuer, client, &validated, request.claims.as_deref())?
                 .map(|signed| signed.iter().map(site_claim).collect()),
         };
-        // A verification is presented only as its own signed proof, which
-        // this source does not make: a required one cannot be met and is
+        // A verification is presented only as the source's signed statement:
+        // where this source makes none, a required one cannot be met and is
         // refused here, before any review, decision or grant. The signed
         // request itself is kept as signed; what cannot be proven is only
         // not offered for review nor presented.
+        let verifiable = self.evidence_owner(issuer).is_some();
         if site_request.as_deref().is_some_and(|requested| {
             requested
                 .iter()
-                .any(|r| !provable(r) && r.level == ClaimLevel::Required)
+                .any(|r| !provable(r, verifiable) && r.level == ClaimLevel::Required)
         }) {
             info!(client = %client.client_id, "a required verification cannot be presented");
             return Err(AuthorizeError::AccessDenied.into());
@@ -956,14 +993,16 @@ impl OAuth {
             validated,
             resource: target.resource_id(),
             site_request,
+            verifiable,
         })
     }
 
     /// The code `session` grants for the `admitted` request, carrying the
     /// session's authentication. Stored on its own, or, for `operation`, by
     /// completing that operation, which issues at most one code. It commits
-    /// only while the policy it was judged under holds. `openings` are the
-    /// presented values as the holder's client checked them.
+    /// only while the policy it was judged under holds. `checked` are the
+    /// presented values' openings and the confirmations' places without
+    /// value, as the holder's client checked them.
     async fn issue(
         &self,
         (client, issuer): (&OAuth2Client, &OidcIssuer),
@@ -971,14 +1010,19 @@ impl OAuth {
         admitted: Admitted,
         held: Option<&sid_core::models::ConsentRecord>,
         operation: Option<AuthorizationOperationId>,
-        openings: &[sid_core::models::binding_disclosure::FieldOpening],
+        (openings, attested): (
+            &[sid_core::models::binding_disclosure::FieldOpening],
+            &[sid_core::models::binding_disclosure::FieldInclusion],
+        ),
     ) -> Result<OAuth2AuthorizeResponse, AuthorizationError> {
         let profile_id = session.profile_id;
         // What the holder's consent `held` decides of a site's signed
         // request, before any Binding: a required claim not approved refuses
         // the entry and allocates nothing.
         let disclosure = match &admitted.site_request {
-            Some(requested) => Self::site_disclosure(held, &client.client_id, requested)?,
+            Some(requested) => {
+                Self::site_disclosure(held, &client.client_id, requested, admitted.verifiable)?
+            }
             None => None,
         };
         let Admitted {
@@ -1009,7 +1053,7 @@ impl OAuth {
                 profile_id,
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
-                (disclosure.as_ref(), openings),
+                (disclosure.as_ref(), openings, attested),
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(
@@ -1223,14 +1267,22 @@ impl OAuth {
             AuthorizationStatus::Approved | AuthorizationStatus::Presented
                 if operation.completable_at(now) =>
             {
-                // The values presented, as the holder's client checked them
-                // when it approved or presented.
-                let openings = match &operation.decision {
+                // The values presented and the confirmations without value,
+                // as the holder's client checked them when it approved or
+                // presented.
+                let checked = match &operation.decision {
                     Some(
-                        sid_core::models::AuthorizationDecision::Approve { presented, .. }
-                        | sid_core::models::AuthorizationDecision::Present { presented },
-                    ) => presented.as_slice(),
-                    _ => &[],
+                        sid_core::models::AuthorizationDecision::Approve {
+                            presented,
+                            attested,
+                            ..
+                        }
+                        | sid_core::models::AuthorizationDecision::Present {
+                            presented,
+                            attested,
+                        },
+                    ) => (presented.as_slice(), attested.as_slice()),
+                    _ => (&[][..], &[][..]),
                 };
                 // A site's request continues as its operation verified and
                 // reviewed it.
@@ -1253,7 +1305,12 @@ impl OAuth {
                 // it requires is answered with access_denied, before any
                 // Binding exists.
                 if let Some(requested) = &admitted.site_request {
-                    Self::site_disclosure(held.as_ref(), &client.client_id, requested)?;
+                    Self::site_disclosure(
+                        held.as_ref(),
+                        &client.client_id,
+                        requested,
+                        admitted.verifiable,
+                    )?;
                 }
                 if self
                     .consent_owed(
@@ -1273,7 +1330,7 @@ impl OAuth {
                         admitted,
                         held.as_ref(),
                         Some(id),
-                        openings,
+                        checked,
                     )
                     .await?;
                 self.storage.touch_session(session.id, now).await?;

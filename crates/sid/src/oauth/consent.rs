@@ -99,10 +99,10 @@ pub struct ConsentReview {
     /// Each reviewed claim, in the order of `requests`, with the value
     /// approving discloses; none when the Profile holds no value.
     pub shown: Vec<(String, Option<DisclosedValue>)>,
-    /// For a review whose approval presents values to a federation site:
-    /// the root of the version reviewed, and the opening of each value the
-    /// site's request asks for. None otherwise.
-    pub presentable: Option<([u8; 32], Vec<FieldOpening>)>,
+    /// For a review whose approval presents values or confirmations without
+    /// value to a federation site: what the holder's client checks them
+    /// against. None otherwise.
+    pub presentable: Option<Presentable>,
     /// For an operation awaiting a presentation: the held disclosure the
     /// holder's client presents. Nothing else of the review applies then.
     pub presentation: Option<crate::oauth::HeldPresentation>,
@@ -110,7 +110,19 @@ pub struct ConsentReview {
     pub csrf: [u8; 64],
 }
 
-use sid_core::models::binding_disclosure::FieldOpening;
+use sid_core::models::binding_disclosure::{FieldInclusion, FieldOpening};
+
+/// What an approval presents to a federation site is checked against: the
+/// reviewed version's root, the opening of each value and the place of each
+/// confirmation without value the site's request asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presentable {
+    pub root: [u8; 32],
+    pub openings: Vec<FieldOpening>,
+    /// Built from the owner's opening of each such field, without its value
+    /// or salt: the holder's client sees no address it is not sharing.
+    pub inclusions: Vec<FieldInclusion>,
+}
 
 /// An operation's durable state, with the issuer continuation while its
 /// outcome is yet to be delivered.
@@ -120,16 +132,21 @@ pub struct FlowView {
 }
 
 /// What was submitted on an operation: the user's decision (per claim, the
-/// sharing chosen, with the openings of the values presented to a
-/// federation site), or, for an operation awaiting a presentation, only the
-/// openings of the held values.
+/// sharing chosen, with the openings of the values and the places of the
+/// confirmations without value presented to a federation site), or, for an
+/// operation awaiting a presentation, only those openings and places of the
+/// held disclosure.
 pub enum SubmittedDecision {
     Approve {
         choices: Vec<(String, ClaimSharing)>,
         presented: Vec<FieldOpening>,
+        attested: Vec<FieldInclusion>,
     },
     Deny,
-    Present(Vec<FieldOpening>),
+    Present {
+        presented: Vec<FieldOpening>,
+        attested: Vec<FieldInclusion>,
+    },
 }
 
 /// A decision submitted on one reviewed revision of an operation, with the
@@ -224,9 +241,8 @@ struct Reviewed {
     requests: Vec<ClaimRequest>,
     shown: Vec<(String, Option<DisclosedValue>)>,
     basis: Option<ReviewBasis>,
-    /// The reviewed version's root and the opening of each value of it the
-    /// site's request asks for: what an approval presents.
-    presentable: Option<([u8; 32], Vec<FieldOpening>)>,
+    /// What an approval presents is checked against.
+    presentable: Option<Presentable>,
 }
 
 /// The evidence owner's version a foreign recipient's review showed, and the
@@ -489,9 +505,17 @@ impl OAuth {
                 )
             })
             .collect();
-        // Only the values the site's request asks for and this source can
-        // present bare are opened for the holder's client.
-        let presented = presented_names(operation);
+        // Only the values the site's request asks for are opened for the
+        // holder's client; a confirmation without the value is placed with
+        // its commitment alone, so no address it does not share reaches it.
+        let presented = presented_names(operation, true);
+        let attested = attested_names(operation, true);
+        let inclusions = version
+            .openings
+            .iter()
+            .filter(|o| attested.contains(&o.name))
+            .map(inclusion_of)
+            .collect();
         let openings: Vec<FieldOpening> = version
             .openings
             .into_iter()
@@ -504,7 +528,11 @@ impl OAuth {
                 source: version.source,
                 revision,
             }),
-            presentable: Some((version.root, openings)),
+            presentable: Some(Presentable {
+                root: version.root,
+                openings,
+                inclusions,
+            }),
         })
     }
 
@@ -525,6 +553,21 @@ impl OAuth {
         let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
         let approved: Vec<_> = operation.approved_consent(None, choices).grants;
         let absent_names: Vec<String> = absent.iter().map(|r| r.claim_name.clone()).collect();
+        // The approved claims the site's request asks for with their
+        // verification: the owner seals them only over its confirmation of
+        // exactly the reviewed value.
+        let verified: Vec<String> = operation
+            .site_request
+            .iter()
+            .flatten()
+            .filter(|r| super::authorization::verifies(r))
+            .filter(|r| {
+                choices
+                    .iter()
+                    .any(|c| c.name == r.claim_name && c.sharing != ClaimSharing::None)
+            })
+            .map(|r| r.claim_name.clone())
+            .collect();
         let sealed = owner
             .seal(crate::oauth::ApprovalToSeal {
                 profile: operation.profile_id,
@@ -532,6 +575,7 @@ impl OAuth {
                 source: &basis.source,
                 approved: &approved,
                 absent: &absent_names,
+                verified: &verified,
             })
             .await
             .map_err(|e| match e {
@@ -580,15 +624,37 @@ impl OAuth {
                 }
             })?;
         // The recipient's latest disclosure decides what is presented: a value
-        // the client's grant still names but a later whole replacement refused
-        // is omitted, and a required one refuses the entry. The owner opens
-        // nothing beyond what was asked.
-        let names: Vec<String> = presentation.shared.iter().map(|o| o.name.clone()).collect();
-        if names.iter().any(|name| !granted.contains(name)) {
+        // or a confirmation the client's grant still names but a later whole
+        // replacement refused is omitted, and a required one refuses the
+        // entry. The owner opens or places nothing beyond what was asked, and
+        // a value travels only for a value claim of the signed request, a
+        // place only for a confirmation without value.
+        let requested = operation.site_request.as_deref().unwrap_or_default();
+        let kind = |name: &str| {
+            requested
+                .iter()
+                .find(|r| r.claim_name == name)
+                .map(|r| r.claim_type)
+        };
+        if presentation
+            .shared
+            .iter()
+            .any(|o| !granted.contains(&o.name) || kind(&o.name) != Some(ClaimType::Data))
+            || presentation.attested.iter().any(|i| {
+                !granted.contains(&i.name) || kind(&i.name) != Some(ClaimType::Attestation)
+            })
+        {
             return Err(ConsentError::Presentation(
-                "the held disclosure opens a value not asked for".into(),
+                "the held disclosure presents what was not asked for".into(),
             ));
         }
+        let mut names: Vec<String> = presentation
+            .shared
+            .iter()
+            .map(|o| o.name.clone())
+            .chain(presentation.attested.iter().map(|i| i.name.clone()))
+            .collect();
+        names.sort_unstable();
         let required_refused = operation.site_request.as_deref().is_some_and(|requested| {
             requested.iter().any(|r| {
                 r.level == sid_core::models::ClaimLevel::Required
@@ -629,9 +695,12 @@ impl OAuth {
             .storage
             .get_consent_by_client(operation.profile_id, &operation.client_id)
             .await?;
-        let disclosure = Self::site_disclosure(consent.as_ref(), &client.client_id, requested)
-            .map_err(|_| ConsentError::NotFound)?
-            .ok_or(ConsentError::NotFound)?;
+        // Only an issuer with its own Profiles' evidence owner presents a
+        // held disclosure, and that owner presents verifications.
+        let disclosure =
+            Self::site_disclosure(consent.as_ref(), &client.client_id, requested, true)
+                .map_err(|_| ConsentError::NotFound)?
+                .ok_or(ConsentError::NotFound)?;
         let mut names: Vec<String> = disclosure
             .presented
             .iter()
@@ -813,7 +882,7 @@ impl OAuth {
         // The issuer decides what an operation takes: a decision while it
         // awaits consent, only a presentation while it awaits one. The store
         // applies the same rule at the commit.
-        let presents = matches!(decision, SubmittedDecision::Present(_));
+        let presents = matches!(decision, SubmittedDecision::Present { .. });
         if matches!(
             operation.status,
             AuthorizationStatus::AwaitingConsent | AuthorizationStatus::AwaitingPresentation
@@ -824,9 +893,12 @@ impl OAuth {
         let (decision, shown, held, replacement) = match decision {
             SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None, None),
             // The held disclosure, presented as it stands: bound to the same
-            // revision and names its review showed, and exactly those
-            // values. Nothing is granted or replaced.
-            SubmittedDecision::Present(presented) => {
+            // revision and names its review showed, and exactly those values
+            // and confirmations. Nothing is granted or replaced.
+            SubmittedDecision::Present {
+                presented,
+                attested,
+            } => {
                 let client = self
                     .storage
                     .get_oauth2_client(&operation.client_id)
@@ -841,16 +913,22 @@ impl OAuth {
                 ) {
                     return Err(ConsentError::Stale);
                 }
-                check_presented(&presented, &names)?;
-                // Each value opened exactly as the owner opens the held
-                // revision: nothing else is presented.
-                if presented != held.shared {
+                let values: Vec<String> = held.shared.iter().map(|o| o.name.clone()).collect();
+                let confirmed: Vec<String> = held.attested.iter().map(|i| i.name.clone()).collect();
+                check_presented(&presented, &values)?;
+                check_attested(&attested, &confirmed)?;
+                // Each value opened, and each confirmation placed, exactly as
+                // the owner holds the revision: nothing else is presented.
+                if presented != held.shared || attested != held.attested {
                     return Err(ConsentError::Presentation(
-                        "a value is not opened as the held disclosure opens it".into(),
+                        "not presented as the held disclosure holds it".into(),
                     ));
                 }
                 (
-                    AuthorizationDecision::Present { presented },
+                    AuthorizationDecision::Present {
+                        presented,
+                        attested,
+                    },
                     Vec::new(),
                     None,
                     None,
@@ -861,7 +939,11 @@ impl OAuth {
             // meanwhile never turns this approval into another disclosure.
             // The store checks the same values again inside the commit, so
             // a change landing after this check is caught there too.
-            SubmittedDecision::Approve { choices, presented } => {
+            SubmittedDecision::Approve {
+                choices,
+                presented,
+                attested,
+            } => {
                 let client = self
                     .storage
                     .get_oauth2_client(&operation.client_id)
@@ -882,27 +964,39 @@ impl OAuth {
                 }
                 let (reviewed_all, absent) =
                     reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
-                // The values this approval presents to the site, each opened
-                // by the holder's client exactly as the review opened it.
-                let presents: Vec<String> = match &reviewed.presentable {
-                    None => Vec::new(),
-                    Some(_) => {
-                        let asked = presented_names(&operation);
-                        reviewed_all
-                            .iter()
-                            .filter(|c| c.sharing != ClaimSharing::None && asked.contains(&c.name))
-                            .map(|c| c.name.clone())
-                            .collect()
-                    }
+                // The values and confirmations this approval presents to the
+                // site, by the signed request's own type of each claim: each
+                // value opened, and each confirmation placed, by the holder's
+                // client exactly as the review did.
+                let approved_of = |asked: Vec<String>| -> Vec<String> {
+                    reviewed_all
+                        .iter()
+                        .filter(|c| c.sharing != ClaimSharing::None && asked.contains(&c.name))
+                        .map(|c| c.name.clone())
+                        .collect()
+                };
+                let (presents, confirms) = match &reviewed.presentable {
+                    None => (Vec::new(), Vec::new()),
+                    Some(_) => (
+                        approved_of(presented_names(&operation, true)),
+                        approved_of(attested_names(&operation, true)),
+                    ),
                 };
                 check_presented(&presented, &presents)?;
-                if let Some((_, shown_openings)) = &reviewed.presentable
-                    && let Some(other) = presented.iter().find(|o| !shown_openings.contains(o))
-                {
-                    return Err(ConsentError::Presentation(format!(
-                        "{} is not opened as the review opened it",
-                        other.name
-                    )));
+                check_attested(&attested, &confirms)?;
+                if let Some(shown) = &reviewed.presentable {
+                    if let Some(other) = presented.iter().find(|o| !shown.openings.contains(o)) {
+                        return Err(ConsentError::Presentation(format!(
+                            "{} is not opened as the review opened it",
+                            other.name
+                        )));
+                    }
+                    if let Some(other) = attested.iter().find(|i| !shown.inclusions.contains(i)) {
+                        return Err(ConsentError::Presentation(format!(
+                            "{} is not placed as the review placed it",
+                            other.name
+                        )));
+                    }
                 }
                 let replacement = match reviewed.basis {
                     None => None,
@@ -942,6 +1036,7 @@ impl OAuth {
                         disclosed_only,
                         absent,
                         presented,
+                        attested,
                     },
                     reviewed.shown,
                     held,
@@ -1014,16 +1109,65 @@ impl OAuth {
     }
 }
 
-/// The claims of `operation`'s site request this source presents bare: the
-/// values an approval may present to the site.
-fn presented_names(operation: &AuthorizationOperation) -> Vec<String> {
+/// The values of `operation`'s site request an approval may present to the
+/// site, each with its opening: every value this source presents
+/// ([`super::authorization::provable`] with `verifiable`), a value asked
+/// with its verification included.
+fn presented_names(operation: &AuthorizationOperation, verifiable: bool) -> Vec<String> {
     operation
         .site_request
         .iter()
         .flatten()
-        .filter(|r| super::authorization::provable(r))
+        .filter(|r| r.claim_type == ClaimType::Data)
+        .filter(|r| super::authorization::provable(r, verifiable))
         .map(|r| r.claim_name.clone())
         .collect()
+}
+
+/// The confirmations without value of `operation`'s site request an
+/// approval may present, each with its field's place: none where this
+/// source makes no source statement (`verifiable` false).
+fn attested_names(operation: &AuthorizationOperation, verifiable: bool) -> Vec<String> {
+    operation
+        .site_request
+        .iter()
+        .flatten()
+        .filter(|r| r.claim_type == ClaimType::Attestation)
+        .filter(|r| super::authorization::provable(r, verifiable))
+        .map(|r| r.claim_name.clone())
+        .collect()
+}
+
+/// `opening`'s place at its root without its value or salt: its typed
+/// commitment, leaf index and path.
+fn inclusion_of(opening: &FieldOpening) -> FieldInclusion {
+    FieldInclusion {
+        name: opening.name.clone(),
+        schema_version: opening.schema_version.clone(),
+        commitment: sid_crypto::profile_tree::field_leaf(
+            &opening.schema_version,
+            &opening.name,
+            &opening.salt,
+            &opening.value,
+        ),
+        leaf_index: opening.leaf_index,
+        siblings: opening.siblings.clone(),
+    }
+}
+
+/// That `inclusions` place exactly `expected`, each once, in ascending
+/// order of name: the presentation confirms nothing more and leaves
+/// nothing out.
+fn check_attested(inclusions: &[FieldInclusion], expected: &[String]) -> Result<(), ConsentError> {
+    let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    let named: Vec<&str> = inclusions.iter().map(|i| i.name.as_str()).collect();
+    if named != expected {
+        return Err(ConsentError::Presentation(format!(
+            "the confirmed fields are {named:?}, not {expected:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// That `openings` open exactly `expected`, each once, in ascending order
@@ -1068,22 +1212,31 @@ fn presentation_context(
 fn same_choices(recorded: &AuthorizationDecision, submitted: &SubmittedDecision) -> bool {
     match (recorded, submitted) {
         (AuthorizationDecision::Deny, SubmittedDecision::Deny) => true,
-        (AuthorizationDecision::Present { presented }, SubmittedDecision::Present(submitted)) => {
-            presented == submitted
-        }
+        (
+            AuthorizationDecision::Present {
+                presented,
+                attested,
+            },
+            SubmittedDecision::Present {
+                presented: submitted,
+                attested: submitted_attested,
+            },
+        ) => presented == submitted && attested == submitted_attested,
         (
             AuthorizationDecision::Approve {
                 choices,
                 disclosed_only,
                 absent,
                 presented,
+                attested,
             },
             SubmittedDecision::Approve {
                 choices: submitted,
                 presented: submitted_presented,
+                attested: submitted_attested,
             },
         ) => {
-            if presented != submitted_presented {
+            if presented != submitted_presented || attested != submitted_attested {
                 return false;
             }
             let decided = choices

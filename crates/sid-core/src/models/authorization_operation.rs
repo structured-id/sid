@@ -153,13 +153,21 @@ pub enum AuthorizationDecision {
         /// for any other client.
         #[serde(default)]
         presented: Vec<super::binding_disclosure::FieldOpening>,
+        /// The places of the fields the presentation confirms without their
+        /// value, as the holder's client checked them; none for any other
+        /// client. No value or salt. Required: storage holds only decisions
+        /// of the current schema, and an incompatible schema starts from an
+        /// empty store, so no earlier shape is read.
+        attested: Vec<super::binding_disclosure::FieldInclusion>,
     },
     /// Refuse this request; earlier grants are not affected.
     Deny,
     /// No decision: present the held disclosure with these openings of its
-    /// values, as the holder's client checked them. Grants nothing.
+    /// values and places of its confirmations without value, as the
+    /// holder's client checked them. Grants nothing.
     Present {
         presented: Vec<super::binding_disclosure::FieldOpening>,
+        attested: Vec<super::binding_disclosure::FieldInclusion>,
     },
 }
 

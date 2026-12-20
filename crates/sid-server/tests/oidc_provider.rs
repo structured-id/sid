@@ -2466,6 +2466,7 @@ fn approval() -> sid_core::models::AuthorizationDecision {
         disclosed_only: vec![],
         absent: vec![],
         presented: vec![],
+        attested: vec![],
     }
 }
 
@@ -2748,6 +2749,7 @@ async fn the_consent_service_records_the_reviewed_decision() {
         decision: ConsentDecision::Approve as i32,
         choices: vec![],
         presented: vec![],
+        attested: vec![],
     };
     let state = service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3089,6 +3091,7 @@ impl ConsentCalls<'_> {
                     decision: ConsentDecision::Approve as i32,
                     choices: vec![],
                     presented: vec![],
+                    attested: vec![],
                 },
             )
             .await
@@ -3380,6 +3383,7 @@ async fn a_refused_claim_is_not_asked_again_but_a_new_one_is() {
                 decision: ConsentDecision::Approve as i32,
                 choices: choices_sharing(&review, &[]),
                 presented: vec![],
+                attested: vec![],
             },
         ))
         .await
@@ -3454,6 +3458,7 @@ async fn an_absent_value_is_not_recorded_as_a_refusal() {
                 decision: ConsentDecision::Approve as i32,
                 choices: choices_sharing(&review, &[]),
                 presented: vec![],
+                attested: vec![],
             },
         ))
         .await
@@ -3531,6 +3536,7 @@ async fn a_lost_reply_retry_answers_the_recorded_approval() {
         decision: ConsentDecision::Approve as i32,
         choices: choices_sharing(&review, &["given_name"]),
         presented: vec![],
+        attested: vec![],
     };
     service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3628,6 +3634,7 @@ async fn a_value_changed_after_the_review_makes_the_decision_stale() {
         decision: ConsentDecision::Approve as i32,
         choices: choices_sharing(r, &["given_name"]),
         presented: vec![],
+        attested: vec![],
     };
     let stale = service
         .submit_consent(from_sign_in_page(&browser, submit(&shown)))
@@ -3837,6 +3844,7 @@ async fn an_approval_grants_the_disclosure_the_review_showed() {
                     sharing: ClaimSharing::Static as i32,
                 }],
                 presented: vec![],
+                attested: vec![],
             },
         ))
         .await
@@ -4067,6 +4075,7 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         decision: ConsentDecision::Approve as i32,
         choices: vec![],
         presented: vec![],
+        attested: vec![],
     };
     let reason = |status: tonic::Status| {
         status
@@ -4205,6 +4214,7 @@ async fn a_delayed_approval_never_restores_a_disconnected_consent() {
                 decision: ConsentDecision::Approve as i32,
                 choices: vec![],
                 presented: vec![],
+                attested: vec![],
             },
         ))
         .await;
@@ -4282,6 +4292,7 @@ async fn an_attestation_the_installation_cannot_deliver_is_never_approved() {
                 decision: ConsentDecision::Approve as i32,
                 choices: choices_sharing(&review, &["passport_verified"]),
                 presented: vec![],
+                attested: vec![],
             },
         ))
         .await
@@ -6245,6 +6256,7 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
                 decision: ConsentDecision::Approve as i32,
                 choices: vec![],
                 presented: vec![],
+                attested: vec![],
             },
             &cookie,
             &b.issuer,

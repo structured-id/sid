@@ -91,6 +91,7 @@ fn approve() -> AuthorizationDecision {
         disclosed_only: Vec::new(),
         absent: Vec::new(),
         presented: Vec::new(),
+        attested: Vec::new(),
         choices: vec![
             ClaimChoice {
                 name: "email".into(),
@@ -481,6 +482,7 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
         disclosed_only: Vec::new(),
         absent: Vec::new(),
         presented: Vec::new(),
+        attested: Vec::new(),
         choices: vec![
             ClaimChoice {
                 name: "email".into(),
