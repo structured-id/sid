@@ -27,6 +27,8 @@ pub const BINDINGS: [uuid::Uuid; 9] = [
 /// The fixture `name`, as the generator wrote it.
 pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
     Some(match name {
+        "admission/neighbour" => include_bytes!("admission/neighbour.der"),
+        "admission/site" => include_bytes!("admission/site.der"),
         "field-signer/0192f3a4-0000-7000-8000-000000000a0a" => include_bytes!("field-signer/0192f3a4-0000-7000-8000-000000000a0a.der"),
         "field-signer/0192f3a4-0000-7000-8000-000000000a0a/1.3.6.1.4.1.32473.2.11" => include_bytes!("field-signer/0192f3a4-0000-7000-8000-000000000a0a/1.3.6.1.4.1.32473.2.11.der"),
         "field-signer/0192f3a4-0000-7000-8000-000000000b0b" => include_bytes!("field-signer/0192f3a4-0000-7000-8000-000000000b0b.der"),
