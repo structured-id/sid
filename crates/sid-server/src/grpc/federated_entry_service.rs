@@ -554,6 +554,19 @@ impl FederatedEntryServiceImpl {
         continuation: &url::Url,
         request: &EntryRequest,
     ) -> Option<Response<HttpBody>> {
+        self.begin_offering(step, continuation, request, None).await
+    }
+
+    /// [`Self::begin`] offering `held_answer`, the answer this installation
+    /// holds for the identity its live session already is, in the signed
+    /// request; none for an ordinary delivery.
+    async fn begin_offering(
+        &self,
+        step: &Step,
+        continuation: &url::Url,
+        request: &EntryRequest,
+        held_answer: Option<&[u8]>,
+    ) -> Option<Response<HttpBody>> {
         // An entry through a connection an administrator registered brings
         // back an outside identity: the enrolled site signs what it requires,
         // the empty set included. The provisioned authority's own Profiles
@@ -579,9 +592,9 @@ impl FederatedEntryServiceImpl {
                 continuation.as_str(),
                 request,
                 signer,
-                // An entry whose Binding is not yet known offers no held
-                // answer: the delivery is ordinary.
-                None,
+                // Only a site's signed request carries an offer; an entry
+                // whose Binding is not known offers none.
+                held_answer.filter(|_| signer.is_some()),
             )
             .await
         {
@@ -787,7 +800,7 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
         &self,
         request: Request<StartFederatedEntryRequest>,
     ) -> Result<Response<HttpBody>, Status> {
-        let message = request.into_inner();
+        let (metadata, _, message) = request.into_parts();
         let step = match self.step(&message.issuer_handle, &message.connection).await {
             Ok(step) => step,
             Err(NoStep::UnknownIssuer) => return Ok(oauth_http::page(404, "Unknown issuer")),
@@ -828,8 +841,37 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
             }
             Continuation::Host(_) => EntryRequest::default(),
         };
+        // A live session here that is already the identity this connection
+        // brings back, by its exact (issuer, subject): the entry offers the
+        // answer held for this use. Anything less is an ordinary delivery;
+        // nothing is looked up by a last sign-in or named in the URL.
+        // An entry asking for no claims, or continuing no application, has
+        // nothing to offer: neither the session nor the snapshot is read.
+        let offerable = !request.claims.is_empty() && request.use_scope.is_some();
+        let session = if offerable {
+            self.auth.authorizing_browser_session(&metadata).await
+        } else {
+            Ok(None)
+        };
+        let held = match session {
+            Ok(session) => sid::federated_admission::held_offer(
+                self.storage.as_ref(),
+                &step.connection.issuer,
+                session.as_ref(),
+                request.use_scope,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "held answer not read, ordinary delivery");
+                None
+            }),
+            Err(e) => {
+                warn!(error = %e, "browser session not read, ordinary delivery");
+                None
+            }
+        };
         Ok(self
-            .begin(&step, continuation.url(), &request)
+            .begin_offering(&step, continuation.url(), &request, held.as_deref())
             .await
             .unwrap_or_else(unavailable))
     }

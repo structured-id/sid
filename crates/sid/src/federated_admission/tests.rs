@@ -808,6 +808,57 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
         .unwrap()
         .unwrap();
     let held = held_answer(&kept, subject, scope).expect("held for this use");
+
+    // A new entry offers it only for a session here that is already this
+    // identity, by the exact (issuer, subject), and for this use.
+    let session = sid_core::models::Session::new(
+        reference,
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    let offered = held_offer(
+        i.storage.as_ref(),
+        &i.connection.issuer,
+        Some(&session),
+        Some(scope),
+    )
+    .await
+    .unwrap()
+    .expect("offered for this identity and use");
+    assert_eq!(
+        serde_json::from_slice::<sid_fed::held_disclosure::HeldAnswer>(&offered).unwrap(),
+        held
+    );
+    let stranger = sid_core::models::Session::new(
+        sid_core::models::ProfileId::generate(),
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    for (issuer, use_scope, offered_for) in [
+        // Another issuer's connection: not this identity's pair.
+        (
+            "https://other.sid.example.com/i/r",
+            Some(scope),
+            Some(&session),
+        ),
+        // Another use.
+        (
+            i.connection.issuer.as_str(),
+            Some([0x77; 32]),
+            Some(&session),
+        ),
+        // No session here, or another account's.
+        (i.connection.issuer.as_str(), Some(scope), None),
+        (i.connection.issuer.as_str(), Some(scope), Some(&stranger)),
+    ] {
+        assert_eq!(
+            held_offer(i.storage.as_ref(), issuer, offered_for, use_scope)
+                .await
+                .unwrap(),
+            None,
+            "an ordinary delivery"
+        );
+    }
     let unsigned = DisclosureRequest {
         organization: i.organization(),
         site: Uuid::now_v7(),

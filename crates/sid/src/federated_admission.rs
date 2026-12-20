@@ -188,6 +188,49 @@ pub fn use_scope(client_id: &str, resource: Option<&str>) -> [u8; 32] {
     digest.finalize().into()
 }
 
+/// The held answer a new entry through the connection of `issuer` may offer
+/// for the use `scope`, as the bytes the entry signer reads: only when this
+/// installation's session `session`, one the caller found may still
+/// authorize an application, is already that identity's, by the exact
+/// (issuer, subject) its confirmed assignment holds, and its kept snapshot
+/// holds a decision for that use. None otherwise (no such session, another
+/// identity or issuer, nothing held): the delivery is then ordinary. An
+/// offer decides nothing: the issuer still authenticates, and the holder may
+/// answer in full or choose another permitted Profile.
+pub async fn held_offer(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    session: Option<&sid_core::models::Session>,
+    scope: Option<[u8; 32]>,
+) -> Result<Option<Vec<u8>>, Refused> {
+    let (Some(session), Some(scope)) = (session, scope) else {
+        return Ok(None);
+    };
+    let principals = storage
+        .get_principals_by_profile(session.profile_id)
+        .await
+        .map_err(unavailable)?;
+    let Some(subject) = principals.iter().find_map(|p| {
+        let (of, subject) = sid_core::models::federated_subject_parts(&p.value)?;
+        (p.principal_type == PrincipalType::FederatedSubject
+            && p.assigned_profile_id == Some(session.profile_id)
+            && of == issuer)
+            .then(|| Uuid::parse_str(subject).ok())
+            .flatten()
+    }) else {
+        return Ok(None);
+    };
+    let Some(kept) = storage
+        .admitted_disclosure(session.profile_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    Ok(held_answer(&kept, subject, scope)
+        .map(|held| serde_json::to_vec(&held).expect("a held answer serializes")))
+}
+
 /// The answer `kept` holds for the Binding `binding` as the use `scope`
 /// received it, rebuilt from its exact evidence: the decision and refusals
 /// of that use alone, whole only for the request it was last delivered
