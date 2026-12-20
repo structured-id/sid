@@ -198,6 +198,55 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         )
         .is_err()
     );
+    assert_eq!(
+        verified.held_disclosure, None,
+        "no offer without a held answer"
+    );
+
+    // A held answer offered: the signed request carries its condition, the
+    // digest of exactly that answer in this request for this recipient, and
+    // the entry keeps the signed payload. Bug prevented: an offer that never
+    // reaches the issuer, or one bound to another request or recipient.
+    let held = sid_fed::held_disclosure::HeldAnswer {
+        source: None,
+        binding: uuid::Uuid::now_v7(),
+        revision: 1,
+        complete: false,
+        root: [7; 32],
+        answered: Vec::new(),
+        declined: Vec::new(),
+        disclosed_fields: serde_json::Map::new(),
+        attestations: serde_json::Map::new(),
+        confirmations: serde_json::Map::new(),
+    };
+    let bytes = serde_json::to_vec(&held).unwrap();
+    let offering = sid_authn::federated_entry::SignedEntry {
+        held_answer: Some(&bytes),
+        ..entry
+    };
+    let signed = i.site.sign_disclosure_request(&offering).await.unwrap();
+    assert!(signed.condition.is_some(), "the entry keeps the offer");
+    let offered = verify_disclosure_request(
+        &signed.statement,
+        &certificate,
+        &participant,
+        &context,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let condition = offered.held_disclosure.expect("the condition is signed");
+    let unsigned = sid_fed::disclosure_request::DisclosureRequest {
+        held_disclosure: None,
+        ..offered.clone()
+    };
+    assert_eq!(
+        held.condition(&sid_fed::held_disclosure::ConditionContext {
+            request: &unsigned,
+            recipient: i.organization.into_uuid(),
+        }),
+        Some(condition),
+        "the digest of that answer, in this request, for this recipient"
+    );
 }
 
 // At the issuer of a direct entry, a client registered from B's site
