@@ -525,9 +525,25 @@ enum GrantStanding<'a> {
 
 /// Where `held`, the holder's active consent, stands on `request`. One rule
 /// for reusing a consent and for presenting from it.
+/// Who states a claim request: it decides what a grant of a verified value
+/// establishes for a request that requires the verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// A federation site's signed request: the verification is presented as
+    /// the source's signed evidence, which the holder approves in that form.
+    /// A value approved without it is no consent to present it, however
+    /// verified the value is.
+    Site,
+    /// A client's registered or scope-derived request: the verification
+    /// travels as the value's flag, so a verified value approved bare answers
+    /// it.
+    Client,
+}
+
 fn standing<'a>(
     held: Option<&'a sid_core::models::ConsentRecord>,
     request: &ClaimRequest,
+    asker: Asker,
 ) -> GrantStanding<'a> {
     let Some(grant) = held
         .filter(|c| c.status.is_active())
@@ -552,7 +568,8 @@ fn standing<'a>(
     // one is held now. What the client already received is not withdrawn: it
     // carries its verification flag for the client's own policy.
     let satisfies = |d: &sid_core::models::DisclosedValue| {
-        !request.requires_verification || d.verified == Some(true)
+        !request.requires_verification
+            || (d.verified == Some(true) && (asker == Asker::Client || grant.requires_verification))
     };
     if grant.disclosed.as_ref().is_some_and(satisfies) && request.admits(grant.mode.sharing()) {
         GrantStanding::Approved(grant)
@@ -827,17 +844,28 @@ impl OAuth {
         // A site's entry owes a review only for what its site signed now: a
         // claim disclosed before is reviewed with the whole replacement when
         // one is owed, never a reason for one by itself.
-        let asked = match &admitted.site_request {
-            Some(signed) => signed
-                .iter()
-                .filter(|r| provable(r, admitted.verifiable))
-                .cloned()
-                .collect(),
-            None => admitted.review_requests(client, super::consent::held_grants(Some(consent))),
+        let (asked, asker) = match &admitted.site_request {
+            Some(signed) => (
+                signed
+                    .iter()
+                    .filter(|r| provable(r, admitted.verifiable))
+                    .cloned()
+                    .collect(),
+                Asker::Site,
+            ),
+            None => (
+                admitted.review_requests(client, super::consent::held_grants(Some(consent))),
+                Asker::Client,
+            ),
         };
         let mut undecided: Vec<ClaimRequest> = asked
             .into_iter()
-            .filter(|request| matches!(standing(Some(consent), request), GrantStanding::Undecided))
+            .filter(|request| {
+                matches!(
+                    standing(Some(consent), request, asker),
+                    GrantStanding::Undecided
+                )
+            })
             .collect();
         if undecided.is_empty() {
             return Ok(false);
@@ -911,12 +939,12 @@ impl OAuth {
                     );
                     return Err(AuthorizeError::AccessDenied.into());
                 }
-                if matches!(standing(held, request), GrantStanding::Refused) {
+                if matches!(standing(held, request, Asker::Site), GrantStanding::Refused) {
                     declined.push(request.claim_name.clone());
                 }
                 continue;
             }
-            match standing(held, request) {
+            match standing(held, request, Asker::Site) {
                 GrantStanding::Approved(grant) => {
                     if verifies(request) {
                         verified.push(request.claim_name.clone());
