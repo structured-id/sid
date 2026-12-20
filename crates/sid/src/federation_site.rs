@@ -135,6 +135,9 @@ pub struct FederationSite {
     identities: Arc<dyn PresentedIdentities>,
     /// The organization this installation serves.
     organization: OrgId,
+    /// The exact origin of the shared host this installation is served on,
+    /// when it is: its issuers are entered at their addressed mounts there.
+    shared: Option<url::Origin>,
 }
 
 impl FederationSite {
@@ -149,7 +152,17 @@ impl FederationSite {
             keys,
             identities,
             organization,
+            shared: None,
         }
+    }
+
+    /// The site of an installation served on the shared host at `origin`,
+    /// as the hosting runtime reads it from the platform's approved
+    /// references: it is entered at its issuers' addressed mounts there.
+    #[must_use]
+    pub fn served_on(mut self, origin: url::Origin) -> Self {
+        self.shared = Some(origin);
+        self
     }
 
     /// The site's key, made and sealed on first use: every replica opens
@@ -165,8 +178,9 @@ impl FederationSite {
         Ok(SiteKey::read(&sealed)?)
     }
 
-    /// The addresses this installation is entered at: the exact URLs of the
-    /// issuers it serves for its own organization.
+    /// The addresses this installation is entered at: the admitted mounts
+    /// of the issuers it serves for its own organization, on the shared host
+    /// when it is served there, else their exact URLs.
     async fn served(&self) -> Result<Vec<Mount>, FederationSiteError> {
         let mut mounts = Vec::new();
         for issuer in self.storage.list_oidc_issuers().await? {
@@ -177,7 +191,10 @@ impl FederationSite {
             }
             // An issuer URL that is not a mount (it would not be `https`)
             // is no entry another installation can be sent to.
-            if let Some(mount) = Mount::parse(&issuer.canonical_url) {
+            if let Some(mount) = Mount::parse(&sid_authn::issuer::entry_mount(
+                &issuer,
+                self.shared.as_ref(),
+            )) {
                 mounts.push(mount);
             }
         }

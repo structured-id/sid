@@ -148,9 +148,14 @@ fn wire_registration(registration: ClientRegistration) -> v1::EntryClientRegistr
     }
 }
 
-/// The exact redirect URI every connection of `issuer` registers.
-fn callback(issuer: &OidcIssuer) -> String {
-    format!("{}{CALLBACK}", issuer.canonical_url)
+/// The exact redirect URI every connection of `issuer` registers: the
+/// federated-entry route below the issuer's admitted mount, on `shared`
+/// when the installation is served on a shared host.
+fn callback(issuer: &OidcIssuer, shared: Option<&url::Origin>) -> String {
+    format!(
+        "{}{CALLBACK}",
+        sid_authn::issuer::entry_mount(issuer, shared)
+    )
 }
 
 /// What the installation's provisioning names of the authority its own
@@ -224,6 +229,9 @@ pub struct EntryConnections {
     issuers: Arc<IssuerRegistry>,
     /// The platform connections this build offers and enters through.
     platform: PlatformScope,
+    /// The exact origin of the shared host this installation is served on,
+    /// when it is: its issuers are entered at their addressed mounts there.
+    shared: Option<url::Origin>,
 }
 
 impl EntryConnections {
@@ -238,7 +246,18 @@ impl EntryConnections {
             keys,
             issuers,
             platform,
+            shared: None,
         }
+    }
+
+    /// The connections of an installation served on the shared host at
+    /// `origin`, as the hosting runtime reads it from the platform's
+    /// approved references: each issuer's connections return to its
+    /// addressed mount there.
+    #[must_use]
+    pub fn served_on(mut self, origin: url::Origin) -> Self {
+        self.shared = Some(origin);
+        self
     }
 
     async fn stored(&self, handle: EntryHandle) -> Result<EntryConnection, EntryConnectionError> {
@@ -342,7 +361,7 @@ impl EntryConnections {
                 issuer: req.issuer.clone(),
                 source,
                 recipient_issuer: issuer.id,
-                callback: callback(&issuer),
+                callback: callback(&issuer, self.shared.as_ref()),
                 // An administrator's connection coordinates no holder use.
                 use_return: None,
                 client_id: req.client_id.clone(),
@@ -626,12 +645,16 @@ impl EntryConnections {
                 "an https URL without query or fragment",
             ));
         }
-        // The same provisioning again is the same issuer, client and purpose
-        // of its registration; any other is another authority, refused.
+        // The same provisioning again is the same issuer, client, purpose
+        // and return address of its registration; any other is another
+        // authority, refused: a connection returning to an earlier address is
+        // never answered as the setup of the current one.
+        let callback = callback(issuer, self.shared.as_ref());
         let established = |set: EntryConnection| {
             if set.issuer == authority.issuer
                 && set.client_id == authority.client_id
                 && set.client_registration == authority.client_registration
+                && set.callback == callback
             {
                 Ok(set)
             } else {
@@ -650,7 +673,7 @@ impl EntryConnections {
             issuer: authority.issuer.clone(),
             source: authority.source,
             recipient_issuer: issuer.id,
-            callback: callback(issuer),
+            callback: callback.clone(),
             use_return: authority.use_return.clone(),
             client_id: authority.client_id.clone(),
             client_registration: authority.client_registration,

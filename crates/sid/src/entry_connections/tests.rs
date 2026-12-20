@@ -774,6 +774,61 @@ async fn the_provisioned_authority_is_set_once_and_not_an_administrators() {
     );
 }
 
+/// An installation served on a shared host provisions its authority to
+/// return to the issuer's addressed mount there, not to the issuer's
+/// canonical URL; a repeat that would return elsewhere is another
+/// authority, refused, and the stored connection is unchanged. Bug
+/// prevented: a repeat after the entry address moved answered with the
+/// connection returning to the old address, as if the new setup succeeded.
+#[tokio::test]
+async fn a_provisioned_authority_returns_to_the_admitted_mount() {
+    let i = installed().await;
+    const AUTHORITY: &str = "https://platform.sid.example.com/i/fedcba9876543210fedcba9876543210";
+    let shared = url::Url::parse("https://shared.sid.example.com:8443")
+        .unwrap()
+        .origin();
+    let on_shared = || {
+        EntryConnections::new(
+            i.storage.clone(),
+            keys(),
+            Arc::new(IssuerRegistry::new(i.storage.clone(), keys()).with_base_issuer(&i.issuer)),
+            PlatformScope::default(),
+        )
+        .served_on(shared.clone())
+    };
+    let set = on_shared()
+        .provision("installation", &i.issuer, i.authority(AUTHORITY))
+        .await
+        .unwrap();
+    assert_eq!(
+        set.callback,
+        format!(
+            "https://shared.sid.example.com:8443/i/{}{CALLBACK}",
+            i.issuer.handle
+        )
+    );
+    // The same provisioning on the same host is the same authority.
+    assert_eq!(
+        on_shared()
+            .provision("installation", &i.issuer, i.authority(AUTHORITY))
+            .await
+            .unwrap(),
+        set
+    );
+    // The installation entered elsewhere now: never answered with the
+    // connection returning to the shared host.
+    assert!(matches!(
+        i.connections
+            .provision("installation", &i.issuer, i.authority(AUTHORITY))
+            .await,
+        Err(EntryConnectionError::Established)
+    ));
+    assert_eq!(
+        i.connections.provisioned(&i.issuer).await.unwrap(),
+        Some(set)
+    );
+}
+
 /// Provisionings of one issuer racing for one installation issuer (the
 /// replicas of a deployment starting together) all answer with the one
 /// connection the first committed, as it is stored; a racing provisioning of

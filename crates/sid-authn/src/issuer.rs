@@ -103,6 +103,21 @@ pub fn is_scoped(issuer: &OidcIssuer) -> bool {
         .is_some_and(|rest| rest.ends_with("/i/"))
 }
 
+/// The address `issuer` is entered at, its admitted endpoint mount: on a
+/// shared host (`shared`, the exact origin the installation is served on)
+/// a scoped issuer's addressed mount there, `{shared}/i/{handle}`, whatever
+/// its canonical URL; otherwise its canonical URL. The canonical `iss` is
+/// never replaced by it (`arch/auth/oidc-issuer-model.md`
+/// §issuer-identity-and-entry-addressing).
+pub fn entry_mount(issuer: &OidcIssuer, shared: Option<&url::Origin>) -> String {
+    match shared {
+        Some(origin) if is_scoped(issuer) => {
+            format!("{}/i/{}", origin.ascii_serialization(), issuer.handle)
+        }
+        _ => issuer.canonical_url.clone(),
+    }
+}
+
 /// `base` without a trailing slash, when it is a valid issuer location.
 fn base_url(base: &Url) -> SidResult<String> {
     let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
