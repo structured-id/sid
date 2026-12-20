@@ -80,6 +80,14 @@ impl ClaimTerms {
         }
     }
 
+    fn asked(claim: &crate::disclosure_request::RequestedClaim) -> Self {
+        Self {
+            name: claim.name.clone(),
+            attestation: claim.kind == ClaimKind::Attestation,
+            requires_verification: claim.requires_verification,
+        }
+    }
+
     fn answers(&self, claim: &crate::disclosure_request::RequestedClaim) -> bool {
         self.name == claim.name
             && self.attestation == (claim.kind == ClaimKind::Attestation)
@@ -272,11 +280,7 @@ impl HeldAnswer {
                 .claims
                 .iter()
                 .filter(|claim| self.answered.iter().any(|asked| asked.answers(claim)))
-                .map(|claim| ClaimTerms {
-                    name: claim.name.clone(),
-                    attestation: claim.kind == ClaimKind::Attestation,
-                    requires_verification: claim.requires_verification,
-                })
+                .map(ClaimTerms::asked)
                 .collect(),
             declined,
             disclosed_fields,
@@ -433,6 +437,66 @@ impl HeldAnswer {
             }
         }
         Some(e.0.finalize().into())
+    }
+}
+
+/// What a source is about to sign for one request: the holder's decision
+/// and refusals and the two evidence maps exactly as its presentation
+/// carries them. Its protected signer derives the condition naming this
+/// answer the way the recipient derives it from the copy it holds, and
+/// answers by reference only when that is the condition the request
+/// offers.
+#[derive(Clone, Copy)]
+pub struct SignedAnswer<'a> {
+    /// The organization that issued the Binding's passport; none for a
+    /// Personal one.
+    pub source: Option<Uuid>,
+    pub binding: Uuid,
+    pub revision: u64,
+    pub complete: bool,
+    /// The root the passport certifies.
+    pub root: [u8; 32],
+    /// The claims the holder declined for this request.
+    pub declined: &'a [String],
+    /// `credential.disclosed_fields`, as it would be signed.
+    pub disclosed_fields: &'a Map<String, Value>,
+    /// `credential.attestations`, as it would be signed.
+    pub attestation_entries: &'a Map<String, Value>,
+}
+
+impl SignedAnswer<'_> {
+    /// The condition naming this answer in the entry of `request` at
+    /// `recipient`: the digest the recipient derives from the same evidence
+    /// once held. None for an answer that cannot be read, which is then
+    /// delivered whole.
+    pub fn condition(&self, request: &DisclosureRequest, recipient: Uuid) -> Option<[u8; 32]> {
+        let mut attestations = Map::new();
+        let mut confirmations = Map::new();
+        for (name, entry) in self.attestation_entries {
+            if self.disclosed_fields.contains_key(name) {
+                attestations.insert(name.clone(), entry.clone());
+            } else {
+                confirmations.insert(name.clone(), entry.clone());
+            }
+        }
+        let held = HeldAnswer {
+            source: self.source,
+            binding: self.binding,
+            revision: self.revision,
+            complete: self.complete,
+            root: self.root,
+            answered: request.claims.iter().map(ClaimTerms::asked).collect(),
+            declined: request
+                .claims
+                .iter()
+                .filter(|claim| self.declined.contains(&claim.name))
+                .map(ClaimTerms::asked)
+                .collect(),
+            disclosed_fields: self.disclosed_fields.clone(),
+            attestations,
+            confirmations,
+        };
+        held.condition(&ConditionContext { request, recipient })
     }
 }
 

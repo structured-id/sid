@@ -387,7 +387,8 @@ async fn a_direct_entry_is_served_only_with_its_sites_signed_request() {
     let exact = signed("s-1").await;
     let read = site_disclosure_request(&issuer, &client, &request, Some(&exact))
         .unwrap()
-        .expect("the site's request");
+        .expect("the site's request")
+        .claims;
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].name, "given_name");
     assert_eq!(read[0].level, ClaimLevel::Required);

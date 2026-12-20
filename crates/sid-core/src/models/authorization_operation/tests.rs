@@ -61,6 +61,7 @@ fn operation(now: Timestamp) -> AuthorizationOperation {
         acr_values: None,
         claim_requests: vec![],
         site_request: None,
+        held_disclosure: None,
         session_id: SessionId::generate(),
         profile_id: ProfileId::generate(),
         status: AuthorizationStatus::AwaitingConsent,

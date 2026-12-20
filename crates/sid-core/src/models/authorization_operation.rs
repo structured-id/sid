@@ -210,6 +210,11 @@ pub struct AuthorizationOperation {
     /// holder confirms as the replacement (the site's request with every
     /// claim disclosed to that site before).
     pub site_request: Option<Vec<ClaimRequest>>,
+    /// The condition naming the answer the site already holds, as its signed
+    /// request offered it; none when it offered none. The rest of what the
+    /// condition is derived in is the request itself and the admission its
+    /// client was registered on.
+    pub held_disclosure: Option<[u8; 32]>,
     /// The IdP session that authenticated the review; only it reads and
     /// decides the operation.
     pub session_id: SessionId,

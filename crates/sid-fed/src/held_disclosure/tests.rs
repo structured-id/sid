@@ -94,6 +94,56 @@ fn the_order_of_stored_members_does_not_change_the_condition() {
     );
 }
 
+// The source derives the condition of the answer it is about to sign from
+// the maps it signs, and gets exactly the recipient's condition for the copy
+// of that answer it holds; a refusal or another value gives another one.
+// Bug prevented: a source that answers by reference to an answer other than
+// the one the recipient holds, or never matches an unchanged one.
+#[test]
+fn the_source_derives_the_condition_the_recipient_holds() {
+    let mut fields = Map::new();
+    fields.insert("email".into(), field("alice@sid.example.com", 1));
+    let request = request("nonce-1");
+    let mut copy = held(fields.clone());
+    copy.answered = request.claims.iter().map(ClaimTerms::asked).collect();
+    copy.declined = vec![ClaimTerms::asked(&request.claims[1])];
+    let recipient = Uuid::from_u128(4);
+    let declined = vec!["given_name".to_owned()];
+    let empty = Map::new();
+    let signed = SignedAnswer {
+        source: None,
+        binding: Uuid::from_u128(1),
+        revision: 3,
+        complete: true,
+        root: [7; 32],
+        declined: &declined,
+        disclosed_fields: &fields,
+        attestation_entries: &empty,
+    };
+    assert_eq!(
+        signed.condition(&request, recipient),
+        Some(digest(&copy, &request))
+    );
+    let undeclined = SignedAnswer {
+        declined: &[],
+        ..signed
+    };
+    assert_ne!(
+        undeclined.condition(&request, recipient),
+        Some(digest(&copy, &request))
+    );
+    let mut other = fields.clone();
+    other.insert("email".into(), field("bob@sid.example.com", 1));
+    let changed = SignedAnswer {
+        disclosed_fields: &other,
+        ..signed
+    };
+    assert_ne!(
+        changed.condition(&request, recipient),
+        Some(digest(&copy, &request))
+    );
+}
+
 // The condition is bound to its entry: another nonce or another value gives
 // another digest, and the offered condition itself is no input. Bug
 // prevented: a stable fingerprint of the recipient's copy across entries,

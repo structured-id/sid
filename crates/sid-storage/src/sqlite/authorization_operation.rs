@@ -59,6 +59,12 @@ fn operation_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<AuthorizationOperati
             .map(|text| serde_json::from_str(&text))
             .transpose()
             .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
+        held_disclosure: col::<Option<Vec<u8>>>(row, "held_disclosure")?
+            .map(|bytes| <[u8; 32]>::try_from(bytes.as_slice()))
+            .transpose()
+            .map_err(|_| {
+                SidError::Storage("an operation's held condition is not 32 bytes".into())
+            })?,
         session_id: col(row, "session_id")?,
         profile_id: col(row, "profile_id")?,
         status: col::<String>(row, "status")?
@@ -243,8 +249,9 @@ impl AuthorizationOperationStore for SqliteBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request,
+                held_disclosure)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -278,6 +285,7 @@ impl AuthorizationOperationStore for SqliteBackend {
                 .transpose()
                 .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
+        .bind(operation.held_disclosure.as_ref().map(<[u8; 32]>::as_slice))
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("authorization operation", e))?;

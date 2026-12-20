@@ -1831,6 +1831,7 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     acr_values              TEXT,
     claim_requests          TEXT NOT NULL,
     site_request            TEXT,
+    held_disclosure         BLOB CHECK (held_disclosure IS NULL OR (length(held_disclosure) = 32 AND site_request IS NOT NULL)),
     session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL

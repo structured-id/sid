@@ -308,13 +308,14 @@ impl PendingAuthorization {
 /// stands), for exactly this issuer, client, redirect URI, nonce, state and
 /// PKCE challenge, within the entry's time. None for any other client, which
 /// may not send one. A site's request without one is refused: dropping it
-/// never turns a requirement into identity alone.
+/// never turns a requirement into identity alone. The verified request
+/// carries the condition the site offers for the answer it holds.
 pub fn site_disclosure_request(
     issuer: &OidcIssuer,
     client: &OAuth2Client,
     request: &sid_authn::oauth2::ValidatedAuthorizeRequest,
     claims: Option<&str>,
-) -> Result<Option<Vec<sid_fed::disclosure_request::RequestedClaim>>, AuthorizeError> {
+) -> Result<Option<sid_fed::disclosure_request::DisclosureRequest>, AuthorizeError> {
     use sid_fed::disclosure_request as signed;
     let refused = |why: &dyn std::fmt::Display| {
         info!(client = %client.client_id, reason = %why, "a disclosure request is refused");
@@ -357,7 +358,7 @@ pub fn site_disclosure_request(
         std::time::SystemTime::now(),
     )
     .map_err(|e| refused(&e))?;
-    Ok(Some(verified.claims))
+    Ok(Some(verified))
 }
 
 /// What a kept authorization request asks of the sign-in it waits for.
@@ -388,6 +389,9 @@ struct Admitted {
     /// registration or the request's scopes, is what the site asks of the
     /// holder: reviewed, required and presented.
     site_request: Option<Vec<ClaimRequest>>,
+    /// The condition naming the answer the site already holds, as that
+    /// signed request offered it; none when it offered none.
+    held_disclosure: Option<[u8; 32]>,
     /// Whether the issuer's own Profiles' evidence owner presents
     /// verifications to this recipient: see [`provable`].
     verifiable: bool,
@@ -732,6 +736,7 @@ impl OAuth {
             acr_values,
             claim_requests,
             site_request: admitted.site_request.clone(),
+            held_disclosure: admitted.held_disclosure,
             session_id: session.id,
             profile_id: session.profile_id,
             status,
@@ -911,15 +916,16 @@ impl OAuth {
     /// `request` admitted for `session`: the client's and the request's
     /// assurance judged against the session, the request validated and its
     /// target resolved. `kept` is the site's request an operation already
-    /// verified when its review began: its continuation decides on exactly
-    /// that one, while the site's admission is judged again with the client.
+    /// verified when its review began, with the condition it offered: its
+    /// continuation decides on exactly that one, while the site's admission
+    /// is judged again with the client.
     async fn admit(
         &self,
         client: &OAuth2Client,
         issuer: &OidcIssuer,
         session: &Session,
         request: OAuth2AuthorizeRequest,
-        kept: Option<&[ClaimRequest]>,
+        kept: Option<(&[ClaimRequest], Option<[u8; 32]>)>,
     ) -> Result<Admitted, AuthorizationError> {
         let profile_id = session.profile_id;
         // Every authorization is judged, over an existing session too: the
@@ -972,10 +978,22 @@ impl OAuth {
         // request: verified now, or as its operation verified it before the
         // review. Whether the holder meets what it requires is decided once
         // the holder decided, before any Binding exists (see `issue`).
-        let site_request = match kept {
-            Some(kept) if client.participant_admission.is_some() => Some(kept.to_vec()),
-            _ => site_disclosure_request(issuer, client, &validated, request.claims.as_deref())?
-                .map(|signed| signed.iter().map(site_claim).collect()),
+        let (site_request, held_disclosure) = match kept {
+            Some((kept, held)) if client.participant_admission.is_some() => {
+                (Some(kept.to_vec()), held)
+            }
+            _ => match site_disclosure_request(
+                issuer,
+                client,
+                &validated,
+                request.claims.as_deref(),
+            )? {
+                Some(signed) => (
+                    Some(signed.claims.iter().map(site_claim).collect()),
+                    signed.held_disclosure,
+                ),
+                None => (None, None),
+            },
         };
         // A verification is presented only as the source's signed statement:
         // where this source makes none, a required one cannot be met and is
@@ -1003,6 +1021,7 @@ impl OAuth {
             validated,
             resource: target.resource_id(),
             site_request,
+            held_disclosure,
             verifiable,
         })
     }
@@ -1302,7 +1321,10 @@ impl OAuth {
                         &issuer,
                         &session,
                         request,
-                        operation.site_request.as_deref(),
+                        operation
+                            .site_request
+                            .as_deref()
+                            .map(|kept| (kept, operation.held_disclosure)),
                     )
                     .await?;
                 // The consent the decision committed, read once for both
