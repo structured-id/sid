@@ -270,18 +270,10 @@ impl PresentedAttestation {
         x5c: &[Vec<u8>],
         inclusion: Option<(u64, Vec<[u8; 32]>)>,
     ) -> Result<Self, PresentationError> {
-        let refused = |why: &str| PresentationError::Attestation(name.to_owned(), why.to_owned());
-        let jws = serde_json::to_vec(statement).map_err(|_| refused("not JSON"))?;
-        let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
-            .map_err(|e| refused(&e.to_string()))?;
-        let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
-            .map_err(|e| refused(&e.to_string()))?;
-        if attestation.name != name {
-            return Err(refused("signed for another field"));
-        }
-        let (signer, chain) = x5c
-            .split_first()
-            .ok_or_else(|| refused("without a signer"))?;
+        let (envelope, attestation) = signed_statement(name, statement)?;
+        let (signer, chain) = x5c.split_first().ok_or_else(|| {
+            PresentationError::Attestation(name.to_owned(), "without a signer".to_owned())
+        })?;
         Ok(Self {
             name: name.to_owned(),
             envelope,
@@ -291,6 +283,25 @@ impl PresentedAttestation {
             inclusion,
         })
     }
+}
+
+/// The source's signed statement of field `name` (General JWS JSON): its
+/// envelope and the attestation it signs, which must name that field.
+/// Nothing is verified.
+fn signed_statement(
+    name: &str,
+    statement: &Value,
+) -> Result<(Envelope, crate::field_attestation::FieldAttestation), PresentationError> {
+    let refused = |why: &str| PresentationError::Attestation(name.to_owned(), why.to_owned());
+    let jws = serde_json::to_vec(statement).map_err(|_| refused("not JSON"))?;
+    let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
+        .map_err(|e| refused(&e.to_string()))?;
+    let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
+        .map_err(|e| refused(&e.to_string()))?;
+    if attestation.name != name {
+        return Err(refused("signed for another field"));
+    }
+    Ok((envelope, attestation))
 }
 
 /// The entry `name` of `credential.attestations`: exactly a statement and
@@ -308,14 +319,7 @@ fn read_attestation(
         &["statement", "x5c"]
     };
     let entry = exactly(entry, members).ok_or_else(|| refused("not exactly its members"))?;
-    let jws = serde_json::to_vec(&entry["statement"]).map_err(|_| refused("not JSON"))?;
-    let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
-        .map_err(|e| refused(&e.to_string()))?;
-    let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
-        .map_err(|e| refused(&e.to_string()))?;
-    if attestation.name != name {
-        return Err(refused("signed for another field"));
-    }
+    let (envelope, attestation) = signed_statement(name, &entry["statement"])?;
     // Certificates in `x5c` are base64, not base64url (RFC 7515 §4.1.6).
     let mut certificates = entry["x5c"]
         .as_array()

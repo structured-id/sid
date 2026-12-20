@@ -1064,6 +1064,14 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     assert_eq!(held.site_request.as_deref(), Some(claims.as_slice()));
     assert_eq!(held.claim_requests, claims, "nothing disclosed before");
     assert_eq!(held.status, AuthorizationStatus::AwaitingConsent);
+    // The review ends with the last second the site signed its request for
+    // (five minutes here), not with the issuer's longer review limit: a
+    // decision after the site gave up on its entry allocates nothing.
+    assert!(
+        held.expires_at <= jiff::Timestamp::now() + jiff::SignedDuration::from_secs(301),
+        "the review outlives the site's request: {}",
+        held.expires_at
+    );
     let id = oauth.hold_for_consent(&held).await.unwrap();
     decide(
         id,

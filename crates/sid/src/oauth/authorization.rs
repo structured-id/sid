@@ -392,6 +392,10 @@ struct Admitted {
     /// The condition naming the answer the site already holds, as that
     /// signed request offered it; none when it offered none.
     held_disclosure: Option<[u8; 32]>,
+    /// The last second that signed request speaks for, as the site signed
+    /// it; none for any other client and for a continued operation, whose
+    /// expiry already ends with it.
+    site_not_after: Option<i64>,
     /// Whether the issuer's own Profiles' evidence owner presents
     /// verifications to this recipient: see [`provable`].
     verifiable: bool,
@@ -743,7 +747,17 @@ impl OAuth {
             revision: 0,
             decision: None,
             created_at: now,
-            expires_at: AuthorizationOperation::expiry_from(now),
+            // A review never outlives the site's request it decides: it ends
+            // with the request's last second, inclusive, when that comes
+            // before the local limit.
+            expires_at: match admitted
+                .site_not_after
+                .and_then(|second| second.checked_add(1))
+                .and_then(|end| Timestamp::from_second(end).ok())
+            {
+                Some(end) => end.min(AuthorizationOperation::expiry_from(now)),
+                None => AuthorizationOperation::expiry_from(now),
+            },
             decided_at: None,
         }
     }
@@ -978,9 +992,9 @@ impl OAuth {
         // request: verified now, or as its operation verified it before the
         // review. Whether the holder meets what it requires is decided once
         // the holder decided, before any Binding exists (see `issue`).
-        let (site_request, held_disclosure) = match kept {
+        let (site_request, held_disclosure, site_not_after) = match kept {
             Some((kept, held)) if client.participant_admission.is_some() => {
-                (Some(kept.to_vec()), held)
+                (Some(kept.to_vec()), held, None)
             }
             _ => match site_disclosure_request(
                 issuer,
@@ -991,8 +1005,9 @@ impl OAuth {
                 Some(signed) => (
                     Some(signed.claims.iter().map(site_claim).collect()),
                     signed.held_disclosure,
+                    Some(signed.not_after),
                 ),
-                None => (None, None),
+                None => (None, None, None),
             },
         };
         // A verification is presented only as the source's signed statement:
@@ -1022,6 +1037,7 @@ impl OAuth {
             resource: target.resource_id(),
             site_request,
             held_disclosure,
+            site_not_after,
             verifiable,
         })
     }
