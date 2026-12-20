@@ -198,6 +198,10 @@ fn details(review: ConsentReview) -> ConsentDetails {
                         .find(|o| o.name == request.claim_name)
                         .map(wire_opening),
                     inclusion: inclusion.map(wire_inclusion),
+                    // What the verified request asks: the value together with
+                    // its source's verification. It does not say one exists.
+                    requires_verification: request.claim_type == ClaimType::Data
+                        && request.requires_verification,
                 }
             })
             .collect(),
