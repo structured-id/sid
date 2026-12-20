@@ -31,10 +31,34 @@ struct Installed {
 async fn installed() -> Installed {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
+    // The organization and site key the participant fixtures certify.
+    let mut fixed = sid_core::models::Organization::implicit_community("b.sid.example.com");
+    fixed.id = OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
+    storage
+        .insert_instance_organization(
+            &fixed,
+            AuditEntry::system("organization.created", "test").into(),
+        )
+        .await
+        .unwrap();
+    sid_authn::instance_secret::load_or_create(
+        storage.as_ref(),
+        keys.as_ref(),
+        sid_core::models::InstanceSecret::FederationSiteKey,
+        || {
+            Ok::<_, std::convert::Infallible>(sid_fed::test_support::site_key(
+                sid_fed::test_support::SITE_KEY,
+            ))
+        },
+    )
+    .await
+    .unwrap();
     let organization = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
         .await
         .unwrap();
-    let issuer = sid_authn::issuer::ensure_local_issuer(
+    // The base issuer at `ISSUER` itself: the fixed address the participant
+    // fixtures are entered at.
+    let issuer = sid_authn::issuer::ensure_base_issuer(
         storage.as_ref(),
         keys.as_ref(),
         &url::Url::parse(ISSUER).unwrap(),
@@ -2276,10 +2300,7 @@ async fn the_provisioning_host_enrolls_the_site() {
     let request = i.site.provisioned_request().await.unwrap();
     assert_eq!(request, i.site.enrollment_request(&i.admin).await.unwrap());
 
-    let other_key = SiteKey::read(&SiteKey::generate().unwrap())
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let other_key = sid_fed::test_support::site_public_key(sid_fed::test_support::OTHER_SITE_KEY);
     let own = i.organization.into_uuid();
     assert!(matches!(
         i.site
@@ -2334,16 +2355,15 @@ fn the_provisioning_host_is_the_audited_actor() {
 async fn only_this_sites_own_enrollment_is_held() {
     let i = installed().await;
     let own = i.organization.into_uuid();
-    let other_key = SiteKey::read(&SiteKey::generate().unwrap())
-        .unwrap()
-        .public_key()
-        .unwrap();
+    let other_key = sid_fed::test_support::site_public_key(sid_fed::test_support::OTHER_SITE_KEY);
     let another_key = enroll(own, site_id(), &other_key, &[i.mount.as_str()]);
     assert!(matches!(
         i.site.hold(&i.admin, another_key, vec![]).await,
         Err(FederationSiteError::AnotherKey)
     ));
-    let another_organization = i.certificate(Uuid::now_v7(), &[i.mount.as_str()]).await;
+    let another_organization = i
+        .certificate(sid_fed::test_support::ORGANIZATIONS[0], &[i.mount.as_str()])
+        .await;
     assert!(matches!(
         i.site.hold(&i.admin, another_organization, vec![]).await,
         Err(FederationSiteError::AnotherOrganization)

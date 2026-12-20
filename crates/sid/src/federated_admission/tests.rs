@@ -25,6 +25,17 @@ use crate::test_support::storage;
 const ISSUER: &str = "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef";
 const CHALLENGE: &str = "n-0S6_WzA2Mj";
 
+/// Organization `n` of the fixtures: passports and authorities exist only
+/// for those.
+fn org(n: usize) -> OrgId {
+    OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[n]).unwrap()
+}
+
+/// Binding `n` of the fixtures' passports.
+fn binding(n: usize) -> Uuid {
+    sid_fed::test_support::BINDINGS[n]
+}
+
 fn audit() -> MutationContext {
     AuditEntry::system("test", "federated_admission").into()
 }
@@ -50,7 +61,7 @@ async fn installed(owner: ConnectionOwner, source: Option<OrgId>) -> Installed {
         canonical_url: format!("https://sid.example.com/i/{handle}"),
         handle,
         authority: IssuerAuthority::Local,
-        recipient_org: OrgId::generate(),
+        recipient_org: org(1),
         created_at: Timestamp::now(),
     };
     let handle = EntryHandle::generate();
@@ -201,9 +212,9 @@ impl Installed {
 // organization getting an origin.
 #[test]
 fn the_origin_is_the_organization_the_passport_names() {
-    let (own, other) = (OrgId::generate(), OrgId::generate());
+    let (own, other) = (org(1), org(0));
     let passport = |source: Option<Uuid>| {
-        personal(Uuid::now_v7(), own.into())
+        personal(binding(1), own.into())
             .passport
             .clone()
             .with_source(source)
@@ -491,7 +502,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
     use sid_fed::test_support::{attested, disclosed, personal_at};
     let i = installed(ConnectionOwner::Administration, None).await;
     i.settings(true, false, &[]).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let address = "alice@sid.example.com";
     let salt = [0xc2; 32];
     let mut leaves = [[0u8; 32]; 16];
@@ -603,7 +614,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
 async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
     let i = installed(ConnectionOwner::Administration, None).await;
     i.settings(true, false, &[]).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let first_tree = profile_tree("Dmitry", "+380501234567");
     let whole = serde_json::json!({ "revision": 1, "complete": true });
 
@@ -746,7 +757,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     const REPEAT: &str = "n-repeat-0S6_Wz";
     let i = installed(ConnectionOwner::Administration, None).await;
     i.settings(true, false, &[]).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let scope = use_scope("app", None);
     let claims = [ClaimRequest::optional("given_name", ClaimType::Data)];
     assert_eq!(claims[0].level, CoreLevel::Optional);
@@ -983,7 +994,7 @@ impl WithSource for Passport {
 #[tokio::test]
 async fn nothing_is_admitted_without_settings_or_presentation() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let jws = i.present(&personal(subject, i.organization()));
 
     let closed = i.admit(subject, Some(&jws)).await;
@@ -1008,7 +1019,7 @@ async fn an_admission_holds_its_session_to_the_settings_it_read() {
     // has since tightened still got its session, because nothing tied the
     // session commit to the settings the admission was decided on.
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let jws = i.present(&personal(subject, i.organization()));
     i.settings(true, false, &[]).await;
     let first = i.fence_of(subject, &jws).await;
@@ -1034,7 +1045,7 @@ async fn an_admission_holds_its_session_to_the_settings_it_read() {
 #[tokio::test]
 async fn a_withdrawn_connection_admits_nobody() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let jws = i.present(&personal(subject, i.organization()));
     i.settings(true, false, &[]).await;
     let before = i.fence_of(subject, &jws).await;
@@ -1078,7 +1089,7 @@ async fn a_withdrawn_connection_admits_nobody() {
 #[tokio::test]
 async fn a_personal_profile_is_admitted_by_its_setting() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let issued = personal(subject, i.organization());
     let jws = i.present(&issued);
 
@@ -1131,8 +1142,8 @@ async fn a_personal_profile_is_admitted_by_its_setting() {
 #[tokio::test]
 async fn another_organizations_corporate_profile_is_admitted_by_its_setting() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let a = OrgId::generate();
-    let subject = Uuid::now_v7();
+    let a = org(0);
+    let subject = binding(1);
     let issued = corporate(a.into(), subject, i.organization());
     let jws = i.present(&issued);
 
@@ -1212,13 +1223,13 @@ async fn another_organizations_corporate_profile_is_admitted_by_its_setting() {
 // recipient admits.
 #[tokio::test]
 async fn a_connection_of_one_organization_brings_in_no_other() {
-    let (a, c) = (OrgId::generate(), OrgId::generate());
+    let (a, c) = (org(0), org(2));
     let i = installed(ConnectionOwner::Administration, Some(a)).await;
     i.settings(true, true, &[a, c]).await;
     i.status(a, 1, &[]).await;
     i.status(c, 1, &[]).await;
 
-    let of_c = Uuid::now_v7();
+    let of_c = binding(2);
     let jws = i.present(&corporate(c.into(), of_c, i.organization()));
     let refused = i.admit(of_c, Some(&jws)).await;
     assert!(
@@ -1227,11 +1238,11 @@ async fn a_connection_of_one_organization_brings_in_no_other() {
     );
     assert_eq!(i.recorded(of_c).await, None);
 
-    let of_a = Uuid::now_v7();
+    let of_a = binding(3);
     let jws = i.present(&corporate(a.into(), of_a, i.organization()));
     assert!(i.admit(of_a, Some(&jws)).await.unwrap().created);
 
-    let visitor = Uuid::now_v7();
+    let visitor = binding(4);
     let jws = i.present(&personal(visitor, i.organization()));
     assert!(i.admit(visitor, Some(&jws)).await.unwrap().created);
 }
@@ -1269,7 +1280,7 @@ async fn own_profiles_resolve_only_through_the_provisioned_authority() {
         NewRegistration, Principal, Profile, RegistrationTarget, SourceRecording,
     };
     let provisioned = installed(ConnectionOwner::Provisioning, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let profile = Profile::new(Some("employee"));
     let registration = NewRegistration {
         principal: Principal::new_federated_subject(profile.id, ISSUER, &subject.to_string()),
