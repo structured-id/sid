@@ -552,11 +552,14 @@ pub async fn admit(
     // The held answer the entry offered, read again now from this identity's
     // kept snapshot for the use it continued: a copy lost or replaced since
     // the offer names no answer, and a reference to it cannot complete.
-    let condition = match (returned.condition, returned.use_scope) {
+    let HeldCondition {
+        condition,
+        assignment: held_under,
+    } = match (returned.condition, returned.use_scope) {
         (Some(offered), Some(scope)) => {
             held_condition(storage, &connection.issuer, subject, offered, scope).await?
         }
-        _ => None,
+        _ => HeldCondition::default(),
     };
     let expected = Expected {
         recipient: organization.into(),
@@ -645,13 +648,25 @@ pub async fn admit(
                 .collect::<Vec<_>>(),
         }))
         .into();
-    let record = record_of(storage, &connection.issuer, subject, ctx)
-        .await
-        .map_err(|e| match e {
-            RecordError::OwnProfile => Refused::Own,
-            RecordError::SubjectHeld => Refused::SubjectHeld,
-            RecordError::Released | RecordError::Storage(_) => unavailable(e),
-        })?;
+    let record_error = |e: RecordError| match e {
+        RecordError::OwnProfile => Refused::Own,
+        RecordError::SubjectHeld => Refused::SubjectHeld,
+        RecordError::Released | RecordError::Storage(_) => unavailable(e),
+    };
+    // An answer by reference completes only for the assignment its held
+    // answer was read under: one retired or moved since is refused, never
+    // recreated as a new account nor taken for a lost copy.
+    let record = if disclosure.as_ref().is_some_and(|d| d.reuse.is_some()) {
+        existing_record(storage, &connection.issuer, subject)
+            .await
+            .map_err(record_error)?
+            .filter(|record| Some(record.assignment) == held_under)
+            .ok_or(Refused::NotAdmitted)?
+    } else {
+        record_of(storage, &connection.issuer, subject, ctx)
+            .await
+            .map_err(record_error)?
+    };
     let admitted = Admitted {
         record,
         fence,
@@ -724,22 +739,40 @@ async fn held_condition(
     subject: Uuid,
     offered: &[u8],
     scope: [u8; 32],
-) -> Result<Option<sid_fed::held_disclosure::Condition>, Refused> {
+) -> Result<HeldCondition, Refused> {
     let Ok(request) = sid_fed::disclosure_request::DisclosureRequest::read(offered) else {
-        return Ok(None);
+        return Ok(HeldCondition::default());
     };
-    let held = held_now(storage, issuer, subject, scope).await?;
-    Ok(Some(sid_fed::held_disclosure::Condition { request, held }))
+    let (held, assignment) = held_now(storage, issuer, subject, scope).await?;
+    Ok(HeldCondition {
+        condition: Some(sid_fed::held_disclosure::Condition { request, held }),
+        assignment,
+    })
+}
+
+/// The offered condition as read for a return, with the assignment the held
+/// answer was read under: an answer by reference completes only for that
+/// same assignment.
+#[derive(Default)]
+struct HeldCondition {
+    condition: Option<sid_fed::held_disclosure::Condition>,
+    assignment: Option<PrincipalAssignmentFence>,
 }
 
 /// The answer the identity `issuer` signs in as `subject` holds now for
-/// the use `scope`, if any.
+/// the use `scope`, if any, and the assignment it was read under.
 async fn held_now(
     storage: &dyn StorageBackend,
     issuer: &str,
     subject: Uuid,
     scope: [u8; 32],
-) -> Result<Option<sid_fed::held_disclosure::HeldAnswer>, Refused> {
+) -> Result<
+    (
+        Option<sid_fed::held_disclosure::HeldAnswer>,
+        Option<PrincipalAssignmentFence>,
+    ),
+    Refused,
+> {
     let Some(reference) = storage
         .get_principal_by_value(
             PrincipalType::FederatedSubject,
@@ -750,16 +783,16 @@ async fn held_now(
         .as_ref()
         .and_then(PrincipalAssignmentFence::of)
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    let Some(kept) = storage
+    let kept = storage
         .admitted_disclosure(reference.profile)
         .await
-        .map_err(unavailable)?
-    else {
-        return Ok(None);
-    };
-    Ok(held_answer(&kept, subject, scope))
+        .map_err(unavailable)?;
+    Ok((
+        kept.and_then(|kept| held_answer(&kept, subject, scope)),
+        Some(reference),
+    ))
 }
 
 #[cfg(test)]
