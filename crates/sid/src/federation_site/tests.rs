@@ -2029,6 +2029,23 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .any(|i| i.name == "family_name"),
         "no place for a confirmation the source cannot prove, so no sharing of it is offered"
     );
+    assert_eq!(unprovable.unavailable, ["family_name"]);
+    // The values shown stay the Profile's own: the commit rereads the same
+    // review, and a later decision is not stale for it.
+    assert_eq!(
+        unprovable.shown,
+        oauth
+            .review_consent(
+                &sign_in,
+                &issuer,
+                Some(&session),
+                crate::oauth::consent::Interaction::InProcess,
+                id,
+            )
+            .await
+            .unwrap()
+            .shown
+    );
     presented.unconfirmed.lock().unwrap().clear();
     let review = oauth
         .review_consent(

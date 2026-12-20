@@ -103,6 +103,11 @@ pub struct ConsentReview {
     /// value to a federation site: what the holder's client checks them
     /// against. None otherwise.
     pub presentable: Option<Presentable>,
+    /// The reviewed claims asked with a verification its evidence owner
+    /// cannot prove (it holds no standing confirmation event of the value):
+    /// no sharing of them is offered, and not sharing them is their absence,
+    /// never a refusal.
+    pub unavailable: Vec<String>,
     /// For an operation awaiting a presentation: the held disclosure the
     /// holder's client presents. Nothing else of the review applies then.
     pub presentation: Option<crate::oauth::HeldPresentation>,
@@ -243,6 +248,8 @@ struct Reviewed {
     basis: Option<ReviewBasis>,
     /// What an approval presents is checked against.
     presentable: Option<Presentable>,
+    /// See [`ConsentReview::unavailable`].
+    unavailable: Vec<String>,
 }
 
 /// The evidence owner's version a foreign recipient's review showed, and the
@@ -502,6 +509,7 @@ impl OAuth {
                 shown: operation.shown(&values),
                 basis: None,
                 presentable: None,
+                unavailable: Vec::new(),
             });
         };
         // The composition and the revision come from one read of the
@@ -523,11 +531,6 @@ impl OAuth {
                     ConsentError::Store(SidError::Unavailable(cause))
                 }
             })?;
-        // A verification is offered only where the owner holds a standing
-        // confirmation event of exactly that value: without one the value
-        // is shared bare, and the confirmation alone or the verified value is
-        // simply unavailable, never a refusal.
-        let values = confirmed_by_owner(values, &version.confirmed);
         // The client's own requests, then each claim the disclosure decides
         // that the client does not ask about, with its conditions: the
         // holder reviews the whole replacement for the recipient.
@@ -562,9 +565,19 @@ impl OAuth {
             .into_iter()
             .filter(|o| presented.contains(&o.name))
             .collect();
+        // A verification is offered only where the owner holds a standing
+        // confirmation event of exactly that value; the values shown stay
+        // what the Profile holds, so the commit rereads the same review.
+        let unavailable = requests
+            .iter()
+            .filter(|r| super::authorization::verifies(r))
+            .filter(|r| !version.confirmed.contains(&r.claim_name))
+            .map(|r| r.claim_name.clone())
+            .collect();
         Ok(Reviewed {
             requests,
             shown,
+            unavailable,
             basis: Some(ReviewBasis {
                 source: version.source,
                 revision,
@@ -849,6 +862,7 @@ impl OAuth {
                 requests: Vec::new(),
                 shown: Vec::new(),
                 presentable: None,
+                unavailable: Vec::new(),
                 presentation: Some(presentation),
                 operation,
             });
@@ -878,6 +892,7 @@ impl OAuth {
             requests: reviewed.requests,
             shown: reviewed.shown,
             presentable: reviewed.presentable,
+            unavailable: reviewed.unavailable,
             presentation: None,
             operation,
         })
@@ -1003,8 +1018,12 @@ impl OAuth {
                 ) {
                     return Err(ConsentError::Stale);
                 }
-                let (reviewed_all, absent) =
-                    reviewed_choices(&reviewed.requests, &reviewed.shown, choices)?;
+                let (reviewed_all, absent) = reviewed_choices(
+                    &reviewed.requests,
+                    &reviewed.shown,
+                    &reviewed.unavailable,
+                    choices,
+                )?;
                 // The values and confirmations this approval presents to the
                 // site, by the signed request's own type of each claim: each
                 // value opened, and each confirmation placed, by the holder's
@@ -1179,25 +1198,6 @@ fn attested_names(operation: &AuthorizationOperation, verifiable: bool) -> Vec<S
         .collect()
 }
 
-/// `values` as the evidence owner can prove them: a verification only for
-/// the claims in `confirmed`, the ones whose value it holds a standing
-/// confirmation event of. Any other value keeps its value without a
-/// verification, and a confirmation without the value it cannot prove is
-/// dropped; nothing is invented.
-fn confirmed_by_owner(
-    mut values: sid_core::models::consent::ClaimValues,
-    confirmed: &[String],
-) -> sid_core::models::consent::ClaimValues {
-    let proven = |name: &str| confirmed.iter().any(|c| c == name);
-    for (name, value) in &mut values.values {
-        if !proven(name) {
-            value.verified = None;
-        }
-    }
-    values.confirmed.retain(|(name, _)| proven(name));
-    values
-}
-
 /// `opening`'s place at its root without its value or salt: its typed
 /// commitment, leaf index and path.
 fn inclusion_of(opening: &FieldOpening) -> FieldInclusion {
@@ -1333,6 +1333,7 @@ fn same_choices(recorded: &AuthorizationDecision, submitted: &SubmittedDecision)
 fn reviewed_choices(
     requests: &[ClaimRequest],
     shown: &[(String, Option<DisclosedValue>)],
+    unavailable: &[String],
     mut submitted: Vec<(String, ClaimSharing)>,
 ) -> Result<(Vec<ClaimChoice>, Vec<String>), ConsentError> {
     let mut choices = Vec::with_capacity(requests.len());
@@ -1343,6 +1344,13 @@ fn reviewed_choices(
             .position(|(name, _)| *name == request.claim_name)
             .ok_or_else(|| ConsentError::Choice(request.claim_name.clone()))?;
         let (name, sharing) = submitted.swap_remove(at);
+        // A verification its owner cannot prove offered no choice, as a
+        // claim without a value: its absence, never a refusal.
+        let value = if unavailable.contains(&name) {
+            &None
+        } else {
+            value
+        };
         if !allowed_sharing(request, value.is_some()).contains(&sharing) {
             return Err(ConsentError::Choice(name));
         }
