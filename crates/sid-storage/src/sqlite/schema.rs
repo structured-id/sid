@@ -1808,6 +1808,8 @@ CREATE TABLE IF NOT EXISTS claim_grants (
     revoked_at      TEXT,
     disclosed_value TEXT,
     disclosed_verified INTEGER CHECK (disclosed_verified IN (0, 1)),
+    -- The decided form of a data claim: its value with its verification.
+    requires_verification INTEGER NOT NULL DEFAULT 0 CHECK (requires_verification IN (0, 1)),
     UNIQUE (consent_id, claim_name)
 ) STRICT;
 

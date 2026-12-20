@@ -116,6 +116,11 @@ pub struct ClaimChoice {
     /// by the issuer from the selected Profile, never taken from the browser.
     #[serde(default)]
     pub disclosed: Option<DisclosedValue>,
+    /// For a data claim, whether the reviewed request asked for the value
+    /// together with its verification: the form the holder decided, kept so
+    /// a refusal of one form is not read as a refusal of the other.
+    #[serde(default)]
+    pub requires_verification: bool,
 }
 
 impl ClaimChoice {
@@ -335,6 +340,7 @@ impl AuthorizationOperation {
         &self,
         held: Option<ConsentRecord>,
         choices: &[ClaimChoice],
+        absent: &[String],
     ) -> ConsentRecord {
         let mut consent =
             held.unwrap_or_else(|| ConsentRecord::new(self.profile_id, self.client_id.clone()));
@@ -357,11 +363,18 @@ impl AuthorizationOperation {
         let id = consent.id;
         let now = jiff::Timestamp::now();
         // A refusal of a claim this review did not ask about stands: an
-        // unrelated approval does not erase the holder's earlier decision.
+        // unrelated approval does not erase the holder's earlier decision. A
+        // claim the review showed absent (no value now, or a verification
+        // its source cannot prove) was reviewed: its earlier refusal does not
+        // outlive the review.
         let kept: Vec<ClaimGrant> = consent
             .grants
             .iter()
-            .filter(|g| !g.is_active() && !choices.iter().any(|c| c.name == g.claim_name))
+            .filter(|g| {
+                !g.is_active()
+                    && !choices.iter().any(|c| c.name == g.claim_name)
+                    && !absent.iter().any(|a| *a == g.claim_name)
+            })
             .cloned()
             .collect();
         consent.grants = choices
@@ -373,6 +386,7 @@ impl AuthorizationOperation {
                     choice.claim_type,
                     choice.mode().unwrap_or_default(),
                 );
+                grant.requires_verification = choice.requires_verification;
                 match choice.mode() {
                     Some(_) => grant.disclosed = choice.disclosed.clone(),
                     // A refusal is recorded as a withdrawn grant without a

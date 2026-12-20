@@ -294,8 +294,8 @@ async fn store_consent(tx: &mut Tx<'_>, consent: &ConsentRecord) -> SidResult<()
     for grant in &consent.grants {
         sqlx::query(
             "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at,
-                revoked_at, disclosed_value, disclosed_verified)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                revoked_at, disclosed_value, disclosed_verified, requires_verification)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(grant.id.0)
         .bind(id.0)
@@ -306,6 +306,7 @@ async fn store_consent(tx: &mut Tx<'_>, consent: &ConsentRecord) -> SidResult<()
         .bind(grant.revoked_at.pg())
         .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
         .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+        .bind(grant.requires_verification)
         .execute(&mut **tx)
         .await
         .map_err(storage("store a claim grant"))?;
@@ -506,9 +507,14 @@ impl AuthorizationOperationStore for PostgresBackend {
         store_decided(&mut tx, &decided).await?;
         // The client is granted its own choices only; the rest replaced the
         // recipient's disclosure.
-        if let (AuthorizationDecision::Approve { choices, .. }, Some(current)) = (decision, current)
+        if let (
+            AuthorizationDecision::Approve {
+                choices, absent, ..
+            },
+            Some(current),
+        ) = (decision, current)
         {
-            let consent = decided.approved_consent(Some(current), choices);
+            let consent = decided.approved_consent(Some(current), choices, absent);
             store_consent(&mut tx, &consent).await?;
         }
         Self::audit_in_tx(&mut tx, &chain(id), ctx).await?;

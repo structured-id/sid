@@ -76,6 +76,7 @@ pub(super) fn row_to_grant(row: &sqlx::sqlite::SqliteRow) -> SidResult<ClaimGran
                 })
             })
             .transpose()?,
+        requires_verification: col(row, "requires_verification")?,
     })
 }
 
@@ -83,7 +84,7 @@ pub(super) fn row_to_grant(row: &sqlx::sqlite::SqliteRow) -> SidResult<ClaimGran
 macro_rules! claim_grant_columns {
     () => {
         "id, consent_id, claim_name, claim_type, mode, granted_at, revoked_at, \
-         disclosed_value, disclosed_verified"
+         disclosed_value, disclosed_verified, requires_verification"
     };
 }
 pub(super) use claim_grant_columns;
@@ -176,8 +177,8 @@ impl SqliteBackend {
         for grant in &consent.grants {
             sqlx::query(
                 "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at, \
-                 revoked_at, disclosed_value, disclosed_verified) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 revoked_at, disclosed_value, disclosed_verified, requires_verification) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(grant.id.0)
             .bind(consent.id.0)
@@ -188,6 +189,7 @@ impl SqliteBackend {
             .bind(fmt_dt_opt(grant.revoked_at))
             .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
             .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+            .bind(grant.requires_verification)
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("claim grant", e))?;

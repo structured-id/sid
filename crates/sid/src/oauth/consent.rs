@@ -605,8 +605,10 @@ impl OAuth {
     ) -> Result<sid_core::models::binding_disclosure::BindingDisclosureReplacement, ConsentError>
     {
         let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
-        let approved: Vec<_> = operation.approved_consent(None, choices).grants;
         let absent_names: Vec<String> = absent.iter().map(|r| r.claim_name.clone()).collect();
+        let approved: Vec<_> = operation
+            .approved_consent(None, choices, &absent_names)
+            .grants;
         // The approved claims the site's request asks for with their
         // verification: the owner seals them only over its confirmation of
         // exactly the reviewed value.
@@ -1364,6 +1366,7 @@ fn reviewed_choices(
         choices.push(ClaimChoice {
             name,
             claim_type: request.claim_type,
+            requires_verification: request.requires_verification,
             sharing,
             disclosed: (sharing != ClaimSharing::None)
                 .then(|| value.clone())

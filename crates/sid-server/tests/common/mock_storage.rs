@@ -2064,7 +2064,10 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                 return Ok(DecisionOutcome::Stale);
             }
         }
-        if let AuthorizationDecision::Approve { choices, .. } = decision {
+        if let AuthorizationDecision::Approve {
+            choices, absent, ..
+        } = decision
+        {
             let held_consent = inner
                 .consents
                 .values()
@@ -2079,7 +2082,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
             if !unchanged {
                 return Ok(DecisionOutcome::Stale);
             }
-            let consent = decided.approved_consent(held_consent, choices);
+            let consent = decided.approved_consent(held_consent, choices, absent);
             inner.consents.insert(consent.id.0, consent);
         }
         inner.complete(&ctx)?;

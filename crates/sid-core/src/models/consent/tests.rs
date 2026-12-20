@@ -325,12 +325,61 @@ fn test_a_gained_verification_keeps_a_grant_as_approved() {
         disclosed(&alone),
         "kept as approved, no confirmation added"
     );
-    // Approved verified; the snapshot no longer states the verification.
-    let verified = consent_with(Some(true));
-    assert_eq!(disclosed(&verified.within(&verified_email(false))), None);
+    // The bare value approved while it was verified; the snapshot no longer
+    // states the verification (it lapsed): the address the client was given
+    // stays, stated as not verified now, never with the stale flag. Bug
+    // prevented: a lapsed verification taking an approved, unchanged address
+    // away from UserInfo and refresh.
+    let bare_while_verified = consent_with(Some(true));
+    let expired = {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: Some(address.into()),
+            verification: Some(AdmittedVerification {
+                method: "email_code".into(),
+                assurance_level: "basic".into(),
+                verified_at: now - 7200,
+                valid_until: Some(now - 60),
+            }),
+            evidence: Default::default(),
+        }];
+        claim_values(&reference, None, None, Some(&kept))
+    };
     assert_eq!(
-        disclosed(&verified.within(&verified_email(true))),
-        disclosed(&verified)
+        disclosed(&bare_while_verified.within(&expired)),
+        Some(DisclosedValue {
+            value: address.into(),
+            verified: Some(false),
+        }),
+        "a lapsed verification is stated as not standing"
+    );
+    // The verification gone from the snapshot altogether: the address stays,
+    // with no verification stated, and none is invented.
+    assert_eq!(
+        disclosed(&bare_while_verified.within(&verified_email(false))),
+        Some(DisclosedValue {
+            value: address.into(),
+            verified: None,
+        })
+    );
+    assert_eq!(
+        disclosed(&bare_while_verified.within(&verified_email(true))),
+        disclosed(&bare_while_verified)
+    );
+    // A grant of the verified form loses its value once the verification no
+    // longer stands.
+    let mut verified_form = consent_with(Some(true));
+    verified_form.grants[0].requires_verification = true;
+    assert_eq!(
+        disclosed(&verified_form.within(&verified_email(false))),
+        None
+    );
+    assert_eq!(disclosed(&verified_form.within(&expired)), None);
+    assert_eq!(
+        disclosed(&verified_form.within(&verified_email(true))),
+        disclosed(&verified_form)
     );
 }
 

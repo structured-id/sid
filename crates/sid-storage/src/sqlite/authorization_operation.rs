@@ -198,8 +198,8 @@ async fn store_consent(tx: &mut Tx, consent: &ConsentRecord) -> SidResult<()> {
     for grant in &consent.grants {
         sqlx::query(
             "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at,
-                revoked_at, disclosed_value, disclosed_verified)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                revoked_at, disclosed_value, disclosed_verified, requires_verification)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(grant.id.0)
         .bind(consent.id.0)
@@ -210,6 +210,7 @@ async fn store_consent(tx: &mut Tx, consent: &ConsentRecord) -> SidResult<()> {
         .bind(fmt_dt_opt(grant.revoked_at))
         .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
         .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+        .bind(grant.requires_verification)
         .execute(&mut **tx)
         .await
         .map_err(storage("store a claim grant"))?;
@@ -403,8 +404,11 @@ impl AuthorizationOperationStore for SqliteBackend {
         .await
         .map_err(storage("record an authorization decision"))?;
         // The client is granted its own choices only.
-        if let AuthorizationDecision::Approve { choices, .. } = decision {
-            store_consent(&mut tx, &decided.approved_consent(current, choices)).await?;
+        if let AuthorizationDecision::Approve {
+            choices, absent, ..
+        } = decision
+        {
+            store_consent(&mut tx, &decided.approved_consent(current, choices, absent)).await?;
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;
         Ok(DecisionOutcome::Recorded(decided))

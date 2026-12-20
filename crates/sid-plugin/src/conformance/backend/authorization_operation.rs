@@ -101,12 +101,15 @@ fn approve() -> AuthorizationDecision {
                     value: "alice@sid.example.com".into(),
                     verified: Some(true),
                 }),
+                // The verified form, kept with the grant it leaves.
+                requires_verification: true,
             },
             ClaimChoice {
                 name: "phone".into(),
                 claim_type: ClaimType::Data,
                 sharing: ClaimSharing::None,
                 disclosed: None,
+                requires_verification: false,
             },
         ],
     }
@@ -241,12 +244,17 @@ pub async fn test_approval_commits_its_consent(backend: &dyn StorageBackend) {
             verified: Some(true),
         })
     );
+    // Each grant keeps the form the holder decided: the email as a verified
+    // value, the refused phone as a bare one, so a later request for the
+    // other form is decided again rather than read as refused.
+    assert!(email.requires_verification);
     let phone = consent
         .grants
         .iter()
         .find(|g| g.claim_name == "phone")
         .unwrap();
     assert!(!phone.is_active() && phone.disclosed.is_none());
+    assert!(!phone.requires_verification);
 
     let replay = backend
         .decide_authorization_operation(
@@ -495,12 +503,14 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
                     value: kept.clone(),
                     verified: None,
                 }),
+                requires_verification: false,
             },
             ClaimChoice {
                 name: "phone".into(),
                 claim_type: ClaimType::Data,
                 sharing: ClaimSharing::None,
                 disclosed: None,
+                requires_verification: false,
             },
         ],
     };

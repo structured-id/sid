@@ -373,6 +373,12 @@ pub struct ClaimGrant {
     /// value, which then discloses nothing.
     #[serde(default)]
     pub disclosed: Option<DisclosedValue>,
+
+    /// For a data claim, whether the holder decided the value together with
+    /// its verification: the reviewed form, so a refusal of a bare value is
+    /// not a refusal of the verified one, nor the other way round.
+    #[serde(default)]
+    pub requires_verification: bool,
 }
 
 /// A claim value as disclosed to a recipient.
@@ -665,7 +671,24 @@ impl ClaimGrant {
             granted_at: Timestamp::now(),
             revoked_at: None,
             disclosed: None,
+            requires_verification: false,
         }
+    }
+
+    /// The claim request of the form this grant decided, optional.
+    pub fn decided_request(&self) -> ClaimRequest {
+        let mut request = ClaimRequest::optional(self.claim_name.clone(), self.claim_type);
+        request.requires_verification =
+            self.claim_type == ClaimType::Data && self.requires_verification;
+        request
+    }
+
+    /// Whether this grant decided the form `request` asks: the same claim,
+    /// type and verification requirement.
+    pub fn decides_form_of(&self, request: &ClaimRequest) -> bool {
+        self.claim_name == request.claim_name
+            && self.claim_type == request.claim_type
+            && self.requires_verification == request.requires_verification
     }
 
     pub fn is_active(&self) -> bool {
@@ -844,17 +867,30 @@ impl ConsentRecord {
                 &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
                 current,
             );
-            // The same value still holds, and the verification the grant
-            // states, if any, still stands. A verification the snapshot
-            // gained since is not added to a grant approved without it,
-            // nor does it withdraw the value the grant approved.
-            let holds = supported.as_ref().is_some_and(|now| {
-                now.value == approved.value
-                    && (approved.verified.is_none() || now.verified == approved.verified)
-            });
-            if !holds {
+            // The same value must still hold. A grant of the verified form
+            // also needs its verification to stand; a grant of the bare
+            // value keeps that value when its verification merely lapsed or
+            // was gained since, stating the verification as it stands now,
+            // never a stale one and never one it was approved without.
+            let Some(now) = supported.filter(|now| now.value == approved.value) else {
                 grant.disclosed = None;
+                continue;
+            };
+            if grant.requires_verification {
+                if now.verified != Some(true) {
+                    grant.disclosed = None;
+                }
+                continue;
             }
+            grant.disclosed = Some(DisclosedValue {
+                value: approved.value.clone(),
+                verified: match approved.verified {
+                    // Approved without a verification flag: none is added.
+                    None => None,
+                    // A lapsed verification is stated as not standing.
+                    Some(_) => now.verified.map(|_| now.verified == Some(true)),
+                },
+            });
         }
         held
     }

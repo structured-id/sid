@@ -346,8 +346,11 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     .with("decided_at", opt_time(decided.decided_at)),
             )?;
             // The client is granted its own choices only.
-            if let AuthorizationDecision::Approve { choices, .. } = &decision {
-                store_consent(tx, &decided.approved_consent(current, choices))?;
+            if let AuthorizationDecision::Approve {
+                choices, absent, ..
+            } = &decision
+            {
+                store_consent(tx, &decided.approved_consent(current, choices, absent))?;
             }
             finalize(tx, &chain(id), ctx.clone())?;
             Ok(Decision::Commit(DecisionOutcome::Recorded(decided)))

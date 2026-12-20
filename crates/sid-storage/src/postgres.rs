@@ -2014,13 +2014,14 @@ struct ClaimGrantRow {
     revoked_at: Option<PgTime>,
     disclosed_value: Option<String>,
     disclosed_verified: Option<bool>,
+    requires_verification: bool,
 }
 
 /// The columns [`ClaimGrantRow`] reads, as a literal for `concat!`.
 macro_rules! claim_grant_columns {
     () => {
         "id, consent_id, claim_name, claim_type, mode, granted_at, revoked_at, \
-         disclosed_value, disclosed_verified"
+         disclosed_value, disclosed_verified, requires_verification"
     };
 }
 pub(crate) use claim_grant_columns;
@@ -2041,6 +2042,7 @@ impl ClaimGrantRow {
                     verified: self.disclosed_verified,
                 }
             }),
+            requires_verification: self.requires_verification,
         })
     }
 }
@@ -8525,8 +8527,8 @@ impl StorageBackend for PostgresBackend {
         for grant in &consent.grants {
             sqlx::query(
                 "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at, \
-                 revoked_at, disclosed_value, disclosed_verified) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 revoked_at, disclosed_value, disclosed_verified, requires_verification) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(grant.id.0).bind(consent.id.0)
             .bind(&grant.claim_name)
@@ -8536,6 +8538,7 @@ impl StorageBackend for PostgresBackend {
             .bind(grant.revoked_at.pg())
             .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
             .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+            .bind(grant.requires_verification)
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("claim grant", e))?;

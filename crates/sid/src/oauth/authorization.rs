@@ -430,8 +430,8 @@ impl Admitted {
                     if requests.iter().any(|r| r.claim_name == grant.claim_name) {
                         continue;
                     }
-                    let mut request =
-                        ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type);
+                    // The form the holder decided stays the form reviewed.
+                    let mut request = grant.decided_request();
                     if grant.mode == sid_core::models::ConsentMode::Subscribed {
                         request.subscription = sid_core::models::ClaimSubscription::Preferred;
                     }
@@ -496,8 +496,14 @@ fn standing<'a>(
     if grant.claim_type != request.claim_type {
         return GrantStanding::Undecided;
     }
+    // A refusal stands only for the form it refused: the bare value and the
+    // value with its verification are different requests.
     if !grant.is_active() {
-        return GrantStanding::Refused;
+        return if grant.decides_form_of(request) {
+            GrantStanding::Refused
+        } else {
+            GrantStanding::Undecided
+        };
     }
     // A value approved unverified does not stand for a request that requires
     // its verification: the holder decides again, over a verified value when

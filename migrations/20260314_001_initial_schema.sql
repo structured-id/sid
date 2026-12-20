@@ -1366,6 +1366,8 @@ CREATE TABLE claim_grants (
     revoked_at timestamp with time zone,
     disclosed_value text,
     disclosed_verified boolean,
+    -- The decided form of a data claim: its value with its verification.
+    requires_verification boolean DEFAULT false NOT NULL,
     CONSTRAINT claim_grants_claim_type_check CHECK ((claim_type = ANY (ARRAY['data'::text, 'attestation'::text]))),
     CONSTRAINT claim_grants_mode_check CHECK ((mode = ANY (ARRAY['static'::text, 'subscribed'::text]))),
     CONSTRAINT claim_grants_consent_id_claim_name_key UNIQUE (consent_id, claim_name),

@@ -147,6 +147,7 @@ fn a_retry_matches_only_the_recorded_decision() {
         claim_type: sid_core::models::consent::ClaimType::Data,
         sharing: ClaimSharing::Static,
         disclosed: None,
+        requires_verification: false,
     };
     let (choices, mut absent) = reviewed_choices(
         &requests(),

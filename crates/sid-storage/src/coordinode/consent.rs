@@ -35,7 +35,8 @@ const CONSENT: &str = "c.id AS id, c.profile_id AS profile_id, c.client_id AS cl
 const CLAIM: &str = "g.id AS id, g.consent_id AS consent_id, g.claim_name AS claim_name,
     g.claim_type AS claim_type, g.mode AS mode, g.granted_at AS granted_at,
     g.revoked_at AS revoked_at, g.disclosed_value AS disclosed_value,
-    g.disclosed_verified AS disclosed_verified";
+    g.disclosed_verified AS disclosed_verified,
+    g.requires_verification AS requires_verification";
 
 const SCOPE: &str = "s.resource_id AS resource_id, s.scopes AS scopes, s.granted_at AS granted_at";
 
@@ -98,6 +99,7 @@ fn claim(row: &Row) -> SidResult<ClaimGrant> {
                 })
             })
             .transpose()?,
+        requires_verification: get_bool(row, "requires_verification")?,
     })
 }
 
@@ -161,8 +163,13 @@ fn insert_claim(tx: &Statements<'_>, consent_id: ConsentId, g: &ClaimGrant) -> S
         "CREATE (g:SidClaimGrant {id: $id, pair: $pair, consent_id: $consent_id,
             claim_name: $claim_name, claim_type: $claim_type, mode: $mode,
             granted_at: $granted_at, revoked_at: $revoked_at,
-            disclosed_value: $disclosed_value, disclosed_verified: $disclosed_verified})",
+            disclosed_value: $disclosed_value, disclosed_verified: $disclosed_verified,
+            requires_verification: $requires_verification})",
         Params::default()
+            .with(
+                "requires_verification",
+                Value::Bool(g.requires_verification),
+            )
             .with("id", uuid(&g.id.0))
             .with("pair", claim_pair(consent_id, &g.claim_name)?)
             .with("consent_id", uuid(&consent_id.0))
@@ -555,6 +562,7 @@ impl CoordinodeBackend {
                         // No reviewed value: it discloses nothing until a
                         // consent review records one.
                         disclosed: None,
+                        requires_verification: false,
                     };
                     insert_claim(tx, id, &g)?;
                     true
