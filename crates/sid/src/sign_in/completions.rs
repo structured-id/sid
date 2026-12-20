@@ -87,6 +87,12 @@ impl AdmittedCompletion<'_> {
         if !signed_in.second_factors.is_empty() {
             return Ok(signed_in);
         }
+        // An answer by reference repeats the kept snapshot the session's
+        // commit was fenced on: nothing is kept anew, so nothing is read or
+        // written after the commit, and its repeat delivers the same way.
+        if self.held_from.is_some() {
+            return Ok(signed_in);
+        }
         crate::federated_admission::keep_disclosure(storage, profile, presented)
             .await
             .map_err(|e| SignInError::Unavailable {
