@@ -514,9 +514,10 @@ pub struct Recipient<V = ClassicalVerdict> {
     /// theirs is missing or past its time; none reads nothing, and only what
     /// is held decides.
     publications: Option<Arc<dyn OrganizationPublications>>,
-    /// When reading an organization's publication last failed (seconds
-    /// since the epoch), so a failing one is not asked on every sign-in.
-    publication_failed_at: std::sync::Mutex<std::collections::HashMap<Uuid, i64>>,
+    /// When reading an organization's publication for one issuer (by the
+    /// digest of its certificate) last failed (seconds since the epoch), so
+    /// a failing one is not asked on every sign-in.
+    publication_failed_at: std::sync::Mutex<std::collections::HashMap<(Uuid, [u8; 32]), i64>>,
     /// A field attestation purpose a test assigns, while its allocation
     /// assigns none; never set outside tests.
     isolated_field_purpose: Option<der::asn1::ObjectIdentifier>,
@@ -575,8 +576,12 @@ impl<V: Verdict> Recipient<V> {
         let Ok(now) = seconds(at) else {
             return false;
         };
-        let backoff = |failed_at: &mut std::collections::HashMap<Uuid, i64>| {
-            failed_at.insert(organization, now);
+        // The backoff is the issuer's: a failing generation of the
+        // organization keeps none of its other generations, nor its field
+        // signer's authority, from being read.
+        let source = (organization, issuer_name(issuer));
+        let backoff = |failed_at: &mut std::collections::HashMap<(Uuid, [u8; 32]), i64>| {
+            failed_at.insert(source, now);
         };
         {
             let failed_at = self
@@ -584,7 +589,7 @@ impl<V: Verdict> Recipient<V> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if failed_at
-                .get(&organization)
+                .get(&source)
                 // Both are seconds since the epoch: the sum stays in range.
                 .is_some_and(|failed| now < failed + SOURCE_BACKOFF)
             {

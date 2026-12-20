@@ -426,6 +426,91 @@ impl OrganizationPublications for Published {
     }
 }
 
+/// An organization's publications during a rotation: the source's current
+/// authority is published with its list, any other certificate's
+/// publication fails, counting the reads of each.
+struct Rotating {
+    current: OrganizationPublished,
+    reads: std::sync::Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl OrganizationPublications for Rotating {
+    async fn issuer_status(
+        &self,
+        organization: Uuid,
+        issuer: &[u8],
+    ) -> Result<Option<PublishedIssuer>, String> {
+        assert_eq!(organization, source());
+        let current = issuer == organization_ca();
+        self.reads.lock().unwrap().push(current);
+        if current {
+            Ok(Some(PublishedIssuer {
+                publication: self.current.set.clone(),
+                crl: self.current.crl.clone(),
+            }))
+        } else {
+            Err("the old generation's publication is down".into())
+        }
+    }
+}
+
+// A failing publication of one of an organization's generations keeps its
+// backoff to that generation: the current authority's list is still read
+// at once, while the failing one is not asked again within the backoff and
+// is asked again after it. Bug prevented: an old generation's outage during
+// a rotation leaving the organization's current passports and field signers
+// without status for the whole backoff.
+#[tokio::test]
+async fn a_failing_generation_does_not_hold_back_the_current_one() {
+    let publications = Arc::new(Rotating {
+        current: organization_publication(organization_list(1, &[])),
+        reads: std::sync::Mutex::default(),
+    });
+    let recipient = recipient()
+        .await
+        .with_organization_publications(publications.clone());
+    hold(
+        &recipient,
+        1,
+        PlatformCaState::Active,
+        Some(platform_list(1, &[])),
+    )
+    .await
+    .unwrap();
+    let now = SystemTime::now();
+    let old = vec![0x30, 0x00];
+    let refresh = |issuer: Vec<u8>, at: SystemTime| {
+        let recipient = &recipient;
+        async move {
+            recipient
+                .refresh_issuer_status(ContextAllocation::Development, source(), &issuer, &[], at)
+                .await
+        }
+    };
+    assert!(
+        !refresh(old.clone(), now).await,
+        "the old generation is down"
+    );
+    assert!(
+        refresh(organization_ca(), now).await,
+        "the current one is read at once"
+    );
+    assert!(!refresh(old.clone(), now + Duration::from_secs(1)).await);
+    assert_eq!(
+        *publications.reads.lock().unwrap(),
+        [false, true],
+        "the failing one is not asked again within its backoff"
+    );
+    let later = now + Duration::from_secs(u64::try_from(SOURCE_BACKOFF).unwrap() + 1);
+    assert!(!refresh(old, later).await);
+    assert_eq!(
+        publications.reads.lock().unwrap().len(),
+        3,
+        "asked again after it"
+    );
+}
+
 /// The organization's publication: its authority as generation 1, and
 /// that generation's list `crl` served apart.
 fn organization_publication(crl: Vec<u8>) -> OrganizationPublished {
