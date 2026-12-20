@@ -9,7 +9,15 @@ use sid_core::{Error as SidError, Result as SidResult};
 
 use super::PostgresBackend;
 
-type Row = (i64, bool, Vec<u8>, i16, Vec<u8>);
+type Row = (
+    i64,
+    bool,
+    Vec<u8>,
+    i16,
+    Vec<u8>,
+    Vec<u8>,
+    Option<uuid::Uuid>,
+);
 
 fn corrupt(what: &str) -> SidError {
     SidError::Storage(format!("stored admitted disclosure: {what}"))
@@ -24,24 +32,29 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     let row: Option<Row> = sqlx::query_as(
-        r#"SELECT revision, complete, root, assurance, "values"
+        r#"SELECT revision, complete, root, assurance, "values", decisions, source
            FROM admitted_disclosures WHERE profile_id = $1"#,
     )
     .bind(profile.into_uuid())
     .fetch_optional(executor)
     .await
     .map_err(|e| SidError::Storage(format!("read admitted disclosure: {e}")))?;
-    row.map(|(revision, complete, root, assurance, values)| {
-        Ok(AdmittedDisclosure {
-            local_reference: profile,
-            revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
-            complete,
-            root: root.try_into().map_err(|_| corrupt("root"))?,
-            assurance: u8::try_from(assurance).map_err(|_| corrupt("assurance"))?,
-            values: AdmittedDisclosure::values_from_bytes(&values)
-                .ok_or_else(|| corrupt("values"))?,
-        })
-    })
+    row.map(
+        |(revision, complete, root, assurance, values, decisions, source)| {
+            Ok(AdmittedDisclosure {
+                local_reference: profile,
+                revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
+                complete,
+                root: root.try_into().map_err(|_| corrupt("root"))?,
+                assurance: u8::try_from(assurance).map_err(|_| corrupt("assurance"))?,
+                values: AdmittedDisclosure::values_from_bytes(&values)
+                    .ok_or_else(|| corrupt("values"))?,
+                decisions: AdmittedDisclosure::decisions_from_bytes(&decisions)
+                    .ok_or_else(|| corrupt("decisions"))?,
+                source,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -82,14 +95,17 @@ impl PostgresBackend {
         }
         sqlx::query(
             r#"INSERT INTO admitted_disclosures
-                   (profile_id, revision, complete, root, assurance, "values", updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, NOW())
+                   (profile_id, revision, complete, root, assurance, "values", decisions,
+                    source, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
                ON CONFLICT (profile_id) DO UPDATE SET
                    revision = EXCLUDED.revision,
                    complete = EXCLUDED.complete,
                    root = EXCLUDED.root,
                    assurance = EXCLUDED.assurance,
                    "values" = EXCLUDED."values",
+                   decisions = EXCLUDED.decisions,
+                   source = EXCLUDED.source,
                    updated_at = NOW()"#,
         )
         .bind(disclosure.local_reference.into_uuid())
@@ -98,6 +114,8 @@ impl PostgresBackend {
         .bind(disclosure.root.as_slice())
         .bind(i16::from(disclosure.assurance))
         .bind(disclosure.values_bytes())
+        .bind(disclosure.decisions_bytes())
+        .bind(disclosure.source)
         .execute(&mut *tx)
         .await
         .map_err(storage)?;

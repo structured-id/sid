@@ -133,6 +133,7 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
         not_after: deadline,
         claims: &claims,
+        held_answer: None,
     };
     assert!(!i.site.is_enrolled().await.unwrap());
     assert!(matches!(
@@ -149,7 +150,10 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         .await
         .unwrap();
     assert!(i.site.is_enrolled().await.unwrap());
-    let jws = i.site.sign_disclosure_request(&entry).await.unwrap();
+    let signed = i.site.sign_disclosure_request(&entry).await.unwrap();
+    // No held answer offered, no condition kept with the entry.
+    assert_eq!(signed.condition, None);
+    let jws = signed.statement;
     let context = EntryContext {
         issuer: entry.issuer,
         client_id: entry.client_id,
@@ -249,9 +253,11 @@ async fn a_direct_entry_is_served_only_with_its_sites_signed_request() {
                     code_challenge: request.code_challenge.as_deref().unwrap(),
                     not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
                     claims,
+                    held_answer: None,
                 })
                 .await
-                .unwrap();
+                .unwrap()
+                .statement;
             let statement: serde_json::Value = serde_json::from_slice(&jws).unwrap();
             serde_json::json!({
                 "id_token": {
@@ -789,9 +795,11 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         code_challenge: challenge,
                         not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
                         claims: &claims,
+                        held_answer: None,
                     })
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .statement;
                 let statement: serde_json::Value = serde_json::from_slice(&jws).unwrap();
                 sid_proto::sid::v1::OAuth2AuthorizeRequest {
                     client_id: client.client_id.clone(),

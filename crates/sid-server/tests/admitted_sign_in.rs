@@ -436,9 +436,13 @@ fn presented(
                     name: (*name).into(),
                     value: Some((*value).into()),
                     verification: None,
+                    evidence: Default::default(),
                 },
             )
             .collect(),
+        decision: None,
+        source: None,
+        by_reference: false,
     }
 }
 

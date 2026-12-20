@@ -144,6 +144,8 @@ impl Installed {
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &[],
+                condition: None,
+                use_scope: None,
             },
             SystemTime::now(),
         )
@@ -164,6 +166,8 @@ impl Installed {
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &[],
+                condition: None,
+                use_scope: None,
             },
             SystemTime::now(),
         )
@@ -240,6 +244,7 @@ fn unanswered<'c>(
     let decision = sid_fed::presentation::DisclosureDecision {
         revision: 1,
         complete: true,
+        reuse: None,
     };
     match sid_fed::presentation::answers_request(claims, (disclosed, &[]), Some(&decision), &[]) {
         Err(sid_fed::presentation::PresentationError::RequiredNotDisclosed(name)) => claims
@@ -324,6 +329,7 @@ fn a_presentation_answers_only_what_the_entry_asked() {
     let whole = DisclosureDecision {
         revision: 3,
         complete: true,
+        reuse: None,
     };
     assert!(answers_request(&[], &[], None, &[]));
     assert!(!answers_request(&[], &[], Some(&whole), &[]));
@@ -360,6 +366,7 @@ fn a_presentation_declines_only_claims_the_entry_left_to_the_holder() {
     let whole = DisclosureDecision {
         revision: 2,
         complete: true,
+        reuse: None,
     };
     let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     // Kept in another order than the signed one, which is by name.
@@ -461,6 +468,8 @@ impl Installed {
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &claims,
+                condition: None,
+                use_scope: None,
             },
             SystemTime::now(),
         )
@@ -525,6 +534,8 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
                     challenge: CHALLENGE,
                     verifier_context: &i.connection.callback,
                     claims: &claims,
+                    condition: None,
+                    use_scope: None,
                 },
                 SystemTime::now(),
             )
@@ -1005,6 +1016,7 @@ fn returned(i: &Installed, subject: &str, presentation: Option<Vec<u8>>) -> Retu
         presentation,
         challenge: CHALLENGE.into(),
         verifier_context: i.connection.callback.clone(),
+        condition: None,
     }
 }
 
@@ -1077,6 +1089,7 @@ async fn resolved(
         &i.issuer,
         connection,
         &returned(i, subject, None),
+        None,
         SystemTime::now(),
     )
     .await

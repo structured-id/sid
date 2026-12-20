@@ -23,7 +23,8 @@ use std::time::SystemTime;
 
 use sid_authn::federated_entry::Returned;
 use sid_core::models::admitted_disclosure::{
-    AdmittedDisclosure, AdmittedValue, AdmittedVerification, MergeError, Merged, Presented,
+    AdmittedDisclosure, AdmittedValue, AdmittedVerification, FieldEvidence, KeptClaim, MergeError,
+    Merged, Presented, PresentedUse,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
@@ -130,6 +131,12 @@ pub struct Pending<'a> {
     pub verifier_context: &'a str,
     /// The claims the entry asked the issuer for.
     pub claims: &'a [ClaimRequest],
+    /// The signed request of the entry as it offered a held answer (its
+    /// payload); none when it offered none.
+    pub condition: Option<&'a [u8]>,
+    /// The use this installation's entry continued (a digest of its local
+    /// client and resource); none when the entry continued no application.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -139,8 +146,82 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             challenge: &returned.challenge,
             verifier_context: &returned.verifier_context,
             claims: &returned.requested.claims,
+            condition: returned.condition.as_deref(),
+            use_scope: None,
         }
     }
+}
+
+/// The use scope of an entry continuing the authorization of the local
+/// client `client_id` for the resource `resource`: a digest kept only at
+/// this installation, never sent.
+pub fn use_scope(client_id: &str, resource: Option<&str>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"sid-recipient-use/v1");
+    digest.update((client_id.len() as u64).to_be_bytes());
+    digest.update(client_id.as_bytes());
+    match resource {
+        Some(resource) => {
+            digest.update([1]);
+            digest.update((resource.len() as u64).to_be_bytes());
+            digest.update(resource.as_bytes());
+        }
+        None => digest.update([0]),
+    }
+    digest.finalize().into()
+}
+
+/// The answer `kept` holds for the Binding `binding` as the use `scope`
+/// received it, rebuilt from its exact evidence: the decision and refusals
+/// of that use alone, whole only for the request it was last delivered
+/// whole for. None when that use holds no decision of this revision.
+pub fn held_answer(
+    kept: &AdmittedDisclosure,
+    binding: Uuid,
+    scope: [u8; 32],
+) -> Option<sid_fed::held_disclosure::HeldAnswer> {
+    use sid_fed::held_disclosure::{ClaimTerms, HeldAnswer};
+    let decision = kept.decisions.iter().find(|d| d.scope == scope)?;
+    let terms = |claims: &[sid_core::models::admitted_disclosure::KeptClaim]| {
+        claims
+            .iter()
+            .map(|c| ClaimTerms {
+                name: c.name.clone(),
+                attestation: c.attestation,
+                requires_verification: c.requires_verification,
+            })
+            .collect::<Vec<_>>()
+    };
+    let entry = |bytes: &Option<Vec<u8>>| {
+        bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+    };
+    let mut held = HeldAnswer {
+        source: kept.source,
+        binding,
+        revision: kept.revision,
+        complete: kept.complete && decision.whole_for.is_some(),
+        root: kept.root,
+        answered: decision.whole_for.as_deref().map(terms).unwrap_or_default(),
+        declined: terms(&decision.declined),
+        disclosed_fields: serde_json::Map::new(),
+        attestations: serde_json::Map::new(),
+        confirmations: serde_json::Map::new(),
+    };
+    for field in &kept.values {
+        if let Some(opening) = entry(&field.evidence.disclosed) {
+            held.disclosed_fields.insert(field.name.clone(), opening);
+        }
+        if let Some(verification) = entry(&field.evidence.attested) {
+            held.attestations.insert(field.name.clone(), verification);
+        }
+        if let Some(confirmation) = entry(&field.evidence.confirmed) {
+            held.confirmations.insert(field.name.clone(), confirmation);
+        }
+    }
+    Some(held)
 }
 
 /// Who a returned entry signs in and what its session commits under.
@@ -183,6 +264,7 @@ pub async fn resolve(
     issuer: &OidcIssuer,
     connection: &EntryConnection,
     returned: &Returned,
+    use_scope: Option<[u8; 32]>,
     at: SystemTime,
 ) -> Result<Resolved, Refused> {
     // The subject is the recipient Binding the issuer signs the holder in
@@ -222,7 +304,10 @@ pub async fn resolve(
         issuer.recipient_org,
         connection,
         subject,
-        returned.into(),
+        Pending {
+            use_scope,
+            ..returned.into()
+        },
         at,
     )
     .await?;
@@ -262,6 +347,17 @@ pub struct Admitted {
     pub root: [u8; 32],
     /// The assurance level the accepted passport states.
     pub assurance: AssuranceLevel,
+    /// The organization the accepted passport names as its source; none
+    /// for a Personal Binding.
+    pub source: Option<Uuid>,
+    /// The exact evidence the presentation carried inline, kept with the
+    /// snapshot once the session commits; none for a reference or identity
+    /// alone.
+    pub held: Option<sid_fed::held_disclosure::HeldAnswer>,
+    /// The claims the entry asked, with their terms.
+    pub asked: Vec<ClaimRequest>,
+    /// The use the entry continued; none when it continued no application.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 impl Admitted {
@@ -277,6 +373,22 @@ impl Admitted {
             verified_at: a.verified_at,
             valid_until: a.valid_until,
         };
+        // Each field's exact evidence, in the slot of its form, as the
+        // presentation carried it inline.
+        let evidence = |name: &str| {
+            let bytes = |map: &serde_json::Map<String, serde_json::Value>| {
+                map.get(name)
+                    .and_then(|entry| serde_json::to_vec(entry).ok())
+            };
+            self.held
+                .as_ref()
+                .map(|held| FieldEvidence {
+                    disclosed: bytes(&held.disclosed_fields),
+                    attested: bytes(&held.attestations),
+                    confirmed: bytes(&held.confirmations),
+                })
+                .unwrap_or_default()
+        };
         let mut values: Vec<AdmittedValue> = self
             .disclosed
             .iter()
@@ -289,6 +401,7 @@ impl Admitted {
                     .iter()
                     .find(|a| !a.alone && a.name == field.name)
                     .map(verification),
+                evidence: evidence(&field.name),
             })
             .chain(
                 self.attested
@@ -299,16 +412,35 @@ impl Admitted {
                         name: a.name.clone(),
                         value: None,
                         verification: Some(verification(a)),
+                        evidence: evidence(&a.name),
                     }),
             )
             .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
+        let kept_claim = |claim: &ClaimRequest| KeptClaim {
+            name: claim.claim_name.clone(),
+            attestation: claim.claim_type == sid_core::models::consent::ClaimType::Attestation,
+            requires_verification: claim.requires_verification,
+        };
+        let decided = self.use_scope.map(|scope| PresentedUse {
+            scope,
+            asked: self.asked.iter().map(kept_claim).collect(),
+            declined: self
+                .declined
+                .iter()
+                .filter_map(|name| self.asked.iter().find(|c| c.claim_name == *name))
+                .map(kept_claim)
+                .collect(),
+        });
         Some(Presented {
             revision: decision.revision,
             complete: decision.complete,
             root: self.root,
             assurance: self.assurance as u8,
             values,
+            decision: decided,
+            source: self.source,
+            by_reference: decision.reuse.is_some(),
         })
     }
 }
@@ -401,6 +533,15 @@ pub async fn admit(
         return Err(Refused::NotAdmitted);
     }
     let presentation = returned.presentation.ok_or(Refused::NoPresentation)?;
+    // The held answer the entry offered, read again now from this identity's
+    // kept snapshot for the use it continued: a copy lost or replaced since
+    // the offer names no answer, and a reference to it cannot complete.
+    let condition = match (returned.condition, returned.use_scope) {
+        (Some(offered), Some(scope)) => {
+            held_condition(storage, &connection.issuer, subject, offered, scope).await?
+        }
+        _ => None,
+    };
     let expected = Expected {
         recipient: organization.into(),
         challenge: returned.challenge,
@@ -409,6 +550,7 @@ pub async fn admit(
         // required value or anything beyond the request is refused there,
         // before any record exists.
         claims: returned.claims,
+        condition: condition.as_ref(),
     };
     // Verified under the platform intermediates this installation holds:
     // admitting an outside identity needs no organization authority of its
@@ -421,6 +563,8 @@ pub async fn admit(
         attested,
         disclosure,
         declined,
+        held,
+        signers,
     } = identities
         .accept_presentation(presentation, &expected, &settings.status_policy, at)
         .await
@@ -466,6 +610,16 @@ pub async fn admit(
             "status_policy": settings.status_policy,
             "issuer_status": accepted.issuer,
             "authorities_status": accepted.authorities,
+            // Each field signer's status as it was known, under the same
+            // policy: an offline allowance for a field is recorded too.
+            "field_signers": signers
+                .iter()
+                .map(|(name, standing)| serde_json::json!({
+                    "field": name,
+                    "issuer_status": standing.issuer,
+                    "authorities_status": standing.authorities,
+                }))
+                .collect::<Vec<_>>(),
         }))
         .into();
     let record = record_of(storage, &connection.issuer, subject, ctx)
@@ -484,6 +638,10 @@ pub async fn admit(
         declined,
         root: accepted.passport.merkle_root,
         assurance: accepted.passport.assurance_level,
+        source: accepted.passport.source_org,
+        held,
+        asked: returned.claims.to_vec(),
+        use_scope: returned.use_scope,
     };
     // A presentation contradicting what this identity's earlier entries
     // proved for the same revision signs nothing in; one that only repeats
@@ -497,6 +655,43 @@ pub async fn admit(
             .map_err(Refused::Disclosure)?;
     }
     Ok(admitted)
+}
+
+/// The condition the entry offered in `offered` (its signed request's
+/// payload), with the answer the identity `issuer` signs in as `subject`
+/// holds now for the use `scope`; none when the request cannot be read or
+/// nothing is held for that use, so a reference finds no answer.
+async fn held_condition(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    subject: Uuid,
+    offered: &[u8],
+    scope: [u8; 32],
+) -> Result<Option<sid_fed::held_disclosure::Condition>, Refused> {
+    let Ok(request) = sid_fed::disclosure_request::DisclosureRequest::read(offered) else {
+        return Ok(None);
+    };
+    let Some(reference) = storage
+        .get_principal_by_value(
+            PrincipalType::FederatedSubject,
+            &federated_subject_value(issuer, &subject.to_string()),
+        )
+        .await
+        .map_err(unavailable)?
+        .as_ref()
+        .and_then(PrincipalAssignmentFence::of)
+    else {
+        return Ok(None);
+    };
+    let Some(kept) = storage
+        .admitted_disclosure(reference.profile)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    Ok(held_answer(&kept, subject, scope)
+        .map(|held| sid_fed::held_disclosure::Condition { request, held }))
 }
 
 #[cfg(test)]

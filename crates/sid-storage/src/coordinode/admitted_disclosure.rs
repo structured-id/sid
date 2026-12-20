@@ -16,7 +16,8 @@ fn corrupt(what: &str) -> SidError {
 }
 
 const FIELDS: &str = "d.revision AS revision, d.complete AS complete, d.root AS root,
-     d.assurance AS assurance, d.values AS values";
+     d.assurance AS assurance, d.values AS values, d.decisions AS decisions,
+     d.source AS source";
 
 /// The kept disclosure of `profile` in `row`.
 fn kept(row: &super::Row, profile: ProfileId) -> SidResult<AdmittedDisclosure> {
@@ -30,6 +31,13 @@ fn kept(row: &super::Row, profile: ProfileId) -> SidResult<AdmittedDisclosure> {
         assurance: u8::try_from(get_int(row, "assurance")?).map_err(|_| corrupt("assurance"))?,
         values: AdmittedDisclosure::values_from_bytes(&get_bytes(row, "values")?)
             .ok_or_else(|| corrupt("values"))?,
+        decisions: AdmittedDisclosure::decisions_from_bytes(&get_bytes(row, "decisions")?)
+            .ok_or_else(|| corrupt("decisions"))?,
+        // An empty value stands for a Personal Binding, which has no source.
+        source: match get_bytes(row, "source")? {
+            bytes if bytes.is_empty() => None,
+            bytes => Some(uuid::Uuid::from_slice(&bytes).map_err(|_| corrupt("source"))?),
+        },
     })
 }
 
@@ -45,6 +53,16 @@ fn values(disclosure: &AdmittedDisclosure) -> SidResult<Params> {
         .with("root", Value::Binary(disclosure.root.to_vec()))
         .with("assurance", Value::Int(i64::from(disclosure.assurance)))
         .with("values", Value::Binary(disclosure.values_bytes()))
+        .with("decisions", Value::Binary(disclosure.decisions_bytes()))
+        .with(
+            "source",
+            Value::Binary(
+                disclosure
+                    .source
+                    .map(|source| source.as_bytes().to_vec())
+                    .unwrap_or_default(),
+            ),
+        )
         .with("now", super::time(jiff::Timestamp::now())))
 }
 
@@ -109,7 +127,8 @@ impl CoordinodeBackend {
             let updated = tx.run(
                 "MATCH (d:SidAdmittedDisclosure) WHERE d.profile_id = $id
                  SET d.revision = $revision, d.complete = $complete, d.root = $root,
-                     d.assurance = $assurance, d.values = $values, d.updated_at = $now
+                     d.assurance = $assurance, d.values = $values, d.decisions = $decisions,
+                     d.source = $source, d.updated_at = $now
                  RETURN d.profile_id AS id",
                 values(&disclosure)?,
             )?;
@@ -120,7 +139,8 @@ impl CoordinodeBackend {
                 tx.create_absent(
                     "CREATE (d:SidAdmittedDisclosure {profile_id: $id, revision: $revision,
                          complete: $complete, root: $root, assurance: $assurance,
-                         values: $values, updated_at: $now})",
+                         values: $values, decisions: $decisions, source: $source,
+                         updated_at: $now})",
                     values(&disclosure)?,
                 )?;
             }

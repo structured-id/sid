@@ -1175,6 +1175,8 @@ CREATE TABLE admitted_disclosures (
     root bytea NOT NULL,
     assurance smallint NOT NULL,
     "values" bytea NOT NULL,
+    decisions bytea NOT NULL,
+    source uuid,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT admitted_disclosures_revision_check CHECK ((revision > 0)),
     CONSTRAINT admitted_disclosures_root_check CHECK ((octet_length(root) = 32)),

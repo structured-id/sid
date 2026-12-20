@@ -2168,6 +2168,8 @@ CREATE TABLE IF NOT EXISTS admitted_disclosures (
     root        BLOB NOT NULL CHECK (length(root) = 32),
     assurance   INTEGER NOT NULL CHECK (assurance BETWEEN 0 AND 255),
     "values"    BLOB NOT NULL,
+    decisions   BLOB NOT NULL,
+    source      BLOB CHECK (source IS NULL OR length(source) = 16),
     updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 

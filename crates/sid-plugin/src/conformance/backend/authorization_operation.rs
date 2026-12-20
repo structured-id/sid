@@ -446,6 +446,8 @@ async fn federated_reference(
             verification: None,
             evidence: Default::default(),
         }],
+        decisions: Vec::new(),
+        source: None,
     };
     assert!(
         backend

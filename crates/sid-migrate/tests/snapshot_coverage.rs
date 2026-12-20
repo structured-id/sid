@@ -1346,7 +1346,20 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                                 valid_until: None,
                             },
                         ),
+                        // Its exact evidence and the use's decision travel
+                        // with it too.
+                        evidence: sid_core::models::admitted_disclosure::FieldEvidence {
+                            disclosed: Some(b"{\"opening\":\"given_name\"}".to_vec()),
+                            attested: Some(b"{\"statement\":\"verified\"}".to_vec()),
+                            confirmed: None,
+                        },
                     }],
+                    decisions: vec![sid_core::models::admitted_disclosure::UseDecision {
+                        scope: [0x5e; 32],
+                        whole_for: None,
+                        declined: Vec::new(),
+                    }],
+                    source: Some(uuid::Uuid::from_u128(0x0a0a)),
                 },
                 None,
                 ctx(),
