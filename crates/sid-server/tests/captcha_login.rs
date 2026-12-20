@@ -402,6 +402,7 @@ fn completion(operation: &str) -> sid_server::grpc::auth_service::AdmittedComple
         continuation: "https://sid.example.com/oauth2/authorize?client_id=ops-bff&request_uri=r",
         own_profile: true,
         disclosure: None,
+        repeat_only: false,
     }
 }
 

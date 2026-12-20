@@ -1423,6 +1423,7 @@ async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
                 continuation: "https://sid.example.com/oauth2/authorize?request=1",
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
             }),
         )
         .await

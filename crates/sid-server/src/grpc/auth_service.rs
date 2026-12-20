@@ -1551,6 +1551,15 @@ impl AuthServiceImpl {
     /// `admission` holds the session to the login settings an outside
     /// identity was admitted under (see `SignIn::admitted_sign_in`).
     #[allow(clippy::too_many_arguments)]
+    /// Whether the admitted sign-in of the keyed `operation` already
+    /// committed its session.
+    pub async fn admitted_committed(&self, operation: &str) -> Result<bool, Status> {
+        self.sign_ins
+            .admitted_committed(operation)
+            .await
+            .map_err(sign_in_security::sign_in_refusal)
+    }
+
     pub async fn complete_admitted_sign_in<T>(
         &self,
         request: &Request<T>,

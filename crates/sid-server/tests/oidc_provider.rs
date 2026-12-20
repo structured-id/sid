@@ -5153,6 +5153,7 @@ async fn own_return(
                 continuation: &rd,
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
             }),
         )
         .await
@@ -5405,6 +5406,7 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
                 continuation: &rd,
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
             }),
         )
         .await;

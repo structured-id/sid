@@ -113,6 +113,20 @@ pub async fn record_of(
 }
 
 /// The record `value` is assigned to, if the assignment exists.
+/// The existing record of the identity `issuer` signs in as `subject`,
+/// never created: none when it has none yet.
+pub async fn existing_record(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    subject: Uuid,
+) -> Result<Option<Record>, RecordError> {
+    existing(
+        storage,
+        &federated_subject_value(issuer, &subject.to_string()),
+    )
+    .await
+}
+
 async fn existing(
     storage: &dyn StorageBackend,
     value: &str,

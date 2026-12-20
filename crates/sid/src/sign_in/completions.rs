@@ -51,6 +51,12 @@ pub struct AdmittedCompletion<'a> {
     /// response lost after the commit still keeps it. None for identity
     /// alone and for the organization's own Profile.
     pub disclosure: Option<&'a sid_core::models::admitted_disclosure::Presented>,
+    /// The return proved the identity but not the fields of the held answer
+    /// its entry offered, which this installation no longer holds as
+    /// offered: only a repeat of the operation already committed is
+    /// delivered (its session, under the admission in force now); nothing
+    /// new commits, the host starts a fresh entry instead.
+    pub repeat_only: bool,
 }
 
 impl AdmittedCompletion<'_> {
@@ -315,6 +321,11 @@ impl SignIn {
             return completion
                 .keep_disclosure(self.storage.as_ref(), profile.id, signed_in)
                 .await;
+        }
+        // A return whose held answer was lost commits no new session: a
+        // reference alone proves no fields.
+        if completion.as_ref().is_some_and(|c| c.repeat_only) {
+            return Err(SignInError::AuthenticationFailed);
         }
         let proved_by = Some(SignInProof::Assignment(assignment));
         // The rules for this verified sign-in, recorded once admitted as
@@ -705,6 +716,20 @@ impl SignIn {
     /// lives and its Profile can sign in. `None` when the operation has not
     /// committed; a refusal when it has but under another assignment, or may
     /// not be delivered again.
+    /// Whether the admitted sign-in of the host's keyed `operation` already
+    /// committed its session, which a repeat delivers again. Read before a
+    /// return whose held answer was lost is answered: a committed operation
+    /// is repeated, any other starts a fresh entry.
+    pub async fn admitted_committed(&self, operation: &str) -> Result<bool, SignInError> {
+        let key = OperationKey::parse(operation)
+            .map_err(|e| internal("the admitted sign-in's operation reference", e))?;
+        Ok(self
+            .storage
+            .get_operation_result(ADMITTED_NAMESPACE, &key)
+            .await?
+            .is_some())
+    }
+
     async fn admitted_session(
         &self,
         completion: &AdmittedCompletion<'_>,

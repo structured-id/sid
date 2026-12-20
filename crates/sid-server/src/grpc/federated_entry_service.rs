@@ -327,7 +327,7 @@ impl FederatedEntryServiceImpl {
             // The decision a presentation states belongs to the use the
             // entry was started for (the continued client and its target),
             // kept with the entry; a page of the host continues none.
-            let resolved = match resolve(
+            let resolution = match resolve(
                 self.storage.as_ref(),
                 self.identities.as_ref(),
                 &step.issuer,
@@ -338,21 +338,49 @@ impl FederatedEntryServiceImpl {
             )
             .await
             {
-                // The answer the entry referred to was lost or replaced
-                // here since it was offered: nothing was decided against the
-                // holder. One further entry asks for the same requirements
-                // with a fresh challenge and no held answer, so the issuer
-                // delivers the ordinary answer; no session exists yet.
-                Err(refused) if refused.held_answer_lost() => {
-                    warn!(error = %refused, "held answer lost before admission");
-                    return self
-                        .begin(step, continuation.url(), &returned.requested)
-                        .await
-                        .ok_or_else(Refusal::retry);
+                // The holder's answer referred to the held answer this entry
+                // offered, lost or replaced here since: no field is proven.
+                // An operation that already committed for the existing
+                // account (its response lost, the copy replaced meanwhile)
+                // is repeated under the admission in force now; otherwise
+                // nothing commits and one further entry asks for the same
+                // requirements with a fresh challenge and no held answer.
+                Err(sid::federated_admission::Refused::HeldAnswerLost(lost)) => {
+                    let committed = match lost {
+                        Some(_) => self
+                            .auth
+                            .admitted_committed(&returned.operation)
+                            .await
+                            .map_err(|e| {
+                                warn!(error = %e, "admitted operation not read");
+                                Refusal::retry()
+                            })?,
+                        None => false,
+                    };
+                    match lost {
+                        Some(lost) if committed => Ok((
+                            sid::federated_admission::Resolved {
+                                profile: lost.record.profile,
+                                assignment: lost.record.assignment,
+                                admission: lost.fence,
+                                own_profile: false,
+                                disclosure: None,
+                                declined: Vec::new(),
+                            },
+                            true,
+                        )),
+                        _ => {
+                            warn!("held answer lost before the sign-in committed");
+                            return self
+                                .begin(step, continuation.url(), &returned.requested)
+                                .await
+                                .ok_or_else(Refusal::retry);
+                        }
+                    }
                 }
-                other => other,
-            }
-            .map_err(|refused| {
+                other => other.map(|resolved| (resolved, false)),
+            };
+            let (resolved, repeat_only) = resolution.map_err(|refused| {
                 if refused.retryable() {
                     warn!(error = %refused, "returned identity not decided");
                     Refusal::retry()
@@ -377,6 +405,7 @@ impl FederatedEntryServiceImpl {
                 // Kept with the session's commit and on every repeat of
                 // this return, never on a refusal.
                 disclosure: resolved.disclosure.as_ref(),
+                repeat_only,
             };
             let status = match self
                 .auth

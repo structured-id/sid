@@ -344,6 +344,7 @@ fn completion(
         continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
         own_profile: true,
         disclosure: None,
+        repeat_only: false,
     }
 }
 

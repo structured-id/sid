@@ -244,6 +244,14 @@ pub enum RecipientError {
     /// request: its envelope, the holder's proof or what it states.
     #[error(transparent)]
     Presentation(PresentationError),
+    /// The holder's own answer to this entry referred to the held answer
+    /// the entry offered, which this recipient no longer holds as offered
+    /// ([`PresentationError::HeldAnswerChanged`]): no field is accepted. The
+    /// passport accepted for it names the identity, for the caller to find
+    /// an existing account and repeat what already committed, never to
+    /// admit anew.
+    #[error("the held answer the entry offered is no longer held")]
+    HeldAnswerLost(Box<Accepted>),
     /// A site's statement of whom it admits is not that site's own: its
     /// envelope, the site's signature, its scope or its time.
     #[error(transparent)]
@@ -1217,10 +1225,19 @@ impl<V: Verdict> Recipient<V> {
         presented
             .holder_answers(&self.verdict, &accepted.passport, expected)
             .map_err(RecipientError::Presentation)?;
-        let effective = presented
+        let effective = match presented
             .statement
             .effective(expected, accepted.passport.source_org)
-            .map_err(RecipientError::Presentation)?;
+        {
+            Ok(effective) => effective,
+            // The holder's own answer to this entry, by reference to a held
+            // answer no longer held as offered: refused, with the identity
+            // it proved. A reference alone never stands for the fields.
+            Err(PresentationError::HeldAnswerChanged) => {
+                return Err(RecipientError::HeldAnswerLost(Box::new(accepted)));
+            }
+            Err(e) => return Err(RecipientError::Presentation(e)),
+        };
         let mut signers = Vec::with_capacity(effective.attestations.len());
         for attestation in &effective.attestations {
             let standing = self

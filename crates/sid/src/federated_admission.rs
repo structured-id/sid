@@ -37,7 +37,7 @@ use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
-use crate::federated_record::{Record, RecordError, record_of};
+use crate::federated_record::{Record, RecordError, existing_record, record_of};
 
 /// The origin of the accepted `passport` at the recipient `organization`,
 /// decided by the organization the passport names as its source; `Ok(None)`
@@ -107,28 +107,28 @@ pub enum Refused {
     /// A dependency could not answer; the same return may be retried.
     #[error("not decided now: {0}")]
     Unavailable(String),
-    /// The entry offered a held answer and the presentation referred to it,
-    /// but this installation no longer holds that answer as offered: a
-    /// fresh entry receives the ordinary delivery.
+    /// The holder's own answer referred to the held answer the entry
+    /// offered, lost or replaced here since: no field is proven and nothing
+    /// is admitted anew. The identity's existing record, still admitted by
+    /// the settings in force, lets the host repeat an operation that already
+    /// committed; otherwise the host starts a fresh entry.
     #[error("the held answer the entry offered is no longer held")]
-    HeldAnswerLost,
+    HeldAnswerLost(Option<Box<LostAnswer>>),
+}
+
+/// The existing account a return whose held answer was lost names, under
+/// the settings in force: only a committed operation is repeated for it.
+#[derive(Debug)]
+pub struct LostAnswer {
+    pub record: Record,
+    /// The login-policy epoch the admission was decided under.
+    pub fence: Option<ActorFence>,
 }
 
 impl Refused {
     /// Whether the same return may be retried: nothing was refused.
     pub const fn retryable(&self) -> bool {
         matches!(self, Self::Unavailable(_))
-    }
-
-    /// Whether the return answered by reference to a held answer this
-    /// installation no longer holds as offered (lost or replaced since):
-    /// nothing was refused to the holder, and a fresh entry receives the
-    /// ordinary delivery. A reference that is otherwise wrong is a refusal.
-    pub fn held_answer_lost(&self) -> bool {
-        matches!(
-            self,
-            Self::HeldAnswerLost | Self::Disclosure(MergeError::ReferenceLost)
-        )
     }
 }
 
@@ -576,6 +576,28 @@ pub async fn admit(
     // own. What must be known of withdrawals is the installation's stored
     // policy, read with the settings for this completion: an issuer that
     // cannot be reached never makes it more permissive.
+    let accepted_presentation = match identities
+        .accept_presentation(presentation, &expected, &settings.status_policy, at)
+        .await
+    {
+        // The held answer the entry offered is lost: the identity stands
+        // only where it is already recorded and still admitted, for the
+        // host to repeat what committed. No record is created here.
+        Err(sid_fed::recipient::RecipientError::HeldAnswerLost(accepted)) => {
+            admitted_origin(&accepted.passport, organization, connection, &settings)?;
+            let existing = existing_record(storage, &connection.issuer, subject)
+                .await
+                .map_err(|e| match e {
+                    RecordError::OwnProfile => Refused::Own,
+                    RecordError::SubjectHeld => Refused::SubjectHeld,
+                    RecordError::Released | RecordError::Storage(_) => unavailable(e),
+                })?;
+            return Err(Refused::HeldAnswerLost(
+                existing.map(|record| Box::new(LostAnswer { record, fence })),
+            ));
+        }
+        other => other,
+    };
     let sid_fed::recipient::AcceptedPresentation {
         accepted,
         disclosed,
@@ -584,47 +606,25 @@ pub async fn admit(
         declined,
         held,
         signers,
-    } = identities
-        .accept_presentation(presentation, &expected, &settings.status_policy, at)
-        .await
-        .map_err(|e| {
-            use sid_fed::presentation::PresentationError;
-            use sid_fed::recipient::RecipientError;
-            match e {
-                // The evidence to decide on is missing now, not refused.
-                e if e.undecided() => unavailable(e),
-                // A reference this entry invited, to an answer no longer
-                // held as offered: recovered by a fresh entry, not refused.
-                RecipientError::Presentation(PresentationError::HeldAnswerChanged) => {
-                    Refused::HeldAnswerLost
-                }
-                RecipientError::Presentation(PresentationError::AnotherIdentity) => {
-                    Refused::AnotherIdentity
-                }
-                RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
-                    Refused::RequiredNotDisclosed(claim)
-                }
-                RecipientError::Presentation(PresentationError::BeyondRequest) => {
-                    Refused::BeyondRequest
-                }
-                e => Refused::Presentation(e),
+    } = accepted_presentation.map_err(|e| {
+        use sid_fed::presentation::PresentationError;
+        use sid_fed::recipient::RecipientError;
+        match e {
+            // The evidence to decide on is missing now, not refused.
+            e if e.undecided() => unavailable(e),
+            RecipientError::Presentation(PresentationError::AnotherIdentity) => {
+                Refused::AnotherIdentity
             }
-        })?;
-    let passport = &accepted.passport;
-    // Decided on the settings read for this completion, by the organization
-    // the accepted passport names: a Corporate Profile is admitted only from
-    // a source the recipient named, whatever the Personal switch says.
-    let origin = origin(passport, organization)?.ok_or(Refused::Own)?;
-    // A connection registered for one organization brings in no other
-    // organization's Corporate Profile, though the settings name that one.
-    if let (Some(registered), Origin::Corporate(source)) = (connection.source, origin)
-        && registered != source
-    {
-        return Err(Refused::AnotherSource);
-    }
-    if !settings.admits(origin) {
-        return Err(Refused::NotAdmitted);
-    }
+            RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
+                Refused::RequiredNotDisclosed(claim)
+            }
+            RecipientError::Presentation(PresentationError::BeyondRequest) => {
+                Refused::BeyondRequest
+            }
+            e => Refused::Presentation(e),
+        }
+    })?;
+    admitted_origin(&accepted.passport, organization, connection, &settings)?;
     // The record of the admission says what was known of withdrawals and
     // under which policy: stale or unknown status the policy admitted is
     // never recorded as shown good.
@@ -674,10 +674,43 @@ pub async fn admit(
             .admitted_disclosure(admitted.record.profile.id)
             .await
             .map_err(unavailable)?;
-        AdmittedDisclosure::merge(admitted.record.profile.id, kept.as_ref(), presented)
-            .map_err(Refused::Disclosure)?;
+        match AdmittedDisclosure::merge(admitted.record.profile.id, kept.as_ref(), presented) {
+            Ok(_) => {}
+            // A reference to a form the kept revision lost since the offer:
+            // the identity stands for its existing record, the fields do not.
+            Err(MergeError::ReferenceLost) => {
+                return Err(Refused::HeldAnswerLost(Some(Box::new(LostAnswer {
+                    record: admitted.record,
+                    fence: admitted.fence,
+                }))));
+            }
+            Err(e) => return Err(Refused::Disclosure(e)),
+        }
     }
     Ok(admitted)
+}
+
+/// The admission rules the settings in force apply to the accepted
+/// `passport`, by the organization it names: a Corporate Profile is admitted
+/// only from a source the recipient named, whatever the Personal switch
+/// says, and a connection registered for one organization brings in no
+/// other organization's Corporate Profile, though the settings name it.
+fn admitted_origin(
+    passport: &Passport,
+    organization: OrgId,
+    connection: &EntryConnection,
+    settings: &sid_core::models::LoginSettings,
+) -> Result<Origin, Refused> {
+    let origin = origin(passport, organization)?.ok_or(Refused::Own)?;
+    if let (Some(registered), Origin::Corporate(source)) = (connection.source, origin)
+        && registered != source
+    {
+        return Err(Refused::AnotherSource);
+    }
+    if !settings.admits(origin) {
+        return Err(Refused::NotAdmitted);
+    }
+    Ok(origin)
 }
 
 /// The condition the entry offered in `offered` (its signed request's

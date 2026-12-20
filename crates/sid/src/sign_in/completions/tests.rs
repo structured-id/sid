@@ -367,6 +367,7 @@ fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
         continuation: CONTINUATION,
         own_profile: true,
         disclosure: None,
+        repeat_only: false,
     }
 }
 
@@ -573,6 +574,75 @@ async fn an_outside_identity_is_not_kept_pending() {
         refused.err()
     );
     assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+}
+
+// A return whose held answer was lost commits no new session: on an
+// operation that never committed it is refused with nothing stored; on one
+// that committed (its response lost, the copy replaced since) it delivers
+// the same session again. Bug prevented: a reference alone starting a
+// second session, or a lost response leaving the holder without the one
+// already committed.
+#[tokio::test]
+async fn a_lost_held_answer_only_repeats_a_committed_operation() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "olga").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    let assignment = stored_assignment(&storage, id).await;
+    let complete = |repeat_only: bool| {
+        let sign_in = &sign_in;
+        let profile = &profile;
+        async move {
+            sign_in
+                .admitted_sign_in(
+                    &fixed_policy(),
+                    profile,
+                    assignment,
+                    None,
+                    &password_evidence(),
+                    Some("app"),
+                    Some(AdmittedCompletion {
+                        repeat_only,
+                        ..federated_return("federated-return-lost")
+                    }),
+                    Some(CLIENT_IP),
+                    AttemptContext::default(),
+                )
+                .await
+        }
+    };
+    assert!(
+        sign_in
+            .admitted_committed("federated-return-lost")
+            .await
+            .is_ok_and(|c| !c)
+    );
+    let refused = complete(true).await;
+    assert!(
+        matches!(refused, Err(SignInError::AuthenticationFailed)),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+
+    complete(false).await.unwrap();
+    assert!(
+        sign_in
+            .admitted_committed("federated-return-lost")
+            .await
+            .unwrap()
+    );
+    let ids = |sessions: Vec<sid_core::models::session::Session>| {
+        sessions.into_iter().map(|s| s.id).collect::<Vec<_>>()
+    };
+    let committed = ids(storage.list_sessions(&id).await.unwrap());
+    assert_eq!(committed.len(), 1);
+    complete(true).await.unwrap();
+    assert_eq!(
+        ids(storage.list_sessions(&id).await.unwrap()),
+        committed,
+        "the same session, no second one"
+    );
 }
 
 // Regression: evidence authenticated hours ago was kept pending for a TOTP
@@ -871,6 +941,7 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
                 continuation: CONTINUATION,
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),

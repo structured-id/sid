@@ -859,10 +859,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     assert!(again.presented().is_some_and(|p| p.by_reference));
     // Another answer than the offered one: refused, not restarted.
     let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
-    assert!(
-        matches!(&wrong, Err(e) if !e.held_answer_lost() && !e.retryable()),
-        "{wrong:?}"
-    );
+    assert!(matches!(&wrong, Err(Refused::Presentation(_))), "{wrong:?}");
 
     // The copy replaced since the offer: a newer revision kept for the use.
     let (newer, newer_leaves) = profile_tree("Vasily", "+380501234567");
@@ -883,7 +880,12 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     .await
     .unwrap();
     let lost = run(pending(&reused, REPEAT, Some(&offered))).await;
-    assert!(matches!(&lost, Err(e) if e.held_answer_lost()), "{lost:?}");
+    // Lost: no field is proven, the existing account is named for a repeat
+    // of what already committed, and nothing is created.
+    assert!(
+        matches!(&lost, Err(Refused::HeldAnswerLost(Some(l))) if l.record.profile.id == reference),
+        "{lost:?}"
+    );
     // The issuer's token names another subject, who holds no copy here,
     // while the presentation and its reference are this holder's: another
     // identity is refused, never taken for a lost copy and restarted.
@@ -907,10 +909,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     assert!(matches!(&other, Err(Refused::AnotherIdentity)), "{other:?}");
     // A wrong reference stays a refusal after the copy changed.
     let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
-    assert!(
-        matches!(&wrong, Err(e) if !e.held_answer_lost()),
-        "{wrong:?}"
-    );
+    assert!(matches!(&wrong, Err(Refused::Presentation(_))), "{wrong:?}");
 }
 
 /// The same passport statement naming `source` as its organization.

@@ -247,6 +247,8 @@ async fn accept(
 fn refused(result: Result<AcceptedPresentation, RecipientError>) -> PresentationError {
     match result {
         Err(RecipientError::Presentation(e)) => e,
+        // Still a failed acceptance: the lost copy accepts no field.
+        Err(RecipientError::HeldAnswerLost(_)) => PresentationError::HeldAnswerChanged,
         other => panic!("expected a refused presentation, got {other:?}"),
     }
 }
