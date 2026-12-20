@@ -186,7 +186,7 @@ pub struct CeComponents {
     /// Emails requested sign-in links, when magic links are enabled.
     pub magic_link_mail: Option<Arc<sid::auth_mail::MagicLinkMail>>,
     /// Emails requested sign-in codes.
-    pub code_mail: Arc<sid::auth_mail::CodeMail>,
+    pub code_mail: Arc<sid_authn::auth_mail::CodeMail>,
     /// Emails requested password reset links, when an account UI opens them.
     pub reset_mail: Option<Arc<sid::auth_mail::ResetMail>>,
     /// The directory the SCIM endpoint serves.
@@ -1325,7 +1325,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             keys: key_manager.clone(),
         },
     ));
-    let code_mail = Arc::new(sid::auth_mail::CodeMail::new(
+    let code_mail = Arc::new(sid_authn::auth_mail::CodeMail::new(
         otp_service.clone(),
         stored_mail(&storage, &key_manager),
     ));

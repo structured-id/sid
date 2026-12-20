@@ -21,7 +21,9 @@ use sid_core::models::RequiredReceiver;
 use sid_plugin::event_bus::EventBus;
 use sid_plugin::storage::StorageBackend;
 
-use crate::auth_mail::{CodeMail, MagicLinkMail, ResetMail};
+use sid_authn::auth_mail::CodeMail;
+
+use crate::auth_mail::{MagicLinkMail, ResetMail};
 use crate::maintenance::{AuditStorage, CeMaintenance, FirstRun, Job, Maintenance};
 
 /// The authentication mail an installation owes: sign-in codes always, and
