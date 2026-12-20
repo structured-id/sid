@@ -446,6 +446,28 @@ impl DisclosureRequest {
     }
 }
 
+impl DisclosureRequest {
+    /// Whether this verified request is the one the pending entry
+    /// `expected` holds: the same nonce and return address as its challenge
+    /// and verifier context, and exactly the same claims with every term
+    /// (type, level, subscription, verification requirement, justification).
+    pub fn answers_entry(&self, expected: &crate::presentation::Expected<'_>) -> bool {
+        self.nonce == expected.challenge
+            && self.redirect_uri == expected.domain
+            && self.claims.len() == expected.claims.len()
+            && self.claims.iter().all(|claim| {
+                expected.claims.iter().any(|pending| {
+                    pending.claim_name == claim.name
+                        && pending.claim_type.as_str() == kind_name(claim.kind)
+                        && pending.level.as_str() == level_name(claim.level)
+                        && pending.subscription.as_str() == subscription_name(claim.subscription)
+                        && pending.requires_verification == claim.requires_verification
+                        && pending.justification == claim.justification
+                })
+            })
+    }
+}
+
 /// The longest `claims` request parameter read, in bytes: a statement for
 /// the most claims fits well within it.
 pub const MAX_CLAIMS_PARAMETER: usize = 32 * 1024;

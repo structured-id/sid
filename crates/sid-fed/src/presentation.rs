@@ -829,12 +829,7 @@ impl Statement {
         let offered = request
             .held_disclosure
             .ok_or(refused("that was not asked for"))?;
-        let same_claims = request.claims.len() == expected.claims.len()
-            && request
-                .claims
-                .iter()
-                .all(|c| expected.claims.iter().any(|e| e.claim_name == c.name));
-        if !same_claims {
+        if !request.answers_entry(expected) {
             return Err(refused("for another request than the pending one"));
         }
         // One projection of the held answer on this request decides the
@@ -850,7 +845,7 @@ impl Statement {
             return Err(refused("under another decision than the held answer's"));
         }
         let derived = held
-            .condition(&crate::held_disclosure::ConditionContext {
+            .digest(&crate::held_disclosure::ConditionContext {
                 request,
                 recipient: expected.recipient,
             })

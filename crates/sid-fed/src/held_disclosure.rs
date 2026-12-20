@@ -147,16 +147,52 @@ impl HeldAnswer {
     /// Both the recipient and the source derive a condition from this
     /// projection, so a refusal or field outside the request neither blocks
     /// a match nor makes a narrow answer look complete.
+    ///
+    /// Each requested claim keeps only the evidence of its own form: a
+    /// value alone its disclosed field; a value with its verification the
+    /// field and the verification of that same value; a confirmation alone
+    /// only a held confirmation alone. A held verified value does not answer
+    /// a request for the confirmation alone: that form needs its own place
+    /// at the root, so the claim is projected absent, the condition does not
+    /// match the source's answer and the delivery is ordinary.
     pub fn projected(&self, request: &DisclosureRequest) -> Self {
         let asked = |name: &str| request.claims.iter().any(|c| c.name == name);
-        let keep = |map: &Map<String, Value>| -> Map<String, Value> {
-            map.iter()
-                .filter(|(name, _)| asked(name))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect()
-        };
-        let covers_all = self.disclosed_fields.keys().all(|n| asked(n))
-            && self.attestations.keys().all(|n| asked(n))
+        let mut disclosed_fields = Map::new();
+        let mut attestations = Map::new();
+        for claim in &request.claims {
+            let name = &claim.name;
+            let value = self.disclosed_fields.get(name);
+            let evidence = self.attestations.get(name);
+            match (claim.kind, claim.requires_verification) {
+                (ClaimKind::Attestation, _) => {
+                    // Held as a confirmation alone only when no value of
+                    // the same name was held: otherwise it is the value's
+                    // verification, on the value's path.
+                    if let (None, Some(evidence)) = (value, evidence) {
+                        attestations.insert(name.clone(), evidence.clone());
+                    }
+                }
+                (ClaimKind::Data, false) => {
+                    if let Some(value) = value {
+                        disclosed_fields.insert(name.clone(), value.clone());
+                    }
+                }
+                (ClaimKind::Data, true) => {
+                    if let (Some(value), Some(evidence)) = (value, evidence) {
+                        disclosed_fields.insert(name.clone(), value.clone());
+                        attestations.insert(name.clone(), evidence.clone());
+                    }
+                }
+            }
+        }
+        let covers_all = self
+            .disclosed_fields
+            .keys()
+            .all(|n| disclosed_fields.contains_key(n))
+            && self
+                .attestations
+                .keys()
+                .all(|n| attestations.contains_key(n))
             && self.declined.iter().all(|n| asked(n));
         Self {
             source: self.source,
@@ -170,8 +206,8 @@ impl HeldAnswer {
                 .filter(|name| asked(name))
                 .cloned()
                 .collect(),
-            disclosed_fields: keep(&self.disclosed_fields),
-            attestations: keep(&self.attestations),
+            disclosed_fields,
+            attestations,
         }
     }
 
@@ -203,8 +239,9 @@ impl HeldAnswer {
         self.projected(context.request).digest(context)
     }
 
-    /// The digest of this answer, already projected on `context`'s request.
-    fn digest(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
+    /// The digest of this answer, already projected on `context`'s request
+    /// by [`Self::projected`].
+    pub(crate) fn digest(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
         let attestations = self.presented_attestations().ok()?;
         let request = context.request;
         let mut e = Encoder(Sha256::new());
