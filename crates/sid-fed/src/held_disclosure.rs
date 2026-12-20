@@ -30,8 +30,9 @@ const CONDITION_TAG: &[u8] = b"sid-held-disclosure/v1";
 
 /// The answer a recipient holds for one Binding, as it verified it: the
 /// presentation's disclosure maps exactly as received, and the decision,
-/// refusals and certified root they were accepted under.
-#[derive(Clone, PartialEq, Eq)]
+/// refusals and certified root they were accepted under. Stored by the
+/// recipient beside the kept disclosure in this serialized form.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldAnswer {
     /// The organization that issued the Binding's passport; none for a
     /// Personal one.

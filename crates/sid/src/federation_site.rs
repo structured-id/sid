@@ -29,6 +29,7 @@ use sid_core::models::{
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
+use sid_fed::held_disclosure::{ConditionContext, HeldAnswer};
 use sid_fed::participant::{Mount, Participant, key_record};
 use sid_fed::passport_path::AcceptedParticipant;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
@@ -416,10 +417,14 @@ impl FederationSite {
     /// The site's signed disclosure request for exactly `entry`: its claim
     /// requests as retained with the entry, in name order, bound to the
     /// entry's parameters and end, under the held certificate accepted now.
+    /// When the entry offers the answer this installation holds for its
+    /// known Binding, the request carries that answer's condition, and the
+    /// offered request is returned to be kept with the entry; an answer
+    /// that cannot be read offers nothing and the delivery is ordinary.
     pub async fn sign_disclosure_request(
         &self,
         entry: &sid_authn::federated_entry::SignedEntry<'_>,
-    ) -> Result<Vec<u8>, FederationSiteError> {
+    ) -> Result<sid_authn::federated_entry::SignedRequest, FederationSiteError> {
         use sid_core::models::ClaimLevel as Level;
         use sid_core::models::consent::{ClaimSubscription as Subscription, ClaimType};
         use sid_fed::disclosure_request as request;
@@ -456,7 +461,7 @@ impl FederationSite {
             })
             .collect();
         claims.sort_by(|a, b| a.name.cmp(&b.name));
-        let statement = request::DisclosureRequest {
+        let mut statement = request::DisclosureRequest {
             organization: accepted.participant.organization,
             site: accepted.participant.site,
             issuer: entry.issuer.to_owned(),
@@ -467,10 +472,27 @@ impl FederationSite {
             code_challenge: entry.code_challenge.to_owned(),
             not_after: entry.not_after.as_second(),
             claims,
+            held_disclosure: None,
         };
+        // Identity alone names no answer to hold.
+        if !statement.claims.is_empty()
+            && let Some(held) = entry
+                .held_answer
+                .and_then(|bytes| serde_json::from_slice::<HeldAnswer>(bytes).ok())
+        {
+            statement.held_disclosure = held.condition(&ConditionContext {
+                request: &statement,
+                recipient: accepted.participant.organization,
+            });
+        }
+        let payload = statement.payload();
         let key = self.key().await?;
-        request::sealed(&statement.payload(), |input| {
+        let signed = request::sealed(&payload, |input| {
             Ok::<_, FederationSiteError>(key.sign(input))
+        })?;
+        Ok(sid_authn::federated_entry::SignedRequest {
+            statement: signed,
+            condition: statement.held_disclosure.map(|_| payload),
         })
     }
 
@@ -539,7 +561,7 @@ impl sid_authn::federated_entry::EntrySigner for FederationSite {
     async fn disclosure_request(
         &self,
         entry: &sid_authn::federated_entry::SignedEntry<'_>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<sid_authn::federated_entry::SignedRequest, String> {
         self.sign_disclosure_request(entry)
             .await
             .map_err(|e| e.to_string())
