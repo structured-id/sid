@@ -299,6 +299,42 @@ async fn the_served_publication_reads_back() {
     server.await.unwrap().unwrap();
 }
 
+// An installation's publication keeps its issuer's scope: an issuer at a
+// path of a shared host publishes, and serves each generation's list,
+// below that path, and one at the root of its host at the host's own
+// path. Bug prevented: an organization of a shared host read at the host's
+// root, so its index and lists were another installation's or none.
+#[test]
+fn a_publication_keeps_its_issuers_scope() {
+    let scoped = publication_at(
+        &url::Url::parse("https://hosted.sid.example.com/i/0123456789abcdef").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        scoped.as_str(),
+        "https://hosted.sid.example.com/i/0123456789abcdef/.well-known/sid-ca/index.json"
+    );
+    let rooted = publication_at(&url::Url::parse("https://sid.example.com").unwrap()).unwrap();
+    assert_eq!(
+        rooted.as_str(),
+        "https://sid.example.com/.well-known/sid-ca/index.json"
+    );
+    assert_eq!(
+        crl_url(&scoped, 3).unwrap().as_str(),
+        "https://hosted.sid.example.com/i/0123456789abcdef/.well-known/sid-ca/3/crl"
+    );
+    for refused in [
+        "http://hosted.sid.example.com/i/0123456789abcdef",
+        "https://hosted.sid.example.com/i/x?y=1",
+        "https://user@hosted.sid.example.com/i/x",
+    ] {
+        assert!(
+            publication_at(&url::Url::parse(refused).unwrap()).is_err(),
+            "{refused}"
+        );
+    }
+}
+
 /// A server answering one request with `answer`, at the publication's path.
 async fn answering(answer: Vec<u8>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
