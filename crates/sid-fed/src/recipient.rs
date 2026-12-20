@@ -1196,7 +1196,7 @@ impl<V: Verdict> Recipient<V> {
         // taken from when it was first accepted.
         let effective = presented
             .statement
-            .effective(expected)
+            .effective(expected, accepted.passport.source_org)
             .map_err(RecipientError::Presentation)?;
         for attestation in &effective.attestations {
             self.accept_field_signer(
@@ -1214,7 +1214,7 @@ impl<V: Verdict> Recipient<V> {
             })?;
         }
         let admitted = presented
-            .complete(&self.verdict, &accepted.passport, expected, at)
+            .complete_with(&effective, &self.verdict, &accepted.passport, expected, at)
             .map_err(RecipientError::Presentation)?;
         let held = crate::held_disclosure::HeldAnswer::of(
             &presented.statement,

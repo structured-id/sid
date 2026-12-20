@@ -66,11 +66,13 @@ impl std::fmt::Debug for HeldAnswer {
     }
 }
 
-/// The condition an entry's signed request carried and the held answer it
-/// names, kept with the pending entry until its return is verified.
+/// What an entry's condition was derived from, kept with the pending entry
+/// until its return is verified: the verified request it was signed in and
+/// the exact held answer it names. The digest is derived anew from both
+/// when a reference is checked, never taken as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
-    pub digest: [u8; 32],
+    pub request: DisclosureRequest,
     pub held: HeldAnswer,
 }
 

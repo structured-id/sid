@@ -793,17 +793,22 @@ impl Statement {
         })
     }
 
-    /// The statement whose evidence the recipient checks for `expected`:
-    /// itself, or, for a decision that answers by reference, the same
-    /// statement carrying the evidence the recipient holds under the
-    /// condition it sent. The reference must be exactly that condition, for
-    /// the same Binding, revision, completeness, refusals and root; a
-    /// reference the recipient did not ask for, or on an entry by identity
-    /// alone, is refused. The held evidence is then checked exactly as
-    /// inline evidence is.
+    /// The statement whose evidence the recipient checks for `expected`,
+    /// for a passport issued by `source` (none for a Personal one): itself,
+    /// or, for a decision that answers by reference, the same statement
+    /// carrying the evidence the recipient holds under the condition it
+    /// sent. The reference is accepted only as the condition derived anew
+    /// from that exact held evidence, this entry's verified request, this
+    /// recipient and the passport's actual source; the held answer must be
+    /// of the same Binding, revision, completeness, refusals and root. Only
+    /// the requested fields of a wider held answer are carried. A reference
+    /// the recipient did not ask for, or on an entry by identity alone, is
+    /// refused. The held evidence is then checked exactly as inline evidence
+    /// is, and the holder's signature stays the one over this statement.
     pub fn effective<'s>(
         &'s self,
         expected: &Expected<'_>,
+        source: Option<Uuid>,
     ) -> Result<std::borrow::Cow<'s, Self>, PresentationError> {
         let Some(decision) = self.disclosure else {
             return Ok(std::borrow::Cow::Borrowed(self));
@@ -818,12 +823,9 @@ impl Statement {
         let condition = expected
             .condition
             .ok_or(refused("that was not asked for"))?;
-        let same: bool = reference.ct_eq(&condition.digest).into();
-        if !same {
-            return Err(refused("to another answer than the one held"));
-        }
         let held = &condition.held;
-        if held.binding != self.binding
+        if held.source != source
+            || held.binding != self.binding
             || held.root != self.merkle_root
             || held.revision != decision.revision
             || held.complete != decision.complete
@@ -831,11 +833,36 @@ impl Statement {
         {
             return Err(refused("under another decision than the held answer's"));
         }
-        let attestations = held.presented_attestations()?;
+        let derived = held
+            .condition(&crate::held_disclosure::ConditionContext {
+                request: &condition.request,
+                recipient: expected.recipient,
+            })
+            .ok_or(refused("to a held answer that cannot be read"))?;
+        let same: bool = reference.ct_eq(&derived).into();
+        if !same {
+            return Err(refused("to another answer than the one held"));
+        }
+        // A narrower request reuses its own subset of the held answer.
+        let asked = |name: &String| expected.claims.iter().any(|c| c.claim_name == *name);
+        let disclosed_fields: Map<String, Value> = held
+            .disclosed_fields
+            .iter()
+            .filter(|(name, _)| asked(name))
+            .map(|(name, field)| (name.clone(), field.clone()))
+            .collect();
+        let attestation_entries: Map<String, Value> = held
+            .attestations
+            .iter()
+            .filter(|(name, _)| asked(name))
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        let attestations =
+            read_attestations(&attestation_entries, &disclosed_fields, &self.declined)?;
         Ok(std::borrow::Cow::Owned(Self {
-            disclosed_fields: held.disclosed_fields.clone(),
+            disclosed_fields,
             attestations,
-            attestation_entries: held.attestations.clone(),
+            attestation_entries,
             ..self.clone()
         }))
     }
@@ -851,6 +878,19 @@ impl Statement {
     /// the proof of this request's fields.
     pub fn admit(
         &self,
+        passport: &Passport,
+        expected: &Expected<'_>,
+        check: (ProofCheck<'_>, SystemTime),
+    ) -> Result<Admitted, PresentationError> {
+        let effective = self.effective(expected, passport.source_org)?;
+        self.admit_with(&effective, passport, expected, check)
+    }
+
+    /// [`Self::admit`] with the evidence of `effective`, this statement as
+    /// [`Self::effective`] resolved it once for the same request.
+    pub fn admit_with(
+        &self,
+        effective: &Self,
         passport: &Passport,
         expected: &Expected<'_>,
         (proof, at): (ProofCheck<'_>, SystemTime),
@@ -876,11 +916,11 @@ impl Statement {
         if self.domain != expected.domain {
             return Err(PresentationError::Context("verifier"));
         }
-        // A reference is resolved against the evidence held under this
-        // request's condition, then checked as inline evidence is.
-        let effective = self.effective(expected)?;
+        // A reference was resolved against the evidence held under this
+        // request's condition; that evidence is checked as inline evidence
+        // is.
         let disclosed = verify_disclosed(&effective.disclosed_fields, &passport.merkle_root)?;
-        let attested = verify_attestations(&effective, passport, proof, at)?;
+        let attested = verify_attestations(effective, passport, proof, at)?;
         answers_request(
             expected.claims,
             (&disclosed, &attested),
@@ -1093,8 +1133,25 @@ impl Presented {
         expected: &Expected<'_>,
         at: SystemTime,
     ) -> Result<Admitted, PresentationError> {
+        let effective = self.statement.effective(expected, passport.source_org)?;
+        self.complete_with(&effective, verdict, passport, expected, at)
+    }
+
+    /// [`Self::complete`] with the evidence of `effective`, the statement
+    /// as [`Statement::effective`] resolved it once for the same request
+    /// and passport. The holder's proof is always over the statement as
+    /// received.
+    pub fn complete_with(
+        &self,
+        effective: &Statement,
+        verdict: &impl Verdict,
+        passport: &Passport,
+        expected: &Expected<'_>,
+        at: SystemTime,
+    ) -> Result<Admitted, PresentationError> {
         verdict.proof(&self.envelope, &self.statement.certificate)?;
-        self.statement.admit(
+        self.statement.admit_with(
+            effective,
             passport,
             expected,
             (&|envelope, signer| verdict.proof(envelope, signer), at),
@@ -1132,7 +1189,9 @@ pub fn verify_presentation(
     // Each attestation's signer on its own path, apart from the passport's,
     // for the source the statement names (checked against the passport's
     // when the statement is admitted): inline or held under a reference.
-    let effective = presented.statement.effective(expected)?;
+    let effective = presented
+        .statement
+        .effective(expected, accepted.passport.source_org)?;
     for attestation in &effective.attestations {
         crate::passport_path::accept_field_signer(
             &verdict.path(),
@@ -1144,7 +1203,8 @@ pub fn verify_presentation(
         )
         .map_err(|e| PresentationError::Attestation(attestation.name.clone(), e.to_string()))?;
     }
-    let admitted = presented.complete(verdict, &accepted.passport, expected, at)?;
+    let admitted =
+        presented.complete_with(&effective, verdict, &accepted.passport, expected, at)?;
     Ok(VerifiedPresentation {
         accepted,
         created: presented.statement.created,
