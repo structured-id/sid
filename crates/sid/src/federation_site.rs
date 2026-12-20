@@ -474,11 +474,14 @@ impl FederationSite {
             claims,
             held_disclosure: None,
         };
-        // Identity alone names no answer to hold.
+        // Identity alone names no answer to hold, and an answer without the
+        // material a required claim asks for is not offered: its reference
+        // could only be refused, so the delivery is ordinary.
         if !statement.claims.is_empty()
             && let Some(held) = entry
                 .held_answer
                 .and_then(|bytes| serde_json::from_slice::<HeldAnswer>(bytes).ok())
+                .filter(|held| held.can_answer(&statement))
         {
             statement.held_disclosure = held.condition(&ConditionContext {
                 request: &statement,

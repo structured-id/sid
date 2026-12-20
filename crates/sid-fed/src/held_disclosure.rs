@@ -330,6 +330,34 @@ impl HeldAnswer {
         self.projected(context.request).digest(context)
     }
 
+    /// Whether this answer, projected on `request`, can answer it at all:
+    /// every required claim has material in exactly the form asked (a
+    /// value, a confirmation alone, or a value with its verification). An
+    /// answer that cannot meet a required claim is never offered, since its
+    /// reference could only be refused; a voluntary claim left absent or
+    /// refused does not stop the offer. Distinct from [`Self::condition`],
+    /// which names any answer for comparison.
+    pub fn can_answer(&self, request: &DisclosureRequest) -> bool {
+        let held = self.projected(request);
+        let Ok(attestations) = held.presented_attestations() else {
+            return false;
+        };
+        request
+            .claims
+            .iter()
+            .filter(|claim| claim.level == ClaimLevel::Required)
+            .all(|claim| {
+                let name = claim.name.as_str();
+                let value = held.disclosed_fields.contains_key(name);
+                let evidence = attestations.iter().any(|a| a.name == name);
+                match claim.kind {
+                    ClaimKind::Attestation => evidence,
+                    ClaimKind::Data if claim.requires_verification => value && evidence,
+                    ClaimKind::Data => value,
+                }
+            })
+    }
+
     /// The digest of this answer, already projected on `context`'s request
     /// by [`Self::projected`].
     pub(crate) fn digest(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {

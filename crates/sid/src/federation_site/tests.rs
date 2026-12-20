@@ -203,11 +203,9 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         "no offer without a held answer"
     );
 
-    // A held answer offered: the signed request carries its condition, the
-    // digest of exactly that answer in this request for this recipient, and
-    // the entry keeps the signed payload. Bug prevented: an offer that never
-    // reaches the issuer, or one bound to another request or recipient.
-    let held = sid_fed::held_disclosure::HeldAnswer {
+    // A held answer without the given name the request requires: no offer,
+    // the delivery is ordinary, since its reference could only be refused.
+    let empty = sid_fed::held_disclosure::HeldAnswer {
         source: None,
         binding: uuid::Uuid::now_v7(),
         revision: 1,
@@ -218,6 +216,39 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         disclosed_fields: serde_json::Map::new(),
         attestations: serde_json::Map::new(),
         confirmations: serde_json::Map::new(),
+    };
+    let empty_bytes = serde_json::to_vec(&empty).unwrap();
+    let unusable = i
+        .site
+        .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
+            held_answer: Some(&empty_bytes),
+            ..entry
+        })
+        .await
+        .unwrap();
+    assert_eq!(unusable.condition, None, "no offer that cannot answer");
+
+    // A held answer holding the required given name, proven at its root:
+    // the signed request carries its condition, the digest of exactly that
+    // answer in this request for this recipient, and the entry keeps the
+    // signed payload. Bug prevented: an offer that never reaches the issuer,
+    // or one bound to another request or recipient.
+    let salt = [0xa0; 32];
+    let mut leaves = [[0u8; 32]; 16];
+    leaves[0] = sid_crypto::profile_tree::field_leaf("v1", "given_name", &salt, b"Ann");
+    for (index, leaf) in leaves.iter_mut().enumerate().skip(1) {
+        *leaf = [u8::try_from(index).unwrap(); 32];
+    }
+    let tree = sid_fed::test_support::Tree::new(&leaves);
+    let mut disclosed_fields = serde_json::Map::new();
+    disclosed_fields.insert(
+        "given_name".into(),
+        sid_fed::test_support::disclosed(&tree, "v1", "Ann", &salt, 0, &leaves[0]),
+    );
+    let held = sid_fed::held_disclosure::HeldAnswer {
+        root: tree.root(),
+        disclosed_fields,
+        ..empty
     };
     let bytes = serde_json::to_vec(&held).unwrap();
     let offering = sid_authn::federated_entry::SignedEntry {
