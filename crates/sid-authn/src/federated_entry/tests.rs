@@ -289,7 +289,8 @@ impl Browser {
 async fn begin(entry: &FederatedEntry, request: &EntryRequest) -> Browser {
     Browser::of(
         entry
-            .start(REDIRECT, CONTINUATION, request, None, None)
+            // An ordinary entry: no signer, so no held answer of any form.
+            .start::<()>(REDIRECT, CONTINUATION, request, None, None)
             .await
             .unwrap(),
     )
@@ -302,7 +303,13 @@ struct Recorder(std::sync::Mutex<Vec<String>>);
 
 #[async_trait::async_trait]
 impl EntrySigner for Recorder {
-    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<SignedRequest, String> {
+    // This recorder's held answer is the condition it keeps, as given.
+    type Held = [u8];
+
+    async fn disclosure_request(
+        &self,
+        entry: &SignedEntry<'_, [u8]>,
+    ) -> Result<SignedRequest, String> {
         let signed = json!({
             "payload": format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}",
@@ -371,7 +378,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
     assert_eq!(recorder.0.lock().unwrap().len(), 2);
 
     let started = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let url = reqwest::Url::parse(&started.authorization_url).unwrap();
@@ -1152,7 +1159,7 @@ async fn a_return_completes_only_in_the_browser_that_started_it() {
 async fn an_entry_cookie_is_recognized_by_its_name() {
     let issuer = TestIssuer::start().await;
     let started = entry(&issuer)
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let name = started.set_cookie.split('=').next().unwrap();
@@ -1180,11 +1187,11 @@ async fn entries_started_together_keep_their_own_cookies() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
     let first = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let second = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let name = |started: &Started| started.set_cookie.split('=').next().unwrap().to_owned();

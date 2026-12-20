@@ -889,16 +889,20 @@ impl Statement {
         let Some(held) = condition.held.as_ref() else {
             return Err(PresentationError::HeldAnswerChanged);
         };
-        // One projection of the held answer on this request decides the
-        // match, the decision and the evidence carried.
-        let held = held.projected(request);
-        let derived = held.digest(&crate::held_disclosure::ConditionContext {
+        // One projection of the held answer on this request, its evidence
+        // read once, decides the match, the decision and the evidence
+        // carried. An answer that cannot be read is no longer the one held.
+        let Some(prepared) = held.prepare(request) else {
+            return Err(PresentationError::HeldAnswerChanged);
+        };
+        let derived = prepared.condition(&crate::held_disclosure::ConditionContext {
             request,
             recipient: expected.recipient,
         });
         if !derived.is_some_and(|d| bool::from(offered.ct_eq(&d))) {
             return Err(PresentationError::HeldAnswerChanged);
         }
+        let (held, attestations) = prepared.into_parts();
         if held.source != source
             || held.binding != self.binding
             || held.root != self.merkle_root
@@ -908,7 +912,6 @@ impl Statement {
         {
             return Err(refused("under another decision than the held answer's"));
         }
-        let attestations = held.presented_attestations()?;
         let attestation_entries = held.attestation_entries();
         Ok(std::borrow::Cow::Owned(Self {
             disclosed_fields: held.disclosed_fields,

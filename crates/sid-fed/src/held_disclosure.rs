@@ -369,29 +369,62 @@ impl HeldAnswer {
     /// each requested claim. An answer that cannot be read gives none: its
     /// holder then omits the condition and receives an ordinary delivery.
     pub fn condition(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
-        self.projected(context.request).digest(context)
+        self.prepare(context.request)?.condition(context)
     }
 
-    /// Whether this answer, projected on `request`, can answer it at all:
-    /// every required claim has material in exactly the form asked (a
-    /// value, a confirmation alone, or a value with its verification). An
-    /// answer that cannot meet a required claim is never offered, since its
-    /// reference could only be refused; a voluntary claim left absent or
-    /// refused does not stop the offer. Distinct from [`Self::condition`],
-    /// which names any answer for comparison.
+    /// Whether this answer can answer `request` at all; see
+    /// [`PreparedAnswer::can_answer`].
     pub fn can_answer(&self, request: &DisclosureRequest) -> bool {
-        let held = self.projected(request);
-        let Ok(attestations) = held.presented_attestations() else {
-            return false;
-        };
+        self.prepare(request)
+            .is_some_and(|prepared| prepared.can_answer(request))
+    }
+
+    /// This answer projected on `request` with its evidence read once:
+    /// whether it can answer, its condition and the evidence it carries are
+    /// all taken from this one reading. None for an answer whose evidence
+    /// cannot be read, which is never offered nor matched.
+    pub fn prepare(&self, request: &DisclosureRequest) -> Option<PreparedAnswer> {
+        let projected = self.projected(request);
+        let attestations = projected.presented_attestations().ok()?;
+        let mut fields = Vec::with_capacity(request.claims.len());
+        for claim in &request.claims {
+            fields.push(match projected.disclosed_fields.get(&claim.name) {
+                Some(field) => Some(CommittedField::read(field)?),
+                None => None,
+            });
+        }
+        Some(PreparedAnswer {
+            projected,
+            attestations,
+            fields,
+        })
+    }
+}
+
+/// A held answer projected on one request, its evidence read once.
+pub struct PreparedAnswer {
+    projected: HeldAnswer,
+    attestations: Vec<PresentedAttestation>,
+    /// Each requested claim's value place, in the request's order.
+    fields: Vec<Option<CommittedField>>,
+}
+
+impl PreparedAnswer {
+    /// Whether the answer can answer `request`, the request it was prepared
+    /// on, at all: every required claim has material in exactly the form
+    /// asked (a value, a confirmation alone, or a value with its
+    /// verification). An answer that cannot meet a required claim is never
+    /// offered, since its reference could only be refused; a voluntary claim
+    /// left absent or refused does not stop the offer.
+    pub fn can_answer(&self, request: &DisclosureRequest) -> bool {
         request
             .claims
             .iter()
             .filter(|claim| claim.level == ClaimLevel::Required)
             .all(|claim| {
                 let name = claim.name.as_str();
-                let value = held.disclosed_fields.contains_key(name);
-                let evidence = attestations.iter().any(|a| a.name == name);
+                let value = self.projected.disclosed_fields.contains_key(name);
+                let evidence = self.attestations.iter().any(|a| a.name == name);
                 match claim.kind {
                     ClaimKind::Attestation => evidence,
                     ClaimKind::Data if claim.requires_verification => value && evidence,
@@ -400,40 +433,43 @@ impl HeldAnswer {
             })
     }
 
-    /// The digest of this answer, already projected on `context`'s request
-    /// by [`Self::projected`].
-    pub(crate) fn digest(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
-        let attestations = self.presented_attestations().ok()?;
-        let mut fields = Vec::with_capacity(context.request.claims.len());
-        for claim in &context.request.claims {
-            fields.push(match self.disclosed_fields.get(&claim.name) {
-                Some(field) => Some(CommittedField::read(field)?),
-                None => None,
-            });
-        }
+    /// The condition naming the answer in the entry `context`, whose request
+    /// it was prepared on.
+    pub fn condition(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
         let answers = context
             .request
             .claims
             .iter()
-            .zip(&fields)
+            .zip(&self.fields)
             .map(|(claim, field)| {
                 ClaimAnswer::of(
                     claim,
-                    self.declined.iter().any(|r| r.answers(claim)),
+                    self.projected.declined.iter().any(|r| r.answers(claim)),
                     field.as_ref(),
-                    attestations.iter().find(|a| a.name == claim.name),
+                    self.attestations.iter().find(|a| a.name == claim.name),
                 )
             })
             .collect::<Vec<_>>();
         ApprovedAnswer {
-            source: self.source,
-            binding: self.binding,
-            revision: self.revision,
-            complete: self.complete,
-            root: self.root,
+            source: self.projected.source,
+            binding: self.projected.binding,
+            revision: self.projected.revision,
+            complete: self.projected.complete,
+            root: self.projected.root,
             answers: &answers,
         }
         .condition(&ConditionRequest::from(context.request), context.recipient)
+    }
+
+    /// The projected answer.
+    pub fn answer(&self) -> &HeldAnswer {
+        &self.projected
+    }
+
+    /// The projected answer and its evidence as read, to be carried in place
+    /// of a reference.
+    pub fn into_parts(self) -> (HeldAnswer, Vec<PresentedAttestation>) {
+        (self.projected, self.attestations)
     }
 }
 

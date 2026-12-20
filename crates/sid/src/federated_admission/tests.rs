@@ -839,10 +839,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     .await
     .unwrap()
     .expect("offered for this identity and use");
-    assert_eq!(
-        serde_json::from_slice::<sid_fed::held_disclosure::HeldAnswer>(&offered).unwrap(),
-        held
-    );
+    assert_eq!(offered, held);
     let stranger = sid_core::models::Session::new(
         sid_core::models::ProfileId::generate(),
         None,

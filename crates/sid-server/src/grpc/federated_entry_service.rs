@@ -565,7 +565,7 @@ impl FederatedEntryServiceImpl {
         step: &Step,
         continuation: &url::Url,
         request: &EntryRequest,
-        held_answer: Option<&[u8]>,
+        held_answer: Option<&sid_fed::held_disclosure::HeldAnswer>,
     ) -> Option<Response<HttpBody>> {
         // The issuer registered the client as a federation site's or as an
         // ordinary one, and serves it only as registered: a site's client
@@ -575,17 +575,20 @@ impl FederatedEntryServiceImpl {
         // ordinary entry: the issuer would refuse it, or serve it as
         // another client than the one registered. Signing reads the held
         // enrollment once and refuses without one, so nothing is read here.
-        let signer: Option<&dyn sid_authn::federated_entry::EntrySigner> =
-            match step.connection.client_registration {
-                ClientRegistration::Ordinary => None,
-                ClientRegistration::FederationSite => match &self.site {
-                    Some(site) => Some(site.as_ref()),
-                    None => {
-                        warn!("a federation site's connection without a site to sign");
-                        return None;
-                    }
-                },
-            };
+        let signer: Option<
+            &dyn sid_authn::federated_entry::EntrySigner<
+                Held = sid_fed::held_disclosure::HeldAnswer,
+            >,
+        > = match step.connection.client_registration {
+            ClientRegistration::Ordinary => None,
+            ClientRegistration::FederationSite => match &self.site {
+                Some(site) => Some(site.as_ref()),
+                None => {
+                    warn!("a federation site's connection without a site to sign");
+                    return None;
+                }
+            },
+        };
         let started = match step
             .entry
             .start(
@@ -875,7 +878,7 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
             }
         };
         Ok(self
-            .begin_offering(&step, continuation.url(), &request, held.as_deref())
+            .begin_offering(&step, continuation.url(), &request, held.as_ref())
             .await
             .unwrap_or_else(unavailable))
     }

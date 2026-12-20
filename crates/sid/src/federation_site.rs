@@ -440,7 +440,7 @@ impl FederationSite {
     /// that cannot be read offers nothing and the delivery is ordinary.
     pub async fn sign_disclosure_request(
         &self,
-        entry: &sid_authn::federated_entry::SignedEntry<'_>,
+        entry: &sid_authn::federated_entry::SignedEntry<'_, HeldAnswer>,
     ) -> Result<sid_authn::federated_entry::SignedRequest, FederationSiteError> {
         use sid_fed::disclosure_request as request;
         let now = SystemTime::now();
@@ -474,13 +474,14 @@ impl FederationSite {
         // Identity alone names no answer to hold, and an answer without the
         // material a required claim asks for is not offered: its reference
         // could only be refused, so the delivery is ordinary.
+        // One projection of the held answer on this request decides both.
         if !statement.claims.is_empty()
-            && let Some(held) = entry
+            && let Some(prepared) = entry
                 .held_answer
-                .and_then(|bytes| serde_json::from_slice::<HeldAnswer>(bytes).ok())
-                .filter(|held| held.can_answer(&statement))
+                .and_then(|held| held.prepare(&statement))
+                .filter(|prepared| prepared.can_answer(&statement))
         {
-            statement.held_disclosure = held.condition(&ConditionContext {
+            statement.held_disclosure = prepared.condition(&ConditionContext {
                 request: &statement,
                 recipient: accepted.participant.organization,
             });
@@ -558,9 +559,11 @@ impl FederationSite {
 
 #[async_trait::async_trait]
 impl sid_authn::federated_entry::EntrySigner for FederationSite {
+    type Held = HeldAnswer;
+
     async fn disclosure_request(
         &self,
-        entry: &sid_authn::federated_entry::SignedEntry<'_>,
+        entry: &sid_authn::federated_entry::SignedEntry<'_, HeldAnswer>,
     ) -> Result<sid_authn::federated_entry::SignedRequest, String> {
         self.sign_disclosure_request(entry)
             .await

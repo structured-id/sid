@@ -148,7 +148,7 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         ClaimRequest::required("given_name", ClaimType::Data),
     ];
     let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
-    let entry = sid_authn::federated_entry::SignedEntry {
+    let entry = sid_authn::federated_entry::SignedEntry::<sid_fed::held_disclosure::HeldAnswer> {
         issuer: "https://central.sid.example.com",
         client_id: "b-installation",
         redirect_uri: "https://b.sid.example.com/auth/federation/callback",
@@ -241,11 +241,10 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         attestations: serde_json::Map::new(),
         confirmations: serde_json::Map::new(),
     };
-    let empty_bytes = serde_json::to_vec(&empty).unwrap();
     let unusable = i
         .site
         .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
-            held_answer: Some(&empty_bytes),
+            held_answer: Some(&empty),
             ..entry
         })
         .await
@@ -274,9 +273,8 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         disclosed_fields,
         ..empty
     };
-    let bytes = serde_json::to_vec(&held).unwrap();
     let offering = sid_authn::federated_entry::SignedEntry {
-        held_answer: Some(&bytes),
+        held_answer: Some(&held),
         ..entry
     };
     let signed = i.site.sign_disclosure_request(&offering).await.unwrap();
@@ -922,65 +920,67 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     let claims = vec![ClaimRequest::required("given_name", ClaimType::Data)];
     // A request of the site's `client` for `claims`, naming the answer the
     // site holds when `held` is given, with the condition it signed.
-    let request_holding = |client: sid_core::models::OAuth2Client,
-                           state: &str,
-                           claims: Vec<ClaimRequest>,
-                           held: Option<Vec<u8>>| {
-        let (site, issuer) = (&i.site, &issuer);
-        let state = state.to_owned();
-        async move {
-            let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-            let redirect_uri = client.redirect_uris[0].clone();
-            let signed = site
-                .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
-                    issuer: &issuer.canonical_url,
-                    client_id: &client.client_id,
-                    redirect_uri: &redirect_uri,
-                    nonce: "n-1",
-                    state: &state,
-                    code_challenge: challenge,
-                    not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
-                    claims: &claims,
-                    held_answer: held.as_deref(),
-                })
-                .await
-                .unwrap();
-            let condition = signed.condition.as_deref().map(|payload| {
-                sid_fed::disclosure_request::DisclosureRequest::read(payload)
-                    .unwrap()
-                    .held_disclosure
-                    .unwrap()
-            });
-            let statement: serde_json::Value = serde_json::from_slice(&signed.statement).unwrap();
-            (
-                condition,
-                sid_proto::sid::v1::OAuth2AuthorizeRequest {
-                    client_id: client.client_id.clone(),
-                    redirect_uri,
-                    response_type: "code".into(),
-                    // A scope asks the OIDC answer for its claims, never the proof.
-                    scope: Some("openid profile".into()),
-                    state: Some(state),
-                    code_challenge: Some(challenge.into()),
-                    code_challenge_method: Some("S256".into()),
-                    nonce: Some("n-1".into()),
-                    issuer_handle: issuer.handle.to_string(),
-                    claims: Some(
-                        serde_json::json!({
-                            "id_token": {
-                                sid_core::models::claim_mapping::PRESENTATION_CLAIM: {
-                                    "essential": true,
-                                    "sid_disclosure": statement,
+    let request_holding =
+        |client: sid_core::models::OAuth2Client,
+         state: &str,
+         claims: Vec<ClaimRequest>,
+         held: Option<sid_fed::held_disclosure::HeldAnswer>| {
+            let (site, issuer) = (&i.site, &issuer);
+            let state = state.to_owned();
+            async move {
+                let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+                let redirect_uri = client.redirect_uris[0].clone();
+                let signed = site
+                    .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
+                        issuer: &issuer.canonical_url,
+                        client_id: &client.client_id,
+                        redirect_uri: &redirect_uri,
+                        nonce: "n-1",
+                        state: &state,
+                        code_challenge: challenge,
+                        not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
+                        claims: &claims,
+                        held_answer: held.as_ref(),
+                    })
+                    .await
+                    .unwrap();
+                let condition = signed.condition.as_deref().map(|payload| {
+                    sid_fed::disclosure_request::DisclosureRequest::read(payload)
+                        .unwrap()
+                        .held_disclosure
+                        .unwrap()
+                });
+                let statement: serde_json::Value =
+                    serde_json::from_slice(&signed.statement).unwrap();
+                (
+                    condition,
+                    sid_proto::sid::v1::OAuth2AuthorizeRequest {
+                        client_id: client.client_id.clone(),
+                        redirect_uri,
+                        response_type: "code".into(),
+                        // A scope asks the OIDC answer for its claims, never the proof.
+                        scope: Some("openid profile".into()),
+                        state: Some(state),
+                        code_challenge: Some(challenge.into()),
+                        code_challenge_method: Some("S256".into()),
+                        nonce: Some("n-1".into()),
+                        issuer_handle: issuer.handle.to_string(),
+                        claims: Some(
+                            serde_json::json!({
+                                "id_token": {
+                                    sid_core::models::claim_mapping::PRESENTATION_CLAIM: {
+                                        "essential": true,
+                                        "sid_disclosure": statement,
+                                    }
                                 }
-                            }
-                        })
-                        .to_string(),
-                    ),
-                    ..Default::default()
-                },
-            )
-        }
-    };
+                            })
+                            .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+            }
+        };
     let request_of =
         |client: sid_core::models::OAuth2Client, state: &str, claims: Vec<ClaimRequest>| {
             let request = request_holding(client, state, claims, None);
@@ -1449,7 +1449,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             "family_name".into(),
             sid_fed::test_support::disclosed(&tree, "v1", "Prudnikov", &salt, 0, &leaf),
         );
-        serde_json::to_vec(&sid_fed::held_disclosure::HeldAnswer {
+        sid_fed::held_disclosure::HeldAnswer {
             source: None,
             binding: Uuid::now_v7(),
             revision: 1,
@@ -1460,8 +1460,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             disclosed_fields,
             attestations: serde_json::Map::new(),
             confirmations: serde_json::Map::new(),
-        })
-        .unwrap()
+        }
     };
     let (condition, holding) = request_holding(
         client.clone(),

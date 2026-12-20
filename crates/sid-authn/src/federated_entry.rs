@@ -86,9 +86,9 @@ pub struct TrustedIssuer {
 /// §5.5.1 permits members beyond `essential`).
 pub const DISCLOSURE_REQUEST_MEMBER: &str = "sid_disclosure";
 
-/// One entry as its requesting site signs its disclosure request for it.
-#[derive(Debug, Clone, Copy)]
-pub struct SignedEntry<'a> {
+/// One entry as its requesting site signs its disclosure request for it,
+/// `H` being the signer's form of the answer the site holds.
+pub struct SignedEntry<'a, H: ?Sized = ()> {
     pub issuer: &'a str,
     pub client_id: &'a str,
     pub redirect_uri: &'a str,
@@ -101,9 +101,31 @@ pub struct SignedEntry<'a> {
     /// The claims the entry asks for, exactly as retained with it.
     pub claims: &'a [sid_core::models::consent::ClaimRequest],
     /// The answer the requesting site already holds for the known Binding
-    /// this entry is for, as its signer encodes it; none for an unknown
-    /// Binding.
-    pub held_answer: Option<&'a [u8]>,
+    /// this entry is for, in its signer's form; none for an unknown Binding.
+    pub held_answer: Option<&'a H>,
+}
+
+// A borrowed view: copied whatever the answer's form.
+impl<H: ?Sized> Clone for SignedEntry<'_, H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<H: ?Sized> Copy for SignedEntry<'_, H> {}
+
+// The held answer carries the holder's values: only whether one is offered
+// is printed.
+impl<H: ?Sized> std::fmt::Debug for SignedEntry<'_, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedEntry")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("claims", &self.claims)
+            .field("offers_held_answer", &self.held_answer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// An entry's signed disclosure request and, when it offers a held answer,
@@ -122,7 +144,14 @@ pub struct SignedRequest {
 /// exactly `entry`.
 #[async_trait::async_trait]
 pub trait EntrySigner: Send + Sync {
-    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<SignedRequest, String>;
+    /// The answer the site holds for an entry's known Binding, in the form
+    /// the signer derives its condition from; this crate only hands it on.
+    type Held: ?Sized + Sync;
+
+    async fn disclosure_request(
+        &self,
+        entry: &SignedEntry<'_, Self::Held>,
+    ) -> Result<SignedRequest, String>;
 }
 
 /// What the request asks the issuer for, beyond the subject.
@@ -379,13 +408,13 @@ impl FederatedEntry {
     /// Connect Core 1.0 §5.5). `held_answer` is the answer the site holds
     /// now for the known Binding this entry is for, read by the caller for
     /// this very entry; it is handed to the signer only, never retained.
-    pub async fn start(
+    pub async fn start<H: ?Sized + Sync>(
         &self,
         redirect_uri: &str,
         continuation: &str,
         request: &EntryRequest,
-        signer: Option<&dyn EntrySigner>,
-        held_answer: Option<&[u8]>,
+        signer: Option<&dyn EntrySigner<Held = H>>,
+        held_answer: Option<&H>,
     ) -> Result<Started, EntryError> {
         let discovery = discover(&self.http, &self.trusted.issuer)
             .await

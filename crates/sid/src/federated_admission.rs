@@ -189,7 +189,7 @@ pub fn use_scope(client_id: &str, resource: Option<&str>) -> [u8; 32] {
 }
 
 /// The held answer a new entry through the connection of `issuer` may offer
-/// for the use `scope`, as the bytes the entry signer reads: only when this
+/// for the use `scope`, handed to the entry signer as it is: only when this
 /// installation's session `session`, one the caller found may still
 /// authorize an application, is already that identity's, by the exact
 /// (issuer, subject) its confirmed assignment holds, and its kept snapshot
@@ -202,7 +202,7 @@ pub async fn held_offer(
     issuer: &str,
     session: Option<&sid_core::models::Session>,
     scope: Option<[u8; 32]>,
-) -> Result<Option<Vec<u8>>, Refused> {
+) -> Result<Option<sid_fed::held_disclosure::HeldAnswer>, Refused> {
     let (Some(session), Some(scope)) = (session, scope) else {
         return Ok(None);
     };
@@ -227,8 +227,7 @@ pub async fn held_offer(
     else {
         return Ok(None);
     };
-    Ok(held_answer(&kept, subject, scope)
-        .map(|held| serde_json::to_vec(&held).expect("a held answer serializes")))
+    Ok(held_answer(&kept, subject, scope))
 }
 
 /// The answer `kept` holds for the Binding `binding` as the use `scope`
