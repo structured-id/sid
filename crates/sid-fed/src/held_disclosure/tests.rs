@@ -157,7 +157,7 @@ fn the_source_derives_the_condition_the_recipient_holds() {
             root: [7; 32],
             answers,
         }
-        .condition(request, recipient)
+        .condition(&ConditionRequest::from(request), recipient)
     };
     let with = |kind: ClaimKind, requires_verification: bool| {
         let mut request = request("nonce-1");

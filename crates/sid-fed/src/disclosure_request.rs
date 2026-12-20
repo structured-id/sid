@@ -172,6 +172,58 @@ fn subscription_name(subscription: ClaimSubscription) -> &'static str {
     }
 }
 
+/// A registered claim request as a site signs it.
+impl From<&sid_core::models::consent::ClaimRequest> for RequestedClaim {
+    fn from(claim: &sid_core::models::consent::ClaimRequest) -> Self {
+        use sid_core::models::consent::{ClaimLevel as Level, ClaimSubscription as Sub, ClaimType};
+        Self {
+            name: claim.claim_name.clone(),
+            kind: match claim.claim_type {
+                ClaimType::Data => ClaimKind::Data,
+                ClaimType::Attestation => ClaimKind::Attestation,
+            },
+            level: match claim.level {
+                Level::Required => ClaimLevel::Required,
+                Level::Demanded => ClaimLevel::Demanded,
+                Level::Optional => ClaimLevel::Optional,
+            },
+            subscription: match claim.subscription {
+                Sub::None => ClaimSubscription::None,
+                Sub::Preferred => ClaimSubscription::Preferred,
+                Sub::Required => ClaimSubscription::Required,
+            },
+            justification: claim.justification.clone(),
+            requires_verification: claim.requires_verification,
+        }
+    }
+}
+
+/// A signed claim as the issuer reviews, requires and presents it.
+impl From<&RequestedClaim> for sid_core::models::consent::ClaimRequest {
+    fn from(claim: &RequestedClaim) -> Self {
+        use sid_core::models::consent::{ClaimLevel as Level, ClaimSubscription as Sub, ClaimType};
+        Self {
+            claim_name: claim.name.clone(),
+            claim_type: match claim.kind {
+                ClaimKind::Data => ClaimType::Data,
+                ClaimKind::Attestation => ClaimType::Attestation,
+            },
+            level: match claim.level {
+                ClaimLevel::Required => Level::Required,
+                ClaimLevel::Demanded => Level::Demanded,
+                ClaimLevel::Optional => Level::Optional,
+            },
+            subscription: match claim.subscription {
+                ClaimSubscription::None => Sub::None,
+                ClaimSubscription::Preferred => Sub::Preferred,
+                ClaimSubscription::Required => Sub::Required,
+            },
+            justification: claim.justification.clone(),
+            requires_verification: claim.requires_verification,
+        }
+    }
+}
+
 impl RequestedClaim {
     fn value(&self) -> Value {
         let mut claim = Map::new();

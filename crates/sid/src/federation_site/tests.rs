@@ -454,6 +454,10 @@ struct RecordedPresentations {
     /// The claims whose value this owner holds no confirmation event of,
     /// though the Profile marks it verified.
     unconfirmed: std::sync::Mutex<Vec<String>>,
+    /// The condition this owner's approved answer matches, if any; and the
+    /// condition each proof was told the site holds.
+    holds: std::sync::Mutex<Option<[u8; 32]>>,
+    referenced: std::sync::Mutex<Vec<Option<[u8; 32]>>>,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -467,6 +471,8 @@ impl RecordedPresentations {
             opened: Default::default(),
             attested: Default::default(),
             unconfirmed: Default::default(),
+            holds: Default::default(),
+            referenced: Default::default(),
             storage,
         }
     }
@@ -702,10 +708,23 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         Ok(sealed)
     }
 
+    // Matches exactly the condition it was set to hold.
+    async fn answers_held(
+        &self,
+        query: crate::oauth::HeldAnswerQuery<'_>,
+    ) -> Result<bool, crate::oauth::PresentationRefused> {
+        let holds = *self.holds.lock().unwrap();
+        Ok(holds == Some(query.offer.condition))
+    }
+
     async fn present(
         &self,
         sign_in: crate::oauth::PresentedSignIn<'_>,
     ) -> Result<Vec<u8>, crate::oauth::PresentationRefused> {
+        self.referenced
+            .lock()
+            .unwrap()
+            .push(sign_in.offered.map(|offer| offer.condition));
         let pairs = |grants: &[sid_core::models::ClaimGrant]| -> Vec<(String, String)> {
             grants
                 .iter()
@@ -901,30 +920,40 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         }
     };
     let claims = vec![ClaimRequest::required("given_name", ClaimType::Data)];
-    // A request of the site's `client` for `claims`.
-    let request_of =
-        |client: sid_core::models::OAuth2Client, state: &str, claims: Vec<ClaimRequest>| {
-            let (site, issuer) = (&i.site, &issuer);
-            let state = state.to_owned();
-            async move {
-                let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-                let redirect_uri = client.redirect_uris[0].clone();
-                let jws = site
-                    .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
-                        issuer: &issuer.canonical_url,
-                        client_id: &client.client_id,
-                        redirect_uri: &redirect_uri,
-                        nonce: "n-1",
-                        state: &state,
-                        code_challenge: challenge,
-                        not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
-                        claims: &claims,
-                        held_answer: None,
-                    })
-                    .await
+    // A request of the site's `client` for `claims`, naming the answer the
+    // site holds when `held` is given, with the condition it signed.
+    let request_holding = |client: sid_core::models::OAuth2Client,
+                           state: &str,
+                           claims: Vec<ClaimRequest>,
+                           held: Option<Vec<u8>>| {
+        let (site, issuer) = (&i.site, &issuer);
+        let state = state.to_owned();
+        async move {
+            let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+            let redirect_uri = client.redirect_uris[0].clone();
+            let signed = site
+                .sign_disclosure_request(&sid_authn::federated_entry::SignedEntry {
+                    issuer: &issuer.canonical_url,
+                    client_id: &client.client_id,
+                    redirect_uri: &redirect_uri,
+                    nonce: "n-1",
+                    state: &state,
+                    code_challenge: challenge,
+                    not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
+                    claims: &claims,
+                    held_answer: held.as_deref(),
+                })
+                .await
+                .unwrap();
+            let condition = signed.condition.as_deref().map(|payload| {
+                sid_fed::disclosure_request::DisclosureRequest::read(payload)
                     .unwrap()
-                    .statement;
-                let statement: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+                    .held_disclosure
+                    .unwrap()
+            });
+            let statement: serde_json::Value = serde_json::from_slice(&signed.statement).unwrap();
+            (
+                condition,
                 sid_proto::sid::v1::OAuth2AuthorizeRequest {
                     client_id: client.client_id.clone(),
                     redirect_uri,
@@ -948,8 +977,14 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         .to_string(),
                     ),
                     ..Default::default()
-                }
-            }
+                },
+            )
+        }
+    };
+    let request_of =
+        |client: sid_core::models::OAuth2Client, state: &str, claims: Vec<ClaimRequest>| {
+            let request = request_holding(client, state, claims, None);
+            async move { request.await.1 }
         };
     let request_for =
         |state: &str, claims: Vec<ClaimRequest>| request_of(client.clone(), state, claims);
@@ -1398,6 +1433,78 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         presented.opened.lock().unwrap().last().unwrap(),
         &vec![("family_name".to_owned(), "Prudnikov".to_owned())]
     );
+    // The same repeat naming the answer the site holds. Where the owner's
+    // approved answer is exactly that one, the code is issued at once: the
+    // holder's client is asked for no opening and the proof is told the
+    // site's condition, to refer to it. Where it is another one, the entry
+    // asks the holder's client as before. Bug prevented: values opened and
+    // sent again for an answer the site already holds, or a reference made
+    // for an answer it does not.
+    let held_copy = {
+        let salt = [5u8; 32];
+        let leaf = sid_crypto::profile_tree::field_leaf("v1", "family_name", &salt, b"Prudnikov");
+        let tree = sid_fed::test_support::Tree::new(&[leaf, [1; 32]]);
+        let mut disclosed_fields = serde_json::Map::new();
+        disclosed_fields.insert(
+            "family_name".into(),
+            sid_fed::test_support::disclosed(&tree, "v1", "Prudnikov", &salt, 0, &leaf),
+        );
+        serde_json::to_vec(&sid_fed::held_disclosure::HeldAnswer {
+            source: None,
+            binding: Uuid::now_v7(),
+            revision: 1,
+            complete: false,
+            root: tree.root(),
+            answered: Vec::new(),
+            declined: Vec::new(),
+            disclosed_fields,
+            attestations: serde_json::Map::new(),
+            confirmations: serde_json::Map::new(),
+        })
+        .unwrap()
+    };
+    let (condition, holding) = request_holding(
+        client.clone(),
+        "s-8h",
+        family.clone(),
+        Some(held_copy.clone()),
+    )
+    .await;
+    let condition = condition.expect("the site names the answer it holds");
+    *presented.holds.lock().unwrap() = Some(condition);
+    let opened_before = presented.opened.lock().unwrap().len();
+    let answered = oauth
+        .authorize_with(&client, &issuer, &session, holding, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(answered, crate::oauth::authorization::Authorized::Code(_)),
+        "a matching answer is issued at once"
+    );
+    assert_eq!(
+        presented.referenced.lock().unwrap().last().unwrap(),
+        &Some(condition)
+    );
+    assert_eq!(
+        presented.opened.lock().unwrap()[opened_before..],
+        [Vec::<(String, String)>::new()],
+        "no value opened for the reference"
+    );
+    let (_, other) = request_holding(client.clone(), "s-8o", family.clone(), Some(held_copy)).await;
+    *presented.holds.lock().unwrap() = Some([0; 32]);
+    present_held(
+        oauth
+            .authorize_with(&client, &issuer, &session, other, false)
+            .await
+            .unwrap(),
+        session.clone(),
+    )
+    .await;
+    assert_eq!(
+        presented.opened.lock().unwrap().last().unwrap(),
+        &vec![("family_name".to_owned(), "Prudnikov".to_owned())]
+    );
+    *presented.holds.lock().unwrap() = None;
     assert_eq!(
         presented
             .asked

@@ -134,6 +134,44 @@ pub struct ConditionContext<'a> {
     pub recipient: Uuid,
 }
 
+/// The part of a verified signed request a condition is derived in: the
+/// entry it is bound to, the request context and use scope, and the claims
+/// with their terms. The request's time and the condition itself are no
+/// part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionRequest {
+    pub organization: Uuid,
+    pub site: Uuid,
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub nonce: String,
+    /// In the request's (name) order.
+    pub claims: Vec<crate::disclosure_request::RequestedClaim>,
+}
+
+impl From<&DisclosureRequest> for ConditionRequest {
+    fn from(request: &DisclosureRequest) -> Self {
+        Self {
+            organization: request.organization,
+            site: request.site,
+            issuer: request.issuer.clone(),
+            client_id: request.client_id.clone(),
+            redirect_uri: request.redirect_uri.clone(),
+            nonce: request.nonce.clone(),
+            claims: request.claims.clone(),
+        }
+    }
+}
+
+/// A site's verified request naming the answer it holds: where it was
+/// derived and the condition it offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldOffer {
+    pub request: ConditionRequest,
+    pub condition: [u8; 32],
+}
+
 /// How a requested field is answered, as the condition distinguishes it.
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -397,7 +435,7 @@ impl HeldAnswer {
             root: self.root,
             answers: &answers,
         }
-        .condition(context.request, context.recipient)
+        .condition(&ConditionRequest::from(context.request), context.recipient)
     }
 }
 
@@ -466,7 +504,7 @@ impl ApprovedAnswer<'_> {
     /// The condition naming this answer in the entry of `request` at
     /// `recipient`: a digest bound to that entry's verifier context and
     /// nonce. None when the answers do not follow the request's claims.
-    pub fn condition(&self, request: &DisclosureRequest, recipient: Uuid) -> Option<[u8; 32]> {
+    pub fn condition(&self, request: &ConditionRequest, recipient: Uuid) -> Option<[u8; 32]> {
         if self.answers.len() != request.claims.len() {
             return None;
         }

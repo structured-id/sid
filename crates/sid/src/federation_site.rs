@@ -442,8 +442,6 @@ impl FederationSite {
         &self,
         entry: &sid_authn::federated_entry::SignedEntry<'_>,
     ) -> Result<sid_authn::federated_entry::SignedRequest, FederationSiteError> {
-        use sid_core::models::ClaimLevel as Level;
-        use sid_core::models::consent::{ClaimSubscription as Subscription, ClaimType};
         use sid_fed::disclosure_request as request;
         let now = SystemTime::now();
         let held = self
@@ -452,30 +450,12 @@ impl FederationSite {
             .await?
             .ok_or(FederationSiteError::NotEnrolled)?;
         let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        // Each claim with the site's own client requirement signed in it:
+        // never inferred from a scope or a grant.
         let mut claims: Vec<request::RequestedClaim> = entry
             .claims
             .iter()
-            .map(|claim| request::RequestedClaim {
-                name: claim.claim_name.clone(),
-                kind: match claim.claim_type {
-                    ClaimType::Data => request::ClaimKind::Data,
-                    ClaimType::Attestation => request::ClaimKind::Attestation,
-                },
-                level: match claim.level {
-                    Level::Required => request::ClaimLevel::Required,
-                    Level::Demanded => request::ClaimLevel::Demanded,
-                    Level::Optional => request::ClaimLevel::Optional,
-                },
-                subscription: match claim.subscription {
-                    Subscription::None => request::ClaimSubscription::None,
-                    Subscription::Preferred => request::ClaimSubscription::Preferred,
-                    Subscription::Required => request::ClaimSubscription::Required,
-                },
-                justification: claim.justification.clone(),
-                // The site's own client requirement, signed in this very
-                // claim: never inferred from a scope or a grant.
-                requires_verification: claim.requires_verification,
-            })
+            .map(request::RequestedClaim::from)
             .collect();
         claims.sort_by(|a, b| a.name.cmp(&b.name));
         let mut statement = request::DisclosureRequest {

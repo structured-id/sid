@@ -326,18 +326,15 @@ pub fn site_disclosure_request(
         .transpose()
         .map_err(|e| refused(&e))?
         .flatten();
-    let Some(admission) = client.participant_admission.as_deref() else {
+    if client.participant_admission.is_none() {
         return match statement {
             Some(_) => Err(refused(&"the client is no registered site")),
             None => Ok(None),
         };
-    };
+    }
     let statement = statement.ok_or_else(|| refused(&"the site's entry carries none"))?;
-    let admission =
-        sid_fed::presentation::Envelope::parse_typed(admission, sid_fed::admission::ADMISSION_TYP)
-            .ok()
-            .and_then(|envelope| sid_fed::admission::Admission::read(&envelope.payload).ok())
-            .ok_or_else(|| refused(&"the client's site admission is unreadable"))?;
+    let admission = site_admission(client)
+        .ok_or_else(|| refused(&"the client's site admission is unreadable"))?;
     let participant = sid_fed::participant::Participant {
         organization: admission.recipient_org,
         site: admission.site,
@@ -359,6 +356,47 @@ pub fn site_disclosure_request(
     )
     .map_err(|e| refused(&e))?;
     Ok(Some(verified))
+}
+
+/// The admission `client` was registered on as a federation site; none for
+/// any other client or one whose admission cannot be read.
+fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
+    let statement = client.participant_admission.as_deref()?;
+    let envelope =
+        sid_fed::presentation::Envelope::parse_typed(statement, sid_fed::admission::ADMISSION_TYP)
+            .ok()?;
+    sid_fed::admission::Admission::read(&envelope.payload).ok()
+}
+
+/// The answer the site names as held, with where its verified request
+/// derives the condition: the organization and site of the admission its
+/// client was registered on, this entry's parameters and the claims it
+/// signed, each checked when the request was verified. None when it names
+/// none.
+fn offered_request(
+    issuer: &OidcIssuer,
+    client: &OAuth2Client,
+    admitted: &Admitted,
+) -> Option<sid_fed::held_disclosure::HeldOffer> {
+    let condition = admitted.held_disclosure?;
+    let claims = admitted.site_request.as_deref()?;
+    let admission = site_admission(client)?;
+    let validated = &admitted.validated;
+    Some(sid_fed::held_disclosure::HeldOffer {
+        request: sid_fed::held_disclosure::ConditionRequest {
+            organization: admission.recipient_org,
+            site: admission.site,
+            issuer: issuer.canonical_url.clone(),
+            client_id: validated.client_id.clone(),
+            redirect_uri: validated.redirect_uri.clone(),
+            nonce: validated.nonce.clone().unwrap_or_default(),
+            claims: claims
+                .iter()
+                .map(sid_fed::disclosure_request::RequestedClaim::from)
+                .collect(),
+        },
+        condition,
+    })
 }
 
 /// What a kept authorization request asks of the sign-in it waits for.
@@ -523,32 +561,6 @@ fn standing<'a>(
     }
 }
 
-/// `claim` of a site's signed request as a claim request.
-fn site_claim(claim: &sid_fed::disclosure_request::RequestedClaim) -> ClaimRequest {
-    use sid_core::models::ClaimSubscription as Subscription;
-    use sid_core::models::consent::ClaimType;
-    use sid_fed::disclosure_request as signed;
-    ClaimRequest {
-        claim_name: claim.name.clone(),
-        level: match claim.level {
-            signed::ClaimLevel::Required => ClaimLevel::Required,
-            signed::ClaimLevel::Demanded => ClaimLevel::Demanded,
-            signed::ClaimLevel::Optional => ClaimLevel::Optional,
-        },
-        subscription: match claim.subscription {
-            signed::ClaimSubscription::None => Subscription::None,
-            signed::ClaimSubscription::Preferred => Subscription::Preferred,
-            signed::ClaimSubscription::Required => Subscription::Required,
-        },
-        claim_type: match claim.kind {
-            signed::ClaimKind::Data => ClaimType::Data,
-            signed::ClaimKind::Attestation => ClaimType::Attestation,
-        },
-        justification: claim.justification.clone(),
-        requires_verification: claim.requires_verification,
-    }
-}
-
 /// A continued operation's outcome, with where its client is answered.
 pub struct Continuation {
     pub redirect_uri: String,
@@ -684,16 +696,35 @@ impl OAuth {
         // from the holder's client, which opens and checks each: the
         // consent stands, and the operation awaits only that presentation.
         // An entry by identity alone, and any other client, present none.
-        if let Some(requested) = &admitted.site_request
-            && self.evidence_owner(issuer).is_some()
-            && Self::site_disclosure(
+        // Where the site names the answer it already holds and the owner's
+        // approved answer is exactly that one, nothing is opened: the entry
+        // is presented by reference, decided before any field is prepared.
+        let disclosure = match (&admitted.site_request, self.evidence_owner(issuer)) {
+            (Some(requested), Some(_)) => Self::site_disclosure(
                 held.as_ref(),
                 &client.client_id,
                 requested,
                 admitted.verifiable,
-            )?
-            .is_some_and(|d| !d.presented.is_empty())
-        {
+            )?,
+            _ => None,
+        };
+        let by_reference = match (
+            self.evidence_owner(issuer),
+            &disclosure,
+            offered_request(issuer, client, &admitted),
+        ) {
+            (Some(owner), Some(disclosure), Some(request)) => owner
+                .answers_held(super::HeldAnswerQuery {
+                    profile: session.profile_id,
+                    recipient: issuer.recipient_org,
+                    disclosure,
+                    offer: &request,
+                })
+                .await
+                .map_err(super::presentation_refused)?,
+            _ => false,
+        };
+        if !by_reference && disclosure.is_some_and(|d| !d.presented.is_empty()) {
             return Ok(Authorized::PresentationOwed(Box::new(
                 Self::held_operation(
                     &admitted,
@@ -1003,7 +1034,7 @@ impl OAuth {
                 request.claims.as_deref(),
             )? {
                 Some(signed) => (
-                    Some(signed.claims.iter().map(site_claim).collect()),
+                    Some(signed.claims.iter().map(ClaimRequest::from).collect()),
                     signed.held_disclosure,
                     Some(signed.not_after),
                 ),
@@ -1070,6 +1101,7 @@ impl OAuth {
             }
             None => None,
         };
+        let offered = offered_request(issuer, client, &admitted);
         let Admitted {
             fence,
             validated,
@@ -1099,6 +1131,7 @@ impl OAuth {
                 validated.nonce.as_deref(),
                 &validated.redirect_uri,
                 (disclosure.as_ref(), openings, attested),
+                offered.as_ref(),
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(

@@ -179,6 +179,26 @@ pub struct PresentedSignIn<'a> {
     /// The evidence owner presents it from the disclosure the holder last
     /// approved for this recipient, which it reads itself.
     pub disclosure: Option<&'a SiteDisclosure>,
+    /// The site's verified request when it names the answer the site
+    /// already holds: where the owner's approved answer is exactly that one,
+    /// the presentation refers to it and carries no field (the openings and
+    /// places are then empty); otherwise it presents as usual.
+    pub offered: Option<&'a sid_fed::held_disclosure::HeldOffer>,
+}
+
+/// A site's request naming the answer it holds, asked of the owner of the
+/// Profile's evidence before any field is prepared for the holder's client.
+#[derive(Debug, Clone, Copy)]
+pub struct HeldAnswerQuery<'a> {
+    /// The Profile whose session authorizes the entry.
+    pub profile: ProfileId,
+    /// The organization the issuer serves: the recipient.
+    pub recipient: OrgId,
+    /// What the holder decided for the site's request.
+    pub disclosure: &'a SiteDisclosure,
+    /// Where the site's verified request derives its condition, and the
+    /// condition it offers.
+    pub offer: &'a sid_fed::held_disclosure::HeldOffer,
 }
 
 /// The version of an own Profile's fields the owner of its evidence holds
@@ -311,6 +331,14 @@ pub enum PresentationRefused {
 pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
 
+    /// Whether the answer the holder approved for `query`'s request is
+    /// exactly the one the site holds under its condition, decided from the
+    /// approved snapshot's commitments and signed evidence for the Profile's
+    /// existing Binding to the recipient, before any value is opened. When
+    /// it is, the entry is presented by reference and the holder's client
+    /// prepares no field; otherwise the answer is presented whole.
+    async fn answers_held(&self, query: HeldAnswerQuery<'_>) -> Result<bool, PresentationRefused>;
+
     /// The current version of `profile`'s fields a review of a disclosure to
     /// `recipient` is read over, from the owner of its evidence, with the
     /// claims `held`, the recipient's approved disclosure as committed (none
@@ -339,6 +367,22 @@ pub trait OwnPresentations: Send + Sync {
         held: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
         names: &[String],
     ) -> Result<HeldPresentation, PresentationRefused>;
+}
+
+/// The authorization outcome of the evidence owner's refusal: the entry is
+/// denied, or retried once the owner can answer.
+pub(crate) fn presentation_refused(
+    refused: PresentationRefused,
+) -> authorization::AuthorizationError {
+    match refused {
+        PresentationRefused::Denied(reason) => {
+            tracing::info!(%reason, "no presentation for this sign-in");
+            sid_authn::oauth2::AuthorizeError::AccessDenied.into()
+        }
+        PresentationRefused::Unavailable(cause) => {
+            OAuthError::unavailable("presentation", cause).into()
+        }
+    }
 }
 
 /// Whether the federation site `client` was registered from still stands
@@ -488,6 +532,7 @@ impl OAuth {
             &[sid_core::models::binding_disclosure::FieldOpening],
             &[sid_core::models::binding_disclosure::FieldInclusion],
         ),
+        offered: Option<&sid_fed::held_disclosure::HeldOffer>,
     ) -> Result<Option<Vec<u8>>, authorization::AuthorizationError> {
         use authorization::AuthorizationError;
         if issuer.recipient_org == self.installation_org {
@@ -516,7 +561,7 @@ impl OAuth {
             tracing::error!(error = %e, "a foreign recipient's subject is no Binding");
             AuthorizationError::Internal
         })?;
-        match presentations
+        presentations
             .present(PresentedSignIn {
                 profile: profile_id,
                 recipient: issuer.recipient_org,
@@ -526,18 +571,11 @@ impl OAuth {
                 challenge,
                 verifier_context: redirect_uri,
                 disclosure,
+                offered,
             })
             .await
-        {
-            Ok(presentation) => Ok(Some(presentation)),
-            Err(PresentationRefused::Denied(reason)) => {
-                tracing::info!(client = %client.client_id, %reason, "no presentation for this sign-in");
-                Err(sid_authn::oauth2::AuthorizeError::AccessDenied.into())
-            }
-            Err(PresentationRefused::Unavailable(cause)) => {
-                Err(OAuthError::unavailable("presentation", cause).into())
-            }
-        }
+            .map(Some)
+            .map_err(presentation_refused)
     }
 
     /// The owner of `issuer`'s own Profiles' evidence when `issuer` serves a
