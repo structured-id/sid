@@ -131,6 +131,7 @@ fn expected() -> Expected<'static> {
         challenge: CHALLENGE,
         domain: DOMAIN,
         claims: &[],
+        condition: None,
     }
 }
 
@@ -535,7 +536,8 @@ fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
         verified.disclosure,
         Some(DisclosureDecision {
             revision: 1,
-            complete: true
+            complete: true,
+            reuse: None,
         }),
         "the signed decision the fields come from"
     );

@@ -976,6 +976,7 @@ fn expected() -> Expected<'static> {
         challenge: CHALLENGE,
         domain: DOMAIN,
         claims: &[],
+        condition: None,
     }
 }
 

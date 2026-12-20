@@ -100,6 +100,7 @@ fn requested(claims: Vec<RequestedClaim>) -> DisclosureRequest {
         code_challenge: ENTRY.code_challenge.into(),
         not_after: now() + 300,
         claims,
+        held_disclosure: None,
     }
 }
 

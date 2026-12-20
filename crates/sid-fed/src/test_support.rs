@@ -508,8 +508,21 @@ impl Issued {
         &self,
         challenge: &str,
         domain: &str,
+        maps: (serde_json::Value, serde_json::Value),
+        disclosure: serde_json::Value,
+    ) -> Vec<u8> {
+        self.presentation_answering(challenge, domain, maps, disclosure, &[])
+    }
+
+    /// [`Self::presentation_attesting`] with the claims the holder
+    /// explicitly `declined`, in request order.
+    pub fn presentation_answering(
+        &self,
+        challenge: &str,
+        domain: &str,
         (disclosed_fields, attestations): (serde_json::Value, serde_json::Value),
         disclosure: serde_json::Value,
+        declined: &[&str],
     ) -> Vec<u8> {
         let holder = format!("did:sid:{}", self.passport.binding_id);
         let x5c: Vec<String> = std::iter::once(&self.certificate)
@@ -528,7 +541,7 @@ impl Issued {
             "credential": {
                 "subject": holder,
                 "disclosure": disclosure,
-                "declined": [],
+                "declined": declined,
                 "disclosed_fields": disclosed_fields,
                 "attestations": attestations,
                 "merkle_root": format!("0x{}", hex::encode(self.passport.merkle_root)),

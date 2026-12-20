@@ -1477,3 +1477,6 @@ mod tests;
 
 #[cfg(test)]
 mod field_attestation_tests;
+
+#[cfg(test)]
+mod held_disclosure_tests;
