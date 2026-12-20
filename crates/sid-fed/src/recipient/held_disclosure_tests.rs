@@ -38,7 +38,7 @@ const RELAXED: StatusPolicy = StatusPolicy {
 };
 
 fn source() -> Uuid {
-    Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0a0a)
+    crate::test_support::ORGANIZATIONS[0]
 }
 
 fn recipient_org() -> Uuid {
