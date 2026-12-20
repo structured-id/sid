@@ -155,7 +155,9 @@ pub enum AuthorizationDecision {
         presented: Vec<super::binding_disclosure::FieldOpening>,
         /// The places of the fields the presentation confirms without their
         /// value, as the holder's client checked them; none for any other
-        /// client. No value or salt.
+        /// client. No value or salt. Required: storage holds only decisions
+        /// of the current schema, and an incompatible schema starts from an
+        /// empty store, so no earlier shape is read.
         attested: Vec<super::binding_disclosure::FieldInclusion>,
     },
     /// Refuse this request; earlier grants are not affected.
