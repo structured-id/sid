@@ -181,15 +181,22 @@ struct StoredOtpSession {
     expires_at: Timestamp,
     /// The current code's issue: a resent code gets a new one.
     issue: Uuid,
-    /// The mailbox the code is sent to, bound at the request; `None` when
-    /// it routes to no account.
-    destination: Option<String>,
-    /// The current code sealed to its issue, for its email.
-    sealed_code: Vec<u8>,
+    /// The current code and the mailbox it is sent to, sealed together to
+    /// the session and the code's issue ([`Delivery`]): no address is kept
+    /// in the clear, the target alone says what the code proves.
+    sealed_delivery: Vec<u8>,
     /// Used, expired or out of attempts: no code of it signs in, resends or
     /// is mailed. Ending is a compare-and-set from the exact state read, so
     /// a verification never ends a code other than the one it checked.
     ended: bool,
+}
+
+/// What a session's delivery seals: its current code and the mailbox bound
+/// at the request, `None` when it routes to no account.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Delivery {
+    code: String,
+    to: Option<String>,
 }
 
 /// A stored session as read: its bytes (the expected value of a
@@ -269,18 +276,24 @@ impl OtpService {
     /// Request a code for `purpose` and `target` under `session_id`, the
     /// identifier its caller's keyed command holds for every attempt, with
     /// the command's own result and audit `record` builds from the answer.
-    /// The session, its count against the target's limit, its email and
-    /// that record commit in one transaction: a code is issued, counted and
-    /// mailed exactly once for the command, and its result outlives the
-    /// session, so a retry at any time is answered by the command's record,
-    /// never by a second code. [`Issuance::Held`] when another attempt of
-    /// the command stored the session; its record answers this one. A new
-    /// code for the session is only an explicit resend.
+    /// The session, its count against the request limit keyed by `limit`,
+    /// its email and that record commit in one transaction: a code is
+    /// issued, counted and mailed exactly once for the command, and its
+    /// result outlives the session, so a retry at any time is answered by
+    /// the command's record, never by a second code. [`Issuance::Held`] when
+    /// another attempt of the command stored the session; its record answers
+    /// this one. A new code for the session is only an explicit resend.
+    ///
+    /// `limit` is what the limit is about, apart from what the code proves:
+    /// a caller whose target binds a contact rather than its address counts
+    /// by a key of the address, so proving another target for the same
+    /// mailbox does not reset its limit.
     pub async fn request_otp_recorded(
         &self,
         purpose: OtpPurpose,
         session_id: Uuid,
         target: &str,
+        limit: &str,
         destination: CodeDestination<'_>,
         record: impl FnOnce(&OtpRequestResult) -> sid_core::models::MutationContext,
     ) -> Result<Issuance, OtpError> {
@@ -301,7 +314,7 @@ impl OtpService {
                 OTP_RETENTION,
                 &sid_plugin::WindowLimit {
                     namespace: REQUESTS,
-                    key: target,
+                    key: limit,
                     window: RATE_LIMIT_WINDOW,
                     max: RATE_LIMIT_MAX,
                 },
@@ -349,7 +362,7 @@ impl OtpService {
     async fn end(&self, key: &str, read: &Read) -> Result<bool, OtpError> {
         let mut ended = read.session.clone();
         ended.ended = true;
-        ended.sealed_code.clear();
+        ended.sealed_delivery.clear();
         let data = serde_json::to_vec(&ended).map_err(|e| OtpError::Internal(e.to_string()))?;
         self.ceremonies
             .replace_ceremony_state(SESSIONS, key, &read.bytes, &data, OTP_RETENTION)
@@ -372,13 +385,10 @@ impl OtpService {
         };
         let previous = &current.session;
         self.admit_request(&previous.target).await?;
+        // The new code goes to the mailbox the request bound.
+        let to = self.open_delivery(*session_id, previous).await?.to;
         let (session, code) = self
-            .issue(
-                purpose,
-                *session_id,
-                &previous.target,
-                previous.destination.clone(),
-            )
+            .issue(purpose, *session_id, &previous.target, to)
             .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let email = Self::email(*session_id, &session);
@@ -414,16 +424,31 @@ impl OtpService {
         let Some(Read { session, .. }) = self.live(&session_id.to_string()).await? else {
             return Ok(None);
         };
-        let Some(destination) = session.destination else {
-            return Ok(None);
-        };
         if session.issue != issue || now >= session.expires_at {
             return Ok(None);
         }
+        let Delivery { code, to } = self.open_delivery(session_id, &session).await?;
+        let Some(destination) = to else {
+            return Ok(None);
+        };
+        Ok(Some(PendingCode {
+            purpose: session.purpose,
+            destination,
+            code: secrecy::SecretString::from(code),
+            expires_at: session.expires_at,
+        }))
+    }
+
+    /// The code and mailbox `session` seals for its current issue.
+    async fn open_delivery(
+        &self,
+        session_id: Uuid,
+        session: &StoredOtpSession,
+    ) -> Result<Delivery, OtpError> {
         let opened = crate::sealed_secret::open(
             self.delivery.keys.as_ref(),
-            &sealing_context(session_id, issue),
-            &session.sealed_code,
+            &sealing_context(session_id, session.issue),
+            &session.sealed_delivery,
         )
         .await
         .map_err(|e| match e {
@@ -437,14 +462,8 @@ impl OtpService {
             }
             other => OtpError::Internal(format!("open the code: {other}")),
         })?;
-        let code = String::from_utf8(opened.secret.to_vec())
-            .map_err(|_| OtpError::Sealed("the sealed code is not text".into()))?;
-        Ok(Some(PendingCode {
-            purpose: session.purpose,
-            destination,
-            code: secrecy::SecretString::from(code),
-            expires_at: session.expires_at,
-        }))
+        serde_json::from_slice(&opened.secret)
+            .map_err(|_| OtpError::Sealed("the sealed delivery is malformed".into()))
     }
 
     /// Count one request for `target`, refused past the limit.
@@ -475,10 +494,17 @@ impl OtpService {
         let code_hash =
             hash_code(&code).map_err(|e| OtpError::Internal(format!("hashing failed: {e}")))?;
         let issue = Uuid::now_v7();
-        let sealed_code = crate::sealed_secret::seal(
+        let delivery = zeroize::Zeroizing::new(
+            serde_json::to_vec(&Delivery {
+                code: code.clone(),
+                to: destination,
+            })
+            .map_err(|e| OtpError::Internal(format!("encode the delivery: {e}")))?,
+        );
+        let sealed_delivery = crate::sealed_secret::seal(
             self.delivery.keys.as_ref(),
             &sealing_context(session_id, issue),
-            code.as_bytes(),
+            &delivery,
         )
         .await
         .map_err(|e| OtpError::Internal(format!("seal the code: {e}")))?;
@@ -503,8 +529,7 @@ impl OtpService {
                 target: target.to_string(),
                 expires_at,
                 issue,
-                destination,
-                sealed_code,
+                sealed_delivery,
                 ended: false,
             },
             code,

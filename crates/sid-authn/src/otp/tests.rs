@@ -67,6 +67,7 @@ async fn request_for(
             OtpPurpose::ContactConfirmation,
             session,
             target,
+            target,
             CodeDestination::Email("box@sid.example.com"),
             |_| sid_core::models::AuditEntry::system("test", "code").into(),
         )
@@ -758,6 +759,76 @@ async fn requested_code_owes_its_email() {
     assert_eq!(secrecy::ExposeSecret::expose_secret(&pending.code), code);
 }
 
+/// The mailbox a code goes to is sealed with the code: a session whose
+/// target does not name the address holds the address nowhere in the clear,
+/// and its delivery still opens to that exact mailbox. Bug prevented: a
+/// protected contact's address lying readable in the shared ceremony state
+/// for the code's lifetime.
+#[tokio::test]
+async fn the_mailbox_is_sealed_with_the_code() {
+    let store = store().await;
+    let session = Uuid::now_v7();
+    request_for(&replica(&store), session, "contact:sealed")
+        .await
+        .unwrap();
+    let stored = store
+        .read_ceremony_state(SESSIONS, &session.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    let mailbox = b"box@sid.example.com";
+    assert!(
+        !stored.windows(mailbox.len()).any(|w| w == mailbox),
+        "the mailbox is stored in the clear"
+    );
+    let owed = owed_mails(&store).await;
+    let pending = replica(&store)
+        .pending_delivery(session, issue_of(&owed[0]), Timestamp::now())
+        .await
+        .unwrap()
+        .expect("the code is waiting for its email");
+    assert_eq!(pending.destination, "box@sid.example.com");
+}
+
+/// A command's request counts against the limit key it is given, apart from
+/// the target its code proves: codes for two targets under one key share the
+/// key's limit, and the targets' own counts stay untouched. Bug prevented: a
+/// limit about an address reset by proving another target for it.
+#[tokio::test]
+async fn a_request_counts_against_its_limit_key() {
+    let store = store().await;
+    let ask = |target: &'static str| {
+        let service = replica(&store);
+        async move {
+            service
+                .request_otp_recorded(
+                    OtpPurpose::ContactConfirmation,
+                    Uuid::now_v7(),
+                    target,
+                    "limit:one-mailbox",
+                    CodeDestination::Email("box@sid.example.com"),
+                    |_| sid_core::models::AuditEntry::system("test", "code").into(),
+                )
+                .await
+        }
+    };
+    for target in ["contact:a", "contact:b", "contact:a"] {
+        assert!(matches!(ask(target).await, Ok(Issuance::Issued(_))));
+    }
+    assert!(matches!(
+        ask("contact:c").await,
+        Err(OtpError::RateLimited { .. })
+    ));
+    assert_eq!(
+        store
+            .read_count(REQUESTS, "limit:one-mailbox")
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(store.read_count(REQUESTS, "contact:a").await.unwrap(), 0);
+}
+
 /// An address that routes to no account gets a session and a mail work like
 /// any other, so neither tells the two apart, but the work sends nothing:
 /// there is no mailbox to send it to.
@@ -978,10 +1049,10 @@ async fn code_sealed_to_another_issue_is_refused() {
             .unwrap(),
     )
     .unwrap();
-    session.sealed_code = crate::sealed_secret::seal(
+    session.sealed_delivery = crate::sealed_secret::seal(
         crate::test_support::key_manager().as_ref(),
         &sealing_context(result.session_id, Uuid::now_v7()),
-        b"12345678",
+        br#"{"code":"12345678","to":"foreign@example.com"}"#,
     )
     .await
     .unwrap();
