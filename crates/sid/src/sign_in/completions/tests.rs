@@ -493,6 +493,47 @@ async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
     // Over the snapshot it was resolved against, it commits.
     complete("reference-current", Some(&second)).await.unwrap();
     assert_eq!(storage.list_sessions(&id).await.unwrap().len(), 1);
+
+    // An answer by reference carrying its disclosure, delivered twice: one
+    // session, and the kept snapshot it repeats is left exactly as it was,
+    // neither reread nor rewritten after the commit.
+    let presented = sid_core::models::admitted_disclosure::Presented {
+        revision: second.revision,
+        complete: second.complete,
+        root: second.root,
+        assurance: second.assurance,
+        values: second.values.clone(),
+        decision: None,
+        source: None,
+        by_reference: true,
+    };
+    for _ in 0..2 {
+        sign_in
+            .admitted_sign_in(
+                &fixed_policy(),
+                &record.profile,
+                record.assignment,
+                None,
+                &password_evidence(),
+                Some("app"),
+                Some(AdmittedCompletion {
+                    own_profile: false,
+                    held_from: Some(&second),
+                    disclosure: Some(&presented),
+                    ..federated_return("reference-disclosed")
+                }),
+                Some(CLIENT_IP),
+                AttemptContext::default(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(storage.list_sessions(&id).await.unwrap().len(), 2);
+    assert_eq!(
+        storage.admitted_disclosure(id).await.unwrap(),
+        Some(second.clone()),
+        "the snapshot the reference repeats stands as kept"
+    );
 }
 
 /// `id`'s enrolled TOTP, the protection its sign-ins owe.

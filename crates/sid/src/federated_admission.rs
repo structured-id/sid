@@ -743,11 +743,21 @@ pub async fn admit(
     // proved for the same revision signs nothing in; one that only repeats
     // or adds within it goes on, and is kept once its session commits.
     if let Some(presented) = admitted.presented() {
-        let kept = storage
-            .admitted_disclosure(admitted.record.profile.id)
-            .await
-            .map_err(unavailable)?;
-        match AdmittedDisclosure::merge(admitted.record.profile.id, kept.as_ref(), presented) {
+        // An answer by reference is checked against the snapshot it was
+        // resolved against, already read; an inline answer reads what is
+        // kept now.
+        let read;
+        let kept = match &admitted.held_from {
+            Some(held) => Some(held),
+            None => {
+                read = storage
+                    .admitted_disclosure(admitted.record.profile.id)
+                    .await
+                    .map_err(unavailable)?;
+                read.as_ref()
+            }
+        };
+        match AdmittedDisclosure::merge(admitted.record.profile.id, kept, presented) {
             Ok(_) => {}
             // A reference to a form the kept revision lost since the offer:
             // the identity stands for its existing record, the fields do not.
