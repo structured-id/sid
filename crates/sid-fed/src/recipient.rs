@@ -474,14 +474,25 @@ fn issued_by_now(
 /// every certificate and list is checked as the recipient checks any.
 #[async_trait::async_trait]
 pub trait OrganizationPublications: Send + Sync {
-    /// What `organization` publishes now; `Ok(None)` when no location of its
-    /// publication is known to this installation.
-    async fn fetch(&self, organization: Uuid) -> Result<Option<PlatformCaSet>, String>;
+    /// The one publication of `organization` that lists exactly the
+    /// certificate `issuer` among its generations, with the current CRL
+    /// (DER) of that generation read from that same publication: one
+    /// location answers both, so a publication without the certificate
+    /// never hides another that has it, nor lends it another one's list.
+    /// `Ok(None)` when no known location publishes that certificate.
+    async fn issuer_status(
+        &self,
+        organization: Uuid,
+        issuer: &[u8],
+    ) -> Result<Option<PublishedIssuer>, String>;
+}
 
-    /// The current CRL (DER) of `organization`'s generation `generation`,
-    /// read apart from its publication; `Ok(None)` when no location of it is
-    /// known to this installation.
-    async fn crl(&self, organization: Uuid, generation: u32) -> Result<Option<Vec<u8>>, String>;
+/// An organization's publication listing an issuer's certificate, and the
+/// CRL of that certificate's generation read from the same location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedIssuer {
+    pub publication: PlatformCaSet,
+    pub crl: Vec<u8>,
 }
 
 /// The recipient side of one installation over its store.
@@ -580,44 +591,30 @@ impl<V: Verdict> Recipient<V> {
                 return false;
             }
         }
-        let published = match publications.fetch(organization).await {
-            Ok(Some(published)) => published,
-            Ok(None) => return false,
-            Err(reason) => {
-                tracing::warn!(%organization, %reason, "organization publication not read");
-                backoff(
-                    &mut self
-                        .publication_failed_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                return false;
-            }
-        };
-        // The generation is the one whose certificate issued the passport;
-        // its status is read apart from the publication.
-        let Some(generation) = published
+        let PublishedIssuer { publication, crl } =
+            match publications.issuer_status(organization, issuer).await {
+                Ok(Some(published)) => published,
+                Ok(None) => return false,
+                Err(reason) => {
+                    tracing::warn!(%organization, %reason, "organization publication not read");
+                    backoff(
+                        &mut self
+                            .publication_failed_at
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    return false;
+                }
+            };
+        // The generation is the one whose certificate issued the passport,
+        // listed by the very publication its list came from.
+        if !publication
             .generations
             .iter()
-            .find(|g| g.certificate == issuer && g.state != PlatformCaState::Withdrawn)
-            .map(|g| g.generation)
-        else {
+            .any(|g| g.certificate == issuer && g.state != PlatformCaState::Withdrawn)
+        {
             return false;
-        };
-        let crl = match publications.crl(organization, generation).await {
-            Ok(Some(crl)) => crl,
-            Ok(None) => return false,
-            Err(reason) => {
-                tracing::warn!(%organization, %reason, "organization list not read");
-                backoff(
-                    &mut self
-                        .publication_failed_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                return false;
-            }
-        };
+        }
         match self
             .record_issuer_status(allocation, organization, issuer, chain, &crl, at)
             .await

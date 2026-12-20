@@ -409,24 +409,20 @@ impl Published {
 
 #[async_trait::async_trait]
 impl OrganizationPublications for Published {
-    async fn fetch(&self, organization: Uuid) -> Result<Option<PlatformCaSet>, String> {
+    async fn issuer_status(
+        &self,
+        organization: Uuid,
+        issuer: &[u8],
+    ) -> Result<Option<PublishedIssuer>, String> {
         assert_eq!(organization, source(), "the passport's own organization");
+        assert_eq!(issuer, organization_ca(), "the passport's issuer");
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.answer
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|published| published.map(|p| p.set))
-    }
-
-    async fn crl(&self, organization: Uuid, generation: u32) -> Result<Option<Vec<u8>>, String> {
-        assert_eq!(organization, source(), "the passport's own organization");
-        assert_eq!(generation, 1, "the generation that issued the passport");
-        self.answer
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|published| published.map(|p| p.crl))
+        self.answer.lock().unwrap().clone().map(|published| {
+            published.map(|p| PublishedIssuer {
+                publication: p.set,
+                crl: p.crl,
+            })
+        })
     }
 }
 
