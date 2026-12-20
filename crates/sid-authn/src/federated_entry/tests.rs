@@ -302,7 +302,7 @@ struct Recorder(std::sync::Mutex<Vec<String>>);
 
 #[async_trait::async_trait]
 impl EntrySigner for Recorder {
-    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<Vec<u8>, String> {
+    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<SignedRequest, String> {
         let signed = json!({
             "payload": format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}",
@@ -318,7 +318,11 @@ impl EntrySigner for Recorder {
             "signatures": [],
         });
         self.0.lock().unwrap().push(signed.to_string());
-        Ok(serde_json::to_vec(&signed).unwrap())
+        // A held answer offered is kept as the entry's condition, as given.
+        Ok(SignedRequest {
+            statement: serde_json::to_vec(&signed).unwrap(),
+            condition: entry.held_answer.map(<[u8]>::to_vec),
+        })
     }
 }
 
@@ -395,6 +399,7 @@ async fn an_entry_returns_the_subject_and_its_evidence() {
     let request = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(300)),
+        held_answer: None,
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -512,10 +517,12 @@ async fn a_return_names_what_its_entry_requested() {
             acr: Some(AuthLevel::Standard),
             max_age: None,
             claims: Vec::new(),
+            held_answer: None,
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
+            held_answer: None,
             claims: vec![sid_core::models::consent::ClaimRequest::optional(
                 "phone_number",
                 sid_core::models::consent::ClaimType::Data,
@@ -664,6 +671,7 @@ async fn auth_time_is_required() {
             acr: None,
             max_age: Some(Duration::from_secs(60)),
             claims: Vec::new(),
+            held_answer: None,
         },
         EntryRequest::default(),
     ] {
@@ -709,6 +717,7 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
     let asked = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(120)),
+        held_answer: None,
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,

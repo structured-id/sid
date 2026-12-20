@@ -100,13 +100,27 @@ pub struct SignedEntry<'a> {
     pub not_after: Timestamp,
     /// The claims the entry asks for, exactly as retained with it.
     pub claims: &'a [sid_core::models::consent::ClaimRequest],
+    /// The answer the requesting site already holds for the known Binding
+    /// this entry is for, as its signer encodes it; none for an unknown
+    /// Binding.
+    pub held_answer: Option<&'a [u8]>,
 }
 
-/// The requesting site's key signing an entry's disclosure request: the
-/// signed statement (a General JWS JSON object) for exactly `entry`.
+/// An entry's signed disclosure request and, when it offers a held answer,
+/// the condition to keep with the entry until its return is verified, as
+/// the signer encodes it. Neither is read here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRequest {
+    /// The signed statement: a General JWS JSON object.
+    pub statement: Vec<u8>,
+    pub condition: Option<Vec<u8>>,
+}
+
+/// The requesting site's key signing an entry's disclosure request for
+/// exactly `entry`.
 #[async_trait::async_trait]
 pub trait EntrySigner: Send + Sync {
-    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<Vec<u8>, String>;
+    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<SignedRequest, String>;
 }
 
 /// What the request asks the issuer for, beyond the subject.
@@ -122,6 +136,10 @@ pub struct EntryRequest {
     /// exactly as asked: the entry admits nobody whose presentation does not
     /// prove the required ones.
     pub claims: Vec<sid_core::models::consent::ClaimRequest>,
+    /// The answer this installation already holds for the known Binding the
+    /// entry is for, as the site's signer encodes it, offered as the signed
+    /// request's condition; none for an unknown Binding.
+    pub held_answer: Option<Vec<u8>>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry
@@ -142,6 +160,8 @@ struct Pending {
     request: EntryRequest,
     /// The entry's end, fixed when it started; no later step extends it.
     deadline: Timestamp,
+    /// The condition the signed request offered, kept for the return.
+    condition: Option<Vec<u8>>,
 }
 
 /// How far a returned entry has come, kept under the browser's binding so a
@@ -221,6 +241,9 @@ pub struct Returned {
     /// The verifier context a presentation of this entry must name: the
     /// redirect URI the entry was started for, exactly as it was sent.
     pub verifier_context: String,
+    /// The condition the entry's signed request offered, as its signer
+    /// encoded it; none when it offered no held answer.
+    pub condition: Option<Vec<u8>>,
 }
 
 /// Why an entry did not complete. Every case completes nothing.
@@ -371,9 +394,10 @@ impl FederatedEntry {
         let challenge = pkce_challenge(&code_verifier);
         let deadline = Timestamp::now()
             + SignedDuration::try_from(PENDING_TTL).expect("the pending lifetime fits");
+        let mut condition = None;
         let claims = match signer {
             Some(signer) => {
-                let statement = signer
+                let signed = signer
                     .disclosure_request(&SignedEntry {
                         issuer: &self.trusted.issuer,
                         client_id: &self.trusted.client_id,
@@ -383,10 +407,12 @@ impl FederatedEntry {
                         code_challenge: &challenge,
                         not_after: deadline,
                         claims: &request.claims,
+                        held_answer: request.held_answer.as_deref(),
                     })
                     .await
                     .map_err(EntryError::Signer)?;
-                let statement: serde_json::Value = serde_json::from_slice(&statement)
+                condition = signed.condition;
+                let statement: serde_json::Value = serde_json::from_slice(&signed.statement)
                     .map_err(|e| EntryError::Signer(format!("the signed request: {e}")))?;
                 Some(
                     serde_json::json!({
@@ -436,6 +462,7 @@ impl FederatedEntry {
                     continuation: continuation.to_owned(),
                     request: request.clone(),
                     deadline,
+                    condition,
                 }),
                 deadline,
             )
@@ -667,6 +694,7 @@ impl FederatedEntry {
                         presentation: presentation.clone(),
                         challenge: pending.nonce.clone(),
                         verifier_context: pending.redirect_uri.clone(),
+                        condition: pending.condition.clone(),
                     });
                 }
             }
