@@ -346,6 +346,9 @@ struct RecordedPresentations {
     /// The confirmations without value each proof was given, by name, and
     /// the claims it was told are verified.
     attested: std::sync::Mutex<Vec<(Vec<String>, Vec<String>)>>,
+    /// The claims whose value this owner holds no confirmation event of,
+    /// though the Profile marks it verified.
+    unconfirmed: std::sync::Mutex<Vec<String>>,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -358,6 +361,7 @@ impl RecordedPresentations {
             requested: Default::default(),
             opened: Default::default(),
             attested: Default::default(),
+            unconfirmed: Default::default(),
             storage,
         }
     }
@@ -511,11 +515,18 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             })
             .collect();
         let openings = fake_openings(&source, None);
+        let unconfirmed = self.unconfirmed.lock().unwrap().clone();
+        let confirmed = openings
+            .iter()
+            .map(|o| o.name.clone())
+            .filter(|name| !unconfirmed.contains(name))
+            .collect();
         Ok(crate::oauth::ReviewedSource {
             root: fake_root(&source),
             source,
             kept,
             openings,
+            confirmed,
         })
     }
 
@@ -1990,6 +2001,35 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap(),
     );
     let id = oauth.hold_for_consent(&held).await.unwrap();
+    // The source marks the value verified but holds no confirmation event of
+    // it: the confirmation is unavailable, placed nowhere and not offered,
+    // which is no refusal. Bug prevented: a confirmation offered on the
+    // review that only the source's seal finds unprovable, answered stale
+    // on every repeat.
+    presented
+        .unconfirmed
+        .lock()
+        .unwrap()
+        .push("family_name".into());
+    let unprovable = oauth
+        .review_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !unprovable
+            .presentable
+            .iter()
+            .flat_map(|p| &p.inclusions)
+            .any(|i| i.name == "family_name"),
+        "no place for a confirmation the source cannot prove, so no sharing of it is offered"
+    );
+    presented.unconfirmed.lock().unwrap().clear();
     let review = oauth
         .review_consent(
             &sign_in,

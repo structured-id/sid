@@ -201,6 +201,11 @@ pub struct ReviewedSource {
     /// claims reviewed, which the holder's client checks before it approves
     /// presenting it.
     pub openings: Vec<sid_core::models::binding_disclosure::FieldOpening>,
+    /// The claims whose value in this version the owner holds a standing
+    /// confirmation event of: only these can be shared as a confirmation
+    /// without the value or as a value with its verification. A value
+    /// marked verified without such an event is shared as a bare value.
+    pub confirmed: Vec<String>,
 }
 
 /// The recipient's approved disclosure a sign-in presents as it stands,

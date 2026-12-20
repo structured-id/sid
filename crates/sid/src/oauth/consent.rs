@@ -523,6 +523,11 @@ impl OAuth {
                     ConsentError::Store(SidError::Unavailable(cause))
                 }
             })?;
+        // A verification is offered only where the owner holds a standing
+        // confirmation event of exactly that value: without one the value
+        // is shared bare, and the confirmation alone or the verified value is
+        // simply unavailable, never a refusal.
+        let values = confirmed_by_owner(values, &version.confirmed);
         // The client's own requests, then each claim the disclosure decides
         // that the client does not ask about, with its conditions: the
         // holder reviews the whole replacement for the recipient.
@@ -549,7 +554,7 @@ impl OAuth {
         let inclusions = version
             .openings
             .iter()
-            .filter(|o| attested.contains(&o.name))
+            .filter(|o| attested.contains(&o.name) && version.confirmed.contains(&o.name))
             .map(inclusion_of)
             .collect();
         let openings: Vec<FieldOpening> = version
@@ -1172,6 +1177,25 @@ fn attested_names(operation: &AuthorizationOperation, verifiable: bool) -> Vec<S
         .filter(|r| super::authorization::provable(r, verifiable))
         .map(|r| r.claim_name.clone())
         .collect()
+}
+
+/// `values` as the evidence owner can prove them: a verification only for
+/// the claims in `confirmed`, the ones whose value it holds a standing
+/// confirmation event of. Any other value keeps its value without a
+/// verification, and a confirmation without the value it cannot prove is
+/// dropped; nothing is invented.
+fn confirmed_by_owner(
+    mut values: sid_core::models::consent::ClaimValues,
+    confirmed: &[String],
+) -> sid_core::models::consent::ClaimValues {
+    let proven = |name: &str| confirmed.iter().any(|c| c == name);
+    for (name, value) in &mut values.values {
+        if !proven(name) {
+            value.verified = None;
+        }
+    }
+    values.confirmed.retain(|(name, _)| proven(name));
+    values
 }
 
 /// `opening`'s place at its root without its value or salt: its typed
