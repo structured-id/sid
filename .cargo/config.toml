@@ -1,0 +1,6 @@
+# The workspace's test binaries carry more than 16 MB of unwind tables,
+# more than the Apple linker's compact unwind format can encode; it then
+# falls back to the DWARF `__eh_frame` tables for them anyway and warns.
+# They are linked straight to those DWARF tables instead.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-no_compact_unwind"]
