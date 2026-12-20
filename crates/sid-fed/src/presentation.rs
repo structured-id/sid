@@ -823,7 +823,23 @@ impl Statement {
         let condition = expected
             .condition
             .ok_or(refused("that was not asked for"))?;
-        let held = &condition.held;
+        let request = &condition.request;
+        // The condition this entry actually offered, in the very request
+        // whose claims the presentation must answer.
+        let offered = request
+            .held_disclosure
+            .ok_or(refused("that was not asked for"))?;
+        let same_claims = request.claims.len() == expected.claims.len()
+            && request
+                .claims
+                .iter()
+                .all(|c| expected.claims.iter().any(|e| e.claim_name == c.name));
+        if !same_claims {
+            return Err(refused("for another request than the pending one"));
+        }
+        // One projection of the held answer on this request decides the
+        // match, the decision and the evidence carried.
+        let held = condition.held.projected(request);
         if held.source != source
             || held.binding != self.binding
             || held.root != self.merkle_root
@@ -835,34 +851,20 @@ impl Statement {
         }
         let derived = held
             .condition(&crate::held_disclosure::ConditionContext {
-                request: &condition.request,
+                request,
                 recipient: expected.recipient,
             })
             .ok_or(refused("to a held answer that cannot be read"))?;
-        let same: bool = reference.ct_eq(&derived).into();
-        if !same {
+        let offered_held: bool = offered.ct_eq(&derived).into();
+        let answered_offer: bool = reference.ct_eq(&offered).into();
+        if !(offered_held && answered_offer) {
             return Err(refused("to another answer than the one held"));
         }
-        // A narrower request reuses its own subset of the held answer.
-        let asked = |name: &String| expected.claims.iter().any(|c| c.claim_name == *name);
-        let disclosed_fields: Map<String, Value> = held
-            .disclosed_fields
-            .iter()
-            .filter(|(name, _)| asked(name))
-            .map(|(name, field)| (name.clone(), field.clone()))
-            .collect();
-        let attestation_entries: Map<String, Value> = held
-            .attestations
-            .iter()
-            .filter(|(name, _)| asked(name))
-            .map(|(name, entry)| (name.clone(), entry.clone()))
-            .collect();
-        let attestations =
-            read_attestations(&attestation_entries, &disclosed_fields, &self.declined)?;
+        let attestations = held.presented_attestations()?;
         Ok(std::borrow::Cow::Owned(Self {
-            disclosed_fields,
+            disclosed_fields: held.disclosed_fields,
             attestations,
-            attestation_entries,
+            attestation_entries: held.attestations,
             ..self.clone()
         }))
     }
@@ -888,7 +890,7 @@ impl Statement {
 
     /// [`Self::admit`] with the evidence of `effective`, this statement as
     /// [`Self::effective`] resolved it once for the same request.
-    pub fn admit_with(
+    pub(crate) fn admit_with(
         &self,
         effective: &Self,
         passport: &Passport,
@@ -1141,7 +1143,7 @@ impl Presented {
     /// as [`Statement::effective`] resolved it once for the same request
     /// and passport. The holder's proof is always over the statement as
     /// received.
-    pub fn complete_with(
+    pub(crate) fn complete_with(
         &self,
         effective: &Statement,
         verdict: &impl Verdict,

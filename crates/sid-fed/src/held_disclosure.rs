@@ -140,6 +140,41 @@ impl HeldAnswer {
         })
     }
 
+    /// This answer as it answers `request` alone: the requested fields'
+    /// evidence and refusals, and complete only when the answer was the
+    /// whole snapshot and the request names every field and refusal of it.
+    /// A narrower request reuses its own subset, never presented as whole.
+    /// Both the recipient and the source derive a condition from this
+    /// projection, so a refusal or field outside the request neither blocks
+    /// a match nor makes a narrow answer look complete.
+    pub fn projected(&self, request: &DisclosureRequest) -> Self {
+        let asked = |name: &str| request.claims.iter().any(|c| c.name == name);
+        let keep = |map: &Map<String, Value>| -> Map<String, Value> {
+            map.iter()
+                .filter(|(name, _)| asked(name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        };
+        let covers_all = self.disclosed_fields.keys().all(|n| asked(n))
+            && self.attestations.keys().all(|n| asked(n))
+            && self.declined.iter().all(|n| asked(n));
+        Self {
+            source: self.source,
+            binding: self.binding,
+            revision: self.revision,
+            complete: self.complete && covers_all,
+            root: self.root,
+            declined: self
+                .declined
+                .iter()
+                .filter(|name| asked(name))
+                .cloned()
+                .collect(),
+            disclosed_fields: keep(&self.disclosed_fields),
+            attestations: keep(&self.attestations),
+        }
+    }
+
     /// The decision this answer was accepted under, without a reference.
     pub fn decision(&self) -> DisclosureDecision {
         DisclosureDecision {
@@ -158,12 +193,18 @@ impl HeldAnswer {
         )
     }
 
-    /// The condition naming this answer in the entry `context`: a digest
+    /// The condition naming this answer in the entry `context`, derived
+    /// from its projection on that entry's request: a digest
     /// bound to that entry's verifier context and nonce, over the request's
     /// verified context and terms and the exact evidence this answer gives
     /// each requested claim. An answer that cannot be read gives none: its
     /// holder then omits the condition and receives an ordinary delivery.
     pub fn condition(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
+        self.projected(context.request).digest(context)
+    }
+
+    /// The digest of this answer, already projected on `context`'s request.
+    fn digest(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
         let attestations = self.presented_attestations().ok()?;
         let request = context.request;
         let mut e = Encoder(Sha256::new());
