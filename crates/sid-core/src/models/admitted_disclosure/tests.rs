@@ -217,6 +217,30 @@ fn a_reference_joins_only_its_kept_revision() {
         AdmittedDisclosure::merge(local_reference, Some(&r2), by_reference(1)),
         Err(MergeError::ReferenceLost)
     );
+    // The same revision and root, but the verified form lost: only the
+    // address alone is kept. A reference to the verified address cannot
+    // rebuild it.
+    let verified = Presented {
+        by_reference: true,
+        values: vec![AdmittedValue {
+            verification: Some(verification(100, None)),
+            evidence: FieldEvidence::default(),
+            ..email.clone()
+        }],
+        ..presented(1, false, 7, Vec::new())
+    };
+    let plain = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, true, 7, vec![email.clone()]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        AdmittedDisclosure::merge(local_reference, Some(&plain), verified),
+        Err(MergeError::ReferenceLost)
+    );
 }
 
 fn kept(merged: Merged) -> AdmittedDisclosure {

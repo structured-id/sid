@@ -628,6 +628,12 @@ impl AdmittedDisclosure {
         if presented.source != kept.source {
             return Err(MergeError::Contradicts);
         }
+        // A reference establishes nothing the kept revision does not hold
+        // in the same form: with a form lost since it was offered, it cannot
+        // rebuild it by joining parts.
+        if presented.by_reference && !covered(&presented.values, &kept.values) {
+            return Err(MergeError::ReferenceLost);
+        }
         if presented.revision < kept.revision {
             return Ok(Merged::Kept);
         }

@@ -837,11 +837,22 @@ impl ConsentRecord {
     pub fn within(&self, current: &ClaimValues) -> Self {
         let mut held = self.clone();
         for grant in held.grants.iter_mut().filter(|g| g.is_active()) {
+            let Some(approved) = &grant.disclosed else {
+                continue;
+            };
             let supported = disclosed_for(
                 &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
                 current,
             );
-            if grant.disclosed.is_some() && supported != grant.disclosed {
+            // The same value still holds, and the verification the grant
+            // states, if any, still stands. A verification the snapshot
+            // gained since is not added to a grant approved without it,
+            // nor does it withdraw the value the grant approved.
+            let holds = supported.as_ref().is_some_and(|now| {
+                now.value == approved.value
+                    && (approved.verified.is_none() || now.verified == approved.verified)
+            });
+            if !holds {
                 grant.disclosed = None;
             }
         }

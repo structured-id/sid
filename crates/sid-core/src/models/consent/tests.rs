@@ -277,6 +277,63 @@ fn test_a_consent_discloses_only_what_the_kept_snapshot_holds() {
     assert_eq!(disclosed(&consent, "email").as_deref(), Some(address));
 }
 
+// A grant approved for the address alone keeps it when the same revision
+// later gains the source's confirmation of that address: the grant stays as
+// approved, without the confirmation and without a new review. A grant
+// that stated a verification loses its value once that verification no
+// longer stands. Bug prevented: a second proof of the same address taking
+// the address away from a client that was given it.
+#[test]
+fn test_a_gained_verification_keeps_a_grant_as_approved() {
+    use super::super::admitted_disclosure::{AdmittedValue, AdmittedVerification};
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let address = "alice@sid.example.com";
+    let now = jiff::Timestamp::now().as_second();
+    let verified_email = |verified: bool| {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: Some(address.into()),
+            verification: verified.then(|| AdmittedVerification {
+                method: "email_code".into(),
+                assurance_level: "basic".into(),
+                verified_at: now - 60,
+                valid_until: None,
+            }),
+            evidence: Default::default(),
+        }];
+        claim_values(&reference, None, None, Some(&kept))
+    };
+    let consent_with = |verified: Option<bool>| {
+        let mut consent = ConsentRecord::new(reference.id, "x");
+        consent.status = ConsentStatus::Active;
+        let mut grant = ClaimGrant::new(consent.id, "email", ClaimType::Data, ConsentMode::Static);
+        grant.disclosed = Some(DisclosedValue {
+            value: address.into(),
+            verified,
+        });
+        consent.grants.push(grant);
+        consent
+    };
+    let disclosed = |held: &ConsentRecord| held.grants[0].disclosed.clone();
+    // Approved for the address alone; the snapshot gains the confirmation.
+    let alone = consent_with(None);
+    assert_eq!(
+        disclosed(&alone.within(&verified_email(true))),
+        disclosed(&alone),
+        "kept as approved, no confirmation added"
+    );
+    // Approved verified; the snapshot no longer states the verification.
+    let verified = consent_with(Some(true));
+    assert_eq!(disclosed(&verified.within(&verified_email(false))), None);
+    assert_eq!(
+        disclosed(&verified.within(&verified_email(true))),
+        disclosed(&verified)
+    );
+}
+
 // A Federated reference states a verification only from its source's
 // verified evidence, while it stands: a verified email answers a value
 // request, a verification request and one requiring the verification; an
