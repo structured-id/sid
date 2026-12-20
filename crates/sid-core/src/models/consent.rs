@@ -637,9 +637,12 @@ pub fn disclosed_for(request: &ClaimRequest, values: &ClaimValues) -> Option<Dis
             return None;
         }
         ClaimType::Data => value.clone(),
+        // A verification is stated only where it is known: a known `false`
+        // answers it, a value whose verification nobody stated does not
+        // (no answer, never a refusal or `false`).
         ClaimType::Attestation => DisclosedValue {
             value: String::new(),
-            verified: value.verified,
+            verified: Some(value.verified?),
         },
     })
 }
@@ -903,18 +906,13 @@ impl ConsentRecord {
     /// of the new revision, so nothing is rewritten until a whole snapshot
     /// replaces it.
     pub fn subscribed_delivery_from(&self, current: &ClaimValues) -> Option<Vec<DisclosureUpdate>> {
-        // A confirmation alone is known only to a grant of the verification.
-        let unknown = |grant: &ClaimGrant| {
-            !current
-                .values
-                .iter()
-                .any(|(name, _)| *name == grant.claim_name)
-                && !(grant.claim_type == ClaimType::Attestation
-                    && current
-                        .confirmed
-                        .iter()
-                        .any(|(name, _)| *name == grant.claim_name))
-        };
+        // A part answers a grant only in the form the grant decided: an
+        // address without its verification answers no grant of the
+        // verification or of the verified address, and a confirmation alone
+        // only a grant of the verification. What a part leaves unanswered is
+        // not removed by it.
+        let unknown =
+            |grant: &ClaimGrant| disclosed_for(&grant.decided_request(), current).is_none();
         if !current.whole && self.grants.iter().any(|g| g.is_active() && unknown(g)) {
             return None;
         }

@@ -9045,8 +9045,6 @@ checksum = "e9f58ad685a2945c7c063f5d69b5c27105d75bb85c740380d8fc64e79a098417"
 dependencies = [
  "const-oid 0.10.3",
  "der 0.8.3",
- "sha1",
- "signature 3.0.0",
  "spki 0.8.1",
  "tls_codec",
 ]

@@ -600,7 +600,7 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         held: Option<&sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
     ) -> Result<crate::oauth::ReviewedSource, crate::oauth::PresentationRefused> {
         use sid_core::models::consent::{ClaimRequest, ClaimSubscription, ClaimType};
-        let (_, source) = self.version(profile).await;
+        let (values, source) = self.version(profile).await;
         let decisions = held
             .map(|held| {
                 let sealed = String::from_utf8(held.sealed.clone()).unwrap();
@@ -619,10 +619,18 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             })
             .collect();
         let openings = fake_openings(&source, None);
+        // As an owner confirms only a contact whose code its mailbox
+        // returned: a value the Profile holds verified, never a name.
         let unconfirmed = self.unconfirmed.lock().unwrap().clone();
         let confirmed = openings
             .iter()
             .map(|o| o.name.clone())
+            .filter(|name| {
+                values
+                    .values
+                    .iter()
+                    .any(|(held, value)| held == name && value.verified == Some(true))
+            })
             .filter(|name| !unconfirmed.contains(name))
             .collect();
         Ok(crate::oauth::ReviewedSource {
@@ -1460,15 +1468,17 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         vec![("family_name".to_owned(), "Prudnikov".to_owned())],
         "the value held before, as a value"
     );
-    // An optional verification is offered too: the value grant held for the
-    // same field does not answer it, so the holder decides it, and nothing
-    // is presented before that decision.
+    // An optional verification of a field whose verification the snapshot
+    // does not state is neither answered nor offered: the value grant held
+    // for the same field does not answer it, and with no verification known
+    // there is nothing for the holder to decide, so no consent is owed for
+    // it and nothing about it is presented.
     let count = presented.asked.lock().unwrap().len();
     let optional = vec![ClaimRequest::optional(
         "family_name",
         ClaimType::Attestation,
     )];
-    assert!(matches!(
+    assert!(!matches!(
         oauth
             .authorize_with(
                 &client,
@@ -1481,7 +1491,11 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .unwrap(),
         crate::oauth::authorization::Authorized::ConsentOwed(_)
     ));
-    assert_eq!(presented.asked.lock().unwrap().len(), count);
+    // The entry goes on under the held grants; the one presentation asks
+    // nothing of the verification.
+    let asked = presented.asked.lock().unwrap()[count..].to_vec();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].as_ref().unwrap().0.is_empty(), "{asked:?}");
     assert!(unchanged(
         i.storage
             .get_consent_by_client(profile.id, &client.client_id)
@@ -2080,18 +2094,36 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         review.shown
     );
 
-    // A required confirmation of the family name without its value: the
-    // review places the field by its commitment and path alone, never the
+    // A required confirmation of the email without its value, the holder's
+    // primary address confirmed by a code its mailbox returned: the review
+    // places the field by its commitment and path alone, never the
     // address; a place other than the review's is refused; the approval
     // with the place as the holder's client checked it continues into a
     // proof given that place and told the claim is verified, with no value
     // opened for it. Bug prevented: an address reaching a page that does not
     // share it, a substituted path presented, or a confirmation presented
     // without the source told to sign it.
-    let alone = vec![ClaimRequest::required(
-        "family_name",
-        ClaimType::Attestation,
-    )];
+    let confirmed_at = jiff::Timestamp::now();
+    i.storage
+        .create_profile_email(
+            &sid_core::models::ProfileEmail {
+                id: sid_core::models::ProfileEmailId::new(),
+                profile_id: ann.id,
+                email: "ann@sid.example.com".into(),
+                label: sid_core::models::EmailLabel::default(),
+                custom_label: None,
+                is_primary: true,
+                verified: true,
+                verified_at: Some(confirmed_at),
+                code_confirmed_at: Some(confirmed_at),
+                created_at: confirmed_at,
+                updated_at: confirmed_at,
+            },
+            AuditEntry::system("test", "confirmed email").into(),
+        )
+        .await
+        .unwrap();
+    let alone = vec![ClaimRequest::required("email", ClaimType::Attestation)];
     let held = owed(
         oauth
             .authorize_with(
@@ -2110,11 +2142,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // which is no refusal. Bug prevented: a confirmation offered on the
     // review that only the source's seal finds unprovable, answered stale
     // on every repeat.
-    presented
-        .unconfirmed
-        .lock()
-        .unwrap()
-        .push("family_name".into());
+    presented.unconfirmed.lock().unwrap().push("email".into());
     let unprovable = oauth
         .review_consent(
             &sign_in,
@@ -2130,10 +2158,10 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .presentable
             .iter()
             .flat_map(|p| &p.inclusions)
-            .any(|i| i.name == "family_name"),
+            .any(|i| i.name == "email"),
         "no place for a confirmation the source cannot prove, so no sharing of it is offered"
     );
-    assert_eq!(unprovable.unavailable, ["family_name"]);
+    assert_eq!(unprovable.unavailable, ["email"]);
     // The values shown stay the Profile's own: the commit rereads the same
     // review, and a later decision is not stale for it.
     assert_eq!(
@@ -2163,20 +2191,20 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .unwrap();
     let placed = review.presentable.clone().unwrap();
     assert!(
-        !placed.openings.iter().any(|o| o.name == "family_name"),
+        !placed.openings.iter().any(|o| o.name == "email"),
         "no value opened for a confirmation alone"
     );
     let inclusion = placed
         .inclusions
         .iter()
-        .find(|i| i.name == "family_name")
+        .find(|i| i.name == "email")
         .unwrap()
         .clone();
     let (_, source) = presented.version(session.profile_id).await;
     assert_eq!(fake_root(&source), placed.root, "the version reviewed");
     let opening = fake_openings(&source, None)
         .into_iter()
-        .find(|o| o.name == "family_name")
+        .find(|o| o.name == "email")
         .unwrap();
     assert_eq!(
         inclusion.commitment,
@@ -2270,10 +2298,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     assert_eq!(recorded.len(), count + 1, "one proof made");
     assert_eq!(
         recorded.last().unwrap(),
-        &(
-            vec!["family_name".to_owned()],
-            vec!["family_name".to_owned()]
-        )
+        &(vec!["email".to_owned()], vec!["email".to_owned()])
     );
     assert!(
         !presented
@@ -2283,8 +2308,8 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .last()
             .unwrap()
             .iter()
-            .any(|(name, _)| name == "family_name"),
-        "the family name is confirmed, not opened"
+            .any(|(name, _)| name == "email"),
+        "the address is confirmed, not opened"
     );
 }
 
