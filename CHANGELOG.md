@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.95](https://github.com/structured-id/sid/compare/v0.2.94...v0.2.95) - 2026-12-21
+
+### Added
+
+- *(federation)* refer a sign-in to the answer a site already holds ([#1169](https://github.com/structured-id/sid/pull/1169))
+- *(oauth)* present a field confirmation without its value to a site ([#1161](https://github.com/structured-id/sid/pull/1161))
+- *(storage)* keep field evidence with its approved disclosure ([#1159](https://github.com/structured-id/sid/pull/1159))
+- *(account)* confirm an email contact with a code ([#1157](https://github.com/structured-id/sid/pull/1157))
+- *(storage)* one approved disclosure per Binding, committed by its evidence owner ([#1152](https://github.com/structured-id/sid/pull/1152))
+- *(authn)* seal a code's mailbox and count requests by a limit key ([#1163](https://github.com/structured-id/sid/pull/1163))
+
+### Fixed
+
+- *(engine)* keep the code mail handler on the facade ([#1167](https://github.com/structured-id/sid/pull/1167))
+
+### Other
+
+- *(ui)* build the applications from ui-admin-v0.12.0 ([#1171](https://github.com/structured-id/sid/pull/1171))
+- *(authn)* mail codes from sid-authn ([#1165](https://github.com/structured-id/sid/pull/1165))
+- update Cargo.lock dependencies
+- *(core)* remove the unused enterprise registration model ([#1173](https://github.com/structured-id/sid/pull/1173))
+
 ## [0.2.94](https://github.com/structured-id/sid/compare/v0.2.93...v0.2.94) - 2026-12-18
 
 ### Other

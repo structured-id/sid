@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.3](https://github.com/structured-id/sid/compare/sid-voprf-v0.6.2...sid-voprf-v0.6.3) - 2026-12-21
+
+### Added
+
+- *(storage)* one approved disclosure per Binding, committed by its evidence owner ([#1152](https://github.com/structured-id/sid/pull/1152))
+
 ## [0.6.2](https://github.com/structured-id/sid/compare/sid-voprf-v0.6.1...sid-voprf-v0.6.2) - 2026-11-02
 
 ### Added
