@@ -1326,6 +1326,12 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn list_oauth2_clients(&self, _: u64, _: u64) -> Result<Vec<OAuth2Client>> {
         unimplemented!()
     }
+    async fn oauth2_client_names_of(
+        &self,
+        _: &[sid_core::models::OrgId],
+    ) -> Result<Vec<(sid_core::models::OrgId, String)>> {
+        unimplemented!()
+    }
 
     // === ADMIN QUERIES ===
     async fn list_profiles(&self, _: u64, _: u64) -> Result<Vec<Profile>> {

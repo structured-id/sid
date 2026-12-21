@@ -2159,6 +2159,7 @@ CREATE INDEX idx_magic_link_sessions_email ON magic_link_sessions USING btree (e
 CREATE INDEX idx_magic_link_sessions_expires ON magic_link_sessions USING btree (expires_at);
 
 CREATE INDEX idx_oauth2_clients_project ON oauth2_clients USING btree (project_id);
+CREATE INDEX idx_oauth2_clients_org ON oauth2_clients USING btree (org_id);
 
 CREATE INDEX idx_password_reset_sessions_expired ON password_reset_sessions USING btree (expires_at) WHERE ((status)::text = 'pending'::text);
 

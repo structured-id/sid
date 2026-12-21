@@ -4914,6 +4914,24 @@ impl StorageBackend for MockStorage {
         Ok(clients)
     }
 
+    async fn oauth2_client_names_of(
+        &self,
+        orgs: &[sid_core::models::OrgId],
+    ) -> SidResult<Vec<(sid_core::models::OrgId, String)>> {
+        let inner = self.inner.lock().unwrap();
+        let mut names: Vec<_> = inner
+            .oauth2_clients
+            .values()
+            .filter_map(|c| {
+                c.org_id
+                    .filter(|org| orgs.contains(org))
+                    .map(|org| (org, c.client_name.clone()))
+            })
+            .collect();
+        names.sort_by(|(a, x), (b, y)| a.into_uuid().cmp(&b.into_uuid()).then_with(|| x.cmp(y)));
+        Ok(names)
+    }
+
     async fn list_profiles(&self, offset: u64, limit: u64) -> SidResult<Vec<Profile>> {
         let inner = self.inner.lock().unwrap();
         // The trait's order: oldest first, then id.

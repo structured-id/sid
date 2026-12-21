@@ -6,6 +6,7 @@
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::PostgresBackend;
+use crate::pg_time::ToPg as _;
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
@@ -138,6 +139,44 @@ impl PostgresBackend {
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| SidError::Storage(format!("advance login policy epoch: {e}")))
+    }
+
+    /// Hold `reference` as an organization this installation issues to, in
+    /// `tx`, the transaction of the write that makes it known; the audit is
+    /// that write's. Returns whether it was written: one already held writes
+    /// nothing, and this installation's own organization is a `Conflict`.
+    pub async fn hold_organization_reference_in(
+        tx: &mut Tx<'_>,
+        reference: &sid_core::models::OrganizationReference,
+    ) -> SidResult<bool> {
+        let org = reference.id;
+        let inserted = sqlx::query(
+            "INSERT INTO organizations (id, is_instance, created_at) VALUES ($1, FALSE, $2)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(org)
+        .bind(reference.created_at.pg())
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("organization reference: {e}")))?
+        .rows_affected()
+            == 1;
+        if inserted {
+            return Ok(true);
+        }
+        // Held already: a reference stays as it is, the instance is not one.
+        let instance: bool =
+            sqlx::query_scalar("SELECT is_instance FROM organizations WHERE id = $1")
+                .bind(org)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| SidError::Storage(e.to_string()))?;
+        if instance {
+            return Err(SidError::Conflict(format!(
+                "organization {org} is this installation's own"
+            )));
+        }
+        Ok(false)
     }
 
     /// The current login-policy epoch read on `executor`; none before any

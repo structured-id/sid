@@ -877,6 +877,14 @@ pub trait StorageBackend:
     /// List OAuth2 clients with pagination.
     async fn list_oauth2_clients(&self, offset: u64, limit: u64) -> Result<Vec<OAuth2Client>>;
 
+    /// The names of the clients registered for each of `orgs`, as pairs of
+    /// organization and client name, by organization then name; an
+    /// organization without clients has none.
+    async fn oauth2_client_names_of(
+        &self,
+        orgs: &[sid_core::models::OrgId],
+    ) -> Result<Vec<(sid_core::models::OrgId, String)>>;
+
     /// The client role of application `id`, if it has one.
     async fn oauth2_client_of_application(
         &self,

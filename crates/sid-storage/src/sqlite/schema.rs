@@ -627,6 +627,7 @@ CREATE TABLE IF NOT EXISTS oauth2_clients (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_oauth2_clients_project ON oauth2_clients(project_id);
+CREATE INDEX IF NOT EXISTS idx_oauth2_clients_org ON oauth2_clients(org_id);
 
 -- Protected-resource roles. A row is never deleted: removing its application
 -- retires it (application_id NULL), so its indicator is never given to

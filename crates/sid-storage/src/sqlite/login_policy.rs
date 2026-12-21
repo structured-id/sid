@@ -81,6 +81,41 @@ impl SqliteBackend {
         .map_err(|e| SidError::Storage(format!("advance login policy epoch: {e}")))
     }
 
+    /// Hold `reference` as an organization this installation issues to, in
+    /// `tx`, the transaction of the write that makes it known (started with
+    /// [`SqliteBackend::begin_write_on`]); the audit is that write's. Returns
+    /// whether it was written: one already held writes nothing, and this
+    /// installation's own organization is a `Conflict`.
+    pub async fn hold_organization_reference_in(
+        tx: &mut Tx<'_>,
+        reference: &sid_core::models::OrganizationReference,
+    ) -> SidResult<bool> {
+        let org = reference.id;
+        let held: Option<bool> =
+            sqlx::query_scalar("SELECT is_instance FROM organizations WHERE id = ?")
+                .bind(org)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| SidError::Storage(e.to_string()))?;
+        match held {
+            Some(true) => Err(SidError::Conflict(format!(
+                "organization {org} is this installation's own"
+            ))),
+            Some(false) => Ok(false),
+            None => {
+                sqlx::query(
+                    "INSERT INTO organizations (id, is_instance, created_at) VALUES (?, 0, ?)",
+                )
+                .bind(org)
+                .bind(super::fmt_dt(&reference.created_at))
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| SidError::Storage(e.to_string()))?;
+                Ok(true)
+            }
+        }
+    }
+
     /// The current login-policy epoch read on `executor`; none before any
     /// policy write.
     pub async fn login_policy_epoch<'e, E>(executor: E) -> SidResult<Option<i64>>

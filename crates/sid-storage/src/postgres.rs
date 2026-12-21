@@ -4803,6 +4803,24 @@ impl StorageBackend for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
+    async fn oauth2_client_names_of(
+        &self,
+        orgs: &[sid_core::models::OrgId],
+    ) -> SidResult<Vec<(sid_core::models::OrgId, String)>> {
+        if orgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = orgs.iter().map(|org| org.into_uuid()).collect();
+        sqlx::query_as(
+            "SELECT org_id, client_name FROM oauth2_clients WHERE org_id = ANY($1)
+             ORDER BY org_id, client_name",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("client names: {e}")))
+    }
+
     // === ADMIN QUERY OPERATIONS ===
 
     async fn list_profiles(&self, offset: u64, limit: u64) -> SidResult<Vec<Profile>> {
@@ -5321,30 +5339,7 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        let inserted = sqlx::query(
-            "INSERT INTO organizations (id, is_instance, created_at) VALUES ($1, FALSE, $2)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(org)
-        .bind(reference.created_at.pg())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| insert_error("organization reference", e))?
-        .rows_affected()
-            == 1;
-        if !inserted {
-            // Held already: a reference stays as it is, the instance is not one.
-            let instance: bool =
-                sqlx::query_scalar("SELECT is_instance FROM organizations WHERE id = $1")
-                    .bind(org)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| SidError::Storage(e.to_string()))?;
-            if instance {
-                return Err(SidError::Conflict(format!(
-                    "organization {org} is this installation's own"
-                )));
-            }
+        if !Self::hold_organization_reference_in(&mut tx, reference).await? {
             return Ok(false);
         }
         Self::audit_in_tx(&mut tx, &format!("organization:{org}"), audit).await?;
