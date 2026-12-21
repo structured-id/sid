@@ -15,21 +15,14 @@ use sid_plugin::platform_ca::PlatformCa;
 use sid_storage::sqlite::SqliteBackend;
 
 use super::*;
-use crate::binding_passport::{AssuranceLevel, DEVELOPMENT_PASSPORT};
+use crate::binding_passport::AssuranceLevel;
 use crate::presentation::signing_input;
-use crate::purpose::DEVELOPMENT_PURPOSES;
-use crate::test_certificates::{
-    Stated, StatedList, authority, current, key, key_id, name, permits, purposes, signs,
-    signs_certificates,
-};
+use crate::test_support::{fixture, key};
 
-const ROOT: u8 = 1;
-const INTERMEDIATE: u8 = 2;
-const ORGANIZATION: u8 = 3;
+/// The holder's end entity key the fixed passports certify, and a key no
+/// certificate of the tests names.
 const HOLDER: u8 = 4;
-
-const ROOT_NAME: &str = "CN=SID Root";
-const INTERMEDIATE_NAME: &str = "CN=SID Platform Intermediate";
+const STRANGER: u8 = 3;
 
 /// The serials the test certificates carry.
 const ORGANIZATION_SERIAL: u32 = 3;
@@ -50,86 +43,26 @@ fn binding() -> Uuid {
     Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_8d9e)
 }
 
-/// The certificates of the tests, built once per process: a certificate is
-/// named by its exact bytes (its issuer's status, an accepted path's key),
-/// so every use of one must be the same certificate, not one built again a
-/// second later with other validity times.
-struct Chain {
-    intermediate: Vec<u8>,
-    organization_ca: Vec<u8>,
-    personal: Vec<u8>,
-    corporate: Vec<u8>,
-}
-
-fn chain() -> &'static Chain {
-    static CHAIN: std::sync::OnceLock<Chain> = std::sync::OnceLock::new();
-    CHAIN.get_or_init(|| Chain {
-        intermediate: build_intermediate(),
-        organization_ca: build_organization_ca(),
-        personal: issued(&stated(None), INTERMEDIATE_NAME, INTERMEDIATE),
-        corporate: issued(
-            &stated(Some(source())),
-            &format!("O={}", source()),
-            ORGANIZATION,
-        ),
-    })
-}
-
+/// The platform intermediate: it signs certificates and revocation lists
+/// and names its key `[2; 20]`.
 fn intermediate() -> Vec<u8> {
-    chain().intermediate.clone()
-}
-
-fn organization_ca() -> Vec<u8> {
-    chain().organization_ca.clone()
-}
-
-/// A Personal passport: issued by the platform intermediate itself.
-fn personal() -> Vec<u8> {
-    chain().personal.clone()
-}
-
-/// A Corporate passport: issued by the source organization's authority.
-fn corporate() -> Vec<u8> {
-    chain().corporate.clone()
-}
-
-/// The platform intermediate under the Root: it signs certificates and
-/// revocation lists and names its key `[2; 20]`.
-fn build_intermediate() -> Vec<u8> {
-    Stated {
-        subject: name(INTERMEDIATE_NAME),
-        serial: 2,
-        validity: current(),
-        extensions: vec![
-            authority(Some(1)),
-            signs_certificates(),
-            purposes(&[DEVELOPMENT_PURPOSES.platform_intermediate]),
-            key_id(&[2; 20]),
-        ],
-    }
-    .signed(&key(INTERMEDIATE), &name(ROOT_NAME), &key(ROOT))
+    fixture("platform/intermediate")
 }
 
 /// The authority of the source organization under the intermediate, naming
 /// its key `[3; 20]`.
-fn build_organization_ca() -> Vec<u8> {
-    Stated {
-        subject: name(&format!("O={}", source())),
-        serial: ORGANIZATION_SERIAL,
-        validity: current(),
-        extensions: vec![
-            authority(Some(0)),
-            signs_certificates(),
-            purposes(&[DEVELOPMENT_PURPOSES.organization_ca]),
-            permits(&[&format!("O={}", source())], true),
-            key_id(&[3; 20]),
-        ],
-    }
-    .signed(
-        &key(ORGANIZATION),
-        &name(INTERMEDIATE_NAME),
-        &key(INTERMEDIATE),
-    )
+fn organization_ca() -> Vec<u8> {
+    crate::test_support::organization_ca(source())
+}
+
+/// A Personal passport: issued by the platform intermediate itself.
+fn personal() -> Vec<u8> {
+    crate::test_support::personal(binding(), recipient_org()).certificate
+}
+
+/// A Corporate passport: issued by the source organization's authority.
+fn corporate() -> Vec<u8> {
+    crate::test_support::corporate(source(), binding(), recipient_org()).certificate
 }
 
 fn stated(source_org: Option<Uuid>) -> Passport {
@@ -143,27 +76,19 @@ fn stated(source_org: Option<Uuid>) -> Passport {
     }
 }
 
-fn issued(passport: &Passport, issuer: &str, issuer_key: u8) -> Vec<u8> {
-    let mut extensions = vec![signs(), purposes(&[DEVELOPMENT_PASSPORT.key_usage])];
-    extensions.extend(passport.extensions(&DEVELOPMENT_PASSPORT).unwrap());
-    Stated {
-        subject: passport.subject().unwrap(),
-        serial: PASSPORT_SERIAL,
-        validity: current(),
-        extensions,
-    }
-    .signed(&key(HOLDER), &name(issuer), &key(issuer_key))
-}
-
 /// The intermediate's list `number`, revoking `serials`.
 fn platform_list(number: u8, serials: &[u32]) -> Vec<u8> {
-    StatedList::new(INTERMEDIATE_NAME, &[2; 20], number, serials).signed(&key(INTERMEDIATE))
+    crate::test_support::platform_crl(number, serials)
 }
 
 /// The organization authority's list `number`, revoking `serials`.
 fn organization_list(number: u8, serials: &[u32]) -> Vec<u8> {
-    StatedList::new(&format!("O={}", source()), &[3; 20], number, serials)
-        .signed(&key(ORGANIZATION))
+    crate::test_support::organization_status(source(), number, serials)
+}
+
+/// The recipient test fixture `name`.
+fn recipient_fixture(name: &str) -> Vec<u8> {
+    fixture(&format!("recipient/{name}"))
 }
 
 fn epoch(at: SystemTime) -> i64 {
@@ -173,7 +98,17 @@ fn epoch(at: SystemTime) -> i64 {
 /// The platform's set at `revision`: the intermediate as generation 1 in
 /// `state`. Its status is read apart: see [`hold`].
 fn set(revision: u64, state: PlatformCaState) -> PlatformCaSet {
-    let now = SystemTime::now();
+    set_at(revision, state, SystemTime::now())
+}
+
+/// 2026-01-01T00:00:00Z: where the fixtures' validity starts, and the
+/// instant the tests of a short list window are set at.
+fn start() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600)
+}
+
+/// [`set`] as issued a minute before `now`, for an hour.
+fn set_at(revision: u64, state: PlatformCaState, now: SystemTime) -> PlatformCaSet {
     PlatformCaSet {
         revision,
         generations: vec![PlatformCa {
@@ -425,9 +360,8 @@ async fn a_list_issued_in_the_future_is_not_held() {
     )
     .await
     .unwrap();
-    let mut early = StatedList::new(&format!("O={}", source()), &[3; 20], 5, &[]);
-    early.this_update = SystemTime::now() + Duration::from_secs(600);
-    let refused = record_organization_list(&recipient, &early.signed(&key(ORGANIZATION))).await;
+    let early = recipient_fixture("organization-list-future");
+    let refused = record_organization_list(&recipient, &early).await;
     assert!(
         matches!(refused, Err(RecipientError::Invalid { field: "crl", .. })),
         "{refused:?}"
@@ -475,25 +409,153 @@ impl Published {
 
 #[async_trait::async_trait]
 impl OrganizationPublications for Published {
-    async fn fetch(&self, organization: Uuid) -> Result<Option<PlatformCaSet>, String> {
+    async fn issuer_status(
+        &self,
+        organization: Uuid,
+        issuer: &[u8],
+    ) -> Result<Option<PublishedIssuer>, String> {
         assert_eq!(organization, source(), "the passport's own organization");
+        assert_eq!(issuer, organization_ca(), "the passport's issuer");
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.answer
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|published| published.map(|p| p.set))
+        self.answer.lock().unwrap().clone().map(|published| {
+            published.map(|p| PublishedIssuer {
+                publication: p.set,
+                crl: p.crl,
+            })
+        })
     }
+}
 
-    async fn crl(&self, organization: Uuid, generation: u32) -> Result<Option<Vec<u8>>, String> {
-        assert_eq!(organization, source(), "the passport's own organization");
-        assert_eq!(generation, 1, "the generation that issued the passport");
-        self.answer
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|published| published.map(|p| p.crl))
+/// An organization's publications during a rotation: the source's current
+/// authority is published with its list, any other certificate's
+/// publication fails, counting the reads of each.
+struct Rotating {
+    current: OrganizationPublished,
+    reads: std::sync::Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl OrganizationPublications for Rotating {
+    async fn issuer_status(
+        &self,
+        organization: Uuid,
+        issuer: &[u8],
+    ) -> Result<Option<PublishedIssuer>, String> {
+        assert_eq!(organization, source());
+        let current = issuer == organization_ca();
+        self.reads.lock().unwrap().push(current);
+        if current {
+            Ok(Some(PublishedIssuer {
+                publication: self.current.set.clone(),
+                crl: self.current.crl.clone(),
+            }))
+        } else {
+            Err("the old generation's publication is down".into())
+        }
     }
+}
+
+// A failing publication of one of an organization's generations keeps its
+// backoff to that generation: the current authority's list is still read
+// at once, while the failing one is not asked again within the backoff and
+// is asked again after it. Bug prevented: an old generation's outage during
+// a rotation leaving the organization's current passports and field signers
+// without status for the whole backoff.
+#[tokio::test]
+async fn a_failing_generation_does_not_hold_back_the_current_one() {
+    let publications = Arc::new(Rotating {
+        current: organization_publication(organization_list(1, &[])),
+        reads: std::sync::Mutex::default(),
+    });
+    let recipient = recipient()
+        .await
+        .with_organization_publications(publications.clone());
+    hold(
+        &recipient,
+        1,
+        PlatformCaState::Active,
+        Some(platform_list(1, &[])),
+    )
+    .await
+    .unwrap();
+    let now = SystemTime::now();
+    let old = vec![0x30, 0x00];
+    let refresh = |issuer: Vec<u8>, at: SystemTime| {
+        let recipient = &recipient;
+        async move {
+            recipient
+                .refresh_issuer_status(ContextAllocation::Development, source(), &issuer, &[], at)
+                .await
+        }
+    };
+    assert!(
+        !refresh(old.clone(), now).await,
+        "the old generation is down"
+    );
+    assert!(
+        refresh(organization_ca(), now).await,
+        "the current one is read at once"
+    );
+    assert!(!refresh(old.clone(), now + Duration::from_secs(1)).await);
+    assert_eq!(
+        *publications.reads.lock().unwrap(),
+        [false, true],
+        "the failing one is not asked again within its backoff"
+    );
+    let later = now + Duration::from_secs(u64::try_from(SOURCE_BACKOFF).unwrap() + 1);
+    assert!(!refresh(old, later).await);
+    assert_eq!(
+        publications.reads.lock().unwrap().len(),
+        3,
+        "asked again after it"
+    );
+}
+
+// A passport accepted on unknown status because its organization's
+// publication was down is kept no longer than the next read the backoff
+// permits: once the publication answers again, the next acceptance after
+// the backoff reads it, and the list revoking the passport refuses it.
+// Bug prevented: a recovered publication never read for a passport kept
+// on unknown status until the kept answer ended.
+#[tokio::test]
+async fn an_answer_kept_on_unknown_status_ends_at_the_next_read() {
+    let chain = [organization_ca()];
+    let offline = StatusPolicy {
+        issuer: StatusRequirement::Offline(OfflineLimits::ANY),
+        authorities: StatusRequirement::Offline(OfflineLimits::ANY),
+    };
+    let published = Published::of(Err("the publication is down".into()));
+    let recipient = recipient()
+        .await
+        .with_organization_publications(published.clone());
+    hold(
+        &recipient,
+        1,
+        PlatformCaState::Active,
+        Some(platform_list(1, &[])),
+    )
+    .await
+    .unwrap();
+    let now = SystemTime::now();
+    let at = |at: SystemTime| {
+        let (recipient, chain, offline) = (&recipient, &chain, &offline);
+        async move {
+            recipient
+                .accept_passport(&corporate(), chain, recipient_org(), offline, at)
+                .await
+        }
+    };
+    let accepted = at(now).await.unwrap();
+    assert_eq!(accepted.issuer, StatusEvidence::Unknown);
+    *published.answer.lock().unwrap() = Ok(Some(organization_publication(organization_list(
+        1,
+        &[PASSPORT_SERIAL],
+    ))));
+    let after = now + Duration::from_secs(u64::try_from(SOURCE_BACKOFF).unwrap() + 1);
+    assert!(matches!(
+        at(after).await,
+        Err(RecipientError::PassportRevoked)
+    ));
 }
 
 /// The organization's publication: its authority as generation 1, and
@@ -687,20 +749,28 @@ async fn a_personal_passport_stands_by_its_generations_list() {
 async fn an_expired_list_admits_only_within_the_policys_age() {
     let recipient = recipient().await;
     let chain = [organization_ca()];
-    hold(
-        &recipient,
-        1,
-        PlatformCaState::Active,
-        Some(platform_list(1, &[])),
-    )
-    .await
-    .unwrap();
-    record_organization_list(&recipient, &organization_list(1, &[]))
+    // The whole test is set at the fixtures' start, where the source's list
+    // is evidence for an hour; the set is issued then too.
+    let set = set_at(1, PlatformCaState::Active, start());
+    recipient.record_platform_cas(&set).await.unwrap();
+    recipient
+        .record_platform_ca_crl(&set.generations[0], &platform_list(1, &[]))
         .await
         .unwrap();
-    // The fixture's lists are evidence for an hour; this is two hours on,
-    // and the certificates are valid for a day.
-    let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+    recipient
+        .record_issuer_status(
+            ContextAllocation::Development,
+            source(),
+            &organization_ca(),
+            &[],
+            &recipient_fixture("organization-list-hour"),
+            start() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    // Two hours on: the list is stale by about an hour, the set past its
+    // time too.
+    let later = start() + Duration::from_secs(2 * 3600);
     let at = |policy: StatusPolicy| {
         let (recipient, chain) = (&recipient, &chain);
         async move {
@@ -842,7 +912,7 @@ async fn a_list_of_another_key_is_not_recorded() {
     )
     .await
     .unwrap();
-    let forged = StatedList::new(&format!("O={}", source()), &[3; 20], 9, &[]).signed(&key(HOLDER));
+    let forged = recipient_fixture("organization-list-forged");
     assert!(matches!(
         record_organization_list(&recipient, &forged).await,
         Err(RecipientError::List(StatusError::Signature))
@@ -973,9 +1043,11 @@ fn presented(payload: &[u8], signer: &SigningKey) -> Vec<u8> {
 fn expected() -> Expected<'static> {
     Expected {
         recipient: recipient_org(),
+        binding: None,
         challenge: CHALLENGE,
         domain: DOMAIN,
         claims: &[],
+        condition: None,
     }
 }
 
@@ -1015,7 +1087,7 @@ async fn a_presentation_answers_one_pending_request() {
     );
     // Signed by another key than the passport certifies.
     assert!(matches!(
-        accept(presented(&payload, &key(ORGANIZATION))).await,
+        accept(presented(&payload, &key(STRANGER))).await,
         Err(RecipientError::Presentation(PresentationError::Signature))
     ));
     // The holder's answer to another request.
@@ -1141,30 +1213,11 @@ async fn status_is_read_although_the_set_is_current() {
     assert_eq!(publication.asked.load(Ordering::Relaxed), 1);
 }
 
-/// The key of the platform intermediate's successor generation.
-const SUCCESSOR: u8 = 6;
-
 /// A successor of the platform intermediate under the Root: the same name,
 /// a key of its own (`[6; 20]`), so nothing the first generation issued
 /// verifies under it.
 fn successor() -> Vec<u8> {
-    static SUCCESSOR_CERTIFICATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    SUCCESSOR_CERTIFICATE
-        .get_or_init(|| {
-            Stated {
-                subject: name(INTERMEDIATE_NAME),
-                serial: 21,
-                validity: current(),
-                extensions: vec![
-                    authority(Some(1)),
-                    signs_certificates(),
-                    purposes(&[DEVELOPMENT_PURPOSES.platform_intermediate]),
-                    key_id(&[SUCCESSOR; 20]),
-                ],
-            }
-            .signed(&key(SUCCESSOR), &name(ROOT_NAME), &key(ROOT))
-        })
-        .clone()
+    recipient_fixture("successor")
 }
 
 /// A publication answering a fixed set and, for each generation in turn,
@@ -1209,17 +1262,13 @@ async fn one_failing_list_does_not_stop_the_others() {
         set: published,
         lists: vec![
             (1, Err("unreachable".into())),
-            (
-                2,
-                Ok(StatedList::new(INTERMEDIATE_NAME, &[SUCCESSOR; 20], 1, &[])
-                    .signed(&key(SUCCESSOR))),
-            ),
+            (2, Ok(recipient_fixture("successor-list"))),
         ],
     });
     let recipient = Recipient::new(store().await, ClassicalVerdict)
         .with_source(PUBLICATION.parse().unwrap(), publication)
         .unwrap();
-    let under_successor = issued(&stated(None), INTERMEDIATE_NAME, SUCCESSOR);
+    let under_successor = recipient_fixture("personal-under-successor");
     let decided = recipient
         .accept_passport(
             &under_successor,
@@ -1273,20 +1322,20 @@ impl PlatformCaSource for Scripted {
 /// although the publication has a newer one.
 #[tokio::test]
 async fn a_list_near_its_end_is_asked_for_again_after_the_backoff() {
-    let mut ending = StatedList::new(INTERMEDIATE_NAME, &[2; 20], 1, &[]);
-    ending.next_update = Some(SystemTime::now() + Duration::from_secs(300));
+    // A list of the intermediate ending five minutes after the fixtures'
+    // start, where the whole test is set.
     let publication = Scripted::of(
-        set(1, PlatformCaState::Active),
-        Ok(ending.signed(&key(INTERMEDIATE))),
+        set_at(1, PlatformCaState::Active, start()),
+        Ok(recipient_fixture("platform-list-ending")),
     );
     let recipient = Recipient::new(store().await, ClassicalVerdict)
         .with_source(PUBLICATION.parse().unwrap(), publication.clone())
         .unwrap();
     recipient
-        .record_platform_cas(&set(1, PlatformCaState::Active))
+        .record_platform_cas(&set_at(1, PlatformCaState::Active, start()))
         .await
         .unwrap();
-    let now = SystemTime::now();
+    let now = start();
     let at = |ahead: u64| now + Duration::from_secs(ahead);
     let decide = async |at: SystemTime| {
         recipient
@@ -1474,7 +1523,7 @@ async fn an_organization_accepts_its_own_passport_offline() {
     ));
 
     // Names the installed authority as its issuer, signed by another key.
-    let forged = issued(&stated(Some(source())), &format!("O={}", source()), HOLDER);
+    let forged = fixture("passport_path/corporate-forged");
     assert!(matches!(
         accept_under(&own, &forged, &chain, &RELAXED).await,
         Err(RecipientError::Path(_))
@@ -1489,15 +1538,23 @@ async fn an_organization_accepts_its_own_passport_offline() {
 async fn an_acceptance_is_kept_no_longer_than_its_status() {
     let recipient = recipient().await;
     let chain = [organization_ca()];
-    hold(
-        &recipient,
-        1,
-        PlatformCaState::Active,
-        Some(platform_list(1, &[])),
-    )
-    .await
-    .unwrap();
-    record_organization_list(&recipient, &organization_list(1, &[]))
+    // Set at the fixtures' start, where the source's list is evidence for
+    // an hour; the set is issued then too.
+    let set = set_at(1, PlatformCaState::Active, start());
+    recipient.record_platform_cas(&set).await.unwrap();
+    recipient
+        .record_platform_ca_crl(&set.generations[0], &platform_list(1, &[]))
+        .await
+        .unwrap();
+    recipient
+        .record_issuer_status(
+            ContextAllocation::Development,
+            source(),
+            &organization_ca(),
+            &[],
+            &recipient_fixture("organization-list-hour"),
+            start() + Duration::from_secs(60),
+        )
         .await
         .unwrap();
     let at = |later: Duration| {
@@ -1510,7 +1567,7 @@ async fn an_acceptance_is_kept_no_longer_than_its_status() {
                     chain,
                     recipient_org(),
                     &StatusPolicy::default(),
-                    SystemTime::now() + later,
+                    start() + Duration::from_secs(120) + later,
                 )
                 .await
         }
@@ -1534,32 +1591,7 @@ fn site() -> Uuid {
 /// The participant certificate of the recipient organization's site, under
 /// the platform intermediate.
 fn enrolled() -> Vec<u8> {
-    use der::oid::AssociatedOid;
-    use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
-    let mounts = [crate::participant::Mount::parse(MOUNT).unwrap()];
-    Stated {
-        subject: crate::participant::participant_subject(recipient_org(), site()).unwrap(),
-        serial: SITE_SERIAL,
-        validity: crate::test_certificates::current(),
-        extensions: vec![
-            crate::test_certificates::extension(
-                BasicConstraints::OID,
-                true,
-                &BasicConstraints {
-                    ca: false,
-                    path_len_constraint: None,
-                },
-            ),
-            signs(),
-            purposes(&[DEVELOPMENT_PURPOSES.federation_participant]),
-            crate::test_certificates::extension(
-                SubjectAltName::OID,
-                false,
-                &crate::participant::mounts_name(&mounts).unwrap(),
-            ),
-        ],
-    }
-    .signed(&key(SITE), &name(INTERMEDIATE_NAME), &key(INTERMEDIATE))
+    fixture("admission/site")
 }
 
 /// The site's statement admitting the source organization, signed by the

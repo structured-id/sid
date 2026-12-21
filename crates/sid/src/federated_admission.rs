@@ -23,7 +23,8 @@ use std::time::SystemTime;
 
 use sid_authn::federated_entry::Returned;
 use sid_core::models::admitted_disclosure::{
-    AdmittedDisclosure, AdmittedValue, AdmittedVerification, MergeError, Merged, Presented,
+    AdmittedDisclosure, AdmittedValue, AdmittedVerification, FieldEvidence, KeptClaim, MergeError,
+    Merged, Presented, PresentedUse,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
@@ -36,7 +37,7 @@ use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
-use crate::federated_record::{Record, RecordError, record_of};
+use crate::federated_record::{Record, RecordError, existing_record, record_of};
 
 /// The origin of the accepted `passport` at the recipient `organization`,
 /// decided by the organization the passport names as its source; `Ok(None)`
@@ -106,6 +107,22 @@ pub enum Refused {
     /// A dependency could not answer; the same return may be retried.
     #[error("not decided now: {0}")]
     Unavailable(String),
+    /// The holder's own answer referred to the held answer the entry
+    /// offered, lost or replaced here since: no field is proven and nothing
+    /// is admitted anew. The identity's existing record, still admitted by
+    /// the settings in force, lets the host repeat an operation that already
+    /// committed; otherwise the host starts a fresh entry.
+    #[error("the held answer the entry offered is no longer held")]
+    HeldAnswerLost(Option<Box<LostAnswer>>),
+}
+
+/// The existing account a return whose held answer was lost names, under
+/// the settings in force: only a committed operation is repeated for it.
+#[derive(Debug)]
+pub struct LostAnswer {
+    pub record: Record,
+    /// The login-policy epoch the admission was decided under.
+    pub fence: Option<ActorFence>,
 }
 
 impl Refused {
@@ -130,6 +147,12 @@ pub struct Pending<'a> {
     pub verifier_context: &'a str,
     /// The claims the entry asked the issuer for.
     pub claims: &'a [ClaimRequest],
+    /// The signed request of the entry as it offered a held answer (its
+    /// payload); none when it offered none.
+    pub condition: Option<&'a [u8]>,
+    /// The use this installation's entry continued (a digest of its local
+    /// client and resource); none when the entry continued no application.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -139,8 +162,124 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             challenge: &returned.challenge,
             verifier_context: &returned.verifier_context,
             claims: &returned.requested.claims,
+            condition: returned.condition.as_deref(),
+            use_scope: None,
         }
     }
+}
+
+/// The use scope of an entry continuing the authorization of the local
+/// client `client_id` for the resource `resource`: a digest kept only at
+/// this installation, never sent.
+pub fn use_scope(client_id: &str, resource: Option<&str>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"sid-recipient-use/v1");
+    digest.update((client_id.len() as u64).to_be_bytes());
+    digest.update(client_id.as_bytes());
+    match resource {
+        Some(resource) => {
+            digest.update([1]);
+            digest.update((resource.len() as u64).to_be_bytes());
+            digest.update(resource.as_bytes());
+        }
+        None => digest.update([0]),
+    }
+    digest.finalize().into()
+}
+
+/// The held answer a new entry through the connection of `issuer` may offer
+/// for the use `scope`, handed to the entry signer as it is: only when this
+/// installation's session `session`, one the caller found may still
+/// authorize an application, is already that identity's, by the exact
+/// (issuer, subject) its confirmed assignment holds, and its kept snapshot
+/// holds a decision for that use. None otherwise (no such session, another
+/// identity or issuer, nothing held): the delivery is then ordinary. An
+/// offer decides nothing: the issuer still authenticates, and the holder may
+/// answer in full or choose another permitted Profile.
+pub async fn held_offer(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    session: Option<&sid_core::models::Session>,
+    scope: Option<[u8; 32]>,
+) -> Result<Option<sid_fed::held_disclosure::HeldAnswer>, Refused> {
+    let (Some(session), Some(scope)) = (session, scope) else {
+        return Ok(None);
+    };
+    let principals = storage
+        .get_principals_by_profile(session.profile_id)
+        .await
+        .map_err(unavailable)?;
+    let Some(subject) = principals.iter().find_map(|p| {
+        let (of, subject) = sid_core::models::federated_subject_parts(&p.value)?;
+        (p.principal_type == PrincipalType::FederatedSubject
+            && p.assigned_profile_id == Some(session.profile_id)
+            && of == issuer)
+            .then(|| Uuid::parse_str(subject).ok())
+            .flatten()
+    }) else {
+        return Ok(None);
+    };
+    let Some(kept) = storage
+        .admitted_disclosure(session.profile_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    Ok(held_answer(&kept, subject, scope))
+}
+
+/// The answer `kept` holds for the Binding `binding` as the use `scope`
+/// received it, rebuilt from its exact evidence: the decision and refusals
+/// of that use alone, whole only for the request it was last delivered
+/// whole for. None when that use holds no decision of this revision.
+pub fn held_answer(
+    kept: &AdmittedDisclosure,
+    binding: Uuid,
+    scope: [u8; 32],
+) -> Option<sid_fed::held_disclosure::HeldAnswer> {
+    use sid_fed::held_disclosure::{ClaimTerms, HeldAnswer};
+    let decision = kept.decisions.iter().find(|d| d.scope == scope)?;
+    let terms = |claims: &[sid_core::models::admitted_disclosure::KeptClaim]| {
+        claims
+            .iter()
+            .map(|c| ClaimTerms {
+                name: c.name.clone(),
+                attestation: c.attestation,
+                requires_verification: c.requires_verification,
+            })
+            .collect::<Vec<_>>()
+    };
+    let entry = |bytes: &Option<Vec<u8>>| {
+        bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+    };
+    let mut held = HeldAnswer {
+        source: kept.source,
+        binding,
+        revision: kept.revision,
+        complete: kept.complete && decision.whole_for.is_some(),
+        root: kept.root,
+        answered: decision.whole_for.as_deref().map(terms).unwrap_or_default(),
+        declined: terms(&decision.declined),
+        disclosed_fields: serde_json::Map::new(),
+        attestations: serde_json::Map::new(),
+        confirmations: serde_json::Map::new(),
+    };
+    for field in &kept.values {
+        if let Some(opening) = entry(&field.evidence.disclosed) {
+            held.disclosed_fields.insert(field.name.clone(), opening);
+        }
+        if let Some(verification) = entry(&field.evidence.attested) {
+            held.attestations.insert(field.name.clone(), verification);
+        }
+        if let Some(confirmation) = entry(&field.evidence.confirmed) {
+            held.confirmations.insert(field.name.clone(), confirmation);
+        }
+    }
+    Some(held)
 }
 
 /// Who a returned entry signs in and what its session commits under.
@@ -165,6 +304,9 @@ pub struct Resolved {
     /// against its request ([`Admitted::declined`]); empty for identity
     /// alone and for the organization's own Profile.
     pub declined: Vec<String>,
+    /// The kept snapshot an answer by reference was resolved against
+    /// ([`Admitted::held_from`]), which the session's commit holds to.
+    pub held_from: Option<AdmittedDisclosure>,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -183,6 +325,7 @@ pub async fn resolve(
     issuer: &OidcIssuer,
     connection: &EntryConnection,
     returned: &Returned,
+    use_scope: Option<[u8; 32]>,
     at: SystemTime,
 ) -> Result<Resolved, Refused> {
     // The subject is the recipient Binding the issuer signs the holder in
@@ -212,6 +355,7 @@ pub async fn resolve(
                     own_profile: true,
                     disclosure: None,
                     declined: Vec::new(),
+                    held_from: None,
                 });
             }
         }
@@ -222,7 +366,10 @@ pub async fn resolve(
         issuer.recipient_org,
         connection,
         subject,
-        returned.into(),
+        Pending {
+            use_scope,
+            ..returned.into()
+        },
         at,
     )
     .await?;
@@ -234,6 +381,7 @@ pub async fn resolve(
         own_profile: false,
         disclosure,
         declined: admitted.declined,
+        held_from: admitted.held_from,
     })
 }
 
@@ -262,6 +410,20 @@ pub struct Admitted {
     pub root: [u8; 32],
     /// The assurance level the accepted passport states.
     pub assurance: AssuranceLevel,
+    /// The organization the accepted passport names as its source; none
+    /// for a Personal Binding.
+    pub source: Option<Uuid>,
+    /// The exact evidence the presentation carried inline, kept with the
+    /// snapshot once the session commits; none for a reference or identity
+    /// alone.
+    pub held: Option<sid_fed::held_disclosure::HeldAnswer>,
+    /// The claims the entry asked, with their terms.
+    pub asked: Vec<ClaimRequest>,
+    /// The use the entry continued; none when it continued no application.
+    pub use_scope: Option<[u8; 32]>,
+    /// The kept snapshot an answer by reference was resolved against, which
+    /// the session's commit holds to; none for an answer carried inline.
+    pub held_from: Option<AdmittedDisclosure>,
 }
 
 impl Admitted {
@@ -277,6 +439,22 @@ impl Admitted {
             verified_at: a.verified_at,
             valid_until: a.valid_until,
         };
+        // Each field's exact evidence, in the slot of its form, as the
+        // presentation carried it inline.
+        let evidence = |name: &str| {
+            let bytes = |map: &serde_json::Map<String, serde_json::Value>| {
+                map.get(name)
+                    .and_then(|entry| serde_json::to_vec(entry).ok())
+            };
+            self.held
+                .as_ref()
+                .map(|held| FieldEvidence {
+                    disclosed: bytes(&held.disclosed_fields),
+                    attested: bytes(&held.attestations),
+                    confirmed: bytes(&held.confirmations),
+                })
+                .unwrap_or_default()
+        };
         let mut values: Vec<AdmittedValue> = self
             .disclosed
             .iter()
@@ -289,6 +467,7 @@ impl Admitted {
                     .iter()
                     .find(|a| !a.alone && a.name == field.name)
                     .map(verification),
+                evidence: evidence(&field.name),
             })
             .chain(
                 self.attested
@@ -299,16 +478,35 @@ impl Admitted {
                         name: a.name.clone(),
                         value: None,
                         verification: Some(verification(a)),
+                        evidence: evidence(&a.name),
                     }),
             )
             .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
+        let kept_claim = |claim: &ClaimRequest| KeptClaim {
+            name: claim.claim_name.clone(),
+            attestation: claim.claim_type == sid_core::models::consent::ClaimType::Attestation,
+            requires_verification: claim.requires_verification,
+        };
+        let decided = self.use_scope.map(|scope| PresentedUse {
+            scope,
+            asked: self.asked.iter().map(kept_claim).collect(),
+            declined: self
+                .declined
+                .iter()
+                .filter_map(|name| self.asked.iter().find(|c| c.claim_name == *name))
+                .map(kept_claim)
+                .collect(),
+        });
         Some(Presented {
             revision: decision.revision,
             complete: decision.complete,
             root: self.root,
             assurance: self.assurance as u8,
             values,
+            decision: decided,
+            source: self.source,
+            by_reference: decision.reuse.is_some(),
         })
     }
 }
@@ -337,6 +535,10 @@ pub async fn keep_disclosure(
             match AdmittedDisclosure::merge(local_reference, kept.as_ref(), presented.clone()) {
                 Ok(Merged::Kept) => return Ok(()),
                 Ok(Merged::Replaced(next)) => next,
+                // The session of an answer by reference committed while its
+                // snapshot held (the commit is fenced on it); a replacement
+                // kept since then stands, and the reference adds nothing to it.
+                Err(MergeError::ReferenceLost) if presented.by_reference => return Ok(()),
                 Err(e) => return Err(Refused::Disclosure(e)),
             };
         let ctx = AuditEntry::system(
@@ -401,63 +603,85 @@ pub async fn admit(
         return Err(Refused::NotAdmitted);
     }
     let presentation = returned.presentation.ok_or(Refused::NoPresentation)?;
+    // The held answer the entry offered, read again now from this identity's
+    // kept snapshot for the use it continued: a copy lost or replaced since
+    // the offer names no answer, and a reference to it cannot complete.
+    let HeldCondition {
+        condition,
+        assignment: held_under,
+        kept: held_from,
+    } = match (returned.condition, returned.use_scope) {
+        (Some(offered), Some(scope)) => {
+            held_condition(storage, &connection.issuer, subject, offered, scope).await?
+        }
+        _ => HeldCondition::default(),
+    };
     let expected = Expected {
         recipient: organization.into(),
+        // The token's subject and the passport's Binding are one identity,
+        // decided before any held copy is looked at.
+        binding: Some(subject),
         challenge: returned.challenge,
         domain: returned.verifier_context,
         // The acceptance answers exactly what the entry asked: a missing
         // required value or anything beyond the request is refused there,
         // before any record exists.
         claims: returned.claims,
+        condition: condition.as_ref(),
     };
     // Verified under the platform intermediates this installation holds:
     // admitting an outside identity needs no organization authority of its
     // own. What must be known of withdrawals is the installation's stored
     // policy, read with the settings for this completion: an issuer that
     // cannot be reached never makes it more permissive.
+    let accepted_presentation = match identities
+        .accept_presentation(presentation, &expected, &settings.status_policy, at)
+        .await
+    {
+        // The held answer the entry offered is lost: the identity stands
+        // only where it is already recorded and still admitted, for the
+        // host to repeat what committed. No record is created here.
+        Err(sid_fed::recipient::RecipientError::HeldAnswerLost(accepted)) => {
+            let origin = admitted_origin(&accepted.passport, organization, connection, &settings)?;
+            let existing = existing_record(storage, &connection.issuer, subject)
+                .await
+                .map_err(record_refusal)?
+                .map(|record| record.of_origin(origin))
+                .transpose()
+                .map_err(record_refusal)?;
+            return Err(Refused::HeldAnswerLost(
+                existing.map(|record| Box::new(LostAnswer { record, fence })),
+            ));
+        }
+        other => other,
+    };
     let sid_fed::recipient::AcceptedPresentation {
         accepted,
         disclosed,
         attested,
         disclosure,
         declined,
-    } = identities
-        .accept_presentation(presentation, &expected, &settings.status_policy, at)
-        .await
-        .map_err(|e| {
-            use sid_fed::presentation::PresentationError;
-            use sid_fed::recipient::RecipientError;
-            match e {
-                // The evidence to decide on is missing now, not refused.
-                e if e.undecided() => unavailable(e),
-                RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
-                    Refused::RequiredNotDisclosed(claim)
-                }
-                RecipientError::Presentation(PresentationError::BeyondRequest) => {
-                    Refused::BeyondRequest
-                }
-                e => Refused::Presentation(e),
+        held,
+        signers,
+    } = accepted_presentation.map_err(|e| {
+        use sid_fed::presentation::PresentationError;
+        use sid_fed::recipient::RecipientError;
+        match e {
+            // The evidence to decide on is missing now, not refused.
+            e if e.undecided() => unavailable(e),
+            RecipientError::Presentation(PresentationError::AnotherIdentity) => {
+                Refused::AnotherIdentity
             }
-        })?;
-    let passport = &accepted.passport;
-    // The token's subject and the passport's Binding are one identity.
-    if passport.binding_id != subject {
-        return Err(Refused::AnotherIdentity);
-    }
-    // Decided on the settings read for this completion, by the organization
-    // the accepted passport names: a Corporate Profile is admitted only from
-    // a source the recipient named, whatever the Personal switch says.
-    let origin = origin(passport, organization)?.ok_or(Refused::Own)?;
-    // A connection registered for one organization brings in no other
-    // organization's Corporate Profile, though the settings name that one.
-    if let (Some(registered), Origin::Corporate(source)) = (connection.source, origin)
-        && registered != source
-    {
-        return Err(Refused::AnotherSource);
-    }
-    if !settings.admits(origin) {
-        return Err(Refused::NotAdmitted);
-    }
+            RecipientError::Presentation(PresentationError::RequiredNotDisclosed(claim)) => {
+                Refused::RequiredNotDisclosed(claim)
+            }
+            RecipientError::Presentation(PresentationError::BeyondRequest) => {
+                Refused::BeyondRequest
+            }
+            e => Refused::Presentation(e),
+        }
+    })?;
+    let origin = admitted_origin(&accepted.passport, organization, connection, &settings)?;
     // The record of the admission says what was known of withdrawals and
     // under which policy: stale or unknown status the policy admitted is
     // never recorded as shown good.
@@ -466,16 +690,41 @@ pub async fn admit(
             "status_policy": settings.status_policy,
             "issuer_status": accepted.issuer,
             "authorities_status": accepted.authorities,
+            // Each field signer's status as it was known, under the same
+            // policy: an offline allowance for a field is recorded too.
+            "field_signers": signers
+                .iter()
+                .map(|(name, standing)| serde_json::json!({
+                    "field": name,
+                    "issuer_status": standing.issuer,
+                    "authorities_status": standing.authorities,
+                }))
+                .collect::<Vec<_>>(),
         }))
         .into();
-    let record = record_of(storage, &connection.issuer, subject, ctx)
-        .await
-        .map_err(|e| match e {
-            RecordError::OwnProfile => Refused::Own,
-            RecordError::SubjectHeld => Refused::SubjectHeld,
-            RecordError::Released | RecordError::Storage(_) => unavailable(e),
-        })?;
+    // An answer by reference completes only for the assignment its held
+    // answer was read under: one retired or moved since is refused, never
+    // recreated as a new account nor taken for a lost copy. Every entry,
+    // identity alone included, holds to the origin the record was admitted
+    // from.
+    let by_reference = disclosure.as_ref().is_some_and(|d| d.reuse.is_some());
+    let record = if by_reference {
+        existing_record(storage, &connection.issuer, subject)
+            .await
+            .map_err(record_refusal)?
+            .filter(|record| Some(record.assignment) == held_under)
+            .ok_or(Refused::NotAdmitted)?
+            .of_origin(origin)
+            .map_err(record_refusal)?
+    } else {
+        record_of(storage, &connection.issuer, subject, origin, ctx)
+            .await
+            .map_err(record_refusal)?
+    };
     let admitted = Admitted {
+        // The kept snapshot an answer by reference was resolved against:
+        // its session commits only while that snapshot is unchanged.
+        held_from: held_from.filter(|_| by_reference),
         record,
         fence,
         disclosed,
@@ -484,19 +733,151 @@ pub async fn admit(
         declined,
         root: accepted.passport.merkle_root,
         assurance: accepted.passport.assurance_level,
+        source: accepted.passport.source_org,
+        held,
+        asked: returned.claims.to_vec(),
+        use_scope: returned.use_scope,
     };
     // A presentation contradicting what this identity's earlier entries
     // proved for the same revision signs nothing in; one that only repeats
     // or adds within it goes on, and is kept once its session commits.
     if let Some(presented) = admitted.presented() {
-        let kept = storage
-            .admitted_disclosure(admitted.record.profile.id)
-            .await
-            .map_err(unavailable)?;
-        AdmittedDisclosure::merge(admitted.record.profile.id, kept.as_ref(), presented)
-            .map_err(Refused::Disclosure)?;
+        // An answer by reference is checked against the snapshot it was
+        // resolved against, already read; an inline answer reads what is
+        // kept now.
+        let read;
+        let kept = match &admitted.held_from {
+            Some(held) => Some(held),
+            None => {
+                read = storage
+                    .admitted_disclosure(admitted.record.profile.id)
+                    .await
+                    .map_err(unavailable)?;
+                read.as_ref()
+            }
+        };
+        match AdmittedDisclosure::merge(admitted.record.profile.id, kept, presented) {
+            Ok(_) => {}
+            // A reference to a form the kept revision lost since the offer:
+            // the identity stands for its existing record, the fields do not.
+            Err(MergeError::ReferenceLost) => {
+                return Err(Refused::HeldAnswerLost(Some(Box::new(LostAnswer {
+                    record: admitted.record,
+                    fence: admitted.fence,
+                }))));
+            }
+            Err(e) => return Err(Refused::Disclosure(e)),
+        }
     }
     Ok(admitted)
+}
+
+/// The refusal for a record that cannot be had: another origin than the
+/// record keeps is another source, never a rewrite.
+fn record_refusal(e: RecordError) -> Refused {
+    match e {
+        RecordError::OwnProfile => Refused::Own,
+        RecordError::SubjectHeld => Refused::SubjectHeld,
+        RecordError::AnotherOrigin => Refused::AnotherSource,
+        RecordError::Released | RecordError::Storage(_) => unavailable(e),
+    }
+}
+
+/// The admission rules the settings in force apply to the accepted
+/// `passport`, by the organization it names: a Corporate Profile is admitted
+/// only from a source the recipient named, whatever the Personal switch
+/// says, and a connection registered for one organization brings in no
+/// other organization's Corporate Profile, though the settings name it.
+fn admitted_origin(
+    passport: &Passport,
+    organization: OrgId,
+    connection: &EntryConnection,
+    settings: &sid_core::models::LoginSettings,
+) -> Result<Origin, Refused> {
+    let origin = origin(passport, organization)?.ok_or(Refused::Own)?;
+    if let (Some(registered), Origin::Corporate(source)) = (connection.source, origin)
+        && registered != source
+    {
+        return Err(Refused::AnotherSource);
+    }
+    if !settings.admits(origin) {
+        return Err(Refused::NotAdmitted);
+    }
+    Ok(origin)
+}
+
+/// The condition the entry offered in `offered` (its signed request's
+/// payload), with the answer the identity `issuer` signs in as `subject`
+/// holds now for the use `scope`. The offer stays when that answer is gone
+/// (the reference, snapshot or use decision lost since), so a reference to
+/// it is told apart as a lost copy, not as one never asked for.
+async fn held_condition(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    subject: Uuid,
+    offered: &[u8],
+    scope: [u8; 32],
+) -> Result<HeldCondition, Refused> {
+    let Ok(request) = sid_fed::disclosure_request::DisclosureRequest::read(offered) else {
+        return Ok(HeldCondition::default());
+    };
+    let (held, assignment, kept) = held_now(storage, issuer, subject, scope).await?;
+    Ok(HeldCondition {
+        condition: Some(sid_fed::held_disclosure::Condition { request, held }),
+        assignment,
+        kept,
+    })
+}
+
+/// The offered condition as read for a return, with the assignment and the
+/// kept snapshot the held answer was read from: an answer by reference
+/// completes only for that same assignment, and its session commits only
+/// while that snapshot is unchanged.
+#[derive(Default)]
+struct HeldCondition {
+    condition: Option<sid_fed::held_disclosure::Condition>,
+    assignment: Option<PrincipalAssignmentFence>,
+    kept: Option<AdmittedDisclosure>,
+}
+
+/// The answer the identity `issuer` signs in as `subject` holds now for
+/// the use `scope`, if any, with the assignment and kept snapshot it was
+/// read from.
+async fn held_now(
+    storage: &dyn StorageBackend,
+    issuer: &str,
+    subject: Uuid,
+    scope: [u8; 32],
+) -> Result<
+    (
+        Option<sid_fed::held_disclosure::HeldAnswer>,
+        Option<PrincipalAssignmentFence>,
+        Option<AdmittedDisclosure>,
+    ),
+    Refused,
+> {
+    let Some(reference) = storage
+        .get_principal_by_value(
+            PrincipalType::FederatedSubject,
+            &federated_subject_value(issuer, &subject.to_string()),
+        )
+        .await
+        .map_err(unavailable)?
+        .as_ref()
+        .and_then(PrincipalAssignmentFence::of)
+    else {
+        return Ok((None, None, None));
+    };
+    let kept = storage
+        .admitted_disclosure(reference.profile)
+        .await
+        .map_err(unavailable)?;
+    Ok((
+        kept.as_ref()
+            .and_then(|kept| held_answer(kept, subject, scope)),
+        Some(reference),
+        kept,
+    ))
 }
 
 #[cfg(test)]

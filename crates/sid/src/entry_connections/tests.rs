@@ -114,6 +114,7 @@ impl Installed {
             source_organization: None,
             issuer_handle: self.issuer.handle.to_string(),
             client_id: "recipient-client".into(),
+            client_registration: v1::EntryClientRegistration::Ordinary as i32,
             client_secret: "client secret".into(),
             enabled: true,
         }
@@ -150,6 +151,7 @@ impl Installed {
             issuer: issuer.into(),
             source: None,
             client_id: "installation-client".into(),
+            client_registration: ClientRegistration::FederationSite,
             client_secret: SecretString::from("provisioned secret".to_owned()),
             use_return: Some(USE_RETURN.into()),
         }
@@ -706,6 +708,23 @@ async fn the_provisioned_authority_is_set_once_and_not_an_administrators() {
             .await,
         Err(EntryConnectionError::Established)
     ));
+    // The same issuer with another client, or the same client registered
+    // for another purpose, is another registration: refused, never answered
+    // with the stored one. Bug prevented: a repeat compared only the issuer,
+    // so a provisioning that registered an ordinary client was told the
+    // federation site's connection was its own.
+    let mut other_client = i.authority(AUTHORITY);
+    other_client.client_id = "another-client".into();
+    let mut other_purpose = i.authority(AUTHORITY);
+    other_purpose.client_registration = ClientRegistration::Ordinary;
+    for other in [other_client, other_purpose] {
+        assert!(matches!(
+            i.connections
+                .provision("installation", &i.issuer, other)
+                .await,
+            Err(EntryConnectionError::Established)
+        ));
+    }
 
     let handle = set.handle.to_string();
     let listed = i.connections.list(&i.admin).await.unwrap().connections;
@@ -755,6 +774,61 @@ async fn the_provisioned_authority_is_set_once_and_not_an_administrators() {
     );
 }
 
+/// An installation served on a shared host provisions its authority to
+/// return to the issuer's addressed mount there, not to the issuer's
+/// canonical URL; a repeat that would return elsewhere is another
+/// authority, refused, and the stored connection is unchanged. Bug
+/// prevented: a repeat after the entry address moved answered with the
+/// connection returning to the old address, as if the new setup succeeded.
+#[tokio::test]
+async fn a_provisioned_authority_returns_to_the_admitted_mount() {
+    let i = installed().await;
+    const AUTHORITY: &str = "https://platform.sid.example.com/i/fedcba9876543210fedcba9876543210";
+    let shared = url::Url::parse("https://shared.sid.example.com:8443")
+        .unwrap()
+        .origin();
+    let on_shared = || {
+        EntryConnections::new(
+            i.storage.clone(),
+            keys(),
+            Arc::new(IssuerRegistry::new(i.storage.clone(), keys()).with_base_issuer(&i.issuer)),
+            PlatformScope::default(),
+        )
+        .served_on(shared.clone())
+    };
+    let set = on_shared()
+        .provision("installation", &i.issuer, i.authority(AUTHORITY))
+        .await
+        .unwrap();
+    assert_eq!(
+        set.callback,
+        format!(
+            "https://shared.sid.example.com:8443/i/{}{CALLBACK}",
+            i.issuer.handle
+        )
+    );
+    // The same provisioning on the same host is the same authority.
+    assert_eq!(
+        on_shared()
+            .provision("installation", &i.issuer, i.authority(AUTHORITY))
+            .await
+            .unwrap(),
+        set
+    );
+    // The installation entered elsewhere now: never answered with the
+    // connection returning to the shared host.
+    assert!(matches!(
+        i.connections
+            .provision("installation", &i.issuer, i.authority(AUTHORITY))
+            .await,
+        Err(EntryConnectionError::Established)
+    ));
+    assert_eq!(
+        i.connections.provisioned(&i.issuer).await.unwrap(),
+        Some(set)
+    );
+}
+
 /// Provisionings of one issuer racing for one installation issuer (the
 /// replicas of a deployment starting together) all answer with the one
 /// connection the first committed, as it is stored; a racing provisioning of
@@ -795,6 +869,55 @@ async fn racing_provisionings_agree(storage: Arc<dyn StorageBackend>) {
             .await,
         Err(EntryConnectionError::Established)
     ));
+}
+
+/// Provisionings of one issuer racing with different purposes: the one
+/// committed first is the authority, and every racer that stated the other
+/// purpose is refused as established, also when it lost the race on the
+/// store's key rather than reading the set authority first. Bug prevented:
+/// a loser read the winner back by issuer alone and answered with a
+/// connection registered for another purpose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_provisionings_of_two_purposes_answer_only_their_own() {
+    const RACERS: usize = 8;
+    let i = Arc::new(installed_in(storage().await, false, PlatformScope::default()).await);
+    let mut racing = tokio::task::JoinSet::new();
+    for n in 0..RACERS {
+        let i = i.clone();
+        racing.spawn(async move {
+            let mut authority = i.authority(PROVISIONED_ISSUER);
+            if n % 2 == 1 {
+                authority.client_registration = ClientRegistration::Ordinary;
+            }
+            let stated = authority.client_registration;
+            (
+                stated,
+                i.connections
+                    .provision("installation", &i.issuer, authority)
+                    .await,
+            )
+        });
+    }
+    let mut answers = Vec::with_capacity(RACERS);
+    while let Some(answer) = racing.join_next().await {
+        answers.push(answer.unwrap());
+    }
+    let set = i
+        .connections
+        .provisioned(&i.issuer)
+        .await
+        .unwrap()
+        .expect("one provisioning set the authority");
+    for (stated, answer) in answers {
+        if stated == set.client_registration {
+            assert_eq!(answer.unwrap(), set);
+        } else {
+            assert!(
+                matches!(answer, Err(EntryConnectionError::Established)),
+                "{answer:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

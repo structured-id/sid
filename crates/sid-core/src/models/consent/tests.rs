@@ -33,6 +33,56 @@ fn share(c: &mut ConsentRecord, name: &str, kind: ClaimType, mode: ConsentMode, 
     }
 }
 
+/// A claim disclosed before and left out of a new request is reviewed in the
+/// form the holder decided it in, a subscribed one offered to stay
+/// subscribed; a refusal stays out of the review and an explicit form in the
+/// request wins. Bug prevented: a verified, subscribed email kept beside a
+/// new request for the phone offered as a bare optional email without its
+/// subscription, so its verification and updates were silently dropped.
+#[test]
+fn test_a_review_keeps_a_disclosed_claims_form() {
+    let mut c = make_consent();
+    share(
+        &mut c,
+        "email",
+        ClaimType::Data,
+        ConsentMode::Subscribed,
+        "a@sid.example.com",
+    );
+    if let Some(email) = c.grants.iter_mut().find(|g| g.claim_name == "email") {
+        email.requires_verification = true;
+    }
+    share(
+        &mut c,
+        "given_name",
+        ClaimType::Data,
+        ConsentMode::Static,
+        "Ann",
+    );
+    c.grant_claim("family_name", ClaimType::Data, ConsentMode::Static);
+    c.as_active().unwrap().revoke_claim("family_name");
+    let phone = [ClaimRequest::optional("phone_number", ClaimType::Data)];
+    let reviewed = review_requests(&phone, &[], &c.grants);
+    let email = reviewed
+        .iter()
+        .find(|r| r.claim_name == "email")
+        .expect("the disclosed email is reviewed");
+    assert!(email.requires_verification);
+    assert_eq!(email.subscription, ClaimSubscription::Preferred);
+    let given = reviewed
+        .iter()
+        .find(|r| r.claim_name == "given_name")
+        .expect("the disclosed name is reviewed");
+    assert!(!given.requires_verification);
+    assert_eq!(given.subscription, ClaimSubscription::None);
+    assert!(!reviewed.iter().any(|r| r.claim_name == "family_name"));
+    // The request's own form for a claim wins over the kept one.
+    let bare_email = [ClaimRequest::optional("email", ClaimType::Data)];
+    let reviewed = review_requests(&bare_email, &[], &c.grants);
+    let email = reviewed.iter().find(|r| r.claim_name == "email").unwrap();
+    assert!(!email.requires_verification);
+}
+
 /// A grant re-enabled from account management carries no approved value:
 /// it does not cover a required claim, so the next authorization reviews it
 /// rather than issue a code whose UserInfo lacks the required claim.
@@ -168,9 +218,12 @@ fn admitted(
                     name: (*name).into(),
                     value: Some((*value).into()),
                     verification: None,
+                    evidence: Default::default(),
                 },
             )
             .collect(),
+        decisions: Vec::new(),
+        source: None,
     }
 }
 
@@ -190,7 +243,276 @@ fn held(values: Vec<(&'static str, DisclosedValue)>) -> ClaimValues {
         values,
         confirmed: Vec::new(),
         whole: true,
+        uses: None,
     }
+}
+
+// A consent given to a client before a replacement discloses only what the
+// kept snapshot still holds: after a whole replacement at the same root
+// that removed the email, or kept only its confirmation, the static grant
+// for the address discloses nothing; a changed address is not filled in;
+// the given name the snapshot still holds stays disclosed; a part of a new
+// revision supplies no value of the older one. Bug prevented: an earlier
+// grant handing a removed or replaced address to UserInfo, a refresh or a
+// new code after the holder withdrew it.
+#[test]
+fn test_a_consent_discloses_only_what_the_kept_snapshot_holds() {
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let address = "alice@sid.example.com";
+    let mut consent = ConsentRecord::new(reference.id, "app");
+    consent.status = ConsentStatus::Active;
+    for (name, value) in [("email", address), ("given_name", "Alice")] {
+        let mut grant = ClaimGrant::new(consent.id, name, ClaimType::Data, ConsentMode::Static);
+        grant.disclosed = Some(DisclosedValue {
+            value: value.into(),
+            verified: None,
+        });
+        consent.grants.push(grant);
+    }
+    let disclosed = |held: &ConsentRecord, name: &str| {
+        held.grants
+            .iter()
+            .find(|g| g.claim_name == name)
+            .and_then(|g| g.disclosed.clone())
+            .map(|d| d.value)
+    };
+    // Unchanged: both stay.
+    let same = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(
+            &reference,
+            1,
+            true,
+            &[("email", address), ("given_name", "Alice")],
+        )),
+    );
+    let held = consent.within(&same);
+    assert_eq!(disclosed(&held, "email").as_deref(), Some(address));
+    assert_eq!(disclosed(&held, "given_name").as_deref(), Some("Alice"));
+    // The email removed by a whole replacement at the same root.
+    let removed = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(&reference, 2, true, &[("given_name", "Alice")])),
+    );
+    let held = consent.within(&removed);
+    assert_eq!(disclosed(&held, "email"), None);
+    assert_eq!(disclosed(&held, "given_name").as_deref(), Some("Alice"));
+    // A changed address is not filled in for the static grant.
+    let changed = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(
+            &reference,
+            2,
+            true,
+            &[("email", "bob@sid.example.com"), ("given_name", "Alice")],
+        )),
+    );
+    assert_eq!(disclosed(&consent.within(&changed), "email"), None);
+    // A part of a newer revision that does not show the email supplies no
+    // value of the older revision.
+    let part = claim_values(
+        &reference,
+        None,
+        None,
+        Some(&admitted(&reference, 3, false, &[("given_name", "Alice")])),
+    );
+    assert_eq!(disclosed(&consent.within(&part), "email"), None);
+    // Nothing is written: the committed consent is unchanged.
+    assert_eq!(disclosed(&consent, "email").as_deref(), Some(address));
+}
+
+// A grant approved for the address alone keeps it when the same revision
+// later gains the source's confirmation of that address: the grant stays as
+// approved, without the confirmation and without a new review. A grant
+// that stated a verification loses its value once that verification no
+// longer stands. Bug prevented: a second proof of the same address taking
+// the address away from a client that was given it.
+#[test]
+fn test_a_gained_verification_keeps_a_grant_as_approved() {
+    use super::super::admitted_disclosure::{AdmittedValue, AdmittedVerification};
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let address = "alice@sid.example.com";
+    let now = jiff::Timestamp::now().as_second();
+    let verified_email = |verified: bool| {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: Some(address.into()),
+            verification: verified.then(|| AdmittedVerification {
+                method: "email_code".into(),
+                assurance_level: "basic".into(),
+                verified_at: now - 60,
+                valid_until: None,
+            }),
+            evidence: Default::default(),
+        }];
+        claim_values(&reference, None, None, Some(&kept))
+    };
+    let consent_with = |verified: Option<bool>| {
+        let mut consent = ConsentRecord::new(reference.id, "x");
+        consent.status = ConsentStatus::Active;
+        let mut grant = ClaimGrant::new(consent.id, "email", ClaimType::Data, ConsentMode::Static);
+        grant.disclosed = Some(DisclosedValue {
+            value: address.into(),
+            verified,
+        });
+        consent.grants.push(grant);
+        consent
+    };
+    let disclosed = |held: &ConsentRecord| held.grants[0].disclosed.clone();
+    // Approved for the address alone; the snapshot gains the confirmation.
+    let alone = consent_with(None);
+    assert_eq!(
+        disclosed(&alone.within(&verified_email(true))),
+        disclosed(&alone),
+        "kept as approved, no confirmation added"
+    );
+    // The bare value approved while it was verified; the snapshot no longer
+    // states the verification (it lapsed): the address the client was given
+    // stays, stated as not verified now, never with the stale flag. Bug
+    // prevented: a lapsed verification taking an approved, unchanged address
+    // away from UserInfo and refresh.
+    let bare_while_verified = consent_with(Some(true));
+    let expired = {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: Some(address.into()),
+            verification: Some(AdmittedVerification {
+                method: "email_code".into(),
+                assurance_level: "basic".into(),
+                verified_at: now - 7200,
+                valid_until: Some(now - 60),
+            }),
+            evidence: Default::default(),
+        }];
+        claim_values(&reference, None, None, Some(&kept))
+    };
+    assert_eq!(
+        disclosed(&bare_while_verified.within(&expired)),
+        Some(DisclosedValue {
+            value: address.into(),
+            verified: Some(false),
+        }),
+        "a lapsed verification is stated as not standing"
+    );
+    // The verification gone from the snapshot altogether: the address stays,
+    // with no verification stated, and none is invented.
+    assert_eq!(
+        disclosed(&bare_while_verified.within(&verified_email(false))),
+        Some(DisclosedValue {
+            value: address.into(),
+            verified: None,
+        })
+    );
+    assert_eq!(
+        disclosed(&bare_while_verified.within(&verified_email(true))),
+        disclosed(&bare_while_verified)
+    );
+    // A grant of the verified form loses its value once the verification no
+    // longer stands.
+    let mut verified_form = consent_with(Some(true));
+    verified_form.grants[0].requires_verification = true;
+    assert_eq!(
+        disclosed(&verified_form.within(&verified_email(false))),
+        None
+    );
+    assert_eq!(disclosed(&verified_form.within(&expired)), None);
+    assert_eq!(
+        disclosed(&verified_form.within(&verified_email(true))),
+        disclosed(&verified_form)
+    );
+}
+
+// A grant of an email's verification is held only while the snapshot still
+// states that verification: a replacement holding only the bare address
+// answers it with nothing, so the grant discloses nothing and no longer
+// covers a request requiring it, while a known `false` still answers it.
+// Bug prevented: an approved confirmation kept as an empty answer with no
+// verification, counted as decided, offered as "false" in a new review.
+#[test]
+fn test_a_verification_grant_needs_a_stated_verification() {
+    use super::super::admitted_disclosure::{AdmittedValue, AdmittedVerification};
+    let mut reference = super::super::Profile::new(None::<&str>);
+    reference.profile_type = super::super::ProfileType::Federated;
+    let address = "alice@sid.example.com";
+    let now = jiff::Timestamp::now().as_second();
+    let snapshot = |verification: Option<AdmittedVerification>| {
+        let mut kept = admitted(&reference, 1, true, &[]);
+        kept.values = vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "email".into(),
+            value: Some(address.into()),
+            verification,
+            evidence: Default::default(),
+        }];
+        claim_values(&reference, None, None, Some(&kept))
+    };
+    let standing = || AdmittedVerification {
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: now - 60,
+        valid_until: None,
+    };
+    let mut consent = ConsentRecord::new(reference.id, "x");
+    consent.status = ConsentStatus::Active;
+    let mut grant = ClaimGrant::new(
+        consent.id,
+        "email",
+        ClaimType::Attestation,
+        ConsentMode::Static,
+    );
+    grant.disclosed = Some(DisclosedValue {
+        value: String::new(),
+        verified: Some(true),
+    });
+    consent.grants.push(grant);
+    let request = ClaimRequest::required("email", ClaimType::Attestation);
+
+    let bare = consent.within(&snapshot(None));
+    assert_eq!(bare.grants[0].disclosed, None, "no verification stated");
+    assert!(!bare.covers(ResourceId::generate(), &[], &[&request]));
+    assert_eq!(disclosed_for(&request, &snapshot(None)), None);
+
+    let held = consent.within(&snapshot(Some(standing())));
+    assert_eq!(held.grants[0].disclosed, consent.grants[0].disclosed);
+    assert!(held.covers(ResourceId::generate(), &[], &[&request]));
+
+    // A known `false` (a local, unverified primary email) still answers.
+    let local = super::super::Profile::new(None::<&str>);
+    let unverified = super::super::ProfileEmail {
+        id: super::super::ProfileEmailId::new(),
+        profile_id: local.id,
+        email: address.into(),
+        label: super::super::EmailLabel::default(),
+        custom_label: None,
+        is_primary: true,
+        verified: false,
+        verified_at: None,
+        code_confirmed_at: None,
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
+    };
+    assert_eq!(
+        disclosed_for(
+            &request,
+            &claim_values(&local, Some(&unverified), None, None)
+        ),
+        Some(DisclosedValue {
+            value: String::new(),
+            verified: Some(false),
+        })
+    );
 }
 
 // A Federated reference states a verification only from its source's
@@ -223,6 +545,7 @@ fn test_a_federated_reference_states_only_its_sources_verification() {
         name: "email".into(),
         value: value.map(str::to_owned),
         verification,
+        evidence: Default::default(),
     };
     let data = ClaimRequest::optional("email", ClaimType::Data);
     let attestation = ClaimRequest::optional("email", ClaimType::Attestation);
@@ -260,17 +583,10 @@ fn test_a_federated_reference_states_only_its_sources_verification() {
         None,
         Some(&kept(email(Some(address), None))),
     );
-    assert_eq!(
-        answers(&bare),
-        [
-            shown(None),
-            Some(DisclosedValue {
-                value: String::new(),
-                verified: None
-            }),
-            None
-        ]
-    );
+    // A bare address answers the value alone: nothing is known of its
+    // verification, so a request for the verification has no answer (not
+    // a refusal, not `false`).
+    assert_eq!(answers(&bare), [shown(None), None, None]);
     let alone = claim_values(
         &reference,
         None,
@@ -338,16 +654,49 @@ fn test_a_federated_reference_answers_only_from_its_kept_disclosure() {
     assert!(own.whole);
 }
 
-/// A subscription of an admitted outside identity follows only a whole
-/// snapshot: after a lost whole answer, a part of a newer revision showing
-/// only the phone rewrites nothing, neither erasing the subscribed name nor
-/// answering it from the older revision; a whole snapshot of that revision
-/// delivers the new phone and the name's removal together. Bug prevented: a
-/// partial disclosure read as the deletion of what it did not show.
+/// `kept` as received whole for each use of `whole` with the request it
+/// names (data claims without a verification requirement).
+fn whole_for(
+    mut kept: super::super::admitted_disclosure::AdmittedDisclosure,
+    whole: &[([u8; 32], &[&str])],
+) -> super::super::admitted_disclosure::AdmittedDisclosure {
+    use super::super::admitted_disclosure::{KeptClaim, UseDecision};
+    kept.decisions = whole
+        .iter()
+        .map(|(scope, names)| UseDecision {
+            scope: *scope,
+            whole_for: Some(
+                names
+                    .iter()
+                    .map(|name| KeptClaim {
+                        name: (*name).into(),
+                        attestation: false,
+                        requires_verification: false,
+                    })
+                    .collect(),
+            ),
+            declined: Vec::new(),
+        })
+        .collect();
+    kept.decisions.sort_by_key(|a| a.scope);
+    kept
+}
+
+/// A subscription of an admitted outside identity follows only a snapshot
+/// whole for its own use: after a lost whole answer, a part of a newer
+/// revision showing only the phone rewrites nothing, neither erasing the
+/// subscribed name nor answering it from the older revision. The same
+/// revision received whole by another use Y, or by this use X for a request
+/// that did not name the name, still rewrites nothing of X's consent: what
+/// X was answered with says nothing about the name. A whole snapshot of that
+/// revision for X's own request delivers the new phone and the name's
+/// removal together. Bug prevented: a partial disclosure, or another use's
+/// whole one, read as the deletion of what X was not shown.
 #[test]
 fn test_a_partial_disclosure_rewrites_no_subscription() {
     let mut reference = super::super::Profile::new(None::<&str>);
     reference.profile_type = super::super::ProfileType::Federated;
+    let (x, y) = ([0x0a; 32], [0x0b; 32]);
     let mut c = make_consent();
     share(
         &mut c,
@@ -366,13 +715,43 @@ fn test_a_partial_disclosure_rewrites_no_subscription() {
 
     let part = admitted(&reference, 2, false, &[("phone_number", "+380507654321")]);
     assert_eq!(
-        c.subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part))),
+        c.subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part)), &[x]),
         None
     );
 
-    let whole = admitted(&reference, 2, true, &[("phone_number", "+380507654321")]);
+    // Revision 2 received whole by Y, and by X only for the phone: X's
+    // consent keeps the name it holds, and its answer withholds it rather
+    // than answering it from the older revision.
+    let revision = admitted(&reference, 2, true, &[("phone_number", "+380507654321")]);
+    for others in [
+        whole_for(revision.clone(), &[(y, &["phone_number"])]),
+        whole_for(
+            revision.clone(),
+            &[(x, &["phone_number"]), (y, &["given_name", "phone_number"])],
+        ),
+    ] {
+        let values = claim_values(&reference, None, None, Some(&others));
+        assert_eq!(c.subscribed_delivery_from(&values, &[x]), None);
+        let given = |consent: &ConsentRecord| {
+            consent
+                .grants
+                .iter()
+                .find(|g| g.claim_name == "given_name")
+                .unwrap()
+                .disclosed
+                .clone()
+        };
+        assert_eq!(given(&c), Some(value("Dmitry")), "X's consent is unchanged");
+        assert_eq!(
+            given(&c.within(&values)),
+            None,
+            "and its answer withholds it"
+        );
+    }
+
+    let whole = whole_for(revision, &[(x, &["given_name", "phone_number"])]);
     let delivered = c
-        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&whole)))
+        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&whole)), &[x])
         .unwrap();
     assert_eq!(
         delivered,
@@ -398,10 +777,82 @@ fn test_a_partial_disclosure_rewrites_no_subscription() {
         &[("given_name", "Vasily"), ("phone_number", "+380501234567")],
     );
     let delivered = c
-        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part_with_all)))
+        .subscribed_delivery_from(
+            &claim_values(&reference, None, None, Some(&part_with_all)),
+            &[x],
+        )
         .unwrap();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].next, Some(value("Vasily")));
+
+    // A subscribed verification of the email: a part holding the address
+    // without its verification answers that grant with nothing, so it
+    // rewrites no subscription, the changed phone included; a whole
+    // revision without the verification removes it. Bug prevented: a part
+    // that lost the full answer read as the verification's removal, applied
+    // together with another subscription's change.
+    let mut v = make_consent();
+    let mut attestation = ClaimGrant::new(
+        v.id,
+        "email",
+        ClaimType::Attestation,
+        ConsentMode::Subscribed,
+    );
+    attestation.disclosed = Some(DisclosedValue {
+        value: String::new(),
+        verified: Some(true),
+    });
+    v.grants.push(attestation);
+    share(
+        &mut v,
+        "phone_number",
+        ClaimType::Data,
+        ConsentMode::Subscribed,
+        "+380501234567",
+    );
+    let bare_part = admitted(
+        &reference,
+        4,
+        false,
+        &[
+            ("email", "alice@sid.example.com"),
+            ("phone_number", "+380507654321"),
+        ],
+    );
+    assert_eq!(
+        v.subscribed_delivery_from(
+            &claim_values(&reference, None, None, Some(&bare_part)),
+            &[x]
+        ),
+        None,
+        "a part without the verification rewrites nothing"
+    );
+    let mut bare_whole = whole_for(
+        admitted(
+            &reference,
+            4,
+            true,
+            &[
+                ("email", "alice@sid.example.com"),
+                ("phone_number", "+380507654321"),
+            ],
+        ),
+        &[(x, &["email", "phone_number"])],
+    );
+    // X's request asked for the email's verification, not its value.
+    bare_whole.decisions[0].whole_for.as_mut().unwrap()[0].attestation = true;
+    let delivered = v
+        .subscribed_delivery_from(
+            &claim_values(&reference, None, None, Some(&bare_whole)),
+            &[x],
+        )
+        .unwrap();
+    assert!(
+        delivered
+            .iter()
+            .any(|u| u.claim_name == "email" && u.next.is_none()),
+        "a whole revision without it removes the verification: {delivered:?}"
+    );
 }
 
 #[test]

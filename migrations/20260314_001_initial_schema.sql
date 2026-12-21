@@ -520,6 +520,7 @@ CREATE TABLE entry_connections (
     callback text NOT NULL,
     use_return text,
     client_id text NOT NULL,
+    client_registration text NOT NULL,
     credential_method text NOT NULL,
     credential bytea NOT NULL,
     enabled boolean NOT NULL,
@@ -527,6 +528,7 @@ CREATE TABLE entry_connections (
     created_at timestamp with time zone NOT NULL,
     updated_at timestamp with time zone NOT NULL,
     CONSTRAINT entry_connections_owner_check CHECK ((owner = ANY (ARRAY['provisioning'::text, 'administration'::text]))),
+    CONSTRAINT entry_connections_client_registration_check CHECK ((client_registration = ANY (ARRAY['ordinary'::text, 'federation_site'::text]))),
     CONSTRAINT entry_connections_credential_method_check CHECK ((credential_method = 'client_secret_basic'::text)),
     CONSTRAINT entry_connections_revision_check CHECK ((revision >= 0)),
     CONSTRAINT entry_connections_pkey PRIMARY KEY (handle),
@@ -707,9 +709,18 @@ CREATE TABLE principals (
     assigned_profile_id uuid,
     assignment_revision bigint DEFAULT 0 NOT NULL,
     email_policy_revision bigint,
+    -- The organization that issued an admitted outside identity, for its
+    -- trusted issuer's subject; NULL for a Personal one or any other kind.
+    issuing_organization uuid,
     CONSTRAINT principals_email_policy_revision CHECK ((((principal_type)::text = 'email'::text) = (email_policy_revision IS NOT NULL))),
+    CONSTRAINT principals_issuing_organization CHECK ((issuing_organization IS NULL) OR ((principal_type)::text = 'federated_subject'::text)),
     CONSTRAINT identifiers_pkey PRIMARY KEY (id)
 );
+
+-- The reference accounts admitted from one source, found when the login
+-- settings stop admitting it.
+CREATE INDEX principals_admitted_source ON principals (issuing_organization, assigned_profile_id)
+    WHERE principal_type = 'federated_subject';
 
 CREATE TABLE profiles (
     id uuid NOT NULL,
@@ -1175,6 +1186,8 @@ CREATE TABLE admitted_disclosures (
     root bytea NOT NULL,
     assurance smallint NOT NULL,
     "values" bytea NOT NULL,
+    decisions bytea NOT NULL,
+    source uuid,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT admitted_disclosures_revision_check CHECK ((revision > 0)),
     CONSTRAINT admitted_disclosures_root_check CHECK ((octet_length(root) = 32)),
@@ -1355,6 +1368,8 @@ CREATE TABLE claim_grants (
     revoked_at timestamp with time zone,
     disclosed_value text,
     disclosed_verified boolean,
+    -- The decided form of a data claim: its value with its verification.
+    requires_verification boolean DEFAULT false NOT NULL,
     CONSTRAINT claim_grants_claim_type_check CHECK ((claim_type = ANY (ARRAY['data'::text, 'attestation'::text]))),
     CONSTRAINT claim_grants_mode_check CHECK ((mode = ANY (ARRAY['static'::text, 'subscribed'::text]))),
     CONSTRAINT claim_grants_consent_id_claim_name_key UNIQUE (consent_id, claim_name),
@@ -1704,6 +1719,7 @@ CREATE TABLE authorization_operations (
     acr_values text,
     claim_requests jsonb NOT NULL,
     site_request jsonb,
+    held_disclosure bytea,
     session_id uuid NOT NULL,
     profile_id uuid NOT NULL,
     status text NOT NULL,
@@ -1715,6 +1731,7 @@ CREATE TABLE authorization_operations (
     CONSTRAINT authorization_operations_pkey PRIMARY KEY (id),
     CONSTRAINT authorization_operations_status_check CHECK ((status = ANY (ARRAY['awaiting_consent'::text, 'awaiting_presentation'::text, 'approved'::text, 'presented'::text, 'denied'::text, 'completed'::text, 'expired'::text]))),
     CONSTRAINT authorization_operations_revision_check CHECK ((revision >= 0)),
+    CONSTRAINT authorization_operations_held_disclosure_check CHECK (((held_disclosure IS NULL) OR ((octet_length(held_disclosure) = 32) AND (site_request IS NOT NULL)))),
     CONSTRAINT authorization_operations_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT authorization_operations_resource_id_fkey FOREIGN KEY (resource_id) REFERENCES protected_resources(id),
     CONSTRAINT authorization_operations_session_id_fkey FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,

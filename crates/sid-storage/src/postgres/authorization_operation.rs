@@ -76,6 +76,14 @@ fn operation_of(row: &sqlx::postgres::PgRow) -> SidResult<AuthorizationOperation
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
+        held_disclosure: row
+            .try_get::<Option<Vec<u8>>, _>("held_disclosure")
+            .map_err(column("held_disclosure"))?
+            .map(|bytes| <[u8; 32]>::try_from(bytes.as_slice()))
+            .transpose()
+            .map_err(|_| {
+                SidError::Storage("an operation's held condition is not 32 bytes".into())
+            })?,
         session_id: row.try_get("session_id").map_err(column("session_id"))?,
         profile_id: row.try_get("profile_id").map_err(column("profile_id"))?,
         status: status.parse().map_err(SidError::Storage)?,
@@ -144,6 +152,7 @@ pub(super) async fn shared_values(
             values: Vec::new(),
             confirmed: Vec::new(),
             whole: false,
+            uses: Some(Vec::new()),
         });
     };
     let email = sqlx::query_as::<_, crate::pg_row::ProfileEmailRow>(
@@ -294,8 +303,8 @@ async fn store_consent(tx: &mut Tx<'_>, consent: &ConsentRecord) -> SidResult<()
     for grant in &consent.grants {
         sqlx::query(
             "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at,
-                revoked_at, disclosed_value, disclosed_verified)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                revoked_at, disclosed_value, disclosed_verified, requires_verification)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(grant.id.0)
         .bind(id.0)
@@ -306,6 +315,7 @@ async fn store_consent(tx: &mut Tx<'_>, consent: &ConsentRecord) -> SidResult<()
         .bind(grant.revoked_at.pg())
         .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
         .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+        .bind(grant.requires_verification)
         .execute(&mut **tx)
         .await
         .map_err(storage("store a claim grant"))?;
@@ -342,9 +352,10 @@ impl AuthorizationOperationStore for PostgresBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request,
+                held_disclosure)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22)",
+                $18, $19, $20, $21, $22, $23)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -378,6 +389,7 @@ impl AuthorizationOperationStore for PostgresBackend {
                 .transpose()
                 .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
+        .bind(operation.held_disclosure.as_ref().map(<[u8; 32]>::as_slice))
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("authorization operation", e))?;
@@ -506,9 +518,14 @@ impl AuthorizationOperationStore for PostgresBackend {
         store_decided(&mut tx, &decided).await?;
         // The client is granted its own choices only; the rest replaced the
         // recipient's disclosure.
-        if let (AuthorizationDecision::Approve { choices, .. }, Some(current)) = (decision, current)
+        if let (
+            AuthorizationDecision::Approve {
+                choices, absent, ..
+            },
+            Some(current),
+        ) = (decision, current)
         {
-            let consent = decided.approved_consent(Some(current), choices);
+            let consent = decided.approved_consent(Some(current), choices, absent);
             store_consent(&mut tx, &consent).await?;
         }
         Self::audit_in_tx(&mut tx, &chain(id), ctx).await?;

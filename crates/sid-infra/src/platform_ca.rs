@@ -46,9 +46,6 @@ pub const PLATFORMS: [&str; 2] = ["https://structured.id", "https://dev.structur
 /// Where a platform publishes its admitted CA set, below its origin.
 const PUBLICATION_PATH: &str = "/.well-known/sid-ca/index.json";
 
-/// Below which a generation's CRL is read, at `{CRL_PATH}{generation}/crl`.
-const CRL_PATH: &str = "/.well-known/sid-ca/";
-
 /// The media type of a DER CRL (RFC 2585 section 4.2).
 const CRL_TYPE: &str = "application/pkix-crl";
 
@@ -57,12 +54,16 @@ const CRL_TYPE: &str = "application/pkix-crl";
 /// set until one is supplied to its store otherwise.
 pub fn build_publication() -> Result<Option<url::Url>, PublicationError> {
     build_platform()?
-        .map(|origin| {
-            origin
-                .join(PUBLICATION_PATH)
-                .map_err(|_| PublicationError::NotHttps)
-        })
+        .map(|origin| publication_of(origin.as_str()))
         .transpose()
+}
+
+/// The publication of the platform whose public origin is `platform`: an
+/// `https` origin, nothing after its authority.
+fn publication_of(platform: &str) -> Result<url::Url, PublicationError> {
+    platform_origin(platform)?
+        .join(PUBLICATION_PATH)
+        .map_err(|_| PublicationError::NotHttps)
 }
 
 /// The public origin of the platform this build was made for; `None` for a
@@ -130,14 +131,6 @@ fn decode(
         .map_err(|e| PublicationError::Malformed(e.to_string()))
 }
 
-/// The publication of the platform whose public origin is `platform`: an
-/// `https` origin, nothing after its authority.
-fn publication_of(platform: &str) -> Result<url::Url, PublicationError> {
-    platform_origin(platform)?
-        .join(PUBLICATION_PATH)
-        .map_err(|_| PublicationError::NotHttps)
-}
-
 /// `platform` read as a platform's public origin: an `https` origin,
 /// nothing after its authority.
 fn platform_origin(platform: &str) -> Result<url::Url, PublicationError> {
@@ -155,14 +148,38 @@ fn platform_origin(platform: &str) -> Result<url::Url, PublicationError> {
     Ok(origin)
 }
 
-/// The publication of the installation whose issuer is `issuer`: the same
-/// path at that issuer's `https` origin, where an organization publishes its
-/// CA generations and their lists.
+/// The publication of the installation whose issuer is `issuer`, within
+/// that issuer's own scope: the publication path below the issuer's path,
+/// so an issuer at `https://host/i/{handle}` publishes at
+/// `https://host/i/{handle}/.well-known/sid-ca/index.json` and one at the
+/// root of its host at the host's own path. A shared host's other
+/// installations are never read in its place.
 pub fn publication_at(issuer: &url::Url) -> Result<url::Url, PublicationError> {
-    if issuer.scheme() != "https" || issuer.host_str().is_none() {
+    if issuer.scheme() != "https"
+        || issuer.host_str().is_none()
+        || issuer.query().is_some()
+        || issuer.fragment().is_some()
+        || !issuer.username().is_empty()
+        || issuer.password().is_some()
+    {
         return Err(PublicationError::NotHttps);
     }
-    publication_of(&issuer.origin().ascii_serialization())
+    let mut scope = issuer.clone();
+    if !scope.path().ends_with('/') {
+        let path = format!("{}/", scope.path());
+        scope.set_path(&path);
+    }
+    scope
+        .join(PUBLICATION_PATH.trim_start_matches('/'))
+        .map_err(|_| PublicationError::NotHttps)
+}
+
+/// Where generation `generation`'s CRL is read for the publication at
+/// `endpoint`: beside its index, in the same scope.
+fn crl_url(endpoint: &url::Url, generation: u32) -> Result<url::Url, PublicationError> {
+    endpoint
+        .join(&format!("{generation}/crl"))
+        .map_err(|_| PublicationError::NotHttps)
 }
 
 /// Why the publication was not read.
@@ -235,15 +252,13 @@ impl PlatformCaPublication {
     }
 
     /// Fetch the current CRL (DER) of generation `generation`, served apart
-    /// from the set at `{origin}/.well-known/sid-ca/{generation}/crl` as
-    /// `application/pkix-crl` (RFC 2585 section 4.2). Only transported: its
-    /// holder authenticates it.
+    /// from the set at `{generation}/crl` beside the publication's index (at
+    /// `.../.well-known/sid-ca/{generation}/crl` within the publication's own
+    /// scope) as `application/pkix-crl` (RFC 2585 section 4.2). Only
+    /// transported: its holder authenticates it.
     pub async fn fetch_crl(&self, generation: u32) -> Result<Vec<u8>, PublicationError> {
-        let crl = self
-            .endpoint
-            .join(&format!("{CRL_PATH}{generation}/crl"))
-            .map_err(|_| PublicationError::NotHttps)?;
-        self.read(crl, CRL_TYPE).await
+        self.read(crl_url(&self.endpoint, generation)?, CRL_TYPE)
+            .await
     }
 
     /// The body of a successful answer to `GET url` accepting `accept`, at

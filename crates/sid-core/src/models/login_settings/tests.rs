@@ -29,6 +29,40 @@ fn federated_sign_in_is_the_or_of_two_independent_admissions() {
     }
 }
 
+// A write narrows admission by exactly the origins the earlier settings
+// admitted and the new ones do not: one source removed, the Corporate kind
+// switched off, Personal switched off; a widening or an unchanged origin
+// withdraws nothing, nor does a first write. Bug prevented: sessions of a
+// still-admitted origin ended, or a withdrawn source's sessions kept.
+#[test]
+fn a_write_withdraws_only_the_origins_it_stops_admitting() {
+    let (a, b) = (OrgId::generate(), OrgId::generate());
+    let both = settings(true, true, vec![a, b]);
+    assert_eq!(
+        LoginSettings::withdrawn_by(Some(&both), &settings(true, true, vec![b])),
+        vec![Origin::Corporate(a)]
+    );
+    let mut withdrawn =
+        LoginSettings::withdrawn_by(Some(&both), &settings(true, false, vec![a, b]));
+    withdrawn.sort_by_key(|o| match o {
+        Origin::Corporate(org) => Some(*org),
+        Origin::Personal => None,
+    });
+    let mut expected = vec![Origin::Corporate(a), Origin::Corporate(b)];
+    expected.sort_by_key(|o| match o {
+        Origin::Corporate(org) => Some(*org),
+        Origin::Personal => None,
+    });
+    assert_eq!(withdrawn, expected);
+    assert_eq!(
+        LoginSettings::withdrawn_by(Some(&both), &settings(false, true, vec![a, b])),
+        vec![Origin::Personal]
+    );
+    assert!(LoginSettings::withdrawn_by(Some(&settings(false, true, vec![a])), &both).is_empty());
+    assert!(LoginSettings::withdrawn_by(Some(&both), &both).is_empty());
+    assert!(LoginSettings::withdrawn_by(None, &settings(false, false, Vec::new())).is_empty());
+}
+
 // A Corporate Profile of another organization is admitted only when the kind
 // is on and its organization is named. Bug prevented: the kind switch alone
 // admitting every organization, or a named organization admitted with the

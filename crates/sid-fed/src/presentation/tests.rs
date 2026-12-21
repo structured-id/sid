@@ -4,74 +4,39 @@ use p256::ecdsa::signature::Signer;
 use serde_json::json;
 
 use super::*;
-use crate::binding_passport::{AssuranceLevel, DEVELOPMENT_PASSPORT, Passport};
+use crate::binding_passport::DEVELOPMENT_PASSPORT;
 use crate::purpose::DEVELOPMENT_PURPOSES;
 use crate::recipient::ClassicalVerdict;
-use crate::test_certificates::{
-    Stated, authority, current, key, name, purposes, signs, signs_certificates,
-};
+use crate::test_support::{BINDINGS, ORGANIZATIONS, fixture, key};
 
-const ROOT: u8 = 1;
-const INTERMEDIATE: u8 = 2;
+/// The holder's end entity key, which the fixed passports certify.
 const HOLDER: u8 = 4;
-const INTERMEDIATE_NAME: &str = "CN=SID Platform Intermediate";
 
 const HEADER: &str = r#"{"alg":"ES256","typ":"sid-binding-presentation+jws"}"#;
 const CHALLENGE: &str = "nonce-of-the-pending-entry";
 const DOMAIN: &str = "login.recipient.sid.example.com";
 
 fn recipient() -> Uuid {
-    Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0b0b)
+    ORGANIZATIONS[1]
 }
 
 fn binding() -> Uuid {
-    Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_8d9e)
+    BINDINGS[0]
 }
 
 /// The platform intermediate a recipient admits.
 fn anchor() -> Vec<u8> {
-    Stated::new(
-        INTERMEDIATE_NAME,
-        vec![
-            authority(Some(1)),
-            signs_certificates(),
-            purposes(&[DEVELOPMENT_PURPOSES.platform_intermediate]),
-        ],
-    )
-    .signed(&key(INTERMEDIATE), &name("CN=SID Root"), &key(ROOT))
+    fixture("platform/intermediate")
 }
 
 /// A Personal passport of the holder's key, issued by the intermediate.
 fn passport() -> Vec<u8> {
-    passport_with(Some(signs()))
+    passport_certifying([7; 32])
 }
 
-/// The same passport with the key usage `usage`, or with none stated.
-fn passport_with(usage: Option<x509_cert::ext::Extension>) -> Vec<u8> {
-    passport_certifying([7; 32], usage)
-}
-
-/// The passport certifying the Profile root `root`, with the key usage
-/// `usage`, or with none stated.
-fn passport_certifying(root: [u8; 32], usage: Option<x509_cert::ext::Extension>) -> Vec<u8> {
-    let stated = Passport {
-        binding_id: binding(),
-        source_org: None,
-        recipient_org: recipient(),
-        merkle_root: root,
-        instance_id: "instance.sid.example.com".into(),
-        assurance_level: AssuranceLevel::Loa2,
-    };
-    let mut extensions = vec![purposes(&[DEVELOPMENT_PASSPORT.key_usage])];
-    extensions.extend(usage);
-    extensions.extend(stated.extensions(&DEVELOPMENT_PASSPORT).unwrap());
-    Stated {
-        subject: stated.subject().unwrap(),
-        serial: 9,
-        validity: current(),
-        extensions,
-    }
-    .signed(&key(HOLDER), &name(INTERMEDIATE_NAME), &key(INTERMEDIATE))
+/// The passport certifying the Profile root `root`.
+fn passport_certifying(root: [u8; 32]) -> Vec<u8> {
+    crate::test_support::personal_at(binding(), recipient(), root).certificate
 }
 
 /// The statement the holder signs, after `edit`.
@@ -128,9 +93,12 @@ fn presented(payload: &[u8]) -> Vec<u8> {
 fn expected() -> Expected<'static> {
     Expected {
         recipient: recipient(),
+        // A direct offline check: no issuer token names the Binding.
+        binding: None,
         challenge: CHALLENGE,
         domain: DOMAIN,
         claims: &[],
+        condition: None,
     }
 }
 
@@ -237,28 +205,20 @@ fn only_the_passport_key_over_the_received_bytes_signs() {
 // signing certificates accepted as the holder's authentication key.
 #[test]
 fn a_key_not_certified_to_sign_makes_no_presentation() {
-    use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
     let present = |certificate: Vec<u8>| {
         let payload = statement(|v| {
             v["credential"]["proof"]["x5c"] = json!([STANDARD.encode(certificate)]);
         });
         verify(&presented(&payload), &expected())
     };
-    for usage in [
-        KeyUsage(KeyUsages::KeyAgreement.into()),
-        KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
-    ] {
-        let restricted = crate::test_certificates::extension(
-            <KeyUsage as der::oid::AssociatedOid>::OID,
-            true,
-            &usage,
-        );
+    for restricted in ["passport-key-agreement", "passport-certificate-signing"] {
         assert_eq!(
-            present(passport_with(Some(restricted))).unwrap_err(),
-            PresentationError::KeyUsage
+            present(fixture(&format!("presentation/{restricted}"))).unwrap_err(),
+            PresentationError::KeyUsage,
+            "{restricted}"
         );
     }
-    assert!(present(passport_with(None)).is_ok());
+    assert!(present(fixture("presentation/passport-no-key-usage")).is_ok());
 }
 
 // A presentation answers one pending request of one recipient. Bug
@@ -510,8 +470,7 @@ fn populated() -> (crate::test_support::Tree, [[u8; 32]; 16]) {
 fn disclosing(root: [u8; 32], disclosed_fields: Value) -> Vec<u8> {
     presented(&statement(|v| {
         v["credential"]["merkle_root"] = json!(format!("0x{}", hex::encode(root)));
-        v["credential"]["proof"]["x5c"] =
-            json!([STANDARD.encode(passport_certifying(root, Some(signs())))]);
+        v["credential"]["proof"]["x5c"] = json!([STANDARD.encode(passport_certifying(root))]);
         v["credential"]["disclosed_fields"] = disclosed_fields;
         v["credential"]["disclosure"] = json!({ "revision": 1, "complete": true });
     }))
@@ -535,7 +494,8 @@ fn a_disclosed_field_proven_at_the_certified_root_is_accepted() {
         verified.disclosure,
         Some(DisclosureDecision {
             revision: 1,
-            complete: true
+            complete: true,
+            reuse: None,
         }),
         "the signed decision the fields come from"
     );

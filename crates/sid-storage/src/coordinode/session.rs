@@ -620,11 +620,37 @@ fn hold_proof(tx: &Statements<'_>, profile: ProfileId, proof: SignInProof<'_>) -
             )?,
             "the credential the sign-in proved changed before its session",
         ),
-        SignInProof::Assignment(fence) => {
+        SignInProof::Assignment(_) | SignInProof::Reference { .. } => {
+            let Some((fence, kept)) = proof.assignment() else {
+                return Err(SidError::Internal(
+                    "a sign-in proof without its assignment".into(),
+                ));
+            };
             if fence.profile != profile {
                 return Err(SidError::Fenced(
                     "the assignment the sign-in resolved changed before its session".into(),
                 ));
+            }
+            // The kept snapshot an answer by reference was read from, held
+            // for the commit: a write committed meanwhile conflicts.
+            if let Some(kept) = kept {
+                let rows = tx.run(
+                    &format!(
+                        "MATCH (d:SidAdmittedDisclosure) WHERE d.profile_id = $id
+                         RETURN id(d) AS node, {}",
+                        super::admitted_disclosure::FIELDS
+                    ),
+                    Params::default().with("id", profile_value(profile)),
+                )?;
+                let current = rows
+                    .first()
+                    .map(|row| super::admitted_disclosure::kept(row, profile))
+                    .transpose()?;
+                if current.as_ref() != Some(kept) || !super::hold_first(tx, &rows)? {
+                    return Err(SidError::Fenced(
+                        "the held answer the sign-in referred to changed before its session".into(),
+                    ));
+                }
             }
             (
                 tx.run(
@@ -2005,6 +2031,10 @@ fn insert_stored_generation(tx: &Statements<'_>, stored: &StoredNativeGeneration
 enum OwnedProof {
     Credential(sid_core::models::CredentialFence),
     Assignment(sid_core::models::PrincipalAssignmentFence),
+    Reference(
+        sid_core::models::PrincipalAssignmentFence,
+        sid_core::models::admitted_disclosure::AdmittedDisclosure,
+    ),
 }
 
 impl From<SignInProof<'_>> for OwnedProof {
@@ -2012,6 +2042,9 @@ impl From<SignInProof<'_>> for OwnedProof {
         match proof {
             SignInProof::Credential(fence) => Self::Credential(fence.clone()),
             SignInProof::Assignment(fence) => Self::Assignment(fence),
+            SignInProof::Reference { assignment, kept } => {
+                Self::Reference(assignment, kept.clone())
+            }
         }
     }
 }
@@ -2021,6 +2054,10 @@ impl OwnedProof {
         match self {
             Self::Credential(fence) => SignInProof::Credential(fence),
             Self::Assignment(fence) => SignInProof::Assignment(*fence),
+            Self::Reference(assignment, kept) => SignInProof::Reference {
+                assignment: *assignment,
+                kept,
+            },
         }
     }
 }

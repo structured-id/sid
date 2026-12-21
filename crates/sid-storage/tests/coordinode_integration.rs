@@ -180,6 +180,31 @@ mod harness {
                 "the release applies"
             );
         }
+
+        async fn federated_owner(&self) -> ProfileId {
+            // A reference account carries no user name of its own.
+            let mut profile = sid_core::models::Profile::new(None::<&str>);
+            profile.profile_type = sid_core::models::ProfileType::Federated;
+            self.0
+                .create_profile(&profile, test_audit())
+                .await
+                .expect("a reference account");
+            profile.id
+        }
+
+        async fn keep(
+            &self,
+            disclosure: &sid_core::models::admitted_disclosure::AdmittedDisclosure,
+            expected: Option<&sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+        ) {
+            assert!(
+                self.0
+                    .set_admitted_disclosure(disclosure, expected, test_audit())
+                    .await
+                    .unwrap(),
+                "the snapshot is kept"
+            );
+        }
     }
 
     #[async_trait]
@@ -414,6 +439,7 @@ capability!(grant_store:
     a_policy_write_serializes_with_its_sessions,
     an_assignment_proof_is_never_ignored,
     a_session_commits_only_under_its_current_assignment,
+    a_reference_session_commits_only_while_its_snapshot_holds,
     session_refused_after_its_password_changed,
     session_fence_is_the_owners_credential,
     session_fence_serializes_with_a_reset,

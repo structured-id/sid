@@ -44,6 +44,8 @@ async fn repeats_record_no_further_sign_in() {
         continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
         own_profile: true,
         disclosure: None,
+        repeat_only: false,
+        held_from: None,
     };
     let assignment = common::federated_assignment(svc.storage.as_ref(), profile.id).await;
 

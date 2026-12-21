@@ -268,6 +268,7 @@ impl NewRegistration {
                     SignupIdentifier::Email { revision, .. } => Some(revision),
                     SignupIdentifier::Phone(_) | SignupIdentifier::Username(_) => None,
                 },
+                issuing_organization: None,
                 is_primary: true,
                 source_field: None,
                 source_email_id: None,

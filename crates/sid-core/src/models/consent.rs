@@ -373,6 +373,12 @@ pub struct ClaimGrant {
     /// value, which then discloses nothing.
     #[serde(default)]
     pub disclosed: Option<DisclosedValue>,
+
+    /// For a data claim, whether the holder decided the value together with
+    /// its verification: the reviewed form, so a refusal of a bare value is
+    /// not a refusal of the verified one, nor the other way round.
+    #[serde(default)]
+    pub requires_verification: bool,
 }
 
 /// A claim value as disclosed to a recipient.
@@ -430,11 +436,10 @@ pub fn review_requests(
     for name in scope_claims(scopes) {
         add(ClaimRequest::optional(name, ClaimType::Data));
     }
+    // In the form the holder decided it in, a subscribed one offered to
+    // stay subscribed; a refusal is not offered again as a disclosure.
     for grant in held.iter().filter(|g| g.is_active()) {
-        add(ClaimRequest::optional(
-            grant.claim_name.clone(),
-            grant.claim_type,
-        ));
+        add(grant.kept_request());
     }
     requests
 }
@@ -478,6 +483,39 @@ pub struct ClaimValues {
     /// admitted outside identity whose kept disclosure is only part of its
     /// revision: a claim it does not show may still hold one.
     pub whole: bool,
+    /// For an admitted outside identity, the holder's decisions of the kept
+    /// revision per use: a revision received whole for one use is whole for
+    /// another only where that use's own request was answered whole. None
+    /// for a local Profile, whose values are its own.
+    pub uses: Option<Vec<super::admitted_disclosure::UseDecision>>,
+}
+
+impl ClaimValues {
+    /// Whether an absent claim is known to have no value for the use of
+    /// one of `scopes` asking `asked`: always for a local Profile; for an
+    /// admitted outside identity only when its revision was received whole
+    /// and the last whole delivery for one of those uses named every one of
+    /// `asked` under the same terms. A whole delivery to another use proves
+    /// nothing about what this use's request was answered with.
+    pub fn whole_for(&self, scopes: &[[u8; 32]], asked: &[ClaimRequest]) -> bool {
+        let Some(uses) = &self.uses else {
+            return self.whole;
+        };
+        self.whole
+            && uses.iter().any(|decision| {
+                scopes.contains(&decision.scope)
+                    && decision.whole_for.as_ref().is_some_and(|whole| {
+                        asked.iter().all(|claim| {
+                            whole.iter().any(|kept| {
+                                kept.name == claim.claim_name
+                                    && kept.attestation
+                                        == (claim.claim_type == ClaimType::Attestation)
+                                    && kept.requires_verification == claim.requires_verification
+                            })
+                        })
+                    })
+            })
+    }
 }
 
 /// The value each claim this issuer discloses has in `profile` at `now`.
@@ -503,6 +541,7 @@ pub fn claim_values(
                 values: Vec::new(),
                 confirmed: Vec::new(),
                 whole: false,
+                uses: Some(Vec::new()),
             };
         };
         let now = now.as_second();
@@ -529,12 +568,14 @@ pub fn claim_values(
             values,
             confirmed,
             whole: admitted.complete,
+            uses: Some(admitted.decisions.clone()),
         };
     }
     ClaimValues {
         values: local_claim_values(profile, email, phone),
         confirmed: Vec::new(),
         whole: true,
+        uses: None,
     }
 }
 
@@ -631,9 +672,12 @@ pub fn disclosed_for(request: &ClaimRequest, values: &ClaimValues) -> Option<Dis
             return None;
         }
         ClaimType::Data => value.clone(),
+        // A verification is stated only where it is known: a known `false`
+        // answers it, a value whose verification nobody stated does not
+        // (no answer, never a refusal or `false`).
         ClaimType::Attestation => DisclosedValue {
             value: String::new(),
-            verified: value.verified,
+            verified: Some(value.verified?),
         },
     })
 }
@@ -665,7 +709,35 @@ impl ClaimGrant {
             granted_at: Timestamp::now(),
             revoked_at: None,
             disclosed: None,
+            requires_verification: false,
         }
+    }
+
+    /// The claim request of the form this grant decided, optional.
+    pub fn decided_request(&self) -> ClaimRequest {
+        let mut request = ClaimRequest::optional(self.claim_name.clone(), self.claim_type);
+        request.requires_verification =
+            self.claim_type == ClaimType::Data && self.requires_verification;
+        request
+    }
+
+    /// The request a review of a whole replacement offers for this claim,
+    /// disclosed before and outside the new request: the form decided, a
+    /// subscribed value offered to stay subscribed.
+    pub fn kept_request(&self) -> ClaimRequest {
+        let mut request = self.decided_request();
+        if self.mode == ConsentMode::Subscribed {
+            request.subscription = ClaimSubscription::Preferred;
+        }
+        request
+    }
+
+    /// Whether this grant decided the form `request` asks: the same claim,
+    /// type and verification requirement.
+    pub fn decides_form_of(&self, request: &ClaimRequest) -> bool {
+        self.claim_name == request.claim_name
+            && self.claim_type == request.claim_type
+            && self.requires_verification == request.requires_verification
     }
 
     pub fn is_active(&self) -> bool {
@@ -826,27 +898,78 @@ impl ConsentRecord {
         })
     }
 
+    /// This consent as an outside identity's kept snapshot `current` still
+    /// supports it: each grant keeps its approved value only while the
+    /// snapshot answers the grant's claim with that same value and form. A
+    /// field or proof a replacement removed, a value it changed, or a value
+    /// only an earlier revision held is disclosed by no grant, not even one
+    /// given before (identity-model.md, recipient account: removed fields
+    /// are unavailable to that use through an earlier client grant); a new
+    /// value is never filled in for a static grant, and nothing is written.
+    pub fn within(&self, current: &ClaimValues) -> Self {
+        let mut held = self.clone();
+        for grant in held.grants.iter_mut().filter(|g| g.is_active()) {
+            let Some(approved) = &grant.disclosed else {
+                continue;
+            };
+            let supported = disclosed_for(
+                &ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type),
+                current,
+            );
+            // The same value must still hold. A grant of the verified form
+            // also needs its verification to stand; a grant of the bare
+            // value keeps that value when its verification merely lapsed or
+            // was gained since, stating the verification as it stands now,
+            // never a stale one and never one it was approved without.
+            let Some(now) = supported.filter(|now| now.value == approved.value) else {
+                grant.disclosed = None;
+                continue;
+            };
+            if grant.requires_verification {
+                if now.verified != Some(true) {
+                    grant.disclosed = None;
+                }
+                continue;
+            }
+            grant.disclosed = Some(DisclosedValue {
+                value: approved.value.clone(),
+                verified: match approved.verified {
+                    // Approved without a verification flag: none is added.
+                    None => None,
+                    // A lapsed verification is stated as not standing.
+                    Some(_) => now.verified.map(|_| now.verified == Some(true)),
+                },
+            });
+        }
+        held
+    }
+
     /// What this consent's subscriptions deliver from `current`, the claim
-    /// values the Profile holds now ([`claim_values`]). When `current` is
-    /// only part of a revision (an outside identity's partial disclosure),
-    /// a grant whose claim it does not show leaves the whole consent as it
-    /// is: absence there is no deletion, and the earlier value is no value
-    /// of the new revision, so nothing is rewritten until a whole snapshot
-    /// replaces it.
-    pub fn subscribed_delivery_from(&self, current: &ClaimValues) -> Option<Vec<DisclosureUpdate>> {
-        // A confirmation alone is known only to a grant of the verification.
-        let unknown = |grant: &ClaimGrant| {
-            !current
-                .values
-                .iter()
-                .any(|(name, _)| *name == grant.claim_name)
-                && !(grant.claim_type == ClaimType::Attestation
-                    && current
-                        .confirmed
-                        .iter()
-                        .any(|(name, _)| *name == grant.claim_name))
-        };
-        if !current.whole && self.grants.iter().any(|g| g.is_active() && unknown(g)) {
+    /// values the Profile holds now ([`claim_values`]), for the client's uses
+    /// `scopes`. When `current` is not whole for those uses (an outside
+    /// identity's partial disclosure, or a revision received whole only for
+    /// another use's request), a grant whose claim it does not show leaves
+    /// the whole consent as it is: absence there is no deletion, and the
+    /// earlier value is no value of the new revision, so nothing is
+    /// rewritten until a whole snapshot for this use replaces it.
+    pub fn subscribed_delivery_from(
+        &self,
+        current: &ClaimValues,
+        scopes: &[[u8; 32]],
+    ) -> Option<Vec<DisclosureUpdate>> {
+        // A part answers a grant only in the form the grant decided: an
+        // address without its verification answers no grant of the
+        // verification or of the verified address, and a confirmation alone
+        // only a grant of the verification. What a part leaves unanswered is
+        // not removed by it.
+        let decided: Vec<ClaimRequest> = self
+            .grants
+            .iter()
+            .filter(|g| g.is_active())
+            .map(ClaimGrant::decided_request)
+            .collect();
+        let unknown = |asked: &ClaimRequest| disclosed_for(asked, current).is_none();
+        if !current.whole_for(scopes, &decided) && decided.iter().any(unknown) {
             return None;
         }
         // A subscription delivers the value with its verification as it is

@@ -1525,6 +1525,15 @@ impl AuthServiceImpl {
             .map_err(sign_in_refusal)
     }
 
+    /// Whether the admitted sign-in of the keyed `operation` already
+    /// committed its session.
+    pub async fn admitted_committed(&self, operation: &str) -> Result<bool, Status> {
+        self.sign_ins
+            .admitted_committed(operation)
+            .await
+            .map_err(sign_in_security::sign_in_refusal)
+    }
+
     /// Sign `profile` in on the accepted evidence of an explicitly trusted
     /// issuer: a host admitted a federated entry (its exact issuer, client
     /// and subject), resolved its Profile through `assignment` (the current

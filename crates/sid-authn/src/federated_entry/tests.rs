@@ -289,7 +289,8 @@ impl Browser {
 async fn begin(entry: &FederatedEntry, request: &EntryRequest) -> Browser {
     Browser::of(
         entry
-            .start(REDIRECT, CONTINUATION, request, None)
+            // An ordinary entry: no signer, so no held answer of any form.
+            .start::<()>(REDIRECT, CONTINUATION, request, None, None)
             .await
             .unwrap(),
     )
@@ -302,7 +303,13 @@ struct Recorder(std::sync::Mutex<Vec<String>>);
 
 #[async_trait::async_trait]
 impl EntrySigner for Recorder {
-    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<Vec<u8>, String> {
+    // This recorder's held answer is the condition it keeps, as given.
+    type Held = [u8];
+
+    async fn disclosure_request(
+        &self,
+        entry: &SignedEntry<'_, [u8]>,
+    ) -> Result<SignedRequest, String> {
         let signed = json!({
             "payload": format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}",
@@ -318,7 +325,11 @@ impl EntrySigner for Recorder {
             "signatures": [],
         });
         self.0.lock().unwrap().push(signed.to_string());
-        Ok(serde_json::to_vec(&signed).unwrap())
+        // A held answer offered is kept as the entry's condition, as given.
+        Ok(SignedRequest {
+            statement: serde_json::to_vec(&signed).unwrap(),
+            condition: entry.held_answer.map(<[u8]>::to_vec),
+        })
     }
 }
 
@@ -344,7 +355,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
         },
     ] {
         let started = entry
-            .start(REDIRECT, CONTINUATION, &request, Some(&recorder))
+            .start(REDIRECT, CONTINUATION, &request, Some(&recorder), None)
             .await
             .unwrap();
         let url = reqwest::Url::parse(&started.authorization_url).unwrap();
@@ -367,7 +378,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
     assert_eq!(recorder.0.lock().unwrap().len(), 2);
 
     let started = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let url = reqwest::Url::parse(&started.authorization_url).unwrap();
@@ -395,6 +406,8 @@ async fn an_entry_returns_the_subject_and_its_evidence() {
     let request = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(300)),
+        // The continued use too, never sent to the issuer.
+        use_scope: Some([3; 32]),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -512,10 +525,12 @@ async fn a_return_names_what_its_entry_requested() {
             acr: Some(AuthLevel::Standard),
             max_age: None,
             claims: Vec::new(),
+            use_scope: None,
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
+            use_scope: Some([4; 32]),
             claims: vec![sid_core::models::consent::ClaimRequest::optional(
                 "phone_number",
                 sid_core::models::consent::ClaimType::Data,
@@ -664,6 +679,7 @@ async fn auth_time_is_required() {
             acr: None,
             max_age: Some(Duration::from_secs(60)),
             claims: Vec::new(),
+            use_scope: None,
         },
         EntryRequest::default(),
     ] {
@@ -709,6 +725,7 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
     let asked = EntryRequest {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(120)),
+        use_scope: Some([5; 32]),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -1142,7 +1159,7 @@ async fn a_return_completes_only_in_the_browser_that_started_it() {
 async fn an_entry_cookie_is_recognized_by_its_name() {
     let issuer = TestIssuer::start().await;
     let started = entry(&issuer)
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let name = started.set_cookie.split('=').next().unwrap();
@@ -1170,11 +1187,11 @@ async fn entries_started_together_keep_their_own_cookies() {
     let issuer = TestIssuer::start().await;
     let entry = entry(&issuer);
     let first = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let second = entry
-        .start(REDIRECT, CONTINUATION, &EntryRequest::default(), None)
+        .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
         .await
         .unwrap();
     let name = |started: &Started| started.set_cookie.split('=').next().unwrap().to_owned();

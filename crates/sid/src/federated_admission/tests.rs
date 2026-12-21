@@ -25,6 +25,17 @@ use crate::test_support::storage;
 const ISSUER: &str = "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef";
 const CHALLENGE: &str = "n-0S6_WzA2Mj";
 
+/// Organization `n` of the fixtures: passports and authorities exist only
+/// for those.
+fn org(n: usize) -> OrgId {
+    OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[n]).unwrap()
+}
+
+/// Binding `n` of the fixtures' passports.
+fn binding(n: usize) -> Uuid {
+    sid_fed::test_support::BINDINGS[n]
+}
+
 fn audit() -> MutationContext {
     AuditEntry::system("test", "federated_admission").into()
 }
@@ -50,7 +61,7 @@ async fn installed(owner: ConnectionOwner, source: Option<OrgId>) -> Installed {
         canonical_url: format!("https://sid.example.com/i/{handle}"),
         handle,
         authority: IssuerAuthority::Local,
-        recipient_org: OrgId::generate(),
+        recipient_org: org(1),
         created_at: Timestamp::now(),
     };
     let handle = EntryHandle::generate();
@@ -64,6 +75,9 @@ async fn installed(owner: ConnectionOwner, source: Option<OrgId>) -> Installed {
         callback: format!("{}/auth/federation/{handle}/callback", issuer.canonical_url),
         use_return: None,
         client_id: "recipient-client".into(),
+        // Admission reads what the token proves, not the registration's
+        // purpose: these entries hold for either.
+        client_registration: sid_core::models::ClientRegistration::FederationSite,
         credential: ClientCredential::SecretBasic(sid_keys::EncryptedField {
             ciphertext: vec![5; 48],
             nonce: [5; 12],
@@ -144,6 +158,8 @@ impl Installed {
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &[],
+                condition: None,
+                use_scope: None,
             },
             SystemTime::now(),
         )
@@ -164,6 +180,8 @@ impl Installed {
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &[],
+                condition: None,
+                use_scope: None,
             },
             SystemTime::now(),
         )
@@ -197,9 +215,9 @@ impl Installed {
 // organization getting an origin.
 #[test]
 fn the_origin_is_the_organization_the_passport_names() {
-    let (own, other) = (OrgId::generate(), OrgId::generate());
+    let (own, other) = (org(1), org(0));
     let passport = |source: Option<Uuid>| {
-        personal(Uuid::now_v7(), own.into())
+        personal(binding(1), own.into())
             .passport
             .clone()
             .with_source(source)
@@ -240,6 +258,7 @@ fn unanswered<'c>(
     let decision = sid_fed::presentation::DisclosureDecision {
         revision: 1,
         complete: true,
+        reuse: None,
     };
     match sid_fed::presentation::answers_request(claims, (disclosed, &[]), Some(&decision), &[]) {
         Err(sid_fed::presentation::PresentationError::RequiredNotDisclosed(name)) => claims
@@ -324,6 +343,7 @@ fn a_presentation_answers_only_what_the_entry_asked() {
     let whole = DisclosureDecision {
         revision: 3,
         complete: true,
+        reuse: None,
     };
     assert!(answers_request(&[], &[], None, &[]));
     assert!(!answers_request(&[], &[], Some(&whole), &[]));
@@ -360,6 +380,7 @@ fn a_presentation_declines_only_claims_the_entry_left_to_the_holder() {
     let whole = DisclosureDecision {
         revision: 2,
         complete: true,
+        reuse: None,
     };
     let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     // Kept in another order than the signed one, which is by name.
@@ -461,6 +482,8 @@ impl Installed {
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &claims,
+                condition: None,
+                use_scope: None,
             },
             SystemTime::now(),
         )
@@ -482,7 +505,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
     use sid_fed::test_support::{attested, disclosed, personal_at};
     let i = installed(ConnectionOwner::Administration, None).await;
     i.settings(true, false, &[]).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let address = "alice@sid.example.com";
     let salt = [0xc2; 32];
     let mut leaves = [[0u8; 32]; 16];
@@ -525,6 +548,8 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
                     challenge: CHALLENGE,
                     verifier_context: &i.connection.callback,
                     claims: &claims,
+                    condition: None,
+                    use_scope: None,
                 },
                 SystemTime::now(),
             )
@@ -592,7 +617,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
 async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
     let i = installed(ConnectionOwner::Administration, None).await;
     i.settings(true, false, &[]).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let first_tree = profile_tree("Dmitry", "+380501234567");
     let whole = serde_json::json!({ "revision": 1, "complete": true });
 
@@ -715,6 +740,240 @@ async fn an_admitted_disclosure_is_kept_once_its_sign_in_commits() {
     assert_eq!(names, [("given_name", Some("Vasily"))]);
 }
 
+// A held answer offered by the entry and referred to by the holder is told
+// apart at B from a wrong reference: with the copy kept, the reference
+// completes from it; with the copy replaced by a newer revision for that
+// use, or lost, B refuses nothing to the holder and asks for a fresh entry
+// (held answer lost); a reference to another answer than the offered one
+// is refused outright, kept copy or not. Bug prevented: a lost copy read
+// as an answer never asked for (a final refusal and a second login), or a
+// substituted reference starting the entry again.
+#[tokio::test]
+async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
+    use base64::Engine as _;
+    use sid_core::models::consent::{ClaimLevel as CoreLevel, ClaimType};
+    use sid_fed::disclosure_request::{
+        ClaimKind, ClaimLevel, ClaimSubscription, DisclosureRequest, RequestedClaim,
+    };
+    use sid_fed::held_disclosure::ConditionContext;
+    use sid_fed::test_support::{disclosed, personal_at};
+    const REPEAT: &str = "n-repeat-0S6_Wz";
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let subject = binding(1);
+    let scope = use_scope("app", None);
+    let claims = [ClaimRequest::optional("given_name", ClaimType::Data)];
+    assert_eq!(claims[0].level, CoreLevel::Optional);
+    let pending = |presentation: &'_ [u8], challenge: &'static str, condition: Option<&'_ [u8]>| {
+        (
+            presentation.to_vec(),
+            challenge,
+            condition.map(<[u8]>::to_vec),
+        )
+    };
+    let run = |(jws, challenge, condition): (Vec<u8>, &'static str, Option<Vec<u8>>)| {
+        let i = &i;
+        let claims = &claims;
+        async move {
+            admit(
+                i.storage.as_ref(),
+                &i.recipient,
+                i.issuer.recipient_org,
+                &i.connection,
+                subject,
+                Pending {
+                    presentation: Some(&jws),
+                    challenge,
+                    verifier_context: &i.connection.callback,
+                    claims,
+                    condition: condition.as_deref(),
+                    use_scope: Some(scope),
+                },
+                SystemTime::now(),
+            )
+            .await
+        }
+    };
+    // The first entry delivers the given name whole for this use; kept.
+    let (tree, leaves) = profile_tree("Dmitry", "+380501234567");
+    let first = personal_at(subject, i.organization(), tree.root()).presentation_deciding(
+        CHALLENGE,
+        &i.connection.callback,
+        serde_json::json!({
+            "given_name": disclosed(&tree, "v1", "Dmitry", &[0xa0; 32], 0, &leaves[0]),
+        }),
+        serde_json::json!({ "revision": 1, "complete": true }),
+    );
+    let admitted = run(pending(&first, CHALLENGE, None)).await.unwrap();
+    let reference = admitted.record.profile.id;
+    keep_disclosure(
+        i.storage.as_ref(),
+        reference,
+        &admitted.presented().unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // The repeat entry offers that held answer in its signed request.
+    let kept = i
+        .storage
+        .admitted_disclosure(reference)
+        .await
+        .unwrap()
+        .unwrap();
+    let held = held_answer(&kept, subject, scope).expect("held for this use");
+
+    // A new entry offers it only for a session here that is already this
+    // identity, by the exact (issuer, subject), and for this use.
+    let session = sid_core::models::Session::new(
+        reference,
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    let offered = held_offer(
+        i.storage.as_ref(),
+        &i.connection.issuer,
+        Some(&session),
+        Some(scope),
+    )
+    .await
+    .unwrap()
+    .expect("offered for this identity and use");
+    assert_eq!(offered, held);
+    let stranger = sid_core::models::Session::new(
+        sid_core::models::ProfileId::generate(),
+        None,
+        Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    for (issuer, use_scope, offered_for) in [
+        // Another issuer's connection: not this identity's pair.
+        (
+            "https://other.sid.example.com/i/r",
+            Some(scope),
+            Some(&session),
+        ),
+        // Another use.
+        (
+            i.connection.issuer.as_str(),
+            Some([0x77; 32]),
+            Some(&session),
+        ),
+        // No session here, or another account's.
+        (i.connection.issuer.as_str(), Some(scope), None),
+        (i.connection.issuer.as_str(), Some(scope), Some(&stranger)),
+    ] {
+        assert_eq!(
+            held_offer(i.storage.as_ref(), issuer, offered_for, use_scope)
+                .await
+                .unwrap(),
+            None,
+            "an ordinary delivery"
+        );
+    }
+    let unsigned = DisclosureRequest {
+        organization: i.organization(),
+        site: Uuid::now_v7(),
+        issuer: ISSUER.into(),
+        client_id: "app".into(),
+        redirect_uri: i.connection.callback.clone(),
+        nonce: REPEAT.into(),
+        state: "state-of-the-entry".into(),
+        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+        not_after: Timestamp::now().as_second() + 300,
+        claims: vec![RequestedClaim {
+            name: "given_name".into(),
+            kind: ClaimKind::Data,
+            level: ClaimLevel::Optional,
+            subscription: ClaimSubscription::None,
+            justification: None,
+            requires_verification: false,
+        }],
+        held_disclosure: None,
+    };
+    let digest = held
+        .condition(&ConditionContext {
+            request: &unsigned,
+            recipient: i.organization(),
+        })
+        .expect("a readable held answer");
+    let offered = DisclosureRequest {
+        held_disclosure: Some(digest),
+        ..unsigned
+    }
+    .payload();
+    let by_reference = |digest: [u8; 32]| {
+        personal_at(subject, i.organization(), tree.root()).presentation_deciding(
+            REPEAT,
+            &i.connection.callback,
+            serde_json::json!({}),
+            serde_json::json!({
+                "revision": 1,
+                "complete": true,
+                "reuse": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest),
+            }),
+        )
+    };
+    let reused = by_reference(digest);
+    let substituted = by_reference([0x5a; 32]);
+
+    // The copy kept: the reference completes from it.
+    let again = run(pending(&reused, REPEAT, Some(&offered))).await.unwrap();
+    assert!(again.presented().is_some_and(|p| p.by_reference));
+    // Another answer than the offered one: refused, not restarted.
+    let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
+    assert!(matches!(&wrong, Err(Refused::Presentation(_))), "{wrong:?}");
+
+    // The copy replaced since the offer: a newer revision kept for the use.
+    let (newer, newer_leaves) = profile_tree("Vasily", "+380501234567");
+    let replacement = personal_at(subject, i.organization(), newer.root()).presentation_deciding(
+        CHALLENGE,
+        &i.connection.callback,
+        serde_json::json!({
+            "given_name": disclosed(&newer, "v1", "Vasily", &[0xa0; 32], 0, &newer_leaves[0]),
+        }),
+        serde_json::json!({ "revision": 2, "complete": true }),
+    );
+    let replaced = run(pending(&replacement, CHALLENGE, None)).await.unwrap();
+    keep_disclosure(
+        i.storage.as_ref(),
+        reference,
+        &replaced.presented().unwrap(),
+    )
+    .await
+    .unwrap();
+    let lost = run(pending(&reused, REPEAT, Some(&offered))).await;
+    // Lost: no field is proven, the existing account is named for a repeat
+    // of what already committed, and nothing is created.
+    assert!(
+        matches!(&lost, Err(Refused::HeldAnswerLost(Some(l))) if l.record.profile.id == reference),
+        "{lost:?}"
+    );
+    // The issuer's token names another subject, who holds no copy here,
+    // while the presentation and its reference are this holder's: another
+    // identity is refused, never taken for a lost copy and restarted.
+    let other = admit(
+        i.storage.as_ref(),
+        &i.recipient,
+        i.issuer.recipient_org,
+        &i.connection,
+        Uuid::now_v7(),
+        Pending {
+            presentation: Some(&reused),
+            challenge: REPEAT,
+            verifier_context: &i.connection.callback,
+            claims: &claims,
+            condition: Some(&offered),
+            use_scope: Some(scope),
+        },
+        SystemTime::now(),
+    )
+    .await;
+    assert!(matches!(&other, Err(Refused::AnotherIdentity)), "{other:?}");
+    // A wrong reference stays a refusal after the copy changed.
+    let wrong = run(pending(&substituted, REPEAT, Some(&offered))).await;
+    assert!(matches!(&wrong, Err(Refused::Presentation(_))), "{wrong:?}");
+}
+
 /// The same passport statement naming `source` as its organization.
 trait WithSource {
     fn with_source(self, source: Option<Uuid>) -> Self;
@@ -735,7 +994,7 @@ impl WithSource for Passport {
 #[tokio::test]
 async fn nothing_is_admitted_without_settings_or_presentation() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let jws = i.present(&personal(subject, i.organization()));
 
     let closed = i.admit(subject, Some(&jws)).await;
@@ -760,7 +1019,7 @@ async fn an_admission_holds_its_session_to_the_settings_it_read() {
     // has since tightened still got its session, because nothing tied the
     // session commit to the settings the admission was decided on.
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let jws = i.present(&personal(subject, i.organization()));
     i.settings(true, false, &[]).await;
     let first = i.fence_of(subject, &jws).await;
@@ -786,7 +1045,7 @@ async fn an_admission_holds_its_session_to_the_settings_it_read() {
 #[tokio::test]
 async fn a_withdrawn_connection_admits_nobody() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let jws = i.present(&personal(subject, i.organization()));
     i.settings(true, false, &[]).await;
     let before = i.fence_of(subject, &jws).await;
@@ -830,7 +1089,7 @@ async fn a_withdrawn_connection_admits_nobody() {
 #[tokio::test]
 async fn a_personal_profile_is_admitted_by_its_setting() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let issued = personal(subject, i.organization());
     let jws = i.present(&issued);
 
@@ -883,8 +1142,8 @@ async fn a_personal_profile_is_admitted_by_its_setting() {
 #[tokio::test]
 async fn another_organizations_corporate_profile_is_admitted_by_its_setting() {
     let i = installed(ConnectionOwner::Administration, None).await;
-    let a = OrgId::generate();
-    let subject = Uuid::now_v7();
+    let a = org(0);
+    let subject = binding(1);
     let issued = corporate(a.into(), subject, i.organization());
     let jws = i.present(&issued);
 
@@ -964,13 +1223,13 @@ async fn another_organizations_corporate_profile_is_admitted_by_its_setting() {
 // recipient admits.
 #[tokio::test]
 async fn a_connection_of_one_organization_brings_in_no_other() {
-    let (a, c) = (OrgId::generate(), OrgId::generate());
+    let (a, c) = (org(0), org(2));
     let i = installed(ConnectionOwner::Administration, Some(a)).await;
     i.settings(true, true, &[a, c]).await;
     i.status(a, 1, &[]).await;
     i.status(c, 1, &[]).await;
 
-    let of_c = Uuid::now_v7();
+    let of_c = binding(2);
     let jws = i.present(&corporate(c.into(), of_c, i.organization()));
     let refused = i.admit(of_c, Some(&jws)).await;
     assert!(
@@ -979,11 +1238,11 @@ async fn a_connection_of_one_organization_brings_in_no_other() {
     );
     assert_eq!(i.recorded(of_c).await, None);
 
-    let of_a = Uuid::now_v7();
+    let of_a = binding(3);
     let jws = i.present(&corporate(a.into(), of_a, i.organization()));
     assert!(i.admit(of_a, Some(&jws)).await.unwrap().created);
 
-    let visitor = Uuid::now_v7();
+    let visitor = binding(4);
     let jws = i.present(&personal(visitor, i.organization()));
     assert!(i.admit(visitor, Some(&jws)).await.unwrap().created);
 }
@@ -1005,6 +1264,7 @@ fn returned(i: &Installed, subject: &str, presentation: Option<Vec<u8>>) -> Retu
         presentation,
         challenge: CHALLENGE.into(),
         verifier_context: i.connection.callback.clone(),
+        condition: None,
     }
 }
 
@@ -1020,7 +1280,7 @@ async fn own_profiles_resolve_only_through_the_provisioned_authority() {
         NewRegistration, Principal, Profile, RegistrationTarget, SourceRecording,
     };
     let provisioned = installed(ConnectionOwner::Provisioning, None).await;
-    let subject = Uuid::now_v7();
+    let subject = binding(1);
     let profile = Profile::new(Some("employee"));
     let registration = NewRegistration {
         principal: Principal::new_federated_subject(profile.id, ISSUER, &subject.to_string()),
@@ -1077,6 +1337,7 @@ async fn resolved(
         &i.issuer,
         connection,
         &returned(i, subject, None),
+        None,
         SystemTime::now(),
     )
     .await

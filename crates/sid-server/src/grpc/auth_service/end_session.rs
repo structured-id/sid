@@ -51,4 +51,18 @@ impl AuthServiceImpl {
             .await
             .map_err(sign_in_refusal)
     }
+
+    /// The session `metadata`'s IdP session cookie names when it may still
+    /// authorize an application now (unexpired, not provisional, within the
+    /// idle limit), without recording any activity.
+    pub async fn authorizing_browser_session(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<Option<Session>, Status> {
+        let now = jiff::Timestamp::now();
+        Ok(self
+            .browser_session(metadata)
+            .await?
+            .filter(|session| self.sign_ins.authorizes(session, now)))
+    }
 }

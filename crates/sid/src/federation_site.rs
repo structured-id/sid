@@ -29,6 +29,7 @@ use sid_core::models::{
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
+use sid_fed::held_disclosure::{ConditionContext, HeldAnswer};
 use sid_fed::participant::{Mount, Participant, key_record};
 use sid_fed::passport_path::AcceptedParticipant;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
@@ -134,6 +135,9 @@ pub struct FederationSite {
     identities: Arc<dyn PresentedIdentities>,
     /// The organization this installation serves.
     organization: OrgId,
+    /// The exact origin of the shared host this installation is served on,
+    /// when it is: its issuers are entered at their addressed mounts there.
+    shared: Option<url::Origin>,
 }
 
 impl FederationSite {
@@ -148,7 +152,17 @@ impl FederationSite {
             keys,
             identities,
             organization,
+            shared: None,
         }
+    }
+
+    /// The site of an installation served on the shared host at `origin`,
+    /// as the hosting runtime reads it from the platform's approved
+    /// references: it is entered at its issuers' addressed mounts there.
+    #[must_use]
+    pub fn served_on(mut self, origin: url::Origin) -> Self {
+        self.shared = Some(origin);
+        self
     }
 
     /// The site's key, made and sealed on first use: every replica opens
@@ -164,8 +178,9 @@ impl FederationSite {
         Ok(SiteKey::read(&sealed)?)
     }
 
-    /// The addresses this installation is entered at: the exact URLs of the
-    /// issuers it serves for its own organization.
+    /// The addresses this installation is entered at: the admitted mounts
+    /// of the issuers it serves for its own organization, on the shared host
+    /// when it is served there, else their exact URLs.
     async fn served(&self) -> Result<Vec<Mount>, FederationSiteError> {
         let mut mounts = Vec::new();
         for issuer in self.storage.list_oidc_issuers().await? {
@@ -176,7 +191,10 @@ impl FederationSite {
             }
             // An issuer URL that is not a mount (it would not be `https`)
             // is no entry another installation can be sent to.
-            if let Some(mount) = Mount::parse(&issuer.canonical_url) {
+            if let Some(mount) = Mount::parse(&sid_authn::issuer::entry_mount(
+                &issuer,
+                self.shared.as_ref(),
+            )) {
                 mounts.push(mount);
             }
         }
@@ -416,12 +434,14 @@ impl FederationSite {
     /// The site's signed disclosure request for exactly `entry`: its claim
     /// requests as retained with the entry, in name order, bound to the
     /// entry's parameters and end, under the held certificate accepted now.
+    /// When the entry offers the answer this installation holds for its
+    /// known Binding, the request carries that answer's condition, and the
+    /// offered request is returned to be kept with the entry; an answer
+    /// that cannot be read offers nothing and the delivery is ordinary.
     pub async fn sign_disclosure_request(
         &self,
-        entry: &sid_authn::federated_entry::SignedEntry<'_>,
-    ) -> Result<Vec<u8>, FederationSiteError> {
-        use sid_core::models::ClaimLevel as Level;
-        use sid_core::models::consent::{ClaimSubscription as Subscription, ClaimType};
+        entry: &sid_authn::federated_entry::SignedEntry<'_, HeldAnswer>,
+    ) -> Result<sid_authn::federated_entry::SignedRequest, FederationSiteError> {
         use sid_fed::disclosure_request as request;
         let now = SystemTime::now();
         let held = self
@@ -430,33 +450,15 @@ impl FederationSite {
             .await?
             .ok_or(FederationSiteError::NotEnrolled)?;
         let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        // Each claim with the site's own client requirement signed in it:
+        // never inferred from a scope or a grant.
         let mut claims: Vec<request::RequestedClaim> = entry
             .claims
             .iter()
-            .map(|claim| request::RequestedClaim {
-                name: claim.claim_name.clone(),
-                kind: match claim.claim_type {
-                    ClaimType::Data => request::ClaimKind::Data,
-                    ClaimType::Attestation => request::ClaimKind::Attestation,
-                },
-                level: match claim.level {
-                    Level::Required => request::ClaimLevel::Required,
-                    Level::Demanded => request::ClaimLevel::Demanded,
-                    Level::Optional => request::ClaimLevel::Optional,
-                },
-                subscription: match claim.subscription {
-                    Subscription::None => request::ClaimSubscription::None,
-                    Subscription::Preferred => request::ClaimSubscription::Preferred,
-                    Subscription::Required => request::ClaimSubscription::Required,
-                },
-                justification: claim.justification.clone(),
-                // The site's own client requirement, signed in this very
-                // claim: never inferred from a scope or a grant.
-                requires_verification: claim.requires_verification,
-            })
+            .map(request::RequestedClaim::from)
             .collect();
         claims.sort_by(|a, b| a.name.cmp(&b.name));
-        let statement = request::DisclosureRequest {
+        let mut statement = request::DisclosureRequest {
             organization: accepted.participant.organization,
             site: accepted.participant.site,
             issuer: entry.issuer.to_owned(),
@@ -467,10 +469,31 @@ impl FederationSite {
             code_challenge: entry.code_challenge.to_owned(),
             not_after: entry.not_after.as_second(),
             claims,
+            held_disclosure: None,
         };
+        // Identity alone names no answer to hold, and an answer without the
+        // material a required claim asks for is not offered: its reference
+        // could only be refused, so the delivery is ordinary.
+        // One projection of the held answer on this request decides both.
+        if !statement.claims.is_empty()
+            && let Some(prepared) = entry
+                .held_answer
+                .and_then(|held| held.prepare(&statement))
+                .filter(|prepared| prepared.can_answer(&statement))
+        {
+            statement.held_disclosure = prepared.condition(&ConditionContext {
+                request: &statement,
+                recipient: accepted.participant.organization,
+            });
+        }
+        let payload = statement.payload();
         let key = self.key().await?;
-        request::sealed(&statement.payload(), |input| {
+        let signed = request::sealed(&payload, |input| {
             Ok::<_, FederationSiteError>(key.sign(input))
+        })?;
+        Ok(sid_authn::federated_entry::SignedRequest {
+            statement: signed,
+            condition: statement.held_disclosure.map(|_| payload),
         })
     }
 
@@ -536,10 +559,12 @@ impl FederationSite {
 
 #[async_trait::async_trait]
 impl sid_authn::federated_entry::EntrySigner for FederationSite {
+    type Held = HeldAnswer;
+
     async fn disclosure_request(
         &self,
-        entry: &sid_authn::federated_entry::SignedEntry<'_>,
-    ) -> Result<Vec<u8>, String> {
+        entry: &sid_authn::federated_entry::SignedEntry<'_, HeldAnswer>,
+    ) -> Result<sid_authn::federated_entry::SignedRequest, String> {
         self.sign_disclosure_request(entry)
             .await
             .map_err(|e| e.to_string())

@@ -344,6 +344,8 @@ fn completion(
         continuation: "https://sid.example.com/oauth2/authorize?client_id=app&request_uri=r",
         own_profile: true,
         disclosure: None,
+        repeat_only: false,
+        held_from: None,
     }
 }
 
@@ -411,6 +413,7 @@ async fn outside_identity(storage: &dyn StorageBackend) -> sid::federated_record
         storage,
         "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef",
         uuid::Uuid::now_v7(),
+        sid_core::models::Origin::Personal,
         AuditEntry::system("test", "outside identity").into(),
     )
     .await
@@ -436,9 +439,13 @@ fn presented(
                     name: (*name).into(),
                     value: Some((*value).into()),
                     verification: None,
+                    evidence: Default::default(),
                 },
             )
             .collect(),
+        decision: None,
+        source: None,
+        by_reference: false,
     }
 }
 

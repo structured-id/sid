@@ -31,10 +31,33 @@ struct SiteB {
 async fn site_b(site: Uuid) -> SiteB {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
+    // The organization, site key and address the participant fixtures
+    // certify: B's base issuer at `B` itself.
+    let mut fixed = model::Organization::implicit_community("b.sid.example.com");
+    fixed.id = model::OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
+    storage
+        .insert_instance_organization(
+            &fixed,
+            AuditEntry::system("organization.created", "test").into(),
+        )
+        .await
+        .unwrap();
+    sid_authn::instance_secret::load_or_create(
+        storage.as_ref(),
+        keys.as_ref(),
+        model::InstanceSecret::FederationSiteKey,
+        || {
+            Ok::<_, std::convert::Infallible>(sid_fed::test_support::site_key(
+                sid_fed::test_support::SITE_KEY,
+            ))
+        },
+    )
+    .await
+    .unwrap();
     let org = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
         .await
         .unwrap();
-    let issuer = sid_authn::issuer::ensure_local_issuer(
+    let issuer = sid_authn::issuer::ensure_base_issuer(
         storage.as_ref(),
         keys.as_ref(),
         &url::Url::parse(B).unwrap(),

@@ -29,6 +29,7 @@ fn entity(row: &sqlx::sqlite::SqliteRow) -> SidResult<PrincipalEntity> {
         assigned_profile_id: col(row, "assigned_profile_id")?,
         assignment_revision: col(row, "assignment_revision")?,
         email_policy_revision: col(row, "email_policy_revision")?,
+        issuing_organization: col(row, "issuing_organization")?,
         created_at: dt_col(row, "created_at")?,
         updated_at: dt_col(row, "updated_at")?,
     })
@@ -128,8 +129,8 @@ async fn insert(tx: &mut WriteTx, principal: &StoredPrincipal) -> SidResult<()> 
     sqlx::query(
         "INSERT INTO principals (id, principal_type, value, verified, verified_at,
             verification_expires, assigned_profile_id, assignment_revision,
-            email_policy_revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            email_policy_revision, issuing_organization, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(e.id.0)
     .bind(e.principal_type.as_str())
@@ -140,6 +141,7 @@ async fn insert(tx: &mut WriteTx, principal: &StoredPrincipal) -> SidResult<()> 
     .bind(e.assigned_profile_id)
     .bind(e.assignment_revision)
     .bind(e.email_policy_revision)
+    .bind(e.issuing_organization)
     .bind(fmt_dt(&e.created_at))
     .bind(fmt_dt(&e.updated_at))
     .execute(&mut **tx)

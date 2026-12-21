@@ -168,6 +168,9 @@ fn details(review: ConsentReview) -> ConsentDetails {
             .map(|(request, (_, shown))| {
                 let inclusion = inclusions.iter().find(|i| i.name == request.claim_name);
                 let placed = federated && request.claim_type == ClaimType::Attestation;
+                // A verification its evidence owner cannot prove is offered
+                // no sharing, as a claim without a value.
+                let provable = !review.unavailable.contains(&request.claim_name);
                 ConsentClaim {
                     name: request.claim_name.clone(),
                     level: level_to_wire(request.level) as i32,
@@ -175,11 +178,12 @@ fn details(review: ConsentReview) -> ConsentDetails {
                     justification: request.justification.clone(),
                     allowed: allowed_sharing(
                         request,
-                        if placed {
-                            inclusion.is_some()
-                        } else {
-                            shown.is_some()
-                        },
+                        provable
+                            && if placed {
+                                inclusion.is_some()
+                            } else {
+                                shown.is_some()
+                            },
                     )
                     .into_iter()
                     .map(|s| wire_sharing(s) as i32)
@@ -187,17 +191,23 @@ fn details(review: ConsentReview) -> ConsentDetails {
                     // An ordinary client's attestation discloses only whether
                     // the value was verified: `true` or `false`. A federation
                     // site's carries no value at all.
-                    value: shown.as_ref().filter(|_| !placed).map(|shown| {
-                        match request.claim_type {
+                    // An unprovable verification shows no value either: the
+                    // page reads it as unavailable, not as a value to decide.
+                    value: shown.as_ref().filter(|_| !placed && provable).map(
+                        |shown| match request.claim_type {
                             ClaimType::Data => shown.value.clone(),
                             ClaimType::Attestation => shown.verified.unwrap_or(false).to_string(),
-                        }
-                    }),
+                        },
+                    ),
                     opening: openings
                         .iter()
                         .find(|o| o.name == request.claim_name)
                         .map(wire_opening),
                     inclusion: inclusion.map(wire_inclusion),
+                    // What the verified request asks: the value together with
+                    // its source's verification. It does not say one exists.
+                    requires_verification: request.claim_type == ClaimType::Data
+                        && request.requires_verification,
                 }
             })
             .collect(),

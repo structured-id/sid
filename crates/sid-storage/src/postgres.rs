@@ -788,8 +788,9 @@ impl PostgresBackend {
         audit: &mut MutationContext,
     ) -> SidResult<Vec<SessionId>> {
         use sid_core::models::SignInProof;
-        match proved_by {
-            Some(SignInProof::Credential(fence)) => {
+        let assignment = proved_by.and_then(SignInProof::assignment);
+        match (proved_by, assignment) {
+            (Some(SignInProof::Credential(fence)), _) => {
                 // FOR SHARE holds the credential row until this commit: a
                 // reset's update waits for it, and one that committed first
                 // is read here with its new data, so the session is refused.
@@ -810,7 +811,7 @@ impl PostgresBackend {
                     ));
                 }
             }
-            Some(SignInProof::Assignment(fence)) => {
+            (_, Some((fence, kept))) => {
                 // The same row lock orders the assignment's release or move
                 // with this commit.
                 let current: Option<i32> = sqlx::query_scalar(
@@ -829,8 +830,20 @@ impl PostgresBackend {
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));
                 }
+                // The owner's row lock taken before this check orders a
+                // write of the kept snapshot with this commit.
+                if let Some(kept) = kept
+                    && admitted_disclosure::kept(&mut **tx, session.profile_id)
+                        .await?
+                        .as_ref()
+                        != Some(kept)
+                {
+                    return Err(SidError::Fenced(
+                        "the held answer the sign-in referred to changed before its session".into(),
+                    ));
+                }
             }
-            None => {}
+            _ => {}
         }
 
         // Count the active (non-expired) sessions that take a place.
@@ -2001,13 +2014,14 @@ struct ClaimGrantRow {
     revoked_at: Option<PgTime>,
     disclosed_value: Option<String>,
     disclosed_verified: Option<bool>,
+    requires_verification: bool,
 }
 
 /// The columns [`ClaimGrantRow`] reads, as a literal for `concat!`.
 macro_rules! claim_grant_columns {
     () => {
         "id, consent_id, claim_name, claim_type, mode, granted_at, revoked_at, \
-         disclosed_value, disclosed_verified"
+         disclosed_value, disclosed_verified, requires_verification"
     };
 }
 pub(crate) use claim_grant_columns;
@@ -2028,6 +2042,7 @@ impl ClaimGrantRow {
                     verified: self.disclosed_verified,
                 }
             }),
+            requires_verification: self.requires_verification,
         })
     }
 }
@@ -3263,8 +3278,8 @@ impl StorageBackend for PostgresBackend {
             "INSERT INTO principals (
                 id, principal_type, value, verified, verified_at,
                 verification_expires, assigned_profile_id, assignment_revision,
-                email_policy_revision, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10)
+                email_policy_revision, issuing_organization, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
             ON CONFLICT (principal_type, value) DO NOTHING
             RETURNING id",
         )
@@ -3276,6 +3291,7 @@ impl StorageBackend for PostgresBackend {
         .bind(principal.verification_expires.pg())
         .bind(profile.id)
         .bind(principal.email_policy_revision)
+        .bind(principal.issuing_organization)
         .bind(principal.created_at.pg())
         .bind(principal.updated_at.pg())
         .fetch_optional(&mut *tx)
@@ -3820,7 +3836,7 @@ impl StorageBackend for PostgresBackend {
         let row = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
             "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                     p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                    p.email_policy_revision, p.created_at, p.updated_at,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
                     pb.id AS binding_id, pb.profile_id,
                     pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
              FROM principals p
@@ -3838,7 +3854,7 @@ impl StorageBackend for PostgresBackend {
         let rows = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
             "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                     p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                    p.email_policy_revision, p.created_at, p.updated_at,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
                     pb.id AS binding_id, pb.profile_id,
                     pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
              FROM principals p
@@ -3886,7 +3902,8 @@ impl StorageBackend for PostgresBackend {
             let stored = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
                 "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                         p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                        p.email_policy_revision, p.created_at, p.updated_at,
+                        p.email_policy_revision, p.issuing_organization,
+                        p.created_at, p.updated_at,
                         pb.id AS binding_id, pb.profile_id,
                         pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
                  FROM principals p
@@ -3985,7 +4002,7 @@ impl StorageBackend for PostgresBackend {
         let row = sqlx::query_as::<_, crate::pg_row::PrincipalEntityRow>(
             "SELECT id, principal_type, value, verified, verified_at,
                     verification_expires, assigned_profile_id, assignment_revision,
-                    email_policy_revision, created_at, updated_at
+                    email_policy_revision, issuing_organization, created_at, updated_at
              FROM principals
              WHERE principal_type = $1 AND value = $2",
         )
@@ -4090,7 +4107,8 @@ impl StorageBackend for PostgresBackend {
             let held = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
                 "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                         p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                        p.email_policy_revision, p.created_at, p.updated_at,
+                        p.email_policy_revision, p.issuing_organization,
+                        p.created_at, p.updated_at,
                         pb.id AS binding_id, pb.profile_id,
                         pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
                  FROM principals p
@@ -4930,7 +4948,7 @@ impl StorageBackend for PostgresBackend {
         let principals = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
             "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
                     p.verification_expires, p.assigned_profile_id, p.assignment_revision,
-                    p.email_policy_revision, p.created_at, p.updated_at,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
                     pb.id AS binding_id, pb.profile_id,
                     pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
              FROM principals p
@@ -8509,8 +8527,8 @@ impl StorageBackend for PostgresBackend {
         for grant in &consent.grants {
             sqlx::query(
                 "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at, \
-                 revoked_at, disclosed_value, disclosed_verified) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 revoked_at, disclosed_value, disclosed_verified, requires_verification) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(grant.id.0).bind(consent.id.0)
             .bind(&grant.claim_name)
@@ -8520,6 +8538,7 @@ impl StorageBackend for PostgresBackend {
             .bind(grant.revoked_at.pg())
             .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
             .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+            .bind(grant.requires_verification)
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("claim grant", e))?;

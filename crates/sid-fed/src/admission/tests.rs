@@ -1,26 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::time::{Duration, SystemTime};
 
-use der::oid::AssociatedOid;
 use p256::ecdsa::SigningKey;
-use x509_cert::ext::Extension;
-use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
 
 use super::*;
-use crate::participant::{mounts_name, participant_subject};
 use crate::passport_path::Classical;
 use crate::purpose::DEVELOPMENT_PURPOSES;
-use crate::test_certificates::{
-    Stated, authority, current, extension, key, name, purposes, signs, signs_certificates,
-};
+use crate::test_support::{fixture, key};
 
-const ROOT: u8 = 1;
-const INTERMEDIATE: u8 = 2;
+/// The end entity keys of the site and its neighbour, which the fixed
+/// participant certificates certify.
 const SITE: u8 = 5;
 const NEIGHBOUR: u8 = 6;
-
-const ROOT_NAME: &str = "CN=SID Root";
-const INTERMEDIATE_NAME: &str = "CN=SID Platform Intermediate";
 
 const MOUNT: &str = "https://hosted.sid.example.com/i/0123456789abcdef0123456789abcdef";
 const NEIGHBOUR_MOUNT: &str = "https://hosted.sid.example.com/i/fedcba9876543210fedcba9876543210";
@@ -38,46 +29,7 @@ fn source(n: u128) -> Uuid {
 }
 
 fn intermediate() -> Vec<u8> {
-    Stated {
-        subject: name(INTERMEDIATE_NAME),
-        serial: 2,
-        validity: current(),
-        extensions: vec![
-            authority(Some(1)),
-            signs_certificates(),
-            purposes(&[DEVELOPMENT_PURPOSES.platform_intermediate]),
-        ],
-    }
-    .signed(&key(INTERMEDIATE), &name(ROOT_NAME), &key(ROOT))
-}
-
-fn participant_extensions(mounts: &[&str]) -> Vec<Extension> {
-    let mounts: Vec<Mount> = mounts.iter().map(|m| Mount::parse(m).unwrap()).collect();
-    vec![
-        extension(
-            BasicConstraints::OID,
-            true,
-            &BasicConstraints {
-                ca: false,
-                path_len_constraint: None,
-            },
-        ),
-        signs(),
-        purposes(&[DEVELOPMENT_PURPOSES.federation_participant]),
-        extension(SubjectAltName::OID, false, &mounts_name(&mounts).unwrap()),
-    ]
-}
-
-/// The participant certificate of site `site` of `organization`, with the
-/// key of `seed`, entered at `mounts`.
-fn enrolled(organization: Uuid, site: Uuid, seed: u8, mounts: &[&str]) -> Vec<u8> {
-    Stated {
-        subject: participant_subject(organization, site).unwrap(),
-        serial: 11,
-        validity: current(),
-        extensions: participant_extensions(mounts),
-    }
-    .signed(&key(seed), &name(INTERMEDIATE_NAME), &key(INTERMEDIATE))
+    fixture("platform/intermediate")
 }
 
 fn now() -> i64 {
@@ -103,7 +55,7 @@ fn stated() -> Admission {
         admitted_sources: vec![source(1), source(2)],
         not_before: now() - 3600,
         not_after: now() + 3600,
-        certificate: enrolled(organization(), site(), SITE, &[MOUNT]),
+        certificate: fixture("admission/site"),
         chain: vec![],
     }
 }
@@ -239,12 +191,7 @@ fn a_site_speaks_only_for_its_own_entries() {
     let neighbour = Admission {
         site: Uuid::from_u128(2),
         mount: Mount::parse(NEIGHBOUR_MOUNT).unwrap(),
-        certificate: enrolled(
-            organization(),
-            Uuid::from_u128(2),
-            NEIGHBOUR,
-            &[NEIGHBOUR_MOUNT],
-        ),
+        certificate: fixture("admission/neighbour"),
         ..stated()
     };
     assert!(verify(&signed_by(&neighbour.payload(), NEIGHBOUR)).is_ok());

@@ -109,6 +109,44 @@ const CREATE_SETTINGS: &str = "CREATE (s:SidLoginSettings {scope: $scope,
     admitted_sources: $sources, status_policy: $status_policy,
     revision: $revision, updated_at: $now})";
 
+/// The reference accounts of the outside identities admitted from `origin`
+/// that hold a session now, read in `tx`: the assignment of their trusted
+/// issuer's subject names the origin. Accounts without a session are not
+/// visited, and the installation's own Profiles are never among them.
+fn admitted_from(
+    tx: &super::Statements<'_>,
+    origin: sid_core::models::Origin,
+) -> SidResult<Vec<sid_core::models::ProfileId>> {
+    let rows = match origin {
+        sid_core::models::Origin::Personal => tx.run(
+            "MATCH (p:SidPrincipal), (s:SidSession)
+             WHERE p.principal_type = 'federated_subject'
+               AND p.issuing_organization IS NULL
+               AND s.profile_id = p.assigned_profile_id
+             RETURN DISTINCT p.assigned_profile_id AS profile",
+            Params::default(),
+        )?,
+        sid_core::models::Origin::Corporate(org) => tx.run(
+            "MATCH (p:SidPrincipal), (s:SidSession)
+             WHERE p.principal_type = 'federated_subject'
+               AND p.issuing_organization = $source
+               AND s.profile_id = p.assigned_profile_id
+             RETURN DISTINCT p.assigned_profile_id AS profile",
+            Params::default().with("source", super::uuid(&org.into_uuid())),
+        )?,
+    };
+    let mut profiles = Vec::new();
+    for row in &rows {
+        let profile: sid_core::models::ProfileId = super::get_id(row, "profile")?;
+        if super::profile::get(tx, profile)?
+            .is_some_and(|p| p.profile_type == sid_core::models::ProfileType::Federated)
+        {
+            profiles.push(profile);
+        }
+    }
+    Ok(profiles)
+}
+
 impl CoordinodeBackend {
     /// Advance the login-policy epoch in `tx`, a transaction of the host's
     /// policy write on this database, and return the new epoch: decisions
@@ -172,6 +210,7 @@ impl CoordinodeBackend {
         let settings = settings.clone();
         let expected = expected.cloned();
         self.transaction(move |tx| {
+            let mut ctx = ctx.clone();
             // The stored settings, held for the commit: a write committed
             // meanwhile conflicts with this one.
             let rows = tx.run(
@@ -203,7 +242,18 @@ impl CoordinodeBackend {
             }
             // A sign-in decided under the earlier settings no longer commits.
             advance_epoch(tx)?;
-            super::finalize(tx, "installation:login_settings", ctx.clone())?;
+            // The sessions of outside identities this write no longer admits
+            // end with it, owing what every ended session owes; their
+            // accounts, assignments, rights and kept disclosures stay.
+            let end = sid_core::models::LoginSettings::withdrawal_end();
+            for origin in
+                sid_core::models::LoginSettings::withdrawn_by(expected.as_ref(), &settings)
+            {
+                for profile in admitted_from(tx, origin)? {
+                    super::session::end_profile_sessions(tx, profile, &end, &mut ctx)?;
+                }
+            }
+            super::finalize(tx, "installation:login_settings", ctx)?;
             Ok(super::Decision::Commit(true))
         })
         .await

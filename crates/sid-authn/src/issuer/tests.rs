@@ -160,6 +160,35 @@ fn key_times_are_kept_to_the_microsecond() {
     assert_eq!(stored_instant(exact), exact);
 }
 
+/// An issuer is entered at its admitted mount: on a shared host, a scoped
+/// issuer at its addressed mount there whatever its canonical URL, never
+/// its canonical URL rewritten; a root-addressed issuer, and any issuer of
+/// an installation on no shared host, at its canonical URL. Bug prevented:
+/// a hosted site whose issuer is configured on another host registering and
+/// certifying its canonical address, while Central returns the browser to
+/// the shared host's mount, so its entry never matched.
+#[test]
+fn an_issuer_is_entered_at_its_admitted_mount() {
+    let issuer = |url: &str, handle: &str| OidcIssuer {
+        id: IssuerId::generate(),
+        handle: IssuerHandle::parse(handle).unwrap(),
+        canonical_url: url.into(),
+        authority: IssuerAuthority::Local,
+        recipient_org: OrgId::generate(),
+        created_at: jiff::Timestamp::now(),
+    };
+    let handle = "0123456789abcdef0123456789abcdef";
+    let elsewhere = issuer(&format!("https://acme.sid.example.com/i/{handle}"), handle);
+    let shared = Url::parse("https://sid.example.com:8443").unwrap().origin();
+    assert_eq!(
+        entry_mount(&elsewhere, Some(&shared)),
+        format!("https://sid.example.com:8443/i/{handle}")
+    );
+    assert_eq!(entry_mount(&elsewhere, None), elsewhere.canonical_url);
+    let base = issuer("https://sid.example.com", handle);
+    assert_eq!(entry_mount(&base, Some(&shared)), base.canonical_url);
+}
+
 /// The root form follows the issuer URL rules: no trailing slash, and plain
 /// `http` only on a loopback host.
 #[test]

@@ -770,6 +770,9 @@ async fn integrations(source: &SqliteBackend, profile: &Profile) {
             callback: format!("https://sid.example.com/i/handle/auth/federation/{handle}/callback"),
             use_return: Some("https://source.sid.example.com/corporate-use/return".into()),
             client_id: "recipient-client".into(),
+            // The purpose that is not the first variant, so a move that
+            // dropped it would not read back as stored.
+            client_registration: sid_core::models::ClientRegistration::FederationSite,
             credential: ClientCredential::SecretBasic(sid_keys::EncryptedField {
                 ciphertext: vec![5; 48],
                 nonce: [5; 12],
@@ -1297,13 +1300,17 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             .await
             .unwrap()
     );
-    // A local Federated reference record with what its identity disclosed.
+    // A local Federated reference record with what its identity disclosed,
+    // admitted from source organization A: the origin moves with its
+    // assignment, the same A its snapshot names.
+    let source_a = sid_core::models::OrgId::generate();
     let mut reference = Profile::new(None::<&str>);
     reference.profile_type = ProfileType::Federated;
-    let principal = Principal::new_federated_subject(
+    let principal = Principal::new_admitted_subject(
         reference.id,
         "https://issuer.sid.example.com/i/r",
         &Uuid::now_v7().to_string(),
+        sid_core::models::Origin::Corporate(source_a),
     );
     source
         .register_profile(
@@ -1346,7 +1353,20 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                                 valid_until: None,
                             },
                         ),
+                        // Its exact evidence and the use's decision travel
+                        // with it too.
+                        evidence: sid_core::models::admitted_disclosure::FieldEvidence {
+                            disclosed: Some(b"{\"opening\":\"given_name\"}".to_vec()),
+                            attested: Some(b"{\"statement\":\"verified\"}".to_vec()),
+                            confirmed: None,
+                        },
                     }],
+                    decisions: vec![sid_core::models::admitted_disclosure::UseDecision {
+                        scope: [0x5e; 32],
+                        whole_for: None,
+                        declined: Vec::new(),
+                    }],
+                    source: Some(source_a.into_uuid()),
                 },
                 None,
                 ctx(),

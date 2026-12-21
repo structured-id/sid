@@ -427,10 +427,17 @@ CREATE TABLE IF NOT EXISTS principals (
     created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     -- The email policy revision an email key was written under.
-    email_policy_revision INTEGER
+    email_policy_revision INTEGER,
+    -- The organization that issued an admitted outside identity, for its
+    -- trusted issuer's subject; NULL for a Personal one or any other kind.
+    issuing_organization BLOB CHECK (length(issuing_organization) = 16),
+    CHECK (issuing_organization IS NULL OR principal_type = 'federated_subject')
 ) STRICT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_principals_type_value ON principals(principal_type, value);
+CREATE INDEX IF NOT EXISTS idx_principals_admitted_source
+    ON principals(issuing_organization, assigned_profile_id)
+    WHERE principal_type = 'federated_subject';
 CREATE INDEX IF NOT EXISTS idx_principals_value ON principals(value);
 CREATE INDEX IF NOT EXISTS idx_principals_assigned ON principals(assigned_profile_id);
 
@@ -1801,6 +1808,8 @@ CREATE TABLE IF NOT EXISTS claim_grants (
     revoked_at      TEXT,
     disclosed_value TEXT,
     disclosed_verified INTEGER CHECK (disclosed_verified IN (0, 1)),
+    -- The decided form of a data claim: its value with its verification.
+    requires_verification INTEGER NOT NULL DEFAULT 0 CHECK (requires_verification IN (0, 1)),
     UNIQUE (consent_id, claim_name)
 ) STRICT;
 
@@ -1822,6 +1831,7 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     acr_values              TEXT,
     claim_requests          TEXT NOT NULL,
     site_request            TEXT,
+    held_disclosure         BLOB CHECK (held_disclosure IS NULL OR (length(held_disclosure) = 32 AND site_request IS NOT NULL)),
     session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL
@@ -2168,6 +2178,8 @@ CREATE TABLE IF NOT EXISTS admitted_disclosures (
     root        BLOB NOT NULL CHECK (length(root) = 32),
     assurance   INTEGER NOT NULL CHECK (assurance BETWEEN 0 AND 255),
     "values"    BLOB NOT NULL,
+    decisions   BLOB NOT NULL,
+    source      BLOB CHECK (source IS NULL OR length(source) = 16),
     updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 
@@ -2190,6 +2202,8 @@ CREATE TABLE IF NOT EXISTS entry_connections (
     callback          TEXT NOT NULL,
     use_return        TEXT,
     client_id         TEXT NOT NULL,
+    client_registration TEXT NOT NULL
+                      CHECK (client_registration IN ('ordinary', 'federation_site')),
     credential_method TEXT NOT NULL CHECK (credential_method IN ('client_secret_basic')),
     credential        BLOB NOT NULL,
     enabled           INTEGER NOT NULL CHECK (enabled IN (0, 1)),

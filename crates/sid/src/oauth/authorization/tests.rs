@@ -136,22 +136,42 @@ fn an_unverified_grant_does_not_stand_for_a_verified_request() {
             ClaimRequest::required("email", ClaimType::Data).verified()
         }
     };
+    for asker in [Asker::Client, Asker::Site] {
+        for optional in [true, false] {
+            assert!(matches!(
+                standing(Some(&consent), &verified_request(optional), asker),
+                GrantStanding::Undecided
+            ));
+        }
+        assert!(matches!(
+            standing(
+                Some(&consent),
+                &ClaimRequest::optional("email", ClaimType::Data),
+                asker
+            ),
+            GrantStanding::Approved(_)
+        ));
+    }
+    consent.grants[0].disclosed.as_mut().unwrap().verified = Some(true);
+    // A client's request takes the verified value as its flag.
+    assert!(matches!(
+        standing(Some(&consent), &verified_request(true), Asker::Client),
+        GrantStanding::Approved(_)
+    ));
+    // A site's signed request presents the verification as the source's
+    // evidence: a verified address approved bare is no consent to present
+    // it, optional or required, until the holder approves that form. Bug
+    // prevented: the review skipped and the source left with no approved
+    // confirmation to present.
     for optional in [true, false] {
         assert!(matches!(
-            standing(Some(&consent), &verified_request(optional)),
+            standing(Some(&consent), &verified_request(optional), Asker::Site),
             GrantStanding::Undecided
         ));
     }
+    consent.grants[0].requires_verification = true;
     assert!(matches!(
-        standing(
-            Some(&consent),
-            &ClaimRequest::optional("email", ClaimType::Data)
-        ),
-        GrantStanding::Approved(_)
-    ));
-    consent.grants[0].disclosed.as_mut().unwrap().verified = Some(true);
-    assert!(matches!(
-        standing(Some(&consent), &verified_request(true)),
+        standing(Some(&consent), &verified_request(true), Asker::Site),
         GrantStanding::Approved(_)
     ));
 }

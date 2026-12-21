@@ -1,36 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A development platform for tests of whatever receives Binding Passports:
-//! a Root, one platform intermediate, an authority per source organization
-//! and one holder key, all classical (ECDSA P-256) and derived from fixed
-//! seeds. It issues real passports and holder presentations, so a test of a
+//! a Root, one platform intermediate, an authority per organization of
+//! [`ORGANIZATIONS`] and one holder key, all classical (ECDSA P-256). Its
+//! certificates and revocation lists are fixed vectors written once by the
+//! platform's own generator; nothing here issues or signs one. The holder
+//! and the field signer sign live with their own leaf keys, so a test of a
 //! recipient exercises the real verification and not a stand-in.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer;
 use serde_json::json;
 use sid_plugin::platform_ca::{PlatformCa, PlatformCaSet, PlatformCaState};
 use uuid::Uuid;
 
-use crate::binding_passport::{AssuranceLevel, DEVELOPMENT_PASSPORT, Passport};
+use crate::binding_passport::{AssuranceLevel, Passport};
 use crate::presentation::signing_input;
-use crate::purpose::DEVELOPMENT_PURPOSES;
-use crate::test_certificates::{
-    Stated, StatedList, authority, current, key, key_id, name, permits, purposes, signs,
-    signs_certificates,
-};
 
-const ROOT: u8 = 1;
-const INTERMEDIATE: u8 = 2;
-const ORGANIZATION: u8 = 3;
+#[path = "fixtures/index.rs"]
+mod fixtures;
+
+pub use fixtures::{BINDINGS, ORGANIZATIONS};
+
 const HOLDER: u8 = 4;
-
-const ROOT_NAME: &str = "CN=SID Root";
-const INTERMEDIATE_NAME: &str = "CN=SID Platform Intermediate";
 
 /// The serial every organization authority carries.
 pub const ORGANIZATION_SERIAL: u32 = 3;
@@ -38,8 +33,21 @@ pub const ORGANIZATION_SERIAL: u32 = 3;
 /// The serial every passport carries.
 pub const PASSPORT_SERIAL: u32 = 9;
 
-/// The Merkle root every passport states.
+/// The Merkle root every passport states unless it names another.
 const MERKLE_ROOT: [u8; 32] = [7; 32];
+
+/// The leaf key of `seed` (a holder, a field signer or a site): the same
+/// seed is the same key in every test and in the fixtures certifying it.
+pub fn key(seed: u8) -> SigningKey {
+    SigningKey::from_slice(&[seed.max(1); 32]).expect("a nonzero scalar")
+}
+
+/// The fixed certificate or list `name`.
+pub fn fixture(name: &str) -> Vec<u8> {
+    fixtures::find(name)
+        .unwrap_or_else(|| panic!("no fixture {name}"))
+        .to_vec()
+}
 
 fn epoch(at: SystemTime) -> i64 {
     at.duration_since(SystemTime::UNIX_EPOCH)
@@ -47,61 +55,28 @@ fn epoch(at: SystemTime) -> i64 {
         .as_secs() as i64
 }
 
-fn organization_name(source: Uuid) -> String {
-    format!("O={source}")
+/// `serials` as the fixtures name them.
+fn serials(serials: &[u32]) -> String {
+    if serials.is_empty() {
+        "none".into()
+    } else {
+        serials
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("_")
+    }
 }
 
-/// The platform intermediate, built once per process: a certificate is named
-/// by its exact bytes, so every use of it must be the same certificate.
+/// The platform intermediate.
 fn intermediate() -> Vec<u8> {
-    static INTERMEDIATE_CERTIFICATE: OnceLock<Vec<u8>> = OnceLock::new();
-    INTERMEDIATE_CERTIFICATE
-        .get_or_init(|| {
-            Stated {
-                subject: name(INTERMEDIATE_NAME),
-                serial: 2,
-                validity: current(),
-                extensions: vec![
-                    authority(Some(1)),
-                    signs_certificates(),
-                    purposes(&[DEVELOPMENT_PURPOSES.platform_intermediate]),
-                    key_id(&[2; 20]),
-                ],
-            }
-            .signed(&key(INTERMEDIATE), &name(ROOT_NAME), &key(ROOT))
-        })
-        .clone()
+    fixture("platform/intermediate")
 }
 
-/// The authority of organization `source` under the platform intermediate,
-/// the same certificate on every call.
+/// The authority of organization `source` (one of [`ORGANIZATIONS`]) under
+/// the platform intermediate.
 pub fn organization_ca(source: Uuid) -> Vec<u8> {
-    static AUTHORITIES: OnceLock<Mutex<HashMap<Uuid, Vec<u8>>>> = OnceLock::new();
-    AUTHORITIES
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("the fixture's authorities")
-        .entry(source)
-        .or_insert_with(|| {
-            Stated {
-                subject: name(&organization_name(source)),
-                serial: ORGANIZATION_SERIAL,
-                validity: current(),
-                extensions: vec![
-                    authority(Some(0)),
-                    signs_certificates(),
-                    purposes(&[DEVELOPMENT_PURPOSES.organization_ca]),
-                    permits(&[&organization_name(source)], true),
-                    key_id(&[3; 20]),
-                ],
-            }
-            .signed(
-                &key(ORGANIZATION),
-                &name(INTERMEDIATE_NAME),
-                &key(INTERMEDIATE),
-            )
-        })
-        .clone()
+    fixture(&format!("organization/{source}/ca"))
 }
 
 /// The platform's set at `revision`: the intermediate as generation 1,
@@ -124,7 +99,7 @@ pub fn platform_cas(revision: u64) -> PlatformCaSet {
 /// CRL number `number` of the intermediate, revoking the certificates it
 /// issued whose serials are `revoked`.
 pub fn platform_crl(number: u8, revoked: &[u32]) -> Vec<u8> {
-    StatedList::new(INTERMEDIATE_NAME, &[2; 20], number, revoked).signed(&key(INTERMEDIATE))
+    fixture(&format!("platform/crl-{number}-{}", serials(revoked)))
 }
 
 /// Have `recipient` hold the platform's set at `revision` and, read apart
@@ -146,52 +121,75 @@ pub async fn hold_platform<V: crate::recipient::Verdict>(
 /// The serial every participant certificate carries.
 pub const PARTICIPANT_SERIAL: u32 = 11;
 
-/// The participant certificate the platform intermediate issues for site
-/// `site` of `organization`, certifying `public_key` (DER
-/// `SubjectPublicKeyInfo`) and entered at `mounts`.
-pub fn enroll(organization: Uuid, site: Uuid, public_key: &[u8], mounts: &[&str]) -> Vec<u8> {
-    use der::Decode;
-    use der::oid::AssociatedOid;
-    use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
-    let mounts: Vec<_> = mounts
-        .iter()
-        .map(|mount| crate::participant::Mount::parse(mount).expect("a mount"))
-        .collect();
-    Stated {
-        subject: crate::participant::participant_subject(organization, site)
-            .expect("a participant subject"),
-        serial: PARTICIPANT_SERIAL,
-        validity: current(),
-        extensions: vec![
-            crate::test_certificates::extension(
-                BasicConstraints::OID,
-                true,
-                &BasicConstraints {
-                    ca: false,
-                    path_len_constraint: None,
-                },
-            ),
-            signs(),
-            purposes(&[DEVELOPMENT_PURPOSES.federation_participant]),
-            crate::test_certificates::extension(
-                SubjectAltName::OID,
-                false,
-                &crate::participant::mounts_name(&mounts).expect("the mounts"),
-            ),
-        ],
-    }
-    .signed_for(
-        x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(public_key).expect("a public key"),
-        &name(INTERMEDIATE_NAME),
-        &key(INTERMEDIATE),
+/// The seed of the site key an installation under test holds.
+pub const SITE_KEY: u8 = 6;
+
+/// The seed of another site's key.
+pub const OTHER_SITE_KEY: u8 = 7;
+
+/// The site key of `seed` as an installation stores it (PKCS #8 DER).
+pub fn site_key(seed: u8) -> zeroize::Zeroizing<Vec<u8>> {
+    use p256::pkcs8::EncodePrivateKey;
+    zeroize::Zeroizing::new(
+        key(seed)
+            .to_pkcs8_der()
+            .expect("a private key")
+            .as_bytes()
+            .to_vec(),
     )
+}
+
+/// The DER `SubjectPublicKeyInfo` of the site key of `seed`.
+pub fn site_public_key(seed: u8) -> Vec<u8> {
+    use p256::pkcs8::EncodePublicKey;
+    key(seed)
+        .verifying_key()
+        .to_public_key_der()
+        .expect("a public key")
+        .into_vec()
+}
+
+/// The fixture name of a participant certificate of `site` of
+/// `organization` certifying `public_key` and entered at `mounts`.
+pub fn participant_name(
+    organization: Uuid,
+    site: Uuid,
+    public_key: &[u8],
+    mounts: &[&str],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(public_key);
+    let mounts = Sha256::digest(mounts.join("\n").as_bytes());
+    format!(
+        "participant/{organization}/{site}/{}/{}",
+        hex::encode(&key[..8]),
+        hex::encode(&mounts[..8])
+    )
+}
+
+/// The participant certificate the platform intermediate issued for site
+/// `site` of `organization`, certifying `public_key` (DER
+/// `SubjectPublicKeyInfo` of a site key of the fixtures) and entered at
+/// `mounts`.
+pub fn enroll(organization: Uuid, site: Uuid, public_key: &[u8], mounts: &[&str]) -> Vec<u8> {
+    let name = participant_name(organization, site, public_key, mounts);
+    fixtures::find(&name)
+        .unwrap_or_else(|| {
+            let seed = [SITE_KEY, OTHER_SITE_KEY]
+                .into_iter()
+                .find(|seed| site_public_key(*seed) == public_key);
+            panic!("no fixture {name}: {organization} {site} key {seed:?} {mounts:?}")
+        })
+        .to_vec()
 }
 
 /// List `number` of the authority of organization `source`, revoking the
 /// passports whose serials are `revoked`.
 pub fn organization_status(source: Uuid, number: u8, revoked: &[u32]) -> Vec<u8> {
-    StatedList::new(&organization_name(source), &[3; 20], number, revoked)
-        .signed(&key(ORGANIZATION))
+    fixture(&format!(
+        "organization/{source}/status-{number}-{}",
+        serials(revoked)
+    ))
 }
 
 /// A passport issued to the fixture's holder, with the chain above it.
@@ -207,22 +205,29 @@ pub struct Issued {
     pub passport: Passport,
 }
 
-fn issued(passport: Passport, issuer: &str, issuer_key: u8, chain: Vec<Vec<u8>>) -> Issued {
-    let mut extensions = vec![signs(), purposes(&[DEVELOPMENT_PASSPORT.key_usage])];
-    extensions.extend(
-        passport
-            .extensions(&DEVELOPMENT_PASSPORT)
-            .expect("the passport's extensions"),
-    );
-    let certificate = Stated {
-        subject: passport.subject().expect("the passport's subject"),
-        serial: PASSPORT_SERIAL,
-        validity: current(),
-        extensions,
-    }
-    .signed(&key(HOLDER), &name(issuer), &key(issuer_key));
+/// The fixture of `passport`: one stating the default root, or the root
+/// fixture the generator wrote for it.
+fn issued(passport: Passport) -> Issued {
+    let (binding, recipient) = (passport.binding_id, passport.recipient_org);
+    let issuer = match passport.source_org {
+        None => "personal".to_owned(),
+        Some(source) => format!("corporate/{source}"),
+    };
+    let name = if passport.merkle_root == MERKLE_ROOT {
+        format!("passport/{issuer}/{binding}/{recipient}")
+    } else {
+        format!(
+            "passport/{issuer}/{binding}/{recipient}/{}",
+            hex::encode(passport.merkle_root)
+        )
+    };
+    let chain = passport
+        .source_org
+        .map(organization_ca)
+        .into_iter()
+        .collect();
     Issued {
-        certificate,
+        certificate: fixture(&name),
         chain,
         passport,
     }
@@ -244,7 +249,7 @@ fn stated(source_org: Option<Uuid>, binding: Uuid, recipient: Uuid) -> Passport 
 pub fn personal_at(binding: Uuid, recipient: Uuid, root: [u8; 32]) -> Issued {
     let mut passport = stated(None, binding, recipient);
     passport.merkle_root = root;
-    issued(passport, INTERMEDIATE_NAME, INTERMEDIATE, Vec::new())
+    issued(passport)
 }
 
 /// A Profile tree over `leaves` (a power of two of them), built here as an
@@ -328,23 +333,13 @@ pub fn disclosed(
 /// A Personal passport of `binding` for `recipient`: issued by the platform
 /// intermediate itself.
 pub fn personal(binding: Uuid, recipient: Uuid) -> Issued {
-    issued(
-        stated(None, binding, recipient),
-        INTERMEDIATE_NAME,
-        INTERMEDIATE,
-        Vec::new(),
-    )
+    issued(stated(None, binding, recipient))
 }
 
 /// A Corporate passport of `binding` for `recipient`: issued by the
 /// authority of organization `source`.
 pub fn corporate(source: Uuid, binding: Uuid, recipient: Uuid) -> Issued {
-    issued(
-        stated(Some(source), binding, recipient),
-        &organization_name(source),
-        ORGANIZATION,
-        vec![organization_ca(source)],
-    )
+    issued(stated(Some(source), binding, recipient))
 }
 
 /// A Corporate passport of `binding` for `recipient` certifying the Profile
@@ -352,12 +347,7 @@ pub fn corporate(source: Uuid, binding: Uuid, recipient: Uuid) -> Issued {
 pub fn corporate_at(source: Uuid, binding: Uuid, recipient: Uuid, root: [u8; 32]) -> Issued {
     let mut passport = stated(Some(source), binding, recipient);
     passport.merkle_root = root;
-    issued(
-        passport,
-        &organization_name(source),
-        ORGANIZATION,
-        vec![organization_ca(source)],
-    )
+    issued(passport)
 }
 
 /// The field attestation purpose these tests assign in isolation: an arc of
@@ -374,46 +364,25 @@ const FIELD_SIGNER: u8 = 5;
 /// The signer certificate of `source`'s field attestations under
 /// `purpose`, with the chain above it to the platform intermediate: issued
 /// by that intermediate for the platform, by the organization's authority
-/// for an organization.
+/// for an organization. The fixtures certify [`ISOLATED_FIELD_PURPOSE`] and
+/// each other purpose a fixture names.
 pub fn field_signer_under(
     source: crate::field_attestation::FieldSource,
     purpose: der::asn1::ObjectIdentifier,
 ) -> (Vec<u8>, Vec<Vec<u8>>) {
-    use der::oid::AssociatedOid;
-    use x509_cert::ext::pkix::BasicConstraints;
-    let (subject, issuer, issuer_key, chain) = match source {
-        crate::field_attestation::FieldSource::Platform => (
-            "CN=Platform field attestation".to_owned(),
-            INTERMEDIATE_NAME.to_owned(),
-            INTERMEDIATE,
-            Vec::new(),
-        ),
+    let (owner, chain) = match source {
+        crate::field_attestation::FieldSource::Platform => ("platform".to_owned(), Vec::new()),
         crate::field_attestation::FieldSource::Organization(organization) => (
-            format!("CN=Field attestation,{}", organization_name(organization)),
-            organization_name(organization),
-            ORGANIZATION,
+            organization.to_string(),
             vec![organization_ca(organization)],
         ),
     };
-    let certificate = Stated {
-        subject: name(&subject),
-        serial: FIELD_SIGNER_SERIAL,
-        validity: current(),
-        extensions: vec![
-            crate::test_certificates::extension(
-                BasicConstraints::OID,
-                true,
-                &BasicConstraints {
-                    ca: false,
-                    path_len_constraint: None,
-                },
-            ),
-            signs(),
-            purposes(&[purpose]),
-        ],
-    }
-    .signed(&key(FIELD_SIGNER), &name(&issuer), &key(issuer_key));
-    (certificate, chain)
+    let name = if purpose == ISOLATED_FIELD_PURPOSE {
+        format!("field-signer/{owner}")
+    } else {
+        format!("field-signer/{owner}/{purpose}")
+    };
+    (fixture(&name), chain)
 }
 
 /// The source evidence `attestation`, signed by the fixture's signer of its
@@ -508,8 +477,21 @@ impl Issued {
         &self,
         challenge: &str,
         domain: &str,
+        maps: (serde_json::Value, serde_json::Value),
+        disclosure: serde_json::Value,
+    ) -> Vec<u8> {
+        self.presentation_answering(challenge, domain, maps, disclosure, &[])
+    }
+
+    /// [`Self::presentation_attesting`] with the claims the holder
+    /// explicitly `declined`, in request order.
+    pub fn presentation_answering(
+        &self,
+        challenge: &str,
+        domain: &str,
         (disclosed_fields, attestations): (serde_json::Value, serde_json::Value),
         disclosure: serde_json::Value,
+        declined: &[&str],
     ) -> Vec<u8> {
         let holder = format!("did:sid:{}", self.passport.binding_id);
         let x5c: Vec<String> = std::iter::once(&self.certificate)
@@ -528,7 +510,7 @@ impl Issued {
             "credential": {
                 "subject": holder,
                 "disclosure": disclosure,
-                "declined": [],
+                "declined": declined,
                 "disclosed_fields": disclosed_fields,
                 "attestations": attestations,
                 "merkle_root": format!("0x{}", hex::encode(self.passport.merkle_root)),

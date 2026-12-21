@@ -132,6 +132,31 @@ pub enum SignInProof<'a> {
     Credential(&'a CredentialFence),
     /// An assignment of the principal a trusted issuer's evidence named.
     Assignment(PrincipalAssignmentFence),
+    /// That assignment, for a presentation that answered by reference to
+    /// the held answer `kept` exactly as it was read: the session commits
+    /// only while the kept snapshot is still the same. One replaced or lost
+    /// before the commit proves no field, so no session is stored.
+    Reference {
+        assignment: PrincipalAssignmentFence,
+        kept: &'a super::admitted_disclosure::AdmittedDisclosure,
+    },
+}
+
+impl<'a> SignInProof<'a> {
+    /// The assignment this proof holds the commit to, with the kept snapshot
+    /// an answer by reference also holds it to; none for a credential.
+    pub fn assignment(
+        self,
+    ) -> Option<(
+        PrincipalAssignmentFence,
+        Option<&'a super::admitted_disclosure::AdmittedDisclosure>,
+    )> {
+        match self {
+            Self::Credential(_) => None,
+            Self::Assignment(fence) => Some((fence, None)),
+            Self::Reference { assignment, kept } => Some((assignment, Some(kept))),
+        }
+    }
 }
 
 impl Default for CredentialId {

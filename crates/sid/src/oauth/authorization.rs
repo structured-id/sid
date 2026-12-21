@@ -273,6 +273,7 @@ impl PendingAuthorization {
                 (a, b) => a.or(b),
             },
             claims: Vec::new(),
+            use_scope: None,
         }
     }
 
@@ -307,13 +308,14 @@ impl PendingAuthorization {
 /// stands), for exactly this issuer, client, redirect URI, nonce, state and
 /// PKCE challenge, within the entry's time. None for any other client, which
 /// may not send one. A site's request without one is refused: dropping it
-/// never turns a requirement into identity alone.
+/// never turns a requirement into identity alone. The verified request
+/// carries the condition the site offers for the answer it holds.
 pub fn site_disclosure_request(
     issuer: &OidcIssuer,
     client: &OAuth2Client,
     request: &sid_authn::oauth2::ValidatedAuthorizeRequest,
     claims: Option<&str>,
-) -> Result<Option<Vec<sid_fed::disclosure_request::RequestedClaim>>, AuthorizeError> {
+) -> Result<Option<sid_fed::disclosure_request::DisclosureRequest>, AuthorizeError> {
     use sid_fed::disclosure_request as signed;
     let refused = |why: &dyn std::fmt::Display| {
         info!(client = %client.client_id, reason = %why, "a disclosure request is refused");
@@ -324,18 +326,15 @@ pub fn site_disclosure_request(
         .transpose()
         .map_err(|e| refused(&e))?
         .flatten();
-    let Some(admission) = client.participant_admission.as_deref() else {
+    if client.participant_admission.is_none() {
         return match statement {
             Some(_) => Err(refused(&"the client is no registered site")),
             None => Ok(None),
         };
-    };
+    }
     let statement = statement.ok_or_else(|| refused(&"the site's entry carries none"))?;
-    let admission =
-        sid_fed::presentation::Envelope::parse_typed(admission, sid_fed::admission::ADMISSION_TYP)
-            .ok()
-            .and_then(|envelope| sid_fed::admission::Admission::read(&envelope.payload).ok())
-            .ok_or_else(|| refused(&"the client's site admission is unreadable"))?;
+    let admission = site_admission(client)
+        .ok_or_else(|| refused(&"the client's site admission is unreadable"))?;
     let participant = sid_fed::participant::Participant {
         organization: admission.recipient_org,
         site: admission.site,
@@ -356,7 +355,48 @@ pub fn site_disclosure_request(
         std::time::SystemTime::now(),
     )
     .map_err(|e| refused(&e))?;
-    Ok(Some(verified.claims))
+    Ok(Some(verified))
+}
+
+/// The admission `client` was registered on as a federation site; none for
+/// any other client or one whose admission cannot be read.
+fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
+    let statement = client.participant_admission.as_deref()?;
+    let envelope =
+        sid_fed::presentation::Envelope::parse_typed(statement, sid_fed::admission::ADMISSION_TYP)
+            .ok()?;
+    sid_fed::admission::Admission::read(&envelope.payload).ok()
+}
+
+/// The answer the site names as held, with where its verified request
+/// derives the condition: the organization and site of the admission its
+/// client was registered on, this entry's parameters and the claims it
+/// signed, each checked when the request was verified. None when it names
+/// none.
+fn offered_request(
+    issuer: &OidcIssuer,
+    client: &OAuth2Client,
+    admitted: &Admitted,
+) -> Option<sid_fed::held_disclosure::HeldOffer> {
+    let condition = admitted.held_disclosure?;
+    let claims = admitted.site_request.as_deref()?;
+    let admission = site_admission(client)?;
+    let validated = &admitted.validated;
+    Some(sid_fed::held_disclosure::HeldOffer {
+        request: sid_fed::held_disclosure::ConditionRequest {
+            organization: admission.recipient_org,
+            site: admission.site,
+            issuer: issuer.canonical_url.clone(),
+            client_id: validated.client_id.clone(),
+            redirect_uri: validated.redirect_uri.clone(),
+            nonce: validated.nonce.clone().unwrap_or_default(),
+            claims: claims
+                .iter()
+                .map(sid_fed::disclosure_request::RequestedClaim::from)
+                .collect(),
+        },
+        condition,
+    })
 }
 
 /// What a kept authorization request asks of the sign-in it waits for.
@@ -370,6 +410,10 @@ pub struct SignInRequirements {
     /// entry's site signs them for its issuer and admits nobody without the
     /// required ones.
     pub claims: Vec<ClaimRequest>,
+    /// The use this request is for: its client and the resource its
+    /// tokens will be for, as a digest kept at this installation only. A
+    /// holder's decisions are kept for this use alone.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 /// A request admitted for a session: the policy fence its code commits
@@ -383,6 +427,13 @@ struct Admitted {
     /// registration or the request's scopes, is what the site asks of the
     /// holder: reviewed, required and presented.
     site_request: Option<Vec<ClaimRequest>>,
+    /// The condition naming the answer the site already holds, as that
+    /// signed request offered it; none when it offered none.
+    held_disclosure: Option<[u8; 32]>,
+    /// The last second that signed request speaks for, as the site signed
+    /// it; none for any other client and for a continued operation, whose
+    /// expiry already ends with it.
+    site_not_after: Option<i64>,
     /// Whether the issuer's own Profiles' evidence owner presents
     /// verifications to this recipient: see [`provable`].
     verifiable: bool,
@@ -425,12 +476,8 @@ impl Admitted {
                     if requests.iter().any(|r| r.claim_name == grant.claim_name) {
                         continue;
                     }
-                    let mut request =
-                        ClaimRequest::optional(grant.claim_name.clone(), grant.claim_type);
-                    if grant.mode == sid_core::models::ConsentMode::Subscribed {
-                        request.subscription = sid_core::models::ClaimSubscription::Preferred;
-                    }
-                    requests.push(request);
+                    // The form the holder decided stays the form reviewed.
+                    requests.push(grant.kept_request());
                 }
                 requests
             }
@@ -478,9 +525,25 @@ enum GrantStanding<'a> {
 
 /// Where `held`, the holder's active consent, stands on `request`. One rule
 /// for reusing a consent and for presenting from it.
+/// Who states a claim request: it decides what a grant of a verified value
+/// establishes for a request that requires the verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// A federation site's signed request: the verification is presented as
+    /// the source's signed evidence, which the holder approves in that form.
+    /// A value approved without it is no consent to present it, however
+    /// verified the value is.
+    Site,
+    /// A client's registered or scope-derived request: the verification
+    /// travels as the value's flag, so a verified value approved bare answers
+    /// it.
+    Client,
+}
+
 fn standing<'a>(
     held: Option<&'a sid_core::models::ConsentRecord>,
     request: &ClaimRequest,
+    asker: Asker,
 ) -> GrantStanding<'a> {
     let Some(grant) = held
         .filter(|c| c.status.is_active())
@@ -491,46 +554,27 @@ fn standing<'a>(
     if grant.claim_type != request.claim_type {
         return GrantStanding::Undecided;
     }
+    // A refusal stands only for the form it refused: the bare value and the
+    // value with its verification are different requests.
     if !grant.is_active() {
-        return GrantStanding::Refused;
+        return if grant.decides_form_of(request) {
+            GrantStanding::Refused
+        } else {
+            GrantStanding::Undecided
+        };
     }
     // A value approved unverified does not stand for a request that requires
     // its verification: the holder decides again, over a verified value when
     // one is held now. What the client already received is not withdrawn: it
     // carries its verification flag for the client's own policy.
     let satisfies = |d: &sid_core::models::DisclosedValue| {
-        !request.requires_verification || d.verified == Some(true)
+        !request.requires_verification
+            || (d.verified == Some(true) && (asker == Asker::Client || grant.requires_verification))
     };
     if grant.disclosed.as_ref().is_some_and(satisfies) && request.admits(grant.mode.sharing()) {
         GrantStanding::Approved(grant)
     } else {
         GrantStanding::Undecided
-    }
-}
-
-/// `claim` of a site's signed request as a claim request.
-fn site_claim(claim: &sid_fed::disclosure_request::RequestedClaim) -> ClaimRequest {
-    use sid_core::models::ClaimSubscription as Subscription;
-    use sid_core::models::consent::ClaimType;
-    use sid_fed::disclosure_request as signed;
-    ClaimRequest {
-        claim_name: claim.name.clone(),
-        level: match claim.level {
-            signed::ClaimLevel::Required => ClaimLevel::Required,
-            signed::ClaimLevel::Demanded => ClaimLevel::Demanded,
-            signed::ClaimLevel::Optional => ClaimLevel::Optional,
-        },
-        subscription: match claim.subscription {
-            signed::ClaimSubscription::None => Subscription::None,
-            signed::ClaimSubscription::Preferred => Subscription::Preferred,
-            signed::ClaimSubscription::Required => Subscription::Required,
-        },
-        claim_type: match claim.kind {
-            signed::ClaimKind::Data => ClaimType::Data,
-            signed::ClaimKind::Attestation => ClaimType::Attestation,
-        },
-        justification: claim.justification.clone(),
-        requires_verification: claim.requires_verification,
     }
 }
 
@@ -638,11 +682,14 @@ impl OAuth {
         let acr_values = request.acr_values.clone();
         let admitted = self.admit(client, issuer, session, request, None).await?;
         // The holder's consent, read once: it decides both whether a review
-        // is owed and what the code is issued on.
-        let held = self
+        // is owed and what the code is issued on. An outside identity's
+        // consent covers only what its kept snapshot still holds: a field a
+        // replacement removed owes a new review.
+        let committed = self
             .storage
             .get_consent_by_client(session.profile_id, &client.client_id)
             .await?;
+        let held = self.as_kept(session.profile_id, committed).await?;
         if consent_asked
             || self
                 .consent_owed(
@@ -666,16 +713,35 @@ impl OAuth {
         // from the holder's client, which opens and checks each: the
         // consent stands, and the operation awaits only that presentation.
         // An entry by identity alone, and any other client, present none.
-        if let Some(requested) = &admitted.site_request
-            && self.evidence_owner(issuer).is_some()
-            && Self::site_disclosure(
+        // Where the site names the answer it already holds and the owner's
+        // approved answer is exactly that one, nothing is opened: the entry
+        // is presented by reference, decided before any field is prepared.
+        let disclosure = match (&admitted.site_request, self.evidence_owner(issuer)) {
+            (Some(requested), Some(_)) => Self::site_disclosure(
                 held.as_ref(),
                 &client.client_id,
                 requested,
                 admitted.verifiable,
-            )?
-            .is_some_and(|d| !d.presented.is_empty())
-        {
+            )?,
+            _ => None,
+        };
+        let by_reference = match (
+            self.evidence_owner(issuer),
+            &disclosure,
+            offered_request(issuer, client, &admitted),
+        ) {
+            (Some(owner), Some(disclosure), Some(request)) => owner
+                .answers_held(super::HeldAnswerQuery {
+                    profile: session.profile_id,
+                    recipient: issuer.recipient_org,
+                    disclosure,
+                    offer: &request,
+                })
+                .await
+                .map_err(super::presentation_refused)?,
+            _ => false,
+        };
+        if !by_reference && disclosure.is_some_and(|d| !d.presented.is_empty()) {
             return Ok(Authorized::PresentationOwed(Box::new(
                 Self::held_operation(
                     &admitted,
@@ -722,13 +788,24 @@ impl OAuth {
             acr_values,
             claim_requests,
             site_request: admitted.site_request.clone(),
+            held_disclosure: admitted.held_disclosure,
             session_id: session.id,
             profile_id: session.profile_id,
             status,
             revision: 0,
             decision: None,
             created_at: now,
-            expires_at: AuthorizationOperation::expiry_from(now),
+            // A review never outlives the site's request it decides: it ends
+            // with the request's last second, inclusive, when that comes
+            // before the local limit.
+            expires_at: match admitted
+                .site_not_after
+                .and_then(|second| second.checked_add(1))
+                .and_then(|end| Timestamp::from_second(end).ok())
+            {
+                Some(end) => end.min(AuthorizationOperation::expiry_from(now)),
+                None => AuthorizationOperation::expiry_from(now),
+            },
             decided_at: None,
         }
     }
@@ -767,17 +844,28 @@ impl OAuth {
         // A site's entry owes a review only for what its site signed now: a
         // claim disclosed before is reviewed with the whole replacement when
         // one is owed, never a reason for one by itself.
-        let asked = match &admitted.site_request {
-            Some(signed) => signed
-                .iter()
-                .filter(|r| provable(r, admitted.verifiable))
-                .cloned()
-                .collect(),
-            None => admitted.review_requests(client, super::consent::held_grants(Some(consent))),
+        let (asked, asker) = match &admitted.site_request {
+            Some(signed) => (
+                signed
+                    .iter()
+                    .filter(|r| provable(r, admitted.verifiable))
+                    .cloned()
+                    .collect(),
+                Asker::Site,
+            ),
+            None => (
+                admitted.review_requests(client, super::consent::held_grants(Some(consent))),
+                Asker::Client,
+            ),
         };
         let mut undecided: Vec<ClaimRequest> = asked
             .into_iter()
-            .filter(|request| matches!(standing(Some(consent), request), GrantStanding::Undecided))
+            .filter(|request| {
+                matches!(
+                    standing(Some(consent), request, asker),
+                    GrantStanding::Undecided
+                )
+            })
             .collect();
         if undecided.is_empty() {
             return Ok(false);
@@ -851,12 +939,12 @@ impl OAuth {
                     );
                     return Err(AuthorizeError::AccessDenied.into());
                 }
-                if matches!(standing(held, request), GrantStanding::Refused) {
+                if matches!(standing(held, request, Asker::Site), GrantStanding::Refused) {
                     declined.push(request.claim_name.clone());
                 }
                 continue;
             }
-            match standing(held, request) {
+            match standing(held, request, Asker::Site) {
                 GrantStanding::Approved(grant) => {
                     if verifies(request) {
                         verified.push(request.claim_name.clone());
@@ -901,15 +989,16 @@ impl OAuth {
     /// `request` admitted for `session`: the client's and the request's
     /// assurance judged against the session, the request validated and its
     /// target resolved. `kept` is the site's request an operation already
-    /// verified when its review began: its continuation decides on exactly
-    /// that one, while the site's admission is judged again with the client.
+    /// verified when its review began, with the condition it offered: its
+    /// continuation decides on exactly that one, while the site's admission
+    /// is judged again with the client.
     async fn admit(
         &self,
         client: &OAuth2Client,
         issuer: &OidcIssuer,
         session: &Session,
         request: OAuth2AuthorizeRequest,
-        kept: Option<&[ClaimRequest]>,
+        kept: Option<(&[ClaimRequest], Option<[u8; 32]>)>,
     ) -> Result<Admitted, AuthorizationError> {
         let profile_id = session.profile_id;
         // Every authorization is judged, over an existing session too: the
@@ -962,10 +1051,23 @@ impl OAuth {
         // request: verified now, or as its operation verified it before the
         // review. Whether the holder meets what it requires is decided once
         // the holder decided, before any Binding exists (see `issue`).
-        let site_request = match kept {
-            Some(kept) if client.participant_admission.is_some() => Some(kept.to_vec()),
-            _ => site_disclosure_request(issuer, client, &validated, request.claims.as_deref())?
-                .map(|signed| signed.iter().map(site_claim).collect()),
+        let (site_request, held_disclosure, site_not_after) = match kept {
+            Some((kept, held)) if client.participant_admission.is_some() => {
+                (Some(kept.to_vec()), held, None)
+            }
+            _ => match site_disclosure_request(
+                issuer,
+                client,
+                &validated,
+                request.claims.as_deref(),
+            )? {
+                Some(signed) => (
+                    Some(signed.claims.iter().map(ClaimRequest::from).collect()),
+                    signed.held_disclosure,
+                    Some(signed.not_after),
+                ),
+                None => (None, None, None),
+            },
         };
         // A verification is presented only as the source's signed statement:
         // where this source makes none, a required one cannot be met and is
@@ -993,6 +1095,8 @@ impl OAuth {
             validated,
             resource: target.resource_id(),
             site_request,
+            held_disclosure,
+            site_not_after,
             verifiable,
         })
     }
@@ -1025,6 +1129,7 @@ impl OAuth {
             }
             None => None,
         };
+        let offered = offered_request(issuer, client, &admitted);
         let Admitted {
             fence,
             validated,
@@ -1051,9 +1156,9 @@ impl OAuth {
                 issuer,
                 client,
                 profile_id,
-                validated.nonce.as_deref(),
-                &validated.redirect_uri,
+                &validated,
                 (disclosure.as_ref(), openings, attested),
+                offered.as_ref(),
             )
             .await?;
         let mut ctx = MutationContext::from(AuditEntry::user(
@@ -1292,15 +1397,20 @@ impl OAuth {
                         &issuer,
                         &session,
                         request,
-                        operation.site_request.as_deref(),
+                        operation
+                            .site_request
+                            .as_deref()
+                            .map(|kept| (kept, operation.held_disclosure)),
                     )
                     .await?;
                 // The consent the decision committed, read once for both
-                // questions below.
-                let held = self
+                // questions below, as the kept snapshot of an outside
+                // identity still supports it.
+                let committed = self
                     .storage
                     .get_consent_by_client(session.profile_id, &client.client_id)
                     .await?;
+                let held = self.as_kept(session.profile_id, committed).await?;
                 // The holder decided on the site's request: one refusing what
                 // it requires is answered with access_denied, before any
                 // Binding exists.
@@ -1568,12 +1678,23 @@ impl Authorizations {
         oauth: &OAuth,
         authorization_request: &str,
     ) -> Result<SignInRequirements, AuthorizationError> {
-        let (_, kept, client, _) = self.kept(oauth, authorization_request, None).await?;
+        let (_, kept, client, issuer) = self.kept(oauth, authorization_request, None).await?;
+        // The resource the request's tokens will be for, selected as its
+        // code will be (the client's default when it names none): one use
+        // per client and resource.
+        let target = oauth
+            .select_target(&issuer, &client, &kept.resource)
+            .await?;
+        let use_scope = crate::federated_admission::use_scope(
+            &client.client_id,
+            Some(&target.resource_id().to_string()),
+        );
         // Exactly the client's registered requests: an ordinary scope asks
         // for its claims in the issuer's OIDC answer, never for a value in
         // the Binding presentation.
         Ok(SignInRequirements {
             claims: client.claim_requests,
+            use_scope: Some(use_scope),
             ..kept.sign_in_requirements(Timestamp::now())
         })
     }

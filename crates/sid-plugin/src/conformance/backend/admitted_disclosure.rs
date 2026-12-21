@@ -2,7 +2,10 @@
 //! What an installation keeps of the disclosure an admitted outside identity
 //! presented, under its local Federated reference record.
 
-use sid_core::models::admitted_disclosure::{AdmittedDisclosure, AdmittedValue, Merged, Presented};
+use sid_core::models::admitted_disclosure::{
+    AdmittedDisclosure, AdmittedValue, FieldEvidence, KeptClaim, Merged, Presented, PresentedUse,
+    UseDecision,
+};
 use sid_core::models::{
     NewRegistration, Principal, Profile, ProfileId, ProfileType, RegistrationTarget,
     SourceRecording,
@@ -44,12 +47,18 @@ async fn local_reference(backend: &dyn StorageBackend) -> ProfileId {
     profile.id
 }
 
+/// A value proven with its opening, kept as the presentation carried it:
+/// every scenario below also keeps and reads back that exact evidence.
 fn value(name: &str, value: &str) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: name.into(),
         value: Some(value.into()),
         verification: None,
+        evidence: FieldEvidence {
+            disclosed: Some(format!("{{\"opening\":\"{name}={value}\"}}").into_bytes()),
+            ..FieldEvidence::default()
+        },
     }
 }
 
@@ -66,7 +75,15 @@ fn snapshot(
         root: [u8::try_from(revision).unwrap(); 32],
         assurance: 2,
         values,
+        decisions: Vec::new(),
+        source: Some(source()),
     }
+}
+
+/// The organization every scenario's Binding comes from: a Work one, so the
+/// source is stored and read back.
+fn source() -> Uuid {
+    Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0a0a)
 }
 
 /// Merge `presented` into what is kept and keep the result, as an admission
@@ -97,6 +114,9 @@ fn presented(revision: u64, complete: bool, values: Vec<AdmittedValue>) -> Prese
         root: [u8::try_from(revision).unwrap(); 32],
         assurance: 2,
         values,
+        decision: None,
+        source: Some(source()),
+        by_reference: false,
     }
 }
 
@@ -137,6 +157,10 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
                 valid_until: None,
             },
         ),
+        evidence: FieldEvidence {
+            confirmed: Some(b"{\"statement\":\"email confirmed\",\"leaf_index\":1}".to_vec()),
+            ..FieldEvidence::default()
+        },
         ..value("email", "")
     };
 
@@ -159,6 +183,57 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
     let whole = vec![confirmed, name.clone(), empty.clone(), phone.clone()];
     let kept = admit(backend, reference, presented(1, true, whole.clone())).await;
     assert_eq!(kept, Some(snapshot(reference, 1, true, whole.clone())));
+
+    // The facts kept, their exact evidence lost: the same revision's
+    // ordinary delivery restores it without changing any fact.
+    let bare: Vec<AdmittedValue> = whole
+        .iter()
+        .map(|field| AdmittedValue {
+            evidence: FieldEvidence::default(),
+            ..field.clone()
+        })
+        .collect();
+    let lost = snapshot(reference, 1, true, bare);
+    assert!(
+        backend
+            .set_admitted_disclosure(&lost, kept.as_ref(), test_audit())
+            .await
+            .unwrap()
+    );
+    let kept = admit(backend, reference, presented(1, true, whole.clone())).await;
+    assert_eq!(kept, Some(snapshot(reference, 1, true, whole.clone())));
+
+    // The holder's decision for the use the entry continued is kept with
+    // the revision and read back exactly.
+    let family_name = KeptClaim {
+        name: "family_name".into(),
+        attestation: false,
+        requires_verification: false,
+    };
+    let kept = admit(
+        backend,
+        reference,
+        Presented {
+            decision: Some(PresentedUse {
+                scope: [9; 32],
+                asked: vec![family_name.clone()],
+                declined: vec![family_name.clone()],
+            }),
+            ..presented(1, false, Vec::new())
+        },
+    )
+    .await;
+    assert_eq!(
+        kept,
+        Some(AdmittedDisclosure {
+            decisions: vec![UseDecision {
+                scope: [9; 32],
+                whole_for: None,
+                declined: vec![family_name],
+            }],
+            ..snapshot(reference, 1, true, whole.clone())
+        })
+    );
 
     // Another reference keeps its own, and reads none until then.
     assert_eq!(backend.admitted_disclosure(other).await.unwrap(), None);

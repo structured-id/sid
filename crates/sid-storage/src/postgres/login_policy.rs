@@ -47,6 +47,50 @@ where
     .transpose()
 }
 
+/// End, in `tx`, the existing sessions of the outside identities admitted
+/// from any of the `withdrawn` origins, in one statement: the assignment of
+/// their trusted issuer's subject names the origin, and only reference
+/// accounts are touched, never the installation's own Profiles. Each ended
+/// session's owed work is added to `ctx`.
+async fn end_withdrawn_sessions(
+    tx: &mut Tx<'_>,
+    withdrawn: &[sid_core::models::Origin],
+    ctx: &mut sid_core::models::MutationContext,
+) -> SidResult<()> {
+    if withdrawn.is_empty() {
+        return Ok(());
+    }
+    let personal = withdrawn.contains(&sid_core::models::Origin::Personal);
+    let sources: Vec<uuid::Uuid> = withdrawn
+        .iter()
+        .filter_map(|origin| match origin {
+            sid_core::models::Origin::Corporate(org) => Some(org.into_uuid()),
+            sid_core::models::Origin::Personal => None,
+        })
+        .collect();
+    let ended: Vec<sid_core::models::session::Session> =
+        sqlx::query_as::<_, crate::pg_row::SessionRow>(
+            "DELETE FROM sessions s USING principals p, profiles prof
+             WHERE s.profile_id = p.assigned_profile_id
+               AND prof.id = p.assigned_profile_id
+               AND p.principal_type = 'federated_subject'
+               AND prof.profile_type = 'federated'
+               AND ((p.issuing_organization IS NULL AND $1)
+                    OR p.issuing_organization = ANY($2))
+             RETURNING s.*",
+        )
+        .bind(personal)
+        .bind(&sources)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("end withdrawn sessions: {e}")))?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect::<SidResult<_>>()?;
+    let end = sid_core::models::LoginSettings::withdrawal_end();
+    super::session::owe_ends(tx, &end, &ended, &mut ctx.work).await
+}
+
 /// The admitted source organizations as the `uuid[]` column holds them.
 fn sources(settings: &sid_core::models::LoginSettings) -> Vec<uuid::Uuid> {
     settings
@@ -118,7 +162,7 @@ impl PostgresBackend {
         &self,
         settings: &sid_core::models::LoginSettings,
         expected: Option<&sid_core::models::LoginSettings>,
-        ctx: sid_core::models::MutationContext,
+        mut ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
         let storage = |e: sqlx::Error| SidError::Storage(format!("write login settings: {e}"));
         let mut tx = self.pool.begin().await.map_err(storage)?;
@@ -155,6 +199,11 @@ impl PostgresBackend {
         // A sign-in decided under the earlier settings no longer commits:
         // its fence share-locks the epoch row this write updates.
         Self::advance_login_policy_epoch(&mut tx).await?;
+        // The sessions of outside identities this write no longer admits end
+        // with it, owing what every ended session owes; their accounts,
+        // assignments, rights and kept disclosures stay.
+        let withdrawn = sid_core::models::LoginSettings::withdrawn_by(expected, settings);
+        end_withdrawn_sessions(&mut tx, &withdrawn, &mut ctx).await?;
         Self::audit_in_tx(&mut tx, "installation:login_settings", ctx).await?;
         tx.commit().await.map_err(storage)?;
         Ok(true)

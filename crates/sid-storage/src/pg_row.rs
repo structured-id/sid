@@ -223,6 +223,7 @@ pub struct PrincipalEntityRow {
     pub assigned_profile_id: Option<ProfileId>,
     pub assignment_revision: i64,
     pub email_policy_revision: Option<i64>,
+    pub issuing_organization: Option<Uuid>,
     pub created_at: PgTime,
     pub updated_at: PgTime,
 }
@@ -239,6 +240,7 @@ impl PrincipalEntityRow {
             assigned_profile_id: self.assigned_profile_id,
             assignment_revision: self.assignment_revision,
             email_policy_revision: self.email_policy_revision,
+            issuing_organization: self.issuing_organization,
             created_at: self.created_at.jiff(),
             updated_at: self.updated_at.jiff(),
         })
@@ -259,6 +261,7 @@ pub struct PrincipalRow {
     pub assigned_profile_id: Option<ProfileId>,
     pub assignment_revision: i64,
     pub email_policy_revision: Option<i64>,
+    pub issuing_organization: Option<Uuid>,
     pub created_at: PgTime,
     pub updated_at: PgTime,
     // ── Binding fields (from JOIN) ──
@@ -289,6 +292,7 @@ impl PrincipalRow {
             assigned_profile_id: self.assigned_profile_id,
             assignment_revision: self.assignment_revision,
             email_policy_revision: self.email_policy_revision,
+            issuing_organization: self.issuing_organization,
             is_primary: self.is_primary,
             source_field: self.source_field,
             source_email_id: self.source_email_id.map(ProfileEmailId),

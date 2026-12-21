@@ -58,6 +58,7 @@ async fn taken_username_stores_nothing() {
                 assigned_profile_id: Some(holder),
                 assignment_revision: 1,
                 email_policy_revision: None,
+                issuing_organization: None,
                 is_primary: true,
                 source_field: Some("username".into()),
                 source_email_id: None,

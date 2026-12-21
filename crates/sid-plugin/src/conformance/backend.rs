@@ -4215,6 +4215,7 @@ fn create_test_principal(profile_id: ProfileId, pt: PrincipalType, value: &str) 
         assignment_revision: 0,
         email_policy_revision: (pt == PrincipalType::Email)
             .then_some(sid_core::models::INSTALLATION_EMAIL_POLICY_REVISION),
+        issuing_organization: None,
         is_primary: true,
         source_field: None,
         source_email_id: None,
@@ -4377,6 +4378,7 @@ pub async fn test_principal_source_field_roundtrip(backend: &dyn StorageBackend)
         assigned_profile_id: None,
         assignment_revision: 0,
         email_policy_revision: Some(sid_core::models::INSTALLATION_EMAIL_POLICY_REVISION),
+        issuing_organization: None,
         is_primary: true,
         source_field: Some("email".to_string()),
         source_email_id: None,
@@ -4413,6 +4415,7 @@ pub async fn test_principal_source_field_roundtrip(backend: &dyn StorageBackend)
         assigned_profile_id: None,
         assignment_revision: 0,
         email_policy_revision: None,
+        issuing_organization: None,
         is_primary: false,
         source_field: None,
         source_email_id: None,

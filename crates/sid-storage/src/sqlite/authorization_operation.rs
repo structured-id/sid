@@ -59,6 +59,12 @@ fn operation_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<AuthorizationOperati
             .map(|text| serde_json::from_str(&text))
             .transpose()
             .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
+        held_disclosure: col::<Option<Vec<u8>>>(row, "held_disclosure")?
+            .map(|bytes| <[u8; 32]>::try_from(bytes.as_slice()))
+            .transpose()
+            .map_err(|_| {
+                SidError::Storage("an operation's held condition is not 32 bytes".into())
+            })?,
         session_id: col(row, "session_id")?,
         profile_id: col(row, "profile_id")?,
         status: col::<String>(row, "status")?
@@ -198,8 +204,8 @@ async fn store_consent(tx: &mut Tx, consent: &ConsentRecord) -> SidResult<()> {
     for grant in &consent.grants {
         sqlx::query(
             "INSERT INTO claim_grants (id, consent_id, claim_name, claim_type, mode, granted_at,
-                revoked_at, disclosed_value, disclosed_verified)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                revoked_at, disclosed_value, disclosed_verified, requires_verification)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(grant.id.0)
         .bind(consent.id.0)
@@ -210,6 +216,7 @@ async fn store_consent(tx: &mut Tx, consent: &ConsentRecord) -> SidResult<()> {
         .bind(fmt_dt_opt(grant.revoked_at))
         .bind(grant.disclosed.as_ref().map(|d| d.value.as_str()))
         .bind(grant.disclosed.as_ref().and_then(|d| d.verified))
+        .bind(grant.requires_verification)
         .execute(&mut **tx)
         .await
         .map_err(storage("store a claim grant"))?;
@@ -242,8 +249,9 @@ impl AuthorizationOperationStore for SqliteBackend {
             "INSERT INTO authorization_operations (id, issuer_id, client_id, redirect_uri,
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
-                created_at, expires_at, decided_at, acr_values, claim_requests, site_request)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_at, expires_at, decided_at, acr_values, claim_requests, site_request,
+                held_disclosure)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -277,6 +285,7 @@ impl AuthorizationOperationStore for SqliteBackend {
                 .transpose()
                 .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
+        .bind(operation.held_disclosure.as_ref().map(<[u8; 32]>::as_slice))
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("authorization operation", e))?;
@@ -403,8 +412,11 @@ impl AuthorizationOperationStore for SqliteBackend {
         .await
         .map_err(storage("record an authorization decision"))?;
         // The client is granted its own choices only.
-        if let AuthorizationDecision::Approve { choices, .. } = decision {
-            store_consent(&mut tx, &decided.approved_consent(current, choices)).await?;
+        if let AuthorizationDecision::Approve {
+            choices, absent, ..
+        } = decision
+        {
+            store_consent(&mut tx, &decided.approved_consent(current, choices, absent)).await?;
         }
         Self::commit_mutation(tx, &chain(id), ctx).await?;
         Ok(DecisionOutcome::Recorded(decided))

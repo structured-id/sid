@@ -270,6 +270,7 @@ macro_rules! __storage_conformance {
                 test_login_settings_import_keeps_the_epoch
                 test_login_settings_advance_the_login_policy_epoch
                 test_login_settings_and_enrollment_policy_are_independent
+                test_a_narrowing_write_ends_only_the_withdrawn_sessions
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],maintenance:
                 test_maintenance_moves_only_from_its_revision

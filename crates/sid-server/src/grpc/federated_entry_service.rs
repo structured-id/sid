@@ -21,7 +21,7 @@ use std::sync::Arc;
 use sid::entry_connections::EntryConnections;
 use sid::federated_admission::resolve;
 use sid_authn::federated_entry::{EntryError, EntryRequest, FederatedEntry, TrustedIssuer};
-use sid_core::models::{EntryConnection, EntryHandle, OidcIssuer};
+use sid_core::models::{ClientRegistration, EntryConnection, EntryHandle, OidcIssuer};
 use sid_fed::recipient::PresentedIdentities;
 use sid_infra::authn::ceremony::Deliver as _;
 use sid_infra::oauth_http;
@@ -324,16 +324,64 @@ impl FederatedEntryServiceImpl {
         let mut attempt = 0;
         let signed_in = loop {
             attempt += 1;
-            let resolved = resolve(
+            // The decision a presentation states belongs to the use the
+            // entry was started for (the continued client and its target),
+            // kept with the entry; a page of the host continues none.
+            let resolution = match resolve(
                 self.storage.as_ref(),
                 self.identities.as_ref(),
                 &step.issuer,
                 &step.connection,
                 &returned,
+                returned.requested.use_scope,
                 std::time::SystemTime::now(),
             )
             .await
-            .map_err(|refused| {
+            {
+                // The holder's answer referred to the held answer this entry
+                // offered, lost or replaced here since: no field is proven.
+                // An operation that already committed for the existing
+                // account (its response lost, the copy replaced meanwhile)
+                // is repeated under the admission in force now; otherwise
+                // nothing commits and one further entry asks for the same
+                // requirements with a fresh challenge and no held answer.
+                Err(sid::federated_admission::Refused::HeldAnswerLost(lost)) => {
+                    let committed = match lost {
+                        Some(_) => self
+                            .auth
+                            .admitted_committed(&returned.operation)
+                            .await
+                            .map_err(|e| {
+                                warn!(error = %e, "admitted operation not read");
+                                Refusal::retry()
+                            })?,
+                        None => false,
+                    };
+                    match lost {
+                        Some(lost) if committed => Ok((
+                            sid::federated_admission::Resolved {
+                                profile: lost.record.profile,
+                                assignment: lost.record.assignment,
+                                admission: lost.fence,
+                                own_profile: false,
+                                disclosure: None,
+                                declined: Vec::new(),
+                                held_from: None,
+                            },
+                            true,
+                        )),
+                        _ => {
+                            warn!("held answer lost before the sign-in committed");
+                            return self
+                                .begin(step, continuation.url(), &returned.requested)
+                                .await
+                                .ok_or_else(Refusal::retry);
+                        }
+                    }
+                }
+                other => other.map(|resolved| (resolved, false)),
+            };
+            let (resolved, repeat_only) = resolution.map_err(|refused| {
                 if refused.retryable() {
                     warn!(error = %refused, "returned identity not decided");
                     Refusal::retry()
@@ -358,6 +406,8 @@ impl FederatedEntryServiceImpl {
                 // Kept with the session's commit and on every repeat of
                 // this return, never on a refusal.
                 disclosure: resolved.disclosure.as_ref(),
+                repeat_only,
+                held_from: resolved.held_from.as_ref(),
             };
             let status = match self
                 .auth
@@ -504,24 +554,41 @@ impl FederatedEntryServiceImpl {
         continuation: &url::Url,
         request: &EntryRequest,
     ) -> Option<Response<HttpBody>> {
-        // An entry through a connection an administrator registered brings
-        // back an outside identity: the enrolled site signs what it requires,
-        // the empty set included. The provisioned authority's own Profiles
-        // and a site not enrolled sign nothing.
-        let signer: Option<&dyn sid_authn::federated_entry::EntrySigner> =
-            match (&self.site, step.connection.owner) {
-                (Some(site), owner) if owner != sid_core::models::ConnectionOwner::Provisioning => {
-                    match site.is_enrolled().await {
-                        Ok(true) => Some(site.as_ref()),
-                        Ok(false) => None,
-                        Err(e) => {
-                            warn!(error = %e, "the federation site could not be read");
-                            return None;
-                        }
-                    }
+        self.begin_offering(step, continuation, request, None).await
+    }
+
+    /// [`Self::begin`] offering `held_answer`, the answer this installation
+    /// holds for the identity its live session already is, in the signed
+    /// request; none for an ordinary delivery.
+    async fn begin_offering(
+        &self,
+        step: &Step,
+        continuation: &url::Url,
+        request: &EntryRequest,
+        held_answer: Option<&sid_fed::held_disclosure::HeldAnswer>,
+    ) -> Option<Response<HttpBody>> {
+        // The issuer registered the client as a federation site's or as an
+        // ordinary one, and serves it only as registered: a site's client
+        // carries the enrolled site's signed request on every entry, the
+        // empty set included, and an ordinary client carries none. A site's
+        // client this installation cannot sign for is not started as an
+        // ordinary entry: the issuer would refuse it, or serve it as
+        // another client than the one registered. Signing reads the held
+        // enrollment once and refuses without one, so nothing is read here.
+        let signer: Option<
+            &dyn sid_authn::federated_entry::EntrySigner<
+                Held = sid_fed::held_disclosure::HeldAnswer,
+            >,
+        > = match step.connection.client_registration {
+            ClientRegistration::Ordinary => None,
+            ClientRegistration::FederationSite => match &self.site {
+                Some(site) => Some(site.as_ref()),
+                None => {
+                    warn!("a federation site's connection without a site to sign");
+                    return None;
                 }
-                _ => None,
-            };
+            },
+        };
         let started = match step
             .entry
             .start(
@@ -529,6 +596,9 @@ impl FederatedEntryServiceImpl {
                 continuation.as_str(),
                 request,
                 signer,
+                // Only a site's signed request carries an offer; an entry
+                // whose Binding is not known offers none.
+                held_answer.filter(|_| signer.is_some()),
             )
             .await
         {
@@ -734,7 +804,7 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
         &self,
         request: Request<StartFederatedEntryRequest>,
     ) -> Result<Response<HttpBody>, Status> {
-        let message = request.into_inner();
+        let (metadata, _, message) = request.into_parts();
         let step = match self.step(&message.issuer_handle, &message.connection).await {
             Ok(step) => step,
             Err(NoStep::UnknownIssuer) => return Ok(oauth_http::page(404, "Unknown issuer")),
@@ -765,6 +835,7 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
                         acr: required.acr,
                         max_age: required.max_age,
                         claims: required.claims,
+                        use_scope: required.use_scope,
                     },
                     Err(status) => {
                         warn!(error = %status, "the continued authorization is not waiting");
@@ -774,8 +845,40 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
             }
             Continuation::Host(_) => EntryRequest::default(),
         };
+        // A live session here that is already the identity this connection
+        // brings back, by its exact (issuer, subject): the entry offers the
+        // answer held for this use. Anything less is an ordinary delivery;
+        // nothing is looked up by a last sign-in or named in the URL.
+        // An entry asking for no claims, continuing no application, or through
+        // an ordinary client, whose request carries no offer, has nothing to
+        // offer: neither the session nor the snapshot is read.
+        let offerable = !request.claims.is_empty()
+            && request.use_scope.is_some()
+            && step.connection.client_registration == ClientRegistration::FederationSite;
+        let session = if offerable {
+            self.auth.authorizing_browser_session(&metadata).await
+        } else {
+            Ok(None)
+        };
+        let held = match session {
+            Ok(session) => sid::federated_admission::held_offer(
+                self.storage.as_ref(),
+                &step.connection.issuer,
+                session.as_ref(),
+                request.use_scope,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "held answer not read, ordinary delivery");
+                None
+            }),
+            Err(e) => {
+                warn!(error = %e, "browser session not read, ordinary delivery");
+                None
+            }
+        };
         Ok(self
-            .begin(&step, continuation.url(), &request)
+            .begin_offering(&step, continuation.url(), &request, held.as_ref())
             .await
             .unwrap_or_else(unavailable))
     }

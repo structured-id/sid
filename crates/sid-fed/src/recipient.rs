@@ -105,6 +105,16 @@ pub struct Accepted {
     pub authorities: Option<StatusEvidence>,
 }
 
+/// What was known of a field signer's withdrawal when its evidence was
+/// accepted: by its issuer's status and by the authorities above it, under
+/// the recipient's policy. Stale or unknown status the policy admitted is
+/// recorded as such, never as shown good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerStanding {
+    pub issuer: StatusEvidence,
+    pub authorities: StatusEvidence,
+}
+
 /// An accepted presentation: its passport, as [`Accepted`], and the fields
 /// the holder disclosed in it, each proven in the Profile the passport
 /// certifies. A presentation of identity alone discloses none.
@@ -120,6 +130,13 @@ pub struct AcceptedPresentation {
     /// The claims the holder explicitly declined for this request, as
     /// signed: neither a value nor an absence.
     pub declined: Vec<String>,
+    /// The exact evidence this presentation carried inline, for the
+    /// recipient to retain once the entry commits; none for identity alone
+    /// and for an answer by reference, which carried none of its own.
+    pub held: Option<crate::held_disclosure::HeldAnswer>,
+    /// Each field signer's standing, by the attested field's name, for the
+    /// record of the admission.
+    pub signers: Vec<(String, SignerStanding)>,
 }
 
 /// How a composition checks the signatures of what is presented: of a
@@ -227,6 +244,14 @@ pub enum RecipientError {
     /// request: its envelope, the holder's proof or what it states.
     #[error(transparent)]
     Presentation(PresentationError),
+    /// The holder's own answer to this entry referred to the held answer
+    /// the entry offered, which this recipient no longer holds as offered
+    /// ([`PresentationError::HeldAnswerChanged`]): no field is accepted. The
+    /// passport accepted for it names the identity, for the caller to find
+    /// an existing account and repeat what already committed, never to
+    /// admit anew.
+    #[error("the held answer the entry offered is no longer held")]
+    HeldAnswerLost(Box<Accepted>),
     /// A site's statement of whom it admits is not that site's own: its
     /// envelope, the site's signature, its scope or its time.
     #[error(transparent)]
@@ -449,14 +474,25 @@ fn issued_by_now(
 /// every certificate and list is checked as the recipient checks any.
 #[async_trait::async_trait]
 pub trait OrganizationPublications: Send + Sync {
-    /// What `organization` publishes now; `Ok(None)` when no location of its
-    /// publication is known to this installation.
-    async fn fetch(&self, organization: Uuid) -> Result<Option<PlatformCaSet>, String>;
+    /// The one publication of `organization` that lists exactly the
+    /// certificate `issuer` among its generations, with the current CRL
+    /// (DER) of that generation read from that same publication: one
+    /// location answers both, so a publication without the certificate
+    /// never hides another that has it, nor lends it another one's list.
+    /// `Ok(None)` when no known location publishes that certificate.
+    async fn issuer_status(
+        &self,
+        organization: Uuid,
+        issuer: &[u8],
+    ) -> Result<Option<PublishedIssuer>, String>;
+}
 
-    /// The current CRL (DER) of `organization`'s generation `generation`,
-    /// read apart from its publication; `Ok(None)` when no location of it is
-    /// known to this installation.
-    async fn crl(&self, organization: Uuid, generation: u32) -> Result<Option<Vec<u8>>, String>;
+/// An organization's publication listing an issuer's certificate, and the
+/// CRL of that certificate's generation read from the same location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedIssuer {
+    pub publication: PlatformCaSet,
+    pub crl: Vec<u8>,
 }
 
 /// The recipient side of one installation over its store.
@@ -478,9 +514,10 @@ pub struct Recipient<V = ClassicalVerdict> {
     /// theirs is missing or past its time; none reads nothing, and only what
     /// is held decides.
     publications: Option<Arc<dyn OrganizationPublications>>,
-    /// When reading an organization's publication last failed (seconds
-    /// since the epoch), so a failing one is not asked on every sign-in.
-    publication_failed_at: std::sync::Mutex<std::collections::HashMap<Uuid, i64>>,
+    /// When reading an organization's publication for one issuer (by the
+    /// digest of its certificate) last failed (seconds since the epoch), so
+    /// a failing one is not asked on every sign-in.
+    publication_failed_at: std::sync::Mutex<std::collections::HashMap<(Uuid, [u8; 32]), i64>>,
     /// A field attestation purpose a test assigns, while its allocation
     /// assigns none; never set outside tests.
     isolated_field_purpose: Option<der::asn1::ObjectIdentifier>,
@@ -539,8 +576,12 @@ impl<V: Verdict> Recipient<V> {
         let Ok(now) = seconds(at) else {
             return false;
         };
-        let backoff = |failed_at: &mut std::collections::HashMap<Uuid, i64>| {
-            failed_at.insert(organization, now);
+        // The backoff is the issuer's: a failing generation of the
+        // organization keeps none of its other generations, nor its field
+        // signer's authority, from being read.
+        let source = (organization, issuer_name(issuer));
+        let backoff = |failed_at: &mut std::collections::HashMap<(Uuid, [u8; 32]), i64>| {
+            failed_at.insert(source, now);
         };
         {
             let failed_at = self
@@ -548,51 +589,37 @@ impl<V: Verdict> Recipient<V> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if failed_at
-                .get(&organization)
+                .get(&source)
                 // Both are seconds since the epoch: the sum stays in range.
                 .is_some_and(|failed| now < failed + SOURCE_BACKOFF)
             {
                 return false;
             }
         }
-        let published = match publications.fetch(organization).await {
-            Ok(Some(published)) => published,
-            Ok(None) => return false,
-            Err(reason) => {
-                tracing::warn!(%organization, %reason, "organization publication not read");
-                backoff(
-                    &mut self
-                        .publication_failed_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                return false;
-            }
-        };
-        // The generation is the one whose certificate issued the passport;
-        // its status is read apart from the publication.
-        let Some(generation) = published
+        let PublishedIssuer { publication, crl } =
+            match publications.issuer_status(organization, issuer).await {
+                Ok(Some(published)) => published,
+                Ok(None) => return false,
+                Err(reason) => {
+                    tracing::warn!(%organization, %reason, "organization publication not read");
+                    backoff(
+                        &mut self
+                            .publication_failed_at
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    return false;
+                }
+            };
+        // The generation is the one whose certificate issued the passport,
+        // listed by the very publication its list came from.
+        if !publication
             .generations
             .iter()
-            .find(|g| g.certificate == issuer && g.state != PlatformCaState::Withdrawn)
-            .map(|g| g.generation)
-        else {
+            .any(|g| g.certificate == issuer && g.state != PlatformCaState::Withdrawn)
+        {
             return false;
-        };
-        let crl = match publications.crl(organization, generation).await {
-            Ok(Some(crl)) => crl,
-            Ok(None) => return false,
-            Err(reason) => {
-                tracing::warn!(%organization, %reason, "organization list not read");
-                backoff(
-                    &mut self
-                        .publication_failed_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                return false;
-            }
-        };
+        }
         match self
             .record_issuer_status(allocation, organization, issuer, chain, &crl, at)
             .await
@@ -1034,7 +1061,7 @@ impl<V: Verdict> Recipient<V> {
         source: crate::field_attestation::FieldSource,
         policy: &StatusPolicy,
         at: SystemTime,
-    ) -> Result<(), RecipientError> {
+    ) -> Result<SignerStanding, RecipientError> {
         let now = seconds(at)?;
         let view = self.view(now).await?;
         if view.held.anchors.is_empty() {
@@ -1054,21 +1081,26 @@ impl<V: Verdict> Recipient<V> {
             at,
         )
         .map_err(RecipientError::Path)?;
-        authorities_standing(&view.held, &accepted.path, None, policy.authorities, now)?;
+        let (authorities, _) =
+            authorities_standing(&view.held, &accepted.path, None, policy.authorities, now)?;
         let organization = match source {
             crate::field_attestation::FieldSource::Platform => None,
             crate::field_attestation::FieldSource::Organization(organization) => Some(organization),
         };
-        self.issued_standing(
-            &view,
-            (allocation, organization),
-            &accepted.path,
-            &serial_of(certificate)?,
-            (policy, at),
-        )
-        .await?
-        .map_err(RecipientError::Status)?;
-        Ok(())
+        let (issuer, _) = self
+            .issued_standing(
+                &view,
+                (allocation, organization),
+                &accepted.path,
+                &serial_of(certificate)?,
+                (policy, at),
+            )
+            .await?
+            .map_err(RecipientError::Status)?;
+        Ok(SignerStanding {
+            issuer,
+            authorities,
+        })
     }
 
     /// The SID purposes read under `allocation`, with the isolated field
@@ -1147,10 +1179,21 @@ impl<V: Verdict> Recipient<V> {
             StatusRefusal::Revoked => RecipientError::PassportRevoked,
             StatusRefusal::Unavailable => RecipientError::PassportStatusUnavailable,
         })?;
-        let until = [authorities_until, issuer_until]
+        let mut until = [authorities_until, issuer_until]
             .into_iter()
             .flatten()
             .fold(seconds(path.until)?, i64::min);
+        // Accepted on stale or unknown issuer status where the organization's
+        // publication can be read: the answer is kept no longer than the next
+        // read the backoff permits, so a recovered publication is read again
+        // then, not only when the kept answer ends.
+        if issuer != StatusEvidence::Fresh
+            && path.passport.source_org.is_some()
+            && self.publications.is_some()
+        {
+            // Both are seconds since the epoch: the sum stays in range.
+            until = until.min(now + SOURCE_BACKOFF);
+        }
         let accepted = Accepted {
             passport: path.passport,
             issuer,
@@ -1187,31 +1230,69 @@ impl<V: Verdict> Recipient<V> {
             .await?;
         // Each attestation's signer on its own path and status, for the
         // source the statement names; the statement's admission checks that
-        // source is the passport's.
-        for attestation in &presented.statement.attestations {
-            self.accept_field_signer(
-                (&attestation.signer, &attestation.chain),
-                attestation.attestation.source,
-                policy,
-                at,
-            )
-            .await
-            .map_err(|e| {
-                RecipientError::Presentation(PresentationError::Attestation(
-                    attestation.name.clone(),
-                    e.to_string(),
-                ))
-            })?;
+        // source is the passport's. Evidence held under a reference is
+        // checked now as inline evidence is: its signer's standing is never
+        // taken from when it was first accepted. The holder's proof and the
+        // statement's request are decided first: only the holder's own
+        // answer to this entry may find its held copy lost and start again.
+        presented
+            .holder_answers(&self.verdict, &accepted.passport, expected)
+            .map_err(RecipientError::Presentation)?;
+        let effective = match presented
+            .statement
+            .effective(expected, accepted.passport.source_org)
+        {
+            Ok(effective) => effective,
+            // The holder's own answer to this entry, by reference to a held
+            // answer no longer held as offered: refused, with the identity
+            // it proved. A reference alone never stands for the fields.
+            Err(PresentationError::HeldAnswerChanged) => {
+                return Err(RecipientError::HeldAnswerLost(Box::new(accepted)));
+            }
+            Err(e) => return Err(RecipientError::Presentation(e)),
+        };
+        let mut signers = Vec::with_capacity(effective.attestations.len());
+        for attestation in &effective.attestations {
+            let standing = self
+                .accept_field_signer(
+                    (&attestation.signer, &attestation.chain),
+                    attestation.attestation.source,
+                    policy,
+                    at,
+                )
+                .await
+                .map_err(|e| {
+                    // Evidence that cannot be decided now (a signer's
+                    // status not fresh enough and not readable) stays
+                    // undecided, so the same entry may be retried; a known
+                    // withdrawal or an invalid signer is a refusal.
+                    if e.undecided() {
+                        e
+                    } else {
+                        RecipientError::Presentation(PresentationError::Attestation(
+                            attestation.name.clone(),
+                            e.to_string(),
+                        ))
+                    }
+                })?;
+            signers.push((attestation.name.clone(), standing));
         }
         let admitted = presented
-            .complete(&self.verdict, &accepted.passport, expected, at)
+            .complete_with(&effective, &self.verdict, &accepted.passport, expected, at)
             .map_err(RecipientError::Presentation)?;
+        let held = crate::held_disclosure::HeldAnswer::of(
+            &presented.statement,
+            accepted.passport.source_org,
+            expected.claims,
+        );
         Ok(AcceptedPresentation {
             accepted,
             disclosed: admitted.disclosed,
             attested: admitted.attested,
             disclosure: presented.statement.disclosure,
             declined: presented.statement.declined,
+            held,
+            signers,
         })
     }
 
@@ -1462,3 +1543,6 @@ mod tests;
 
 #[cfg(test)]
 mod field_attestation_tests;
+
+#[cfg(test)]
+mod held_disclosure_tests;

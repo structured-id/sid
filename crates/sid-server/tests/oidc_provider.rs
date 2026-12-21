@@ -3778,6 +3778,64 @@ async fn a_new_scope_needs_the_holders_decision() {
     assert_eq!(refused["error"], "consent_required");
 }
 
+/// The review names each form of a claim as the verified request asks it:
+/// the bare value, the confirmation without the value and the value with its
+/// verification are three different claims on the review, so the holder sees
+/// which one is asked. The requirement says what is asked, not that a
+/// verification exists. Bug prevented: an email and a verified email shown
+/// to the holder as the same request.
+#[tokio::test]
+async fn the_review_tells_a_verified_value_from_a_bare_one() {
+    use sid_core::models::{ClaimRequest, ClaimType};
+    use sid_proto::sid::v1::authn::GetConsentRequest;
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
+    use sid_proto::sid::v1::common::ClaimType as WireType;
+    for (request, verified, kind) in [
+        (
+            ClaimRequest::optional("email", ClaimType::Data),
+            false,
+            WireType::Data,
+        ),
+        (
+            ClaimRequest::optional("email", ClaimType::Data).verified(),
+            true,
+            WireType::Data,
+        ),
+        (
+            ClaimRequest::optional("email", ClaimType::Attestation),
+            false,
+            WireType::Attestation,
+        ),
+    ] {
+        let page = Arc::new(Some(url::Url::parse(LOGIN_URL).unwrap()));
+        let client = sid_core::models::OAuth2Client {
+            claim_requests: vec![request],
+            ..common::test_client()
+        };
+        let browser = browser_from(signed_in().await, page, client).await;
+        let got = browser
+            .get(&with_query(
+                &browser.authorize,
+                &authorize_query(REDIRECT_URI),
+            ))
+            .await;
+        let (operation, _) = consent_redirect(&browser, &got);
+        let review = consent_service(&browser)
+            .get_consent(from_sign_in_page(
+                &browser,
+                GetConsentRequest {
+                    operation_id: Some(wire(operation)),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let claim = &review.claims[0];
+        assert_eq!(claim.r#type, kind as i32);
+        assert_eq!(claim.requires_verification, verified, "{kind:?}");
+    }
+}
+
 /// An approval is read against the claim requests the review showed: an
 /// administrator changing a request from the attestation to the value while
 /// the review is open does not turn the approval of the attestation into a
@@ -3868,6 +3926,103 @@ async fn an_approval_grants_the_disclosure_the_review_showed() {
             value: String::new(),
             verified: Some(true),
         })
+    );
+}
+
+/// A refusal is kept in the form the request asked: refusing the email asked
+/// with its verification stores that form, read back from the store, and a
+/// later request for the bare email is reviewed again instead of being taken
+/// as refused. Bug prevented: a refusal of one form of a claim answering a
+/// request for the other.
+#[tokio::test]
+async fn a_refusal_of_a_verified_value_does_not_refuse_the_bare_one() {
+    use sid_core::models::{ClaimRequest, ClaimType};
+    use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
+    use sid_proto::sid::v1::authn::{
+        ClaimChoice, ClaimSharing, ConsentDecision, GetConsentRequest, SubmitConsentRequest,
+    };
+    let page = Arc::new(Some(url::Url::parse(LOGIN_URL).unwrap()));
+    let client = sid_core::models::OAuth2Client {
+        claim_requests: vec![ClaimRequest::optional("email", ClaimType::Data).verified()],
+        ..common::test_client()
+    };
+    let browser = browser_from(signed_in().await, page, client).await;
+    let got = browser
+        .get(&with_query(
+            &browser.authorize,
+            &authorize_query(REDIRECT_URI),
+        ))
+        .await;
+    let (operation, _) = consent_redirect(&browser, &got);
+    let service = consent_service(&browser);
+    let review = service
+        .get_consent(from_sign_in_page(
+            &browser,
+            GetConsentRequest {
+                operation_id: Some(wire(operation)),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    service
+        .submit_consent(from_sign_in_page(
+            &browser,
+            SubmitConsentRequest {
+                operation_id: Some(wire(operation)),
+                revision: review.revision,
+                csrf_token: review.csrf_token,
+                decision: ConsentDecision::Approve as i32,
+                choices: vec![ClaimChoice {
+                    name: "email".into(),
+                    sharing: ClaimSharing::None as i32,
+                }],
+                presented: vec![],
+                attested: vec![],
+            },
+        ))
+        .await
+        .unwrap();
+    let storage = &browser.user.svc.storage;
+    let consent = storage
+        .get_consent_by_client(browser.user.profile.id, "test-client")
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = consent
+        .grants
+        .iter()
+        .find(|g| g.claim_name == "email")
+        .unwrap();
+    assert!(!refused.is_active(), "refused");
+    assert!(refused.requires_verification, "in the verified form");
+
+    // The client now asks for the bare email: the earlier refusal of the
+    // verified form does not answer it, so the holder is asked again.
+    let mut bare = storage
+        .get_oauth2_client("test-client")
+        .await
+        .unwrap()
+        .unwrap();
+    bare.claim_requests = vec![ClaimRequest::optional("email", ClaimType::Data)];
+    assert!(
+        storage
+            .update_oauth2_client(
+                &bare,
+                sid_core::models::AuditEntry::system("test", "client").into()
+            )
+            .await
+            .unwrap()
+    );
+    let mut silent = authorize_query(REDIRECT_URI);
+    silent.push(("prompt", "none".into()));
+    let refused_silently = redirect_query(
+        &browser.get(&with_query(&browser.authorize, &silent)).await,
+        REDIRECT_URI,
+    );
+    assert_eq!(
+        refused_silently["error"], "consent_required",
+        "the bare email is reviewed again, not taken as refused"
     );
 }
 
@@ -5153,6 +5308,8 @@ async fn own_return(
                 continuation: &rd,
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
+                held_from: None,
             }),
         )
         .await
@@ -5405,6 +5562,8 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
                 continuation: &rd,
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
+                held_from: None,
             }),
         )
         .await;

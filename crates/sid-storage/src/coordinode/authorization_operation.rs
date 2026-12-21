@@ -29,7 +29,7 @@ const FIELDS: &str = "o.id AS id, o.issuer_id AS issuer_id, o.client_id AS clien
     o.code_challenge AS code_challenge, o.code_challenge_method AS code_challenge_method,
     o.nonce AS nonce, o.resource_id AS resource_id, o.scopes AS scopes,
     o.acr_values AS acr_values, o.claim_requests AS claim_requests,
-    o.site_request AS site_request,
+    o.site_request AS site_request, o.held_disclosure AS held_disclosure,
     o.session_id AS session_id, o.profile_id AS profile_id, o.status AS status,
     o.revision AS revision, o.decision AS decision,
     o.created_at AS created_at, o.expires_at AS expires_at, o.decided_at AS decided_at";
@@ -73,6 +73,14 @@ fn operation_of(row: &Row) -> SidResult<AuthorizationOperation> {
             .map(|text| serde_json::from_str(&text))
             .transpose()
             .map_err(|e| SidError::Storage(format!("operation site request: {e}")))?,
+        held_disclosure: match row.get("held_disclosure") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(
+                <[u8; 32]>::try_from(get_bytes(row, "held_disclosure")?.as_slice()).map_err(
+                    |_| SidError::Storage("an operation's held condition is not 32 bytes".into()),
+                )?,
+            ),
+        },
         session_id: get_id(row, "session_id")?,
         profile_id: sid_core::models::ProfileId::from_slice(&profile)
             .map_err(|e| SidError::Storage(format!("profile_id: {e}")))?,
@@ -178,7 +186,7 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     code_challenge_method: $code_challenge_method, nonce: $nonce,
                     resource_id: $resource_id, scopes: $scopes, acr_values: $acr_values,
                     claim_requests: $claim_requests, site_request: $site_request,
-                    session_id: $session_id,
+                    held_disclosure: $held_disclosure, session_id: $session_id,
                     profile_id: $profile_id, status: $status, revision: $revision,
                     decision: $decision, created_at: $created_at,
                     expires_at: $expires_at, decided_at: $decided_at})",
@@ -214,6 +222,11 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                                 })?
                                 .as_deref(),
                         ),
+                    )
+                    .with(
+                        "held_disclosure",
+                        o.held_disclosure
+                            .map_or(Value::Null, |held| Value::Binary(held.to_vec())),
                     )
                     .with("session_id", uuid(o.session_id.as_uuid()))
                     .with("profile_id", profile_value(o.profile_id))
@@ -346,8 +359,11 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     .with("decided_at", opt_time(decided.decided_at)),
             )?;
             // The client is granted its own choices only.
-            if let AuthorizationDecision::Approve { choices, .. } = &decision {
-                store_consent(tx, &decided.approved_consent(current, choices))?;
+            if let AuthorizationDecision::Approve {
+                choices, absent, ..
+            } = &decision
+            {
+                store_consent(tx, &decided.approved_consent(current, choices, absent))?;
             }
             finalize(tx, &chain(id), ctx.clone())?;
             Ok(Decision::Commit(DecisionOutcome::Recorded(decided)))

@@ -103,7 +103,7 @@ impl SqliteBackend {
         &self,
         settings: &sid_core::models::LoginSettings,
         expected: Option<&sid_core::models::LoginSettings>,
-        ctx: sid_core::models::MutationContext,
+        mut ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
         // The write lock is held from here: what is read below is what this
         // write replaces.
@@ -134,6 +134,13 @@ impl SqliteBackend {
         .map_err(|e| SidError::Storage(format!("write login settings: {e}")))?;
         // A sign-in decided under the earlier settings no longer commits.
         Self::advance_login_policy_epoch(&mut tx).await?;
+        // The sessions of outside identities this write no longer admits end
+        // with it, owing what every ended session owes; their accounts,
+        // assignments, rights and kept disclosures stay.
+        let end = sid_core::models::LoginSettings::withdrawal_end();
+        for origin in sid_core::models::LoginSettings::withdrawn_by(expected, settings) {
+            super::directory::end_admitted_sessions(&mut tx, origin, &end, &mut ctx).await?;
+        }
         Self::commit_mutation(tx, "installation:login_settings", ctx).await?;
         Ok(true)
     }

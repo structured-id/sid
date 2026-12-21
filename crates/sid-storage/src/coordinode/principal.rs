@@ -28,7 +28,8 @@ const ENTITY: &str = "p.id AS id, p.principal_type AS principal_type, p.value AS
     p.verified AS verified, p.verified_at AS verified_at,
     p.verification_expires AS verification_expires,
     p.assigned_profile_id AS assigned_profile_id, p.assignment_revision AS assignment_revision,
-    p.email_policy_revision AS email_policy_revision, p.created_at AS created_at,
+    p.email_policy_revision AS email_policy_revision,
+    p.issuing_organization AS issuing_organization, p.created_at AS created_at,
     p.updated_at AS updated_at";
 
 const BINDING: &str = "b.id AS b_id, b.principal_id AS b_principal_id,
@@ -67,6 +68,7 @@ fn entity(row: &Row) -> SidResult<PrincipalEntity> {
         assigned_profile_id: opt_profile_of(row, "assigned_profile_id")?,
         assignment_revision: get_int(row, "assignment_revision")?,
         email_policy_revision: get_opt_int(row, "email_policy_revision")?,
+        issuing_organization: get_opt_uuid(row, "issuing_organization")?,
         created_at: get_time(row, "created_at")?,
         updated_at: get_time(row, "updated_at")?,
     })
@@ -98,6 +100,7 @@ fn claimed(entity: PrincipalEntity, claim: &PrincipalBinding) -> Principal {
         assigned_profile_id: entity.assigned_profile_id,
         assignment_revision: entity.assignment_revision,
         email_policy_revision: entity.email_policy_revision,
+        issuing_organization: entity.issuing_organization,
         is_primary: claim.is_primary,
         source_field: claim.source_field.clone(),
         source_email_id: claim.source_email_id,
@@ -250,6 +253,7 @@ pub(super) fn bind(tx: &Statements<'_>, p: &Principal) -> SidResult<PrincipalId>
                     value: $value, verified: $verified, verified_at: $verified_at,
                     verification_expires: $expires, assigned_profile_id: $assigned,
                     assignment_revision: 1, email_policy_revision: $email_revision,
+                    issuing_organization: $issuing_organization,
                     claims: 0, created_at: $created_at, updated_at: $updated_at})",
                 Params::default()
                     .with("id", uuid(&p.id.0))
@@ -263,6 +267,10 @@ pub(super) fn bind(tx: &Statements<'_>, p: &Principal) -> SidResult<PrincipalId>
                     .with(
                         "email_revision",
                         p.email_policy_revision.map_or(Value::Null, Value::Int),
+                    )
+                    .with(
+                        "issuing_organization",
+                        opt_uuid(p.issuing_organization.as_ref()),
                     )
                     .with("created_at", time(p.created_at))
                     .with("updated_at", time(p.updated_at)),
@@ -744,8 +752,13 @@ impl CoordinodeBackend {
                     value: $value, verified: $verified, verified_at: $verified_at,
                     verification_expires: $expires, assigned_profile_id: $assigned,
                     assignment_revision: $revision, email_policy_revision: $email_revision,
+                    issuing_organization: $issuing_organization,
                     claims: 0, created_at: $created_at, updated_at: $updated_at})",
                 Params::default()
+                    .with(
+                        "issuing_organization",
+                        opt_uuid(e.issuing_organization.as_ref()),
+                    )
                     .with("id", uuid(&e.id.0))
                     .with("key", type_value_key(e.principal_type, &e.value)?)
                     .with("type", Value::String(e.principal_type.as_str().into()))

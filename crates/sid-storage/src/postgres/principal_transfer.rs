@@ -53,6 +53,7 @@ fn entity(row: &sqlx::postgres::PgRow) -> SidResult<PrincipalEntity> {
         assigned_profile_id: get(row, "assigned_profile_id")?,
         assignment_revision: get(row, "assignment_revision")?,
         email_policy_revision: get(row, "email_policy_revision")?,
+        issuing_organization: get(row, "issuing_organization")?,
         created_at: ts(row, "created_at")?,
         updated_at: ts(row, "updated_at")?,
     })
@@ -167,8 +168,8 @@ async fn insert(tx: &mut Tx<'_>, principal: &StoredPrincipal) -> SidResult<()> {
     sqlx::query(
         "INSERT INTO principals (id, principal_type, value, verified, verified_at,
             verification_expires, assigned_profile_id, assignment_revision,
-            email_policy_revision, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            email_policy_revision, issuing_organization, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(e.id.0)
     .bind(e.principal_type.as_str())
@@ -179,6 +180,7 @@ async fn insert(tx: &mut Tx<'_>, principal: &StoredPrincipal) -> SidResult<()> {
     .bind(e.assigned_profile_id)
     .bind(e.assignment_revision)
     .bind(e.email_policy_revision)
+    .bind(e.issuing_organization)
     .bind(e.created_at.pg())
     .bind(e.updated_at.pg())
     .execute(&mut **tx)

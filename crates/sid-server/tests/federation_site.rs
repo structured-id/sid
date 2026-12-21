@@ -39,10 +39,33 @@ async fn installed() -> Installed {
             .expect("in-memory SQLite"),
     );
     let keys = test_key_manager();
+    // The organization, site key and address the participant fixtures
+    // certify: the base issuer at `https://b.sid.example.com` itself.
+    let mut fixed = sid_core::models::Organization::implicit_community("b.sid.example.com");
+    fixed.id = sid_core::models::OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
+    storage
+        .insert_instance_organization(
+            &fixed,
+            sid_core::models::AuditEntry::system("organization.created", "test").into(),
+        )
+        .await
+        .unwrap();
+    sid_authn::instance_secret::load_or_create(
+        storage.as_ref(),
+        keys.as_ref(),
+        sid_core::models::InstanceSecret::FederationSiteKey,
+        || {
+            Ok::<_, std::convert::Infallible>(sid_fed::test_support::site_key(
+                sid_fed::test_support::SITE_KEY,
+            ))
+        },
+    )
+    .await
+    .unwrap();
     let organization = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
         .await
         .unwrap();
-    sid_authn::issuer::ensure_local_issuer(
+    sid_authn::issuer::ensure_base_issuer(
         storage.as_ref(),
         keys.as_ref(),
         &url::Url::parse("https://b.sid.example.com").unwrap(),
@@ -107,7 +130,7 @@ async fn an_administrator_enrolls_the_site_and_gets_its_statement() {
     let [mount] = prepared.mounts.as_slice() else {
         panic!("one address: {:?}", prepared.mounts);
     };
-    assert!(mount.starts_with("https://b.sid.example.com/i/"), "{mount}");
+    assert_eq!(mount, "https://b.sid.example.com");
 
     let state = i
         .svc
@@ -375,7 +398,12 @@ async fn refusals_are_told_apart() {
             ))
             .await
     };
-    let another_organization = enroll(Uuid::now_v7(), site_id(), &prepared.public_key, &[mount]);
+    let another_organization = enroll(
+        sid_fed::test_support::ORGANIZATIONS[0],
+        site_id(),
+        &prepared.public_key,
+        &[mount],
+    );
     for wrong in [vec![0x30, 0x00], another_organization] {
         let refused = hold(wrong).await.unwrap_err();
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");

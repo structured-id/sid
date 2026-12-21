@@ -7,8 +7,8 @@
 use crate::pg_time::{FromPg, PgTime, ToPg};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClientCredential, ConnectionOwner, EntryConnection, EntryHandle, IssuerId, MutationContext,
-    OrgId,
+    ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection, EntryHandle, IssuerId,
+    MutationContext, OrgId,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_keys::EncryptedField;
@@ -35,6 +35,9 @@ fn connection_of(row: &sqlx::postgres::PgRow) -> SidResult<EntryConnection> {
         |name: &'static str| move |e: sqlx::Error| SidError::Storage(format!("column {name}: {e}"));
     let handle: Uuid = row.try_get("handle").map_err(column("handle"))?;
     let owner: String = row.try_get("owner").map_err(column("owner"))?;
+    let registration: String = row
+        .try_get("client_registration")
+        .map_err(column("client_registration"))?;
     let method: String = row
         .try_get("credential_method")
         .map_err(column("credential_method"))?;
@@ -67,6 +70,9 @@ fn connection_of(row: &sqlx::postgres::PgRow) -> SidResult<EntryConnection> {
         callback: row.try_get("callback").map_err(column("callback"))?,
         use_return: row.try_get("use_return").map_err(column("use_return"))?,
         client_id: row.try_get("client_id").map_err(column("client_id"))?,
+        client_registration: registration
+            .parse::<ClientRegistration>()
+            .map_err(SidError::Storage)?,
         credential,
         enabled: row.try_get("enabled").map_err(column("enabled"))?,
         revision: u64::try_from(revision)
@@ -137,8 +143,8 @@ impl EntryConnectionStore for PostgresBackend {
         sqlx::query(
             "INSERT INTO entry_connections (handle, owner, name, issuer, source,
                  recipient_issuer, callback, use_return, client_id, credential_method,
-                 credential, enabled, revision, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                 credential, enabled, revision, created_at, updated_at, client_registration)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(key(connection.handle))
         .bind(connection.owner.as_str())
@@ -155,6 +161,7 @@ impl EntryConnectionStore for PostgresBackend {
         .bind(stored_revision(connection.revision)?)
         .bind(connection.created_at.pg())
         .bind(connection.updated_at.pg())
+        .bind(connection.client_registration.as_str())
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("entry connection", e))?;

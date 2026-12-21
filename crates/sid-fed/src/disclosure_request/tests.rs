@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::time::SystemTime;
 
-use der::oid::AssociatedOid;
 use p256::ecdsa::SigningKey;
-use x509_cert::ext::Extension;
-use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
 
 use super::*;
-use crate::participant::{Mount, Participant, mounts_name, participant_subject};
-use crate::purpose::DEVELOPMENT_PURPOSES;
-use crate::test_certificates::{Stated, current, extension, key, name, purposes, signs};
+use crate::participant::{Mount, Participant};
+use crate::test_support::{fixture, key};
 
+/// The end entity key the site's fixed participant certificate certifies,
+/// and another one.
 const SITE_KEY: u8 = 5;
 const OTHER_KEY: u8 = 6;
-const INTERMEDIATE: u8 = 2;
-const INTERMEDIATE_NAME: &str = "CN=SID Platform Intermediate";
 const MOUNT: &str = "https://hosted.sid.example.com/i/0123456789abcdef0123456789abcdef";
 
 fn organization() -> Uuid {
@@ -25,28 +21,10 @@ fn site() -> Uuid {
     Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c)
 }
 
-/// The site's participant certificate, with the key of [`SITE_KEY`].
+/// The site's fixed participant certificate, certifying the key of
+/// [`SITE_KEY`] at [`MOUNT`].
 fn certificate() -> Vec<u8> {
-    let mounts = vec![Mount::parse(MOUNT).unwrap()];
-    Stated {
-        subject: participant_subject(organization(), site()).unwrap(),
-        serial: 11,
-        validity: current(),
-        extensions: vec![
-            extension(
-                BasicConstraints::OID,
-                true,
-                &BasicConstraints {
-                    ca: false,
-                    path_len_constraint: None,
-                },
-            ),
-            signs(),
-            purposes(&[DEVELOPMENT_PURPOSES.federation_participant]),
-            extension(SubjectAltName::OID, false, &mounts_name(&mounts).unwrap()),
-        ] as Vec<Extension>,
-    }
-    .signed(&key(SITE_KEY), &name(INTERMEDIATE_NAME), &key(INTERMEDIATE))
+    fixture("admission/site")
 }
 
 fn participant() -> Participant {
@@ -100,6 +78,7 @@ fn requested(claims: Vec<RequestedClaim>) -> DisclosureRequest {
         code_challenge: ENTRY.code_challenge.into(),
         not_after: now() + 300,
         claims,
+        held_disclosure: None,
     }
 }
 

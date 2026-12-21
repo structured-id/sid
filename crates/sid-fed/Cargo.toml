@@ -37,13 +37,12 @@ rand = { workspace = true }
 zeroize = { workspace = true }
 
 [features]
-# A development platform that issues real passports and presentations, for
-# tests of the crates that receive them. Off in every shipped build.
-test-support = ["x509-cert/builder"]
+# A development platform of fixed certificates and lists, with live holder
+# presentations, for tests of the crates that receive them. Off in every
+# shipped build.
+test-support = []
 
 [dev-dependencies]
-# Tests build their own certificates.
-x509-cert = { version = "0.3", features = ["builder"] }
 # The recipient is exercised over a real store.
 sid-storage = { workspace = true, features = ["storage-sqlite"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

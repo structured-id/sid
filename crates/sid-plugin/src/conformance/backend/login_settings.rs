@@ -35,6 +35,161 @@ fn both() -> LoginSettings {
     kinds(true, true)
 }
 
+/// A reference account of an outside identity admitted from `origin`, with
+/// one live session; returns the account and that session.
+async fn admitted_with_session(
+    backend: &dyn StorageBackend,
+    origin: sid_core::models::Origin,
+) -> (
+    sid_core::models::ProfileId,
+    sid_core::models::session::SessionId,
+) {
+    use sid_core::models::{
+        NewRegistration, Principal, Profile, ProfileType, RegistrationTarget, SourceRecording,
+    };
+    let mut profile = Profile::new(None::<&str>);
+    profile.profile_type = ProfileType::Federated;
+    let principal = Principal::new_admitted_subject(
+        profile.id,
+        "https://source.sid.example.com/i/r",
+        &uuid::Uuid::now_v7().to_string(),
+        origin,
+    );
+    backend
+        .register_profile(
+            &NewRegistration {
+                profile: profile.clone(),
+                principal,
+                email: None,
+                phone: None,
+                credential: None,
+                source: None,
+                target: RegistrationTarget::NewProfile,
+                history: None,
+                enrollment: None,
+                source_recording: SourceRecording::AsGiven,
+                webauthn_user_handle: None,
+            },
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    (profile.id, live_session(backend, profile.id).await)
+}
+
+/// One live session of `profile`.
+async fn live_session(
+    backend: &dyn StorageBackend,
+    profile: sid_core::models::ProfileId,
+) -> sid_core::models::session::SessionId {
+    let session = sid_core::models::session::Session::new(
+        profile,
+        None,
+        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+    );
+    backend
+        .create_session_atomic(&session, 0, None, test_audit())
+        .await
+        .unwrap();
+    session.id
+}
+
+/// A write that narrows admission ends, with it, the sessions of exactly
+/// the outside identities it no longer admits: removing source A ends A's
+/// session and keeps a Personal one, another source's and the
+/// installation's own account's (whose trusted issuer's subject names no
+/// source); switching Personal off then ends the Personal one. The
+/// accounts and assignments stay, a later session of A's account is not
+/// ended again by an unrelated write, and admitting A again revives
+/// nothing. Bug prevented: a withdrawn source's sessions living on, or a
+/// narrowing ending sessions of origins still admitted or of own Profiles.
+pub async fn test_a_narrowing_write_ends_only_the_withdrawn_sessions(backend: &dyn StorageBackend) {
+    use sid_core::models::Origin;
+    let (a, b) = (OrgId::generate(), OrgId::generate());
+    let admitting = LoginSettings {
+        allow_personal_profiles: true,
+        allow_foreign_corporate_profiles: true,
+        admitted_sources: AdmittedSources::try_from(vec![a, b]).unwrap(),
+        revision: 1,
+        ..LoginSettings::default()
+    };
+    let stored = backend.login_settings().await.unwrap();
+    assert!(
+        backend
+            .set_login_settings(&admitting, stored.as_ref(), test_audit())
+            .await
+            .unwrap()
+    );
+    let (from_a, a_session) = admitted_with_session(backend, Origin::Corporate(a)).await;
+    let (_, b_session) = admitted_with_session(backend, Origin::Corporate(b)).await;
+    let (_, personal_session) = admitted_with_session(backend, Origin::Personal).await;
+    // The installation's own Corporate Profile, signing in through its own
+    // trusted issuer's subject.
+    let mut own = super::create_test_profile("own-work");
+    own.profile_type = sid_core::models::ProfileType::Corporate;
+    backend.create_profile(&own, test_audit()).await.unwrap();
+    backend
+        .save_principal(
+            &sid_core::models::Principal::new_federated_subject(
+                own.id,
+                "https://source.sid.example.com/i/r",
+                &uuid::Uuid::now_v7().to_string(),
+            ),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let own_session = live_session(backend, own.id).await;
+    let live = |id| async move { backend.get_session(id).await.unwrap().is_some() };
+
+    // Source A withdrawn.
+    let without_a = LoginSettings {
+        admitted_sources: AdmittedSources::try_from(vec![b]).unwrap(),
+        revision: 2,
+        ..admitting.clone()
+    };
+    assert!(
+        backend
+            .set_login_settings(&without_a, Some(&admitting), test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(!live(a_session).await, "A's session ends");
+    for kept in [b_session, personal_session, own_session] {
+        assert!(live(kept).await, "a still admitted session stays");
+    }
+    assert!(backend.get_profile(from_a).await.unwrap().is_some());
+
+    // Personal switched off.
+    let no_personal = LoginSettings {
+        allow_personal_profiles: false,
+        revision: 3,
+        ..without_a.clone()
+    };
+    assert!(
+        backend
+            .set_login_settings(&no_personal, Some(&without_a), test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(!live(personal_session).await, "the Personal session ends");
+    assert!(live(b_session).await && live(own_session).await);
+
+    // A admitted again: nothing ended comes back.
+    let again = LoginSettings {
+        admitted_sources: AdmittedSources::try_from(vec![a, b]).unwrap(),
+        revision: 4,
+        ..no_personal.clone()
+    };
+    assert!(
+        backend
+            .set_login_settings(&again, Some(&no_personal), test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(!live(a_session).await && !live(personal_session).await);
+}
+
 /// Unset reads as none (the defaults then apply, decided by the caller); each
 /// of the four combinations reads back as written, and a write replaces the
 /// stored record whole: one admission never carries over into the other.

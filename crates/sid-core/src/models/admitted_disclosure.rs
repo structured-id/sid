@@ -46,6 +46,43 @@ impl AdmittedVerification {
     }
 }
 
+/// The longest piece of evidence kept for one field, in bytes: a disclosed
+/// field's opening or a source's signed statement with its signer chain.
+pub const MAX_EVIDENCE: usize = 64 * 1024;
+
+/// The exact evidence a field was proven with, as presentations carried
+/// it, one slot per form, each entry as received: the disclosed field's
+/// opening, the source's verification of that value (its statement and
+/// signer chain, taking the value's own path) and the source's confirmation
+/// of the field alone (with its own place at the root). A form is never
+/// built from another's evidence. Kept so a later entry can refer to it
+/// instead of receiving it again (pairwise-binding, conditional delivery);
+/// losing it loses only that reference, never the admitted fact.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldEvidence {
+    pub disclosed: Option<Vec<u8>>,
+    pub attested: Option<Vec<u8>>,
+    pub confirmed: Option<Vec<u8>>,
+}
+
+impl FieldEvidence {
+    /// This evidence updated by `newer`, verified now for the same facts,
+    /// slot by slot: the newer evidence of a form replaces the older (a
+    /// signer chain renewed for the same event), and a slot `newer` lacks
+    /// keeps what was held. The facts themselves are compared elsewhere.
+    fn updated_by(&self, newer: &Self) -> Self {
+        Self {
+            disclosed: newer.disclosed.clone().or_else(|| self.disclosed.clone()),
+            attested: newer.attested.clone().or_else(|| self.attested.clone()),
+            confirmed: newer.confirmed.clone().or_else(|| self.confirmed.clone()),
+        }
+    }
+
+    fn slots(&self) -> [&Option<Vec<u8>>; 3] {
+        [&self.disclosed, &self.attested, &self.confirmed]
+    }
+}
+
 /// One field proven in the presentation it was admitted from: its value,
 /// its source's verification, or both. A field without a value was
 /// confirmed alone and always carries its verification.
@@ -56,9 +93,13 @@ pub struct AdmittedValue {
     pub name: String,
     pub value: Option<String>,
     pub verification: Option<AdmittedVerification>,
+    /// The exact evidence it was proven with; part of no comparison of
+    /// what the field establishes.
+    pub evidence: FieldEvidence,
 }
 
-// The value is the holder's: a debug print names the field only.
+// The value and its evidence are the holder's: a debug print names the
+// field only.
 impl std::fmt::Debug for AdmittedValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmittedValue")
@@ -93,6 +134,7 @@ impl AdmittedValue {
             name: self.name.clone(),
             value,
             verification,
+            evidence: self.evidence.updated_by(&other.evidence),
         })
     }
 
@@ -103,6 +145,49 @@ impl AdmittedValue {
             && (part.value.is_none() || self.value == part.value)
             && (part.verification.is_none() || self.verification == part.verification)
     }
+}
+
+/// `newer` with the evidence `older` held for the same facts where `newer`
+/// lacks it, field by field: a whole set over kept parts keeps their
+/// evidence of a form it did not carry.
+fn with_older_evidence(newer: &[AdmittedValue], older: &[AdmittedValue]) -> Vec<AdmittedValue> {
+    newer
+        .iter()
+        .map(|field| {
+            let evidence = older
+                .iter()
+                .find(|held| held.name == field.name && field.covers(held))
+                .map_or_else(
+                    || field.evidence.clone(),
+                    |held| held.evidence.updated_by(&field.evidence),
+                );
+            AdmittedValue {
+                evidence,
+                ..field.clone()
+            }
+        })
+        .collect()
+}
+
+/// `kept` with the evidence of `presented`, field by field, for the fields
+/// both hold the same facts of: a delivery of the same revision restores
+/// lost evidence and renews held evidence without changing any fact.
+fn restored(kept: &[AdmittedValue], presented: &[AdmittedValue]) -> Vec<AdmittedValue> {
+    kept.iter()
+        .map(|held| {
+            let evidence = presented
+                .iter()
+                .find(|field| field.name == held.name && held.covers(field))
+                .map_or_else(
+                    || held.evidence.clone(),
+                    |field| held.evidence.updated_by(&field.evidence),
+                );
+            AdmittedValue {
+                evidence,
+                ..held.clone()
+            }
+        })
+        .collect()
 }
 
 /// Every field of `inner` is one of `outer`'s, which holds everything it
@@ -137,6 +222,38 @@ pub struct AdmittedDisclosure {
     pub assurance: u8,
     /// The proven fields, each once, in name order.
     pub values: Vec<AdmittedValue>,
+    /// The holder's decisions of this revision for each use they were
+    /// answered for, in scope order: part of the verified answer for that
+    /// use alone, never a grant and never another use's.
+    pub decisions: Vec<UseDecision>,
+    /// The organization whose authority issued the accepted passport, as
+    /// verified from it; none for a Personal Binding. One Binding has one
+    /// source, whatever issuer relayed it.
+    pub source: Option<uuid::Uuid>,
+}
+
+/// A claim as it was asked: its name and the terms that decide which form
+/// answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptClaim {
+    pub name: String,
+    pub attestation: bool,
+    pub requires_verification: bool,
+}
+
+/// What the holder decided for one use of this installation (the client
+/// and resource an entry continued), as verified presentations stated it:
+/// the claims of the request the whole snapshot was last delivered for, and
+/// the claims explicitly declined.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseDecision {
+    /// A digest of the use's local client and resource: kept here only.
+    pub scope: [u8; 32],
+    /// The claims, each once, of the one request a whole delivery of this
+    /// revision answered for this use; none while only parts arrived. Never
+    /// a union of requests: only that same request receives it whole again.
+    pub whole_for: Option<Vec<KeptClaim>>,
+    pub declined: Vec<KeptClaim>,
 }
 
 /// What one admitted presentation brings to the kept snapshot.
@@ -147,6 +264,73 @@ pub struct Presented {
     pub root: [u8; 32],
     pub assurance: u8,
     pub values: Vec<AdmittedValue>,
+    /// The use the entry continued and what its request asked and declined;
+    /// none for an entry not bound to one.
+    pub decision: Option<PresentedUse>,
+    /// The verified source organization of the accepted passport.
+    pub source: Option<uuid::Uuid>,
+    /// The presentation answered by reference to the answer held for its
+    /// revision, carrying no evidence of its own: it joins only that kept
+    /// revision, and nothing once it is lost or replaced.
+    pub by_reference: bool,
+}
+
+/// One delivery's request for a use, as the admission verified it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedUse {
+    pub scope: [u8; 32],
+    /// The claims the request asked, each once.
+    pub asked: Vec<KeptClaim>,
+    /// The claims the holder explicitly declined in it.
+    pub declined: Vec<KeptClaim>,
+}
+
+impl PresentedUse {
+    /// The decision this delivery states for its use: the request it
+    /// answered whole when `complete`.
+    fn decision(&self, complete: bool) -> UseDecision {
+        UseDecision {
+            scope: self.scope,
+            whole_for: complete.then(|| self.asked.clone()),
+            declined: self.declined.clone(),
+        }
+    }
+}
+
+/// `decisions` with `decision` joined into the same use's, in scope order.
+/// A narrower request of that use erases nothing it did not ask: a whole
+/// delivery names its own request, a part leaves the last whole one, and a
+/// refusal stays unless the claim was asked again under the same terms and
+/// not refused.
+fn with_decision(
+    decisions: &[UseDecision],
+    delivered: Option<&PresentedUse>,
+    complete: bool,
+) -> Vec<UseDecision> {
+    let mut next: Vec<UseDecision> = decisions.to_vec();
+    if let Some(delivered) = delivered {
+        let asked = &delivered.asked;
+        let decision = &delivered.decision(complete);
+        match next.iter_mut().find(|held| held.scope == decision.scope) {
+            Some(held) => {
+                if decision.whole_for.is_some() {
+                    held.whole_for = decision.whole_for.clone();
+                }
+                held.declined.retain(|refusal| {
+                    decision.declined.contains(refusal) || !asked.contains(refusal)
+                });
+                for refusal in &decision.declined {
+                    if !held.declined.contains(refusal) {
+                        held.declined.push(refusal.clone());
+                    }
+                }
+                held.declined.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            None => next.push(decision.clone()),
+        }
+        next.sort_by_key(|a| a.scope);
+    }
+    next
 }
 
 /// What a presentation does to the kept snapshot.
@@ -168,6 +352,11 @@ pub enum MergeError {
     /// Outside what a snapshot keeps.
     #[error("the snapshot is outside what is kept: {0}")]
     Bounds(&'static str),
+    /// An answer by reference whose held revision is no longer the kept
+    /// one: lost or replaced since it was offered. A fresh entry receives
+    /// the ordinary delivery.
+    #[error("the referenced answer is no longer kept")]
+    ReferenceLost,
 }
 
 /// A field's kind in the byte form: its value alone, its value with its
@@ -180,6 +369,7 @@ impl AdmittedDisclosure {
     /// Whether the snapshot is within what a store keeps.
     pub fn check(&self) -> Result<(), MergeError> {
         check_values(&self.values)?;
+        check_decisions(&self.decisions)?;
         if self.revision == 0 {
             return Err(MergeError::Bounds("a revision from 1"));
         }
@@ -190,8 +380,9 @@ impl AdmittedDisclosure {
     /// name, then one kind byte, then its value for a kind with one, then
     /// for a kind with a verification its method, assurance level, verified
     /// time (eight bytes) and a flag byte followed by its end when it has
-    /// one. Each text behind its four-byte big-endian length, each time
-    /// big-endian.
+    /// one, then its disclosed, attested and confirmed evidence, each as a
+    /// flag byte followed by the bytes when held. Each text and evidence behind
+    /// its four-byte big-endian length, each time big-endian.
     pub fn values_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let text = |out: &mut Vec<u8>, part: &str| {
@@ -221,6 +412,17 @@ impl AdmittedDisclosure {
                     Some(end) => {
                         out.push(1);
                         out.extend_from_slice(&end.to_be_bytes());
+                    }
+                    None => out.push(0),
+                }
+            }
+            for evidence in field.evidence.slots() {
+                match evidence {
+                    Some(bytes) => {
+                        out.push(1);
+                        // Bounded by `check`: far below 2^32.
+                        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        out.extend_from_slice(bytes);
                     }
                     None => out.push(0),
                 }
@@ -270,15 +472,103 @@ impl AdmittedDisclosure {
             } else {
                 None
             };
+            let disclosed = take_evidence(&mut rest)?;
+            let attested = take_evidence(&mut rest)?;
+            let confirmed = take_evidence(&mut rest)?;
             values.push(AdmittedValue {
                 schema_version,
                 name,
                 value,
                 verification,
+                evidence: FieldEvidence {
+                    disclosed,
+                    attested,
+                    confirmed,
+                },
             });
         }
         // The values within bounds.
         check_values(&values).is_ok().then_some(values)
+    }
+
+    /// The decisions as one byte string. Per use: its 32-byte scope, a flag
+    /// byte followed, when set, by the claims it was last whole for, then
+    /// its declined claims; each list behind its four-byte big-endian count,
+    /// each claim its name behind its four-byte big-endian length and one
+    /// terms byte (bit 0 an attestation, bit 1 a required verification).
+    pub fn decisions_bytes(&self) -> Vec<u8> {
+        let list = |out: &mut Vec<u8>, claims: &[KeptClaim]| {
+            // Bounded by `check`: far below 2^32.
+            out.extend_from_slice(&(claims.len() as u32).to_be_bytes());
+            for claim in claims {
+                out.extend_from_slice(&(claim.name.len() as u32).to_be_bytes());
+                out.extend_from_slice(claim.name.as_bytes());
+                out.push(
+                    u8::from(claim.attestation) | (u8::from(claim.requires_verification) << 1),
+                );
+            }
+        };
+        let mut out = Vec::new();
+        for decision in &self.decisions {
+            out.extend_from_slice(&decision.scope);
+            match &decision.whole_for {
+                Some(claims) => {
+                    out.push(1);
+                    list(&mut out, claims);
+                }
+                None => out.push(0),
+            }
+            list(&mut out, &decision.declined);
+        }
+        out
+    }
+
+    /// The decisions `bytes` spells as [`Self::decisions_bytes`] writes
+    /// them; none for anything else.
+    pub fn decisions_from_bytes(bytes: &[u8]) -> Option<Vec<UseDecision>> {
+        let mut rest = bytes;
+        let mut decisions = Vec::new();
+        let claims = |rest: &mut &[u8]| -> Option<Vec<KeptClaim>> {
+            let (count, tail) = rest.split_first_chunk::<4>()?;
+            *rest = tail;
+            let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
+            if count > MAX_VALUES {
+                return None;
+            }
+            let mut claims = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = take_text(rest)?;
+                let (terms, tail) = rest.split_first()?;
+                *rest = tail;
+                if *terms > 0b11 {
+                    return None;
+                }
+                claims.push(KeptClaim {
+                    name,
+                    attestation: terms & 1 == 1,
+                    requires_verification: terms & 0b10 == 0b10,
+                });
+            }
+            Some(claims)
+        };
+        while !rest.is_empty() {
+            let (scope, tail) = rest.split_first_chunk::<32>()?;
+            rest = tail;
+            let (flag, tail) = rest.split_first()?;
+            rest = tail;
+            let whole_for = match *flag {
+                0 => None,
+                1 => Some(claims(&mut rest)?),
+                _ => return None,
+            };
+            let declined = claims(&mut rest)?;
+            decisions.push(UseDecision {
+                scope: *scope,
+                whole_for,
+                declined,
+            });
+        }
+        check_decisions(&decisions).is_ok().then_some(decisions)
     }
 
     /// What `presented`, admitted for the local Federated reference
@@ -307,6 +597,11 @@ impl AdmittedDisclosure {
         if presented.revision == 0 {
             return Err(MergeError::Bounds("a revision from 1"));
         }
+        let delivered = presented.decision.clone();
+        let delivered = delivered.as_ref();
+        let complete = presented.complete;
+        check_decisions(&with_decision(&[], delivered, complete))?;
+        // A newer revision inherits no decision of an older one.
         let fresh = |presented: Presented| Self {
             local_reference,
             revision: presented.revision,
@@ -314,10 +609,31 @@ impl AdmittedDisclosure {
             root: presented.root,
             assurance: presented.assurance,
             values: presented.values,
+            decisions: with_decision(&[], delivered, complete),
+            source: presented.source,
         };
+        // An answer by reference names exactly the kept revision it was
+        // offered for: it never creates, restores or replaces a snapshot.
+        if presented.by_reference
+            && kept.is_none_or(|kept| {
+                kept.revision != presented.revision || kept.root != presented.root
+            })
+        {
+            return Err(MergeError::ReferenceLost);
+        }
         let Some(kept) = kept else {
             return Ok(Merged::Replaced(fresh(presented)));
         };
+        // One Binding, one source.
+        if presented.source != kept.source {
+            return Err(MergeError::Contradicts);
+        }
+        // A reference establishes nothing the kept revision does not hold
+        // in the same form: with a form lost since it was offered, it cannot
+        // rebuild it by joining parts.
+        if presented.by_reference && !covered(&presented.values, &kept.values) {
+            return Err(MergeError::ReferenceLost);
+        }
         if presented.revision < kept.revision {
             return Ok(Merged::Kept);
         }
@@ -333,18 +649,43 @@ impl AdmittedDisclosure {
         // parts holds everything they proved, and is then kept as stated.
         if kept.complete {
             let same = !presented.complete || covered(&kept.values, &presented.values);
-            return if covered(&presented.values, &kept.values) && same {
-                Ok(Merged::Kept)
+            if !(covered(&presented.values, &kept.values) && same) {
+                return Err(MergeError::Contradicts);
+            }
+            // Nothing new is established; evidence the store lost is
+            // restored from this delivery of the same revision, and the
+            // use it was delivered for keeps this delivery's decision.
+            let values = restored(&kept.values, &presented.values);
+            let decisions = with_decision(&kept.decisions, delivered, complete);
+            check_decisions(&decisions)?;
+            return Ok(if values == kept.values && decisions == kept.decisions {
+                Merged::Kept
             } else {
-                Err(MergeError::Contradicts)
-            };
+                Merged::Replaced(Self {
+                    values,
+                    decisions,
+                    ..kept.clone()
+                })
+            });
         }
         if presented.complete {
             if !covered(&kept.values, &presented.values) {
                 return Err(MergeError::Contradicts);
             }
-            return Ok(Merged::Replaced(fresh(presented)));
+            // The whole set as stated, with the evidence kept parts held
+            // for the same facts where this delivery lacks it, and every
+            // use's decision of the same revision.
+            let decisions = with_decision(&kept.decisions, delivered, complete);
+            check_decisions(&decisions)?;
+            let values = with_older_evidence(&presented.values, &kept.values);
+            return Ok(Merged::Replaced(Self {
+                values,
+                decisions,
+                ..fresh(presented)
+            }));
         }
+        let decisions = with_decision(&kept.decisions, delivered, complete);
+        check_decisions(&decisions)?;
         let mut values = kept.values.clone();
         for field in &presented.values {
             match values.iter_mut().find(|held| held.name == field.name) {
@@ -353,13 +694,14 @@ impl AdmittedDisclosure {
             }
         }
         values.sort_by(|a, b| a.name.cmp(&b.name));
-        if values == kept.values {
+        if values == kept.values && decisions == kept.decisions {
             return Ok(Merged::Kept);
         }
         // Parts joined are one snapshot, within its bound.
         check_values(&values)?;
         Ok(Merged::Replaced(Self {
             values,
+            decisions,
             ..kept.clone()
         }))
     }
@@ -374,11 +716,56 @@ fn take_text(rest: &mut &[u8]) -> Option<String> {
     String::from_utf8(text.to_vec()).ok()
 }
 
+/// The next evidence of `rest`: a flag byte, then, when held, its bytes
+/// behind their four-byte big-endian length; `Some(None)` when not held.
+fn take_evidence(rest: &mut &[u8]) -> Option<Option<Vec<u8>>> {
+    let (flag, tail) = rest.split_first()?;
+    *rest = tail;
+    match *flag {
+        0 => Some(None),
+        1 => {
+            let (len, tail) = rest.split_first_chunk::<4>()?;
+            let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+            let (bytes, tail) = (tail.get(..len)?, tail.get(len..)?);
+            *rest = tail;
+            Some(Some(bytes.to_vec()))
+        }
+        _ => None,
+    }
+}
+
 /// The next eight-byte big-endian time of `rest`.
 fn take_time(rest: &mut &[u8]) -> Option<i64> {
     let (time, tail) = rest.split_first_chunk::<8>()?;
     *rest = tail;
     Some(i64::from_be_bytes(*time))
+}
+
+/// `decisions` are within what a snapshot keeps: each use once in scope
+/// order, each claim named within its bound and at most [`MAX_VALUES`] of
+/// each kind per use. The number of uses is not bounded here: it is no
+/// reason to refuse an entry.
+fn check_decisions(decisions: &[UseDecision]) -> Result<(), MergeError> {
+    if decisions
+        .windows(2)
+        .any(|pair| pair[0].scope >= pair[1].scope)
+    {
+        return Err(MergeError::Bounds("each use once in scope order"));
+    }
+    let named = |claims: &[KeptClaim]| {
+        claims.len() <= MAX_VALUES
+            && claims
+                .iter()
+                .all(|c| !c.name.is_empty() && c.name.len() <= MAX_NAME)
+    };
+    if decisions
+        .iter()
+        .all(|d| d.whole_for.as_deref().is_none_or(named) && named(&d.declined))
+    {
+        Ok(())
+    } else {
+        Err(MergeError::Bounds("a decision outside its bounds"))
+    }
 }
 
 /// `values` are within what a snapshot keeps: at most [`MAX_VALUES`], each
@@ -402,6 +789,12 @@ fn check_values(values: &[AdmittedValue]) -> Result<(), MergeError> {
                     || !text(&v.assurance_level)
                     || v.valid_until.is_some_and(|end| end <= v.verified_at)
             })
+            || field
+                .evidence
+                .slots()
+                .into_iter()
+                .flatten()
+                .any(|bytes| bytes.is_empty() || bytes.len() > MAX_EVIDENCE)
         {
             return Err(MergeError::Bounds("a field outside its bounds"));
         }

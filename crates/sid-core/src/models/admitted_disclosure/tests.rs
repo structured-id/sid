@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
+/// A value with its opening as evidence.
 fn value(name: &str, value: &str) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: name.into(),
         value: Some(value.into()),
         verification: None,
+        evidence: FieldEvidence {
+            disclosed: Some(format!("opening of {name}").into_bytes()),
+            ..FieldEvidence::default()
+        },
     }
 }
 
@@ -19,13 +24,18 @@ fn verification(verified_at: i64, valid_until: Option<i64>) -> AdmittedVerificat
     }
 }
 
-/// The email confirmed alone, without its address.
+/// The email confirmed alone, without its address, with its confirmation
+/// at its own place as evidence.
 fn confirmed(verified_at: i64) -> AdmittedValue {
     AdmittedValue {
         schema_version: "v1".into(),
         name: "email".into(),
         value: None,
         verification: Some(verification(verified_at, None)),
+        evidence: FieldEvidence {
+            confirmed: Some(format!("confirmation at {verified_at}").into_bytes()),
+            ..FieldEvidence::default()
+        },
     }
 }
 
@@ -43,7 +53,21 @@ fn a_fields_proofs_in_one_revision_join() {
     let address = value("email", "alice@sid.example.com");
     let verified = AdmittedValue {
         verification: Some(verification(100, None)),
+        evidence: FieldEvidence {
+            attested: Some(b"verification of the address".to_vec()),
+            ..address.evidence.clone()
+        },
         ..address.clone()
+    };
+    // What a field establishes, apart from the evidence it was proven with.
+    let facts = |values: &[AdmittedValue]| -> Vec<AdmittedValue> {
+        values
+            .iter()
+            .map(|v| AdmittedValue {
+                evidence: FieldEvidence::default(),
+                ..v.clone()
+            })
+            .collect()
     };
     for (first, then) in [
         (confirmed(100), address.clone()),
@@ -53,20 +77,37 @@ fn a_fields_proofs_in_one_revision_join() {
         (verified.clone(), confirmed(100)),
     ] {
         let part = kept(
-            AdmittedDisclosure::merge(local_reference, None, presented(1, false, 7, vec![first]))
-                .unwrap(),
+            AdmittedDisclosure::merge(
+                local_reference,
+                None,
+                presented(1, false, 7, vec![first.clone()]),
+            )
+            .unwrap(),
         );
         let joined = match AdmittedDisclosure::merge(
             local_reference,
             Some(&part),
-            presented(1, false, 7, vec![then]),
+            presented(1, false, 7, vec![then.clone()]),
         )
         .unwrap()
         {
             Merged::Replaced(joined) => joined,
             Merged::Kept => part,
         };
-        assert_eq!(joined.values, std::slice::from_ref(&verified));
+        assert_eq!(
+            facts(&joined.values),
+            facts(std::slice::from_ref(&verified))
+        );
+        // Each part's evidence stays in the slot of its own form: a
+        // confirmation alone is never glued to the value as its verification.
+        let evidence = &joined.values[0].evidence;
+        let parts = [&first, &then];
+        let had = |slot: fn(&FieldEvidence) -> &Option<Vec<u8>>| {
+            parts.iter().find_map(|p| slot(&p.evidence).clone())
+        };
+        assert_eq!(evidence.disclosed, had(|e| &e.disclosed));
+        assert_eq!(evidence.attested, had(|e| &e.attested));
+        assert_eq!(evidence.confirmed, had(|e| &e.confirmed));
     }
     // Another address, or another confirmation event, for the confirmed
     // field contradicts it.
@@ -122,7 +163,84 @@ fn presented(revision: u64, complete: bool, root: u8, values: Vec<AdmittedValue>
         root: [root; 32],
         assurance: 0,
         values,
+        decision: None,
+        source: None,
+        by_reference: false,
     }
+}
+
+// An answer by reference joins only the kept revision it was offered for:
+// with nothing kept it creates nothing, with that revision replaced it
+// changes nothing and is refused, while the same answer delivered inline
+// is kept as usual. Bug prevented: a reference admitted after its copy was
+// lost, recreating a snapshot without its evidence, or a late reference
+// rolling a replacement back.
+#[test]
+fn a_reference_joins_only_its_kept_revision() {
+    let local_reference = ProfileId::generate();
+    let email = value("email", "alice@sid.example.com");
+    let by_reference = |revision: u64| Presented {
+        by_reference: true,
+        values: vec![AdmittedValue {
+            evidence: FieldEvidence::default(),
+            ..email.clone()
+        }],
+        ..presented(revision, true, 7, Vec::new())
+    };
+    assert_eq!(
+        AdmittedDisclosure::merge(local_reference, None, by_reference(1)),
+        Err(MergeError::ReferenceLost)
+    );
+    let r1 = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, true, 7, vec![email.clone()]),
+        )
+        .unwrap(),
+    );
+    // The reference to the kept revision changes nothing; its evidence
+    // stays.
+    assert_eq!(
+        AdmittedDisclosure::merge(local_reference, Some(&r1), by_reference(1)),
+        Ok(Merged::Kept)
+    );
+    let r2 = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&r1),
+            presented(2, true, 8, vec![email.clone()]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        AdmittedDisclosure::merge(local_reference, Some(&r2), by_reference(1)),
+        Err(MergeError::ReferenceLost)
+    );
+    // The same revision and root, but the verified form lost: only the
+    // address alone is kept. A reference to the verified address cannot
+    // rebuild it.
+    let verified = Presented {
+        by_reference: true,
+        values: vec![AdmittedValue {
+            verification: Some(verification(100, None)),
+            evidence: FieldEvidence::default(),
+            ..email.clone()
+        }],
+        ..presented(1, false, 7, Vec::new())
+    };
+    let plain = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, true, 7, vec![email.clone()]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        AdmittedDisclosure::merge(local_reference, Some(&plain), verified),
+        Err(MergeError::ReferenceLost)
+    );
 }
 
 fn kept(merged: Merged) -> AdmittedDisclosure {
@@ -441,6 +559,11 @@ fn the_values_bytes_read_back_exactly() {
                 ..value("phone_number", "")
             },
         ],
+        decisions: vec![
+            decision(1, Some(&["email", "family_name"]), &["family_name"]),
+            decision(2, None, &[]),
+        ],
+        source: None,
     };
     let bytes = snapshot.values_bytes();
     assert_eq!(
@@ -452,4 +575,216 @@ fn the_values_bytes_read_back_exactly() {
         AdmittedDisclosure::values_from_bytes(&bytes[..bytes.len() - 1]),
         None
     );
+    let decisions = snapshot.decisions_bytes();
+    assert_eq!(
+        AdmittedDisclosure::decisions_from_bytes(&decisions),
+        Some(snapshot.decisions.clone())
+    );
+    assert_eq!(
+        AdmittedDisclosure::decisions_from_bytes(&decisions[..decisions.len() - 1]),
+        None
+    );
+}
+
+/// Claims asked as values, by name.
+fn values_asked(names: &[&str]) -> Vec<KeptClaim> {
+    names
+        .iter()
+        .map(|name| KeptClaim {
+            name: (*name).into(),
+            attestation: false,
+            requires_verification: false,
+        })
+        .collect()
+}
+
+/// The kept decision of the use `scope`: last whole for `whole_for`, when
+/// given, and refusing `declined`, all asked as values.
+fn decision(scope: u8, whole_for: Option<&[&str]>, declined: &[&str]) -> UseDecision {
+    UseDecision {
+        scope: [scope; 32],
+        whole_for: whole_for.map(values_asked),
+        declined: values_asked(declined),
+    }
+}
+
+/// One delivery's request for the use `scope`, asking `asked` and
+/// declining `declined`, all as values.
+fn use_of(scope: u8, asked: &[&str], declined: &[&str]) -> PresentedUse {
+    PresentedUse {
+        scope: [scope; 32],
+        asked: values_asked(asked),
+        declined: values_asked(declined),
+    }
+}
+
+// A decision belongs to the use it was delivered for and to its revision:
+// a delivery for another use of the same revision keeps the first use's
+// decision beside its own; a narrower repeat of the same use erases
+// nothing it did not ask; asking a refused claim again and sharing it ends
+// the refusal; a newer revision keeps none of the older decisions, even at
+// the same root. Bug prevented: a refusal applied to another client of the
+// same site, lost on a narrower entry, or inherited by a new revision.
+#[test]
+fn a_decision_stays_with_its_use_and_revision() {
+    let local_reference = ProfileId::generate();
+    let email = value("email", "alice@sid.example.com");
+    let deliver = |revision: u64, complete: bool, delivered: PresentedUse| Presented {
+        decision: Some(delivered),
+        ..presented(revision, complete, 7, vec![email.clone()])
+    };
+    let first = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            deliver(
+                1,
+                true,
+                use_of(1, &["email", "family_name"], &["family_name"]),
+            ),
+        )
+        .unwrap(),
+    );
+    let second = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&first),
+            deliver(1, false, use_of(2, &["email"], &[])),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        second.decisions,
+        vec![
+            decision(1, Some(&["email", "family_name"]), &["family_name"]),
+            decision(2, None, &[])
+        ]
+    );
+    assert_eq!(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&second),
+            deliver(1, false, use_of(1, &["email"], &[])),
+        ),
+        Ok(Merged::Kept)
+    );
+    let shared = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&second),
+            deliver(1, false, use_of(1, &["family_name"], &[])),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        shared.decisions,
+        vec![
+            decision(1, Some(&["email", "family_name"]), &[]),
+            decision(2, None, &[])
+        ]
+    );
+    let newer = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&shared),
+            deliver(
+                2,
+                false,
+                use_of(2, &["email", "given_name"], &["given_name"]),
+            ),
+        )
+        .unwrap(),
+    );
+    assert_eq!(newer.decisions, vec![decision(2, None, &["given_name"])]);
+}
+
+// The request a whole answer was delivered for is that one request, never
+// a union of the requests the use asked in the revision. After a lost
+// whole answer the use received the address alone as a part, then the
+// address with its verification whole; the decision names the second
+// request alone, so only that exact request receives it whole again, and
+// in the other order too. The same holds read back from storage. Bug
+// prevented: a whole answer recorded as the union of both forms of the
+// email, which no single request (each name once) can ever match.
+#[test]
+fn a_whole_answer_names_one_request() {
+    let local_reference = ProfileId::generate();
+    let address = KeptClaim {
+        name: "email".into(),
+        attestation: false,
+        requires_verification: false,
+    };
+    let verified = KeptClaim {
+        requires_verification: true,
+        ..address.clone()
+    };
+    let deliver = |complete: bool, asked: &KeptClaim| Presented {
+        decision: Some(PresentedUse {
+            scope: [1; 32],
+            asked: vec![asked.clone()],
+            declined: Vec::new(),
+        }),
+        ..presented(
+            1,
+            complete,
+            7,
+            vec![value("email", "alice@sid.example.com")],
+        )
+    };
+    for (part, whole) in [(&address, &verified), (&verified, &address)] {
+        let first =
+            kept(AdmittedDisclosure::merge(local_reference, None, deliver(false, part)).unwrap());
+        assert_eq!(first.decisions[0].whole_for, None);
+        let completed = kept(
+            AdmittedDisclosure::merge(local_reference, Some(&first), deliver(true, whole)).unwrap(),
+        );
+        assert_eq!(completed.decisions[0].whole_for, Some(vec![whole.clone()]));
+        // Read back from its bytes, as a store does.
+        let read = AdmittedDisclosure::decisions_from_bytes(&completed.decisions_bytes()).unwrap();
+        assert_eq!(read, completed.decisions);
+        // The part's request again changes nothing: the last whole request
+        // stays.
+        assert_eq!(
+            AdmittedDisclosure::merge(local_reference, Some(&completed), deliver(false, part)),
+            Ok(Merged::Kept)
+        );
+    }
+}
+
+// Kept evidence of the same facts survives a whole set completing kept
+// parts when the whole set did not carry that form. Bug prevented: a lost
+// whole answer delivered later dropping the confirmation a part had kept.
+#[test]
+fn a_whole_set_over_parts_keeps_their_evidence() {
+    let local_reference = ProfileId::generate();
+    let part = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            None,
+            presented(1, false, 7, vec![confirmed(100)]),
+        )
+        .unwrap(),
+    );
+    // The whole set carries the verified value with its own evidence,
+    // without the confirmation alone.
+    let verified = AdmittedValue {
+        verification: Some(verification(100, None)),
+        evidence: FieldEvidence {
+            attested: Some(b"verification of the address".to_vec()),
+            ..value("email", "alice@sid.example.com").evidence
+        },
+        ..value("email", "alice@sid.example.com")
+    };
+    let whole = kept(
+        AdmittedDisclosure::merge(
+            local_reference,
+            Some(&part),
+            presented(1, true, 7, vec![verified.clone()]),
+        )
+        .unwrap(),
+    );
+    let evidence = &whole.values[0].evidence;
+    assert_eq!(evidence.disclosed, verified.evidence.disclosed);
+    assert_eq!(evidence.attested, verified.evidence.attested);
+    assert_eq!(evidence.confirmed, confirmed(100).evidence.confirmed);
 }

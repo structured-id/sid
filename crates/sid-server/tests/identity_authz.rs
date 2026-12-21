@@ -67,6 +67,7 @@ async fn fixture() -> Fixture {
         assigned_profile_id: Some(victim.id),
         assignment_revision: 1,
         email_policy_revision: Some(sid_core::models::INSTALLATION_EMAIL_POLICY_REVISION),
+        issuing_organization: None,
         is_primary: true,
         source_field: Some("email".to_string()),
         source_email_id: None,

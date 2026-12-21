@@ -51,6 +51,17 @@ pub struct AdmittedCompletion<'a> {
     /// response lost after the commit still keeps it. None for identity
     /// alone and for the organization's own Profile.
     pub disclosure: Option<&'a sid_core::models::admitted_disclosure::Presented>,
+    /// The return proved the identity but not the fields of the held answer
+    /// its entry offered, which this installation no longer holds as
+    /// offered: only a repeat of the operation already committed is
+    /// delivered (its session, under the admission in force now); nothing
+    /// new commits, the host starts a fresh entry instead.
+    pub repeat_only: bool,
+    /// The kept snapshot the presentation's answer by reference was resolved
+    /// against: the session commits only while it is unchanged, so one
+    /// replaced or lost before the commit stores no session. None for an
+    /// answer carried inline and for the organization's own Profile.
+    pub held_from: Option<&'a sid_core::models::admitted_disclosure::AdmittedDisclosure>,
 }
 
 impl AdmittedCompletion<'_> {
@@ -74,6 +85,12 @@ impl AdmittedCompletion<'_> {
             return Ok(signed_in);
         };
         if !signed_in.second_factors.is_empty() {
+            return Ok(signed_in);
+        }
+        // An answer by reference repeats the kept snapshot the session's
+        // commit was fenced on: nothing is kept anew, so nothing is read or
+        // written after the commit, and its repeat delivers the same way.
+        if self.held_from.is_some() {
             return Ok(signed_in);
         }
         crate::federated_admission::keep_disclosure(storage, profile, presented)
@@ -316,7 +333,15 @@ impl SignIn {
                 .keep_disclosure(self.storage.as_ref(), profile.id, signed_in)
                 .await;
         }
-        let proved_by = Some(SignInProof::Assignment(assignment));
+        // A return whose held answer was lost commits no new session: a
+        // reference alone proves no fields.
+        if completion.as_ref().is_some_and(|c| c.repeat_only) {
+            return Err(SignInError::AuthenticationFailed);
+        }
+        let proved_by = Some(match completion.as_ref().and_then(|c| c.held_from) {
+            Some(kept) => SignInProof::Reference { assignment, kept },
+            None => SignInProof::Assignment(assignment),
+        });
         // The rules for this verified sign-in, recorded once admitted as
         // evidence for later sign-ins. A step-up they ask may be one of the
         // account's own enrolled factors: that factor is completed here, at
@@ -705,6 +730,20 @@ impl SignIn {
     /// lives and its Profile can sign in. `None` when the operation has not
     /// committed; a refusal when it has but under another assignment, or may
     /// not be delivered again.
+    /// Whether the admitted sign-in of the host's keyed `operation` already
+    /// committed its session, which a repeat delivers again. Read before a
+    /// return whose held answer was lost is answered: a committed operation
+    /// is repeated, any other starts a fresh entry.
+    pub async fn admitted_committed(&self, operation: &str) -> Result<bool, SignInError> {
+        let key = OperationKey::parse(operation)
+            .map_err(|e| internal("the admitted sign-in's operation reference", e))?;
+        Ok(self
+            .storage
+            .get_operation_result(ADMITTED_NAMESPACE, &key)
+            .await?
+            .is_some())
+    }
+
     async fn admitted_session(
         &self,
         completion: &AdmittedCompletion<'_>,

@@ -142,6 +142,11 @@ pub struct DisclosureRequest {
     pub not_after: i64,
     /// The claims asked for, by name, each once; empty for identity alone.
     pub claims: Vec<RequestedClaim>,
+    /// The condition naming the answer the requester already holds for a
+    /// known, confirmed Binding, bound to this entry (pairwise-binding,
+    /// conditional delivery); none for an unknown Binding and for identity
+    /// alone. It is no part of the context the condition is derived in.
+    pub held_disclosure: Option<[u8; 32]>,
 }
 
 fn kind_name(kind: ClaimKind) -> &'static str {
@@ -164,6 +169,58 @@ fn subscription_name(subscription: ClaimSubscription) -> &'static str {
         ClaimSubscription::None => "none",
         ClaimSubscription::Preferred => "preferred",
         ClaimSubscription::Required => "required",
+    }
+}
+
+/// A registered claim request as a site signs it.
+impl From<&sid_core::models::consent::ClaimRequest> for RequestedClaim {
+    fn from(claim: &sid_core::models::consent::ClaimRequest) -> Self {
+        use sid_core::models::consent::{ClaimLevel as Level, ClaimSubscription as Sub, ClaimType};
+        Self {
+            name: claim.claim_name.clone(),
+            kind: match claim.claim_type {
+                ClaimType::Data => ClaimKind::Data,
+                ClaimType::Attestation => ClaimKind::Attestation,
+            },
+            level: match claim.level {
+                Level::Required => ClaimLevel::Required,
+                Level::Demanded => ClaimLevel::Demanded,
+                Level::Optional => ClaimLevel::Optional,
+            },
+            subscription: match claim.subscription {
+                Sub::None => ClaimSubscription::None,
+                Sub::Preferred => ClaimSubscription::Preferred,
+                Sub::Required => ClaimSubscription::Required,
+            },
+            justification: claim.justification.clone(),
+            requires_verification: claim.requires_verification,
+        }
+    }
+}
+
+/// A signed claim as the issuer reviews, requires and presents it.
+impl From<&RequestedClaim> for sid_core::models::consent::ClaimRequest {
+    fn from(claim: &RequestedClaim) -> Self {
+        use sid_core::models::consent::{ClaimLevel as Level, ClaimSubscription as Sub, ClaimType};
+        Self {
+            claim_name: claim.name.clone(),
+            claim_type: match claim.kind {
+                ClaimKind::Data => ClaimType::Data,
+                ClaimKind::Attestation => ClaimType::Attestation,
+            },
+            level: match claim.level {
+                ClaimLevel::Required => Level::Required,
+                ClaimLevel::Demanded => Level::Demanded,
+                ClaimLevel::Optional => Level::Optional,
+            },
+            subscription: match claim.subscription {
+                ClaimSubscription::None => Sub::None,
+                ClaimSubscription::Preferred => Sub::Preferred,
+                ClaimSubscription::Required => Sub::Required,
+            },
+            justification: claim.justification.clone(),
+            requires_verification: claim.requires_verification,
+        }
     }
 }
 
@@ -274,6 +331,10 @@ impl DisclosureRequest {
         );
         put("client_id", json!(self.client_id));
         put("code_challenge", json!(self.code_challenge));
+        // Written only when offered: one statement has one encoding.
+        if let Some(held) = &self.held_disclosure {
+            put("held_disclosure", json!(URL_SAFE_NO_PAD.encode(held)));
+        }
         put("issuer", json!(self.issuer));
         put("nonce", json!(self.nonce));
         put("not_after", json!(self.not_after));
@@ -295,25 +356,26 @@ impl DisclosureRequest {
         let malformed = DisclosureRequestError::Statement;
         let Strict(document) = serde_json::from_slice(payload)
             .map_err(|_| malformed("not JSON without duplicate names"))?;
-        let statement = exactly(
-            &document,
-            &[
-                "type",
-                "version",
-                "purpose",
-                "organization",
-                "site",
-                "issuer",
-                "client_id",
-                "redirect_uri",
-                "nonce",
-                "state",
-                "code_challenge",
-                "not_after",
-                "claims",
-            ],
-        )
-        .ok_or(malformed("not exactly the version 1 members"))?;
+        let mut members = vec![
+            "type",
+            "version",
+            "purpose",
+            "organization",
+            "site",
+            "issuer",
+            "client_id",
+            "redirect_uri",
+            "nonce",
+            "state",
+            "code_challenge",
+            "not_after",
+            "claims",
+        ];
+        if document.get("held_disclosure").is_some() {
+            members.push("held_disclosure");
+        }
+        let statement =
+            exactly(&document, &members).ok_or(malformed("not exactly the version 1 members"))?;
         if statement["type"].as_str() != Some(STATEMENT_TYPE) {
             return Err(malformed("of another type"));
         }
@@ -354,6 +416,21 @@ impl DisclosureRequest {
         if claims.windows(2).any(|pair| pair[0].name >= pair[1].name) {
             return Err(malformed("not each claim once in name order"));
         }
+        let held_disclosure = match statement.get("held_disclosure") {
+            None => None,
+            Some(held) => Some(
+                held.as_str()
+                    .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or(malformed(
+                        "with a held answer condition that is not 32 bytes",
+                    ))?,
+            ),
+        };
+        // Identity alone names no answer to hold.
+        if held_disclosure.is_some() && claims.is_empty() {
+            return Err(malformed("offering a held answer for identity alone"));
+        }
         let read = Self {
             organization: identifier("organization")?,
             site: identifier("site")?,
@@ -365,6 +442,7 @@ impl DisclosureRequest {
             code_challenge: text("code_challenge")?,
             not_after,
             claims,
+            held_disclosure,
         };
         if read.payload() != payload {
             return Err(malformed("not in its one spelling"));
@@ -417,6 +495,28 @@ impl DisclosureRequest {
             return Err(DisclosureRequestError::Time);
         }
         Ok(())
+    }
+}
+
+impl DisclosureRequest {
+    /// Whether this verified request is the one the pending entry
+    /// `expected` holds: the same nonce and return address as its challenge
+    /// and verifier context, and exactly the same claims with every term
+    /// (type, level, subscription, verification requirement, justification).
+    pub fn answers_entry(&self, expected: &crate::presentation::Expected<'_>) -> bool {
+        self.nonce == expected.challenge
+            && self.redirect_uri == expected.domain
+            && self.claims.len() == expected.claims.len()
+            && self.claims.iter().all(|claim| {
+                expected.claims.iter().any(|pending| {
+                    pending.claim_name == claim.name
+                        && pending.claim_type.as_str() == kind_name(claim.kind)
+                        && pending.level.as_str() == level_name(claim.level)
+                        && pending.subscription.as_str() == subscription_name(claim.subscription)
+                        && pending.requires_verification == claim.requires_verification
+                        && pending.justification == claim.justification
+                })
+            })
     }
 }
 

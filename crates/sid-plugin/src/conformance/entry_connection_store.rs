@@ -7,8 +7,8 @@ use crate::conformance::trunc;
 use jiff::{SignedDuration, Timestamp, Unit};
 use sid_core::Error;
 use sid_core::models::{
-    AuditEntry, ClientCredential, ConnectionOwner, EntryConnection, EntryHandle, IssuerId,
-    MutationContext, OrgId,
+    AuditEntry, ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection,
+    EntryHandle, IssuerId, MutationContext, OrgId,
 };
 use sid_keys::EncryptedField;
 
@@ -44,6 +44,12 @@ fn connection(n: u8, owner: ConnectionOwner) -> EntryConnection {
         use_return: (owner == ConnectionOwner::Provisioning)
             .then(|| format!("https://source{n}.sid.example.com/corporate-use/return")),
         client_id: format!("client-{n}"),
+        // Both purposes are kept as given.
+        client_registration: if n.is_multiple_of(2) {
+            ClientRegistration::FederationSite
+        } else {
+            ClientRegistration::Ordinary
+        },
         credential: sealed(n),
         enabled: true,
         revision: 0,

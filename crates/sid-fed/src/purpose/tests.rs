@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
-use crate::test_certificates::{Stated, authority, key, purposes, read};
+use crate::test_support::fixture;
 
-fn holding(usages: Vec<x509_cert::ext::Extension>) -> Certificate {
-    let mut extensions = vec![authority(None)];
-    extensions.extend(usages);
-    read(&Stated::new("CN=Authority", extensions).self_signed(&key(1)))
+/// The fixed authority certificate named `name`.
+fn named(name: &str) -> Certificate {
+    use der::Decode;
+    Certificate::from_der(&fixture(&format!("purpose/{name}"))).unwrap()
+}
+
+/// The fixed authority certificate whose extended key usage names exactly
+/// `usages`, or that has none for no usage.
+fn holding(usages: &[ObjectIdentifier]) -> Certificate {
+    if usages.is_empty() {
+        return named("no-eku");
+    }
+    let joined = usages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("+");
+    named(&format!("eku-{joined}"))
 }
 
 // The issuance transitions are exactly five: the platform intermediate
@@ -62,22 +76,58 @@ fn a_field_signer_holds_only_its_assigned_purpose() {
         ..DEVELOPMENT_PURPOSES
     };
     assert_eq!(
-        DEVELOPMENT_PURPOSES.is_field_signer(&holding(vec![purposes(&[isolated])])),
+        DEVELOPMENT_PURPOSES.is_field_signer(&holding(&[isolated])),
         Err(PurposeError::NoAllocation)
     );
     assert_eq!(DEVELOPMENT_PURPOSES.field_signer_usage(), None);
+    assert_eq!(profile.is_field_signer(&holding(&[isolated])), Ok(true));
     assert_eq!(
-        profile.is_field_signer(&holding(vec![purposes(&[isolated])])),
-        Ok(true)
-    );
-    assert_eq!(
-        profile.is_field_signer(&holding(vec![purposes(&[
+        profile.is_field_signer(&holding(&[
             isolated,
             DEVELOPMENT_PURPOSES.federation_participant
-        ])])),
+        ])),
         Ok(false)
     );
-    assert_eq!(profile.is_field_signer(&holding(vec![])), Ok(false));
+    assert_eq!(profile.is_field_signer(&holding(&[])), Ok(false));
+}
+
+// The development environment is recognised by its issuing purposes
+// whatever field attestation purpose either side names: a development
+// allocation that assigns one still accepts development issuers and
+// participants and its own field signer, and a production allocation with
+// the same field purpose still refuses development purposes. Bug
+// prevented: assigning a field purpose to the development allocation
+// turning its own issuers and sites into foreign ones.
+#[test]
+fn the_development_environment_does_not_depend_on_its_field_purpose() {
+    let assigned = ObjectIdentifier::new_unwrap("2.25.1771063201");
+    let development = PurposeProfile {
+        field_attestation: Some(assigned),
+        ..DEVELOPMENT_PURPOSES
+    };
+    assert_eq!(
+        development.issuer_roles(&holding(&[DEVELOPMENT_PURPOSES.organization_ca])),
+        Ok(vec![IssuerRole::OrganizationCa])
+    );
+    assert_eq!(
+        development.is_participant(&holding(&[DEVELOPMENT_PURPOSES.federation_participant])),
+        Ok(true)
+    );
+    assert_eq!(development.is_field_signer(&holding(&[assigned])), Ok(true));
+    // A registered allocation of its own, with the same field purpose.
+    let production = PurposeProfile {
+        platform_intermediate: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.1"),
+        organization_ca: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.2"),
+        agent_member_issuer: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.3"),
+        key_association: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.4"),
+        agent_part: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.5"),
+        federation_participant: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.2.6"),
+        field_attestation: Some(assigned),
+    };
+    assert_eq!(
+        production.is_participant(&holding(&[DEVELOPMENT_PURPOSES.federation_participant])),
+        Err(PurposeError::DevelopmentPurpose)
+    );
 }
 
 // A certificate's roles are the SID purposes its extended key usage names:
@@ -88,16 +138,10 @@ fn a_field_signer_holds_only_its_assigned_purpose() {
 fn roles_are_the_purposes_the_certificate_names() {
     let profile = DEVELOPMENT_PURPOSES;
     let server_auth = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
-    assert_eq!(profile.issuer_roles(&holding(vec![])), Ok(vec![]));
+    assert_eq!(profile.issuer_roles(&holding(&[])), Ok(vec![]));
+    assert_eq!(profile.issuer_roles(&holding(&[server_auth])), Ok(vec![]));
     assert_eq!(
-        profile.issuer_roles(&holding(vec![purposes(&[server_auth])])),
-        Ok(vec![])
-    );
-    assert_eq!(
-        profile.issuer_roles(&holding(vec![purposes(&[
-            profile.key_association,
-            profile.agent_part
-        ])])),
+        profile.issuer_roles(&holding(&[profile.key_association, profile.agent_part])),
         Ok(vec![])
     );
     for (oid, role) in [
@@ -108,15 +152,12 @@ fn roles_are_the_purposes_the_certificate_names() {
         (profile.organization_ca, IssuerRole::OrganizationCa),
         (profile.agent_member_issuer, IssuerRole::AgentMemberIssuer),
     ] {
-        let certificate = holding(vec![purposes(&[server_auth, oid])]);
+        let certificate = holding(&[server_auth, oid]);
         assert_eq!(profile.issuer_roles(&certificate), Ok(vec![role]));
         // The usage written for a role is the one read back as it.
         assert_eq!(profile.issuer_usage(role).0, vec![oid]);
     }
-    let both = holding(vec![purposes(&[
-        profile.platform_intermediate,
-        profile.organization_ca,
-    ])]);
+    let both = holding(&[profile.platform_intermediate, profile.organization_ca]);
     assert_eq!(
         profile.issuer_roles(&both),
         Ok(vec![
@@ -142,25 +183,23 @@ fn a_participant_names_that_purpose_alone() {
     let profile = DEVELOPMENT_PURPOSES;
     let server_auth = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
     let client_auth = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2");
-    let enrolled = holding(vec![purposes(&[profile.federation_participant])]);
+    let enrolled = holding(&[profile.federation_participant]);
     assert_eq!(profile.is_participant(&enrolled), Ok(true));
     assert_eq!(profile.issuer_roles(&enrolled), Ok(vec![]));
     assert_eq!(
         profile.participant_usage().0,
         vec![profile.federation_participant]
     );
-    for other in [
-        vec![],
-        vec![purposes(&[server_auth])],
-        vec![purposes(&[client_auth])],
-        vec![purposes(&[profile.organization_ca])],
-        vec![purposes(&[profile.key_association])],
-        vec![purposes(&[profile.federation_participant, server_auth])],
-        vec![purposes(&[
-            profile.federation_participant,
-            profile.organization_ca,
-        ])],
-    ] {
+    let others: [&[ObjectIdentifier]; 7] = [
+        &[],
+        &[server_auth],
+        &[client_auth],
+        &[profile.organization_ca],
+        &[profile.key_association],
+        &[profile.federation_participant, server_auth],
+        &[profile.federation_participant, profile.organization_ca],
+    ];
+    for other in others {
         assert_eq!(profile.is_participant(&holding(other)), Ok(false));
     }
 }
@@ -171,17 +210,14 @@ fn a_participant_names_that_purpose_alone() {
 #[test]
 fn a_repeated_or_undecodable_usage_is_malformed() {
     let profile = DEVELOPMENT_PURPOSES;
-    let twice = holding(vec![
-        purposes(&[profile.organization_ca]),
-        purposes(&[profile.platform_intermediate]),
-    ]);
-    assert_eq!(profile.issuer_roles(&twice), Err(PurposeError::Malformed));
-    let garbage = holding(vec![crate::test_certificates::extension(
-        ExtendedKeyUsage::OID,
-        false,
-        &der::asn1::OctetString::new(vec![1, 2, 3]).unwrap(),
-    )]);
-    assert_eq!(profile.issuer_roles(&garbage), Err(PurposeError::Malformed));
+    assert_eq!(
+        profile.issuer_roles(&named("eku-twice")),
+        Err(PurposeError::Malformed)
+    );
+    assert_eq!(
+        profile.issuer_roles(&named("eku-garbage")),
+        Err(PurposeError::Malformed)
+    );
 }
 
 // Production has no allocation, so it yields no profile; and a profile other
@@ -209,20 +245,18 @@ fn development_purposes_stay_in_development() {
         field_attestation: Some(ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1.7")),
     };
     // The participant purpose stays in its allocation like every other.
-    let enrolled = holding(vec![purposes(&[
-        DEVELOPMENT_PURPOSES.federation_participant
-    ])]);
+    let enrolled = holding(&[DEVELOPMENT_PURPOSES.federation_participant]);
     assert_eq!(
         registered.is_participant(&enrolled),
         Err(PurposeError::DevelopmentPurpose)
     );
     assert_eq!(DEVELOPMENT_PURPOSES.is_participant(&enrolled), Ok(true));
-    let development = holding(vec![purposes(&[DEVELOPMENT_PURPOSES.organization_ca])]);
+    let development = holding(&[DEVELOPMENT_PURPOSES.organization_ca]);
     assert_eq!(
         registered.issuer_roles(&development),
         Err(PurposeError::DevelopmentPurpose)
     );
-    let own = holding(vec![purposes(&[registered.organization_ca])]);
+    let own = holding(&[registered.organization_ca]);
     assert_eq!(
         registered.issuer_roles(&own),
         Ok(vec![IssuerRole::OrganizationCa])

@@ -86,9 +86,9 @@ pub struct TrustedIssuer {
 /// §5.5.1 permits members beyond `essential`).
 pub const DISCLOSURE_REQUEST_MEMBER: &str = "sid_disclosure";
 
-/// One entry as its requesting site signs its disclosure request for it.
-#[derive(Debug, Clone, Copy)]
-pub struct SignedEntry<'a> {
+/// One entry as its requesting site signs its disclosure request for it,
+/// `H` being the signer's form of the answer the site holds.
+pub struct SignedEntry<'a, H: ?Sized = ()> {
     pub issuer: &'a str,
     pub client_id: &'a str,
     pub redirect_uri: &'a str,
@@ -100,13 +100,58 @@ pub struct SignedEntry<'a> {
     pub not_after: Timestamp,
     /// The claims the entry asks for, exactly as retained with it.
     pub claims: &'a [sid_core::models::consent::ClaimRequest],
+    /// The answer the requesting site already holds for the known Binding
+    /// this entry is for, in its signer's form; none for an unknown Binding.
+    pub held_answer: Option<&'a H>,
 }
 
-/// The requesting site's key signing an entry's disclosure request: the
-/// signed statement (a General JWS JSON object) for exactly `entry`.
+// A borrowed view: copied whatever the answer's form.
+impl<H: ?Sized> Clone for SignedEntry<'_, H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<H: ?Sized> Copy for SignedEntry<'_, H> {}
+
+// The held answer carries the holder's values: only whether one is offered
+// is printed.
+impl<H: ?Sized> std::fmt::Debug for SignedEntry<'_, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedEntry")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("claims", &self.claims)
+            .field("offers_held_answer", &self.held_answer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An entry's signed disclosure request and, when it offers a held answer,
+/// the condition to keep with the entry until its return is verified, as
+/// the signer encodes it: the offered request, never the held evidence,
+/// which the return reads again from where it is kept. Neither is read
+/// here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRequest {
+    /// The signed statement: a General JWS JSON object.
+    pub statement: Vec<u8>,
+    pub condition: Option<Vec<u8>>,
+}
+
+/// The requesting site's key signing an entry's disclosure request for
+/// exactly `entry`.
 #[async_trait::async_trait]
 pub trait EntrySigner: Send + Sync {
-    async fn disclosure_request(&self, entry: &SignedEntry<'_>) -> Result<Vec<u8>, String>;
+    /// The answer the site holds for an entry's known Binding, in the form
+    /// the signer derives its condition from; this crate only hands it on.
+    type Held: ?Sized + Sync;
+
+    async fn disclosure_request(
+        &self,
+        entry: &SignedEntry<'_, Self::Held>,
+    ) -> Result<SignedRequest, String>;
 }
 
 /// What the request asks the issuer for, beyond the subject.
@@ -122,6 +167,10 @@ pub struct EntryRequest {
     /// exactly as asked: the entry admits nobody whose presentation does not
     /// prove the required ones.
     pub claims: Vec<sid_core::models::consent::ClaimRequest>,
+    /// The use of this installation the entry continues (its local client
+    /// and resource, as a digest kept here only); none for a page of the
+    /// host. Never sent to the issuer.
+    pub use_scope: Option<[u8; 32]>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry
@@ -142,6 +191,8 @@ struct Pending {
     request: EntryRequest,
     /// The entry's end, fixed when it started; no later step extends it.
     deadline: Timestamp,
+    /// The condition the signed request offered, kept for the return.
+    condition: Option<Vec<u8>>,
 }
 
 /// How far a returned entry has come, kept under the browser's binding so a
@@ -221,6 +272,9 @@ pub struct Returned {
     /// The verifier context a presentation of this entry must name: the
     /// redirect URI the entry was started for, exactly as it was sent.
     pub verifier_context: String,
+    /// The condition the entry's signed request offered, as its signer
+    /// encoded it; none when it offered no held answer.
+    pub condition: Option<Vec<u8>>,
 }
 
 /// Why an entry did not complete. Every case completes nothing.
@@ -351,13 +405,16 @@ impl FederatedEntry {
     /// With `signer`, the requesting site signs the entry's exact claim
     /// requests for this one entry, the empty set included, and the request
     /// carries that statement in the presentation claim's request (OpenID
-    /// Connect Core 1.0 §5.5).
-    pub async fn start(
+    /// Connect Core 1.0 §5.5). `held_answer` is the answer the site holds
+    /// now for the known Binding this entry is for, read by the caller for
+    /// this very entry; it is handed to the signer only, never retained.
+    pub async fn start<H: ?Sized + Sync>(
         &self,
         redirect_uri: &str,
         continuation: &str,
         request: &EntryRequest,
-        signer: Option<&dyn EntrySigner>,
+        signer: Option<&dyn EntrySigner<Held = H>>,
+        held_answer: Option<&H>,
     ) -> Result<Started, EntryError> {
         let discovery = discover(&self.http, &self.trusted.issuer)
             .await
@@ -371,9 +428,10 @@ impl FederatedEntry {
         let challenge = pkce_challenge(&code_verifier);
         let deadline = Timestamp::now()
             + SignedDuration::try_from(PENDING_TTL).expect("the pending lifetime fits");
+        let mut condition = None;
         let claims = match signer {
             Some(signer) => {
-                let statement = signer
+                let signed = signer
                     .disclosure_request(&SignedEntry {
                         issuer: &self.trusted.issuer,
                         client_id: &self.trusted.client_id,
@@ -383,10 +441,12 @@ impl FederatedEntry {
                         code_challenge: &challenge,
                         not_after: deadline,
                         claims: &request.claims,
+                        held_answer,
                     })
                     .await
                     .map_err(EntryError::Signer)?;
-                let statement: serde_json::Value = serde_json::from_slice(&statement)
+                condition = signed.condition;
+                let statement: serde_json::Value = serde_json::from_slice(&signed.statement)
                     .map_err(|e| EntryError::Signer(format!("the signed request: {e}")))?;
                 Some(
                     serde_json::json!({
@@ -436,6 +496,7 @@ impl FederatedEntry {
                     continuation: continuation.to_owned(),
                     request: request.clone(),
                     deadline,
+                    condition,
                 }),
                 deadline,
             )
@@ -667,6 +728,7 @@ impl FederatedEntry {
                         presentation: presentation.clone(),
                         challenge: pending.nonce.clone(),
                         verifier_context: pending.redirect_uri.clone(),
+                        condition: pending.condition.clone(),
                     });
                 }
             }

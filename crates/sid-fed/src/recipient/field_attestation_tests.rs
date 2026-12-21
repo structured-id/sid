@@ -30,7 +30,7 @@ const RELAXED: StatusPolicy = StatusPolicy {
 };
 
 fn source() -> Uuid {
-    Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0a0a)
+    crate::test_support::ORGANIZATIONS[0]
 }
 
 fn recipient_org() -> Uuid {
@@ -130,9 +130,11 @@ async fn accept(
             jws,
             &Expected {
                 recipient: recipient_org(),
+                binding: None,
                 challenge: CHALLENGE,
                 domain: DOMAIN,
                 claims,
+                condition: None,
             },
             &RELAXED,
             SystemTime::now(),
@@ -286,7 +288,7 @@ async fn evidence_is_accepted_only_from_the_source_for_the_certified_field() {
     .await
     .unwrap();
 
-    let other_org = Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0c0c);
+    let other_org = crate::test_support::ORGANIZATIONS[2];
     let mut future = own.clone();
     future.verified_at = now_seconds() + 3600;
     let mut expired = own.clone();
@@ -468,9 +470,11 @@ async fn the_sources_signature_is_checked_by_the_compositions_verdict() {
             &jws,
             &Expected {
                 recipient: recipient_org(),
+                binding: None,
                 challenge: CHALLENGE,
                 domain: DOMAIN,
                 claims: &asking(ClaimRequest::optional("email", ClaimType::Attestation)),
+                condition: None,
             },
             &RELAXED,
             SystemTime::now(),

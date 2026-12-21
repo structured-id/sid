@@ -233,6 +233,8 @@ async fn the_consoles_direct_sign_in_offers_its_federated_entry() {
                 issuer: "https://central.sid.example.com".to_owned(),
                 source: None,
                 client_id: "site-entry".to_owned(),
+                // No federation site runs here: the client is an ordinary one.
+                client_registration: sid_core::models::ClientRegistration::Ordinary,
                 client_secret: secrecy::SecretString::from(
                     "the-entry-secret-0123456789abcdef0123".to_owned(),
                 ),

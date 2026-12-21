@@ -39,6 +39,7 @@ fn choices_follow_the_registered_requests() {
     let (choices, absent) = reviewed_choices(
         &requests(),
         &shown(),
+        &[],
         vec![
             ("phone".into(), ClaimSharing::None),
             ("email".into(), ClaimSharing::Subscribed),
@@ -67,6 +68,7 @@ fn a_claim_without_a_value_cannot_be_shared() {
     let refused = reviewed_choices(
         &requests(),
         &shown,
+        &[],
         vec![
             ("email".into(), ClaimSharing::Subscribed),
             ("phone".into(), ClaimSharing::Static),
@@ -75,6 +77,43 @@ fn a_claim_without_a_value_cannot_be_shared() {
     .err()
     .map(|e| e.to_string());
     assert!(refused.unwrap().contains("phone"));
+}
+
+/// A claim asked with a verification its evidence owner cannot prove is
+/// treated as one without a value, though the Profile holds it: it can only
+/// be left unshared, and leaving it so is its absence, never a refusal,
+/// while the other claims are decided as usual. Bug prevented: an
+/// unavailable confirmation recorded as refused, which a later entry would
+/// read as the holder's decision.
+#[test]
+fn an_unprovable_verification_is_absent_not_refused() {
+    let unavailable = ["phone".to_owned()];
+    let (choices, absent) = reviewed_choices(
+        &requests(),
+        &shown(),
+        &unavailable,
+        vec![
+            ("email".into(), ClaimSharing::Subscribed),
+            ("phone".into(), ClaimSharing::None),
+        ],
+    )
+    .unwrap();
+    assert_eq!(absent, ["phone"]);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].name, "email");
+    assert!(
+        reviewed_choices(
+            &requests(),
+            &shown(),
+            &unavailable,
+            vec![
+                ("email".into(), ClaimSharing::Subscribed),
+                ("phone".into(), ClaimSharing::Static),
+            ],
+        )
+        .is_err(),
+        "an unprovable verification cannot be shared"
+    );
 }
 
 /// A retry matches the recorded decision only as a first submission of it
@@ -108,10 +147,12 @@ fn a_retry_matches_only_the_recorded_decision() {
         claim_type: sid_core::models::consent::ClaimType::Data,
         sharing: ClaimSharing::Static,
         disclosed: None,
+        requires_verification: false,
     };
     let (choices, mut absent) = reviewed_choices(
         &requests(),
         &shown,
+        &[],
         first.iter().map(|(n, s)| ((*n).to_string(), *s)).collect(),
     )
     .unwrap();
@@ -250,6 +291,7 @@ fn choices_outside_the_review_are_refused() {
         reviewed_choices(
             &requests(),
             &shown(),
+            &[],
             submitted
                 .into_iter()
                 .map(|(n, s)| (n.to_owned(), s))

@@ -99,6 +99,19 @@ pub enum PresentationError {
     /// attest it, for another field or source, or not within its time.
     #[error("the evidence for {0} is not accepted: {1}")]
     Attestation(String, String),
+    /// A reference to held evidence does not name the answer the recipient
+    /// holds under the condition of this request.
+    #[error("the reference to held evidence is refused: {0}")]
+    Reference(&'static str),
+    /// The entry offered a held answer this recipient no longer holds as
+    /// offered (lost or replaced since): nothing is decided against the
+    /// holder, and a fresh entry receives the ordinary delivery.
+    #[error("the held answer the entry offered is no longer held")]
+    HeldAnswerChanged,
+    /// The statement is another Binding's than the one the issuer's
+    /// verified token names for this return.
+    #[error("the presentation is another identity's than the token's")]
+    AnotherIdentity,
 }
 
 /// One field's source evidence as presented: the source's signed statement,
@@ -225,6 +238,72 @@ pub fn verify_attestations(
         .collect()
 }
 
+/// The entries of `credential.attestations` beside the `disclosed` fields
+/// and the `declined` claims: evidence for a field disclosed here is the
+/// value's verification, proven on that field's one path; any other is a
+/// confirmation alone, with its own path and no value. No claim is both
+/// declined and attested. Nothing is verified.
+pub(crate) fn read_attestations(
+    entries: &Map<String, Value>,
+    disclosed: &Map<String, Value>,
+    declined: &[String],
+) -> Result<Vec<PresentedAttestation>, PresentationError> {
+    entries
+        .iter()
+        .map(|(name, entry)| {
+            if declined.contains(name) {
+                return Err(PresentationError::Statement("declining a claim it attests"));
+            }
+            read_attestation(name, entry, !disclosed.contains_key(name))
+        })
+        .collect()
+}
+
+impl PresentedAttestation {
+    /// The source evidence of field `name` as its owner keeps it: the
+    /// signed statement (General JWS JSON), the signer chain (DER, signer
+    /// first) and, for a confirmation alone, its place at the root. Read
+    /// exactly as a presentation's entry is read; nothing is verified.
+    pub fn stored(
+        name: &str,
+        statement: &Value,
+        x5c: &[Vec<u8>],
+        inclusion: Option<(u64, Vec<[u8; 32]>)>,
+    ) -> Result<Self, PresentationError> {
+        let (envelope, attestation) = signed_statement(name, statement)?;
+        let (signer, chain) = x5c.split_first().ok_or_else(|| {
+            PresentationError::Attestation(name.to_owned(), "without a signer".to_owned())
+        })?;
+        Ok(Self {
+            name: name.to_owned(),
+            envelope,
+            attestation,
+            signer: signer.clone(),
+            chain: chain.to_vec(),
+            inclusion,
+        })
+    }
+}
+
+/// The source's signed statement of field `name` (General JWS JSON): its
+/// envelope and the attestation it signs, which must name that field.
+/// Nothing is verified.
+fn signed_statement(
+    name: &str,
+    statement: &Value,
+) -> Result<(Envelope, crate::field_attestation::FieldAttestation), PresentationError> {
+    let refused = |why: &str| PresentationError::Attestation(name.to_owned(), why.to_owned());
+    let jws = serde_json::to_vec(statement).map_err(|_| refused("not JSON"))?;
+    let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
+        .map_err(|e| refused(&e.to_string()))?;
+    let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
+        .map_err(|e| refused(&e.to_string()))?;
+    if attestation.name != name {
+        return Err(refused("signed for another field"));
+    }
+    Ok((envelope, attestation))
+}
+
 /// The entry `name` of `credential.attestations`: exactly a statement and
 /// its signer chain, with the commitment's path for a confirmation alone
 /// (`alone`) and without it beside a disclosed value. Nothing is verified.
@@ -240,14 +319,7 @@ fn read_attestation(
         &["statement", "x5c"]
     };
     let entry = exactly(entry, members).ok_or_else(|| refused("not exactly its members"))?;
-    let jws = serde_json::to_vec(&entry["statement"]).map_err(|_| refused("not JSON"))?;
-    let envelope = Envelope::parse_typed(&jws, crate::field_attestation::ATTESTATION_TYP)
-        .map_err(|e| refused(&e.to_string()))?;
-    let attestation = crate::field_attestation::FieldAttestation::read(&envelope.payload)
-        .map_err(|e| refused(&e.to_string()))?;
-    if attestation.name != name {
-        return Err(refused("signed for another field"));
-    }
+    let (envelope, attestation) = signed_statement(name, &entry["statement"])?;
     // Certificates in `x5c` are base64, not base64url (RFC 7515 §4.1.6).
     let mut certificates = entry["x5c"]
         .as_array()
@@ -530,6 +602,9 @@ pub struct Statement {
     /// is checked with its signer and against the certified root when the
     /// statement is admitted.
     pub attestations: Vec<PresentedAttestation>,
+    /// `credential.attestations` as received, kept with the evidence a
+    /// recipient retains for a later reference to it.
+    pub attestation_entries: Map<String, Value>,
 }
 
 /// The holder's disclosure decision a presentation's fields come from, as
@@ -543,6 +618,12 @@ pub struct DisclosureDecision {
     /// one included), not only a subset of it: what the recipient holds of
     /// an earlier revision is replaced, and a field absent here is gone.
     pub complete: bool,
+    /// The condition of the recipient's request this decision answers by
+    /// reference: the source's approved answer is exactly the one the
+    /// recipient holds, so no value or proof travels again. Present only on
+    /// a matching conditional response (pairwise-binding, conditional
+    /// delivery).
+    pub reuse: Option<[u8; 32]>,
 }
 
 // The disclosed fields hold their values and the salts that open their
@@ -639,8 +720,20 @@ impl Statement {
             Value::Null => None,
             decision => {
                 let decision = exactly(decision, &["revision", "complete"])
+                    .or_else(|| exactly(decision, &["revision", "complete", "reuse"]))
                     .ok_or(malformed("with a disclosure decision of other members"))?;
+                let reuse = match decision.get("reuse") {
+                    None => None,
+                    Some(reference) => Some(
+                        reference
+                            .as_str()
+                            .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+                            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                            .ok_or(malformed("with a reference that is not 32 bytes"))?,
+                    ),
+                };
                 Some(DisclosureDecision {
+                    reuse,
                     revision: decision["revision"]
                         .as_u64()
                         .filter(|revision| {
@@ -688,22 +781,21 @@ impl Statement {
                 return Err(malformed("declining a claim it discloses"));
             }
         }
-        // Evidence for a field disclosed here is the value's verification,
-        // proven on that field's one path; any other is a confirmation
-        // alone, with its own path and no value.
-        let attestations = credential["attestations"]
+        let attestation_entries = credential["attestations"]
             .as_object()
             .ok_or(malformed("without its disclosure maps"))?
-            .iter()
-            .map(|(name, entry)| {
-                if declined.contains(name) {
-                    return Err(malformed("declining a claim it attests"));
-                }
-                read_attestation(name, entry, !disclosed_fields.contains_key(name))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .clone();
+        let attestations = read_attestations(&attestation_entries, &disclosed_fields, &declined)?;
         if disclosure.is_none() && !attestations.is_empty() {
             return Err(malformed("attesting fields without a disclosure decision"));
+        }
+        // A reference answers in place of the evidence: never beside it.
+        if disclosure.is_some_and(|d| d.reuse.is_some())
+            && (!disclosed_fields.is_empty() || !attestations.is_empty())
+        {
+            return Err(malformed(
+                "with evidence beside a reference to held evidence",
+            ));
         }
         let merkle_root = text(credential, "merkle_root")?
             .strip_prefix("0x")
@@ -744,7 +836,89 @@ impl Statement {
             disclosure,
             declined,
             attestations,
+            attestation_entries,
         })
+    }
+
+    /// The statement whose evidence the recipient checks for `expected`,
+    /// for a passport issued by `source` (none for a Personal one): itself,
+    /// or, for a decision that answers by reference, the same statement
+    /// carrying the evidence the recipient holds under the condition it
+    /// sent. The reference is accepted only as the condition derived anew
+    /// from that exact held evidence, this entry's verified request, this
+    /// recipient and the passport's actual source; the held answer must be
+    /// of the same Binding, revision, completeness, refusals and root. Only
+    /// the requested fields of a wider held answer are carried. A reference
+    /// the recipient did not ask for, or on an entry by identity alone, is
+    /// refused. The held evidence is then checked exactly as inline evidence
+    /// is, and the holder's signature stays the one over this statement.
+    pub fn effective<'s>(
+        &'s self,
+        expected: &Expected<'_>,
+        source: Option<Uuid>,
+    ) -> Result<std::borrow::Cow<'s, Self>, PresentationError> {
+        let Some(decision) = self.disclosure else {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        };
+        let Some(reference) = decision.reuse else {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        };
+        let refused = PresentationError::Reference;
+        if expected.claims.is_empty() {
+            return Err(refused("on an entry by identity alone"));
+        }
+        let condition = expected
+            .condition
+            .ok_or(refused("that was not asked for"))?;
+        let request = &condition.request;
+        // The condition this entry actually offered, in the very request
+        // whose claims the presentation must answer.
+        let offered = request
+            .held_disclosure
+            .ok_or(refused("that was not asked for"))?;
+        if !request.answers_entry(expected) {
+            return Err(refused("for another request than the pending one"));
+        }
+        // The reference names exactly what this entry offered; anything
+        // else is a wrong answer whatever is held now.
+        if !bool::from(reference.ct_eq(&offered)) {
+            return Err(refused("to another answer than the one offered"));
+        }
+        // The answer held now is still the one offered; otherwise it was
+        // lost or replaced here since, which refuses nothing to the holder.
+        let Some(held) = condition.held.as_ref() else {
+            return Err(PresentationError::HeldAnswerChanged);
+        };
+        // One projection of the held answer on this request, its evidence
+        // read once, decides the match, the decision and the evidence
+        // carried. An answer that cannot be read is no longer the one held.
+        let Some(prepared) = held.prepare(request) else {
+            return Err(PresentationError::HeldAnswerChanged);
+        };
+        let derived = prepared.condition(&crate::held_disclosure::ConditionContext {
+            request,
+            recipient: expected.recipient,
+        });
+        if !derived.is_some_and(|d| bool::from(offered.ct_eq(&d))) {
+            return Err(PresentationError::HeldAnswerChanged);
+        }
+        let (held, attestations) = prepared.into_parts();
+        if held.source != source
+            || held.binding != self.binding
+            || held.root != self.merkle_root
+            || held.revision != decision.revision
+            || held.complete != decision.complete
+            || held.declined_names() != self.declined
+        {
+            return Err(refused("under another decision than the held answer's"));
+        }
+        let attestation_entries = held.attestation_entries();
+        Ok(std::borrow::Cow::Owned(Self {
+            disclosed_fields: held.disclosed_fields,
+            attestations,
+            attestation_entries,
+            ..self.clone()
+        }))
     }
 
     /// The statement is the accepted `passport`'s own, for the request the
@@ -760,10 +934,29 @@ impl Statement {
         &self,
         passport: &Passport,
         expected: &Expected<'_>,
-        (proof, at): (ProofCheck<'_>, SystemTime),
+        check: (ProofCheck<'_>, SystemTime),
     ) -> Result<Admitted, PresentationError> {
+        self.for_request(passport, expected)?;
+        let effective = self.effective(expected, passport.source_org)?;
+        self.admit_with(&effective, passport, expected, check)
+    }
+
+    /// The statement is the `passport`'s own for exactly the pending request
+    /// `expected`: the same Binding, recipient and root as the certificate,
+    /// the pending challenge (compared in constant time) and the verifier
+    /// context. Decided before any held evidence it refers to is read.
+    pub(crate) fn for_request(
+        &self,
+        passport: &Passport,
+        expected: &Expected<'_>,
+    ) -> Result<(), PresentationError> {
         if self.binding != passport.binding_id {
             return Err(PresentationError::Context("connection"));
+        }
+        // The identity the issuer's token already named: another holder's
+        // answer is refused here, before any held copy is looked at.
+        if expected.binding.is_some_and(|named| named != self.binding) {
+            return Err(PresentationError::AnotherIdentity);
         }
         if self.recipient_org != passport.recipient_org || self.recipient_org != expected.recipient
         {
@@ -783,8 +976,24 @@ impl Statement {
         if self.domain != expected.domain {
             return Err(PresentationError::Context("verifier"));
         }
-        let disclosed = verify_disclosed(&self.disclosed_fields, &passport.merkle_root)?;
-        let attested = verify_attestations(self, passport, proof, at)?;
+        Ok(())
+    }
+
+    /// [`Self::admit`] with the evidence of `effective`, this statement as
+    /// [`Self::effective`] resolved it once for the same request, after
+    /// [`Self::for_request`] accepted it for that request.
+    pub(crate) fn admit_with(
+        &self,
+        effective: &Self,
+        passport: &Passport,
+        expected: &Expected<'_>,
+        (proof, at): (ProofCheck<'_>, SystemTime),
+    ) -> Result<Admitted, PresentationError> {
+        // A reference was resolved against the evidence held under this
+        // request's condition; that evidence is checked as inline evidence
+        // is.
+        let disclosed = verify_disclosed(&effective.disclosed_fields, &passport.merkle_root)?;
+        let attested = verify_attestations(effective, passport, proof, at)?;
         answers_request(
             expected.claims,
             (&disclosed, &attested),
@@ -813,6 +1022,9 @@ pub struct Admitted {
 pub struct Expected<'a> {
     /// This recipient's registered organization.
     pub recipient: Uuid,
+    /// The Binding an already verified issuer token names for this return,
+    /// which the statement's must be; none for a direct check without one.
+    pub binding: Option<Uuid>,
     /// The one-time challenge of the pending entry.
     pub challenge: &'a str,
     /// The verifier context recorded with that entry.
@@ -820,6 +1032,9 @@ pub struct Expected<'a> {
     /// The claims the pending entry asked for, in whatever order it kept
     /// them; none for an entry by identity alone.
     pub claims: &'a [sid_core::models::consent::ClaimRequest],
+    /// The condition the entry's signed request carried, with the answer it
+    /// names; none when the entry offered no held answer.
+    pub condition: Option<&'a crate::held_disclosure::Condition>,
 }
 
 /// Whether what a presentation `disclosed` (proven), decided and
@@ -994,8 +1209,39 @@ impl Presented {
         expected: &Expected<'_>,
         at: SystemTime,
     ) -> Result<Admitted, PresentationError> {
+        self.holder_answers(verdict, passport, expected)?;
+        let effective = self.statement.effective(expected, passport.source_org)?;
+        self.complete_with(&effective, verdict, passport, expected, at)
+    }
+
+    /// The holder's proof the `verdict` requires, over the statement as
+    /// received, with the `passport`'s key, and the statement is that
+    /// passport's own for exactly the pending request `expected`. Decided
+    /// before any held evidence a reference names is read, so an answer
+    /// that is not the holder's for this entry is refused, not restarted.
+    pub(crate) fn holder_answers(
+        &self,
+        verdict: &impl Verdict,
+        passport: &Passport,
+        expected: &Expected<'_>,
+    ) -> Result<(), PresentationError> {
         verdict.proof(&self.envelope, &self.statement.certificate)?;
-        self.statement.admit(
+        self.statement.for_request(passport, expected)
+    }
+
+    /// [`Self::complete`] with the evidence of `effective`, the statement
+    /// as [`Statement::effective`] resolved it once for the same request
+    /// and passport, after [`Self::holder_answers`] accepted it.
+    pub(crate) fn complete_with(
+        &self,
+        effective: &Statement,
+        verdict: &impl Verdict,
+        passport: &Passport,
+        expected: &Expected<'_>,
+        at: SystemTime,
+    ) -> Result<Admitted, PresentationError> {
+        self.statement.admit_with(
+            effective,
             passport,
             expected,
             (&|envelope, signer| verdict.proof(envelope, signer), at),
@@ -1032,8 +1278,12 @@ pub fn verify_presentation(
     )?;
     // Each attestation's signer on its own path, apart from the passport's,
     // for the source the statement names (checked against the passport's
-    // when the statement is admitted).
-    for attestation in &presented.statement.attestations {
+    // when the statement is admitted): inline or held under a reference.
+    presented.holder_answers(verdict, &accepted.passport, expected)?;
+    let effective = presented
+        .statement
+        .effective(expected, accepted.passport.source_org)?;
+    for attestation in &effective.attestations {
         crate::passport_path::accept_field_signer(
             &verdict.path(),
             purposes,
@@ -1044,7 +1294,8 @@ pub fn verify_presentation(
         )
         .map_err(|e| PresentationError::Attestation(attestation.name.clone(), e.to_string()))?;
     }
-    let admitted = presented.complete(verdict, &accepted.passport, expected, at)?;
+    let admitted =
+        presented.complete_with(&effective, verdict, &accepted.passport, expected, at)?;
     Ok(VerifiedPresentation {
         accepted,
         created: presented.statement.created,

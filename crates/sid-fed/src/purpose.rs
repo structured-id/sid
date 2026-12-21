@@ -191,12 +191,16 @@ impl PurposeProfile {
     }
 
     fn refuse_development(&self, usages: &[ObjectIdentifier]) -> Result<(), PurposeError> {
-        // The development allocation, with or without a field attestation
-        // purpose a test assigns it.
+        // The development allocation, whatever field attestation purpose
+        // either side names: the selected environment is decided by the
+        // allocation's issuing purposes, not by that field's presence.
         let development = Self {
             field_attestation: None,
             ..*self
-        } == DEVELOPMENT_PURPOSES;
+        } == Self {
+            field_attestation: None,
+            ..DEVELOPMENT_PURPOSES
+        };
         if !development
             && usages
                 .iter()

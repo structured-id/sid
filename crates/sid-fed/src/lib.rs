@@ -35,6 +35,7 @@ pub mod cross_instance_linking;
 pub mod disclosure;
 pub mod disclosure_request;
 pub mod field_attestation;
+pub mod held_disclosure;
 pub mod organization_scope;
 pub mod participant;
 pub mod passport_path;
@@ -45,10 +46,6 @@ pub mod registration_invitation;
 pub mod site_key;
 pub mod status;
 
-// The fixture uses part of these builders; the crate's own tests use all.
-#[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(not(test), allow(dead_code))]
-mod test_certificates;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 

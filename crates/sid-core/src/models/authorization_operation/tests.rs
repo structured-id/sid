@@ -61,6 +61,7 @@ fn operation(now: Timestamp) -> AuthorizationOperation {
         acr_values: None,
         claim_requests: vec![],
         site_request: None,
+        held_disclosure: None,
         session_id: SessionId::generate(),
         profile_id: ProfileId::generate(),
         status: AuthorizationStatus::AwaitingConsent,
@@ -81,6 +82,7 @@ fn choice(name: &str, sharing: ClaimSharing) -> ClaimChoice {
             value: format!("{name}-value"),
             verified: None,
         }),
+        requires_verification: false,
     }
 }
 
@@ -280,6 +282,7 @@ fn an_approval_creates_the_consent_it_grants() {
             choice("email", ClaimSharing::Subscribed),
             choice("phone", ClaimSharing::None),
         ],
+        &[],
     );
     assert_eq!(consent.profile_id, op.profile_id);
     assert_eq!(consent.client_id, op.client_id);
@@ -314,6 +317,7 @@ fn an_approval_replaces_the_disclosure() {
             choice("email", ClaimSharing::Static),
             choice("name", ClaimSharing::None),
         ],
+        &[],
     );
     assert_eq!(consent.id, id);
     let email = ClaimRequest::required("email", ClaimType::Data);
@@ -353,14 +357,14 @@ fn an_approval_of_no_claim_keeps_the_grants_a_review_replaces_them() {
         held
     };
     op.claim_requests = Vec::new();
-    let kept = op.approved_consent(Some(held()), &[]);
+    let kept = op.approved_consent(Some(held()), &[], &[]);
     assert!(
         kept.grants
             .iter()
             .any(|g| g.claim_name == "email" && g.is_active())
     );
     op.claim_requests = vec![ClaimRequest::optional("email", ClaimType::Data)];
-    let replaced = op.approved_consent(Some(held()), &[]);
+    let replaced = op.approved_consent(Some(held()), &[], &["email".to_owned()]);
     assert!(
         !replaced
             .grants
@@ -381,7 +385,11 @@ fn an_approval_keeps_refusals_outside_its_review() {
     held.as_requested().unwrap().grant();
     held.as_active().unwrap().revoke_claim("phone");
 
-    let consent = op.approved_consent(Some(held), &[choice("email", ClaimSharing::Static)]);
+    let consent = op.approved_consent(
+        Some(held.clone()),
+        &[choice("email", ClaimSharing::Static)],
+        &[],
+    );
     let phone = consent
         .grants
         .iter()
@@ -394,6 +402,43 @@ fn an_approval_keeps_refusals_outside_its_review() {
             .iter()
             .any(|g| g.claim_name == "email" && g.is_active())
     );
+
+    // The phone reviewed again but shown absent (no value now, or a
+    // verification its source cannot prove): the earlier refusal does not
+    // outlive the review, so the next entry does not read it as declined.
+    // Bug prevented: a refusal recorded once kept forever by an approval
+    // that reviewed the same claim absent.
+    let reviewed_absent = op.approved_consent(
+        Some(held),
+        &[choice("email", ClaimSharing::Static)],
+        &["phone".to_owned()],
+    );
+    assert!(
+        !reviewed_absent
+            .grants
+            .iter()
+            .any(|g| g.claim_name == "phone"),
+        "no refusal of a claim reviewed absent"
+    );
+}
+
+/// A refusal stands for the form it refused: a refused bare value keeps its
+/// form, and the request it decides is the bare one.
+#[test]
+fn a_refusal_keeps_the_form_it_refused() {
+    let now = Timestamp::now();
+    let op = operation(now);
+    let verified = ClaimChoice {
+        requires_verification: true,
+        ..choice("email", ClaimSharing::None)
+    };
+    let consent = op.approved_consent(None, &[verified], &[]);
+    let refused = &consent.grants[0];
+    assert!(!refused.is_active() && refused.requires_verification);
+    let bare = ClaimRequest::optional("email", ClaimType::Data);
+    assert!(!refused.decides_form_of(&bare));
+    assert!(refused.decides_form_of(&bare.clone().verified()));
+    assert!(refused.decided_request().requires_verification);
 }
 
 /// A revoked consent approved again grants what this approval grants and
@@ -413,7 +458,7 @@ fn a_revoked_consent_approved_again_starts_from_the_approval() {
     held.as_active().unwrap().revoke_all();
     let id = held.id;
 
-    let consent = op.approved_consent(Some(held), &[choice("email", ClaimSharing::Static)]);
+    let consent = op.approved_consent(Some(held), &[choice("email", ClaimSharing::Static)], &[]);
     assert_eq!(consent.id, id);
     assert_eq!(consent.status, ConsentStatus::Active);
     assert!(consent.revoked_at.is_none());

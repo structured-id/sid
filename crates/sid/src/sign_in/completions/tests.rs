@@ -367,6 +367,8 @@ fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
         continuation: CONTINUATION,
         own_profile: true,
         disclosure: None,
+        repeat_only: false,
+        held_from: None,
     }
 }
 
@@ -402,6 +404,136 @@ async fn stored_assignment(
         .unwrap()
         .expect("the stored principal");
     PrincipalAssignmentFence::of(&stored).expect("assigned to its Profile")
+}
+
+// An answer by reference resolved against one kept snapshot commits its
+// session only while that snapshot holds: replaced by a newer revision
+// after the admission and before the commit, the sign-in stores no session
+// and records no completion (the host then starts a fresh entry); over the
+// unchanged snapshot it commits. Bug prevented: a session committed on a
+// reference to a copy replaced in between, then repeated as if committed.
+#[tokio::test]
+async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
+    use sid_core::models::admitted_disclosure::{AdmittedDisclosure, AdmittedValue};
+    use sid_core::models::{AuditEntry, Origin};
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let record = crate::federated_record::record_of(
+        storage.as_ref(),
+        "https://central.sid.example.com/i/c",
+        uuid::Uuid::now_v7(),
+        Origin::Personal,
+        AuditEntry::system("test", "reference").into(),
+    )
+    .await
+    .unwrap();
+    let id = record.profile.id;
+    let snapshot = |revision: u64, value: &str| AdmittedDisclosure {
+        local_reference: id,
+        revision,
+        complete: true,
+        root: [u8::try_from(revision).unwrap(); 32],
+        assurance: 0,
+        values: vec![AdmittedValue {
+            schema_version: "v1".into(),
+            name: "given_name".into(),
+            value: Some(value.into()),
+            verification: None,
+            evidence: Default::default(),
+        }],
+        decisions: Vec::new(),
+        source: None,
+    };
+    let first = snapshot(1, "Dmitry");
+    assert!(
+        storage
+            .set_admitted_disclosure(&first, None, AuditEntry::system("test", "kept").into())
+            .await
+            .unwrap()
+    );
+    let complete = |operation: &'static str, held_from| {
+        let sign_in = &sign_in;
+        let profile = &record.profile;
+        let assignment = record.assignment;
+        async move {
+            sign_in
+                .admitted_sign_in(
+                    &fixed_policy(),
+                    profile,
+                    assignment,
+                    None,
+                    &password_evidence(),
+                    Some("app"),
+                    Some(AdmittedCompletion {
+                        own_profile: false,
+                        held_from,
+                        ..federated_return(operation)
+                    }),
+                    Some(CLIENT_IP),
+                    AttemptContext::default(),
+                )
+                .await
+        }
+    };
+    // Replaced after the admission read `first`, before the commit.
+    let second = snapshot(2, "Vasily");
+    assert!(
+        storage
+            .set_admitted_disclosure(
+                &second,
+                Some(&first),
+                AuditEntry::system("test", "replaced").into()
+            )
+            .await
+            .unwrap()
+    );
+    assert!(complete("reference-stale", Some(&first)).await.is_err());
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+    assert!(!sign_in.admitted_committed("reference-stale").await.unwrap());
+    // Over the snapshot it was resolved against, it commits.
+    complete("reference-current", Some(&second)).await.unwrap();
+    assert_eq!(storage.list_sessions(&id).await.unwrap().len(), 1);
+
+    // An answer by reference carrying its disclosure, delivered twice: one
+    // session, and the kept snapshot it repeats is left exactly as it was,
+    // neither reread nor rewritten after the commit.
+    let presented = sid_core::models::admitted_disclosure::Presented {
+        revision: second.revision,
+        complete: second.complete,
+        root: second.root,
+        assurance: second.assurance,
+        values: second.values.clone(),
+        decision: None,
+        source: None,
+        by_reference: true,
+    };
+    for _ in 0..2 {
+        sign_in
+            .admitted_sign_in(
+                &fixed_policy(),
+                &record.profile,
+                record.assignment,
+                None,
+                &password_evidence(),
+                Some("app"),
+                Some(AdmittedCompletion {
+                    own_profile: false,
+                    held_from: Some(&second),
+                    disclosure: Some(&presented),
+                    ..federated_return("reference-disclosed")
+                }),
+                Some(CLIENT_IP),
+                AttemptContext::default(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(storage.list_sessions(&id).await.unwrap().len(), 2);
+    assert_eq!(
+        storage.admitted_disclosure(id).await.unwrap(),
+        Some(second.clone()),
+        "the snapshot the reference repeats stands as kept"
+    );
 }
 
 /// `id`'s enrolled TOTP, the protection its sign-ins owe.
@@ -573,6 +705,75 @@ async fn an_outside_identity_is_not_kept_pending() {
         refused.err()
     );
     assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+}
+
+// A return whose held answer was lost commits no new session: on an
+// operation that never committed it is refused with nothing stored; on one
+// that committed (its response lost, the copy replaced since) it delivers
+// the same session again. Bug prevented: a reference alone starting a
+// second session, or a lost response leaving the holder without the one
+// already committed.
+#[tokio::test]
+async fn a_lost_held_answer_only_repeats_a_committed_operation() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "olga").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    let assignment = stored_assignment(&storage, id).await;
+    let complete = |repeat_only: bool| {
+        let sign_in = &sign_in;
+        let profile = &profile;
+        async move {
+            sign_in
+                .admitted_sign_in(
+                    &fixed_policy(),
+                    profile,
+                    assignment,
+                    None,
+                    &password_evidence(),
+                    Some("app"),
+                    Some(AdmittedCompletion {
+                        repeat_only,
+                        ..federated_return("federated-return-lost")
+                    }),
+                    Some(CLIENT_IP),
+                    AttemptContext::default(),
+                )
+                .await
+        }
+    };
+    assert!(
+        sign_in
+            .admitted_committed("federated-return-lost")
+            .await
+            .is_ok_and(|c| !c)
+    );
+    let refused = complete(true).await;
+    assert!(
+        matches!(refused, Err(SignInError::AuthenticationFailed)),
+        "{:?}",
+        refused.err()
+    );
+    assert!(storage.list_sessions(&id).await.unwrap().is_empty());
+
+    complete(false).await.unwrap();
+    assert!(
+        sign_in
+            .admitted_committed("federated-return-lost")
+            .await
+            .unwrap()
+    );
+    let ids = |sessions: Vec<sid_core::models::session::Session>| {
+        sessions.into_iter().map(|s| s.id).collect::<Vec<_>>()
+    };
+    let committed = ids(storage.list_sessions(&id).await.unwrap());
+    assert_eq!(committed.len(), 1);
+    complete(true).await.unwrap();
+    assert_eq!(
+        ids(storage.list_sessions(&id).await.unwrap()),
+        committed,
+        "the same session, no second one"
+    );
 }
 
 // Regression: evidence authenticated hours ago was kept pending for a TOTP
@@ -871,6 +1072,8 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
                 continuation: CONTINUATION,
                 own_profile: true,
                 disclosure: None,
+                repeat_only: false,
+                held_from: None,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),

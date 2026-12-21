@@ -1490,6 +1490,7 @@ mod grant_store {
         a_login_policy_fence_is_never_ignored,
         an_assignment_proof_is_never_ignored,
         a_session_commits_only_under_its_current_assignment,
+        a_reference_session_commits_only_while_its_snapshot_holds,
         session_refused_after_its_password_changed,
         session_fence_is_the_owners_credential,
         session_fence_serializes_with_a_reset,
