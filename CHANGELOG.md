@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.96](https://github.com/structured-id/sid/compare/v0.2.95...v0.2.96) - 2026-12-21
+
+### Added
+
+- *(serve)* publish a host's enabled console API on its issuer path ([#1178](https://github.com/structured-id/sid/pull/1178))
+
+### Fixed
+
+- *(federation)* offer an administrator's entry connection ([#1175](https://github.com/structured-id/sid/pull/1175))
+- *(authn)* plan a TOTP enrollment from the credentials its host reads ([#1177](https://github.com/structured-id/sid/pull/1177))
+
+### Other
+
+- *(deps)* move CoordiNode to 0.18 ([#1179](https://github.com/structured-id/sid/pull/1179))
+- update Cargo.lock dependencies
+
 ## [0.2.95](https://github.com/structured-id/sid/compare/v0.2.94...v0.2.95) - 2026-12-21
 
 ### Added
