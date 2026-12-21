@@ -86,15 +86,67 @@ fn the_own_session_methods_are_published() {
         "/sid.v1.projects.ProjectService/CreateApplication",
         "/sid.v1.authz.AuthzService/ListRoles",
     ] {
-        assert!(published(method), "{method}");
+        assert!(published(method, BrowserSurface::builtin()), "{method}");
     }
     // The sign-in surface stays published; a method the schema lacks is not.
-    assert!(published("/sid.v1.authn.AuthService/OpaqueLoginStart"));
-    assert!(!published("/sid.v1.authn.AuthService/NoSuchMethod"));
-    // Only the built-in public schema is read: a host's own service served
-    // beside SID's, whatever its access rule, is never reached through an
-    // issuer path.
-    assert!(!published("/example.v1.HostAdminService/SetSetting"));
+    let builtin = BrowserSurface::builtin();
+    assert!(published(
+        "/sid.v1.authn.AuthService/OpaqueLoginStart",
+        builtin
+    ));
+    assert!(!published(
+        "/sid.v1.authn.AuthService/NoSuchMethod",
+        builtin
+    ));
+    // A host's own service served beside SID's, whatever its access rule, is
+    // not reached through an issuer path unless the host enabled it there.
+    assert!(!published(
+        "/example.v1.HostAdminService/SetSetting",
+        builtin
+    ));
+}
+
+/// A host publishes on the issuer path exactly the services it enables on
+/// the installation's browser surface: their own-session methods, and none
+/// of their neighbours' in the same descriptor set, whose access rules it
+/// may still describe. Here SID's own descriptor set stands for a host's.
+/// Bug prevented: a hosted edition's console API (its own-session methods)
+/// unreachable from its console, or every service of a described schema
+/// published at once.
+#[test]
+fn a_host_publishes_only_the_services_it_enables() {
+    let surface = BrowserSurface::default()
+        .with_services(
+            sid_proto::FILE_DESCRIPTOR_SET,
+            &["sid.v1.admin.RealmService"],
+        )
+        .unwrap();
+    assert!(published(
+        "/sid.v1.admin.RealmService/GetLoginSettings",
+        &surface
+    ));
+    assert!(!published(
+        "/sid.v1.projects.ProjectService/CreateApplication",
+        &surface
+    ));
+    assert!(!published(
+        "/example.v1.HostAdminService/SetSetting",
+        &surface
+    ));
+    // The sign-in surface stays published on any surface.
+    assert!(published(
+        "/sid.v1.authn.AuthService/OpaqueLoginStart",
+        &surface
+    ));
+    // A service its descriptor set lacks is refused, not silently left off.
+    assert!(
+        BrowserSurface::default()
+            .with_services(
+                sid_proto::FILE_DESCRIPTOR_SET,
+                &["example.v1.HostAdminService"]
+            )
+            .is_err()
+    );
 }
 
 /// A page sends a keyed command only after it obtains the operation period
@@ -107,10 +159,12 @@ fn the_own_session_methods_are_published() {
 #[test]
 fn the_operation_period_is_published_with_keyed_commands() {
     assert!(published(
-        "/sid.v1.admin.AdminService/CreateInstallationWork"
+        "/sid.v1.admin.AdminService/CreateInstallationWork",
+        BrowserSurface::builtin()
     ));
     assert!(published(
-        "/sid.v1.common.OperationService/GetOperationPeriod"
+        "/sid.v1.common.OperationService/GetOperationPeriod",
+        BrowserSurface::builtin()
     ));
 }
 

@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use sid_authn::issuer::{AddressedIssuer, IssuerRegistry};
 use sid_infra::authn::resource::TranscodedRequest;
 use sid_infra::grpc_error::{ApiError, ErrorReason, refuse};
-use sid_infra::route::api_method;
+use sid_infra::route::{BrowserSurface, api_method};
 use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::{BoxFuture, Service, http};
@@ -96,16 +96,17 @@ pub const BROWSER_METHODS: &[&str] = &[
     "/sid.v1.common.OperationService/GetOperationPeriod",
 ];
 
-/// Whether `method` (a gRPC path) is served under an issuer path: the
-/// sign-in surface, and every published method admitting the browser's own
-/// session, which an installation reached only through its issuer path (a
-/// hosted site) answers there to its own pages. Only SID's built-in public
-/// schema is read, so a host's own services served beside SID's stay off the
-/// issuer path, and a method without an HTTP binding stays internal. The
-/// access guard still admits each call by its rule, the installation's
-/// session and the page's origin.
-pub(crate) fn published(method: &str) -> bool {
-    BROWSER_METHODS.contains(&method) || sid_infra::route::admits_own_session(method)
+/// Whether `method` (a gRPC path) is served under an issuer path of an
+/// installation whose browser surface is `surface`: the sign-in surface, and
+/// every published method admitting the browser's own session on that
+/// surface, which an installation reached only through its issuer path (a
+/// hosted site) answers there to its own pages. A host's own service is on
+/// the surface only where the host enabled it, so the others served beside
+/// SID's stay off the issuer path, and a method without an HTTP binding
+/// stays internal. The access guard still admits each call by its rule, the
+/// installation's session and the page's origin.
+pub(crate) fn published(method: &str, surface: &BrowserSurface) -> bool {
+    BROWSER_METHODS.contains(&method) || surface.admits_own_session(method)
 }
 
 /// The handle and the gRPC path of a call to `/i/{handle}/api/...`; `None`
@@ -167,11 +168,17 @@ fn route_to(request: &mut http::Request<Body>, method: &str) -> Result<(), Statu
 pub struct BrowserRoute<S> {
     inner: S,
     issuers: Arc<IssuerRegistry>,
+    /// The installation's browser surface: what its issuer path publishes.
+    surface: Arc<BrowserSurface>,
 }
 
 impl<S> BrowserRoute<S> {
-    pub fn new(inner: S, issuers: Arc<IssuerRegistry>) -> Self {
-        Self { inner, issuers }
+    pub fn new(inner: S, issuers: Arc<IssuerRegistry>, surface: Arc<BrowserSurface>) -> Self {
+        Self {
+            inner,
+            issuers,
+            surface,
+        }
     }
 }
 
@@ -208,12 +215,13 @@ where
             };
         }
         let issuers = self.issuers.clone();
+        let surface = self.surface.clone();
         Box::pin(async move {
             let received = request.uri().path().to_owned();
             // The method is checked first: an unpublished path costs no
             // registry read.
             let Some((handle, method)) =
-                addressed(&received).filter(|(_, method)| published(method))
+                addressed(&received).filter(|(_, method)| published(method, &surface))
             else {
                 return Ok(Status::unimplemented("no such method under an issuer path").into_http());
             };

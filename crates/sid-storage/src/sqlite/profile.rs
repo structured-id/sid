@@ -1422,30 +1422,11 @@ impl SqliteBackend {
     ) -> SidResult<bool> {
         let org = reference.id;
         let mut tx = self.begin_write().await?;
-        let held: Option<bool> =
-            sqlx::query_scalar("SELECT is_instance FROM organizations WHERE id = ?")
-                .bind(org)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| SidError::Storage(e.to_string()))?;
-        match held {
-            Some(true) => Err(SidError::Conflict(format!(
-                "organization {org} is this installation's own"
-            ))),
-            Some(false) => Ok(false),
-            None => {
-                sqlx::query(
-                    "INSERT INTO organizations (id, is_instance, created_at) VALUES (?, 0, ?)",
-                )
-                .bind(org)
-                .bind(fmt_dt(&reference.created_at))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| SidError::Storage(e.to_string()))?;
-                Self::commit_mutation(tx, &format!("organization:{org}"), audit).await?;
-                Ok(true)
-            }
+        if !Self::hold_organization_reference_in(&mut tx, reference).await? {
+            return Ok(false);
         }
+        Self::commit_mutation(tx, &format!("organization:{org}"), audit).await?;
+        Ok(true)
     }
 
     pub(crate) async fn organization_references_impl(

@@ -194,6 +194,35 @@ fn a_method_admitting_the_own_session_reads_it() {
     );
 }
 
+/// An edge in front of an installation reads its session for exactly the
+/// own-session methods of the services enabled on that installation's
+/// browser surface: a host's enabled console API receives it, a service not
+/// enabled there (whatever its access rule) receives nothing. Here SID's own
+/// descriptor set stands for a host's.
+/// Bug prevented: an edge stripping the session from a hosted edition's
+/// console API, or forwarding it to every service of a described schema.
+#[cfg(feature = "issuer-routes")]
+#[test]
+fn an_enabled_host_service_reads_the_session_on_its_surface() {
+    let surface = BrowserSurface::default()
+        .with_services(
+            sid_proto::FILE_DESCRIPTOR_SET,
+            &["sid.v1.admin.RealmService"],
+        )
+        .unwrap();
+    let enabled = "/api/sid.v1.admin.RealmService/GetLoginSettings";
+    assert_eq!(
+        surface.issuer_cookies(enabled).session,
+        Some(SessionCookieUse::Read)
+    );
+    let other = "/api/sid.v1.projects.ProjectService/CreateApplication";
+    assert_eq!(surface.issuer_cookies(other).session, None);
+    assert_eq!(
+        BrowserSurface::default().issuer_cookies(enabled).session,
+        None
+    );
+}
+
 /// A console signing out of the installation's own session reads it and
 /// clears its cookie in the answer.
 /// Bug prevented: an edge reading the sign-out as a read only, stripping the

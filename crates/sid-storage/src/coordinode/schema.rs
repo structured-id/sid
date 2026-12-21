@@ -286,6 +286,7 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX sid_issuer_key_issuer ON :SidIssuerKey(issuer_id)",
     "CREATE INDEX sid_application_project ON :SidApplication(project_id)",
     "CREATE INDEX sid_client_project ON :SidClient(project_id)",
+    "CREATE INDEX sid_client_org ON :SidClient(org_id)",
     "CREATE INDEX sid_client_default_resource ON :SidClient(default_resource)",
     "CREATE INDEX sid_resource_access_client ON :SidResourceAccess(client_id)",
     "CREATE INDEX sid_resource_access_resource ON :SidResourceAccess(resource_id)",

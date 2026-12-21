@@ -72,7 +72,11 @@ async fn through_route_as(
     path: &str,
     content_type: &str,
 ) -> Option<String> {
-    let mut route = BrowserRoute::new(Recording(seen.clone()), svc.issuers.clone());
+    let mut route = BrowserRoute::new(
+        Recording(seen.clone()),
+        svc.issuers.clone(),
+        Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
+    );
     std::future::poll_fn(|cx| route.poll_ready(cx))
         .await
         .unwrap();
@@ -363,6 +367,7 @@ async fn transcoder(svc: &TestServices) -> SocketAddr {
         tonic::service::Routes::new(AuthServiceServer::from_arc(svc.auth.clone())),
         svc.issuers.clone(),
         Vec::new(),
+        Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
     );
     tokio::spawn(async move {
         sid_infra::http::serve_on(

@@ -165,6 +165,7 @@ async fn served() -> Served {
             common::test_key_manager(),
         )),
         Vec::new(),
+        Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
     ))
     .await;
 

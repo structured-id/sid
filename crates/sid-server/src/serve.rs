@@ -59,6 +59,12 @@ pub mod browser_route;
 #[derive(Default)]
 pub struct HostServices<'a> {
     pub schemas: &'a [&'a [u8]],
+    /// The host's own services its installation's pages call in the
+    /// browser's own session, each named in the descriptor set beside it: on
+    /// an installation reached through its issuer path (a hosted site) only
+    /// these are published there beside SID's. Describing a schema's access
+    /// rules in `schemas` publishes none of its services.
+    pub browser: Vec<(&'a [u8], &'a [&'a str])>,
     pub service_tokens: Vec<(
         &'static str,
         std::sync::Arc<sid_authn::resource_token::ResourceTokenVerifier>,
@@ -153,6 +159,10 @@ pub struct CeServices {
     /// Services served under path prefixes of their own on the HTTP port.
     #[cfg(feature = "http")]
     mounts: Vec<(String, MountFactory)>,
+    /// What the installation's issuer path publishes to its pages: SID's
+    /// surface and the host services the host enabled there.
+    #[cfg(feature = "http")]
+    browser_surface: std::sync::Arc<sid_infra::route::BrowserSurface>,
 }
 
 impl CeServices {
@@ -177,6 +187,16 @@ impl CeServices {
                 .add(schema)
                 .map_err(|e| anyhow::anyhow!("the host's access rules: {e}"))?;
         }
+        // SID's own browser surface and exactly the host services the host
+        // enabled on it.
+        let mut browser_surface = sid_infra::route::BrowserSurface::builtin().clone();
+        for (descriptors, names) in &host.browser {
+            browser_surface = browser_surface
+                .with_services(descriptors, names)
+                .map_err(|e| anyhow::anyhow!("the host's browser services: {e}"))?;
+        }
+        #[cfg(not(feature = "http"))]
+        let _ = browser_surface;
         let mut access = sid_infra::authn::access::Access::new(
             std::sync::Arc::new(rules),
             c.tokens.clone(),
@@ -253,6 +273,8 @@ impl CeServices {
             ),
             #[cfg(feature = "http")]
             mounts: Vec::new(),
+            #[cfg(feature = "http")]
+            browser_surface: std::sync::Arc::new(browser_surface),
         };
         services
             .add(IdentityServiceServer::from_arc(c.identity_svc.clone()))
@@ -853,6 +875,7 @@ fn assemble(
         transcoded,
         extra_routes,
         mounts,
+        browser_surface,
         ..
     } = services;
 
@@ -914,7 +937,7 @@ fn assemble(
             .collect();
         // The installation cookie reaches as far as its scope setting says.
         let upstream = crate::cookie_scope::CookieScopeEdge::new(
-            transcoder_upstream(routes.clone(), issuers, mounts),
+            transcoder_upstream(routes.clone(), issuers, mounts, browser_surface),
             web_settings,
             cookie,
         );
@@ -1156,6 +1179,7 @@ pub fn transcoder_upstream(
     routes: tonic::service::Routes,
     issuers: std::sync::Arc<sid_authn::issuer::IssuerRegistry>,
     mounts: Vec<(String, MountedService)>,
+    browser_surface: std::sync::Arc<sid_infra::route::BrowserSurface>,
 ) -> impl structured_proxy::upstream::Upstream {
     let mounts: std::sync::Arc<[(String, MountedService)]> = mounts.into();
     tower::ServiceBuilder::new()
@@ -1166,7 +1190,7 @@ pub fn transcoder_upstream(
         .map_request(browser_route::mark_browser_call)
         .layer(tonic_web::GrpcWebLayer::new())
         .layer(tower::layer::layer_fn(move |inner| {
-            browser_route::BrowserRoute::new(inner, issuers.clone())
+            browser_route::BrowserRoute::new(inner, issuers.clone(), browser_surface.clone())
         }))
         .map_request(transcoded_request)
         .layer(sid_infra::authn::operation::OperationContextLayer)

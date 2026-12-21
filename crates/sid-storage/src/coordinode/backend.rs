@@ -1171,6 +1171,13 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::list_oauth2_clients(self, None, offset, limit).await
     }
 
+    async fn oauth2_client_names_of(
+        &self,
+        orgs: &[sid_core::models::OrgId],
+    ) -> Result<Vec<(sid_core::models::OrgId, String)>> {
+        CoordinodeBackend::oauth2_client_names_of(self, orgs.to_vec()).await
+    }
+
     async fn oauth2_client_of_application(
         &self,
         id: sid_core::models::ApplicationId,

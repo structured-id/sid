@@ -1872,6 +1872,28 @@ impl StorageBackend for SqliteBackend {
         self.list_oauth2_clients_impl(offset, limit).await
     }
 
+    async fn oauth2_client_names_of(
+        &self,
+        orgs: &[sid_core::models::OrgId],
+    ) -> SidResult<Vec<(sid_core::models::OrgId, String)>> {
+        if orgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT org_id, client_name FROM oauth2_clients WHERE org_id IN (",
+        );
+        let mut ids = query.separated(", ");
+        for org in orgs {
+            ids.push_bind(*org);
+        }
+        query.push(") ORDER BY org_id, client_name");
+        query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| SidError::Storage(format!("client names: {e}")))
+    }
+
     async fn oauth2_client_of_application(
         &self,
         id: sid_core::models::ApplicationId,

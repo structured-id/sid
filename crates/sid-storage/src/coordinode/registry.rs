@@ -1607,6 +1607,41 @@ impl CoordinodeBackend {
         .await
     }
 
+    /// The names of each of `orgs`' clients, by organization then name, in
+    /// one match on the indexed organization of the clients.
+    pub(super) async fn oauth2_client_names_of(
+        &self,
+        orgs: Vec<OrgId>,
+    ) -> SidResult<Vec<(OrgId, String)>> {
+        if orgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted = Value::Array(orgs.iter().map(|org| uuid(org.as_uuid())).collect());
+        self.read(move |tx| {
+            let rows = tx.run(
+                "MATCH (c:SidClient) WHERE c.org_id IN $orgs
+                 RETURN c.org_id AS org_id, c.client_name AS client_name",
+                Params::default().with("orgs", wanted.clone()),
+            )?;
+            let mut names = rows
+                .iter()
+                .map(|row| {
+                    let org = get_opt_uuid(row, "org_id")?
+                        .map(OrgId::from_uuid)
+                        .transpose()
+                        .map_err(stored("client org"))?
+                        .ok_or_else(|| SidError::Storage("client org: missing".into()))?;
+                    Ok((org, get_text(row, "client_name")?))
+                })
+                .collect::<SidResult<Vec<_>>>()?;
+            // The order the SQL stores give: organization, then name.
+            names
+                .sort_by(|(a, x), (b, y)| a.into_uuid().cmp(&b.into_uuid()).then_with(|| x.cmp(y)));
+            Ok(names)
+        })
+        .await
+    }
+
     // === Protected resources ===
 
     pub(super) async fn create_protected_resource(

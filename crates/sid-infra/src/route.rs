@@ -256,146 +256,208 @@ pub const CONSENT_METHODS: &[&str] = &[
 /// cookie. Discovery, keys, token, UserInfo, introspection, revocation and
 /// every other method use no cookie.
 pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
-    use sid_core::models::entry_connection::{CALLBACK, START};
-    // The account application's mount exchanges that application's cookies
-    // only: its pages, its sign-in navigations and its calls.
-    if endpoint.starts_with(ACCOUNT_MOUNT) || endpoint == ACCOUNT_MOUNT.trim_end_matches('/') {
-        return IssuerCookies {
-            account: true,
-            ..IssuerCookies::default()
-        };
+    BrowserSurface::builtin().issuer_cookies(endpoint)
+}
+
+/// The methods an installation's pages call on its issuer path in the
+/// browser's own session: SID's built-in ones and, explicitly enabled by the
+/// host, its own services' (an edition's console API). Each is a published
+/// method (it has an HTTP binding) whose access rule admits the caller's own
+/// session (`sid.v1.common.access`, `CREDENTIAL_KIND_OWN_SESSION`), read from
+/// the methods' own declarations. Describing a schema's access rules
+/// publishes none of its services: only a service named here is.
+#[derive(Debug, Clone, Default)]
+pub struct BrowserSurface {
+    own_session: std::collections::HashSet<String>,
+}
+
+/// A host service named for a browser surface that its descriptor set does
+/// not hold, or a descriptor set that does not decode.
+#[derive(Debug, thiserror::Error)]
+#[error("browser surface: {0}")]
+pub struct SurfaceError(String);
+
+impl BrowserSurface {
+    /// SID's own surface: the own-session methods of every built-in service.
+    pub fn builtin() -> &'static Self {
+        &BUILTIN_SURFACE
     }
-    match endpoint {
-        START => {
+
+    /// This surface with the services `services` of the descriptor set
+    /// `descriptors` enabled on it.
+    #[cfg(feature = "issuer-routes")]
+    pub fn with_services(
+        mut self,
+        descriptors: &[u8],
+        services: &[&str],
+    ) -> Result<Self, SurfaceError> {
+        let pool = prost_reflect::DescriptorPool::decode(descriptors)
+            .map_err(|e| SurfaceError(format!("the descriptor set does not decode: {e}")))?;
+        for name in services {
+            let service = pool
+                .get_service_by_name(name)
+                .ok_or_else(|| SurfaceError(format!("{name} is not in its descriptor set")))?;
+            own_session_methods(&pool, &service, &mut self.own_session);
+        }
+        Ok(self)
+    }
+
+    /// Whether the browser RPC `method` (its gRPC path) admits the caller's
+    /// own session on this surface: a page acting in the browser's session
+    /// (the administration console) calls it with the session cookie, so the
+    /// endpoint reads it. A method without an HTTP binding (the RPC form of
+    /// authorization, whose browser endpoint is `/oauth2/authorize`) is not
+    /// one.
+    pub fn admits_own_session(&self, method: &str) -> bool {
+        self.own_session.contains(method)
+    }
+
+    /// [`issuer_cookies`] on this surface.
+    pub fn issuer_cookies(&self, endpoint: &str) -> IssuerCookies {
+        use sid_core::models::entry_connection::{CALLBACK, START};
+        // The account application's mount exchanges that application's cookies
+        // only: its pages, its sign-in navigations and its calls.
+        if endpoint.starts_with(ACCOUNT_MOUNT) || endpoint == ACCOUNT_MOUNT.trim_end_matches('/') {
             return IssuerCookies {
-                entry: Some(EntryCookieUse::Start),
+                account: true,
                 ..IssuerCookies::default()
             };
         }
-        CALLBACK => {
-            return IssuerCookies {
-                session: Some(SessionCookieUse::Issue),
-                entry: Some(EntryCookieUse::Return),
-                ..IssuerCookies::default()
-            };
-        }
-        _ => {}
-    }
-    let registration = match api_method(endpoint) {
-        Some(REGISTRATION_OPENING_METHOD) => Some(RegistrationCookieUse::Open),
-        Some(method) if REGISTRATION_CONTEXT_METHODS.contains(&method) => {
-            Some(RegistrationCookieUse::Present)
-        }
-        _ => None,
-    };
-    let session = match endpoint {
-        "/oauth2/authorize" => Some(SessionCookieUse::Read),
-        "/oauth2/end-session" => Some(SessionCookieUse::ReadAndClear),
-        _ => match api_method(endpoint) {
-            Some(method)
-                if PENDING_COMPLETING_METHODS.contains(&method)
-                    || method == STEP_UP_COMPLETING_METHOD
-                    || completes_sign_in(method) =>
-            {
-                Some(SessionCookieUse::ReadAndIssue)
+        match endpoint {
+            START => {
+                return IssuerCookies {
+                    entry: Some(EntryCookieUse::Start),
+                    ..IssuerCookies::default()
+                };
             }
-            Some(method) if ISSUING_METHODS.contains(&method) => Some(SessionCookieUse::Issue),
-            Some(BROWSER_SIGN_OUT_METHOD) => Some(SessionCookieUse::ReadAndClear),
-            Some(method)
-                if CONSENT_METHODS.contains(&method)
-                    || PENDING_ENROLLING_METHODS.contains(&method)
-                    || STEP_UP_READING_METHODS.contains(&method)
-                    || admits_own_session(method) =>
-            {
-                Some(SessionCookieUse::Read)
+            CALLBACK => {
+                return IssuerCookies {
+                    session: Some(SessionCookieUse::Issue),
+                    entry: Some(EntryCookieUse::Return),
+                    ..IssuerCookies::default()
+                };
+            }
+            _ => {}
+        }
+        let registration = match api_method(endpoint) {
+            Some(REGISTRATION_OPENING_METHOD) => Some(RegistrationCookieUse::Open),
+            Some(method) if REGISTRATION_CONTEXT_METHODS.contains(&method) => {
+                Some(RegistrationCookieUse::Present)
             }
             _ => None,
-        },
-    };
-    let enrollment = match api_method(endpoint) {
-        Some(ENROLLMENT_OPENING_METHOD) => Some(EnrollmentCookieUse::Open),
-        Some(method) if ENROLLMENT_CONTEXT_METHODS.contains(&method) => {
-            Some(EnrollmentCookieUse::Present)
+        };
+        let session = match endpoint {
+            "/oauth2/authorize" => Some(SessionCookieUse::Read),
+            "/oauth2/end-session" => Some(SessionCookieUse::ReadAndClear),
+            _ => match api_method(endpoint) {
+                Some(method)
+                    if PENDING_COMPLETING_METHODS.contains(&method)
+                        || method == STEP_UP_COMPLETING_METHOD
+                        || completes_sign_in(method) =>
+                {
+                    Some(SessionCookieUse::ReadAndIssue)
+                }
+                Some(method) if ISSUING_METHODS.contains(&method) => Some(SessionCookieUse::Issue),
+                Some(BROWSER_SIGN_OUT_METHOD) => Some(SessionCookieUse::ReadAndClear),
+                Some(method)
+                    if CONSENT_METHODS.contains(&method)
+                        || PENDING_ENROLLING_METHODS.contains(&method)
+                        || STEP_UP_READING_METHODS.contains(&method)
+                        || self.admits_own_session(method) =>
+                {
+                    Some(SessionCookieUse::Read)
+                }
+                _ => None,
+            },
+        };
+        let enrollment = match api_method(endpoint) {
+            Some(ENROLLMENT_OPENING_METHOD) => Some(EnrollmentCookieUse::Open),
+            Some(method) if ENROLLMENT_CONTEXT_METHODS.contains(&method) => {
+                Some(EnrollmentCookieUse::Present)
+            }
+            _ => None,
+        };
+        IssuerCookies {
+            session,
+            entry: None,
+            registration,
+            enrollment,
+            account: false,
         }
-        _ => None,
-    };
-    IssuerCookies {
-        session,
-        entry: None,
-        registration,
-        enrollment,
-        account: false,
     }
 }
 
-/// Whether the browser RPC `method` (its gRPC path) is published to browsers
-/// (it has an HTTP binding) and declares an access rule admitting the
-/// caller's own session (`sid.v1.common.access`, credential kind
-/// `CREDENTIAL_KIND_OWN_SESSION`): a page acting in the browser's session
-/// (the administration console) calls it with the session cookie, so the
-/// endpoint reads it. A method without an HTTP binding (the RPC form of
-/// authorization, whose browser endpoint is `/oauth2/authorize`) is not one.
-/// Read from the methods' own declarations, which the route declarations
-/// carry; without them no method is classified so. An issuer path serves
-/// these methods beside its sign-in surface.
-#[cfg(feature = "issuer-routes")]
+/// Whether the browser RPC `method` (its gRPC path) admits the caller's own
+/// session on SID's built-in surface ([`BrowserSurface::admits_own_session`]).
 pub fn admits_own_session(method: &str) -> bool {
-    OWN_SESSION_METHODS.contains(method)
+    BrowserSurface::builtin().admits_own_session(method)
 }
 
-#[cfg(not(feature = "issuer-routes"))]
-pub fn admits_own_session(_: &str) -> bool {
-    false
-}
+/// SID's built-in surface: every built-in service's own-session methods,
+/// read once from the built-in descriptor set; empty without the route
+/// declarations.
+static BUILTIN_SURFACE: std::sync::LazyLock<BrowserSurface> = std::sync::LazyLock::new(|| {
+    #[cfg(feature = "issuer-routes")]
+    {
+        let pool = prost_reflect::DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
+            .expect("the built-in descriptor set decodes");
+        let mut own_session = std::collections::HashSet::new();
+        for service in pool.services() {
+            own_session_methods(&pool, &service, &mut own_session);
+        }
+        BrowserSurface { own_session }
+    }
+    #[cfg(not(feature = "issuer-routes"))]
+    BrowserSurface::default()
+});
 
 /// `sid.v1.common.CredentialKind.CREDENTIAL_KIND_OWN_SESSION`.
 #[cfg(feature = "issuer-routes")]
 const OWN_SESSION: i32 = 1;
 
-/// The gRPC paths of every method whose access rule admits the caller's own
-/// session, read once from the built-in descriptor set.
+/// Add to `into` the gRPC paths of `service`'s methods (of `pool`) that have
+/// an HTTP binding and an access rule admitting the caller's own session.
 #[cfg(feature = "issuer-routes")]
-static OWN_SESSION_METHODS: std::sync::LazyLock<std::collections::HashSet<String>> =
-    std::sync::LazyLock::new(|| {
-        use prost_reflect::{DescriptorPool, Value};
-        let pool = DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
-            .expect("the built-in descriptor set decodes");
-        let access = pool
-            .get_extension_by_name("sid.v1.common.access")
-            .expect("sid/v1/common carries the access option");
-        let http = pool
-            .get_extension_by_name("google.api.http")
-            .expect("google/api/annotations.proto is in the descriptor set");
-        let mut methods = std::collections::HashSet::new();
-        for service in pool.services() {
-            for method in service.methods() {
-                let options = method.options();
-                if !options.has_extension(&access) || !options.has_extension(&http) {
-                    continue;
-                }
-                let Value::Message(rule) = options.get_extension(&access).into_owned() else {
-                    continue;
-                };
-                let admits = rule
-                    .get_field_by_name("protected")
-                    .and_then(|protected| {
-                        protected.as_message().and_then(|protected| {
-                            protected.get_field_by_name("credentials").map(|list| {
-                                list.as_list()
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .any(|kind| kind.as_enum_number() == Some(OWN_SESSION))
-                            })
-                        })
-                    })
-                    .unwrap_or(false);
-                if admits && rule.has_field_by_name("protected") {
-                    methods.insert(format!("/{}/{}", service.full_name(), method.name()));
-                }
-            }
+fn own_session_methods(
+    pool: &prost_reflect::DescriptorPool,
+    service: &prost_reflect::ServiceDescriptor,
+    into: &mut std::collections::HashSet<String>,
+) {
+    use prost_reflect::Value;
+    let (Some(access), Some(http)) = (
+        pool.get_extension_by_name("sid.v1.common.access"),
+        pool.get_extension_by_name("google.api.http"),
+    ) else {
+        // A set without the access option or the HTTP annotations declares
+        // no method of either kind.
+        return;
+    };
+    for method in service.methods() {
+        let options = method.options();
+        if !options.has_extension(&access) || !options.has_extension(&http) {
+            continue;
         }
-        methods
-    });
+        let Value::Message(rule) = options.get_extension(&access).into_owned() else {
+            continue;
+        };
+        let admits = rule
+            .get_field_by_name("protected")
+            .and_then(|protected| {
+                protected.as_message().and_then(|protected| {
+                    protected.get_field_by_name("credentials").map(|list| {
+                        list.as_list()
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|kind| kind.as_enum_number() == Some(OWN_SESSION))
+                    })
+                })
+            })
+            .unwrap_or(false);
+        if admits && rule.has_field_by_name("protected") {
+            into.insert(format!("/{}/{}", service.full_name(), method.name()));
+        }
+    }
+}
 
 /// Whether the browser RPC `method` (its gRPC path) declares that it may
 /// complete a pending sign-in (`sid.v1.common.ProtectedRule.sign_in_step`,

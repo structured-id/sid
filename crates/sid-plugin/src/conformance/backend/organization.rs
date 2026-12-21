@@ -168,4 +168,69 @@ pub async fn test_instance_organization_and_clients(backend: &dyn StorageBackend
             .org_id,
         Some(recipient)
     );
+
+    // Its clients' names are read by organization: only the organizations
+    // asked for, each name with its organization, none for one without
+    // clients. Bug prevented: naming the recipients by reading every client
+    // of the installation.
+    let mut second = create_test_oauth2_client(&format!("recipient-{}", uuid::Uuid::now_v7()));
+    second.org_id = Some(recipient);
+    second.client_name = "Another site".into();
+    store_client(backend, &second, test_audit()).await.unwrap();
+    let mut expected = vec![
+        (recipient, theirs.client_name.clone()),
+        (recipient, second.client_name.clone()),
+    ];
+    expected.sort();
+    assert_eq!(
+        backend
+            .oauth2_client_names_of(&[recipient, further.id])
+            .await
+            .unwrap(),
+        expected
+    );
+    assert!(
+        backend
+            .oauth2_client_names_of(&[further.id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        backend
+            .oauth2_client_names_of(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Asked in any order, an organization repeated, the answer is in one
+    // order (organization, then name) and names each client once; two
+    // clients of one organization with the same name stay two entries.
+    let mut namesake = create_test_oauth2_client(&format!("recipient-{}", uuid::Uuid::now_v7()));
+    namesake.org_id = Some(further.id);
+    namesake.client_name = "Shared name".into();
+    store_client(backend, &namesake, test_audit())
+        .await
+        .unwrap();
+    let mut twin = create_test_oauth2_client(&format!("recipient-{}", uuid::Uuid::now_v7()));
+    twin.org_id = Some(further.id);
+    twin.client_name = "Shared name".into();
+    store_client(backend, &twin, test_audit()).await.unwrap();
+    let (low, high) = if recipient.into_uuid() < further.id.into_uuid() {
+        (recipient, further.id)
+    } else {
+        (further.id, recipient)
+    };
+    let mut all = expected.clone();
+    all.push((further.id, "Shared name".into()));
+    all.push((further.id, "Shared name".into()));
+    all.sort_by(|(a, x), (b, y)| a.into_uuid().cmp(&b.into_uuid()).then_with(|| x.cmp(y)));
+    assert_eq!(
+        backend
+            .oauth2_client_names_of(&[high, low, high])
+            .await
+            .unwrap(),
+        all
+    );
 }
