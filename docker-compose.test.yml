@@ -49,7 +49,7 @@ services:
     # stack is one local trust domain, reached only from this machine.
     command: ["serve", "--addr", "[::]:7080", "--data", "/data", "--client-access", "trusted"]
     ports:
-      - "7099:7080"
+      - "127.0.0.1:7099:7080"
     # The image runs as a non-root user; a world-writable tmpfs lets it write
     # its data. Podman refuses uid=/gid= tmpfs options, mode= both accept.
     tmpfs:
