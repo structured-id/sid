@@ -45,7 +45,6 @@ pub mod dpop;
 pub mod durable_work;
 pub mod email_provider;
 pub mod enforcement;
-pub mod enterprise_registration;
 pub mod entry_connection;
 pub mod event;
 pub mod instance_secret;
@@ -174,7 +173,6 @@ pub use email_provider::{
     EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
 };
 pub use enforcement::{EnforcementAction, EnforcementDecision, PolicyViolation, RequiredAction};
-pub use enterprise_registration::{EnterpriseId, EnterpriseRegistration};
 pub use entry_connection::{
     ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection, EntryHandle,
 };
