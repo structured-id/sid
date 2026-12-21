@@ -680,6 +680,7 @@ impl EntryConnections {
                 && set.client_id == authority.client_id
                 && set.client_registration == authority.client_registration
                 && set.callback == callback
+                && set.use_return == authority.use_return
             {
                 Ok(set)
             } else {

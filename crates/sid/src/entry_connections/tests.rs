@@ -297,12 +297,14 @@ const USE_RETURN: &str = "https://central.sid.example.com/corporate-use/return";
 const PROVISIONED_ISSUER: &str =
     "https://central.sid.example.com/i/fedcba9876543210fedcba9876543210";
 
-/// The provisioned authority keeps the use return its provisioning supplied,
-/// and a repeated provisioning, even with another value, keeps the first: a
-/// holder is never sent back to an address the authority did not state
-/// first. An administrator's connection has none, and a value that is not
-/// an https URL without query or fragment is refused, so the continuation
-/// appended to it is its only parameter.
+/// The provisioned authority keeps the use return its provisioning supplied.
+/// A repeated provisioning with the same value answers the stored connection;
+/// one with another value is another registration, refused, and the stored
+/// one stays: a holder is never sent back to an address the authority did
+/// not state first, and the caller is never told its address was set. An
+/// administrator's connection has none, and a value that is not an https URL
+/// without query or fragment is refused, so the continuation appended to it
+/// is its only parameter.
 #[tokio::test]
 async fn the_provisioned_use_return_is_kept_as_first_stated() {
     let i = installed().await;
@@ -312,7 +314,14 @@ async fn the_provisioned_use_return_is_kept_as_first_stated() {
         .await
         .unwrap();
     assert_eq!(set.use_return.as_deref(), Some(USE_RETURN));
-    let again = i
+    assert_eq!(
+        i.connections
+            .provision("provisioning", &i.issuer, i.authority(PROVISIONED_ISSUER))
+            .await
+            .unwrap(),
+        set
+    );
+    let elsewhere = i
         .connections
         .provision(
             "provisioning",
@@ -322,9 +331,15 @@ async fn the_provisioned_use_return_is_kept_as_first_stated() {
                 ..i.authority(PROVISIONED_ISSUER)
             },
         )
-        .await
-        .unwrap();
-    assert_eq!(again.use_return.as_deref(), Some(USE_RETURN));
+        .await;
+    assert!(
+        matches!(elsewhere, Err(EntryConnectionError::Established)),
+        "{elsewhere:?}"
+    );
+    assert_eq!(
+        i.connections.provisioned(&i.issuer).await.unwrap(),
+        Some(set.clone())
+    );
     let created = i.create("create-1", OUTSIDE).await;
     let handle = EntryHandle::parse(&created.handle).unwrap();
     assert_eq!(
@@ -717,7 +732,15 @@ async fn the_provisioned_authority_is_set_once_and_not_an_administrators() {
     other_client.client_id = "another-client".into();
     let mut other_purpose = i.authority(AUTHORITY);
     other_purpose.client_registration = ClientRegistration::Ordinary;
-    for other in [other_client, other_purpose] {
+    // The same client returning uses to another address, or to none, is
+    // another registration too. Bug prevented: a repeat with another return
+    // address answered as the stored connection, so the caller believed the
+    // site returned uses where it never will.
+    let mut other_return = i.authority(AUTHORITY);
+    other_return.use_return = Some("https://central.sid.example.com/other/return".into());
+    let mut no_return = i.authority(AUTHORITY);
+    no_return.use_return = None;
+    for other in [other_client, other_purpose, other_return, no_return] {
         assert!(matches!(
             i.connections
                 .provision("installation", &i.issuer, other)
