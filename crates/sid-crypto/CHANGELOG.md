@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/structured-id/sid/compare/sid-crypto-v0.1.6...sid-crypto-v0.1.7) - 2026-12-21
+
+### Added
+
+- *(storage)* one approved disclosure per Binding, committed by its evidence owner ([#1152](https://github.com/structured-id/sid/pull/1152))
+
 ## [0.1.6](https://github.com/structured-id/sid/compare/sid-crypto-v0.1.5...sid-crypto-v0.1.6) - 2026-12-16
 
 ### Added
