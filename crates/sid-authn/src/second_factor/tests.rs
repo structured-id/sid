@@ -731,6 +731,100 @@ async fn a_removed_totp_stops_verifying_and_a_retry_answers_alike() {
     ));
 }
 
+/// A TOTP enrolled again after the account's last factor was removed keeps
+/// the active recovery-code set it still holds: the codes are a fallback the
+/// account already has, and enrollment does not silently replace them
+/// (mfa-step-up.md, recovery codes). Bug prevented: the codes the user saved
+/// stopping working because a new factor was enrolled.
+#[tokio::test]
+async fn a_new_totp_keeps_the_recovery_codes_the_account_holds() {
+    let f = fixture().await;
+    let alice = account(&f).await;
+    let (_, first) = enrolled(&f, alice).await;
+    let codes = recovery_set_of(&f, alice).await;
+    let context = operation(&f, "remove-1").await;
+    remove(&f, alice, first.credential_id, &context)
+        .await
+        .unwrap();
+
+    f.factors
+        .totp_enrollment_start(&f.store, alice, "alice".into())
+        .await
+        .unwrap();
+    let secret = f.factors.take_totp_enrollment(alice).await.unwrap();
+    // The account's current step was spent by the first enrollment.
+    let code = crate::generate_next_totp(&secret);
+    let again = f
+        .factors
+        .enroll_totp(&f.store, f.keys.as_ref(), alice, &secret, &code)
+        .await
+        .unwrap();
+    assert!(again.recovery_codes.is_empty(), "no new codes are issued");
+    assert_eq!(recovery_set_of(&f, alice).await, codes, "the set is kept");
+    assert_eq!(codes_left(&f.store, alice).await.unwrap(), 10);
+}
+
+/// A TOTP enrolled again after the last factor was removed issues a new set
+/// when the set the account still holds has no code left: an exhausted set
+/// stays active after its last spend, and keeping it would leave the
+/// account with no recovery fallback. Bug prevented: re-enrollment treating
+/// an empty set as codes the account holds.
+#[tokio::test]
+async fn a_new_totp_replaces_an_exhausted_recovery_set() {
+    let f = fixture().await;
+    let alice = account(&f).await;
+    let (_, first) = enrolled(&f, alice).await;
+    for code in &first.recovery_codes {
+        let (spend, _) = f
+            .factors
+            .recovery_spend(&f.store, alice, code)
+            .await
+            .unwrap();
+        assert!(
+            f.store
+                .replace_credential_data(
+                    spend.spend.credential,
+                    &spend.spend.read,
+                    &spend.spend.left,
+                    ctx(),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(codes_left(&f.store, alice).await.unwrap(), 0);
+    let context = operation(&f, "remove-1").await;
+    remove(&f, alice, first.credential_id, &context)
+        .await
+        .unwrap();
+
+    f.factors
+        .totp_enrollment_start(&f.store, alice, "alice".into())
+        .await
+        .unwrap();
+    let secret = f.factors.take_totp_enrollment(alice).await.unwrap();
+    let code = crate::generate_next_totp(&secret);
+    let again = f
+        .factors
+        .enroll_totp(&f.store, f.keys.as_ref(), alice, &secret, &code)
+        .await
+        .unwrap();
+    assert_eq!(again.recovery_codes.len(), 10, "a new set is issued");
+    assert_eq!(codes_left(&f.store, alice).await.unwrap(), 10);
+}
+
+/// The id of `owner`'s active recovery-code set.
+async fn recovery_set_of(f: &Fixture, owner: ProfileId) -> CredentialId {
+    f.store
+        .get_credentials_by_profile(owner, Some(CredentialType::Recovery))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.status.is_active())
+        .expect("an active recovery set")
+        .id
+}
+
 /// Another account's factor reads as not found, so its id reveals nothing,
 /// and a password is not a second factor to remove.
 #[tokio::test]
