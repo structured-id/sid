@@ -764,6 +764,55 @@ async fn a_new_totp_keeps_the_recovery_codes_the_account_holds() {
     assert_eq!(codes_left(&f.store, alice).await.unwrap(), 10);
 }
 
+/// A TOTP enrolled again after the last factor was removed issues a new set
+/// when the set the account still holds has no code left: an exhausted set
+/// stays active after its last spend, and keeping it would leave the
+/// account with no recovery fallback. Bug prevented: re-enrollment treating
+/// an empty set as codes the account holds.
+#[tokio::test]
+async fn a_new_totp_replaces_an_exhausted_recovery_set() {
+    let f = fixture().await;
+    let alice = account(&f).await;
+    let (_, first) = enrolled(&f, alice).await;
+    for code in &first.recovery_codes {
+        let (spend, _) = f
+            .factors
+            .recovery_spend(&f.store, alice, code)
+            .await
+            .unwrap();
+        assert!(
+            f.store
+                .replace_credential_data(
+                    spend.spend.credential,
+                    &spend.spend.read,
+                    &spend.spend.left,
+                    ctx(),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(codes_left(&f.store, alice).await.unwrap(), 0);
+    let context = operation(&f, "remove-1").await;
+    remove(&f, alice, first.credential_id, &context)
+        .await
+        .unwrap();
+
+    f.factors
+        .totp_enrollment_start(&f.store, alice, "alice".into())
+        .await
+        .unwrap();
+    let secret = f.factors.take_totp_enrollment(alice).await.unwrap();
+    let code = crate::generate_next_totp(&secret);
+    let again = f
+        .factors
+        .enroll_totp(&f.store, f.keys.as_ref(), alice, &secret, &code)
+        .await
+        .unwrap();
+    assert_eq!(again.recovery_codes.len(), 10, "a new set is issued");
+    assert_eq!(codes_left(&f.store, alice).await.unwrap(), 10);
+}
+
 /// The id of `owner`'s active recovery-code set.
 async fn recovery_set_of(f: &Fixture, owner: ProfileId) -> CredentialId {
     f.store

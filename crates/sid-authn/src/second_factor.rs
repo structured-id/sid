@@ -356,8 +356,8 @@ impl<O: FactorOwner> FactorCeremonies<O> {
     }
 
     /// The write storing `prepared` for an account holding `credentials`
-    /// now: when neither an active second factor nor active recovery codes
-    /// are among them, the first factor comes with a new set of recovery
+    /// now: when neither an active second factor nor an active recovery set
+    /// with a code left is among them, the first factor comes with a new set of recovery
     /// codes, stored with it, since a factor without its codes could not be
     /// enrolled again to get them.
     pub fn plan_totp(
@@ -382,10 +382,18 @@ impl<O: FactorOwner> FactorCeremonies<O> {
                 "first_mfa": first_mfa,
             }));
         // Codes the account still holds stay: they are its fallback, not a
-        // factor, and enrollment does not silently replace them.
-        let holds_codes = credentials
+        // factor, and enrollment does not silently replace them. A set whose
+        // last code was spent stays active but holds none, and is replaced.
+        let mut holds_codes = false;
+        for set in credentials
             .iter()
-            .any(|c| c.credential_type == CredentialType::Recovery && c.status.is_active());
+            .filter(|c| c.credential_type == CredentialType::Recovery && c.status.is_active())
+        {
+            if !recovery_hashes(set)?.is_empty() {
+                holds_codes = true;
+                break;
+            }
+        }
         let (recovery_codes, recovery) = if first_mfa && !holds_codes {
             let (plaintext, set) = recovery_set(owner)?;
             (plaintext, Some(set))
