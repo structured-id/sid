@@ -726,6 +726,7 @@ pub(super) fn held_claim_values(
             values: Vec::new(),
             confirmed: Vec::new(),
             whole: false,
+            uses: Some(Vec::new()),
         });
     };
     claim_profile(tx, profile)?;

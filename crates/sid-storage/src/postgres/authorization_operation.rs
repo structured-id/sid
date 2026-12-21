@@ -152,6 +152,7 @@ pub(super) async fn shared_values(
             values: Vec::new(),
             confirmed: Vec::new(),
             whole: false,
+            uses: Some(Vec::new()),
         });
     };
     let email = sqlx::query_as::<_, crate::pg_row::ProfileEmailRow>(

@@ -363,6 +363,7 @@ impl OAuth {
                 values: Vec::new(),
                 confirmed: Vec::new(),
                 whole: true,
+                uses: None,
             });
         };
         let admitted = if found.profile.profile_type == sid_core::models::ProfileType::Federated {
@@ -455,7 +456,19 @@ impl OAuth {
                     return Ok(held);
                 }
             };
-            let Some(updates) = current.subscribed_delivery_from(&current_values) else {
+            // The client's uses: one per resource it was granted. A revision
+            // received whole by another use proves nothing about this one.
+            let scopes: Vec<[u8; 32]> = current
+                .scope_grants
+                .iter()
+                .map(|g| {
+                    crate::federated_admission::use_scope(
+                        &current.client_id,
+                        Some(&g.resource_id.to_string()),
+                    )
+                })
+                .collect();
+            let Some(updates) = current.subscribed_delivery_from(&current_values, &scopes) else {
                 return Ok(held);
             };
             // Delivered with the token the sign-in issues.

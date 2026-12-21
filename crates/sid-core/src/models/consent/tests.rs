@@ -243,6 +243,7 @@ fn held(values: Vec<(&'static str, DisclosedValue)>) -> ClaimValues {
         values,
         confirmed: Vec::new(),
         whole: true,
+        uses: None,
     }
 }
 
@@ -653,16 +654,49 @@ fn test_a_federated_reference_answers_only_from_its_kept_disclosure() {
     assert!(own.whole);
 }
 
-/// A subscription of an admitted outside identity follows only a whole
-/// snapshot: after a lost whole answer, a part of a newer revision showing
-/// only the phone rewrites nothing, neither erasing the subscribed name nor
-/// answering it from the older revision; a whole snapshot of that revision
-/// delivers the new phone and the name's removal together. Bug prevented: a
-/// partial disclosure read as the deletion of what it did not show.
+/// `kept` as received whole for each use of `whole` with the request it
+/// names (data claims without a verification requirement).
+fn whole_for(
+    mut kept: super::super::admitted_disclosure::AdmittedDisclosure,
+    whole: &[([u8; 32], &[&str])],
+) -> super::super::admitted_disclosure::AdmittedDisclosure {
+    use super::super::admitted_disclosure::{KeptClaim, UseDecision};
+    kept.decisions = whole
+        .iter()
+        .map(|(scope, names)| UseDecision {
+            scope: *scope,
+            whole_for: Some(
+                names
+                    .iter()
+                    .map(|name| KeptClaim {
+                        name: (*name).into(),
+                        attestation: false,
+                        requires_verification: false,
+                    })
+                    .collect(),
+            ),
+            declined: Vec::new(),
+        })
+        .collect();
+    kept.decisions.sort_by(|a, b| a.scope.cmp(&b.scope));
+    kept
+}
+
+/// A subscription of an admitted outside identity follows only a snapshot
+/// whole for its own use: after a lost whole answer, a part of a newer
+/// revision showing only the phone rewrites nothing, neither erasing the
+/// subscribed name nor answering it from the older revision. The same
+/// revision received whole by another use Y, or by this use X for a request
+/// that did not name the name, still rewrites nothing of X's consent: what
+/// X was answered with says nothing about the name. A whole snapshot of that
+/// revision for X's own request delivers the new phone and the name's
+/// removal together. Bug prevented: a partial disclosure, or another use's
+/// whole one, read as the deletion of what X was not shown.
 #[test]
 fn test_a_partial_disclosure_rewrites_no_subscription() {
     let mut reference = super::super::Profile::new(None::<&str>);
     reference.profile_type = super::super::ProfileType::Federated;
+    let (x, y) = ([0x0a; 32], [0x0b; 32]);
     let mut c = make_consent();
     share(
         &mut c,
@@ -681,13 +715,43 @@ fn test_a_partial_disclosure_rewrites_no_subscription() {
 
     let part = admitted(&reference, 2, false, &[("phone_number", "+380507654321")]);
     assert_eq!(
-        c.subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part))),
+        c.subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part)), &[x]),
         None
     );
 
-    let whole = admitted(&reference, 2, true, &[("phone_number", "+380507654321")]);
+    // Revision 2 received whole by Y, and by X only for the phone: X's
+    // consent keeps the name it holds, and its answer withholds it rather
+    // than answering it from the older revision.
+    let revision = admitted(&reference, 2, true, &[("phone_number", "+380507654321")]);
+    for others in [
+        whole_for(revision.clone(), &[(y, &["phone_number"])]),
+        whole_for(
+            revision.clone(),
+            &[(x, &["phone_number"]), (y, &["given_name", "phone_number"])],
+        ),
+    ] {
+        let values = claim_values(&reference, None, None, Some(&others));
+        assert_eq!(c.subscribed_delivery_from(&values, &[x]), None);
+        let given = |consent: &ConsentRecord| {
+            consent
+                .grants
+                .iter()
+                .find(|g| g.claim_name == "given_name")
+                .unwrap()
+                .disclosed
+                .clone()
+        };
+        assert_eq!(given(&c), Some(value("Dmitry")), "X's consent is unchanged");
+        assert_eq!(
+            given(&c.within(&values)),
+            None,
+            "and its answer withholds it"
+        );
+    }
+
+    let whole = whole_for(revision, &[(x, &["given_name", "phone_number"])]);
     let delivered = c
-        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&whole)))
+        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&whole)), &[x])
         .unwrap();
     assert_eq!(
         delivered,
@@ -713,7 +777,10 @@ fn test_a_partial_disclosure_rewrites_no_subscription() {
         &[("given_name", "Vasily"), ("phone_number", "+380501234567")],
     );
     let delivered = c
-        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&part_with_all)))
+        .subscribed_delivery_from(
+            &claim_values(&reference, None, None, Some(&part_with_all)),
+            &[x],
+        )
         .unwrap();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].next, Some(value("Vasily")));
@@ -753,21 +820,32 @@ fn test_a_partial_disclosure_rewrites_no_subscription() {
         ],
     );
     assert_eq!(
-        v.subscribed_delivery_from(&claim_values(&reference, None, None, Some(&bare_part))),
+        v.subscribed_delivery_from(
+            &claim_values(&reference, None, None, Some(&bare_part)),
+            &[x]
+        ),
         None,
         "a part without the verification rewrites nothing"
     );
-    let bare_whole = admitted(
-        &reference,
-        4,
-        true,
-        &[
-            ("email", "alice@sid.example.com"),
-            ("phone_number", "+380507654321"),
-        ],
+    let mut bare_whole = whole_for(
+        admitted(
+            &reference,
+            4,
+            true,
+            &[
+                ("email", "alice@sid.example.com"),
+                ("phone_number", "+380507654321"),
+            ],
+        ),
+        &[(x, &["email", "phone_number"])],
     );
+    // X's request asked for the email's verification, not its value.
+    bare_whole.decisions[0].whole_for.as_mut().unwrap()[0].attestation = true;
     let delivered = v
-        .subscribed_delivery_from(&claim_values(&reference, None, None, Some(&bare_whole)))
+        .subscribed_delivery_from(
+            &claim_values(&reference, None, None, Some(&bare_whole)),
+            &[x],
+        )
         .unwrap();
     assert!(
         delivered

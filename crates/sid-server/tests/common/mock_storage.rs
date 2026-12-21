@@ -2059,6 +2059,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
                     values: Vec::new(),
                     confirmed: Vec::new(),
                     whole: false,
+                    uses: Some(Vec::new()),
                 });
             if decided.shown(&values) != shown {
                 return Ok(DecisionOutcome::Stale);

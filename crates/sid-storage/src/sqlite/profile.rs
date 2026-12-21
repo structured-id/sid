@@ -434,6 +434,7 @@ impl SqliteBackend {
                 values: Vec::new(),
                 confirmed: Vec::new(),
                 whole: false,
+                uses: Some(Vec::new()),
             });
         };
         let admitted = if found.profile.profile_type == sid_core::models::ProfileType::Federated {
