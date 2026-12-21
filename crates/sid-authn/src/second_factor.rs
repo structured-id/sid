@@ -168,6 +168,28 @@ pub struct TotpEnrolled {
     pub recovery_codes: Vec<String>,
 }
 
+/// A TOTP seed whose enrollment code was accepted, sealed for its account:
+/// the credential its enrollment stores. Only [`FactorCeremonies::prepare_totp`]
+/// makes one, so no seed is stored without its code.
+pub struct PreparedTotp<O> {
+    credential: Credential<O>,
+}
+
+impl<O> PreparedTotp<O> {
+    pub fn credential(&self) -> &Credential<O> {
+        &self.credential
+    }
+}
+
+/// The write enrolling a [`PreparedTotp`]: the recovery-code set stored with
+/// it when it is the account's first second factor, the audit and event it
+/// commits with, and what the caller is answered once it commits.
+pub struct TotpPlan<O> {
+    pub recovery: Option<Credential<O>>,
+    pub ctx: MutationContext,
+    pub enrolled: TotpEnrolled,
+}
+
 /// The second-factor ceremonies of one authority, with the enrollments
 /// started and not yet finished.
 pub struct FactorCeremonies<O> {
@@ -296,29 +318,62 @@ impl<O: FactorOwner> FactorCeremonies<O> {
         secret: &[u8],
         code: &str,
     ) -> Result<TotpEnrolled, FactorError> {
+        let prepared = self.prepare_totp(keys, owner, secret, code).await?;
+        let active = credentials.get_credentials_by_profile(owner, None).await?;
+        let plan = self.plan_totp(&prepared, &active)?;
+        credentials
+            .enroll_credential(&prepared.credential, plan.recovery.as_ref(), plan.ctx)
+            .await?;
+        tracing::info!("TOTP enrolled for {} {}", self.account_kind, owner);
+        Ok(plan.enrolled)
+    }
+
+    /// Accept `code` from the new authenticator of `owner`'s `secret`, spent
+    /// like any accepted one, and seal the seed for that account: the
+    /// credential an enrollment of it stores. A host that rechecks its
+    /// authority in the transaction storing it plans that write with
+    /// [`Self::plan_totp`] against the credentials it reads there.
+    pub async fn prepare_totp(
+        &self,
+        keys: &dyn KeyManager,
+        owner: O,
+        secret: &[u8],
+        code: &str,
+    ) -> Result<PreparedTotp<O>, FactorError> {
         self.accept_totp(owner, secret, code).await?;
         // The seed is stored only sealed, bound to this account.
         let sealed =
             crate::sealed_secret::seal(keys, &crate::sealed_secret::totp_context(owner), secret)
                 .await?;
-        let credential = Credential::new(
-            owner,
-            CredentialType::Totp,
-            CredentialData::new(sealed),
-            Some("TOTP Authenticator".to_string()),
-        );
-        let credential_id = credential.id;
-        let first_mfa = !credentials
-            .get_credentials_by_profile(owner, None)
-            .await?
-            .into_iter()
-            .any(|c| {
-                matches!(
-                    c.credential_type,
-                    CredentialType::Totp | CredentialType::WebAuthn
-                ) && c.status.is_active()
-                    && c.id != credential_id
-            });
+        Ok(PreparedTotp {
+            credential: Credential::new(
+                owner,
+                CredentialType::Totp,
+                CredentialData::new(sealed),
+                Some("TOTP Authenticator".to_string()),
+            ),
+        })
+    }
+
+    /// The write storing `prepared` for an account holding `credentials`
+    /// now: when neither an active second factor nor active recovery codes
+    /// are among them, the first factor comes with a new set of recovery
+    /// codes, stored with it, since a factor without its codes could not be
+    /// enrolled again to get them.
+    pub fn plan_totp(
+        &self,
+        prepared: &PreparedTotp<O>,
+        credentials: &[Credential<O>],
+    ) -> Result<TotpPlan<O>, FactorError> {
+        let owner = prepared.credential.profile_id;
+        let credential_id = prepared.credential.id;
+        let first_mfa = !credentials.iter().any(|c| {
+            matches!(
+                c.credential_type,
+                CredentialType::Totp | CredentialType::WebAuthn
+            ) && c.status.is_active()
+                && c.id != credential_id
+        });
         let enrolled = Event::new(&self.issuer, event_types::MFA_ENROLLED)
             .with_subject(self.subject(owner))
             .with_data(serde_json::json!({
@@ -326,9 +381,12 @@ impl<O: FactorOwner> FactorCeremonies<O> {
                 "credential_id": credential_id.0.to_string(),
                 "first_mfa": first_mfa,
             }));
-        // The first factor comes with recovery codes, stored with it: a
-        // factor without its codes could not be enrolled again to get them.
-        let (recovery_codes, recovery_set) = if first_mfa {
+        // Codes the account still holds stay: they are its fallback, not a
+        // factor, and enrollment does not silently replace them.
+        let holds_codes = credentials
+            .iter()
+            .any(|c| c.credential_type == CredentialType::Recovery && c.status.is_active());
+        let (recovery_codes, recovery) = if first_mfa && !holds_codes {
             let (plaintext, set) = recovery_set(owner)?;
             (plaintext, Some(set))
         } else {
@@ -340,13 +398,13 @@ impl<O: FactorOwner> FactorCeremonies<O> {
             credential_id.0.to_string(),
         ))
         .with_work(enrolled.relay());
-        credentials
-            .enroll_credential(&credential, recovery_set.as_ref(), ctx)
-            .await?;
-        tracing::info!("TOTP enrolled for {} {}", self.account_kind, owner);
-        Ok(TotpEnrolled {
-            credential_id,
-            recovery_codes,
+        Ok(TotpPlan {
+            recovery,
+            ctx,
+            enrolled: TotpEnrolled {
+                credential_id,
+                recovery_codes,
+            },
         })
     }
 
