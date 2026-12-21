@@ -152,6 +152,27 @@ check_engine_closure() {
   done
 }
 
+# The engine package uses the database handle its host opened: it enables no
+# feature of CoordiNode's engine, so a host that leaves out multi-namespace
+# tenancy gets an engine without it.
+check_engine_features() {
+  local graph found
+  if ! graph="$(cargo tree --locked -p sid-storage --no-default-features \
+    --features storage-coordinode -e normal,build,features -i coordinode-embed --prefix none)"; then
+    echo "FAIL engine features: the feature graph could not be read"
+    fail=1
+    return
+  fi
+  found="$(printf '%s\n' "$graph" | grep -E '^coordinode-embed feature "(default|tenancy)"' || true)"
+  if [[ -n "$found" ]]; then
+    echo "FAIL engine features: sid-storage enables CoordiNode engine features:"
+    echo "$found" | sed 's/^/    /'
+    fail=1
+  else
+    echo "ok   engine features: sid-storage enables no CoordiNode engine feature"
+  fi
+}
+
 check_combos() {
   local part="${1:-1/1}" entry pkg flags targets index=0
   local m="${part%%/*}" n="${part#*/}"
@@ -329,7 +350,7 @@ check_crypto_closures() {
 }
 
 case "${1:-all}" in
-  closure) check_closure; check_engine_closure ;;
+  closure) check_closure; check_engine_closure; check_engine_features ;;
   combos) check_combos "${2:-1/1}" ;;
   each) check_each ;;
   each-workspace) check_each_workspace "${2:-}" ;;
@@ -338,7 +359,7 @@ case "${1:-all}" in
   consumers) check_consumers ;;
   crypto) check_crypto_closures ;;
   transport) check_transport_closures ;;
-  all) check_closure; check_engine_closure; check_combos; check_each; check_consumers; check_crypto_closures; check_transport_closures ;;
+  all) check_closure; check_engine_closure; check_engine_features; check_combos; check_each; check_consumers; check_crypto_closures; check_transport_closures ;;
   *) echo "usage: $0 [closure|combos [M/N]|each|each-workspace [M/N]|each-server [M/N]|each-migrate|consumers|crypto|transport|all]"; exit 2 ;;
 esac
 

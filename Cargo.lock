@@ -1045,10 +1045,12 @@ checksum = "396de984970346b0d9e93d1415082923c679e5ae5c3ee3dcbd104f5610af126b"
 
 [[package]]
 name = "coordinode-client"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fc2e1a42b14a8e3dae1ca641f0a6aaae8e2ef5b979c9b86c682856465102ce0"
+checksum = "aedcae8f77afd58d65e9bf22a7ae8a9423cb5f4da67723a1249a9768941c38d4"
 dependencies = [
+ "h2",
+ "http-body",
  "parking_lot 0.13.0",
  "prost",
  "prost-types",
@@ -1064,9 +1066,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-cluster"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ad15c982d8fa6a5a0869da023315a95f13ae26f6b16657be866cc5e6304262f"
+checksum = "0cd542a6976da1390307790fbbe4a97e753af0585b1115f0118ba53f598019d5"
 dependencies = [
  "coordinode-storage",
  "parking_lot 0.13.0",
@@ -1079,9 +1081,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-core"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06c132ba6105287b2a3bff5a5e2713ca4ad88df430ea325ff64dfda72ddd4f53"
+checksum = "85eee02767ed633be71450fb46c72ca576eedb65c743c9e667adef2703b732fb"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1101,9 +1103,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-embed"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a988a406a6c87e8d851b6d028c59509e9a438c67a6434a1e6321e63c565dc0eb"
+checksum = "cdb7724cb954e19e0bfc6051ed8919315a9216f0ef2fdff6aee828c7d6856537"
 dependencies = [
  "coordinode-core",
  "coordinode-lsm-tree",
@@ -1127,9 +1129,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-lsm-tree"
-version = "8.1.1"
+version = "8.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f68cdad3dfb864c9fb1502046db7deac7e033f1c54ce9c77fb649f32c991767f"
+checksum = "f50bc26bf756f9799e560d02ea788f19a94334c9e1ea91029bbcc31ad0458ec2"
 dependencies = [
  "arc-swap",
  "cpufeatures 0.3.2",
@@ -1154,9 +1156,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-modality"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac722a083b02597e8e80db88ecd1871a1be9b700369572a7e286d394afbb9e76"
+checksum = "c9ef6b0d21ecf106315245fb167302aa3434878543d35bea9aa2151f235b3fd8"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1174,9 +1176,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-query"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "142fc2683ba01c2bb4e4ec8532938c0df07b9b469212915e58a6c87a8535827c"
+checksum = "f39948bdf8e1608226dddaf7bc5571e1dba9859555242179c0ec675254a5ffa2"
 dependencies = [
  "coordinode-cluster",
  "coordinode-core",
@@ -1207,9 +1209,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-replicate"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8e61606cb0d4376c2b5888cfc9dba174e8c1ef2612af601e0116a4f5dea77c1"
+checksum = "ea3b3539db65aa1ba21bc302686c99998e12c7549ecea817236586af27027d4e"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -1223,14 +1225,14 @@ dependencies = [
 
 [[package]]
 name = "coordinode-search"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b279c482a848ccd7824f6f51a64ed6f618bc2c4087ee55660bb01a0add641ba"
+checksum = "f289b9ac733f9b62cc0def0de77364919e60390690c4706a70fc623206d369aa"
 dependencies = [
  "aes-gcm",
  "coordinode-core",
  "coordinode-storage",
- "frostem 2.20261212.0",
+ "frostem 3.20261220.0",
  "hmac",
  "rand 0.10.5",
  "serde",
@@ -1243,9 +1245,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-storage"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b1d04eb08b1f0b59d88d27e03e0932b7b622578bfc2a6548789294af745cb9b"
+checksum = "1b117d3c49f2d7279191776d3be85b0db4b828c2d8bf779af56f1a33f4bf4736"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1275,9 +1277,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-vector"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61797f995d267a6d0dbaa8d51c8ab9a385661f53e93875069b0d3af4fd0154e2"
+checksum = "5f7b9647bdbd2cfbd68a6bf14608690a375a9c1a560a4f621807d330cba5abd3"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -2288,9 +2290,9 @@ checksum = "9e2488a10218a17366ce6bd38b6d081b4387a9548d350029db9feddc9bb44d6d"
 
 [[package]]
 name = "frostem"
-version = "2.20261212.0"
+version = "3.20261220.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5cfe4b5eacaaee147eed48b867f12314e59bde1fb66435ff6d2d2dcda52cb75"
+checksum = "61f07c27b9bfdfdbc320ed717dcd49688ae0d1e69564fd0779cbe762a682f51d"
 
 [[package]]
 name = "fs4"
