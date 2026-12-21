@@ -995,3 +995,41 @@ async fn a_caller_without_the_administrator_role_is_refused() {
         .await;
     assert!(matches!(created, Err(EntryConnectionError::Caller(_))));
 }
+
+/// The issuer's sign-in offers its federated entry while it has one a
+/// browser can take: an enabled connection an administrator registered for
+/// that issuer, entered by its name, or its provisioned authority. A disabled
+/// connection or an authority at a platform this build was not made for
+/// offers nothing. Bug prevented: a sign-in page listing an
+/// administrator's connection and offering no way to use it, because only the
+/// provisioned authority counted.
+#[tokio::test]
+async fn an_issuer_offers_its_entry_through_any_enabled_connection_of_its_own() {
+    let i = installed_for(Some(DEVELOPMENT)).await;
+    assert!(!i.connections.offers_entry(&i.issuer).await.unwrap());
+
+    let created = i.create("named", OUTSIDE).await;
+    assert!(i.connections.offers_entry(&i.issuer).await.unwrap());
+
+    i.update(
+        "disable",
+        UpdateEntryConnectionRequest {
+            handle: created.handle,
+            revision: 0,
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!i.connections.offers_entry(&i.issuer).await.unwrap());
+
+    // An authority provisioned at another platform is no entry here.
+    i.provisioned_at(&organization_at(PRODUCTION)).await;
+    assert!(!i.connections.offers_entry(&i.issuer).await.unwrap());
+
+    // The provisioned authority of this build's platform is an entry.
+    let i = installed_for(Some(DEVELOPMENT)).await;
+    i.provisioned_at(&organization_at(DEVELOPMENT)).await;
+    assert!(i.connections.offers_entry(&i.issuer).await.unwrap());
+}
