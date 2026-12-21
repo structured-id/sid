@@ -2028,7 +2028,7 @@ pub fn engine(
             resets: c.reset_mail.clone(),
         }),
         site_admissions: Some(Arc::new(sid::federation_site::AdmissionPublications::new(
-            Arc::new(federation_site(&c)),
+            Arc::new(federation_site(c)),
             build_platform_admissions()?,
         ))),
         audit_storage: c.audit_storage,

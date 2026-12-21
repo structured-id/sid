@@ -45,7 +45,7 @@ fn connection(n: u8, owner: ConnectionOwner) -> EntryConnection {
             .then(|| format!("https://source{n}.sid.example.com/corporate-use/return")),
         client_id: format!("client-{n}"),
         // Both purposes are kept as given.
-        client_registration: if n % 2 == 0 {
+        client_registration: if n.is_multiple_of(2) {
             ClientRegistration::FederationSite
         } else {
             ClientRegistration::Ordinary

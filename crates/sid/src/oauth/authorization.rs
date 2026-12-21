@@ -1156,8 +1156,7 @@ impl OAuth {
                 issuer,
                 client,
                 profile_id,
-                validated.nonce.as_deref(),
-                &validated.redirect_uri,
+                &validated,
                 (disclosure.as_ref(), openings, attested),
                 offered.as_ref(),
             )

@@ -525,8 +525,7 @@ impl OAuth {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         profile_id: ProfileId,
-        nonce: Option<&str>,
-        redirect_uri: &str,
+        request: &sid_authn::oauth2::ValidatedAuthorizeRequest,
         (disclosure, openings, attested): (
             Option<&SiteDisclosure>,
             &[sid_core::models::binding_disclosure::FieldOpening],
@@ -538,9 +537,10 @@ impl OAuth {
         if issuer.recipient_org == self.installation_org {
             return Ok(None);
         }
-        let (Some(presentations), Some(challenge)) =
-            (&self.presentations, nonce.filter(|n| !n.is_empty()))
-        else {
+        let (Some(presentations), Some(challenge)) = (
+            &self.presentations,
+            request.nonce.as_deref().filter(|n| !n.is_empty()),
+        ) else {
             return Ok(None);
         };
         // The proof names the subject the token will carry.
@@ -569,7 +569,7 @@ impl OAuth {
                 openings,
                 attested,
                 challenge,
-                verifier_context: redirect_uri,
+                verifier_context: &request.redirect_uri,
                 disclosure,
                 offered,
             })

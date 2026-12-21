@@ -328,7 +328,7 @@ fn with_decision(
             }
             None => next.push(decision.clone()),
         }
-        next.sort_by(|a, b| a.scope.cmp(&b.scope));
+        next.sort_by_key(|a| a.scope);
     }
     next
 }

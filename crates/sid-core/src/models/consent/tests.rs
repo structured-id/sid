@@ -678,7 +678,7 @@ fn whole_for(
             declined: Vec::new(),
         })
         .collect();
-    kept.decisions.sort_by(|a, b| a.scope.cmp(&b.scope));
+    kept.decisions.sort_by_key(|a| a.scope);
     kept
 }
 

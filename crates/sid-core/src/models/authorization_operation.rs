@@ -378,7 +378,7 @@ impl AuthorizationOperation {
             .filter(|g| {
                 !g.is_active()
                     && !choices.iter().any(|c| c.name == g.claim_name)
-                    && !absent.iter().any(|a| *a == g.claim_name)
+                    && !absent.contains(&g.claim_name)
             })
             .cloned()
             .collect();
