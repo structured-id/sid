@@ -148,7 +148,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -159,7 +159,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2097,7 +2097,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4001,7 +4001,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5407,7 +5407,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5465,7 +5465,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5962,7 +5962,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sid-admin"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "hex",
  "jiff 1.1.1",
@@ -5982,7 +5982,7 @@ dependencies = [
 
 [[package]]
 name = "sid-attestation"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6014,7 +6014,7 @@ dependencies = [
 
 [[package]]
 name = "sid-auth"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6057,7 +6057,7 @@ dependencies = [
 
 [[package]]
 name = "sid-auth-proxy"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6096,7 +6096,7 @@ dependencies = [
 
 [[package]]
 name = "sid-authn"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -6163,7 +6163,7 @@ dependencies = [
 
 [[package]]
 name = "sid-authz"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "async-trait",
  "cedar-policy",
@@ -6182,7 +6182,7 @@ dependencies = [
 
 [[package]]
 name = "sid-core"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "aes-gcm",
  "group",
@@ -6209,7 +6209,7 @@ dependencies = [
 
 [[package]]
 name = "sid-crypto"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -6247,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "sid-fed"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6277,7 +6277,7 @@ dependencies = [
 
 [[package]]
 name = "sid-i18n"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "pretty_assertions",
  "serde_json",
@@ -6308,7 +6308,7 @@ dependencies = [
 
 [[package]]
 name = "sid-infra"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -6358,7 +6358,7 @@ dependencies = [
 
 [[package]]
 name = "sid-keys"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "async-trait",
  "secrecy",
@@ -6372,7 +6372,7 @@ dependencies = [
 
 [[package]]
 name = "sid-migrate"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6405,7 +6405,7 @@ dependencies = [
 
 [[package]]
 name = "sid-notify"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6459,7 +6459,7 @@ dependencies = [
 
 [[package]]
 name = "sid-opaque-ke"
-version = "4.2.1"
+version = "4.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6505,7 +6505,7 @@ dependencies = [
 
 [[package]]
 name = "sid-org-crypto"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6544,7 +6544,7 @@ dependencies = [
 
 [[package]]
 name = "sid-plugin"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "async-trait",
  "futures",
@@ -6573,7 +6573,7 @@ dependencies = [
 
 [[package]]
 name = "sid-proto"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "glob",
  "jiff 1.1.1",
@@ -6591,7 +6591,7 @@ dependencies = [
 
 [[package]]
 name = "sid-proto-build"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "heck",
  "prost-reflect",
@@ -6600,7 +6600,7 @@ dependencies = [
 
 [[package]]
 name = "sid-scim"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "async-trait",
  "axum",
@@ -6631,7 +6631,7 @@ dependencies = [
 
 [[package]]
 name = "sid-serve"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "bytes",
  "prost-reflect",
@@ -6645,7 +6645,7 @@ dependencies = [
 
 [[package]]
 name = "sid-server"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6724,7 +6724,7 @@ dependencies = [
 
 [[package]]
 name = "sid-storage"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "async-trait",
  "coordinode-client",
@@ -6761,7 +6761,7 @@ dependencies = [
 
 [[package]]
 name = "sid-test-issuer"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "arc-swap",
  "ff",
@@ -6795,7 +6795,7 @@ dependencies = [
 
 [[package]]
 name = "sid-ui-host"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6837,7 +6837,7 @@ dependencies = [
 
 [[package]]
 name = "sid-voprf"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "curve25519-dalek 5.1.0",
  "derive-where",
@@ -7318,7 +7318,7 @@ dependencies = [
 
 [[package]]
 name = "structured-id"
-version = "0.2.94"
+version = "0.2.95"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -7707,10 +7707,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7719,7 +7719,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8724,7 +8724,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

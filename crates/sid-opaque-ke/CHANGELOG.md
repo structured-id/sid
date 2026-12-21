@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.3.0](https://github.com/structured-id/sid/compare/sid-opaque-ke-v4.2.1...sid-opaque-ke-v4.3.0) - 2026-12-21
+
+### Added
+
+- *(storage)* one approved disclosure per Binding, committed by its evidence owner ([#1152](https://github.com/structured-id/sid/pull/1152))
+
 ## [4.2.1](https://github.com/structured-id/sid/compare/sid-opaque-ke-v4.2.0...sid-opaque-ke-v4.2.1) - 2026-11-06
 
 ### Fixed
