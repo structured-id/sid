@@ -43,10 +43,13 @@ services:
   # A separately running CoordiNode server for the storage adapter's network
   # placement; each scenario works in a namespace of its own on it.
   coordinode-test:
-    image: ghcr.io/structured-world/coordinode:0.17
+    image: ghcr.io/structured-world/coordinode:0.18
     container_name: sid-test-coordinode
+    # The server refuses to start until client access is chosen. The test
+    # stack is one local trust domain, reached only from this machine.
+    command: ["serve", "--addr", "[::]:7080", "--data", "/data", "--client-access", "trusted"]
     ports:
-      - "7099:7080"
+      - "127.0.0.1:7099:7080"
     # The image runs as a non-root user; a world-writable tmpfs lets it write
     # its data. Podman refuses uid=/gid= tmpfs options, mode= both accept.
     tmpfs:
