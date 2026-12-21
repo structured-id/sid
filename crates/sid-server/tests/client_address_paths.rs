@@ -97,7 +97,12 @@ async fn http_port(bind: &str) -> String {
         .unwrap()
         .expect("a bind address gives a transcoder");
     let routes = tonic::service::Routes::new(OperationServiceServer::new(Probe));
-    let upstream = sid_server::serve::transcoder_upstream(routes, issuers, Vec::new());
+    let upstream = sid_server::serve::transcoder_upstream(
+        routes,
+        issuers,
+        Vec::new(),
+        std::sync::Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
+    );
     tokio::spawn(async move {
         sid_infra::http::serve_on(
             &proxy,

@@ -300,7 +300,12 @@ async fn serving(
         .unwrap()
         .expect("a bind address gives a transcoder");
     // The server's own composition of what the transcoder calls.
-    let routes = sid_server::serve::transcoder_upstream(routes, issuers, Vec::new());
+    let routes = sid_server::serve::transcoder_upstream(
+        routes,
+        issuers,
+        Vec::new(),
+        std::sync::Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
+    );
     // Bound before the task starts: a request queues until it is accepted.
     // Serves until the test's runtime ends.
     tokio::spawn(async move {

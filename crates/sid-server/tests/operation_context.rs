@@ -109,6 +109,7 @@ async fn over_http() -> String {
             common::test_key_manager(),
         )),
         Vec::new(),
+        Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
     );
     tokio::spawn(async move {
         sid_infra::http::serve_on(
