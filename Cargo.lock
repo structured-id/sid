@@ -148,7 +148,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -159,7 +159,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1045,9 +1045,9 @@ checksum = "396de984970346b0d9e93d1415082923c679e5ae5c3ee3dcbd104f5610af126b"
 
 [[package]]
 name = "coordinode-client"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aedcae8f77afd58d65e9bf22a7ae8a9423cb5f4da67723a1249a9768941c38d4"
+checksum = "9fb736d06c8164a4d8e34bfc51baa794fbc8a5ec27a0224499d9bfb882ee288f"
 dependencies = [
  "h2",
  "http-body",
@@ -1056,8 +1056,11 @@ dependencies = [
  "prost-types",
  "rand 0.10.5",
  "rmpv",
+ "rustls",
+ "sid-crypto",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-prost",
@@ -1066,9 +1069,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-cluster"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cd542a6976da1390307790fbbe4a97e753af0585b1115f0118ba53f598019d5"
+checksum = "0537a8e79b145dad7fe83d823d6be2064d608f970dc13c7bdc09114677d5b81d"
 dependencies = [
  "coordinode-storage",
  "parking_lot 0.13.0",
@@ -1081,9 +1084,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-core"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85eee02767ed633be71450fb46c72ca576eedb65c743c9e667adef2703b732fb"
+checksum = "d2f52cdcafc1a09a387c16762c964076f1ed55f6866dd7432b5918ca2cde4ee5"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1103,9 +1106,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-embed"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb7724cb954e19e0bfc6051ed8919315a9216f0ef2fdff6aee828c7d6856537"
+checksum = "a3249fa6768f59e4c869c837b9ba23a15cd7b2d10db7299111a773bb0004acbe"
 dependencies = [
  "coordinode-core",
  "coordinode-lsm-tree",
@@ -1156,9 +1159,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-modality"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9ef6b0d21ecf106315245fb167302aa3434878543d35bea9aa2151f235b3fd8"
+checksum = "d49e3bb4b00acdd5b67a9636f23351f7f5bede18d27fa548beacd958e55c56c5"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1176,9 +1179,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-query"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f39948bdf8e1608226dddaf7bc5571e1dba9859555242179c0ec675254a5ffa2"
+checksum = "c0b92e7a56dd05c0696eaae3406f77a0c8edfb06dbee9f9fdf395ab4a6578b63"
 dependencies = [
  "coordinode-cluster",
  "coordinode-core",
@@ -1209,9 +1212,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-replicate"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea3b3539db65aa1ba21bc302686c99998e12c7549ecea817236586af27027d4e"
+checksum = "62ebbe115c51c2b401435fed995cb9b08882d4971be87df84178308f271f98a5"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -1225,9 +1228,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-search"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f289b9ac733f9b62cc0def0de77364919e60390690c4706a70fc623206d369aa"
+checksum = "a0c8be4638f97d9cbc73433c02b7d9021c487a6bb231acc2947f245de861182e"
 dependencies = [
  "aes-gcm",
  "coordinode-core",
@@ -1245,9 +1248,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-storage"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b117d3c49f2d7279191776d3be85b0db4b828c2d8bf779af56f1a33f4bf4736"
+checksum = "5e6ccf1c10cad358aefd5d7cf482737c75f739dec98d2b5ee6bdd10e67188ecb"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1277,9 +1280,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-vector"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f7b9647bdbd2cfbd68a6bf14608690a375a9c1a560a4f621807d330cba5abd3"
+checksum = "8c20a8d8f4c8219a2c9d20e2e8ac10a4cbc54d9c3b24237767785d7656484d6b"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -2097,7 +2100,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4001,7 +4004,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5407,7 +5410,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5465,7 +5468,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7710,7 +7713,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7719,7 +7722,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8724,7 +8727,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

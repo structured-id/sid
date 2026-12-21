@@ -253,12 +253,14 @@ sid-auth = { path = "crates/sid-auth" }
 sid-infra = { path = "crates/sid-infra" }
 sid-serve = { path = "crates/sid-serve" }
 
-# The workspace and the ZKPP submodule name the published OPAQUE crates;
-# inside this workspace both build against their sources here, the same code
-# the server uses. A patch applies only here, never to a consumer.
+# The workspace and the ZKPP submodule name the published OPAQUE crates, and
+# CoordiNode's client the published sid-crypto; inside this workspace they
+# build against their sources here, the same code the server uses, one copy
+# each. A patch applies only here, never to a consumer.
 [patch.crates-io]
 sid-opaque-ke = { path = "crates/sid-opaque-ke" }
 sid-voprf = { path = "crates/sid-voprf" }
+sid-crypto = { path = "crates/sid-crypto" }
 # sqlx 0.9.0 caps libsqlite3-sys below 0.38; the SQLite fixed for
 # RUSTSEC-2026-0459 (CVE-2026-119375) is libsqlite3-sys 0.39, which sqlx main
 # admits (launchbadge/sqlx#4502) and no release does yet. Removed when one does.
