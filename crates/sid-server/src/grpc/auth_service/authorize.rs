@@ -410,26 +410,16 @@ impl AuthServiceImpl {
         .into())
     }
 
-    /// Whether `issuer`'s provisioned federated entry is a live connection.
+    /// Whether `issuer` has a federated entry a browser can take now: an
+    /// enabled connection of its own, named or its provisioned authority
+    /// ([`sid::entry_connections::EntryConnections::offers_entry`]).
     async fn federation_live(&self, issuer: &OidcIssuer) -> Result<bool, Status> {
         let Some(connections) = &self.entry_connections else {
             return Ok(false);
         };
-        let unreadable = |e: sid::entry_connections::EntryConnectionError| {
-            sid_infra::grpc_error::refuse::dependency_unavailable("the issuer's authority", e)
-        };
-        let Some(handle) = connections
-            .unnamed_entry(issuer)
-            .await
-            .map_err(unreadable)?
-        else {
-            return Ok(false);
-        };
-        Ok(connections
-            .for_entry(issuer, handle)
-            .await
-            .map_err(unreadable)?
-            .is_some())
+        connections.offers_entry(issuer).await.map_err(|e| {
+            sid_infra::grpc_error::refuse::dependency_unavailable("the issuer's entries", e)
+        })
     }
 
     /// The authorization response telling the client of the kept request

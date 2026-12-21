@@ -599,6 +599,31 @@ impl EntryConnections {
             .map(|authority| authority.handle))
     }
 
+    /// Whether installation issuer `issuer` has an entry a browser can take
+    /// now: an enabled connection an administrator registered for it, entered
+    /// by its name as [`Self::sign_in_connections`] lists it, or its
+    /// [unnamed entry](Self::unnamed_entry). Which one a browser takes is
+    /// still its own choice by name; nothing is picked here.
+    pub async fn offers_entry(&self, issuer: &OidcIssuer) -> Result<bool, EntryConnectionError> {
+        let named = self
+            .storage
+            .list_entry_connections()
+            .await?
+            .iter()
+            .any(|c| {
+                c.enabled
+                    && c.recipient_issuer == issuer.id
+                    && c.owner == ConnectionOwner::Administration
+            });
+        if named {
+            return Ok(true);
+        }
+        let Some(handle) = self.unnamed_entry(issuer).await? else {
+            return Ok(false);
+        };
+        Ok(self.for_entry(issuer, handle).await?.is_some())
+    }
+
     /// The provisioned authority of installation issuer `issuer`, once set.
     pub async fn provisioned(
         &self,
@@ -655,6 +680,7 @@ impl EntryConnections {
                 && set.client_id == authority.client_id
                 && set.client_registration == authority.client_registration
                 && set.callback == callback
+                && set.use_return == authority.use_return
             {
                 Ok(set)
             } else {
