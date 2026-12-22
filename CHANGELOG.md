@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.99](https://github.com/structured-id/sid/compare/v0.2.98...v0.2.99) - 2026-12-22
+
+### Added
+
+- *(admin)* refuse stale login settings changes and keep local source names ([#1185](https://github.com/structured-id/sid/pull/1185))
+
 ## [0.2.98](https://github.com/structured-id/sid/compare/v0.2.97...v0.2.98) - 2026-12-22
 
 ### Fixed
