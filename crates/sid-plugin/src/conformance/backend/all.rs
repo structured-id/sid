@@ -361,6 +361,7 @@ macro_rules! __storage_conformance {
                 test_claim_does_not_change_assignment
                 test_claim_with_proof_does_not_transfer
                 test_claimant_view_carries_no_proof
+                test_principals_of_profiles_match_each_profile
                 test_login_handle_claim_is_conflict
                 test_first_use_assigns_sole_claimant
                 test_proof_expiry_keeps_assignment

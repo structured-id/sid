@@ -3816,6 +3816,20 @@ impl StorageBackend for MockStorage {
             .collect())
     }
 
+    async fn principals_of_profiles(&self, profile_ids: &[ProfileId]) -> SidResult<Vec<Principal>> {
+        let inner = self.inner.lock().unwrap();
+        if inner.principal_reads_fail {
+            return Err(sid_core::Error::Storage("list principals".into()));
+        }
+        Ok(inner
+            .principals
+            .values()
+            .filter(|p| profile_ids.contains(&p.profile_id))
+            .cloned()
+            .map(Principal::as_seen_by_subject)
+            .collect())
+    }
+
     async fn get_profile_by_principal(
         &self,
         principal_type: PrincipalType,

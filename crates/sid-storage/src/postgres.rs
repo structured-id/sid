@@ -3868,6 +3868,25 @@ impl StorageBackend for PostgresBackend {
         rows.into_iter().map(|r| r.into_domain()).collect()
     }
 
+    async fn principals_of_profiles(&self, profile_ids: &[ProfileId]) -> SidResult<Vec<Principal>> {
+        let ids: Vec<uuid::Uuid> = profile_ids.iter().map(|p| p.into_uuid()).collect();
+        let rows = sqlx::query_as::<_, crate::pg_row::PrincipalRow>(
+            "SELECT p.id, p.principal_type, p.value, p.verified, p.verified_at,
+                    p.verification_expires, p.assigned_profile_id, p.assignment_revision,
+                    p.email_policy_revision, p.issuing_organization, p.created_at, p.updated_at,
+                    pb.id AS binding_id, pb.profile_id,
+                    pb.is_primary, pb.source_field, pb.source_email_id, pb.source_phone_id
+             FROM principals p
+             JOIN principal_bindings pb ON pb.principal_id = p.id
+             WHERE pb.profile_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
+        rows.into_iter().map(|r| r.into_domain()).collect()
+    }
+
     async fn get_profile_by_principal(
         &self,
         principal_type: PrincipalType,

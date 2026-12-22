@@ -380,11 +380,13 @@ enum Reach {
     Own,
     /// Only through its issuer path on a host it shares with other sites
     /// (a hosted site): the console calls the API under `installation` and a
-    /// signed-out user starts the sign-in the site's policy offers. The
-    /// shared host's dispatch chose the site by its path, so the request's
-    /// `Host` names the dispatcher's upstream, not the browser's host.
+    /// signed-out user starts the sign-in the site's policy offers at its
+    /// base `issuer`, the one the console administers. The shared host's
+    /// dispatch chose the site by its path, so the request's `Host` names the
+    /// dispatcher's upstream, not the browser's host.
     Addressed {
         installation: url::Url,
+        issuer: sid_core::models::OidcIssuer,
         sign_in: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>,
     },
 }
@@ -406,12 +408,14 @@ struct Served {
 impl Console {
     /// The console of an installation reached through its issuer path:
     /// where `web` places it, its bundle in `dir`, administering the
-    /// installation at `installation`, its signed-out users starting the
-    /// ordinary sign-in `sign_in` names.
+    /// installation at `installation` (its base `issuer`'s mount), its
+    /// signed-out users starting the ordinary sign-in `sign_in` names for
+    /// that issuer.
     fn addressed(
         dir: PathBuf,
         web: Arc<sid::web_settings::WebSettingsAdmin>,
         installation: url::Url,
+        issuer: sid_core::models::OidcIssuer,
         sign_in: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>,
     ) -> Self {
         Self {
@@ -419,6 +423,7 @@ impl Console {
             web,
             reach: Reach::Addressed {
                 installation,
+                issuer,
                 sign_in,
             },
             served: Mutex::new(None),
@@ -434,14 +439,20 @@ impl Console {
         last: Option<&Served>,
     ) -> Result<(Option<String>, std::time::Instant), ()> {
         let now = std::time::Instant::now();
-        let Reach::Addressed { sign_in, .. } = &self.reach else {
+        let Reach::Addressed {
+            issuer, sign_in, ..
+        } = &self.reach
+        else {
             return Ok((None, now));
         };
         if let Some(last) = last.filter(|s| s.read.elapsed() < SIGN_IN_RECENT) {
             return Ok((last.sign_in.clone(), last.read));
         }
         match sign_in
-            .sign_in_page(crate::grpc::oidc_provider_service::SignInChoice::Ordinary)
+            .sign_in_page(
+                issuer,
+                crate::grpc::oidc_provider_service::SignInChoice::Ordinary,
+            )
             .await
         {
             Ok(page) => Ok((page.map(String::from), now)),
@@ -545,17 +556,20 @@ impl ExtraRouteHandler for Console {
 /// The administration console of an installation reached only through its
 /// issuer path on a shared host (a hosted site), served by the site's own
 /// HTTP form: where its settings place it, its bundle in `dir`, calling the
-/// installation's API under `installation` (its issuer's URL) and sending a
-/// signed-out user to the ordinary sign-in the site's policy offers.
+/// installation's API under `installation` (its base `issuer`'s mount) and
+/// sending a signed-out user to the ordinary sign-in the site's policy offers
+/// for that issuer.
 pub fn addressed_console(
     c: &CeComponents,
     dir: PathBuf,
     installation: url::Url,
+    issuer: sid_core::models::OidcIssuer,
 ) -> Vec<ExtraRoute> {
     let console: Arc<dyn ExtraRouteHandler> = Arc::new(Console::addressed(
         dir,
         c.web_settings.clone(),
         installation,
+        issuer,
         c.sign_in_page.clone(),
     ));
     ["/", "/{*path}"]

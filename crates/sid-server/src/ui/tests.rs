@@ -145,20 +145,44 @@ async fn web_settings(
     (web, dir)
 }
 
-/// A site's sign-in start that a test can change.
-struct SignInStart(std::sync::Mutex<Option<url::Url>>);
+/// A site's sign-in start that a test can change. It answers only for the
+/// site's own issuer `0`: a console asking for another issuer gets no start.
+struct SignInStart(
+    sid_core::models::IssuerHandle,
+    std::sync::Mutex<Option<url::Url>>,
+);
 
 #[async_trait::async_trait]
 impl crate::grpc::oidc_provider_service::SignInPage for SignInStart {
     async fn sign_in_page(
         &self,
+        issuer: &sid_core::models::OidcIssuer,
         _: crate::grpc::oidc_provider_service::SignInChoice,
     ) -> Result<Option<url::Url>, tonic::Status> {
-        Ok(self.0.lock().unwrap().clone())
+        if issuer.handle != self.0 {
+            return Ok(None);
+        }
+        Ok(self.1.lock().unwrap().clone())
     }
 
-    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
+    async fn consent_page(
+        &self,
+        _: &sid_core::models::OidcIssuer,
+    ) -> Result<Option<url::Url>, tonic::Status> {
         Ok(None)
+    }
+}
+
+/// The base issuer of the site at `site`, its handle the URL's last segment.
+fn site_issuer(site: &str) -> sid_core::models::OidcIssuer {
+    let handle = site.rsplit('/').next().unwrap();
+    sid_core::models::OidcIssuer {
+        id: sid_core::models::IssuerId::generate(),
+        handle: sid_core::models::IssuerHandle::parse(handle).unwrap(),
+        canonical_url: site.to_owned(),
+        authority: sid_core::models::IssuerAuthority::Local,
+        recipient_org: sid_core::models::OrgId::generate(),
+        created_at: jiff::Timestamp::now(),
     }
 }
 
@@ -185,13 +209,18 @@ async fn a_hosted_console_serves_its_site() {
         ..WebSettings::default()
     }))
     .await;
-    let start = Arc::new(SignInStart(std::sync::Mutex::new(Some(
-        url::Url::parse(&format!("{SITE}/auth/federation/start")).unwrap(),
-    ))));
+    let issuer = site_issuer(SITE);
+    let start = Arc::new(SignInStart(
+        issuer.handle.clone(),
+        std::sync::Mutex::new(Some(
+            url::Url::parse(&format!("{SITE}/auth/federation/start")).unwrap(),
+        )),
+    ));
     let console = Console::addressed(
         dir.path().to_owned(),
         web,
         url::Url::parse(SITE).unwrap(),
+        issuer,
         start.clone(),
     );
     let mount = "/i/c33049901234268c3b5523658a5fb92b/admin/";
@@ -226,7 +255,7 @@ async fn a_hosted_console_serves_its_site() {
 
     // The site's policy now offers its own page with a choice of branches.
     let page = url::Url::parse("https://sid.example.com/account/login?federated=1").unwrap();
-    *start.0.lock().unwrap() = Some(page.clone());
+    *start.1.lock().unwrap() = Some(page.clone());
     tokio::time::sleep(SIGN_IN_RECENT).await;
     let config = config_of(
         &console,
@@ -238,7 +267,7 @@ async fn a_hosted_console_serves_its_site() {
 
     // The site offers no sign-in now: the console is told so (null), never
     // left to fall back to account pages the site does not have.
-    *start.0.lock().unwrap() = None;
+    *start.1.lock().unwrap() = None;
     tokio::time::sleep(SIGN_IN_RECENT).await;
     let config = config_of(
         &console,

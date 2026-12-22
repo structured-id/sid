@@ -818,6 +818,10 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::get_principals_by_profile(self, profile_id).await
     }
 
+    async fn principals_of_profiles(&self, profile_ids: &[ProfileId]) -> Result<Vec<Principal>> {
+        CoordinodeBackend::principals_of_profiles(self, profile_ids).await
+    }
+
     async fn get_profile_by_principal(
         &self,
         principal_type: PrincipalType,

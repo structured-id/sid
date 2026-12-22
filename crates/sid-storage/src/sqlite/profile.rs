@@ -969,6 +969,37 @@ impl SqliteBackend {
         rows.iter().map(row_to_principal).collect()
     }
 
+    /// One query per bounded run of profiles, not one per profile.
+    pub(crate) async fn principals_of_profiles_impl(
+        &self,
+        profile_ids: &[ProfileId],
+    ) -> SidResult<Vec<Principal>> {
+        let mut principals = Vec::new();
+        for run in profile_ids.chunks(super::rbac::IN_LIST_CHUNK) {
+            let ids = super::rbac::placeholders(run.len());
+            let mut read = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT pr.*,
+                        pb.profile_id AS pb_profile_id,
+                        pb.is_primary AS pb_is_primary, pb.source_field AS pb_source_field,
+                        pb.source_email_id AS pb_source_email_id, pb.source_phone_id AS pb_source_phone_id
+                 FROM principals pr
+                 INNER JOIN principal_bindings pb ON pr.id = pb.principal_id
+                 WHERE pb.profile_id IN ({ids})"
+            )));
+            for id in run {
+                read = read.bind(*id);
+            }
+            let rows = read
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| SidError::Storage(e.to_string()))?;
+            for row in &rows {
+                principals.push(row_to_principal(row)?);
+            }
+        }
+        Ok(principals)
+    }
+
     pub(crate) async fn get_profile_by_principal_impl(
         &self,
         principal_type: PrincipalType,

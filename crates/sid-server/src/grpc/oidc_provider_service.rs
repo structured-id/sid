@@ -47,28 +47,39 @@ const TOKEN_RPC: &str = "/sid.v1.authn.OidcProviderService/Token";
 /// Where the authorization endpoint sends a user who must sign in or review
 /// a request, asked each time one must: a host's interactive branch can open
 /// after the server started. It is asked only for a request whose client and
-/// redirect URI the issuer established.
+/// redirect URI the issuer established, with the issuer the request was made
+/// to: the page completes that issuer's pending sign-in, so a host addresses
+/// it to that issuer.
 #[tonic::async_trait]
 pub trait SignInPage: Send + Sync {
-    /// Where a request whose user chose `sign_in` signs in now. `None` sends
-    /// the client `login_required`; an error refuses the request instead of
-    /// answering that for a page that may exist.
-    async fn sign_in_page(&self, sign_in: SignInChoice) -> Result<Option<url::Url>, Status>;
+    /// Where a request to `issuer` whose user chose `sign_in` signs in now.
+    /// `None` sends the client `login_required`; an error refuses the request
+    /// instead of answering that for a page that may exist.
+    async fn sign_in_page(
+        &self,
+        issuer: &OidcIssuer,
+        sign_in: SignInChoice,
+    ) -> Result<Option<url::Url>, Status>;
 
-    /// The consent page now, on the issuer's own UI wherever its sign-in
-    /// starts. `None` sends the client `interaction_required`.
-    async fn consent_page(&self) -> Result<Option<url::Url>, Status>;
+    /// The consent page for a request to `issuer` now, on the issuer's own UI
+    /// wherever its sign-in starts. `None` sends the client
+    /// `interaction_required`.
+    async fn consent_page(&self, issuer: &OidcIssuer) -> Result<Option<url::Url>, Status>;
 }
 
-/// A deployment's fixed page, or none: every request signs in there, and the
-/// consent page is beside it.
+/// A deployment's fixed page, or none: every request signs in there, whatever
+/// its issuer, and the consent page is beside it.
 #[tonic::async_trait]
 impl SignInPage for Option<url::Url> {
-    async fn sign_in_page(&self, _sign_in: SignInChoice) -> Result<Option<url::Url>, Status> {
+    async fn sign_in_page(
+        &self,
+        _issuer: &OidcIssuer,
+        _sign_in: SignInChoice,
+    ) -> Result<Option<url::Url>, Status> {
         Ok(self.clone())
     }
 
-    async fn consent_page(&self) -> Result<Option<url::Url>, Status> {
+    async fn consent_page(&self, _issuer: &OidcIssuer) -> Result<Option<url::Url>, Status> {
         Ok(self.as_ref().and_then(oauth_http::consent_page))
     }
 }
@@ -202,7 +213,7 @@ impl OidcProviderServiceImpl {
             Ok(BrowserAuthorization::NoInteraction(error)) => Ok(answer(&[("error", error)])),
             Ok(BrowserAuthorization::Denied) => Ok(answer(&[("error", "access_denied")])),
             Ok(BrowserAuthorization::Consent { operation }) => {
-                let page = match self.sign_in_page.consent_page().await {
+                let page = match self.sign_in_page.consent_page(&issuer).await {
                     Ok(page) => page,
                     Err(status) => return Ok(refused(status)),
                 };
@@ -217,7 +228,7 @@ impl OidcProviderServiceImpl {
                 )
             }
             Ok(BrowserAuthorization::SignIn { reference }) => {
-                let login = match self.sign_in_page.sign_in_page(chosen).await {
+                let login = match self.sign_in_page.sign_in_page(&issuer, chosen).await {
                     Ok(login) => login,
                     Err(status) => return Ok(refused(status)),
                 };

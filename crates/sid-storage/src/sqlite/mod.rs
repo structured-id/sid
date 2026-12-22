@@ -1339,6 +1339,13 @@ impl StorageBackend for SqliteBackend {
         self.get_principals_by_profile_impl(profile_id).await
     }
 
+    async fn principals_of_profiles(
+        &self,
+        profile_ids: &[sid_core::models::ProfileId],
+    ) -> SidResult<Vec<sid_core::models::Principal>> {
+        self.principals_of_profiles_impl(profile_ids).await
+    }
+
     async fn get_profile_by_principal(
         &self,
         principal_type: sid_core::models::PrincipalType,

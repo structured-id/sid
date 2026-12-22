@@ -1096,6 +1096,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn get_principals_by_profile(&self, _: ProfileId) -> Result<Vec<Principal>> {
         unimplemented!()
     }
+    async fn principals_of_profiles(&self, _: &[ProfileId]) -> Result<Vec<Principal>> {
+        unimplemented!()
+    }
     async fn get_profile_by_principal(&self, _: PrincipalType, _: &str) -> Result<Option<Profile>> {
         unimplemented!()
     }
