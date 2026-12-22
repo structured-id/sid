@@ -97,6 +97,12 @@ struct InstallationA {
 }
 
 async fn installation_a() -> InstallationA {
+    installation_a_addressed(None).await
+}
+
+/// Installation A served by a host that addresses its issuers through
+/// `addressing`.
+async fn installation_a_addressed(addressing: Option<Arc<dyn IssuerAddressing>>) -> InstallationA {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
     let org = sid_authn::instance_org::ensure(storage.as_ref(), "a.sid.example.com")
@@ -121,6 +127,7 @@ async fn installation_a() -> InstallationA {
             identities: recipient.clone(),
             keys,
             base: url::Url::parse(A).unwrap(),
+            addressing,
         });
     let admin = administrator(stored_profile(storage.as_ref(), "a-admin").await);
     let created = projects
@@ -598,6 +605,96 @@ async fn a_registered_site_gets_the_sign_in_target_of_its_issuer() {
         )
         .await
         .expect("the system project lists the site issuer's resource");
+}
+
+/// A host recording the issuers it is asked to address, failing while
+/// `unavailable` is set.
+#[derive(Default)]
+struct RecordedAddressing {
+    addressed: std::sync::Mutex<Vec<String>>,
+    unavailable: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl IssuerAddressing for RecordedAddressing {
+    async fn address(&self, issuer: &model::OidcIssuer) -> Result<(), IssuerAddressingError> {
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(IssuerAddressingError::Unavailable("catalog down".into()));
+        }
+        self.addressed
+            .lock()
+            .unwrap()
+            .push(issuer.canonical_url.clone());
+        Ok(())
+    }
+}
+
+// On a host that routes its issuers, a site's registration has the host
+// address the issuer A keeps for B before the client exists. While the host
+// cannot record it the registration is refused as retryable and leaves no
+// client; the retry addresses the issuer A already stored, creating no
+// second one, and a later registration for B addresses it again. Bug
+// prevented: a client of an issuer nobody serves, or an issuer created
+// before a failed addressing never routed.
+#[tokio::test]
+async fn a_hosted_site_issuer_is_addressed_before_its_client() {
+    // B's certified fixture of the first test; each test has its own store.
+    let b = site_b(site_id(1)).await;
+    let host = Arc::new(RecordedAddressing::default());
+    let a = installation_a_addressed(Some(host.clone())).await;
+
+    host.unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = a
+        .register("site-9", site_settings(&b.statement), None)
+        .await;
+    assert!(
+        matches!(refused, Err(ProjectError::IssuerAddressUnavailable(_))),
+        "{:?}",
+        refused.err()
+    );
+    let clients = a
+        .storage
+        .list_applications_by_project(wire_id(a.project.as_ref(), "project").unwrap(), 0, 10)
+        .await
+        .unwrap();
+    assert!(clients.is_empty());
+
+    host.unavailable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let client = a
+        .register("site-9", site_settings(&b.statement), None)
+        .await
+        .unwrap()
+        .response
+        .application
+        .unwrap()
+        .client
+        .unwrap();
+    let issuer = a
+        .storage
+        .oidc_issuer_for(IssuerAuthority::Local, b.org)
+        .await
+        .unwrap()
+        .expect("A's issuer for B");
+    assert_eq!(client.issuer, issuer.canonical_url);
+    assert_eq!(
+        *host.addressed.lock().unwrap(),
+        std::slice::from_ref(&issuer.canonical_url)
+    );
+
+    a.register("site-9b", site_settings(&b.statement), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *host.addressed.lock().unwrap(),
+        [issuer.canonical_url.clone(), issuer.canonical_url.clone()]
+    );
+    let issuers = a.storage.list_oidc_issuers().await.unwrap();
+    assert_eq!(
+        issuers.iter().filter(|i| i.recipient_org == b.org).count(),
+        1
+    );
 }
 
 // An installation that registers no sites refuses the statement instead of

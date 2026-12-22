@@ -187,6 +187,10 @@ pub enum ProjectError {
     /// its policy requires is not at hand. The same request may be retried.
     #[error("the site's evidence cannot be checked now: {0}")]
     SiteEvidenceUnavailable(String),
+    /// The host serving this installation could not record the address of
+    /// a site's issuer now. The same request may be retried.
+    #[error("the site issuer's address is not recorded now: {0}")]
+    IssuerAddressUnavailable(String),
 }
 
 impl From<ProjectError> for Effect<ProjectError> {
@@ -266,6 +270,35 @@ pub struct SiteRegistrar {
     pub keys: Arc<dyn KeyManager>,
     /// The deployment's public URL new issuers are addressed under.
     pub base: url::Url,
+    /// Where the host serving this installation addresses the issuers it
+    /// keeps for other organizations; none for an installation whose
+    /// issuers are served wherever it is reached (standalone, embedded).
+    pub addressing: Option<Arc<dyn IssuerAddressing>>,
+}
+
+/// The host's addressing of an installation's issuers: on a shared host the
+/// host, not the installation, routes `/i/{handle}` to the installation, so
+/// an issuer the installation keeps for another organization reaches no one
+/// until the host records it.
+#[async_trait::async_trait]
+pub trait IssuerAddressing: Send + Sync + 'static {
+    /// Record `issuer` as one of this installation's, served where the
+    /// installation is. Called on every authorized registration needing it,
+    /// before its client is created, with the issuer already stored on a
+    /// retry: the same issuer again changes nothing.
+    async fn address(&self, issuer: &model::OidcIssuer) -> Result<(), IssuerAddressingError>;
+}
+
+/// Why the host did not record an issuer's address.
+#[derive(Debug, thiserror::Error)]
+pub enum IssuerAddressingError {
+    /// The host's record could not be written now; the same registration
+    /// may be retried.
+    #[error("the issuer's address is not recorded now: {0}")]
+    Unavailable(String),
+    /// The host refuses the address: its handle is another installation's.
+    #[error("the issuer's address is refused: {0}")]
+    Refused(String),
 }
 
 /// A federation site's registration, as its verified statement settles it.
@@ -424,6 +457,19 @@ impl Projects {
             org,
         )
         .await?;
+        // Addressed by the host before the client exists, so a site never
+        // holds a client of an issuer nobody serves.
+        if let Some(addressing) = &registrar.addressing {
+            addressing.address(&issuer).await.map_err(|e| match e {
+                IssuerAddressingError::Unavailable(reason) => {
+                    ProjectError::IssuerAddressUnavailable(reason)
+                }
+                IssuerAddressingError::Refused(reason) => {
+                    warn!(issuer = %issuer.id, reason, "the host refused a site issuer's address");
+                    ProjectError::Internal
+                }
+            })?;
+        }
         // The site signs in as an OIDC client of that issuer: its UserInfo
         // is the token target the administrator gives the site access to.
         // Its existence grants nothing.
