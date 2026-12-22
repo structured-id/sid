@@ -261,23 +261,41 @@ async fn the_largest_change_is_stored_with_its_result() {
 /// Recovered settings: nothing admitted, waiting for comparison with a
 /// platform record that holds revision 2 admitting Personal Profiles at
 /// one entry and nothing at another; `platform` none stands for a record
-/// not brought yet.
+/// not brought yet. The site certificate the record was checked against is
+/// held.
 async fn recovered(storage: &dyn StorageBackend, platform: bool) {
-    let record = PlatformAdmissions::new(vec![
-        sid_core::models::EntryAdmission {
-            mount: "https://b.sid.example.com/".into(),
-            accepted: Some(sid_core::models::AcceptedAdmission {
-                revision: 2,
-                allow_personal_profiles: true,
-                allow_foreign_corporate_profiles: false,
-                admitted_sources: AdmittedSources::default(),
-            }),
-        },
-        sid_core::models::EntryAdmission {
-            mount: "https://b.sid.example.com/work".into(),
-            accepted: None,
-        },
-    ])
+    let held = sid_core::models::SiteEnrollment {
+        certificate: vec![0x30, 0x03, 0x02, 0x01, 0x01],
+        chain: vec![],
+    };
+    assert!(
+        storage
+            .set_site_enrollment(
+                &held,
+                None,
+                AuditEntry::system("test", "site_enrollment").into()
+            )
+            .await
+            .unwrap()
+    );
+    let record = PlatformAdmissions::new(
+        &held.certificate,
+        vec![
+            sid_core::models::EntryAdmission {
+                mount: "https://b.sid.example.com/".into(),
+                accepted: Some(sid_core::models::AcceptedAdmission {
+                    revision: 2,
+                    allow_personal_profiles: true,
+                    allow_foreign_corporate_profiles: false,
+                    admitted_sources: AdmittedSources::default(),
+                }),
+            },
+            sid_core::models::EntryAdmission {
+                mount: "https://b.sid.example.com/work".into(),
+                accepted: None,
+            },
+        ],
+    )
     .unwrap();
     let settings = LoginSettings {
         pending_comparison: Some(PendingComparison {

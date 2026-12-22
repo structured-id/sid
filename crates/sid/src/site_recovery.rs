@@ -42,6 +42,12 @@ pub struct SiteRecovery {
     /// The registered site chosen in setup from the platform's records: the
     /// certificate must be this site's, or nothing is taken as own.
     pub selected: SelectedSite,
+    /// The exact entries of the selected site as the platform's registration
+    /// records them, brought in setup: the new certificate must list exactly
+    /// these, and each must be one this installation serves. A registered
+    /// entry this host is not configured to serve leaves recovery
+    /// unfinished until its owner configures it.
+    pub mounts: Vec<Mount>,
     /// The certificate the platform issued for this installation's new key,
     /// when the organization's manager has obtained it; none to prepare the
     /// key and show what the manager needs.
@@ -107,9 +113,26 @@ pub enum SiteRecoveryError {
     /// The certificate certifies another key than the one prepared here.
     #[error("site recovery: the certificate is for another key than this installation's")]
     AnotherKey,
-    /// The certificate lists other addresses than this installation serves.
-    #[error("site recovery: the certificate lists {certified}, this installation serves {served}")]
-    OtherMounts { certified: String, served: String },
+    /// The certificate lists other addresses than the selected site's
+    /// registration.
+    #[error(
+        "site recovery: the certificate lists {certified}, the selected site is entered at {registered}"
+    )]
+    OtherMounts {
+        certified: String,
+        registered: String,
+    },
+    /// The selected site is registered at entries this installation is not
+    /// configured to serve: its owner configures them before recovery
+    /// continues.
+    #[error(
+        "site recovery: the selected site is entered at {unserved}, which this installation \
+         does not serve (it serves {served})"
+    )]
+    NotServed { unserved: String, served: String },
+    /// Setup named no entry of the selected site, or one entry twice.
+    #[error("site recovery: the selected site's entries must be named, each once")]
+    NoEntries,
     /// The certificate is of another organization or site than the one
     /// selected for recovery.
     #[error(
@@ -182,7 +205,7 @@ pub(crate) async fn recover(
     let public_key = key
         .public_key()
         .map_err(|e| SiteRecoveryError::Key(e.to_string()))?;
-    let served = root_mount(root)?;
+    let registered = registered_entries(&recovery.mounts, &[root_mount(root)?])?;
     // A certificate held before an interruption completes the recovery as
     // a newly given one would: it is accepted again now.
     let held = storage.site_enrollment().await?;
@@ -195,7 +218,7 @@ pub(crate) async fn recover(
         return Err(SiteRecoveryError::Pending(Box::new(EnrollmentRequest {
             key_record: key_record(&public_key),
             public_key,
-            mounts: vec![served],
+            mounts: registered,
         })));
     };
     let participant = accept(
@@ -203,7 +226,7 @@ pub(crate) async fn recover(
         recovery.participants.as_ref(),
         &certificate,
         &public_key,
-        &served,
+        &registered,
     )
     .await?;
     let organization_id = OrgId::from_uuid(participant.organization)
@@ -229,6 +252,7 @@ pub(crate) async fn recover(
             platform_record(
                 recovery.participants.as_ref(),
                 recovery.selected,
+                &certificate.certificate,
                 &participant.mounts,
                 recorded,
             )
@@ -304,13 +328,15 @@ pub(crate) async fn recover(
     Ok(stored)
 }
 
-/// The platform's record `recorded` of the site `selected` whose certificate
-/// lists `certified`, checked for comparison: of that organization and site,
-/// naming exactly those entries, each statement that site's own statement of
-/// that entry as it signed it. Its conditions are read, nothing more.
+/// The platform's record `recorded` of the site `selected` whose
+/// `certificate` (DER) lists `certified`, checked for comparison: of that
+/// organization and site, naming exactly those entries, each statement that
+/// site's own statement of that entry as it signed it. Its conditions are
+/// read, nothing more, and it stands only while that certificate is held.
 pub(crate) async fn platform_record(
     participants: &dyn PresentedIdentities,
     selected: SelectedSite,
+    certificate: &[u8],
     certified: &[Mount],
     recorded: &RecordedAdmissions,
 ) -> Result<PlatformAdmissions, RecordError> {
@@ -371,7 +397,7 @@ pub(crate) async fn platform_record(
             accepted,
         });
     }
-    PlatformAdmissions::new(entries).map_err(|e| RecordError::Refused {
+    PlatformAdmissions::new(certificate, entries).map_err(|e| RecordError::Refused {
         mount: String::new(),
         reason: e.to_string(),
     })
@@ -450,14 +476,42 @@ fn root_mount(root: &Url) -> Result<Mount, SiteRecoveryError> {
     Mount::parse(&url).ok_or(SiteRecoveryError::NotAMount(url))
 }
 
+/// The selected site's registered entries `registered`, sorted, once each
+/// is confirmed served: one of `served`, what this host's configuration
+/// serves. The registration names the set; serving it is this host's own
+/// configuration, never inferred from the registration or a certificate.
+fn registered_entries(
+    registered: &[Mount],
+    served: &[Mount],
+) -> Result<Vec<Mount>, SiteRecoveryError> {
+    let mut entries = registered.to_vec();
+    entries.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    entries.dedup();
+    if entries.is_empty() || entries.len() != registered.len() {
+        return Err(SiteRecoveryError::NoEntries);
+    }
+    let unserved: Vec<Mount> = entries
+        .iter()
+        .filter(|entry| !served.contains(entry))
+        .cloned()
+        .collect();
+    if !unserved.is_empty() {
+        return Err(SiteRecoveryError::NotServed {
+            unserved: mounts(&unserved),
+            served: mounts(served),
+        });
+    }
+    Ok(entries)
+}
+
 /// `certificate` accepted now as the current certificate of an enrolled
-/// site for `public_key`, entered exactly at `served`.
+/// site for `public_key`, entered exactly at the `registered` entries.
 async fn accept(
     storage: &dyn StorageBackend,
     participants: &dyn PresentedIdentities,
     certificate: &SiteCertificate,
     public_key: &[u8],
-    served: &Mount,
+    registered: &[Mount],
 ) -> Result<Participant, SiteRecoveryError> {
     let policy = crate::login_settings::in_force(storage)
         .await?
@@ -474,12 +528,14 @@ async fn accept(
     if accepted.public_key != public_key {
         return Err(SiteRecoveryError::AnotherKey);
     }
-    // Exactly the served address: one the installation does not serve
-    // could not be entered, and one missing would not be recovered.
-    if accepted.participant.mounts.as_slice() != std::slice::from_ref(served) {
+    // Exactly the registered entries: another could not be entered here,
+    // and one missing would not be recovered.
+    let mut certified = accepted.participant.mounts.clone();
+    certified.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    if certified != registered {
         return Err(SiteRecoveryError::OtherMounts {
             certified: mounts(&accepted.participant.mounts),
-            served: served.to_string(),
+            registered: mounts(registered),
         });
     }
     Ok(accepted.participant)

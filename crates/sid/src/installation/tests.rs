@@ -421,6 +421,9 @@ async fn a_pending_site_recovery_provisions_nothing() {
                     organization: sid_core::models::OrgId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
                     site: uuid::Uuid::now_v7(),
                 },
+                mounts: vec![
+                    sid_fed::participant::Mount::parse("https://id.sid.example.com").unwrap(),
+                ],
                 certificate: None,
                 admissions: None,
             },

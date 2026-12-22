@@ -80,6 +80,18 @@ impl Empty {
         certificate: Option<Vec<u8>>,
         admissions: Option<RecordedAdmissions>,
     ) -> Result<Organization, SiteRecoveryError> {
+        self.recover_at(root, &[ROOT], selected, certificate, admissions)
+            .await
+    }
+
+    async fn recover_at(
+        &self,
+        root: &str,
+        registered: &[&str],
+        selected: SelectedSite,
+        certificate: Option<Vec<u8>>,
+        admissions: Option<RecordedAdmissions>,
+    ) -> Result<Organization, SiteRecoveryError> {
         recover(
             self.storage.as_ref(),
             self.keys.as_ref(),
@@ -87,6 +99,10 @@ impl Empty {
             &SiteRecovery {
                 participants: self.recipient.clone(),
                 selected,
+                mounts: registered
+                    .iter()
+                    .map(|entry| Mount::parse(entry).unwrap())
+                    .collect(),
                 certificate: certificate.map(|certificate| SiteCertificate {
                     certificate,
                     chain: vec![],
@@ -223,9 +239,16 @@ async fn a_mismatched_or_revoked_certificate_recovers_nothing() {
     e.nothing_owned().await;
 
     let e = empty().await.prepared(SITE_KEY).await;
+    const ELSEWHERE: &str = "https://c.sid.example.com";
     assert!(matches!(
-        e.recover("https://c.sid.example.com", Some(certificate(SITE_KEY)))
-            .await,
+        e.recover_at(
+            ELSEWHERE,
+            &[ELSEWHERE],
+            selected(),
+            Some(certificate(SITE_KEY)),
+            None
+        )
+        .await,
         Err(SiteRecoveryError::OtherMounts { .. })
     ));
     e.nothing_owned().await;
@@ -321,15 +344,18 @@ async fn a_recovered_site_waits_for_comparison_with_the_platforms_record() {
         .expect("the record");
     assert_eq!(
         platform,
-        PlatformAdmissions::new(vec![EntryAdmission {
-            mount: mount.to_string(),
-            accepted: Some(AcceptedAdmission {
-                revision: 2,
-                allow_personal_profiles: true,
-                allow_foreign_corporate_profiles: false,
-                admitted_sources: Default::default(),
-            }),
-        }])
+        PlatformAdmissions::new(
+            &certificate(SITE_KEY),
+            vec![EntryAdmission {
+                mount: mount.to_string(),
+                accepted: Some(AcceptedAdmission {
+                    revision: 2,
+                    allow_personal_profiles: true,
+                    allow_foreign_corporate_profiles: false,
+                    admitted_sources: Default::default(),
+                }),
+            }]
+        )
         .unwrap()
     );
     assert!(!waiting.admits_federated_sign_in());
@@ -385,6 +411,124 @@ async fn a_record_that_is_not_the_selected_sites_recovers_nothing() {
         assert_eq!(e.storage.site_enrollment().await.unwrap(), None, "{case}");
         assert_eq!(e.settings().await, None, "{case}");
     }
+}
+
+// The selected site's registered entries come from setup, and each must be
+// one this host serves: an entry it is not configured for leaves recovery
+// unfinished, naming it, with nothing prepared or owned; a set named
+// without entries or with one twice is refused; and the pending request
+// names the registered set. Bug prevented: a site recovered without the
+// entries its registration lists, or entries taken as served because the
+// registration or a certificate names them.
+#[tokio::test]
+async fn the_registered_entries_must_be_served_here() {
+    let e = empty().await;
+    let unserved = e
+        .recover_at(
+            ROOT,
+            &[ROOT, "https://b.sid.example.com/work"],
+            selected(),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(&unserved, Err(SiteRecoveryError::NotServed { unserved, .. })
+            if unserved.contains("/work")),
+        "{unserved:?}"
+    );
+    for named in [&[][..], &[ROOT, ROOT][..]] {
+        assert!(matches!(
+            e.recover_at(ROOT, named, selected(), None, None).await,
+            Err(SiteRecoveryError::NoEntries)
+        ));
+    }
+    e.nothing_owned().await;
+    let Err(SiteRecoveryError::Pending(request)) =
+        e.recover_at(ROOT, &[ROOT], selected(), None, None).await
+    else {
+        panic!("pending");
+    };
+    assert_eq!(request.mounts, [Mount::parse(ROOT).unwrap()]);
+}
+
+// After a certificate was replaced and before the record checked against
+// the replaced one was dropped, a restart shows no record and cannot
+// confirm one; the same certificate held again with no new file keeps the
+// record it was checked against. Bug prevented: an administrator shown, or
+// confirming, a record of a replaced certificate as the one in force.
+#[tokio::test]
+async fn a_record_of_a_replaced_certificate_is_no_record() {
+    use crate::login_settings::LoginSettingsAdmin;
+    use sid_proto::sid::v1::admin::UpdateLoginSettingsRequest;
+    let e = empty().await.prepared(SITE_KEY).await;
+    e.recover_with(
+        ROOT,
+        selected(),
+        Some(certificate(SITE_KEY)),
+        Some(recorded_at(2)),
+    )
+    .await
+    .unwrap();
+    let admin = crate::test_support::administrator(
+        crate::test_support::stored_profile(e.storage.as_ref(), "admin").await,
+    );
+    let settings = LoginSettingsAdmin::new(e.storage.clone());
+    let read = settings.settings(&admin).await.unwrap();
+    assert_eq!(read.comparison.unwrap().entries.len(), 1, "the record");
+
+    // As an interruption between replacing the certificate and dropping
+    // the record leaves it.
+    let held = e.storage.site_enrollment().await.unwrap().unwrap();
+    let replaced = SiteEnrollment {
+        certificate: vec![0x30, 0x00],
+        chain: vec![],
+    };
+    assert!(
+        e.storage
+            .set_site_enrollment(
+                &replaced,
+                Some(&held),
+                AuditEntry::system("test", "replaced").into()
+            )
+            .await
+            .unwrap()
+    );
+    assert!(kept_revision(&e).await.is_some(), "still stored");
+    let read = settings.settings(&admin).await.unwrap();
+    assert!(read.comparison.unwrap().entries.is_empty(), "shown as none");
+    let confirm = settings
+        .update(
+            &admin,
+            crate::test_support::operation(e.storage.as_ref(), "confirm").await,
+            UpdateLoginSettingsRequest {
+                confirm_comparison: true,
+                expected_revision: read.revision,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            confirm,
+            Err(crate::login_settings::LoginSettingsError::ComparisonMissing)
+        ),
+        "{confirm:?}"
+    );
+
+    // The same certificate held again: its record stands.
+    assert!(
+        e.storage
+            .set_site_enrollment(
+                &held,
+                Some(&replaced),
+                AuditEntry::system("test", "again").into()
+            )
+            .await
+            .unwrap()
+    );
+    let read = settings.settings(&admin).await.unwrap();
+    assert_eq!(read.comparison.unwrap().entries.len(), 1);
 }
 
 /// The record of the fixture site's only entry stating `revision`.
@@ -443,6 +587,7 @@ async fn a_resumed_recovery_keeps_the_record_brought_last() {
     let platform = platform_record(
         e.recipient.as_ref(),
         selected(),
+        &certificate(SITE_KEY),
         &[Mount::parse(ROOT).unwrap()],
         &recorded_at(2),
     )

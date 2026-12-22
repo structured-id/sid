@@ -618,6 +618,9 @@ struct SiteRecoverySettings<'a> {
     organization: Option<&'a str>,
     /// `SID_SITE_RECOVERY_SITE`: the selected site's identifier.
     site: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_MOUNTS`: the selected site's entries exactly as
+    /// the platform's registration records them, separated by commas.
+    mounts: Option<&'a str>,
     /// `SID_SITE_RECOVERY_CERTIFICATE`: a file with the participant
     /// certificate (DER) the platform issued for the new key, once the
     /// manager obtained it.
@@ -650,6 +653,7 @@ fn site_recovery(
         enabled,
         organization,
         site,
+        mounts,
         certificate,
         admissions,
     } = settings;
@@ -659,12 +663,16 @@ fn site_recovery(
         Some(other) => anyhow::bail!("SID_SITE_RECOVERY {other:?}: expected `true` or `false`"),
     };
     if !enabled {
-        if organization.is_some() || site.is_some() || certificate.is_some() || admissions.is_some()
+        if organization.is_some()
+            || site.is_some()
+            || mounts.is_some()
+            || certificate.is_some()
+            || admissions.is_some()
         {
             anyhow::bail!(
                 "SID_SITE_RECOVERY_ORGANIZATION, SID_SITE_RECOVERY_SITE, \
-                 SID_SITE_RECOVERY_CERTIFICATE and SID_SITE_RECOVERY_ADMISSIONS apply only \
-                 with SID_SITE_RECOVERY=true"
+                 SID_SITE_RECOVERY_MOUNTS, SID_SITE_RECOVERY_CERTIFICATE and \
+                 SID_SITE_RECOVERY_ADMISSIONS apply only with SID_SITE_RECOVERY=true"
             );
         }
         return Ok(None);
@@ -682,6 +690,15 @@ fn site_recovery(
     let site = site.context("SID_SITE_RECOVERY_SITE: the selected site is required")?;
     let site = uuid::Uuid::parse_str(site)
         .with_context(|| format!("SID_SITE_RECOVERY_SITE {site:?}: not a site identifier"))?;
+    let mounts = mounts
+        .context("SID_SITE_RECOVERY_MOUNTS: the selected site's registered entries are required")?
+        .split(',')
+        .map(|entry| {
+            sid_fed::participant::Mount::parse(entry.trim()).with_context(|| {
+                format!("SID_SITE_RECOVERY_MOUNTS {entry:?}: not an address a site is entered at")
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let certificate = certificate
         .map(|path| {
             std::fs::read(path)
@@ -705,6 +722,7 @@ fn site_recovery(
     Ok(Some(sid::site_recovery::SiteRecovery {
         participants: participants.clone(),
         selected: sid::site_recovery::SelectedSite { organization, site },
+        mounts,
         certificate,
         admissions,
     }))
@@ -1130,10 +1148,11 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(handle) => (sid::IssuerSelection::Registered(handle), None),
         None => {
             let (selection, root) = root_issuer(setting("SID_ISSUER")?)?;
-            let (enabled, organization, site, certificate, admissions) = (
+            let (enabled, organization, site, mounts, certificate, admissions) = (
                 setting("SID_SITE_RECOVERY")?,
                 setting("SID_SITE_RECOVERY_ORGANIZATION")?,
                 setting("SID_SITE_RECOVERY_SITE")?,
+                setting("SID_SITE_RECOVERY_MOUNTS")?,
                 setting("SID_SITE_RECOVERY_CERTIFICATE")?,
                 setting("SID_SITE_RECOVERY_ADMISSIONS")?,
             );
@@ -1142,6 +1161,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
                     enabled: enabled.as_deref(),
                     organization: organization.as_deref(),
                     site: site.as_deref(),
+                    mounts: mounts.as_deref(),
                     certificate: certificate.as_deref(),
                     admissions: admissions.as_deref(),
                 },

@@ -315,9 +315,15 @@ impl PendingComparison {
 
 /// What the platform last accepted from one site, one per entry of its
 /// registration, sorted by mount and each mount once: the complete set,
-/// verified as the site's own statements before it was taken.
+/// verified as the site's own statements before it was taken, for the site
+/// certificate it was checked against. It stands only while that
+/// certificate is the one held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlatformAdmissions(Vec<EntryAdmission>);
+pub struct PlatformAdmissions {
+    /// SHA-256 of the site certificate (DER) the record was checked against.
+    certificate: [u8; 32],
+    entries: Vec<EntryAdmission>,
+}
 
 /// What the platform holds for one entry of a site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,9 +356,21 @@ pub enum InvalidPlatformAdmissions {
 }
 
 impl PlatformAdmissions {
-    /// The record of `entries`, sorted by mount; refused when it names no
-    /// entry or one entry twice.
-    pub fn new(mut entries: Vec<EntryAdmission>) -> Result<Self, InvalidPlatformAdmissions> {
+    /// The record of `entries`, sorted by mount, checked against the site
+    /// certificate `certificate` (DER); refused when it names no entry or
+    /// one entry twice.
+    pub fn new(
+        certificate: &[u8],
+        entries: Vec<EntryAdmission>,
+    ) -> Result<Self, InvalidPlatformAdmissions> {
+        use sha2::Digest;
+        Self::with_digest(sha2::Sha256::digest(certificate).into(), entries)
+    }
+
+    fn with_digest(
+        certificate: [u8; 32],
+        mut entries: Vec<EntryAdmission>,
+    ) -> Result<Self, InvalidPlatformAdmissions> {
         if entries.is_empty() {
             return Err(InvalidPlatformAdmissions::Empty);
         }
@@ -363,12 +381,23 @@ impl PlatformAdmissions {
         {
             return Err(InvalidPlatformAdmissions::Repeated(pair[0].mount.clone()));
         }
-        Ok(Self(entries))
+        Ok(Self {
+            certificate,
+            entries,
+        })
+    }
+
+    /// Whether the record was checked against `held`, the site certificate
+    /// (DER) held now; none held stands for no record.
+    pub fn is_for(&self, held: Option<&[u8]>) -> bool {
+        use sha2::Digest;
+        // Digests of a public certificate: no secret, compared plainly.
+        held.is_some_and(|held| <[u8; 32]>::from(sha2::Sha256::digest(held)) == self.certificate)
     }
 
     /// The entries, sorted by mount.
     pub fn entries(&self) -> &[EntryAdmission] {
-        &self.0
+        &self.entries
     }
 
     /// The revision settings admitting what `settings` admit take when
@@ -382,7 +411,11 @@ impl PlatformAdmissions {
         let mut highest = 0;
         let mut same = true;
         let mut any = false;
-        for accepted in self.0.iter().filter_map(|entry| entry.accepted.as_ref()) {
+        for accepted in self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.accepted.as_ref())
+        {
             any = true;
             highest = highest.max(accepted.revision);
             same &= accepted.allow_personal_profiles == settings.allow_personal_profiles
@@ -400,13 +433,14 @@ impl PlatformAdmissions {
         }
     }
 
-    /// The record as one value: for each entry its mount's length (2 bytes,
-    /// big-endian) and bytes, then 0 for none or 1 followed by the revision
-    /// (8 bytes, big-endian), the two switches (1 byte, bit 0 Personal, bit 1
-    /// Corporate) and the admitted sources' length (2 bytes) and bytes.
+    /// The record as one value: the certificate's digest (32 bytes), then
+    /// for each entry its mount's length (2 bytes, big-endian) and bytes,
+    /// then 0 for none or 1 followed by the revision (8 bytes, big-endian),
+    /// the two switches (1 byte, bit 0 Personal, bit 1 Corporate) and the
+    /// admitted sources' length (2 bytes) and bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for entry in &self.0 {
+        let mut out = self.certificate.to_vec();
+        for entry in &self.entries {
             // A mount is a URL, far shorter than 64 KiB; the length of the
             // sources is at most MAX_ADMITTED_SOURCES * 16.
             out.extend_from_slice(&(entry.mount.len() as u16).to_be_bytes());
@@ -443,6 +477,8 @@ impl PlatformAdmissions {
             let raw = take(bytes, 2)?;
             Ok(usize::from(u16::from_be_bytes([raw[0], raw[1]])))
         };
+        let mut certificate = [0; 32];
+        certificate.copy_from_slice(take(&mut bytes, 32)?);
         let mut entries = Vec::new();
         while !bytes.is_empty() {
             let n = length(&mut bytes)?;
@@ -471,7 +507,8 @@ impl PlatformAdmissions {
             };
             entries.push(EntryAdmission { mount, accepted });
         }
-        let record = Self::new(entries).map_err(|_| InvalidPlatformAdmissions::Malformed)?;
+        let record = Self::with_digest(certificate, entries)
+            .map_err(|_| InvalidPlatformAdmissions::Malformed)?;
         Ok(record)
     }
 }

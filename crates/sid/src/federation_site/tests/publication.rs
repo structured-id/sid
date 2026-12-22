@@ -273,16 +273,22 @@ async fn a_confirmed_recovery_states_the_platforms_revision() {
     let certificate = i
         .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
         .await;
-    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
-    let record = PlatformAdmissions::new(vec![EntryAdmission {
-        mount: i.mount.clone(),
-        accepted: Some(AcceptedAdmission {
-            revision: 2,
-            allow_personal_profiles: true,
-            allow_foreign_corporate_profiles: false,
-            admitted_sources: Default::default(),
-        }),
-    }])
+    i.site
+        .hold(&i.admin, certificate.clone(), vec![])
+        .await
+        .unwrap();
+    let record = PlatformAdmissions::new(
+        &certificate,
+        vec![EntryAdmission {
+            mount: i.mount.clone(),
+            accepted: Some(AcceptedAdmission {
+                revision: 2,
+                allow_personal_profiles: true,
+                allow_foreign_corporate_profiles: false,
+                admitted_sources: Default::default(),
+            }),
+        }],
+    )
     .unwrap();
     assert!(
         i.storage
@@ -404,7 +410,10 @@ async fn a_confirmation_is_published_at_a_revision_published_before() {
     let certificate = i
         .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
         .await;
-    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    i.site
+        .hold(&i.admin, certificate.clone(), vec![])
+        .await
+        .unwrap();
     let conflict = Platform::answering(|| Ok(Published::RevisionConflict));
     run_owed(&i, &conflict).await;
 
@@ -444,15 +453,18 @@ async fn a_confirmation_is_published_at_a_revision_published_before() {
     );
 
     // The record: Personal Profiles only, at revision 2.
-    let record = PlatformAdmissions::new(vec![EntryAdmission {
-        mount: i.mount.clone(),
-        accepted: Some(AcceptedAdmission {
-            revision: 2,
-            allow_personal_profiles: true,
-            allow_foreign_corporate_profiles: false,
-            admitted_sources: Default::default(),
-        }),
-    }])
+    let record = PlatformAdmissions::new(
+        &certificate,
+        vec![EntryAdmission {
+            mount: i.mount.clone(),
+            accepted: Some(AcceptedAdmission {
+                revision: 2,
+                allow_personal_profiles: true,
+                allow_foreign_corporate_profiles: false,
+                admitted_sources: Default::default(),
+            }),
+        }],
+    )
     .unwrap();
     let brought = LoginSettings {
         pending_comparison: Some(PendingComparison {
@@ -691,15 +703,18 @@ async fn a_held_certificate_brings_the_platforms_record_for_comparison() {
         Some(PendingComparison {
             reason: ComparisonReason::NotAccepted,
             platform: Some(
-                PlatformAdmissions::new(vec![EntryAdmission {
-                    mount: i.mount.clone(),
-                    accepted: Some(AcceptedAdmission {
-                        revision: 2,
-                        allow_personal_profiles: true,
-                        allow_foreign_corporate_profiles: false,
-                        admitted_sources: Default::default(),
-                    }),
-                }])
+                PlatformAdmissions::new(
+                    &certificate,
+                    vec![EntryAdmission {
+                        mount: i.mount.clone(),
+                        accepted: Some(AcceptedAdmission {
+                            revision: 2,
+                            allow_personal_profiles: true,
+                            allow_foreign_corporate_profiles: false,
+                            admitted_sources: Default::default(),
+                        }),
+                    }]
+                )
                 .unwrap()
             ),
         })

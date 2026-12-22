@@ -56,11 +56,14 @@ fn org(n: u128) -> OrgId {
 // at a revision the platform already holds with other conditions.
 #[test]
 fn the_confirmed_revision_follows_the_platform_record() {
-    let same = PlatformAdmissions::new(vec![
-        entry("https://b.example.com/", accepted(2, true, vec![org(1)])),
-        entry("https://b.example.com/x", accepted(1, true, vec![org(1)])),
-        entry("https://b.example.com/y", None),
-    ])
+    let same = PlatformAdmissions::new(
+        CERTIFICATE,
+        vec![
+            entry("https://b.example.com/", accepted(2, true, vec![org(1)])),
+            entry("https://b.example.com/x", accepted(1, true, vec![org(1)])),
+            entry("https://b.example.com/y", None),
+        ],
+    )
     .unwrap();
     assert_eq!(
         same.confirmed_revision(&settings(true, true, vec![org(1)])),
@@ -74,7 +77,8 @@ fn the_confirmed_revision_follows_the_platform_record() {
         same.confirmed_revision(&settings(true, true, vec![org(2)])),
         3
     );
-    let none = PlatformAdmissions::new(vec![entry("https://b.example.com/", None)]).unwrap();
+    let none =
+        PlatformAdmissions::new(CERTIFICATE, vec![entry("https://b.example.com/", None)]).unwrap();
     assert_eq!(none.confirmed_revision(&settings(false, false, vec![])), 1);
 }
 
@@ -106,36 +110,52 @@ fn a_recovered_site_admits_nobody_until_confirmed() {
     assert!(!not_accepted.admits(Origin::Corporate(org(2))));
 }
 
+/// A site certificate a record is checked against.
+const CERTIFICATE: &[u8] = &[0x30, 0x03, 0x02, 0x01, 0x01];
+
 // A record names each entry once and at least one entry, reads back from
-// its stored bytes as itself, and malformed bytes are refused. Bug
-// prevented: a stored comparison read back with an entry lost or an
-// accepted statement read as a confirmed absence.
+// its stored bytes as itself, stands only for the certificate it was
+// checked against, and malformed bytes are refused. Bug prevented: a
+// stored comparison read back with an entry lost, an accepted statement
+// read as a confirmed absence, or a record kept for a replaced certificate
+// taken as this one's.
 #[test]
 fn a_platform_record_is_complete_and_reads_back() {
     assert_eq!(
-        PlatformAdmissions::new(vec![]),
+        PlatformAdmissions::new(CERTIFICATE, vec![]),
         Err(InvalidPlatformAdmissions::Empty)
     );
     assert_eq!(
-        PlatformAdmissions::new(vec![
-            entry("https://b.example.com/", None),
-            entry("https://b.example.com/", accepted(1, true, vec![])),
-        ]),
+        PlatformAdmissions::new(
+            CERTIFICATE,
+            vec![
+                entry("https://b.example.com/", None),
+                entry("https://b.example.com/", accepted(1, true, vec![])),
+            ]
+        ),
         Err(InvalidPlatformAdmissions::Repeated(
             "https://b.example.com/".into()
         ))
     );
-    let record = PlatformAdmissions::new(vec![
-        entry("https://b.example.com/z", None),
-        entry(
-            "https://b.example.com/",
-            accepted(7, false, vec![org(1), org(2)]),
-        ),
-    ])
+    let record = PlatformAdmissions::new(
+        CERTIFICATE,
+        vec![
+            entry("https://b.example.com/z", None),
+            entry(
+                "https://b.example.com/",
+                accepted(7, false, vec![org(1), org(2)]),
+            ),
+        ],
+    )
     .unwrap();
     assert_eq!(record.entries()[0].mount, "https://b.example.com/");
+    assert!(record.is_for(Some(CERTIFICATE)));
+    assert!(!record.is_for(Some(&[0x30, 0x00])));
+    assert!(!record.is_for(None));
     let bytes = record.to_bytes();
-    assert_eq!(PlatformAdmissions::from_bytes(&bytes), Ok(record.clone()));
+    let read = PlatformAdmissions::from_bytes(&bytes).unwrap();
+    assert_eq!(read, record);
+    assert!(read.is_for(Some(CERTIFICATE)));
     assert!(PlatformAdmissions::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     let pending = PendingComparison {
         reason: ComparisonReason::Recovered,

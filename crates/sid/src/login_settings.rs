@@ -73,7 +73,7 @@ impl From<CommandError<LoginSettingsError>> for LoginSettingsError {
 /// setting this build does not serve. A change records this view as its
 /// result, all names included, so at its limits it stays within
 /// `DEFAULT_RESULT_BYTES`.
-fn view(settings: &LoginSettings) -> LoginSettingsView {
+fn view(settings: &LoginSettings, held: Option<&[u8]>) -> LoginSettingsView {
     LoginSettingsView {
         allow_personal_profiles: settings.allow_personal_profiles,
         allow_foreign_corporate_profiles: settings.allow_foreign_corporate_profiles,
@@ -88,14 +88,28 @@ fn view(settings: &LoginSettings) -> LoginSettingsView {
             .collect(),
         revision: settings.revision,
         status_policy: Some(policy_view(settings.status_policy)),
-        comparison: settings.pending_comparison.as_ref().map(comparison_view),
+        comparison: settings
+            .pending_comparison
+            .as_ref()
+            .map(|pending| comparison_view(pending, held)),
         ..LoginSettingsView::default()
     }
 }
 
+/// The site certificate held now, which a kept platform record must have
+/// been checked against to stand.
+async fn held_certificate(storage: &dyn StorageBackend) -> Result<Option<Vec<u8>>, SidError> {
+    Ok(storage
+        .site_enrollment()
+        .await?
+        .map(|enrollment| enrollment.certificate))
+}
+
 /// Settings waiting for comparison as an administrator reads them, with
-/// what the platform accepted at each entry of the site.
-fn comparison_view(pending: &PendingComparison) -> wire::AdmissionComparison {
+/// what the platform accepted at each entry of the site: only a record
+/// checked against the certificate `held` now, so one kept for a replaced
+/// certificate is shown as no record.
+fn comparison_view(pending: &PendingComparison, held: Option<&[u8]>) -> wire::AdmissionComparison {
     let reason = match pending.reason {
         ComparisonReason::Recovered => wire::AdmissionComparisonReason::Recovered,
         ComparisonReason::NotAccepted => wire::AdmissionComparisonReason::NotAccepted,
@@ -105,6 +119,7 @@ fn comparison_view(pending: &PendingComparison) -> wire::AdmissionComparison {
         entries: pending
             .platform
             .iter()
+            .filter(|record| record.is_for(held))
             .flat_map(PlatformAdmissions::entries)
             .map(|entry| wire::EntryAdmission {
                 mount: entry.mount.clone(),
@@ -303,7 +318,9 @@ impl LoginSettingsAdmin {
     /// The settings in force, for an administrator.
     pub async fn settings(&self, caller: &Caller) -> Result<LoginSettingsView, LoginSettingsError> {
         caller.require_admin()?;
-        Ok(view(&in_force(self.storage.as_ref()).await?))
+        let settings = in_force(self.storage.as_ref()).await?;
+        let held = held_certificate(self.storage.as_ref()).await?;
+        Ok(view(&settings, held.as_deref()))
     }
 
     /// Change the settings `req` names and keep the others as stored; the
@@ -338,6 +355,7 @@ impl LoginSettingsAdmin {
                 let stale = || LoginSettingsError::RevisionChanged { decided_on };
                 let stored = self.storage.login_settings().await?;
                 let held = stored.clone().unwrap_or_default();
+                let certificate = held_certificate(self.storage.as_ref()).await?;
                 if held.revision != decided_on {
                     return Err(stale().into());
                 }
@@ -385,9 +403,12 @@ impl LoginSettingsAdmin {
                         .pending_comparison
                         .as_ref()
                         .ok_or(LoginSettingsError::NothingToConfirm)?;
+                    // A record kept for a certificate replaced since is no
+                    // record of this site: it cannot be confirmed.
                     let platform = pending
                         .platform
                         .as_ref()
+                        .filter(|record| record.is_for(certificate.as_deref()))
                         .ok_or(LoginSettingsError::ComparisonMissing)?;
                     changed.revision = platform.confirmed_revision(&changed);
                     changed.pending_comparison = None;
@@ -395,7 +416,7 @@ impl LoginSettingsAdmin {
                 } else {
                     false
                 };
-                let response = view(&changed);
+                let response = view(&changed, certificate.as_deref());
                 let mut audit = MutationContext::from(AuditEntry::admin(
                     caller.profile_id.to_string(),
                     "login_settings.update",

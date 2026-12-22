@@ -1247,8 +1247,9 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                     pending_comparison: Some(sid_core::models::PendingComparison {
                         reason: sid_core::models::ComparisonReason::NotAccepted,
                         platform: Some(
-                            sid_core::models::PlatformAdmissions::new(vec![
-                                sid_core::models::EntryAdmission {
+                            sid_core::models::PlatformAdmissions::new(
+                                &[0x30, 0x00],
+                                vec![sid_core::models::EntryAdmission {
                                     mount: "https://sid.example.com/".into(),
                                     accepted: Some(sid_core::models::AcceptedAdmission {
                                         revision: 4,
@@ -1256,8 +1257,8 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                                         allow_foreign_corporate_profiles: false,
                                         admitted_sources: Default::default(),
                                     }),
-                                },
-                            ])
+                                },]
+                            )
                             .unwrap(),
                         ),
                     }),

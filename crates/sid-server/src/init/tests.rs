@@ -987,6 +987,7 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
         enabled: Some("true"),
         organization: Some(&organization),
         site: Some(&site),
+        mounts: Some("https://b.sid.example.com, https://b.sid.example.com/work"),
         certificate: None,
         admissions: None,
     };
@@ -1005,6 +1006,21 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
     assert_eq!(pending.certificate, None);
     assert_eq!(pending.selected.organization.to_string(), organization);
     assert_eq!(pending.selected.site.to_string(), site);
+    assert_eq!(
+        pending
+            .mounts
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>(),
+        [
+            sid_fed::participant::Mount::parse("https://b.sid.example.com")
+                .unwrap()
+                .as_str(),
+            sid_fed::participant::Mount::parse("https://b.sid.example.com/work")
+                .unwrap()
+                .as_str(),
+        ]
+    );
 
     let dir = std::env::temp_dir().join(format!("sid-site-recovery-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1089,6 +1105,21 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
 
     let missing = dir.join("missing.der");
     for refused in [
+        SiteRecoverySettings {
+            mounts: None,
+            ..selected
+        },
+        SiteRecoverySettings {
+            mounts: Some("https://b.sid.example.com, b.sid.example.com"),
+            ..selected
+        },
+        SiteRecoverySettings {
+            mounts: selected.mounts,
+            enabled: None,
+            organization: None,
+            site: None,
+            ..Default::default()
+        },
         SiteRecoverySettings {
             admissions: record.to_str(),
             ..Default::default()

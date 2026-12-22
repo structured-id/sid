@@ -400,6 +400,7 @@ impl FederationSite {
                 organization: self.organization,
                 site: accepted.participant.site,
             },
+            &certificate,
             &accepted.participant.mounts,
             &recorded,
         )
