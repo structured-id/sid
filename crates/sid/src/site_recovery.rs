@@ -20,8 +20,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use sid_core::models::{
-    AuditEntry, InstanceSecret, MutationContext, OrgId, OrgStatus, OrgType, Organization,
-    SiteEnrollment,
+    AcceptedAdmission, AuditEntry, ComparisonReason, EntryAdmission, InstanceSecret, LoginSettings,
+    MutationContext, OrgId, OrgStatus, OrgType, Organization, PendingComparison,
+    PlatformAdmissions, SiteEnrollment,
 };
 use sid_fed::participant::{Mount, Participant, key_record};
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
@@ -45,6 +46,28 @@ pub struct SiteRecovery {
     /// when the organization's manager has obtained it; none to prepare the
     /// key and show what the manager needs.
     pub certificate: Option<SiteCertificate>,
+    /// What the platform last accepted at each entry of the selected site,
+    /// as the manager read it from the platform; none while not brought.
+    /// It is compared with the settings before the administrator confirms
+    /// them, and proves nothing and admits nobody.
+    pub admissions: Option<RecordedAdmissions>,
+}
+
+/// The platform's record of what it last accepted from one site, per exact
+/// entry, as the organization's manager read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAdmissions {
+    pub organization: OrgId,
+    pub site: uuid::Uuid,
+    pub entries: Vec<RecordedEntry>,
+}
+
+/// One entry of a [`RecordedAdmissions`]: the statement the platform last
+/// accepted there, or none when the platform confirmed it accepted none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedEntry {
+    pub mount: String,
+    pub statement: Option<Vec<u8>>,
 }
 
 /// The organization and site a recovery resumes, as the organization's
@@ -99,6 +122,20 @@ pub enum SiteRecoveryError {
         selected_organization: OrgId,
         selected_site: uuid::Uuid,
     },
+    /// The platform's record is of another organization or site than the
+    /// one selected for recovery.
+    #[error("site recovery: the platform's record is of another site than the selected one")]
+    RecordOfAnotherSite,
+    /// The platform's record names other entries than the certificate lists:
+    /// an incomplete record is not the platform's absence of statements.
+    #[error(
+        "site recovery: the platform's record names {recorded}, the certificate lists {certified}"
+    )]
+    RecordOtherMounts { recorded: String, certified: String },
+    /// A statement of the platform's record is not that site's statement of
+    /// that entry as it signed it.
+    #[error("site recovery: the platform's statement for {mount} is refused: {reason}")]
+    RecordRefused { mount: String, reason: String },
     /// The certificate names a value that is not an organization identifier.
     #[error("site recovery: the certificate names no organization")]
     NoOrganization,
@@ -180,7 +217,23 @@ pub(crate) async fn recover(
         });
     }
 
-    // The certificate first, owing no publication: the site states whom it
+    // Settings that admit nobody and wait for the administrator's comparison
+    // with the platform's record, before anything could open an entry.
+    let platform = match &recovery.admissions {
+        Some(recorded) => Some(
+            platform_record(
+                recovery.participants.as_ref(),
+                recovery.selected,
+                &participant,
+                recorded,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    wait_for_comparison(storage, platform).await?;
+
+    // The certificate next, owing no publication: the site states whom it
     // admits only once its administrator confirmed the settings. An
     // interruption before the organization is stored resumes from it.
     let enrollment = SiteEnrollment {
@@ -228,6 +281,119 @@ pub(crate) async fn recover(
         "federation site recovered with a new key"
     );
     Ok(stored)
+}
+
+/// The platform's record `recorded` of the selected site, checked for
+/// comparison: of the selected organization and site, naming exactly the
+/// entries the certificate lists, each statement that site's own statement
+/// of that entry as it signed it. Its conditions are read, nothing more.
+async fn platform_record(
+    participants: &dyn PresentedIdentities,
+    selected: SelectedSite,
+    participant: &Participant,
+    recorded: &RecordedAdmissions,
+) -> Result<PlatformAdmissions, SiteRecoveryError> {
+    if recorded.organization != selected.organization || recorded.site != selected.site {
+        return Err(SiteRecoveryError::RecordOfAnotherSite);
+    }
+    let mut recorded_mounts: Vec<&str> =
+        recorded.entries.iter().map(|e| e.mount.as_str()).collect();
+    recorded_mounts.sort_unstable();
+    let mut certified: Vec<&str> = participant.mounts.iter().map(Mount::as_str).collect();
+    certified.sort_unstable();
+    if recorded_mounts != certified {
+        return Err(SiteRecoveryError::RecordOtherMounts {
+            recorded: recorded_mounts.join(", "),
+            certified: certified.join(", "),
+        });
+    }
+    let mut entries = Vec::with_capacity(recorded.entries.len());
+    for entry in &recorded.entries {
+        let refused = |reason: String| SiteRecoveryError::RecordRefused {
+            mount: entry.mount.clone(),
+            reason,
+        };
+        let accepted = match &entry.statement {
+            None => None,
+            Some(statement) => {
+                let read = participants
+                    .read_recorded_admission(statement)
+                    .await
+                    .map_err(|e| refused(e.to_string()))?
+                    .admission;
+                if read.recipient_org != selected.organization.into_uuid()
+                    || read.site != selected.site
+                    || read.mount.as_str() != entry.mount
+                {
+                    return Err(refused("it is another site's or entry's".into()));
+                }
+                let sources = read
+                    .admitted_sources
+                    .iter()
+                    .map(|id| OrgId::from_uuid(*id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| refused("it names a source that is no organization".into()))?;
+                Some(AcceptedAdmission {
+                    revision: read.revision,
+                    allow_personal_profiles: read.allow_personal_profiles,
+                    allow_foreign_corporate_profiles: read.allow_foreign_corporate_profiles,
+                    admitted_sources: sources.try_into().map_err(
+                        |e: sid_core::models::login_settings::TooManySources| {
+                            refused(e.to_string())
+                        },
+                    )?,
+                })
+            }
+        };
+        entries.push(EntryAdmission {
+            mount: entry.mount.clone(),
+            accepted,
+        });
+    }
+    PlatformAdmissions::new(entries).map_err(|e| SiteRecoveryError::RecordRefused {
+        mount: String::new(),
+        reason: e.to_string(),
+    })
+}
+
+/// Store settings that admit nobody and wait for comparison as a recovered
+/// site's, with the platform's record when brought. Settings stored before
+/// an interruption keep waiting; a record brought now is added to settings
+/// that waited without one.
+async fn wait_for_comparison(
+    storage: &dyn StorageBackend,
+    platform: Option<PlatformAdmissions>,
+) -> Result<(), SiteRecoveryError> {
+    let held = storage.login_settings().await?;
+    if let Some(held) = &held
+        && (platform.is_none()
+            || held
+                .pending_comparison
+                .as_ref()
+                .is_none_or(|pending| pending.platform.is_some()))
+    {
+        return Ok(());
+    }
+    let waiting = LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason: ComparisonReason::Recovered,
+            platform,
+        }),
+        ..held.clone().unwrap_or_default()
+    };
+    if !storage
+        .set_login_settings(
+            &waiting,
+            held.as_ref(),
+            audit("site_recovery.wait_for_comparison", "login_settings").into(),
+        )
+        .await?
+    {
+        return Err(SiteRecoveryError::Store(sid_core::Error::Storage(
+            "the login settings changed during recovery; open again".into(),
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the store is part way through a recovery: no organization yet,

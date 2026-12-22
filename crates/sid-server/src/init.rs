@@ -622,6 +622,54 @@ struct SiteRecoverySettings<'a> {
     /// certificate (DER) the platform issued for the new key, once the
     /// manager obtained it.
     certificate: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_ADMISSIONS`: a file with the platform's record of
+    /// what it last accepted at each entry of the selected site
+    /// (`sid.v1.federation.SiteAdmissionReference`, binary), as the manager
+    /// read it; compared before the administrator confirms the settings.
+    admissions: Option<&'a str>,
+}
+
+/// The platform's record of a site, read from its binary
+/// `SiteAdmissionReference`: every entry with its statement, or the
+/// platform's confirmed absence of one.
+fn recorded_admissions(bytes: &[u8]) -> anyhow::Result<sid::site_recovery::RecordedAdmissions> {
+    use prost::Message;
+    use sid_proto::sid::v1::federation::{
+        SiteAdmissionReference, entry_admission_reference::Accepted,
+    };
+    let reference = SiteAdmissionReference::decode(bytes).context("not a site admission record")?;
+    let organization = reference
+        .organization
+        .as_ref()
+        .and_then(|id| uuid::Uuid::from_slice(&id.value).ok())
+        .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
+        .context("the record names no organization")?;
+    let site = uuid::Uuid::parse_str(&reference.site).context("the record names no site")?;
+    let entries = reference
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let statement = match entry.accepted {
+                Some(Accepted::Statement(statement)) => Some(statement),
+                Some(Accepted::None(_)) => None,
+                // Neither a statement nor a confirmed absence: an incomplete
+                // read is not the platform holding nothing.
+                None => anyhow::bail!(
+                    "the entry {} says nothing of what was accepted",
+                    entry.mount
+                ),
+            };
+            Ok(sid::site_recovery::RecordedEntry {
+                mount: entry.mount,
+                statement,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(sid::site_recovery::RecordedAdmissions {
+        organization,
+        site,
+        entries,
+    })
 }
 
 /// Whether the installation resumes its registered federation site on an
@@ -637,6 +685,7 @@ fn site_recovery(
         organization,
         site,
         certificate,
+        admissions,
     } = settings;
     let enabled = match enabled {
         None | Some("false") => false,
@@ -644,10 +693,12 @@ fn site_recovery(
         Some(other) => anyhow::bail!("SID_SITE_RECOVERY {other:?}: expected `true` or `false`"),
     };
     if !enabled {
-        if organization.is_some() || site.is_some() || certificate.is_some() {
+        if organization.is_some() || site.is_some() || certificate.is_some() || admissions.is_some()
+        {
             anyhow::bail!(
-                "SID_SITE_RECOVERY_ORGANIZATION, SID_SITE_RECOVERY_SITE and \
-                 SID_SITE_RECOVERY_CERTIFICATE apply only with SID_SITE_RECOVERY=true"
+                "SID_SITE_RECOVERY_ORGANIZATION, SID_SITE_RECOVERY_SITE, \
+                 SID_SITE_RECOVERY_CERTIFICATE and SID_SITE_RECOVERY_ADMISSIONS apply only \
+                 with SID_SITE_RECOVERY=true"
             );
         }
         return Ok(None);
@@ -677,10 +728,19 @@ fn site_recovery(
                 })
         })
         .transpose()?;
+    let admissions = admissions
+        .map(|path| {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("read SID_SITE_RECOVERY_ADMISSIONS {path}"))?;
+            recorded_admissions(&bytes)
+                .with_context(|| format!("SID_SITE_RECOVERY_ADMISSIONS {path}"))
+        })
+        .transpose()?;
     Ok(Some(sid::site_recovery::SiteRecovery {
         participants: participants.clone(),
         selected: sid::site_recovery::SelectedSite { organization, site },
         certificate,
+        admissions,
     }))
 }
 
@@ -1104,11 +1164,12 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(handle) => (sid::IssuerSelection::Registered(handle), None),
         None => {
             let (selection, root) = root_issuer(setting("SID_ISSUER")?)?;
-            let (enabled, organization, site, certificate) = (
+            let (enabled, organization, site, certificate, admissions) = (
                 setting("SID_SITE_RECOVERY")?,
                 setting("SID_SITE_RECOVERY_ORGANIZATION")?,
                 setting("SID_SITE_RECOVERY_SITE")?,
                 setting("SID_SITE_RECOVERY_CERTIFICATE")?,
+                setting("SID_SITE_RECOVERY_ADMISSIONS")?,
             );
             let recovery = site_recovery(
                 SiteRecoverySettings {
@@ -1116,6 +1177,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
                     organization: organization.as_deref(),
                     site: site.as_deref(),
                     certificate: certificate.as_deref(),
+                    admissions: admissions.as_deref(),
                 },
                 &identities,
             )?;

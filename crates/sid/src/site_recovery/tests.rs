@@ -2,7 +2,7 @@
 //! Recovery of a registered site on a real empty store, against the
 //! certificates of the development platform of `sid_fed::test_support`.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use sid_core::models::{SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::participant::key_of_record;
@@ -70,6 +70,16 @@ impl Empty {
         selected: SelectedSite,
         certificate: Option<Vec<u8>>,
     ) -> Result<Organization, SiteRecoveryError> {
+        self.recover_with(root, selected, certificate, None).await
+    }
+
+    async fn recover_with(
+        &self,
+        root: &str,
+        selected: SelectedSite,
+        certificate: Option<Vec<u8>>,
+        admissions: Option<RecordedAdmissions>,
+    ) -> Result<Organization, SiteRecoveryError> {
         recover(
             self.storage.as_ref(),
             self.keys.as_ref(),
@@ -81,9 +91,14 @@ impl Empty {
                     certificate,
                     chain: vec![],
                 }),
+                admissions,
             },
         )
         .await
+    }
+
+    async fn settings(&self) -> Option<LoginSettings> {
+        self.storage.login_settings().await.unwrap()
     }
 
     async fn nothing_owned(&self) {
@@ -248,6 +263,156 @@ async fn a_certificate_of_another_site_than_selected_recovers_nothing() {
         ));
         e.nothing_owned().await;
         assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
+    }
+}
+
+/// The lost installation's statement of `revision` at `mount`, signed with
+/// the key of `seed` under its certificate then: what the platform recorded.
+fn recorded_statement(seed: u8, mount: &str, revision: u64) -> Vec<u8> {
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let statement = sid_fed::admission::Admission {
+        recipient_org: ORGANIZATIONS[1],
+        site: site_id(),
+        mount: Mount::parse(mount).unwrap(),
+        revision,
+        allow_personal_profiles: true,
+        allow_foreign_corporate_profiles: false,
+        admitted_sources: vec![],
+        not_before: now - 3600,
+        not_after: now + 3600,
+        certificate: certificate(seed),
+        chain: vec![],
+    };
+    let key = SiteKey::read(&sid_fed::test_support::site_key(seed)).unwrap();
+    sid_fed::admission::sealed(&statement.payload(), |input| {
+        Ok::<_, std::convert::Infallible>(key.sign(input))
+    })
+    .unwrap()
+}
+
+fn record(entries: Vec<RecordedEntry>) -> RecordedAdmissions {
+    RecordedAdmissions {
+        organization: selected().organization,
+        site: site_id(),
+        entries,
+    }
+}
+
+// A recovered site's settings admit nobody and wait for the administrator's
+// comparison with the platform's record. The record brought in setup is
+// read from the lost installation's statements, signed with the lost key,
+// and kept with the settings; without it the settings wait for the record.
+// Bug prevented: a recovered site opening entry on its startup defaults, or
+// taking a record it did not verify as the platform's statement of it.
+#[tokio::test]
+async fn a_recovered_site_waits_for_comparison_with_the_platforms_record() {
+    let e = empty().await.prepared(SITE_KEY).await;
+    e.recover(ROOT, Some(certificate(SITE_KEY))).await.unwrap();
+    let waiting = e.settings().await.unwrap();
+    assert_eq!(
+        waiting.pending_comparison,
+        Some(PendingComparison {
+            reason: ComparisonReason::Recovered,
+            platform: None,
+        })
+    );
+    assert!(!waiting.admits_federated_sign_in());
+
+    let e = empty().await.prepared(SITE_KEY).await;
+    let mount = Mount::parse(ROOT).unwrap();
+    e.recover_with(
+        ROOT,
+        selected(),
+        Some(certificate(SITE_KEY)),
+        Some(record(vec![RecordedEntry {
+            mount: mount.to_string(),
+            statement: Some(recorded_statement(OTHER_SITE_KEY, ROOT, 2)),
+        }])),
+    )
+    .await
+    .unwrap();
+    let waiting = e.settings().await.unwrap();
+    let platform = waiting
+        .pending_comparison
+        .as_ref()
+        .and_then(|pending| pending.platform.clone())
+        .expect("the record");
+    assert_eq!(
+        platform,
+        PlatformAdmissions::new(vec![EntryAdmission {
+            mount: mount.to_string(),
+            accepted: Some(AcceptedAdmission {
+                revision: 2,
+                allow_personal_profiles: true,
+                allow_foreign_corporate_profiles: false,
+                admitted_sources: Default::default(),
+            }),
+        }])
+        .unwrap()
+    );
+    assert!(!waiting.admits_federated_sign_in());
+}
+
+// A record of another site, naming other entries than the certificate
+// lists, or carrying a statement that is not the site's own, recovers
+// nothing: no organization, no certificate, no settings. Bug prevented: an
+// incomplete or failed read taken as the platform holding nothing, or a
+// forged statement setting the revision the site restates.
+#[tokio::test]
+async fn a_record_that_is_not_the_selected_sites_recovers_nothing() {
+    let mount = Mount::parse(ROOT).unwrap().to_string();
+    let cases = [
+        (
+            RecordedAdmissions {
+                site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+                ..record(vec![])
+            },
+            "another site",
+        ),
+        (record(vec![]), "no entry"),
+        (
+            record(vec![RecordedEntry {
+                mount: "https://c.sid.example.com/".into(),
+                statement: None,
+            }]),
+            "another entry",
+        ),
+        (
+            record(vec![RecordedEntry {
+                mount: mount.clone(),
+                statement: Some(recorded_statement(OTHER_SITE_KEY, ROOT, 2)[1..].to_vec()),
+            }]),
+            "a broken statement",
+        ),
+    ];
+    for (recorded, case) in cases {
+        let e = empty().await.prepared(SITE_KEY).await;
+        let refused = e
+            .recover_with(
+                ROOT,
+                selected(),
+                Some(certificate(SITE_KEY)),
+                Some(recorded),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(SiteRecoveryError::RecordOfAnotherSite
+                    | SiteRecoveryError::RecordOtherMounts { .. }
+                    | SiteRecoveryError::RecordRefused { .. })
+            ),
+            "{case}: {refused:?}"
+        );
+        e.nothing_owned().await;
+        assert_eq!(e.storage.site_enrollment().await.unwrap(), None, "{case}");
+        assert_eq!(e.settings().await, None, "{case}");
     }
 }
 

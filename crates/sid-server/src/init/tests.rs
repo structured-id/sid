@@ -988,6 +988,7 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
         organization: Some(&organization),
         site: Some(&site),
         certificate: None,
+        admissions: None,
     };
     let recovery = |settings| site_recovery(settings, &participants);
 
@@ -1020,8 +1021,90 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
         given.certificate.unwrap().certificate,
         [0x30, 0x03, 0x02, 0x01, 0x01]
     );
+    // The platform's record: one entry with a statement, one with the
+    // platform's confirmed absence of one.
+    use prost::Message;
+    use sid_proto::sid::v1::federation::{
+        EntryAdmissionReference, SiteAdmissionReference, entry_admission_reference::Accepted,
+    };
+    let org_uuid = uuid::Uuid::parse_str(&organization).unwrap();
+    let reference = |entries: Vec<EntryAdmissionReference>| SiteAdmissionReference {
+        organization: Some(sid_proto::sid::v1::ids::OrgId {
+            value: org_uuid.as_bytes().to_vec(),
+        }),
+        site: site.clone(),
+        entries,
+    };
+    let record = dir.join("admissions.bin");
+    std::fs::write(
+        &record,
+        reference(vec![
+            EntryAdmissionReference {
+                mount: "https://b.sid.example.com/".into(),
+                accepted: Some(Accepted::Statement(vec![1, 2, 3])),
+            },
+            EntryAdmissionReference {
+                mount: "https://b.sid.example.com/work".into(),
+                accepted: Some(Accepted::None(())),
+            },
+        ])
+        .encode_to_vec(),
+    )
+    .unwrap();
+    let recorded = recovery(SiteRecoverySettings {
+        admissions: record.to_str(),
+        ..selected
+    })
+    .unwrap()
+    .unwrap()
+    .admissions
+    .unwrap();
+    assert_eq!(recorded.organization.into_uuid(), org_uuid);
+    assert_eq!(recorded.site.to_string(), site);
+    assert_eq!(
+        recorded.entries,
+        [
+            sid::site_recovery::RecordedEntry {
+                mount: "https://b.sid.example.com/".into(),
+                statement: Some(vec![1, 2, 3]),
+            },
+            sid::site_recovery::RecordedEntry {
+                mount: "https://b.sid.example.com/work".into(),
+                statement: None,
+            },
+        ]
+    );
+    let silent = dir.join("silent.bin");
+    std::fs::write(
+        &silent,
+        reference(vec![EntryAdmissionReference {
+            mount: "https://b.sid.example.com/".into(),
+            accepted: None,
+        }])
+        .encode_to_vec(),
+    )
+    .unwrap();
+    let garbage = dir.join("garbage.bin");
+    std::fs::write(&garbage, [0xff, 0xff, 0xff]).unwrap();
+
     let missing = dir.join("missing.der");
     for refused in [
+        SiteRecoverySettings {
+            admissions: record.to_str(),
+            ..Default::default()
+        },
+        SiteRecoverySettings {
+            admissions: silent.to_str(),
+            ..selected
+        },
+        SiteRecoverySettings {
+            admissions: garbage.to_str(),
+            ..selected
+        },
+        SiteRecoverySettings {
+            admissions: missing.to_str(),
+            ..selected
+        },
         SiteRecoverySettings {
             enabled: None,
             ..selected

@@ -422,6 +422,7 @@ async fn a_pending_site_recovery_provisions_nothing() {
                     site: uuid::Uuid::now_v7(),
                 },
                 certificate: None,
+                admissions: None,
             },
         };
         recovering
