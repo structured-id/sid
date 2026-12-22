@@ -45,6 +45,7 @@ fn mock_profile(id: sid_ids::ProfileId, email: &str) -> Profile {
         updated_at: None,
         last_login_at: None,
         avatar_url: None,
+        federated_source: None,
     }
 }
 
