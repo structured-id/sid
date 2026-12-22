@@ -194,12 +194,19 @@ pub(crate) async fn recover(
     Ok(stored)
 }
 
-/// Whether the store is part way through a recovery: a certificate held and
-/// no organization yet. Such a store is never provisioned as a new
-/// organization.
+/// Whether the store is part way through a recovery: no organization yet,
+/// and a site key prepared or a certificate held. An installation makes its
+/// site key only once it has an organization, so either without one is a
+/// recovery's. Such a store is never provisioned as a new organization.
 pub(crate) async fn unfinished(storage: &dyn StorageBackend) -> Result<bool, sid_core::Error> {
-    Ok(storage.instance_organization().await?.is_none()
-        && storage.site_enrollment().await?.is_some())
+    if storage.instance_organization().await?.is_some() {
+        return Ok(false);
+    }
+    Ok(storage.site_enrollment().await?.is_some()
+        || storage
+            .get_instance_secret(InstanceSecret::FederationSiteKey)
+            .await?
+            .is_some())
 }
 
 /// The site key, made and sealed on first use, as the federation site keeps

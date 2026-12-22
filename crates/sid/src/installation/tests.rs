@@ -435,6 +435,32 @@ async fn a_pending_site_recovery_provisions_nothing() {
             .unwrap()
             .is_empty()
     );
+    // Restarted to provision before the certificate came: still in
+    // recovery, owning nothing, and recovery resumes with the same key.
+    assert!(matches!(
+        Installation::open(storage.clone(), settings(&master, None)).await,
+        Err(InstallationError::RecoveryUnfinished)
+    ));
+    assert_eq!(storage.instance_organization().await.unwrap(), None);
+    let participants = Arc::new(sid_fed::recipient::Recipient::new(
+        storage.clone(),
+        sid_fed::recipient::ClassicalVerdict,
+    ));
+    let mut resumed = settings(&master, None);
+    resumed.issuer_selection = IssuerSelection::RecoverAtRoot {
+        issuer: Url::parse("https://id.sid.example.com").unwrap(),
+        recovery: crate::site_recovery::SiteRecovery {
+            participants,
+            certificate: None,
+        },
+    };
+    let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
+        again,
+    ))) = Installation::open(storage.clone(), resumed).await
+    else {
+        panic!("pending");
+    };
+    assert_eq!(again, request);
 
     assert!(
         storage
