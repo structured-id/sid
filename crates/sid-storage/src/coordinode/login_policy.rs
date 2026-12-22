@@ -54,12 +54,22 @@ fn settings_scope() -> coordinode_core::graph::types::Value {
 const SETTINGS: &str = "s.allow_personal_profiles AS personal,
     s.allow_foreign_corporate_profiles AS corporate,
     s.admitted_sources AS sources, s.status_policy AS status_policy,
-    s.revision AS revision, s.source_names AS source_names";
+    s.revision AS revision, s.source_names AS source_names,
+    s.pending_comparison AS pending_comparison,
+    s.platform_admissions AS platform_admissions";
 
 /// The stored settings of `row`, read with [`SETTINGS`].
 fn stored(row: &super::Row) -> SidResult<sid_core::models::LoginSettings> {
     let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
+    let reason = super::get_opt_int(row, "pending_comparison")?
+        .map(|code| u8::try_from(code).map_err(|_| corrupt("an unknown comparison reason")))
+        .transpose()?;
+    let platform = super::get_opt_bytes(row, "platform_admissions")?;
+    let pending_comparison =
+        sid_core::models::PendingComparison::from_columns(reason, platform.as_deref())
+            .map_err(|e| corrupt(&e.to_string()))?;
     Ok(sid_core::models::LoginSettings {
+        pending_comparison,
         allow_personal_profiles: super::get_bool(row, "personal")?,
         allow_foreign_corporate_profiles: super::get_bool(row, "corporate")?,
         admitted_sources: sid_core::models::AdmittedSources::from_bytes(&super::get_bytes(
@@ -86,6 +96,8 @@ fn values(settings: &sid_core::models::LoginSettings) -> SidResult<Params> {
     use coordinode_core::graph::types::Value;
     let revision = i64::try_from(settings.revision)
         .map_err(|_| SidError::Validation("login settings revision out of range".into()))?;
+    let (reason, platform) =
+        sid_core::models::PendingComparison::columns(settings.pending_comparison.as_ref());
     Ok(Params::default()
         .with("scope", settings_scope())
         .with("personal", Value::Bool(settings.allow_personal_profiles))
@@ -109,6 +121,16 @@ fn values(settings: &sid_core::models::LoginSettings) -> SidResult<Params> {
             "source_names",
             Value::Binary(settings.source_names.to_bytes()),
         )
+        // Why the settings wait for comparison, as ComparisonReason::code,
+        // and what the platform accepted, as PlatformAdmissions writes it.
+        .with(
+            "pending_comparison",
+            reason.map_or(Value::Null, |code| Value::Int(i64::from(code))),
+        )
+        .with(
+            "platform_admissions",
+            platform.map_or(Value::Null, Value::Binary),
+        )
         .with("now", super::time(jiff::Timestamp::now())))
 }
 
@@ -117,7 +139,9 @@ const CREATE_SETTINGS: &str = "CREATE (s:SidLoginSettings {scope: $scope,
     allow_personal_profiles: $personal,
     allow_foreign_corporate_profiles: $corporate,
     admitted_sources: $sources, status_policy: $status_policy,
-    revision: $revision, source_names: $source_names, updated_at: $now})";
+    revision: $revision, source_names: $source_names,
+    pending_comparison: $pending_comparison,
+    platform_admissions: $platform_admissions, updated_at: $now})";
 
 /// The reference accounts of the outside identities admitted from `origin`
 /// that hold a session now, read in `tx`: the assignment of their trusted
@@ -234,12 +258,22 @@ impl CoordinodeBackend {
             if held != expected || (held.is_some() && !hold_first(tx, &rows)?) {
                 return Ok(super::Decision::Abandon(false));
             }
+            // A confirmation commits only while its record's certificate is
+            // held, the enrollment held with it for the commit.
+            if let Some(record) =
+                sid_core::models::LoginSettings::confirmed_record(expected.as_ref(), &settings)
+                && !record.is_for(super::site_enrollment::held_certificate(tx)?.as_deref())
+            {
+                return Ok(super::Decision::Abandon(false));
+            }
             let updated = tx.run(
                 "MATCH (s:SidLoginSettings) WHERE s.scope = $scope
                  SET s.allow_personal_profiles = $personal,
                      s.allow_foreign_corporate_profiles = $corporate,
                      s.admitted_sources = $sources, s.status_policy = $status_policy,
                      s.revision = $revision, s.source_names = $source_names,
+                     s.pending_comparison = $pending_comparison,
+                     s.platform_admissions = $platform_admissions,
                      s.updated_at = $now
                  RETURN s.scope AS scope",
                 values(&settings)?,

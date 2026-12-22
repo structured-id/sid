@@ -7366,6 +7366,18 @@ impl StorageBackend for MockStorage {
         if inner.login_settings.as_ref() != expected {
             return Ok(false);
         }
+        // As the backends: a confirmation commits only while its record's
+        // certificate is held.
+        if let Some(record) = sid_core::models::LoginSettings::confirmed_record(expected, settings)
+            && !record.is_for(
+                inner
+                    .site_enrollment
+                    .as_ref()
+                    .map(|held| held.certificate.as_slice()),
+            )
+        {
+            return Ok(false);
+        }
         inner.login_settings = Some(settings.clone());
         inner.owe(&ctx)?;
         Ok(true)

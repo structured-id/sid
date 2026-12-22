@@ -1182,8 +1182,12 @@ pub trait StorageBackend:
     /// epoch and every session.
     /// `false`, with nothing written, when the stored settings are
     /// no longer `expected`: the caller reads again, so a change of one
-    /// setting never overwrites a concurrent change of another. The
-    /// enrollment policy is a record of its own and is not touched.
+    /// setting never overwrites a concurrent change of another. `false` as
+    /// well for a write ending a comparison whose kept platform record
+    /// ([`sid_core::models::LoginSettings::confirmed_record`]) is not of the
+    /// site certificate held, read in the same transaction: a renewal
+    /// landing meanwhile makes the confirmation stale. The enrollment
+    /// policy is a record of its own and is not touched.
     async fn set_login_settings(
         &self,
         settings: &sid_core::models::LoginSettings,

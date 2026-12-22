@@ -13,9 +13,9 @@ use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AdmissionPublication, AdmittedSources, AuditEntry, LoginSettings, MAX_ADMITTED_SOURCES,
-    MAX_SOURCE_NAME_CHARS, MutationContext, OfflineLimits, OperationContext, OrgId, SourceNames,
-    StatusPolicy, StatusRequirement,
+    AdmissionPublication, AdmittedSources, AuditEntry, ComparisonReason, LoginSettings,
+    MAX_ADMITTED_SOURCES, MAX_SOURCE_NAME_CHARS, MutationContext, OfflineLimits, OperationContext,
+    OrgId, PendingComparison, PlatformAdmissions, SourceNames, StatusPolicy, StatusRequirement,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::realm_service as keyed;
@@ -45,6 +45,15 @@ pub enum LoginSettingsError {
     /// one: another change landed after the caller read the settings.
     #[error("the login settings changed after revision {decided_on} was read")]
     RevisionChanged { decided_on: u64 },
+    /// The settings wait for comparison with what the platform last
+    /// accepted from the site, and the platform's record was not brought
+    /// yet: only the platform confirms what it holds, so nothing is decided
+    /// without it.
+    #[error("the login settings wait for the platform's record of the site's admissions")]
+    ComparisonMissing,
+    /// A confirmation was asked while the settings wait for no comparison.
+    #[error("the login settings wait for no comparison to confirm")]
+    NothingToConfirm,
 }
 
 impl From<LoginSettingsError> for Effect<LoginSettingsError> {
@@ -64,7 +73,7 @@ impl From<CommandError<LoginSettingsError>> for LoginSettingsError {
 /// setting this build does not serve. A change records this view as its
 /// result, all names included, so at its limits it stays within
 /// `DEFAULT_RESULT_BYTES`.
-fn view(settings: &LoginSettings) -> LoginSettingsView {
+fn view(settings: &LoginSettings, held: Option<&[u8]>) -> LoginSettingsView {
     LoginSettingsView {
         allow_personal_profiles: settings.allow_personal_profiles,
         allow_foreign_corporate_profiles: settings.allow_foreign_corporate_profiles,
@@ -79,7 +88,57 @@ fn view(settings: &LoginSettings) -> LoginSettingsView {
             .collect(),
         revision: settings.revision,
         status_policy: Some(policy_view(settings.status_policy)),
+        comparison: settings
+            .pending_comparison
+            .as_ref()
+            .map(|pending| comparison_view(pending, held)),
         ..LoginSettingsView::default()
+    }
+}
+
+/// The site certificate held now, which a kept platform record must have
+/// been checked against to stand.
+async fn held_certificate(storage: &dyn StorageBackend) -> Result<Option<Vec<u8>>, SidError> {
+    Ok(storage
+        .site_enrollment()
+        .await?
+        .map(|enrollment| enrollment.certificate))
+}
+
+/// Settings waiting for comparison as an administrator reads them, with
+/// what the platform accepted at each entry of the site: only a record
+/// checked against the certificate `held` now, so one kept for a replaced
+/// certificate is shown as no record.
+fn comparison_view(pending: &PendingComparison, held: Option<&[u8]>) -> wire::AdmissionComparison {
+    let reason = match pending.reason {
+        ComparisonReason::Recovered => wire::AdmissionComparisonReason::Recovered,
+        ComparisonReason::NotAccepted => wire::AdmissionComparisonReason::NotAccepted,
+    };
+    wire::AdmissionComparison {
+        reason: reason.into(),
+        entries: pending
+            .platform
+            .iter()
+            .filter(|record| record.is_for(held))
+            .flat_map(PlatformAdmissions::entries)
+            .map(|entry| wire::EntryAdmission {
+                mount: entry.mount.clone(),
+                accepted: entry
+                    .accepted
+                    .as_ref()
+                    .map(|accepted| wire::AcceptedEntryAdmission {
+                        revision: accepted.revision,
+                        allow_personal_profiles: accepted.allow_personal_profiles,
+                        allow_foreign_corporate_profiles: accepted.allow_foreign_corporate_profiles,
+                        admitted_source_organizations: accepted
+                            .admitted_sources
+                            .as_slice()
+                            .iter()
+                            .map(|id| sid_ids_proto::OrgId::from(*id))
+                            .collect(),
+                    }),
+            })
+            .collect(),
     }
 }
 
@@ -259,7 +318,9 @@ impl LoginSettingsAdmin {
     /// The settings in force, for an administrator.
     pub async fn settings(&self, caller: &Caller) -> Result<LoginSettingsView, LoginSettingsError> {
         caller.require_admin()?;
-        Ok(view(&in_force(self.storage.as_ref()).await?))
+        let settings = in_force(self.storage.as_ref()).await?;
+        let held = held_certificate(self.storage.as_ref()).await?;
+        Ok(view(&settings, held.as_deref()))
     }
 
     /// Change the settings `req` names and keep the others as stored; the
@@ -294,6 +355,7 @@ impl LoginSettingsAdmin {
                 let stale = || LoginSettingsError::RevisionChanged { decided_on };
                 let stored = self.storage.login_settings().await?;
                 let held = stored.clone().unwrap_or_default();
+                let certificate = held_certificate(self.storage.as_ref()).await?;
                 if held.revision != decided_on {
                     return Err(stale().into());
                 }
@@ -320,6 +382,7 @@ impl LoginSettingsAdmin {
                     status_policy: policy.unwrap_or(held.status_policy),
                     revision: held.revision,
                     source_names,
+                    pending_comparison: held.pending_comparison.clone(),
                 };
                 // The revision numbers the changes of what is admitted: a
                 // command that leaves admission as it was, renaming at most,
@@ -329,7 +392,31 @@ impl LoginSettingsAdmin {
                 if !changed.same_admission(&held) {
                     changed.revision += 1;
                 }
-                let response = view(&changed);
+                // Settings waiting for comparison end it only by the
+                // administrator's explicit confirmation: any other change
+                // keeps them waiting and states nothing. Confirmed, their
+                // revision is the one the platform's record gives what they
+                // admit, and they are stated again under the site's current
+                // key even at a revision the platform already holds.
+                let confirmed = if req.confirm_comparison {
+                    let pending = held
+                        .pending_comparison
+                        .as_ref()
+                        .ok_or(LoginSettingsError::NothingToConfirm)?;
+                    // A record kept for a certificate replaced since is no
+                    // record of this site: it cannot be confirmed.
+                    let platform = pending
+                        .platform
+                        .as_ref()
+                        .filter(|record| record.is_for(certificate.as_deref()))
+                        .ok_or(LoginSettingsError::ComparisonMissing)?;
+                    changed.revision = platform.confirmed_revision(&changed);
+                    changed.pending_comparison = None;
+                    true
+                } else {
+                    false
+                };
+                let response = view(&changed, certificate.as_deref());
                 let mut audit = MutationContext::from(AuditEntry::admin(
                     caller.profile_id.to_string(),
                     "login_settings.update",
@@ -339,13 +426,20 @@ impl LoginSettingsAdmin {
                 // A new revision owes the platform the site's statements of
                 // it, committed with it: a lost delivery is retried, and the
                 // settings are enforced here meanwhile.
-                if changed.revision != held.revision {
+                if confirmed {
+                    audit.work.push(AdmissionPublication::Confirmation.work());
+                } else if changed.pending_comparison.is_none() && changed.revision != held.revision
+                {
                     audit
                         .work
                         .push(AdmissionPublication::Settings(changed.revision).work());
                 }
                 // Written only over the settings read at the decided revision:
                 // a change landing in between makes this one stale as well.
+                // A confirmation also commits only while its record's
+                // certificate is held, checked by the store with the write:
+                // a certificate held since makes it stale, and the reread
+                // finds the record dropped.
                 if !self
                     .storage
                     .set_login_settings(&changed, stored.as_ref(), audit)

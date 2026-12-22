@@ -607,6 +607,127 @@ pub(crate) fn management_setting(setting: Option<&str>) -> anyhow::Result<Option
     }
 }
 
+/// What a site recovery is started with: the settings below.
+#[derive(Debug, Default, Clone, Copy)]
+struct SiteRecoverySettings<'a> {
+    /// `SID_SITE_RECOVERY`: `true` resumes the registered federation site on
+    /// an empty store.
+    enabled: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_ORGANIZATION`: the organization identifier the
+    /// manager selected from the platform's registration records.
+    organization: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_SITE`: the selected site's identifier.
+    site: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_MOUNTS`: the selected site's entries exactly as
+    /// the platform's registration records them, separated by commas.
+    mounts: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_CERTIFICATE`: a file with the participant
+    /// certificate (DER) the platform issued for the new key, once the
+    /// manager obtained it.
+    certificate: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_ADMISSIONS`: a file with the platform's record of
+    /// what it last accepted at each entry of the selected site
+    /// (`sid.v1.federation.SiteAdmissionReference`, binary), as the manager
+    /// read it; compared before the administrator confirms the settings.
+    admissions: Option<&'a str>,
+}
+
+/// The platform's record of a site, read from its binary
+/// `SiteAdmissionReference`.
+fn recorded_admissions(bytes: &[u8]) -> anyhow::Result<sid::site_recovery::RecordedAdmissions> {
+    use prost::Message;
+    let reference = sid_proto::sid::v1::federation::SiteAdmissionReference::decode(bytes)
+        .context("not a site admission record")?;
+    crate::grpc::federation_site_service::recorded_admissions(reference).map_err(anyhow::Error::msg)
+}
+
+/// Whether the installation resumes its registered federation site on an
+/// empty store, which site, and the certificate for its new key when
+/// given. A selection or certificate without recovery is refused: it would
+/// be silently unused.
+fn site_recovery(
+    settings: SiteRecoverySettings<'_>,
+    participants: &Arc<dyn sid_fed::recipient::PresentedIdentities>,
+) -> anyhow::Result<Option<sid::site_recovery::SiteRecovery>> {
+    let SiteRecoverySettings {
+        enabled,
+        organization,
+        site,
+        mounts,
+        certificate,
+        admissions,
+    } = settings;
+    let enabled = match enabled {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => anyhow::bail!("SID_SITE_RECOVERY {other:?}: expected `true` or `false`"),
+    };
+    if !enabled {
+        if organization.is_some()
+            || site.is_some()
+            || mounts.is_some()
+            || certificate.is_some()
+            || admissions.is_some()
+        {
+            anyhow::bail!(
+                "SID_SITE_RECOVERY_ORGANIZATION, SID_SITE_RECOVERY_SITE, \
+                 SID_SITE_RECOVERY_MOUNTS, SID_SITE_RECOVERY_CERTIFICATE and \
+                 SID_SITE_RECOVERY_ADMISSIONS apply only with SID_SITE_RECOVERY=true"
+            );
+        }
+        return Ok(None);
+    }
+    let organization = organization
+        .context("SID_SITE_RECOVERY_ORGANIZATION: the selected organization is required")?;
+    let organization = uuid::Uuid::parse_str(organization)
+        .ok()
+        .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
+        .with_context(|| {
+            format!(
+                "SID_SITE_RECOVERY_ORGANIZATION {organization:?}: not an organization identifier"
+            )
+        })?;
+    let site = site.context("SID_SITE_RECOVERY_SITE: the selected site is required")?;
+    let site = uuid::Uuid::parse_str(site)
+        .with_context(|| format!("SID_SITE_RECOVERY_SITE {site:?}: not a site identifier"))?;
+    let mounts = mounts
+        .context("SID_SITE_RECOVERY_MOUNTS: the selected site's registered entries are required")?
+        .split(',')
+        .map(|entry| {
+            sid_fed::participant::Mount::parse(entry.trim()).with_context(|| {
+                format!("SID_SITE_RECOVERY_MOUNTS {entry:?}: not an address a site is entered at")
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let certificate = certificate
+        .map(|path| {
+            std::fs::read(path)
+                .with_context(|| format!("read SID_SITE_RECOVERY_CERTIFICATE {path}"))
+                .map(|certificate| sid::site_recovery::SiteCertificate {
+                    certificate,
+                    // The build carries the platform's intermediates: the
+                    // certificate is verified on a path to them.
+                    chain: Vec::new(),
+                })
+        })
+        .transpose()?;
+    let admissions = admissions
+        .map(|path| {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("read SID_SITE_RECOVERY_ADMISSIONS {path}"))?;
+            recorded_admissions(&bytes)
+                .with_context(|| format!("SID_SITE_RECOVERY_ADMISSIONS {path}"))
+        })
+        .transpose()?;
+    Ok(Some(sid::site_recovery::SiteRecovery {
+        participants: participants.clone(),
+        selected: sid::site_recovery::SelectedSite { organization, site },
+        mounts,
+        certificate,
+        admissions,
+    }))
+}
+
 /// Builds, over the installation's store, the recipient side its edition
 /// verifies other installations' certificates with: the verdict its
 /// delivery requires over the platform set the build carries.
@@ -1010,9 +1131,50 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // organization domain, so a guessed one would be wrong everywhere. A
     // registered one uses the issuer its preparation stored, and no
     // process value stands in for it.
+    // The recipient side verifies what other installations present, and
+    // the admissions their sites were registered on as clients here.
+    // Its edition's verdict, when the host states one, so every part
+    // verifies as the delivery requires from the start, a site recovery's
+    // certificate included.
+    let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
+        Some(source) => source(storage.clone()).await?,
+        None => {
+            let recipient = classical_recipient(storage.clone())?;
+            hold_build_platform_cas(&recipient).await?;
+            Arc::new(recipient)
+        }
+    };
     let (issuer_selection, root_issuer) = match host.registered_issuer.clone() {
         Some(handle) => (sid::IssuerSelection::Registered(handle), None),
-        None => root_issuer(setting("SID_ISSUER")?)?,
+        None => {
+            let (selection, root) = root_issuer(setting("SID_ISSUER")?)?;
+            let (enabled, organization, site, mounts, certificate, admissions) = (
+                setting("SID_SITE_RECOVERY")?,
+                setting("SID_SITE_RECOVERY_ORGANIZATION")?,
+                setting("SID_SITE_RECOVERY_SITE")?,
+                setting("SID_SITE_RECOVERY_MOUNTS")?,
+                setting("SID_SITE_RECOVERY_CERTIFICATE")?,
+                setting("SID_SITE_RECOVERY_ADMISSIONS")?,
+            );
+            let recovery = site_recovery(
+                SiteRecoverySettings {
+                    enabled: enabled.as_deref(),
+                    organization: organization.as_deref(),
+                    site: site.as_deref(),
+                    mounts: mounts.as_deref(),
+                    certificate: certificate.as_deref(),
+                    admissions: admissions.as_deref(),
+                },
+                &identities,
+            )?;
+            match (selection, recovery) {
+                (sid::IssuerSelection::ProvisionAtRoot { issuer }, Some(recovery)) => (
+                    sid::IssuerSelection::RecoverAtRoot { issuer, recovery },
+                    root,
+                ),
+                (selection, _) => (selection, root),
+            }
+        }
     };
 
     let own_key = match host.own_tokens {
@@ -1525,18 +1687,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         )
     } else {
         auth_svc
-    };
-    // The recipient side verifies what other installations present, and
-    // the admissions their sites were registered on as clients here.
-    // Its edition's verdict, when the host states one, so the parts below
-    // verify as the delivery requires from the start.
-    let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
-        Some(source) => source(storage.clone()).await?,
-        None => {
-            let recipient = classical_recipient(storage.clone())?;
-            hold_build_platform_cas(&recipient).await?;
-            Arc::new(recipient)
-        }
     };
     let auth_svc = auth_svc.with_site_evidence(identities.clone());
     let auth_svc = match &ceremony_page {

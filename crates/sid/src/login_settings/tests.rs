@@ -257,3 +257,207 @@ async fn the_largest_change_is_stored_with_its_result() {
         .unwrap();
     assert_eq!(repeated, stored);
 }
+
+/// Recovered settings: nothing admitted, waiting for comparison with a
+/// platform record that holds revision 2 admitting Personal Profiles at
+/// one entry and nothing at another; `platform` none stands for a record
+/// not brought yet. The site certificate the record was checked against is
+/// held.
+async fn recovered(storage: &dyn StorageBackend, platform: bool) {
+    let held = sid_core::models::SiteEnrollment {
+        certificate: vec![0x30, 0x03, 0x02, 0x01, 0x01],
+        chain: vec![],
+    };
+    assert!(
+        storage
+            .set_site_enrollment(
+                &held,
+                None,
+                AuditEntry::system("test", "site_enrollment").into()
+            )
+            .await
+            .unwrap()
+    );
+    let record = PlatformAdmissions::new(
+        &held.certificate,
+        vec![
+            sid_core::models::EntryAdmission {
+                mount: "https://b.sid.example.com/".into(),
+                accepted: Some(sid_core::models::AcceptedAdmission {
+                    revision: 2,
+                    allow_personal_profiles: true,
+                    allow_foreign_corporate_profiles: false,
+                    admitted_sources: AdmittedSources::default(),
+                }),
+            },
+            sid_core::models::EntryAdmission {
+                mount: "https://b.sid.example.com/work".into(),
+                accepted: None,
+            },
+        ],
+    )
+    .unwrap();
+    let settings = LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason: ComparisonReason::Recovered,
+            platform: platform.then_some(record),
+        }),
+        ..LoginSettings::default()
+    };
+    assert!(
+        storage
+            .set_login_settings(
+                &settings,
+                None,
+                AuditEntry::system("test", "login_settings").into()
+            )
+            .await
+            .unwrap()
+    );
+}
+
+/// How many publications are owed now, claimed from the queue as a worker
+/// claims them.
+async fn publications_owed(storage: &dyn StorageBackend) -> usize {
+    storage
+        .claim_work(
+            &[
+                sid_core::models::WorkKind::new(sid_core::models::SITE_ADMISSION_PUBLICATION_KIND)
+                    .unwrap(),
+            ],
+            "test",
+            100,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Settings waiting for comparison stay waiting through a change that does
+/// not confirm them, a status policy change or a rename, and nothing is
+/// published; the administrator's explicit confirmation of the conditions
+/// the platform holds states them at the platform's revision 2, under the
+/// site's current key, and ends the wait. Bug prevented: an unrelated
+/// settings change confirming a recovered site's admission, or a recovered
+/// site restating unchanged conditions at a reset or bumped revision.
+#[tokio::test]
+async fn only_an_explicit_confirmation_ends_a_comparison() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let settings = LoginSettingsAdmin::new(storage.clone());
+    recovered(storage.as_ref(), true).await;
+
+    let unrelated = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "policy").await,
+            UpdateLoginSettingsRequest {
+                status_policy: Some(wire::StatusPolicy {
+                    issuer: Some(offline(false, Some(60))),
+                    authorities: Some(offline(true, None)),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let comparison = unrelated.comparison.expect("still waiting");
+    assert_eq!(
+        comparison.reason,
+        i32::from(wire::AdmissionComparisonReason::Recovered)
+    );
+    assert_eq!(comparison.entries.len(), 2);
+    assert_eq!(comparison.entries[0].accepted.as_ref().unwrap().revision, 2);
+    assert!(comparison.entries[1].accepted.is_none());
+    assert_eq!(publications_owed(storage.as_ref()).await, 0);
+
+    let confirmed = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "confirm").await,
+            UpdateLoginSettingsRequest {
+                allow_personal_profiles: Some(true),
+                expected_revision: unrelated.revision,
+                confirm_comparison: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.comparison, None);
+    assert_eq!(confirmed.revision, 2);
+    assert!(confirmed.allow_personal_profiles);
+    assert_eq!(publications_owed(storage.as_ref()).await, 1);
+    assert_eq!(
+        in_force(storage.as_ref()).await.unwrap().pending_comparison,
+        None
+    );
+}
+
+/// Confirming changed conditions states them at the revision after the
+/// platform's highest, so the platform takes them as newer at every entry.
+/// Bug prevented: changed conditions stated at a revision the platform
+/// already holds with other conditions, which it refuses as a conflict.
+#[tokio::test]
+async fn confirmed_changed_conditions_take_the_next_revision() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let settings = LoginSettingsAdmin::new(storage.clone());
+    recovered(storage.as_ref(), true).await;
+
+    let confirmed = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "confirm").await,
+            UpdateLoginSettingsRequest {
+                confirm_comparison: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.revision, 3);
+    assert_eq!(publications_owed(storage.as_ref()).await, 1);
+}
+
+/// A confirmation is refused with nothing changed while the platform's
+/// record was not brought, and while nothing waits. Bug prevented: a
+/// recovered site deciding "the platform holds nothing" on its own, or a
+/// stray confirmation publishing settings that wait for nothing.
+#[tokio::test]
+async fn a_confirmation_needs_a_waiting_comparison_and_its_record() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let settings = LoginSettingsAdmin::new(storage.clone());
+    let confirm = UpdateLoginSettingsRequest {
+        confirm_comparison: true,
+        ..Default::default()
+    };
+
+    let nothing = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "nothing").await,
+            confirm.clone(),
+        )
+        .await;
+    assert!(matches!(nothing, Err(LoginSettingsError::NothingToConfirm)));
+
+    recovered(storage.as_ref(), false).await;
+    let missing = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "missing").await,
+            confirm,
+        )
+        .await;
+    assert!(matches!(
+        missing,
+        Err(LoginSettingsError::ComparisonMissing)
+    ));
+    let held = in_force(storage.as_ref()).await.unwrap();
+    assert!(held.pending_comparison.is_some());
+    assert_eq!(held.revision, 0);
+    assert_eq!(publications_owed(storage.as_ref()).await, 0);
+}

@@ -398,6 +398,88 @@ async fn an_issuer_without_a_host_is_refused() {
     ));
 }
 
+/// A site recovery open on an empty store creates no organization, issuer or
+/// claim and refuses with the key and address the manager needs; a store
+/// holding a recovered certificate without its organization is not
+/// provisioned as a new one when opened to provision. Bug prevented: an
+/// installation that becomes a new organization beside the site it was
+/// recovering.
+#[tokio::test]
+async fn a_pending_site_recovery_provisions_nothing() {
+    let master = MasterKey::new();
+    let storage = sqlite().await;
+    let recovering = || {
+        let mut recovering = settings(&master, None);
+        recovering.issuer_selection = IssuerSelection::RecoverAtRoot {
+            issuer: Url::parse("https://id.sid.example.com").unwrap(),
+            recovery: crate::site_recovery::SiteRecovery {
+                participants: Arc::new(sid_fed::recipient::Recipient::new(
+                    storage.clone(),
+                    sid_fed::recipient::ClassicalVerdict,
+                )),
+                selected: crate::site_recovery::SelectedSite {
+                    organization: sid_core::models::OrgId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
+                    site: uuid::Uuid::now_v7(),
+                },
+                mounts: vec![
+                    sid_fed::participant::Mount::parse("https://id.sid.example.com").unwrap(),
+                ],
+                certificate: None,
+                admissions: None,
+            },
+        };
+        recovering
+    };
+    let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
+        request,
+    ))) = Installation::open(storage.clone(), recovering()).await
+    else {
+        panic!("pending");
+    };
+    assert_eq!(request.mounts.len(), 1);
+    assert_eq!(request.mounts[0].as_str(), "https://id.sid.example.com");
+    assert_eq!(storage.instance_organization().await.unwrap(), None);
+    assert!(
+        sid_plugin::IssuerStore::list_oidc_issuers(storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Restarted to provision before the certificate came: still in
+    // recovery, owning nothing, and recovery resumes with the same key.
+    assert!(matches!(
+        Installation::open(storage.clone(), settings(&master, None)).await,
+        Err(InstallationError::RecoveryUnfinished)
+    ));
+    assert_eq!(storage.instance_organization().await.unwrap(), None);
+    let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
+        again,
+    ))) = Installation::open(storage.clone(), recovering()).await
+    else {
+        panic!("pending");
+    };
+    assert_eq!(again, request);
+
+    assert!(
+        storage
+            .set_site_enrollment(
+                &sid_core::models::SiteEnrollment {
+                    certificate: vec![1],
+                    chain: vec![],
+                },
+                None,
+                AuditEntry::system("test", "site_enrollment").into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        Installation::open(storage.clone(), settings(&master, None)).await,
+        Err(InstallationError::RecoveryUnfinished)
+    ));
+    assert_eq!(storage.instance_organization().await.unwrap(), None);
+}
+
 /// A fresh installation offers its administrator claim; one with an
 /// administrator offers none. Opening grants no role.
 #[tokio::test]

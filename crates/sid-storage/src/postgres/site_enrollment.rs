@@ -28,6 +28,23 @@ where
     .transpose()
 }
 
+/// The held certificate (DER) read in `tx`, with renewals held off until it
+/// commits; none before one was held.
+pub(super) async fn held_certificate_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> SidResult<Option<Vec<u8>>> {
+    let storage = |e: sqlx::Error| SidError::Storage(format!("read site enrollment: {e}"));
+    // SHARE conflicts with the SHARE ROW EXCLUSIVE a renewal takes.
+    sqlx::query("LOCK TABLE site_enrollment IN SHARE MODE")
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+    sqlx::query_scalar("SELECT certificate FROM site_enrollment WHERE scope = 'installation'")
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage)
+}
+
 impl PostgresBackend {
     pub(super) async fn site_enrollment_impl(&self) -> SidResult<Option<SiteEnrollment>> {
         held(&self.pool).await

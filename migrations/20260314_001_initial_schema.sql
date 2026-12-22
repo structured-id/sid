@@ -482,7 +482,15 @@ CREATE TABLE login_settings (
     -- Local names of the admitted organizations, as SourceNames::to_bytes
     -- writes them: presentation only, outside admission and its revision.
     source_names bytea NOT NULL,
+    -- Why the settings wait for comparison with what the platform last
+    -- accepted (ComparisonReason::code); NULL when they are agreed.
+    pending_comparison smallint,
+    -- What the platform last accepted at each entry of the site, as
+    -- PlatformAdmissions::to_bytes writes it; only while the settings wait.
+    platform_admissions bytea,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT login_settings_pending_comparison_check CHECK ((pending_comparison = ANY (ARRAY[1, 2]))),
+    CONSTRAINT login_settings_platform_admissions_check CHECK (((platform_admissions IS NULL) OR (pending_comparison IS NOT NULL))),
     CONSTRAINT login_settings_status_policy_check CHECK ((octet_length(status_policy) = 20)),
     CONSTRAINT login_settings_revision_check CHECK ((revision >= 0)),
     CONSTRAINT login_settings_scope_check CHECK ((scope = 'installation'::text)),

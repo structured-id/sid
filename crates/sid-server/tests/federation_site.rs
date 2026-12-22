@@ -158,6 +158,7 @@ async fn an_administrator_enrolls_the_site_and_gets_its_statement() {
             HoldSiteCertificateRequest {
                 certificate,
                 chain: vec![],
+                admission_reference: None,
             },
             &token,
         ))
@@ -206,6 +207,64 @@ async fn an_administrator_enrolls_the_site_and_gets_its_statement() {
     assert!(!read.admission.allow_foreign_corporate_profiles);
 }
 
+// The platform's record brought with a certificate is read from the wire as
+// the manager read it: an entry that says neither a statement nor the
+// platform's confirmed absence is an invalid record, and a whole record
+// brought while no settings wait for comparison is refused as out of
+// place; neither holds the certificate. Bug prevented: an incomplete read
+// taken as the platform holding nothing, or a record silently dropped.
+#[tokio::test]
+async fn a_record_brought_with_the_certificate_is_checked_before_holding() {
+    use sid_proto::sid::v1::federation::{
+        EntryAdmissionReference, SiteAdmissionReference, entry_admission_reference::Accepted,
+    };
+    let i = installed().await;
+    let token = admin();
+    let prepared = i
+        .svc
+        .prepare_site_enrollment(from(PrepareSiteEnrollmentRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    let mount = prepared.mounts[0].clone();
+    let certificate = enroll(i.organization, site_id(), &prepared.public_key, &[&mount]);
+    let reference = |accepted: Option<Accepted>| SiteAdmissionReference {
+        organization: Some(sid_proto::sid::v1::ids::OrgId {
+            value: i.organization.as_bytes().to_vec(),
+        }),
+        site: site_id().to_string(),
+        entries: vec![EntryAdmissionReference {
+            mount: mount.clone(),
+            accepted,
+        }],
+    };
+    for (accepted, code) in [
+        (None, Code::InvalidArgument),
+        (Some(Accepted::None(())), Code::FailedPrecondition),
+    ] {
+        let refused = i
+            .svc
+            .hold_site_certificate(from(
+                HoldSiteCertificateRequest {
+                    certificate: certificate.clone(),
+                    chain: vec![],
+                    admission_reference: Some(reference(accepted)),
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), code, "{refused:?}");
+    }
+    let state = i
+        .svc
+        .get_federation_site(from(GetFederationSiteRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(state.site, None);
+}
+
 // A federation site registered at another installation A is a client of
 // A's authorization endpoint only while its admission stands: before A's
 // platform status revokes the site's certificate the endpoint establishes
@@ -238,6 +297,7 @@ async fn a_revoked_site_starts_no_authorization() {
             HoldSiteCertificateRequest {
                 certificate,
                 chain: vec![],
+                admission_reference: None,
             },
             &token,
         ))
@@ -393,6 +453,7 @@ async fn refusals_are_told_apart() {
                 HoldSiteCertificateRequest {
                     certificate,
                     chain: vec![],
+                    admission_reference: None,
                 },
                 &token,
             ))

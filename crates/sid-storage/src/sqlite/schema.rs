@@ -2140,6 +2140,13 @@ CREATE TABLE IF NOT EXISTS login_settings (
     -- Local names of the admitted organizations, as SourceNames::to_bytes
     -- writes them: presentation only, outside admission and its revision.
     source_names                     BLOB NOT NULL,
+    -- Why the settings wait for comparison with what the platform last
+    -- accepted (ComparisonReason::code); NULL when they are agreed.
+    pending_comparison               INTEGER CHECK (pending_comparison IN (1, 2)),
+    -- What the platform last accepted at each entry of the site, as
+    -- PlatformAdmissions::to_bytes writes it; only while the settings wait.
+    platform_admissions              BLOB
+        CHECK (platform_admissions IS NULL OR pending_comparison IS NOT NULL),
     updated_at                       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 

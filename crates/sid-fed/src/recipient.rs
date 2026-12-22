@@ -448,6 +448,14 @@ pub trait PresentedIdentities: Send + Sync {
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError>;
+
+    /// A statement the platform recorded as accepted from a site, read as
+    /// the site signed it then, for comparison only; see
+    /// [`Recipient::read_recorded_admission`].
+    async fn read_recorded_admission(
+        &self,
+        jws: &[u8],
+    ) -> Result<VerifiedAdmission, RecipientError>;
 }
 
 /// Whether the list `verified` was issued by `at`: one whose thisUpdate is
@@ -1412,6 +1420,42 @@ impl<V: Verdict> Recipient<V> {
         })
     }
 
+    /// Reads the statement `jws` the platform recorded as accepted from a
+    /// site, as that site signed it when it was made: its participant
+    /// certificate on a path to a held platform anchor and within its
+    /// statement's scope at the statement's own `not_before`, and the
+    /// site's signature with that certificate's key. Status is not read:
+    /// the certificate may have been replaced or revoked since. The result
+    /// establishes only what the site stated then, for comparison; it
+    /// admits nobody and proves no current enrollment.
+    pub async fn read_recorded_admission(
+        &self,
+        jws: &[u8],
+    ) -> Result<VerifiedAdmission, RecipientError> {
+        let envelope = Envelope::parse_typed(jws, ADMISSION_TYP)
+            .map_err(|e| RecipientError::Admission(e.into()))?;
+        let admission = Admission::read(&envelope.payload).map_err(RecipientError::Admission)?;
+        let signed_at = admission.signed_at().map_err(RecipientError::Admission)?;
+        let view = self.view(seconds(SystemTime::now())?).await?;
+        if view.held.anchors.is_empty() {
+            return Err(RecipientError::Path(PathError::NoAnchor));
+        }
+        let allocation = allocation_of(&view.held.anchors, IssuerRole::PlatformIntermediate)?
+            .ok_or(RecipientError::Invalid {
+                field: "platform CA set",
+                reason: "its generations name no single allocation".into(),
+            })?;
+        crate::admission::verify_read_admission(
+            &self.verdict.path(),
+            &PurposeProfile::of(allocation).map_err(no_profile)?,
+            &envelope,
+            admission,
+            &view.held.anchors,
+            signed_at,
+        )
+        .map_err(RecipientError::Admission)
+    }
+
     /// Drop every path accepted so far: the caller changed status an
     /// acceptance may have rested on outside this recipient (its own
     /// authority revoked a passport). The next acceptance validates again.
@@ -1500,6 +1544,13 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError> {
         Recipient::accept_admission(self, jws, policy, at).await
+    }
+
+    async fn read_recorded_admission(
+        &self,
+        jws: &[u8],
+    ) -> Result<VerifiedAdmission, RecipientError> {
+        Recipient::read_recorded_admission(self, jws).await
     }
 }
 

@@ -5106,6 +5106,7 @@ async fn test_admin_view_tells_external_accounts_apart() {
                 status_policy: Default::default(),
                 revision: 1,
                 source_names: names,
+                pending_comparison: None,
             },
             None,
             AuditEntry::system("test", "login_settings").into(),

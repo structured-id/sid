@@ -265,13 +265,310 @@ pub struct LoginSettings {
     /// admission, its revision or its published statement.
     #[serde(default)]
     pub source_names: SourceNames,
+    /// Set while these settings are not agreed with what the platform last
+    /// accepted from this site: the site states nothing of them, and the
+    /// administrator confirms them against the platform's record.
+    #[serde(default)]
+    pub pending_comparison: Option<PendingComparison>,
+}
+
+/// Settings waiting for comparison with what the platform last accepted
+/// from the site, and the platform's record they are compared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingComparison {
+    pub reason: ComparisonReason,
+    /// What the platform last accepted at every entry of the site; none
+    /// until the organization's manager brought it, and until then the
+    /// settings cannot be confirmed.
+    pub platform: Option<PlatformAdmissions>,
+}
+
+impl PendingComparison {
+    /// The stored form of `pending`: the reason's code and the platform
+    /// record's bytes, each none when absent.
+    pub fn columns(pending: Option<&Self>) -> (Option<u8>, Option<Vec<u8>>) {
+        pending.map_or((None, None), |pending| {
+            (
+                Some(pending.reason.code()),
+                pending.platform.as_ref().map(PlatformAdmissions::to_bytes),
+            )
+        })
+    }
+
+    /// The comparison stored as [`PendingComparison::columns`] wrote it;
+    /// a record without a reason, or an unknown reason, is malformed.
+    pub fn from_columns(
+        reason: Option<u8>,
+        platform: Option<&[u8]>,
+    ) -> Result<Option<Self>, InvalidPlatformAdmissions> {
+        match (reason, platform) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(InvalidPlatformAdmissions::Malformed),
+            (Some(code), platform) => Ok(Some(Self {
+                reason: ComparisonReason::from_code(code)
+                    .ok_or(InvalidPlatformAdmissions::Malformed)?,
+                platform: platform.map(PlatformAdmissions::from_bytes).transpose()?,
+            })),
+        }
+    }
+}
+
+/// What the platform last accepted from one site, one per entry of its
+/// registration, sorted by mount and each mount once: the complete set,
+/// verified as the site's own statements before it was taken, for the site
+/// certificate it was checked against. It stands only while that
+/// certificate is the one held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformAdmissions {
+    /// SHA-256 of the site certificate (DER) the record was checked against.
+    certificate: [u8; 32],
+    entries: Vec<EntryAdmission>,
+}
+
+/// What the platform holds for one entry of a site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryAdmission {
+    /// The entry, exactly as its mount is written.
+    pub mount: String,
+    /// The conditions accepted; none when the platform confirmed it holds
+    /// none for this entry.
+    pub accepted: Option<AcceptedAdmission>,
+}
+
+/// The conditions of a statement the platform accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedAdmission {
+    pub revision: u64,
+    pub allow_personal_profiles: bool,
+    pub allow_foreign_corporate_profiles: bool,
+    pub admitted_sources: AdmittedSources,
+}
+
+/// Why a platform record of admissions was not taken.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidPlatformAdmissions {
+    #[error("the platform record names no entry")]
+    Empty,
+    #[error("the platform record names the entry {0} twice")]
+    Repeated(String),
+    #[error("the stored platform record is malformed")]
+    Malformed,
+}
+
+impl PlatformAdmissions {
+    /// The record of `entries`, sorted by mount, checked against the site
+    /// certificate `certificate` (DER); refused when it names no entry or
+    /// one entry twice.
+    pub fn new(
+        certificate: &[u8],
+        entries: Vec<EntryAdmission>,
+    ) -> Result<Self, InvalidPlatformAdmissions> {
+        use sha2::Digest;
+        Self::with_digest(sha2::Sha256::digest(certificate).into(), entries)
+    }
+
+    fn with_digest(
+        certificate: [u8; 32],
+        mut entries: Vec<EntryAdmission>,
+    ) -> Result<Self, InvalidPlatformAdmissions> {
+        if entries.is_empty() {
+            return Err(InvalidPlatformAdmissions::Empty);
+        }
+        entries.sort_by(|a, b| a.mount.cmp(&b.mount));
+        if let Some(pair) = entries
+            .windows(2)
+            .find(|pair| pair[0].mount == pair[1].mount)
+        {
+            return Err(InvalidPlatformAdmissions::Repeated(pair[0].mount.clone()));
+        }
+        Ok(Self {
+            certificate,
+            entries,
+        })
+    }
+
+    /// Whether the record was checked against `held`, the site certificate
+    /// (DER) held now; none held stands for no record.
+    pub fn is_for(&self, held: Option<&[u8]>) -> bool {
+        use sha2::Digest;
+        // Digests of a public certificate: no secret, compared plainly.
+        held.is_some_and(|held| <[u8; 32]>::from(sha2::Sha256::digest(held)) == self.certificate)
+    }
+
+    /// The entries, sorted by mount.
+    pub fn entries(&self) -> &[EntryAdmission] {
+        &self.entries
+    }
+
+    /// The revision settings admitting what `settings` admit take when
+    /// confirmed against this record: the platform's highest accepted
+    /// revision when every accepted entry admits exactly that, so unchanged
+    /// conditions are stated again at their revision, and the next one
+    /// otherwise, also when no entry has a statement. The platform takes a
+    /// lower revision as superseded and other conditions at a held one as a
+    /// conflict, so this is the one revision it accepts at every entry.
+    pub fn confirmed_revision(&self, settings: &LoginSettings) -> u64 {
+        let mut highest = 0;
+        let mut same = true;
+        let mut any = false;
+        for accepted in self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.accepted.as_ref())
+        {
+            any = true;
+            highest = highest.max(accepted.revision);
+            same &= accepted.allow_personal_profiles == settings.allow_personal_profiles
+                && accepted.allow_foreign_corporate_profiles
+                    == settings.allow_foreign_corporate_profiles
+                && accepted.admitted_sources == settings.admitted_sources;
+        }
+        // Same conditions at different revisions also state the highest:
+        // the platform takes the higher one at the lower entries.
+        if any && same {
+            highest
+        } else {
+            // A revision counts landed changes, far below the type's end.
+            highest + 1
+        }
+    }
+
+    /// The record as one value: the certificate's digest (32 bytes), then
+    /// for each entry its mount's length (2 bytes, big-endian) and bytes,
+    /// then 0 for none or 1 followed by the revision (8 bytes, big-endian),
+    /// the two switches (1 byte, bit 0 Personal, bit 1 Corporate) and the
+    /// admitted sources' length (2 bytes) and bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.certificate.to_vec();
+        for entry in &self.entries {
+            // A mount is a URL, far shorter than 64 KiB; the length of the
+            // sources is at most MAX_ADMITTED_SOURCES * 16.
+            out.extend_from_slice(&(entry.mount.len() as u16).to_be_bytes());
+            out.extend_from_slice(entry.mount.as_bytes());
+            match &entry.accepted {
+                None => out.push(0),
+                Some(accepted) => {
+                    out.push(1);
+                    out.extend_from_slice(&accepted.revision.to_be_bytes());
+                    out.push(
+                        u8::from(accepted.allow_personal_profiles)
+                            | (u8::from(accepted.allow_foreign_corporate_profiles) << 1),
+                    );
+                    let sources = accepted.admitted_sources.to_bytes();
+                    out.extend_from_slice(&(sources.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&sources);
+                }
+            }
+        }
+        out
+    }
+
+    /// The record [`PlatformAdmissions::to_bytes`] wrote.
+    pub fn from_bytes(mut bytes: &[u8]) -> Result<Self, InvalidPlatformAdmissions> {
+        fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], InvalidPlatformAdmissions> {
+            if bytes.len() < n {
+                return Err(InvalidPlatformAdmissions::Malformed);
+            }
+            let (head, rest) = bytes.split_at(n);
+            *bytes = rest;
+            Ok(head)
+        }
+        let length = |bytes: &mut &[u8]| -> Result<usize, InvalidPlatformAdmissions> {
+            let raw = take(bytes, 2)?;
+            Ok(usize::from(u16::from_be_bytes([raw[0], raw[1]])))
+        };
+        let mut certificate = [0; 32];
+        certificate.copy_from_slice(take(&mut bytes, 32)?);
+        let mut entries = Vec::new();
+        while !bytes.is_empty() {
+            let n = length(&mut bytes)?;
+            let mount = String::from_utf8(take(&mut bytes, n)?.to_vec())
+                .map_err(|_| InvalidPlatformAdmissions::Malformed)?;
+            let accepted = match take(&mut bytes, 1)?[0] {
+                0 => None,
+                1 => {
+                    let mut revision = [0; 8];
+                    revision.copy_from_slice(take(&mut bytes, 8)?);
+                    let switches = take(&mut bytes, 1)?[0];
+                    if switches > 0b11 {
+                        return Err(InvalidPlatformAdmissions::Malformed);
+                    }
+                    let n = length(&mut bytes)?;
+                    let admitted_sources = AdmittedSources::from_bytes(take(&mut bytes, n)?)
+                        .map_err(|_| InvalidPlatformAdmissions::Malformed)?;
+                    Some(AcceptedAdmission {
+                        revision: u64::from_be_bytes(revision),
+                        allow_personal_profiles: switches & 1 != 0,
+                        allow_foreign_corporate_profiles: switches & 0b10 != 0,
+                        admitted_sources,
+                    })
+                }
+                _ => return Err(InvalidPlatformAdmissions::Malformed),
+            };
+            entries.push(EntryAdmission { mount, accepted });
+        }
+        let record = Self::with_digest(certificate, entries)
+            .map_err(|_| InvalidPlatformAdmissions::Malformed)?;
+        Ok(record)
+    }
+}
+
+/// Why a site's settings wait for comparison with what the platform last
+/// accepted from it (federation/federation-architecture.md, recovery of an
+/// existing participant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComparisonReason {
+    /// The site was recovered on an empty store: nothing is admitted, and
+    /// its first settings are confirmed against the platform's record of
+    /// every mount, so surviving policy is never replaced by startup
+    /// defaults or a reset revision.
+    Recovered,
+    /// The platform answered a publication of these settings with a higher
+    /// revision or other conditions at the same one. The settings stay in
+    /// force here; the administrator compares again before stating them.
+    NotAccepted,
+}
+
+impl ComparisonReason {
+    /// The stored code of the reason.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Recovered => 1,
+            Self::NotAccepted => 2,
+        }
+    }
+
+    /// The reason a stored code names; none for an unknown code.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Recovered),
+            2 => Some(Self::NotAccepted),
+            _ => None,
+        }
+    }
 }
 
 impl LoginSettings {
     /// Whether any incoming federated sign-in is admitted: derived, never
     /// stored.
     pub const fn admits_federated_sign_in(&self) -> bool {
-        self.allow_personal_profiles || self.allow_foreign_corporate_profiles
+        self.admission_open()
+            && (self.allow_personal_profiles || self.allow_foreign_corporate_profiles)
+    }
+
+    /// Whether these settings decide sign-ins at all: settings of a
+    /// recovered site admit nobody until the administrator confirms them
+    /// against the platform's record, whatever was saved meanwhile; settings
+    /// the platform did not accept keep deciding (federation architecture,
+    /// recovery of an existing site).
+    pub const fn admission_open(&self) -> bool {
+        !matches!(
+            self.pending_comparison,
+            Some(PendingComparison {
+                reason: ComparisonReason::Recovered,
+                ..
+            })
+        )
     }
 
     /// Whether `other` admits exactly what these settings admit, under the
@@ -282,21 +579,39 @@ impl LoginSettings {
             && self.admitted_sources == other.admitted_sources
             && self.status_policy == other.status_policy
             && self.revision == other.revision
+            && self.admission_open() == other.admission_open()
     }
 
     /// Whether a Corporate Profile issued by `source`, another organization,
     /// is admitted: the kind is on and that organization is named.
     pub fn admits_corporate_of(&self, source: OrgId) -> bool {
-        self.allow_foreign_corporate_profiles && self.admitted_sources.contains(source)
+        self.admission_open()
+            && self.allow_foreign_corporate_profiles
+            && self.admitted_sources.contains(source)
     }
 
     /// Whether an outside identity of `origin` is admitted. The two kinds
     /// are decided independently: neither switch stands in for the other.
     pub fn admits(&self, origin: Origin) -> bool {
         match origin {
-            Origin::Personal => self.allow_personal_profiles,
+            Origin::Personal => self.admission_open() && self.allow_personal_profiles,
             Origin::Corporate(source) => self.admits_corporate_of(source),
         }
+    }
+
+    /// The platform's record a write from `previous` to `next` confirms:
+    /// the one kept with settings that waited for comparison and no longer
+    /// wait. The store commits such a write only while the record's
+    /// certificate is held, read in the same transaction, so a certificate
+    /// held meanwhile makes the confirmation stale.
+    pub fn confirmed_record<'a>(
+        previous: Option<&'a Self>,
+        next: &Self,
+    ) -> Option<&'a PlatformAdmissions> {
+        if next.pending_comparison.is_some() {
+            return None;
+        }
+        previous?.pending_comparison.as_ref()?.platform.as_ref()
     }
 
     /// How a write that narrows admission ends the sessions of the outside

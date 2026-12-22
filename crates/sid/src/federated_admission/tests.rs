@@ -138,10 +138,30 @@ impl Installed {
                 .unwrap_or_default(),
             revision: held.as_ref().map_or(1, |held| held.revision + 1),
             source_names: Default::default(),
+            pending_comparison: None,
         };
         assert!(
             self.storage
                 .set_login_settings(&next, held.as_ref(), audit())
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Keep the held settings as they are and make them wait for comparison
+    /// with the platform's record, for `reason`.
+    async fn waiting(&self, reason: sid_core::models::ComparisonReason) {
+        let held = self.storage.login_settings().await.unwrap().unwrap();
+        let next = LoginSettings {
+            pending_comparison: Some(sid_core::models::PendingComparison {
+                reason,
+                platform: None,
+            }),
+            ..held.clone()
+        };
+        assert!(
+            self.storage
+                .set_login_settings(&next, Some(&held), audit())
                 .await
                 .unwrap()
         );
@@ -1214,6 +1234,40 @@ async fn another_organizations_corporate_profile_is_admitted_by_its_setting() {
         "{revoked:?}"
     );
     assert!(!revoked.unwrap_err().retryable());
+}
+
+// A recovered site's saved settings admit neither a Personal Profile nor
+// another organization's Corporate Profile until its administrator confirms
+// them, though both kinds are switched on and the organization is named;
+// settings the platform did not accept keep admitting both. Bug prevented:
+// an ordinary save at a recovered site reopening federated sign-in before
+// its admission is compared with what the platform holds, or a publication
+// the platform refused closing an open entry.
+#[tokio::test]
+async fn a_recovered_site_admits_nobody_until_its_settings_are_confirmed() {
+    let i = installed(ConnectionOwner::Administration, None).await;
+    let a = org(0);
+    let visitor = binding(1);
+    let employee = binding(2);
+    let personal_jws = i.present(&personal(visitor, i.organization()));
+    let corporate_jws = i.present(&corporate(a.into(), employee, i.organization()));
+    i.status(a, 1, &[]).await;
+
+    i.settings(true, true, &[a]).await;
+    i.waiting(sid_core::models::ComparisonReason::Recovered)
+        .await;
+    for (subject, jws) in [(visitor, &personal_jws), (employee, &corporate_jws)] {
+        let refused = i.admit(subject, Some(jws)).await;
+        assert!(matches!(refused, Err(Refused::NotAdmitted)), "{refused:?}");
+        assert_eq!(i.recorded(subject).await, None);
+    }
+
+    i.settings(true, true, &[a]).await;
+    i.waiting(sid_core::models::ComparisonReason::NotAccepted)
+        .await;
+    for (subject, jws) in [(visitor, &personal_jws), (employee, &corporate_jws)] {
+        assert!(i.admit(subject, Some(jws)).await.unwrap().created);
+    }
 }
 
 // A connection registered for organization A brings in A's Corporate
