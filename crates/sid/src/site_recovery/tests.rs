@@ -92,10 +92,34 @@ impl Empty {
         certificate: Option<Vec<u8>>,
         admissions: Option<RecordedAdmissions>,
     ) -> Result<Organization, SiteRecoveryError> {
+        let root = Url::parse(root).unwrap();
+        let served = [base_issuer_entry(&root).unwrap()];
+        self.recover_serving(
+            &root,
+            &served,
+            registered,
+            selected,
+            certificate,
+            admissions,
+        )
+        .await
+    }
+
+    /// Recovery on a host whose trusted configuration binds `served`.
+    async fn recover_serving(
+        &self,
+        root: &Url,
+        served: &[Mount],
+        registered: &[&str],
+        selected: SelectedSite,
+        certificate: Option<Vec<u8>>,
+        admissions: Option<RecordedAdmissions>,
+    ) -> Result<Organization, SiteRecoveryError> {
         recover(
             self.storage.as_ref(),
             self.keys.as_ref(),
-            &Url::parse(root).unwrap(),
+            root,
+            served,
             &SiteRecovery {
                 participants: self.recipient.clone(),
                 selected,
@@ -450,6 +474,70 @@ async fn the_registered_entries_must_be_served_here() {
         panic!("pending");
     };
     assert_eq!(request.mounts, [Mount::parse(ROOT).unwrap()]);
+}
+
+// A site registered at two entries recovers on a host whose trusted
+// configuration binds both: the pending request names both, a certificate
+// listing only one of them recovers nothing, and the full set recovers the
+// site. Bug prevented: a multi-entry site recovered at its root alone, or
+// refused although its host serves every entry.
+#[tokio::test]
+async fn a_site_with_two_served_entries_recovers_both() {
+    // The second entry as a host binding a scoped issuer of its own
+    // organization would serve it, under the same root.
+    const SECOND: &str = "https://b.sid.example.com/i/0123456789abcdef0123456789abcdef";
+    let root = Url::parse(ROOT).unwrap();
+    let served = [Mount::parse(ROOT).unwrap(), Mount::parse(SECOND).unwrap()];
+    let e = empty().await;
+    let Err(SiteRecoveryError::Pending(request)) = e
+        .recover_serving(&root, &served, &[SECOND, ROOT], selected(), None, None)
+        .await
+    else {
+        panic!("pending");
+    };
+    let mut expected = served.to_vec();
+    expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    assert_eq!(request.mounts, expected);
+
+    let e = empty().await.prepared(SITE_KEY).await;
+    let root_only = enroll(
+        ORGANIZATIONS[1],
+        site_id(),
+        &site_public_key(SITE_KEY),
+        &[ROOT],
+    );
+    assert!(matches!(
+        e.recover_serving(
+            &root,
+            &served,
+            &[ROOT, SECOND],
+            selected(),
+            Some(root_only),
+            None
+        )
+        .await,
+        Err(SiteRecoveryError::OtherMounts { .. })
+    ));
+    e.nothing_owned().await;
+
+    let both = enroll(
+        ORGANIZATIONS[1],
+        site_id(),
+        &site_public_key(SITE_KEY),
+        &[ROOT, SECOND],
+    );
+    let organization = e
+        .recover_serving(
+            &root,
+            &served,
+            &[ROOT, SECOND],
+            selected(),
+            Some(both),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(organization.id, selected().organization);
 }
 
 // After a certificate was replaced and before the record checked against

@@ -192,10 +192,15 @@ fn mounts(mounts: &[Mount]) -> String {
 /// The installation's organization, resumed from the certified site when the
 /// store holds none yet. A store that already holds an organization keeps
 /// it: recovery never changes the owner of an initialized installation.
+/// `served` are the addresses the host's trusted configuration binds for
+/// the installation's own organization, each its issuer's entry mount as
+/// FederationSite::served defines it; the registration never stands in for
+/// them.
 pub(crate) async fn recover(
     storage: &dyn StorageBackend,
     keys: &dyn KeyManager,
     root: &Url,
+    served: &[Mount],
     recovery: &SiteRecovery,
 ) -> Result<Organization, SiteRecoveryError> {
     if let Some(organization) = storage.instance_organization().await? {
@@ -205,7 +210,7 @@ pub(crate) async fn recover(
     let public_key = key
         .public_key()
         .map_err(|e| SiteRecoveryError::Key(e.to_string()))?;
-    let registered = registered_entries(&recovery.mounts, &[root_mount(root)?])?;
+    let registered = registered_entries(&recovery.mounts, served)?;
     // A certificate held before an interruption completes the recovery as
     // a newly given one would: it is accepted again now.
     let held = storage.site_enrollment().await?;
@@ -469,8 +474,10 @@ async fn site_key(
     SiteKey::read(&sealed).map_err(|e| SiteRecoveryError::Key(e.to_string()))
 }
 
-/// The address the installation is entered at: its base issuer's.
-fn root_mount(root: &Url) -> Result<Mount, SiteRecoveryError> {
+/// The address an installation provisioned at `root` is entered at: its
+/// base issuer's, whose entry mount is its canonical URL
+/// (`sid_authn::issuer::entry_mount` of a root-addressed issuer).
+pub(crate) fn base_issuer_entry(root: &Url) -> Result<Mount, SiteRecoveryError> {
     let url = sid_authn::issuer::base_issuer_url(root)
         .map_err(|_| SiteRecoveryError::NotAMount(root.to_string()))?;
     Mount::parse(&url).ok_or(SiteRecoveryError::NotAMount(url))

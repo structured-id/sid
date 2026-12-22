@@ -259,10 +259,15 @@ impl Installation {
                 recovery: Some(recovery),
                 ..
             } => {
+                // An installation provisioned at its root serves exactly its
+                // base issuer there, the address FederationSite::served
+                // derives from the stored issuer after start.
+                let served = [crate::site_recovery::base_issuer_entry(issuer)?];
                 crate::site_recovery::recover(
                     storage.as_ref(),
                     key_manager.as_ref(),
                     issuer,
+                    &served,
                     recovery,
                 )
                 .await?
