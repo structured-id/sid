@@ -77,12 +77,17 @@ fn admissions(personal: bool, corporate: bool, revision: u64) -> LoginSettings {
     }
 }
 
-/// A change replacing the admitted source organizations with `sources`.
-fn replace_sources(sources: &[sid_core::models::OrgId]) -> UpdateLoginSettingsRequest {
+/// A change replacing the admitted source organizations with `sources`,
+/// decided on the settings at `revision`.
+fn replace_sources(
+    sources: &[sid_core::models::OrgId],
+    revision: u64,
+) -> UpdateLoginSettingsRequest {
     UpdateLoginSettingsRequest {
         admitted_source_organizations: Some(AdmittedSourceOrganizations {
             organizations: sources.iter().map(|id| (*id).into()).collect(),
         }),
+        expected_revision: revision,
         ..Default::default()
     }
 }
@@ -100,11 +105,15 @@ async fn each_admission_is_changed_on_its_own() {
     assert_eq!(read(&svc, &token).await, admissions(false, false, 0));
     assert_eq!(storage.login_settings().await.unwrap(), None);
 
-    let change = |personal: Option<bool>, corporate: Option<bool>| UpdateLoginSettingsRequest {
-        allow_personal_profiles: personal,
-        allow_foreign_corporate_profiles: corporate,
-        ..Default::default()
+    let change = |personal: Option<bool>, corporate: Option<bool>, revision: u64| {
+        UpdateLoginSettingsRequest {
+            allow_personal_profiles: personal,
+            allow_foreign_corporate_profiles: corporate,
+            expected_revision: revision,
+            ..Default::default()
+        }
     };
+    let mut revision = 0;
     for (personal, corporate, expected) in [
         (None, Some(true), admissions(false, true, 1)),
         (Some(true), None, admissions(true, true, 2)),
@@ -116,13 +125,14 @@ async fn each_admission_is_changed_on_its_own() {
         (Some(false), None, admissions(false, false, 4)),
     ] {
         let answered = svc
-            .update_login_settings(from(change(personal, corporate), &token, None))
+            .update_login_settings(from(change(personal, corporate, revision), &token, None))
             .await
             .unwrap()
             .into_inner();
         assert_eq!(answered, expected);
         assert_eq!(answered.self_registration, None);
         assert_eq!(read(&svc, &token).await, expected);
+        revision = answered.revision;
     }
 }
 
@@ -146,7 +156,7 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
     // Named in any order and twice: answered in id order, each once.
     let answered = svc
         .update_login_settings(from(
-            replace_sources(&[second, first, second]),
+            replace_sources(&[second, first, second], 0),
             &token,
             None,
         ))
@@ -163,6 +173,7 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
         .update_login_settings(from(
             UpdateLoginSettingsRequest {
                 allow_foreign_corporate_profiles: Some(true),
+                expected_revision: 1,
                 ..Default::default()
             },
             &token,
@@ -176,7 +187,7 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
 
     // One organization is left out: only it is no longer admitted.
     let answered = svc
-        .update_login_settings(from(replace_sources(&[second]), &token, None))
+        .update_login_settings(from(replace_sources(&[second], 2), &token, None))
         .await
         .unwrap()
         .into_inner();
@@ -188,7 +199,7 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
 
     // The same list again changes nothing.
     let answered = svc
-        .update_login_settings(from(replace_sources(&[second]), &token, None))
+        .update_login_settings(from(replace_sources(&[second], 3), &token, None))
         .await
         .unwrap()
         .into_inner();
@@ -196,7 +207,7 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
 
     // A present empty list admits nobody, with the switch still on.
     let answered = svc
-        .update_login_settings(from(replace_sources(&[]), &token, None))
+        .update_login_settings(from(replace_sources(&[], 3), &token, None))
         .await
         .unwrap()
         .into_inner();
@@ -204,6 +215,97 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
     assert!(answered.allow_foreign_corporate_profiles);
     assert_eq!(answered.revision, 4);
     assert_eq!(read(&svc, &token).await, answered);
+}
+
+// Two administrators open the settings at one revision. The second removes
+// organization A; the first, still showing A, saves the list it reviewed. That
+// change was decided on settings that no longer stand: it is refused with
+// nothing changed, and A stays out until an administrator who sees its
+// removal admits it again. A change at the current revision then lands.
+// Bug prevented: a stale page silently readmitting an organization another
+// administrator removed.
+#[tokio::test]
+async fn a_change_decided_on_an_earlier_revision_is_refused() {
+    use sid_core::models::OrgId;
+    let (svc, storage) = services();
+    let (first_admin, second_admin) = (admin_token(), admin_token());
+    let (a, b) = (OrgId::generate(), OrgId::generate());
+
+    let opened = svc
+        .update_login_settings(from(
+            UpdateLoginSettingsRequest {
+                allow_foreign_corporate_profiles: Some(true),
+                admitted_source_organizations: Some(AdmittedSourceOrganizations {
+                    organizations: vec![a.into(), b.into()],
+                }),
+                ..Default::default()
+            },
+            &first_admin,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(opened.revision, 1);
+
+    let removed = svc
+        .update_login_settings(from(
+            replace_sources(&[b], opened.revision),
+            &second_admin,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(removed.revision, 2);
+
+    // The first administrator's page still lists A, and also turns Personal
+    // on: neither part lands.
+    let stale = svc
+        .update_login_settings(from(
+            UpdateLoginSettingsRequest {
+                allow_personal_profiles: Some(true),
+                ..replace_sources(&[a, b], opened.revision)
+            },
+            &first_admin,
+            None,
+        ))
+        .await
+        .expect_err("a change decided on an earlier revision was applied");
+    assert_eq!(stale.code(), Code::Aborted, "{stale:?}");
+    assert_eq!(
+        extract_error_info(&stale).expect("ErrorInfo").0,
+        "CONCURRENT_MODIFICATION"
+    );
+    let stored = storage.login_settings().await.unwrap().unwrap();
+    assert!(!stored.admits_corporate_of(a));
+    assert!(stored.admits_corporate_of(b));
+    assert!(!stored.allow_personal_profiles);
+    assert_eq!(read(&svc, &first_admin).await, removed);
+
+    // A revision ahead of the stored one names no settings either.
+    let ahead = svc
+        .update_login_settings(from(replace_sources(&[b], 7), &first_admin, None))
+        .await
+        .expect_err("a change at a revision never stored was applied");
+    assert_eq!(ahead.code(), Code::Aborted, "{ahead:?}");
+
+    // Read again, the change is decided on what stands and lands.
+    let reviewed = svc
+        .update_login_settings(from(
+            UpdateLoginSettingsRequest {
+                allow_personal_profiles: Some(true),
+                ..replace_sources(&[b], removed.revision)
+            },
+            &first_admin,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reviewed.revision, 3);
+    assert!(reviewed.allow_personal_profiles);
+    assert_eq!(reviewed.admitted_source_organizations, vec![b.into()]);
 }
 
 // A list naming something that is no organization id, or more organizations
@@ -332,23 +434,26 @@ async fn only_an_administrator_reads_or_changes_them() {
 async fn a_repeated_change_answers_its_first_result() {
     let (svc, _) = services();
     let token = admin_token();
-    let personal = |on: bool| UpdateLoginSettingsRequest {
+    let personal = |on: bool, revision: u64| UpdateLoginSettingsRequest {
         allow_personal_profiles: Some(on),
+        expected_revision: revision,
         ..Default::default()
     };
     let first = svc
-        .update_login_settings(from(personal(true), &token, Some("turn-on")))
+        .update_login_settings(from(personal(true, 0), &token, Some("turn-on")))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(first, admissions(true, false, 1));
 
-    svc.update_login_settings(from(personal(false), &token, Some("turn-off")))
+    svc.update_login_settings(from(personal(false, 1), &token, Some("turn-off")))
         .await
         .unwrap();
 
+    // Repeated after the later change: its recorded result, not a refusal
+    // of a revision that has moved on.
     let repeated = svc
-        .update_login_settings(from(personal(true), &token, Some("turn-on")))
+        .update_login_settings(from(personal(true, 0), &token, Some("turn-on")))
         .await
         .unwrap()
         .into_inner();
@@ -356,7 +461,7 @@ async fn a_repeated_change_answers_its_first_result() {
     assert_eq!(read(&svc, &token).await, admissions(false, false, 2));
 
     let reused = svc
-        .update_login_settings(from(personal(false), &token, Some("turn-on")))
+        .update_login_settings(from(personal(false, 0), &token, Some("turn-on")))
         .await
         .expect_err("a key reused for another change");
     assert_eq!(reused.code(), Code::AlreadyExists);

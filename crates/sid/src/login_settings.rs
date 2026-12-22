@@ -21,11 +21,6 @@ use sid_proto::keyed::admin::realm_service as keyed;
 use sid_proto::sid::v1::admin as wire;
 use sid_proto::sid::v1::admin::{LoginSettings as LoginSettingsView, UpdateLoginSettingsRequest};
 
-/// How many times a change is decided again when another change lands
-/// between its read and its write. Each retry follows a write that landed,
-/// so changes always make progress.
-const WRITE_ATTEMPTS: usize = 8;
-
 /// Why a login settings operation was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LoginSettingsError {
@@ -45,9 +40,10 @@ pub enum LoginSettingsError {
     /// A field of the change is not a value its setting takes.
     #[error("{field}: {reason}")]
     InvalidField { field: &'static str, reason: String },
-    /// Other changes kept landing between this one's read and its write.
-    #[error("the login settings kept changing")]
-    Contended,
+    /// The change was decided on a revision that is no longer the stored
+    /// one: another change landed after the caller read the settings.
+    #[error("the login settings changed after revision {decided_on} was read")]
+    RevisionChanged { decided_on: u64 },
 }
 
 impl From<LoginSettingsError> for Effect<LoginSettingsError> {
@@ -233,12 +229,13 @@ impl LoginSettingsAdmin {
     }
 
     /// Change the settings `req` names and keep the others as stored; the
-    /// admitted source organizations are replaced whole when named. A change
-    /// of one setting never overwrites a concurrent change of another: it is
-    /// written against the settings it read, and decided again when those
-    /// changed. Every change that lands is the next revision. A retry of a
-    /// completed change answers with the settings that change left and never
-    /// writes them over a later change.
+    /// admitted source organizations are replaced whole when named. The
+    /// change applies only over the revision it names: decided on settings
+    /// another change has since replaced, it is refused with nothing changed,
+    /// so it never restores what that change removed. Every change that
+    /// lands is the next revision. A retry of a completed change answers
+    /// with the settings that change left and never writes them over a
+    /// later change.
     pub async fn update(
         &self,
         caller: &Caller,
@@ -258,61 +255,65 @@ impl LoginSettingsAdmin {
         );
         command
             .execute(&*self.storage, || async {
-                for _ in 0..WRITE_ATTEMPTS {
-                    let stored = self.storage.login_settings().await?;
-                    let held = stored.clone().unwrap_or_default();
-                    let mut changed = LoginSettings {
-                        allow_personal_profiles: req
-                            .allow_personal_profiles
-                            .unwrap_or(held.allow_personal_profiles),
-                        allow_foreign_corporate_profiles: req
-                            .allow_foreign_corporate_profiles
-                            .unwrap_or(held.allow_foreign_corporate_profiles),
-                        admitted_sources: sources
-                            .clone()
-                            .unwrap_or_else(|| held.admitted_sources.clone()),
-                        status_policy: policy.unwrap_or(held.status_policy),
-                        revision: held.revision,
-                    };
-                    // The revision numbers the changes of what is admitted:
-                    // a command that leaves it as it was keeps the revision,
-                    // so one revision never names two different contents.
-                    // It counts landed changes, far below the type's end.
-                    if changed != held {
-                        changed.revision += 1;
-                    }
-                    let response = view(&changed);
-                    let mut audit = MutationContext::from(AuditEntry::admin(
-                        caller.profile_id.to_string(),
-                        "login_settings.update",
-                        "login_settings",
-                    ))
-                    .with_operation(command.completion(response.encode_to_vec()));
-                    // A new revision owes the platform the site's statements
-                    // of it, committed with it: a lost delivery is retried,
-                    // and the settings are enforced here meanwhile.
-                    if changed.revision != held.revision {
-                        audit
-                            .work
-                            .push(AdmissionPublication::Settings(changed.revision).work());
-                    }
-                    if self
-                        .storage
-                        .set_login_settings(&changed, stored.as_ref(), audit)
-                        .await?
-                    {
-                        tracing::info!(
-                            allow_personal_profiles = changed.allow_personal_profiles,
-                            allow_foreign_corporate_profiles =
-                                changed.allow_foreign_corporate_profiles,
-                            admitted_sources = changed.admitted_sources.as_slice().len(),
-                            revision = changed.revision,
-                            "login settings updated"
-                        );
-                        return Ok(response);
-                    }
+                let decided_on = req.expected_revision;
+                let stale = || LoginSettingsError::RevisionChanged { decided_on };
+                let stored = self.storage.login_settings().await?;
+                let held = stored.clone().unwrap_or_default();
+                if held.revision != decided_on {
+                    return Err(stale().into());
                 }
-                Err(LoginSettingsError::Contended.into())
+                let mut changed = LoginSettings {
+                    allow_personal_profiles: req
+                        .allow_personal_profiles
+                        .unwrap_or(held.allow_personal_profiles),
+                    allow_foreign_corporate_profiles: req
+                        .allow_foreign_corporate_profiles
+                        .unwrap_or(held.allow_foreign_corporate_profiles),
+                    admitted_sources: sources
+                        .clone()
+                        .unwrap_or_else(|| held.admitted_sources.clone()),
+                    status_policy: policy.unwrap_or(held.status_policy),
+                    revision: held.revision,
+                };
+                // The revision numbers the changes of what is admitted: a
+                // command that leaves it as it was keeps the revision, so one
+                // revision never names two different contents. It counts
+                // landed changes, far below the type's end.
+                if changed != held {
+                    changed.revision += 1;
+                }
+                let response = view(&changed);
+                let mut audit = MutationContext::from(AuditEntry::admin(
+                    caller.profile_id.to_string(),
+                    "login_settings.update",
+                    "login_settings",
+                ))
+                .with_operation(command.completion(response.encode_to_vec()));
+                // A new revision owes the platform the site's statements of
+                // it, committed with it: a lost delivery is retried, and the
+                // settings are enforced here meanwhile.
+                if changed.revision != held.revision {
+                    audit
+                        .work
+                        .push(AdmissionPublication::Settings(changed.revision).work());
+                }
+                // Written only over the settings read at the decided revision:
+                // a change landing in between makes this one stale as well.
+                if !self
+                    .storage
+                    .set_login_settings(&changed, stored.as_ref(), audit)
+                    .await?
+                {
+                    return Err(stale().into());
+                }
+                tracing::info!(
+                    allow_personal_profiles = changed.allow_personal_profiles,
+                    allow_foreign_corporate_profiles = changed.allow_foreign_corporate_profiles,
+                    admitted_sources = changed.admitted_sources.as_slice().len(),
+                    revision = changed.revision,
+                    "login settings updated"
+                );
+                Ok(response)
             })
             .await
             .map_err(CommandError::<LoginSettingsError>::refusal)

@@ -52,6 +52,7 @@ async fn the_initial_settings_are_stored_once() {
             operation(storage.as_ref(), "close-personal").await,
             UpdateLoginSettingsRequest {
                 allow_personal_profiles: Some(false),
+                expected_revision: initial.revision,
                 ..Default::default()
             },
         )
@@ -154,6 +155,7 @@ async fn the_status_policy_is_read_and_replaced_whole() {
             operation(storage.as_ref(), "kinds-1").await,
             UpdateLoginSettingsRequest {
                 allow_personal_profiles: Some(true),
+                expected_revision: changed.revision,
                 ..Default::default()
             },
         )
