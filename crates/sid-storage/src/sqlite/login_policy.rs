@@ -10,8 +10,18 @@ use super::SqliteBackend;
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Sqlite>;
 
 /// The stored login settings row: both admission switches, the admitted
-/// sources, the status policy, the revision and the sources' local names.
-type SettingsRow = (bool, bool, Vec<u8>, Vec<u8>, i64, Vec<u8>);
+/// sources, the status policy, the revision, the sources' local names and
+/// why the settings wait for comparison and with what, if they do.
+type SettingsRow = (
+    bool,
+    bool,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    Option<i64>,
+    Option<Vec<u8>>,
+);
 
 /// The stored login settings read on `executor`; none before they were set.
 async fn stored_settings<'e, E>(executor: E) -> SidResult<Option<sid_core::models::LoginSettings>>
@@ -20,27 +30,47 @@ where
 {
     let row: Option<SettingsRow> = sqlx::query_as(
         "SELECT allow_personal_profiles, allow_foreign_corporate_profiles,
-                admitted_sources, status_policy, revision, source_names
+                admitted_sources, status_policy, revision, source_names, pending_comparison,
+                platform_admissions
          FROM login_settings WHERE scope = 'installation'",
     )
     .fetch_optional(executor)
     .await
     .map_err(|e| SidError::Storage(format!("read login settings: {e}")))?;
-    row.map(|(personal, corporate, sources, policy, revision, names)| {
-        let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
-        Ok(sid_core::models::LoginSettings {
-            allow_personal_profiles: personal,
-            allow_foreign_corporate_profiles: corporate,
-            admitted_sources: sid_core::models::AdmittedSources::from_bytes(&sources)
-                .map_err(|e| corrupt(&e.to_string()))?,
-            status_policy: sid_core::models::StatusPolicy::from_tag(&policy)
-                .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
-            revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
-            source_names: sid_core::models::SourceNames::from_bytes(&names)
-                .map_err(|e| corrupt(&e.to_string()))?,
-        })
-    })
+    row.map(
+        |(personal, corporate, sources, policy, revision, names, pending, platform)| {
+            let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
+            let reason = pending
+                .map(|code| u8::try_from(code).map_err(|_| corrupt("an unknown comparison reason")))
+                .transpose()?;
+            let pending_comparison =
+                sid_core::models::PendingComparison::from_columns(reason, platform.as_deref())
+                    .map_err(|e| corrupt(&e.to_string()))?;
+            Ok(sid_core::models::LoginSettings {
+                pending_comparison,
+                allow_personal_profiles: personal,
+                allow_foreign_corporate_profiles: corporate,
+                admitted_sources: sid_core::models::AdmittedSources::from_bytes(&sources)
+                    .map_err(|e| corrupt(&e.to_string()))?,
+                status_policy: sid_core::models::StatusPolicy::from_tag(&policy)
+                    .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
+                revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
+                source_names: sid_core::models::SourceNames::from_bytes(&names)
+                    .map_err(|e| corrupt(&e.to_string()))?,
+            })
+        },
+    )
     .transpose()
+}
+
+/// Why the settings wait for comparison and with what, as the INTEGER and
+/// BLOB columns hold it.
+fn pending_comparison(
+    settings: &sid_core::models::LoginSettings,
+) -> (Option<i64>, Option<Vec<u8>>) {
+    let (reason, platform) =
+        sid_core::models::PendingComparison::columns(settings.pending_comparison.as_ref());
+    (reason.map(i64::from), platform)
 }
 
 /// The settings' revision as the INTEGER column holds it.
@@ -144,6 +174,7 @@ impl SqliteBackend {
     ) -> SidResult<bool> {
         // The write lock is held from here: what is read below is what this
         // write replaces.
+        let pending = pending_comparison(settings);
         let mut tx = self.begin_write().await?;
         if stored_settings(&mut *tx).await?.as_ref() != expected {
             return Ok(false);
@@ -151,8 +182,9 @@ impl SqliteBackend {
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
-                 source_names, updated_at)
-             VALUES ('installation', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 source_names, pending_comparison, platform_admissions, updated_at)
+             VALUES ('installation', ?, ?, ?, ?, ?, ?, ?, ?,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT (scope) DO UPDATE SET
                  allow_personal_profiles = excluded.allow_personal_profiles,
                  allow_foreign_corporate_profiles = excluded.allow_foreign_corporate_profiles,
@@ -160,6 +192,8 @@ impl SqliteBackend {
                  status_policy = excluded.status_policy,
                  revision = excluded.revision,
                  source_names = excluded.source_names,
+                 pending_comparison = excluded.pending_comparison,
+                 platform_admissions = excluded.platform_admissions,
                  updated_at = excluded.updated_at",
         )
         .bind(settings.allow_personal_profiles)
@@ -168,6 +202,8 @@ impl SqliteBackend {
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
         .bind(settings.source_names.to_bytes())
+        .bind(pending.0)
+        .bind(pending.1)
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("write login settings: {e}")))?;
@@ -195,6 +231,7 @@ impl SqliteBackend {
         settings: &sid_core::models::LoginSettings,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
+        let pending = pending_comparison(settings);
         let mut tx = self.begin_write().await?;
         if let Some(held) = stored_settings(&mut *tx).await? {
             return crate::transfer_repeat(&held, settings, "login settings");
@@ -202,8 +239,8 @@ impl SqliteBackend {
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
-                 source_names)
-             VALUES ('installation', ?, ?, ?, ?, ?, ?)",
+                 source_names, pending_comparison, platform_admissions)
+             VALUES ('installation', ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(settings.allow_personal_profiles)
         .bind(settings.allow_foreign_corporate_profiles)
@@ -211,6 +248,8 @@ impl SqliteBackend {
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
         .bind(settings.source_names.to_bytes())
+        .bind(pending.0)
+        .bind(pending.1)
         .execute(&mut *tx)
         .await
         .map_err(|e| super::insert_error("login settings", e))?;

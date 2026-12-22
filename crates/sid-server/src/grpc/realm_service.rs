@@ -72,6 +72,11 @@ fn login_refusal(e: LoginSettingsError) -> Status {
         e @ LoginSettingsError::RevisionChanged { .. } => {
             ApiError::new(ErrorReason::ConcurrentModification, e.to_string()).into()
         }
+        // The settings are not in a state the confirmation applies to: the
+        // platform's record is still to be brought, or nothing waits.
+        e @ (LoginSettingsError::ComparisonMissing | LoginSettingsError::NothingToConfirm) => {
+            ApiError::new(ErrorReason::InvalidState, e.to_string()).into()
+        }
     }
 }
 

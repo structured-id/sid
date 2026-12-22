@@ -9,7 +9,118 @@ fn settings(personal: bool, corporate: bool, sources: Vec<OrgId>) -> LoginSettin
         status_policy: crate::models::StatusPolicy::default(),
         revision: 1,
         source_names: SourceNames::default(),
+        pending_comparison: None,
     }
+}
+
+// Every reason a site's settings wait for comparison is stored by a code
+// that reads back as itself, and an unknown code names none. Bug prevented:
+// a stored wait read back as another reason, or an unknown one read as
+// agreed settings that the site would then state.
+#[test]
+fn pending_comparison_codes_read_back() {
+    for reason in [ComparisonReason::Recovered, ComparisonReason::NotAccepted] {
+        assert_eq!(ComparisonReason::from_code(reason.code()), Some(reason));
+    }
+    assert_eq!(ComparisonReason::from_code(0), None);
+    assert_eq!(ComparisonReason::from_code(3), None);
+}
+
+fn accepted(revision: u64, personal: bool, sources: Vec<OrgId>) -> Option<AcceptedAdmission> {
+    Some(AcceptedAdmission {
+        revision,
+        allow_personal_profiles: personal,
+        allow_foreign_corporate_profiles: !sources.is_empty(),
+        admitted_sources: AdmittedSources::try_from(sources).unwrap(),
+    })
+}
+
+fn entry(mount: &str, accepted: Option<AcceptedAdmission>) -> EntryAdmission {
+    EntryAdmission {
+        mount: mount.into(),
+        accepted,
+    }
+}
+
+fn org(n: u128) -> OrgId {
+    OrgId::from_uuid(uuid::Uuid::from_u128(
+        0x0192_f3a4_0000_7000_8000_0000_0000_0000 | n,
+    ))
+    .unwrap()
+}
+
+// The confirmed revision is the platform's highest when every entry with a
+// statement admits exactly what the settings admit, the next one when any
+// differs, and 1 when the platform holds none. Bug prevented: a recovered
+// site stating unchanged conditions at a bumped revision, or changed ones
+// at a revision the platform already holds with other conditions.
+#[test]
+fn the_confirmed_revision_follows_the_platform_record() {
+    let same = PlatformAdmissions::new(vec![
+        entry("https://b.example.com/", accepted(2, true, vec![org(1)])),
+        entry("https://b.example.com/x", accepted(1, true, vec![org(1)])),
+        entry("https://b.example.com/y", None),
+    ])
+    .unwrap();
+    assert_eq!(
+        same.confirmed_revision(&settings(true, true, vec![org(1)])),
+        2
+    );
+    assert_eq!(
+        same.confirmed_revision(&settings(false, true, vec![org(1)])),
+        3
+    );
+    assert_eq!(
+        same.confirmed_revision(&settings(true, true, vec![org(2)])),
+        3
+    );
+    let none = PlatformAdmissions::new(vec![entry("https://b.example.com/", None)]).unwrap();
+    assert_eq!(none.confirmed_revision(&settings(false, false, vec![])), 1);
+}
+
+// A record names each entry once and at least one entry, reads back from
+// its stored bytes as itself, and malformed bytes are refused. Bug
+// prevented: a stored comparison read back with an entry lost or an
+// accepted statement read as a confirmed absence.
+#[test]
+fn a_platform_record_is_complete_and_reads_back() {
+    assert_eq!(
+        PlatformAdmissions::new(vec![]),
+        Err(InvalidPlatformAdmissions::Empty)
+    );
+    assert_eq!(
+        PlatformAdmissions::new(vec![
+            entry("https://b.example.com/", None),
+            entry("https://b.example.com/", accepted(1, true, vec![])),
+        ]),
+        Err(InvalidPlatformAdmissions::Repeated(
+            "https://b.example.com/".into()
+        ))
+    );
+    let record = PlatformAdmissions::new(vec![
+        entry("https://b.example.com/z", None),
+        entry(
+            "https://b.example.com/",
+            accepted(7, false, vec![org(1), org(2)]),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(record.entries()[0].mount, "https://b.example.com/");
+    let bytes = record.to_bytes();
+    assert_eq!(PlatformAdmissions::from_bytes(&bytes), Ok(record.clone()));
+    assert!(PlatformAdmissions::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    let pending = PendingComparison {
+        reason: ComparisonReason::Recovered,
+        platform: Some(record),
+    };
+    let (code, platform) = PendingComparison::columns(Some(&pending));
+    assert_eq!(
+        PendingComparison::from_columns(code, platform.as_deref()),
+        Ok(Some(pending))
+    );
+    assert_eq!(PendingComparison::from_columns(None, None), Ok(None));
+    assert!(PendingComparison::from_columns(None, Some(&bytes)).is_err());
+    assert!(PendingComparison::from_columns(Some(9), None).is_err());
 }
 
 // A name given sets it, an empty one clears it, a source given without a

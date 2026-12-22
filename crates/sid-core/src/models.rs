@@ -188,8 +188,9 @@ pub use invite::{
 };
 pub use ip_reputation::IpReputation;
 pub use login_settings::{
-    AdmittedSources, InvalidSourceName, LoginSettings, MAX_ADMITTED_SOURCES, MAX_SOURCE_NAME_CHARS,
-    Origin, SourceNames,
+    AcceptedAdmission, AdmittedSources, ComparisonReason, EntryAdmission,
+    InvalidPlatformAdmissions, InvalidSourceName, LoginSettings, MAX_ADMITTED_SOURCES,
+    MAX_SOURCE_NAME_CHARS, Origin, PendingComparison, PlatformAdmissions, SourceNames,
 };
 pub use machine_user::{
     CredentialStatus, ImpersonationGrant, ImpersonationTargetType, MachineCredentialType,

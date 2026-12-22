@@ -158,6 +158,7 @@ async fn an_administrator_enrolls_the_site_and_gets_its_statement() {
             HoldSiteCertificateRequest {
                 certificate,
                 chain: vec![],
+                admission_reference: None,
             },
             &token,
         ))
@@ -238,6 +239,7 @@ async fn a_revoked_site_starts_no_authorization() {
             HoldSiteCertificateRequest {
                 certificate,
                 chain: vec![],
+                admission_reference: None,
             },
             &token,
         ))
@@ -393,6 +395,7 @@ async fn refusals_are_told_apart() {
                 HoldSiteCertificateRequest {
                     certificate,
                     chain: vec![],
+                    admission_reference: None,
                 },
                 &token,
             ))

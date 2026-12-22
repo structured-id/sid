@@ -11,8 +11,18 @@ use crate::pg_time::ToPg as _;
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
 /// The stored login settings row: both admission switches, the admitted
-/// sources, the status policy, the revision and the sources' local names.
-type SettingsRow = (bool, bool, Vec<uuid::Uuid>, Vec<u8>, i64, Vec<u8>);
+/// sources, the status policy, the revision, the sources' local names and
+/// why the settings wait for comparison and with what, if they do.
+type SettingsRow = (
+    bool,
+    bool,
+    Vec<uuid::Uuid>,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    Option<i16>,
+    Option<Vec<u8>>,
+);
 
 /// The stored login settings read on `executor`; none before they were set.
 async fn stored_settings<'e, E>(executor: E) -> SidResult<Option<sid_core::models::LoginSettings>>
@@ -21,32 +31,42 @@ where
 {
     let row: Option<SettingsRow> = sqlx::query_as(
         "SELECT allow_personal_profiles, allow_foreign_corporate_profiles,
-                admitted_sources, status_policy, revision, source_names
+                admitted_sources, status_policy, revision, source_names, pending_comparison,
+                platform_admissions
          FROM login_settings WHERE scope = 'installation'",
     )
     .fetch_optional(executor)
     .await
     .map_err(|e| SidError::Storage(format!("read login settings: {e}")))?;
-    row.map(|(personal, corporate, sources, policy, revision, names)| {
-        let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
-        let sources = sources
-            .into_iter()
-            .map(sid_core::models::OrgId::from_uuid)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| corrupt(&e.to_string()))?;
-        Ok(sid_core::models::LoginSettings {
-            allow_personal_profiles: personal,
-            allow_foreign_corporate_profiles: corporate,
-            admitted_sources: sources
-                .try_into()
-                .map_err(|_| corrupt("too many sources"))?,
-            status_policy: sid_core::models::StatusPolicy::from_tag(&policy)
-                .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
-            revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
-            source_names: sid_core::models::SourceNames::from_bytes(&names)
-                .map_err(|e| corrupt(&e.to_string()))?,
-        })
-    })
+    row.map(
+        |(personal, corporate, sources, policy, revision, names, pending, platform)| {
+            let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
+            let sources = sources
+                .into_iter()
+                .map(sid_core::models::OrgId::from_uuid)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| corrupt(&e.to_string()))?;
+            let reason = pending
+                .map(|code| u8::try_from(code).map_err(|_| corrupt("an unknown comparison reason")))
+                .transpose()?;
+            let pending_comparison =
+                sid_core::models::PendingComparison::from_columns(reason, platform.as_deref())
+                    .map_err(|e| corrupt(&e.to_string()))?;
+            Ok(sid_core::models::LoginSettings {
+                pending_comparison,
+                allow_personal_profiles: personal,
+                allow_foreign_corporate_profiles: corporate,
+                admitted_sources: sources
+                    .try_into()
+                    .map_err(|_| corrupt("too many sources"))?,
+                status_policy: sid_core::models::StatusPolicy::from_tag(&policy)
+                    .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
+                revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
+                source_names: sid_core::models::SourceNames::from_bytes(&names)
+                    .map_err(|e| corrupt(&e.to_string()))?,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -102,6 +122,16 @@ fn sources(settings: &sid_core::models::LoginSettings) -> Vec<uuid::Uuid> {
         .iter()
         .map(|id| id.into_uuid())
         .collect()
+}
+
+/// Why the settings wait for comparison and with what, as the `smallint`
+/// and `bytea` columns hold it.
+fn pending_comparison(
+    settings: &sid_core::models::LoginSettings,
+) -> (Option<i16>, Option<Vec<u8>>) {
+    let (reason, platform) =
+        sid_core::models::PendingComparison::columns(settings.pending_comparison.as_ref());
+    (reason.map(i16::from), platform)
 }
 
 /// The settings' revision as the `bigint` column holds it.
@@ -206,6 +236,7 @@ impl PostgresBackend {
         mut ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
         let storage = |e: sqlx::Error| SidError::Storage(format!("write login settings: {e}"));
+        let pending = pending_comparison(settings);
         let mut tx = self.pool.begin().await.map_err(storage)?;
         // One writer at a time, also while no row exists yet; readers are
         // not held. What is read below is what this write replaces.
@@ -219,8 +250,8 @@ impl PostgresBackend {
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
-                 source_names, updated_at)
-             VALUES ('installation', $1, $2, $3, $4, $5, $6, NOW())
+                 source_names, pending_comparison, platform_admissions, updated_at)
+             VALUES ('installation', $1, $2, $3, $4, $5, $6, $7, $8, NOW())
              ON CONFLICT (scope) DO UPDATE SET
                  allow_personal_profiles = EXCLUDED.allow_personal_profiles,
                  allow_foreign_corporate_profiles = EXCLUDED.allow_foreign_corporate_profiles,
@@ -228,6 +259,8 @@ impl PostgresBackend {
                  status_policy = EXCLUDED.status_policy,
                  revision = EXCLUDED.revision,
                  source_names = EXCLUDED.source_names,
+                 pending_comparison = EXCLUDED.pending_comparison,
+                 platform_admissions = EXCLUDED.platform_admissions,
                  updated_at = NOW()",
         )
         .bind(settings.allow_personal_profiles)
@@ -236,6 +269,8 @@ impl PostgresBackend {
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
         .bind(settings.source_names.to_bytes())
+        .bind(pending.0)
+        .bind(pending.1)
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
@@ -265,13 +300,15 @@ impl PostgresBackend {
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
         let storage = |e: sqlx::Error| SidError::Storage(format!("import login settings: {e}"));
+        let pending = pending_comparison(settings);
         let mut tx = self.pool.begin().await.map_err(storage)?;
         // The row's insert serializes concurrent importers on its key.
         let inserted = sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
-                 source_names)
-             VALUES ('installation', $1, $2, $3, $4, $5, $6) ON CONFLICT (scope) DO NOTHING",
+                 source_names, pending_comparison, platform_admissions)
+             VALUES ('installation', $1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (scope) DO NOTHING",
         )
         .bind(settings.allow_personal_profiles)
         .bind(settings.allow_foreign_corporate_profiles)
@@ -279,6 +316,8 @@ impl PostgresBackend {
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
         .bind(settings.source_names.to_bytes())
+        .bind(pending.0)
+        .bind(pending.1)
         .execute(&mut *tx)
         .await
         .map_err(storage)?

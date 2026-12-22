@@ -13,9 +13,9 @@ use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AdmissionPublication, AdmittedSources, AuditEntry, LoginSettings, MAX_ADMITTED_SOURCES,
-    MAX_SOURCE_NAME_CHARS, MutationContext, OfflineLimits, OperationContext, OrgId, SourceNames,
-    StatusPolicy, StatusRequirement,
+    AdmissionPublication, AdmittedSources, AuditEntry, ComparisonReason, LoginSettings,
+    MAX_ADMITTED_SOURCES, MAX_SOURCE_NAME_CHARS, MutationContext, OfflineLimits, OperationContext,
+    OrgId, PendingComparison, PlatformAdmissions, SourceNames, StatusPolicy, StatusRequirement,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::realm_service as keyed;
@@ -45,6 +45,15 @@ pub enum LoginSettingsError {
     /// one: another change landed after the caller read the settings.
     #[error("the login settings changed after revision {decided_on} was read")]
     RevisionChanged { decided_on: u64 },
+    /// The settings wait for comparison with what the platform last
+    /// accepted from the site, and the platform's record was not brought
+    /// yet: only the platform confirms what it holds, so nothing is decided
+    /// without it.
+    #[error("the login settings wait for the platform's record of the site's admissions")]
+    ComparisonMissing,
+    /// A confirmation was asked while the settings wait for no comparison.
+    #[error("the login settings wait for no comparison to confirm")]
+    NothingToConfirm,
 }
 
 impl From<LoginSettingsError> for Effect<LoginSettingsError> {
@@ -79,7 +88,42 @@ fn view(settings: &LoginSettings) -> LoginSettingsView {
             .collect(),
         revision: settings.revision,
         status_policy: Some(policy_view(settings.status_policy)),
+        comparison: settings.pending_comparison.as_ref().map(comparison_view),
         ..LoginSettingsView::default()
+    }
+}
+
+/// Settings waiting for comparison as an administrator reads them, with
+/// what the platform accepted at each entry of the site.
+fn comparison_view(pending: &PendingComparison) -> wire::AdmissionComparison {
+    let reason = match pending.reason {
+        ComparisonReason::Recovered => wire::AdmissionComparisonReason::Recovered,
+        ComparisonReason::NotAccepted => wire::AdmissionComparisonReason::NotAccepted,
+    };
+    wire::AdmissionComparison {
+        reason: reason.into(),
+        entries: pending
+            .platform
+            .iter()
+            .flat_map(PlatformAdmissions::entries)
+            .map(|entry| wire::EntryAdmission {
+                mount: entry.mount.clone(),
+                accepted: entry
+                    .accepted
+                    .as_ref()
+                    .map(|accepted| wire::AcceptedEntryAdmission {
+                        revision: accepted.revision,
+                        allow_personal_profiles: accepted.allow_personal_profiles,
+                        allow_foreign_corporate_profiles: accepted.allow_foreign_corporate_profiles,
+                        admitted_source_organizations: accepted
+                            .admitted_sources
+                            .as_slice()
+                            .iter()
+                            .map(|id| sid_ids_proto::OrgId::from(*id))
+                            .collect(),
+                    }),
+            })
+            .collect(),
     }
 }
 
@@ -320,6 +364,7 @@ impl LoginSettingsAdmin {
                     status_policy: policy.unwrap_or(held.status_policy),
                     revision: held.revision,
                     source_names,
+                    pending_comparison: held.pending_comparison.clone(),
                 };
                 // The revision numbers the changes of what is admitted: a
                 // command that leaves admission as it was, renaming at most,
@@ -329,6 +374,27 @@ impl LoginSettingsAdmin {
                 if !changed.same_admission(&held) {
                     changed.revision += 1;
                 }
+                // Settings waiting for comparison end it only by the
+                // administrator's explicit confirmation: any other change
+                // keeps them waiting and states nothing. Confirmed, their
+                // revision is the one the platform's record gives what they
+                // admit, and they are stated again under the site's current
+                // key even at a revision the platform already holds.
+                let confirmed = if req.confirm_comparison {
+                    let pending = held
+                        .pending_comparison
+                        .as_ref()
+                        .ok_or(LoginSettingsError::NothingToConfirm)?;
+                    let platform = pending
+                        .platform
+                        .as_ref()
+                        .ok_or(LoginSettingsError::ComparisonMissing)?;
+                    changed.revision = platform.confirmed_revision(&changed);
+                    changed.pending_comparison = None;
+                    true
+                } else {
+                    false
+                };
                 let response = view(&changed);
                 let mut audit = MutationContext::from(AuditEntry::admin(
                     caller.profile_id.to_string(),
@@ -339,7 +405,9 @@ impl LoginSettingsAdmin {
                 // A new revision owes the platform the site's statements of
                 // it, committed with it: a lost delivery is retried, and the
                 // settings are enforced here meanwhile.
-                if changed.revision != held.revision {
+                if confirmed
+                    || (changed.pending_comparison.is_none() && changed.revision != held.revision)
+                {
                     audit
                         .work
                         .push(AdmissionPublication::Settings(changed.revision).work());

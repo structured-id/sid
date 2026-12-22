@@ -1242,6 +1242,25 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                     revision: 3,
                     // A local name: the move must carry it with its source.
                     source_names: vec![(org.id, "Acme".to_owned())].try_into().unwrap(),
+                    // Settings waiting for comparison with the platform's
+                    // record: the move must keep them waiting, record and all.
+                    pending_comparison: Some(sid_core::models::PendingComparison {
+                        reason: sid_core::models::ComparisonReason::NotAccepted,
+                        platform: Some(
+                            sid_core::models::PlatformAdmissions::new(vec![
+                                sid_core::models::EntryAdmission {
+                                    mount: "https://sid.example.com/".into(),
+                                    accepted: Some(sid_core::models::AcceptedAdmission {
+                                        revision: 4,
+                                        allow_personal_profiles: true,
+                                        allow_foreign_corporate_profiles: false,
+                                        admitted_sources: Default::default(),
+                                    }),
+                                },
+                            ])
+                            .unwrap(),
+                        ),
+                    }),
                 },
                 None,
                 ctx(),
