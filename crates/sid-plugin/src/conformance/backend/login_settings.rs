@@ -223,7 +223,15 @@ pub async fn test_login_settings_keep_admitted_sources(backend: &dyn StorageBack
         ..corporate_only()
     };
 
-    let first = with(vec![c, a, b], 1);
+    // Local names of two of the three, one outside ASCII.
+    let first = LoginSettings {
+        source_names: sid_core::models::SourceNames::try_from(vec![
+            (c, "Gamma".to_owned()),
+            (a, "Альфа".to_owned()),
+        ])
+        .unwrap(),
+        ..with(vec![c, a, b], 1)
+    };
     assert!(
         backend
             .set_login_settings(&first, None, test_audit())
@@ -236,9 +244,16 @@ pub async fn test_login_settings_keep_admitted_sources(backend: &dyn StorageBack
     assert!(read.admitted_sources.as_slice().is_sorted());
     assert_eq!(read.revision, 1);
 
-    // The same switches read with another set, or at another revision, are
-    // not what is stored: nothing is written.
-    for stale in [with(vec![a, b], 1), with(vec![c, a, b], 2)] {
+    assert_eq!(read.source_names.get(a), Some("Альфа"));
+    assert_eq!(read.source_names.get(b), None);
+
+    // The same switches read with another set, at another revision, or
+    // without the names, are not what is stored: nothing is written.
+    for stale in [
+        with(vec![a, b], 1),
+        with(vec![c, a, b], 2),
+        with(vec![c, a, b], 1),
+    ] {
         assert!(
             !backend
                 .set_login_settings(&with(Vec::new(), 2), Some(&stale), test_audit())
@@ -415,9 +430,12 @@ pub async fn test_first_login_settings_write_races_without_failing(backend: &dyn
 /// own); the same settings imported again are a repeat, other ones conflict
 /// and change nothing.
 pub async fn test_login_settings_import_keeps_the_epoch(backend: &dyn StorageBackend) {
+    let source = OrgId::generate();
     let moved = LoginSettings {
-        admitted_sources: AdmittedSources::try_from(vec![OrgId::generate()]).unwrap(),
+        admitted_sources: AdmittedSources::try_from(vec![source]).unwrap(),
         revision: 7,
+        source_names: sid_core::models::SourceNames::try_from(vec![(source, "Acme".to_owned())])
+            .unwrap(),
         ..corporate_only()
     };
     assert!(
@@ -445,14 +463,25 @@ pub async fn test_login_settings_import_keeps_the_epoch(backend: &dyn StorageBac
     assert_eq!(backend.login_settings().await.unwrap(), Some(moved));
 }
 
-/// Every change of the login settings advances the installation's login
-/// policy epoch, the first one starting it, so a sign-in decided under the
-/// earlier settings no longer commits. Writing the same values again is a
-/// change of its own: the epoch never stands still across a write.
+/// Every change of what the login settings admit or of their status policy
+/// advances the installation's login policy epoch, the first one starting
+/// it, so a sign-in decided under the earlier settings no longer commits. A
+/// write of the stored settings unchanged, or one that changes only the
+/// local names of the admitted organizations, decides no sign-in
+/// differently: it is stored, and the epoch and every session stay. Bug
+/// prevented: a repeat or a rename failing the sign-ins in progress, or a
+/// change of admission that a sign-in decided before it still commits under.
 pub async fn test_login_settings_advance_the_login_policy_epoch(backend: &dyn StorageBackend) {
+    use sid_core::models::{Origin, SourceNames};
     assert_eq!(backend.export_login_policy_epoch().await.unwrap(), None);
+    let a = OrgId::generate();
+    let admitting_a = LoginSettings {
+        admitted_sources: AdmittedSources::try_from(vec![a]).unwrap(),
+        revision: 2,
+        ..corporate_only()
+    };
     let (mut stored, mut last) = (None, 0);
-    for written in [personal_only(), corporate_only(), corporate_only()] {
+    for written in [personal_only(), admitting_a.clone()] {
         assert!(
             backend
                 .set_login_settings(&written, stored.as_ref(), test_audit())
@@ -468,6 +497,37 @@ pub async fn test_login_settings_advance_the_login_policy_epoch(backend: &dyn St
         assert!(epoch > last, "epoch {epoch} after {last}");
         last = epoch;
     }
+
+    // The stored settings written again unchanged decide nothing anew.
+    assert!(
+        backend
+            .set_login_settings(&admitting_a, Some(&admitting_a), test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend.export_login_policy_epoch().await.unwrap(),
+        Some(last)
+    );
+
+    // A is renamed while one of its identities is signed in.
+    let (_, session) = admitted_with_session(backend, Origin::Corporate(a)).await;
+    let renamed = LoginSettings {
+        source_names: SourceNames::try_from(vec![(a, "Acme".to_owned())]).unwrap(),
+        ..admitting_a.clone()
+    };
+    assert!(
+        backend
+            .set_login_settings(&renamed, Some(&admitting_a), test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(backend.login_settings().await.unwrap(), Some(renamed));
+    assert_eq!(
+        backend.export_login_policy_epoch().await.unwrap(),
+        Some(last)
+    );
+    assert!(backend.get_session(session).await.unwrap().is_some());
 }
 
 /// Login settings and the enrollment policy are records of their own: saving

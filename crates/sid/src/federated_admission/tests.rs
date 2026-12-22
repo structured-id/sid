@@ -137,6 +137,7 @@ impl Installed {
                 .map(|held| held.status_policy)
                 .unwrap_or_default(),
             revision: held.as_ref().map_or(1, |held| held.revision + 1),
+            source_names: Default::default(),
         };
         assert!(
             self.storage

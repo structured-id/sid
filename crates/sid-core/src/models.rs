@@ -187,7 +187,10 @@ pub use invite::{
     InviteStatus, generate_invite_code, normalize_invite_code,
 };
 pub use ip_reputation::IpReputation;
-pub use login_settings::{AdmittedSources, LoginSettings, MAX_ADMITTED_SOURCES, Origin};
+pub use login_settings::{
+    AdmittedSources, InvalidSourceName, LoginSettings, MAX_ADMITTED_SOURCES, MAX_SOURCE_NAME_CHARS,
+    Origin, SourceNames,
+};
 pub use machine_user::{
     CredentialStatus, ImpersonationGrant, ImpersonationTargetType, MachineCredentialType,
     MachineOwner, MachineRestrictions, MachineUser, MachineUserCredential, MachineUserId,
@@ -225,9 +228,9 @@ pub use oidc_issuer::{
     KeyActivationRefusal, KeyState, OidcIssuer, SigningAlgorithm,
 };
 pub use operation::{
-    IssuedOperationPeriod, OperationCompletion, OperationContext, OperationKey, OperationPeriod,
-    OperationPeriodPolicy, OperationPeriodRecord, OperationPeriodRefusal, OperationPeriodState,
-    OperationRecord, OperationResourceBinding,
+    DEFAULT_RESULT_BYTES, IssuedOperationPeriod, OperationCompletion, OperationContext,
+    OperationKey, OperationPeriod, OperationPeriodPolicy, OperationPeriodRecord,
+    OperationPeriodRefusal, OperationPeriodState, OperationRecord, OperationResourceBinding,
 };
 pub use organization::{OrgId, OrgStatus, OrgType, Organization, OrganizationReference};
 pub use password_history::{

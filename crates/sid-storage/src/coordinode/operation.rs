@@ -43,7 +43,7 @@ const FIELDS: &str = "o.slot AS slot, o.namespace AS namespace, o.key AS key,
     o.b_period AS b_period, o.b_resource AS b_resource, o.b_at AS b_at";
 
 /// Create the period state of an empty store: nothing issued yet, commands
-/// accepted for an hour, completions kept a day after, 64 KiB per result. A
+/// accepted for an hour, completions kept a day after, 1 MiB per result. A
 /// store an earlier schema wrote is recreated, not recognized here.
 pub(super) fn init_state(tx: &Statements<'_>) -> SidResult<Decision<()>> {
     if !tx.run(STATE, Params::default())?.is_empty() {
@@ -51,7 +51,7 @@ pub(super) fn init_state(tx: &Statements<'_>) -> SidResult<Decision<()>> {
     }
     tx.run(
         "CREATE (s:SidOperationState {id: 1, issued_through: 0, acceptance_seconds: 3600,
-            retention_seconds: 86400, result_bytes: 65536})",
+            retention_seconds: 86400, result_bytes: 1048576})",
         Params::default(),
     )?;
     Ok(Decision::Commit(()))

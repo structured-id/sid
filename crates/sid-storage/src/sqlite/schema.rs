@@ -816,7 +816,7 @@ CREATE TABLE IF NOT EXISTS operation_period_state (
     issued_through     INTEGER NOT NULL DEFAULT 0 CHECK (issued_through >= 0),
     acceptance_seconds INTEGER NOT NULL DEFAULT 3600 CHECK (acceptance_seconds > 0),
     retention_seconds  INTEGER NOT NULL DEFAULT 86400 CHECK (retention_seconds >= 0),
-    result_bytes       INTEGER NOT NULL DEFAULT 65536 CHECK (result_bytes > 0)
+    result_bytes       INTEGER NOT NULL DEFAULT 1048576 CHECK (result_bytes > 0)
 ) STRICT;
 INSERT OR IGNORE INTO operation_period_state (id) VALUES (1);
 
@@ -2137,6 +2137,9 @@ CREATE TABLE IF NOT EXISTS login_settings (
     -- What must be known of withdrawals, as the policy's 20-byte encoding.
     status_policy                    BLOB NOT NULL CHECK (length(status_policy) = 20),
     revision                         INTEGER NOT NULL CHECK (revision >= 0),
+    -- Local names of the admitted organizations, as SourceNames::to_bytes
+    -- writes them: presentation only, outside admission and its revision.
+    source_names                     BLOB NOT NULL,
     updated_at                       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 

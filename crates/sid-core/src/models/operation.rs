@@ -158,6 +158,11 @@ pub struct OperationPeriodPolicy {
     pub result_bytes: u64,
 }
 
+/// The result limit a store's policy starts with, in bytes: every keyed
+/// command of this build completes within it, its largest result included
+/// (a login settings change at its limits).
+pub const DEFAULT_RESULT_BYTES: u64 = 1_048_576;
+
 /// A period still admitted, as its store holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationPeriodRecord {

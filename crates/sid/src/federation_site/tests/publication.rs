@@ -96,21 +96,27 @@ async fn changes_owe_their_publication() {
     assert_eq!(owed(i.storage.as_ref()).await.len(), 1, "the hold");
 
     let settings = LoginSettingsAdmin::new(i.storage.clone());
-    let open = UpdateLoginSettingsRequest {
+    let open = |revision: u64| UpdateLoginSettingsRequest {
         allow_personal_profiles: Some(true),
+        expected_revision: revision,
         ..Default::default()
     };
-    settings
+    let read = settings.settings(&i.admin).await.unwrap();
+    let opened = settings
         .update(
             &i.admin,
             operation(i.storage.as_ref(), "open").await,
-            open.clone(),
+            open(read.revision),
         )
         .await
         .unwrap();
     assert_eq!(owed(i.storage.as_ref()).await.len(), 1, "the change");
     settings
-        .update(&i.admin, operation(i.storage.as_ref(), "again").await, open)
+        .update(
+            &i.admin,
+            operation(i.storage.as_ref(), "again").await,
+            open(opened.revision),
+        )
         .await
         .unwrap();
     assert!(

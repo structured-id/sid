@@ -10,8 +10,8 @@ use super::SqliteBackend;
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Sqlite>;
 
 /// The stored login settings row: both admission switches, the admitted
-/// sources, the status policy and the revision.
-type SettingsRow = (bool, bool, Vec<u8>, Vec<u8>, i64);
+/// sources, the status policy, the revision and the sources' local names.
+type SettingsRow = (bool, bool, Vec<u8>, Vec<u8>, i64, Vec<u8>);
 
 /// The stored login settings read on `executor`; none before they were set.
 async fn stored_settings<'e, E>(executor: E) -> SidResult<Option<sid_core::models::LoginSettings>>
@@ -20,13 +20,13 @@ where
 {
     let row: Option<SettingsRow> = sqlx::query_as(
         "SELECT allow_personal_profiles, allow_foreign_corporate_profiles,
-                admitted_sources, status_policy, revision
+                admitted_sources, status_policy, revision, source_names
          FROM login_settings WHERE scope = 'installation'",
     )
     .fetch_optional(executor)
     .await
     .map_err(|e| SidError::Storage(format!("read login settings: {e}")))?;
-    row.map(|(personal, corporate, sources, policy, revision)| {
+    row.map(|(personal, corporate, sources, policy, revision, names)| {
         let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
         Ok(sid_core::models::LoginSettings {
             allow_personal_profiles: personal,
@@ -36,6 +36,8 @@ where
             status_policy: sid_core::models::StatusPolicy::from_tag(&policy)
                 .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
             revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
+            source_names: sid_core::models::SourceNames::from_bytes(&names)
+                .map_err(|e| corrupt(&e.to_string()))?,
         })
     })
     .transpose()
@@ -149,14 +151,15 @@ impl SqliteBackend {
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
-                 updated_at)
-             VALUES ('installation', ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 source_names, updated_at)
+             VALUES ('installation', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT (scope) DO UPDATE SET
                  allow_personal_profiles = excluded.allow_personal_profiles,
                  allow_foreign_corporate_profiles = excluded.allow_foreign_corporate_profiles,
                  admitted_sources = excluded.admitted_sources,
                  status_policy = excluded.status_policy,
                  revision = excluded.revision,
+                 source_names = excluded.source_names,
                  updated_at = excluded.updated_at",
         )
         .bind(settings.allow_personal_profiles)
@@ -164,9 +167,16 @@ impl SqliteBackend {
         .bind(settings.admitted_sources.to_bytes())
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
+        .bind(settings.source_names.to_bytes())
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("write login settings: {e}")))?;
+        // A change of local names alone decides no sign-in differently: the
+        // epoch, and the sign-ins in progress under it, stay.
+        if expected.is_some_and(|held| held.same_admission(settings)) {
+            Self::commit_mutation(tx, "installation:login_settings", ctx).await?;
+            return Ok(true);
+        }
         // A sign-in decided under the earlier settings no longer commits.
         Self::advance_login_policy_epoch(&mut tx).await?;
         // The sessions of outside identities this write no longer admits end
@@ -191,14 +201,16 @@ impl SqliteBackend {
         }
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
-                 allow_foreign_corporate_profiles, admitted_sources, status_policy, revision)
-             VALUES ('installation', ?, ?, ?, ?, ?)",
+                 allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
+                 source_names)
+             VALUES ('installation', ?, ?, ?, ?, ?, ?)",
         )
         .bind(settings.allow_personal_profiles)
         .bind(settings.allow_foreign_corporate_profiles)
         .bind(settings.admitted_sources.to_bytes())
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
+        .bind(settings.source_names.to_bytes())
         .execute(&mut *tx)
         .await
         .map_err(|e| super::insert_error("login settings", e))?;

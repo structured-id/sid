@@ -1240,6 +1240,8 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         authorities: sid_core::models::StatusRequirement::Fresh,
                     },
                     revision: 3,
+                    // A local name: the move must carry it with its source.
+                    source_names: vec![(org.id, "Acme".to_owned())].try_into().unwrap(),
                 },
                 None,
                 ctx(),
