@@ -58,9 +58,7 @@ pub const DEVELOPMENT_PURPOSES: PurposeProfile = PurposeProfile {
     key_association: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.9"),
     agent_part: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.10"),
     federation_participant: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.11"),
-    // Not assigned in this allocation yet: field attestation is unavailable
-    // until it is, and no number is assumed for it.
-    field_attestation: None,
+    field_attestation: Some(ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.12")),
 };
 
 /// The registered structured.id allocation: none until the enterprise number
