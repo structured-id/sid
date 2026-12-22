@@ -5043,8 +5043,11 @@ async fn test_admin_view_tells_external_accounts_apart() {
     let mut own = Profile::new(None::<String>);
     own.profile_type = ProfileType::Corporate;
     let local = Profile::new(Some("local-user"));
+    // A second account that claimed the address `local` holds.
+    let claimant = Profile::new(Some("claimant-user"));
     let svc = TestServices::new(
         MockStorage::unclaimed()
+            .with_profile(claimant.clone())
             .with_profile(personal.clone())
             .with_profile(corporate.clone())
             .with_profile(unassigned.clone())
@@ -5082,6 +5085,7 @@ async fn test_admin_view_tells_external_accounts_apart() {
     .await;
     // `unassigned` holds no subject: its source is unknown.
     save(Principal::new_email(local.id, "local@sid.example.com")).await;
+    save(Principal::new_email(claimant.id, "local@sid.example.com")).await;
     // A physical factor is no display identifier.
     save(Principal::new(
         local.id,
@@ -5179,6 +5183,27 @@ async fn test_admin_view_tells_external_accounts_apart() {
         .profile
         .unwrap();
     assert_eq!(card.federated_source, Some(corporate_source));
+
+    // A claim is not a login name: the address routes only its holder, so
+    // the claimant's row and card list none.
+    assert!(
+        row(claimant.id).principals.is_empty(),
+        "a claimant listed a login name it does not hold"
+    );
+    let claimant_card = svc
+        .identity
+        .get_profile(admin_request(
+            &svc,
+            GetProfileRequest {
+                identifier: Some(get_profile_request::Identifier::Id(claimant.id.into())),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .profile
+        .unwrap();
+    assert!(claimant_card.principals.is_empty());
 }
 
 #[tokio::test]

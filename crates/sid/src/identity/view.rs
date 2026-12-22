@@ -103,12 +103,14 @@ pub(crate) fn administered_profile(
     let mut profile = profile_to_proto_with_contacts(p, primary_email, primary_phone);
     // Only the login names an administrator can read: a physical or
     // biometric factor's value is no display identifier, and a federated
-    // subject is no login name.
+    // subject is no login name. Only names assigned to `p`, whatever their
+    // proof: another account's claim on an address is no login of `p`.
     for principal in principals.iter().filter(|q| {
-        matches!(
-            q.principal_type,
-            PrincipalType::Email | PrincipalType::Phone | PrincipalType::Username
-        )
+        q.assigned_profile_id == Some(p.id)
+            && matches!(
+                q.principal_type,
+                PrincipalType::Email | PrincipalType::Phone | PrincipalType::Username
+            )
     }) {
         if let Some(handle) = principal_to_proto(principal)? {
             profile.principals.push(handle);
