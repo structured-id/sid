@@ -61,7 +61,9 @@ impl From<CommandError<LoginSettingsError>> for LoginSettingsError {
 
 /// The settings as an administrator reads them: the two admissions, the
 /// admitted source organizations and the revision, and no value for a
-/// setting this build does not serve.
+/// setting this build does not serve. A change records this view as its
+/// result, all names included, so at its limits it stays within
+/// `DEFAULT_RESULT_BYTES`.
 fn view(settings: &LoginSettings) -> LoginSettingsView {
     LoginSettingsView {
         allow_personal_profiles: settings.allow_personal_profiles,
