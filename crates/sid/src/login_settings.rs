@@ -436,6 +436,10 @@ impl LoginSettingsAdmin {
                 }
                 // Written only over the settings read at the decided revision:
                 // a change landing in between makes this one stale as well.
+                // A confirmation also commits only while its record's
+                // certificate is held, checked by the store with the write:
+                // a certificate held since makes it stale, and the reread
+                // finds the record dropped.
                 if !self
                     .storage
                     .set_login_settings(&changed, stored.as_ref(), audit)

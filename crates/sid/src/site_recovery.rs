@@ -189,6 +189,98 @@ fn mounts(mounts: &[Mount]) -> String {
         .join(", ")
 }
 
+/// The organization `participant` certifies, when it and its site are the
+/// `selected` ones: the selection, not the certificate alone, names whose
+/// site this installation is, on every open.
+fn certified_as_selected(
+    participant: &Participant,
+    selected: SelectedSite,
+) -> Result<OrgId, SiteRecoveryError> {
+    let organization = OrgId::from_uuid(participant.organization)
+        .map_err(|_| SiteRecoveryError::NoOrganization)?;
+    if organization != selected.organization || participant.site != selected.site {
+        return Err(SiteRecoveryError::NotTheSelectedSite {
+            certified_organization: participant.organization,
+            certified_site: participant.site,
+            selected_organization: selected.organization,
+            selected_site: selected.site,
+        });
+    }
+    Ok(organization)
+}
+
+/// Keep the platform's record `recorded` brought in setup after the
+/// recovered organization was stored, while the settings still wait for
+/// comparison: it is checked against the certificate held, as at recovery.
+/// Settings that wait for nothing leave a record left in setup unused; the
+/// organization stored is never changed.
+async fn keep_record_of_recovered(
+    storage: &dyn StorageBackend,
+    keys: &dyn KeyManager,
+    served: &[Mount],
+    recovery: &SiteRecovery,
+    organization: &Organization,
+    recorded: &RecordedAdmissions,
+) -> Result<(), SiteRecoveryError> {
+    let waits = storage
+        .login_settings()
+        .await?
+        .is_some_and(|settings| settings.pending_comparison.is_some());
+    if !waits {
+        return Ok(());
+    }
+    let Some(held) = storage.site_enrollment().await? else {
+        return Err(SiteRecoveryError::Store(sid_core::Error::Storage(
+            "the recovered site holds no certificate to check the platform's record against".into(),
+        )));
+    };
+    let key = site_key(storage, keys).await?;
+    let public_key = key
+        .public_key()
+        .map_err(|e| SiteRecoveryError::Key(e.to_string()))?;
+    let registered = registered_entries(&recovery.mounts, served)?;
+    let certificate = SiteCertificate {
+        certificate: held.certificate.clone(),
+        chain: held.chain.clone(),
+    };
+    let participant = accept(
+        storage,
+        recovery.participants.as_ref(),
+        &certificate,
+        &public_key,
+        &registered,
+    )
+    .await?;
+    // The held certificate certifies the selected site of the stored
+    // organization, as at the first open.
+    let certified = certified_as_selected(&participant, recovery.selected)?;
+    if certified != organization.id {
+        return Err(SiteRecoveryError::AnotherOrganization(organization.id));
+    }
+    let platform = platform_record(
+        recovery.participants.as_ref(),
+        recovery.selected,
+        &held.certificate,
+        &participant.mounts,
+        recorded,
+    )
+    .await?;
+    match crate::federation_site::keep_platform_record(storage, &held, Some(platform), || {
+        audit("site_recovery.keep_platform_record", "login_settings")
+    })
+    .await?
+    {
+        crate::federation_site::RecordKept::Kept
+        | crate::federation_site::RecordKept::NothingWaits => Ok(()),
+        crate::federation_site::RecordKept::AnotherEnrollment => {
+            Err(SiteRecoveryError::Store(sid_core::Error::Storage(
+                "another certificate was held while the platform's record was kept; open again"
+                    .into(),
+            )))
+        }
+    }
+}
+
 /// The installation's organization, resumed from the certified site when the
 /// store holds none yet. A store that already holds an organization keeps
 /// it: recovery never changes the owner of an initialized installation.
@@ -204,6 +296,10 @@ pub(crate) async fn recover(
     recovery: &SiteRecovery,
 ) -> Result<Organization, SiteRecoveryError> {
     if let Some(organization) = storage.instance_organization().await? {
+        if let Some(recorded) = &recovery.admissions {
+            keep_record_of_recovered(storage, keys, served, recovery, &organization, recorded)
+                .await?;
+        }
         return Ok(organization);
     }
     let key = site_key(storage, keys).await?;
@@ -234,21 +330,7 @@ pub(crate) async fn recover(
         &registered,
     )
     .await?;
-    let organization_id = OrgId::from_uuid(participant.organization)
-        .map_err(|_| SiteRecoveryError::NoOrganization)?;
-    // The selection, not the certificate alone, names whose site this
-    // installation becomes: a current certificate of another site leaves
-    // the store in recovery.
-    if organization_id != recovery.selected.organization
-        || participant.site != recovery.selected.site
-    {
-        return Err(SiteRecoveryError::NotTheSelectedSite {
-            certified_organization: participant.organization,
-            certified_site: participant.site,
-            selected_organization: recovery.selected.organization,
-            selected_site: recovery.selected.site,
-        });
-    }
+    let organization_id = certified_as_selected(&participant, recovery.selected)?;
 
     // Settings that admit nobody and wait for the administrator's comparison
     // with the platform's record, before anything could open an entry.

@@ -680,9 +680,10 @@ impl FederationSite {
         published: &LoginSettings,
     ) -> Result<(), FederationSiteError> {
         for _ in 0..WRITE_ATTEMPTS {
-            let Some(held) = self.storage.login_settings().await? else {
-                return Ok(());
-            };
+            // No row: the defaults were stated (`login_settings::in_force`),
+            // and they are what is marked, written as the first row.
+            let stored = self.storage.login_settings().await?;
+            let held = stored.clone().unwrap_or_default();
             if held.pending_comparison.is_some() || !held.same_admission(published) {
                 return Ok(());
             }
@@ -696,7 +697,7 @@ impl FederationSite {
             let audit = AuditEntry::system("site_admission.not_accepted", "login_settings");
             if self
                 .storage
-                .set_login_settings(&marked, Some(&held), audit.into())
+                .set_login_settings(&marked, stored.as_ref(), audit.into())
                 .await?
             {
                 return Ok(());

@@ -599,6 +599,21 @@ impl LoginSettings {
         }
     }
 
+    /// The platform's record a write from `previous` to `next` confirms:
+    /// the one kept with settings that waited for comparison and no longer
+    /// wait. The store commits such a write only while the record's
+    /// certificate is held, read in the same transaction, so a certificate
+    /// held meanwhile makes the confirmation stale.
+    pub fn confirmed_record<'a>(
+        previous: Option<&'a Self>,
+        next: &Self,
+    ) -> Option<&'a PlatformAdmissions> {
+        if next.pending_comparison.is_some() {
+            return None;
+        }
+        previous?.pending_comparison.as_ref()?.platform.as_ref()
+    }
+
     /// How a write that narrows admission ends the sessions of the outside
     /// identities it no longer admits: an administrator's decision, owing
     /// what every ended session owes.

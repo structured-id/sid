@@ -97,6 +97,140 @@ pub async fn test_site_enrollment_replaces_only_what_was_read(backend: &dyn Stor
     );
 }
 
+/// Settings waiting for comparison with a platform record kept for one
+/// certificate. A write ending the comparison commits only while that
+/// certificate is held: after a renewal it writes nothing, and of a
+/// confirmation racing a renewal either the renewal lands first and the
+/// confirmation writes nothing, or the confirmation lands while the record's
+/// certificate is still held. A write that keeps the comparison waiting
+/// (dropping the record) commits whatever is held. Bug prevented: a
+/// confirmation checked against the certificate it read ending the
+/// comparison after another certificate was held, opening the site's
+/// admission without comparison against that certificate's record.
+pub async fn test_a_confirmation_needs_its_records_certificate_held(backend: &dyn StorageBackend) {
+    use sid_core::models::{
+        ComparisonReason, EntryAdmission, PendingComparison, PlatformAdmissions,
+    };
+    let first = enrolled(1, 1);
+    assert!(
+        backend
+            .set_site_enrollment(&first, None, test_audit())
+            .await
+            .unwrap()
+    );
+    let record = PlatformAdmissions::new(
+        &first.certificate,
+        vec![EntryAdmission {
+            mount: "https://sid.example.com".into(),
+            accepted: None,
+        }],
+    )
+    .unwrap();
+    let waiting = LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason: ComparisonReason::Recovered,
+            platform: Some(record),
+        }),
+        ..LoginSettings::default()
+    };
+    assert!(
+        backend
+            .set_login_settings(&waiting, None, test_audit())
+            .await
+            .unwrap()
+    );
+    let confirmed = LoginSettings {
+        pending_comparison: None,
+        allow_personal_profiles: true,
+        ..LoginSettings::default()
+    };
+
+    // Renewed: the record's certificate is no longer held.
+    let renewed = enrolled(2, 1);
+    assert!(
+        backend
+            .set_site_enrollment(&renewed, Some(&first), test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !backend
+            .set_login_settings(&confirmed, Some(&waiting), test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend.login_settings().await.unwrap(),
+        Some(waiting.clone())
+    );
+    // Dropping the record keeps the comparison waiting: it commits.
+    let dropped = LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason: ComparisonReason::Recovered,
+            platform: None,
+        }),
+        ..LoginSettings::default()
+    };
+    assert!(
+        backend
+            .set_login_settings(&dropped, Some(&waiting), test_audit())
+            .await
+            .unwrap()
+    );
+
+    // Racing: a record kept for the held certificate, confirmed while
+    // another certificate is held concurrently.
+    let record = PlatformAdmissions::new(
+        &renewed.certificate,
+        vec![EntryAdmission {
+            mount: "https://sid.example.com".into(),
+            accepted: None,
+        }],
+    )
+    .unwrap();
+    let waiting = LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason: ComparisonReason::Recovered,
+            platform: Some(record),
+        }),
+        ..LoginSettings::default()
+    };
+    assert!(
+        backend
+            .set_login_settings(&waiting, Some(&dropped), test_audit())
+            .await
+            .unwrap()
+    );
+    let third = enrolled(3, 1);
+    let (renewal, confirmation) = tokio::join!(
+        backend.set_site_enrollment(&third, Some(&renewed), test_audit()),
+        backend.set_login_settings(&confirmed, Some(&waiting), test_audit()),
+    );
+    assert!(renewal.unwrap(), "the renewal is refused by nothing");
+    let confirmation = confirmation.unwrap();
+    let held = backend.login_settings().await.unwrap();
+    // Either order is a history where the confirmation, if it landed, saw
+    // its record's certificate held.
+    assert_eq!(
+        held,
+        Some(if confirmation {
+            confirmed.clone()
+        } else {
+            waiting.clone()
+        }),
+        "{confirmation}"
+    );
+    if !confirmation {
+        // Still waiting under the third certificate: unconfirmable.
+        assert!(
+            !backend
+                .set_login_settings(&confirmed, Some(&waiting), test_audit())
+                .await
+                .unwrap()
+        );
+    }
+}
+
 /// An enrollment outside its bounds is refused and nothing is held; and
 /// holding or renewing an enrollment changes neither the login settings nor
 /// the login policy epoch. Bug prevented: an empty value kept as the site's

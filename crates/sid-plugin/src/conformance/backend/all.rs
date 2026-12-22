@@ -289,6 +289,7 @@ macro_rules! __storage_conformance {
                 test_site_enrollment_held_and_renewed
                 test_site_enrollment_replaces_only_what_was_read
                 test_site_enrollment_is_bounded_and_apart
+                test_a_confirmation_needs_its_records_certificate_held
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],admitted_disclosure:
                 test_admitted_disclosure_keeps_the_holders_decisions

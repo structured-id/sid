@@ -258,6 +258,14 @@ impl CoordinodeBackend {
             if held != expected || (held.is_some() && !hold_first(tx, &rows)?) {
                 return Ok(super::Decision::Abandon(false));
             }
+            // A confirmation commits only while its record's certificate is
+            // held, the enrollment held with it for the commit.
+            if let Some(record) =
+                sid_core::models::LoginSettings::confirmed_record(expected.as_ref(), &settings)
+                && !record.is_for(super::site_enrollment::held_certificate(tx)?.as_deref())
+            {
+                return Ok(super::Decision::Abandon(false));
+            }
             let updated = tx.run(
                 "MATCH (s:SidLoginSettings) WHERE s.scope = $scope
                  SET s.allow_personal_profiles = $personal,

@@ -258,6 +258,38 @@ async fn settings_the_platform_did_not_take_wait_for_comparison() {
     }
 }
 
+// With no settings ever written the site states the defaults; when the
+// platform refuses them as superseded, the defaults are marked as waiting
+// for comparison like stored settings, so nothing is stated again and a
+// record can be brought. Bug prevented: a store restored from a copy taken
+// before the first settings write restating refused defaults forever, with
+// no comparison a record could be kept with.
+#[tokio::test]
+async fn refused_default_settings_wait_for_comparison() {
+    let i = installed().await;
+    assert_eq!(i.storage.login_settings().await.unwrap(), None);
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let platform = Platform::answering(|| Ok(Published::Superseded));
+    assert!(matches!(
+        handler(&i, Some(platform.clone())).handle(&attempt()).await,
+        WorkOutcome::Done(_)
+    ));
+    let held = i.storage.login_settings().await.unwrap().expect("marked");
+    assert_eq!(
+        held.pending_comparison.as_ref().map(|p| p.reason),
+        Some(ComparisonReason::NotAccepted)
+    );
+    assert!(held.same_admission(&LoginSettings::default()));
+    assert!(matches!(
+        handler(&i, Some(platform.clone())).handle(&attempt()).await,
+        WorkOutcome::Done(_)
+    ));
+    assert_eq!(platform.published.lock().unwrap().len(), 1);
+}
+
 // A recovered site holding its new certificate states nothing until its
 // administrator confirms the settings, though the switch was saved
 // meanwhile, and admits nobody. The confirmation of the conditions the
@@ -415,8 +447,9 @@ async fn a_confirmation_is_published_at_a_revision_published_before() {
         .hold(&i.admin, certificate.clone(), vec![])
         .await
         .unwrap();
+    // The platform takes the defaults stated under the new certificate.
+    run_owed(&i, &Platform::answering(|| Ok(Published::Held))).await;
     let conflict = Platform::answering(|| Ok(Published::RevisionConflict));
-    run_owed(&i, &conflict).await;
 
     let settings = LoginSettingsAdmin::new(i.storage.clone());
     let read = settings.settings(&i.admin).await.unwrap();

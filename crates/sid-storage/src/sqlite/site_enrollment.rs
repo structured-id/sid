@@ -28,6 +28,17 @@ where
     .transpose()
 }
 
+/// The held certificate (DER) read on `executor`; none before one was held.
+pub(crate) async fn held_certificate<'e, E>(executor: E) -> SidResult<Option<Vec<u8>>>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
+    sqlx::query_scalar("SELECT certificate FROM site_enrollment WHERE scope = 'installation'")
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| SidError::Storage(format!("read site enrollment: {e}")))
+}
+
 impl SqliteBackend {
     pub(crate) async fn site_enrollment_impl(&self) -> SidResult<Option<SiteEnrollment>> {
         held(&self.pool).await

@@ -731,6 +731,91 @@ async fn a_resumed_recovery_keeps_the_record_brought_last() {
     assert_eq!(kept_revision(&e2).await, Some(3), "kept without a new file");
 }
 
+// A recovery finished without the platform's record, opened again with the
+// record in setup, keeps that record with the waiting settings: the setup
+// path completes the comparison after the organization is stored. A record
+// of another site stops the start; once nothing waits, a record left in
+// setup is not used. Bug prevented: a record brought on a later start
+// silently ignored, so the settings could only be confirmed through the RPC.
+#[tokio::test]
+async fn a_record_brought_after_recovery_is_kept() {
+    let e = empty().await.prepared(SITE_KEY).await;
+    e.recover(ROOT, Some(certificate(SITE_KEY))).await.unwrap();
+    assert_eq!(kept_revision(&e).await, None);
+
+    let other = RecordedAdmissions {
+        site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+        ..recorded_at(2)
+    };
+    let refused = e.recover_with(ROOT, selected(), None, Some(other)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(SiteRecoveryError::Record(RecordError::AnotherSite))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(kept_revision(&e).await, None);
+
+    let opened = e
+        .recover_with(ROOT, selected(), None, Some(recorded_at(2)))
+        .await;
+    assert!(opened.is_ok(), "{opened:?}");
+    assert_eq!(kept_revision(&e).await, Some(2), "the record brought now");
+
+    // A selection of another site of the same organization at the same
+    // address, with that site's record: the held certificate is not of it,
+    // and the record kept stays.
+    let another = Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0e0e);
+    let refused = e
+        .recover_with(
+            ROOT,
+            SelectedSite {
+                organization: selected().organization,
+                site: another,
+            },
+            None,
+            Some(RecordedAdmissions {
+                organization: selected().organization,
+                site: another,
+                entries: vec![RecordedEntry {
+                    mount: Mount::parse(ROOT).unwrap().to_string(),
+                    // That site's record of no statement for the entry: no
+                    // signature decides, only whose site it is.
+                    statement: None,
+                }],
+            }),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(SiteRecoveryError::NotTheSelectedSite { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(kept_revision(&e).await, Some(2), "the record kept stays");
+
+    // Confirmed meanwhile: nothing waits, and the record left in setup is
+    // not used.
+    let confirmed = LoginSettings {
+        pending_comparison: None,
+        ..e.settings().await.unwrap()
+    };
+    assert!(
+        e.storage
+            .set_login_settings(
+                &confirmed,
+                e.settings().await.as_ref(),
+                AuditEntry::system("test", "login_settings").into(),
+            )
+            .await
+            .unwrap()
+    );
+    let again = e
+        .recover_with(ROOT, selected(), None, Some(recorded_at(3)))
+        .await;
+    assert!(again.is_ok(), "{again:?}");
+    assert_eq!(e.settings().await.unwrap().pending_comparison, None);
+}
+
 // A store that already holds an organization keeps it whatever certificate
 // a recovery brings. Bug prevented: an initialized installation whose owner
 // is changed in place by a recovery started on the wrong store.

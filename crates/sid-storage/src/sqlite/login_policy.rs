@@ -179,6 +179,17 @@ impl SqliteBackend {
         if stored_settings(&mut *tx).await?.as_ref() != expected {
             return Ok(false);
         }
+        // A confirmation commits only while its record's certificate is
+        // held, read under the same write lock as any renewal takes.
+        if let Some(record) = sid_core::models::LoginSettings::confirmed_record(expected, settings)
+            && !record.is_for(
+                super::site_enrollment::held_certificate(&mut *tx)
+                    .await?
+                    .as_deref(),
+            )
+        {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,

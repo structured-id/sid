@@ -32,6 +32,23 @@ fn values(enrollment: &SiteEnrollment) -> Params {
         .with("now", super::time(jiff::Timestamp::now()))
 }
 
+/// The held certificate (DER), held for the commit of `tx`: a renewal
+/// committed meanwhile conflicts with it. None before one was held.
+pub(super) fn held_certificate(tx: &super::Statements<'_>) -> SidResult<Option<Vec<u8>>> {
+    let rows = tx.run(
+        "MATCH (s:SidSiteEnrollment) WHERE s.scope = $scope
+         RETURN id(s) AS node, s.certificate AS certificate",
+        Params::default().with("scope", scope()),
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    if !hold_first(tx, &rows)? {
+        return Ok(None);
+    }
+    get_bytes(row, "certificate").map(Some)
+}
+
 impl CoordinodeBackend {
     pub(super) async fn site_enrollment(&self) -> SidResult<Option<SiteEnrollment>> {
         self.read(|tx| {
