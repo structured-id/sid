@@ -964,6 +964,51 @@ fn management_setting_names_central_or_self() {
     }
 }
 
+/// Site recovery is off unless set to `true`; with it on, the certificate
+/// file is read when named and absent until the manager obtained it. A
+/// certificate named without recovery, an unreadable file and any other
+/// value stop the start. Bug prevented: a recovery certificate silently
+/// ignored, so the installation provisions a new organization instead.
+#[tokio::test]
+async fn site_recovery_setting_reads_the_certificate_only_in_recovery() {
+    let participants: Arc<dyn sid_fed::recipient::PresentedIdentities> = Arc::new(
+        classical_recipient(Arc::new(
+            sid_storage::sqlite::SqliteBackend::new_in_memory()
+                .await
+                .unwrap(),
+        ))
+        .unwrap(),
+    );
+    assert!(site_recovery(None, None, &participants).unwrap().is_none());
+    assert!(
+        site_recovery(Some("false"), None, &participants)
+            .unwrap()
+            .is_none()
+    );
+    let pending = site_recovery(Some("true"), None, &participants)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.certificate, None);
+
+    let dir = std::env::temp_dir().join(format!("sid-site-recovery-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("participant.der");
+    std::fs::write(&file, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    let path = file.to_str().unwrap();
+    let given = site_recovery(Some("true"), Some(path), &participants)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        given.certificate.unwrap().certificate,
+        [0x30, 0x03, 0x02, 0x01, 0x01]
+    );
+    assert!(site_recovery(None, Some(path), &participants).is_err());
+    assert!(site_recovery(Some("yes"), None, &participants).is_err());
+    let missing = dir.join("missing.der");
+    assert!(site_recovery(Some("true"), missing.to_str(), &participants).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Regression: a missing relying party was taken from the issuer, so an
 /// installation started with no RP settings ran passkeys for whatever host
 /// its issuer named. The RP ID and origin are required deployment inputs:

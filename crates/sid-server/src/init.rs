@@ -607,6 +607,45 @@ pub(crate) fn management_setting(setting: Option<&str>) -> anyhow::Result<Option
     }
 }
 
+/// Whether the installation resumes its registered federation site on an
+/// empty store (`SID_SITE_RECOVERY=true`), and the participant certificate
+/// (DER) the platform issued for its new key, once the organization's
+/// manager obtained it (`SID_SITE_RECOVERY_CERTIFICATE`, a file). A
+/// certificate without recovery is refused: it would be silently unused.
+fn site_recovery(
+    enabled: Option<&str>,
+    certificate: Option<&str>,
+    participants: &Arc<dyn sid_fed::recipient::PresentedIdentities>,
+) -> anyhow::Result<Option<sid::site_recovery::SiteRecovery>> {
+    let enabled = match enabled {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => anyhow::bail!("SID_SITE_RECOVERY {other:?}: expected `true` or `false`"),
+    };
+    if !enabled {
+        if certificate.is_some() {
+            anyhow::bail!("SID_SITE_RECOVERY_CERTIFICATE is set without SID_SITE_RECOVERY=true");
+        }
+        return Ok(None);
+    }
+    let certificate = certificate
+        .map(|path| {
+            std::fs::read(path)
+                .with_context(|| format!("read SID_SITE_RECOVERY_CERTIFICATE {path}"))
+                .map(|certificate| sid::site_recovery::SiteCertificate {
+                    certificate,
+                    // The build carries the platform's intermediates: the
+                    // certificate is verified on a path to them.
+                    chain: Vec::new(),
+                })
+        })
+        .transpose()?;
+    Ok(Some(sid::site_recovery::SiteRecovery {
+        participants: participants.clone(),
+        certificate,
+    }))
+}
+
 /// Builds, over the installation's store, the recipient side its edition
 /// verifies other installations' certificates with: the verdict its
 /// delivery requires over the platform set the build carries.
@@ -1010,9 +1049,36 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // organization domain, so a guessed one would be wrong everywhere. A
     // registered one uses the issuer its preparation stored, and no
     // process value stands in for it.
+    // The recipient side verifies what other installations present, and
+    // the admissions their sites were registered on as clients here.
+    // Its edition's verdict, when the host states one, so every part
+    // verifies as the delivery requires from the start, a site recovery's
+    // certificate included.
+    let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
+        Some(source) => source(storage.clone()).await?,
+        None => {
+            let recipient = classical_recipient(storage.clone())?;
+            hold_build_platform_cas(&recipient).await?;
+            Arc::new(recipient)
+        }
+    };
     let (issuer_selection, root_issuer) = match host.registered_issuer.clone() {
         Some(handle) => (sid::IssuerSelection::Registered(handle), None),
-        None => root_issuer(setting("SID_ISSUER")?)?,
+        None => {
+            let (selection, root) = root_issuer(setting("SID_ISSUER")?)?;
+            let recovery = site_recovery(
+                setting("SID_SITE_RECOVERY")?.as_deref(),
+                setting("SID_SITE_RECOVERY_CERTIFICATE")?.as_deref(),
+                &identities,
+            )?;
+            match (selection, recovery) {
+                (sid::IssuerSelection::ProvisionAtRoot { issuer }, Some(recovery)) => (
+                    sid::IssuerSelection::RecoverAtRoot { issuer, recovery },
+                    root,
+                ),
+                (selection, _) => (selection, root),
+            }
+        }
     };
 
     let own_key = match host.own_tokens {
@@ -1525,18 +1591,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         )
     } else {
         auth_svc
-    };
-    // The recipient side verifies what other installations present, and
-    // the admissions their sites were registered on as clients here.
-    // Its edition's verdict, when the host states one, so the parts below
-    // verify as the delivery requires from the start.
-    let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
-        Some(source) => source(storage.clone()).await?,
-        None => {
-            let recipient = classical_recipient(storage.clone())?;
-            hold_build_platform_cas(&recipient).await?;
-            Arc::new(recipient)
-        }
     };
     let auth_svc = auth_svc.with_site_evidence(identities.clone());
     let auth_svc = match &ceremony_page {
