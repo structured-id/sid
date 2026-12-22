@@ -13,6 +13,7 @@ use common::TestServices;
 use common::crypto::with_tls;
 use common::mock_storage::MockStorage;
 use serde_json::{Value, json};
+use sid_core::models::OidcIssuer;
 use sid_proto::sid::v1::oidc_provider_service_server::{
     OidcProviderService, OidcProviderServiceServer,
 };
@@ -4563,11 +4564,15 @@ struct OpensLater(std::sync::OnceLock<url::Url>);
 
 #[tonic::async_trait]
 impl SignInPage for OpensLater {
-    async fn sign_in_page(&self, _: SignInChoice) -> Result<Option<url::Url>, tonic::Status> {
+    async fn sign_in_page(
+        &self,
+        _: &OidcIssuer,
+        _: SignInChoice,
+    ) -> Result<Option<url::Url>, tonic::Status> {
         Ok(self.0.get().cloned())
     }
 
-    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
+    async fn consent_page(&self, _: &OidcIssuer) -> Result<Option<url::Url>, tonic::Status> {
         Ok(None)
     }
 }
@@ -4577,39 +4582,52 @@ struct Unanswered;
 
 #[tonic::async_trait]
 impl SignInPage for Unanswered {
-    async fn sign_in_page(&self, _: SignInChoice) -> Result<Option<url::Url>, tonic::Status> {
+    async fn sign_in_page(
+        &self,
+        _: &OidcIssuer,
+        _: SignInChoice,
+    ) -> Result<Option<url::Url>, tonic::Status> {
         Err(tonic::Status::unavailable("the store did not answer"))
     }
 
-    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
+    async fn consent_page(&self, _: &OidcIssuer) -> Result<Option<url::Url>, tonic::Status> {
         Err(tonic::Status::unavailable("the store did not answer"))
     }
 }
 
-/// The issuer's own ceremony of [`TwoEntries`]: its ordinary sign-in.
-const OWN_CEREMONY: &str = "https://login.sid.example.com/sign-in?route=%2Fi%2Fown";
 /// Where a sign-in of [`TwoEntries`] through its trusted authority starts:
 /// that authority's entry, no page of the issuer's UI.
 const AUTHORITY_ENTRY: &str = "https://sid.example.com/auth/federation/start";
-/// The issuer's consent page of [`TwoEntries`], on its own UI.
-const OWN_CONSENT: &str = "https://login.sid.example.com/consent?route=%2Fi%2Fown";
+
+/// `page` of [`TwoEntries`]' own UI, addressed to `issuer`'s route as a host
+/// sharing its origin with other issuers addresses it.
+fn own_page(page: &str, issuer: &OidcIssuer) -> url::Url {
+    let mut url = url::Url::parse(&format!("https://login.sid.example.com/{page}")).unwrap();
+    url.query_pairs_mut()
+        .append_pair("route", &format!("/i/{}", issuer.handle));
+    url
+}
 
 /// An issuer whose ordinary sign-in is its own ceremony and which continues
-/// at the authority it trusts for a request whose user chose that.
+/// at the authority it trusts for a request whose user chose that. Its own
+/// pages are addressed to the issuer the request was made to.
 struct TwoEntries;
 
 #[tonic::async_trait]
 impl SignInPage for TwoEntries {
-    async fn sign_in_page(&self, chosen: SignInChoice) -> Result<Option<url::Url>, tonic::Status> {
-        let page = match chosen {
-            SignInChoice::Ordinary => OWN_CEREMONY,
-            SignInChoice::Authority => AUTHORITY_ENTRY,
-        };
-        Ok(Some(url::Url::parse(page).unwrap()))
+    async fn sign_in_page(
+        &self,
+        issuer: &OidcIssuer,
+        chosen: SignInChoice,
+    ) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(Some(match chosen {
+            SignInChoice::Ordinary => own_page("sign-in", issuer),
+            SignInChoice::Authority => url::Url::parse(AUTHORITY_ENTRY).unwrap(),
+        }))
     }
 
-    async fn consent_page(&self) -> Result<Option<url::Url>, tonic::Status> {
-        Ok(Some(url::Url::parse(OWN_CONSENT).unwrap()))
+    async fn consent_page(&self, issuer: &OidcIssuer) -> Result<Option<url::Url>, tonic::Status> {
+        Ok(Some(own_page("consent", issuer)))
     }
 }
 
@@ -4642,7 +4660,10 @@ async fn a_request_signs_in_where_its_user_chose() {
 
     let ordinary = ask(None).await.unwrap();
     let query = redirect_query(&ordinary, "https://login.sid.example.com/sign-in?");
-    assert_eq!(query["route"], "/i/own");
+    assert_eq!(
+        query["route"],
+        format!("/i/{}", browser.user.svc.issuer.handle)
+    );
     browser.continuation(&query["rd"]);
 
     let through_authority = ask(Some("SIGN_IN_ENTRY_AUTHORITY")).await.unwrap();
@@ -4699,9 +4720,80 @@ async fn the_review_goes_to_the_issuers_consent_page_whatever_the_entry() {
         }
         let got = browser.get(&with_query(&browser.authorize, &query)).await;
         let review = redirect_query(&got, "https://login.sid.example.com/consent?");
-        assert_eq!(review["route"], "/i/own", "{chosen:?}");
+        assert_eq!(
+            review["route"],
+            format!("/i/{}", browser.user.svc.issuer.handle),
+            "{chosen:?}"
+        );
         assert!(review.contains_key("operation"), "{chosen:?}");
     }
+}
+
+/// A request to another issuer of the installation, one it keeps for a
+/// recipient organization on the same host, signs in and is reviewed at that
+/// issuer's own pages: the sign-in page completes only the pending sign-in of
+/// the issuer it is addressed to. The installation's base issuer still sends
+/// its requests to its own.
+/// Bug prevented: a recipient issuer's request sent to a page addressed to
+/// the base issuer, which refuses it as not its pending sign-in, so the user
+/// sees an invalid sign-in link and never signs in.
+#[tokio::test]
+async fn a_request_to_another_issuer_signs_in_at_its_own_page() {
+    let recipient = sid_core::models::OrgId::generate();
+    let user = signed_in().await;
+    // As the registration of a recipient's site provisions it: the
+    // installation's issuer for that organization on the same origin, with
+    // the UserInfo resource its client signs in for.
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        user.svc.storage.as_ref(),
+        common::test_key_manager().as_ref(),
+        &url::Url::parse("https://sid.example.com").unwrap(),
+        recipient,
+    )
+    .await
+    .unwrap();
+    assert_ne!(issuer.handle, user.svc.issuer.handle);
+    let userinfo = sid_authn::issuer::ensure_userinfo_resource(user.svc.storage.as_ref(), &issuer)
+        .await
+        .unwrap();
+    // The recipient's client, signing in for that UserInfo.
+    let client = sid_core::models::OAuth2Client {
+        org_id: Some(recipient),
+        default_resource: Some(userinfo.id),
+        ..common::test_client()
+    };
+    // The user never approved the client: a signed-in request is reviewed.
+    let browser = browser_from(user, Arc::new(TwoEntries), client).await;
+    browser
+        .user
+        .svc
+        .mock_storage
+        .open_to_every_client(&userinfo);
+    let authorize = browser.authorize.replacen(
+        &format!("/i/{}/", browser.user.svc.issuer.handle),
+        &format!("/i/{}/", issuer.handle),
+        1,
+    );
+    let route = format!("/i/{}", issuer.handle);
+
+    let anonymous = no_redirects()
+        .get(with_query(&authorize, &authorize_query(REDIRECT_URI)))
+        .send()
+        .await
+        .unwrap();
+    let sign_in = redirect_query(&anonymous, "https://login.sid.example.com/sign-in?");
+    assert_eq!(sign_in["route"], route);
+    assert!(
+        sign_in["rd"].starts_with(&issuer.canonical_url),
+        "{}",
+        sign_in["rd"]
+    );
+
+    let got = browser
+        .get(&with_query(&authorize, &authorize_query(REDIRECT_URI)))
+        .await;
+    let review = redirect_query(&got, "https://login.sid.example.com/consent?");
+    assert_eq!(review["route"], route);
 }
 
 /// The sign-in page is asked each time a user must sign in: a page that opens

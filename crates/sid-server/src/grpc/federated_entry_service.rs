@@ -450,11 +450,15 @@ impl FederatedEntryServiceImpl {
         };
         // A session continues the original request; a sign-in that owes the
         // account's own factor goes, with its pending context, to this
-        // issuer's sign-in page for that same request (see `return_target`).
+        // issuer's sign-in page for that same request (see `return_target`):
+        // the issuer whose continuation was checked above.
         let pending = !signed_in.second_factors.is_empty();
         let page = match (&self.sign_in_page, pending) {
             (Some(page), true) => page
-                .sign_in_page(super::oidc_provider_service::SignInChoice::Ordinary)
+                .sign_in_page(
+                    &step.issuer,
+                    super::oidc_provider_service::SignInChoice::Ordinary,
+                )
                 .await
                 .map_err(|status| {
                     warn!(error = %status, "the sign-in page is not known");
