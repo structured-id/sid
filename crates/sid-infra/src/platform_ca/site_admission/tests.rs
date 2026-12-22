@@ -51,12 +51,11 @@ fn answers_read_as_the_publication_needs_them() {
             "{away}"
         );
     }
-    for refused in ["SITE_ADMISSION_NOT_AUTHENTIC"] {
-        assert!(matches!(
-            answer(StatusCode::FORBIDDEN, &refusal(refused)),
-            Err(PublishError::Refused(why)) if why.contains(refused)
-        ));
-    }
+    let refused = "SITE_ADMISSION_NOT_AUTHENTIC";
+    assert!(matches!(
+        answer(StatusCode::FORBIDDEN, &refusal(refused)),
+        Err(PublishError::Refused(why)) if why.contains(refused)
+    ));
 }
 
 // The endpoint is the platform's public API route, under its origin, and

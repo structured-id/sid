@@ -204,7 +204,8 @@ async fn the_work_delivers_the_current_statements() {
 // publication closing an open entry.
 #[tokio::test]
 async fn settings_the_platform_did_not_take_wait_for_comparison() {
-    let answers: [(Published, fn() -> Result<Published, PublishError>); 2] = [
+    type Answering = fn() -> Result<Published, PublishError>;
+    let answers: [(Published, Answering); 2] = [
         (Published::Superseded, || Ok(Published::Superseded)),
         (Published::RevisionConflict, || {
             Ok(Published::RevisionConflict)
