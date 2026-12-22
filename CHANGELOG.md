@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.97](https://github.com/structured-id/sid/compare/v0.2.96...v0.2.97) - 2026-12-22
+
+### Fixed
+
+- let a host page read the issuer session and route recipient issuers beside the installation's ([#1180](https://github.com/structured-id/sid/pull/1180))
+
 ## [0.2.96](https://github.com/structured-id/sid/compare/v0.2.95...v0.2.96) - 2026-12-21
 
 ### Added
