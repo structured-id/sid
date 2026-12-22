@@ -64,22 +64,25 @@ fn only_the_stated_transitions_are_issued() {
 }
 
 // A field attestation signer holds that one purpose, under an allocation
-// that assigns it; without the assignment no certificate is one, and the
-// development allocation assigns none. Bug prevented: a signer accepted
-// under an assumed number, or a certificate with another purpose beside it
-// signing field statements.
+// that assigns it; without the assignment no certificate is one. Bug
+// prevented: a signer accepted under an assumed number, or a certificate
+// with another purpose beside it signing field statements.
 #[test]
 fn a_field_signer_holds_only_its_assigned_purpose() {
     let isolated = ObjectIdentifier::new_unwrap("2.25.1771063200");
+    let unassigned = PurposeProfile {
+        field_attestation: None,
+        ..DEVELOPMENT_PURPOSES
+    };
     let profile = PurposeProfile {
         field_attestation: Some(isolated),
         ..DEVELOPMENT_PURPOSES
     };
     assert_eq!(
-        DEVELOPMENT_PURPOSES.is_field_signer(&holding(&[isolated])),
+        unassigned.is_field_signer(&holding(&[isolated])),
         Err(PurposeError::NoAllocation)
     );
-    assert_eq!(DEVELOPMENT_PURPOSES.field_signer_usage(), None);
+    assert_eq!(unassigned.field_signer_usage(), None);
     assert_eq!(profile.is_field_signer(&holding(&[isolated])), Ok(true));
     assert_eq!(
         profile.is_field_signer(&holding(&[
@@ -89,6 +92,47 @@ fn a_field_signer_holds_only_its_assigned_purpose() {
         Ok(false)
     );
     assert_eq!(profile.is_field_signer(&holding(&[])), Ok(false));
+}
+
+// The development allocation assigns the field attestation purpose
+// `1.3.6.1.4.1.32473.2.12`: its signer names that purpose alone, and an
+// installation outside development refuses it. Bug prevented: development
+// unable to attest fields at all, or a development field signer accepted
+// where a registered allocation decides.
+#[test]
+fn the_development_allocation_assigns_the_field_purpose() {
+    let field = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.12");
+    assert_eq!(DEVELOPMENT_PURPOSES.field_attestation, Some(field));
+    assert_eq!(
+        DEVELOPMENT_PURPOSES
+            .field_signer_usage()
+            .map(|usage| usage.0),
+        Some(vec![field])
+    );
+    assert_eq!(
+        DEVELOPMENT_PURPOSES.is_field_signer(&holding(&[field])),
+        Ok(true)
+    );
+    assert_eq!(
+        DEVELOPMENT_PURPOSES.is_field_signer(&holding(&[
+            field,
+            DEVELOPMENT_PURPOSES.federation_participant
+        ])),
+        Ok(false)
+    );
+    let registered = PurposeProfile {
+        platform_intermediate: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.1"),
+        organization_ca: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.2"),
+        agent_member_issuer: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.3"),
+        key_association: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.4"),
+        agent_part: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.5"),
+        federation_participant: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.6"),
+        field_attestation: Some(ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.7")),
+    };
+    assert_eq!(
+        registered.is_field_signer(&holding(&[field])),
+        Err(PurposeError::DevelopmentPurpose)
+    );
 }
 
 // The development environment is recognised by its issuing purposes
