@@ -1627,7 +1627,10 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(sid::projects::SiteRegistrar {
             identities: identities.clone(),
             keys: key_manager.clone(),
-            base: issuer_base.clone(),
+            // A recipient's issuer sits beside the installation's own one,
+            // not below its path.
+            base: sid_authn::issuer::issuer_location(&local_issuer)
+                .context("the installation's issuer location")?,
         }),
     ));
 

@@ -103,6 +103,29 @@ pub fn is_scoped(issuer: &OidcIssuer) -> bool {
         .is_some_and(|rest| rest.ends_with("/i/"))
 }
 
+/// The location the issuers of `issuer`'s installation are addressed under
+/// (auth/oidc-issuer-model.md, stable issuer identity): a scoped issuer's URL
+/// without its `/i/{handle}`, a root-addressed issuer's URL itself. Another
+/// issuer the installation creates is `{location}/i/{handle}`, never below
+/// the installation's own issuer path.
+pub fn issuer_location(issuer: &OidcIssuer) -> SidResult<Url> {
+    let location = if is_scoped(issuer) {
+        issuer
+            .canonical_url
+            .strip_suffix(issuer.handle.as_str())
+            .and_then(|rest| rest.strip_suffix("/i/"))
+            .unwrap_or(&issuer.canonical_url)
+    } else {
+        &issuer.canonical_url
+    };
+    Url::parse(location).map_err(|e| {
+        SidError::Validation(format!(
+            "issuer {} is not addressed at a URL: {e}",
+            issuer.id
+        ))
+    })
+}
+
 /// The address `issuer` is entered at, its admitted endpoint mount: on a
 /// shared host (`shared`, the exact origin the installation is served on)
 /// a scoped issuer's addressed mount there, `{shared}/i/{handle}`, whatever

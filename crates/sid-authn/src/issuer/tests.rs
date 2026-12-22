@@ -189,6 +189,38 @@ fn an_issuer_is_entered_at_its_admitted_mount() {
     assert_eq!(entry_mount(&base, Some(&shared)), base.canonical_url);
 }
 
+/// Another issuer of an installation is addressed where the installation's
+/// own issuer is: under a scoped issuer's location, not below its own path,
+/// and under a root-addressed issuer's URL. Bug prevented: a hosted site
+/// registering a federation site created that recipient's issuer at
+/// `{host}/i/{site}/i/{recipient}`, an address no dispatch serves, so the
+/// site's client got an issuer without discovery.
+#[test]
+fn an_installations_issuers_share_its_issuers_location() {
+    let issuer = |url: &str| OidcIssuer {
+        id: IssuerId::generate(),
+        handle: IssuerHandle::generate(),
+        canonical_url: url.into(),
+        authority: IssuerAuthority::Local,
+        recipient_org: OrgId::generate(),
+        created_at: jiff::Timestamp::now(),
+    };
+    let mut scoped = issuer("https://sid.example.com:8443");
+    scoped.canonical_url = format!("https://sid.example.com:8443/i/{}", scoped.handle);
+    let location = issuer_location(&scoped).unwrap();
+    assert_eq!(location.as_str(), "https://sid.example.com:8443/");
+    let next = IssuerHandle::generate();
+    assert_eq!(
+        issuer_url(&location, &next).unwrap(),
+        format!("https://sid.example.com:8443/i/{next}")
+    );
+    let root = issuer("https://sid.example.com");
+    assert_eq!(
+        issuer_location(&root).unwrap().as_str(),
+        "https://sid.example.com/"
+    );
+}
+
 /// The root form follows the issuer URL rules: no trailing slash, and plain
 /// `http` only on a loopback host.
 #[test]
