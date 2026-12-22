@@ -24,8 +24,8 @@ use sid_authn::instance_secret::{self, InstanceSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AdmissionPublication, AuditEntry, InstanceSecret, IssuerAuthority, MutationContext, OrgId,
-    SiteEnrollment,
+    AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, IssuerAuthority,
+    LoginSettings, MutationContext, OrgId, PendingComparison, SiteEnrollment,
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
@@ -85,6 +85,10 @@ pub enum FederationSiteError {
     /// The platform refused the invitation or did not answer.
     #[error(transparent)]
     Invitation(#[from] InvitationError),
+    /// The login settings wait for the administrator's comparison with what
+    /// the platform last accepted: the site states nothing of them meanwhile.
+    #[error("the login settings wait for comparison with the platform's record")]
+    AwaitingComparison,
 }
 
 impl FederationSiteError {
@@ -498,19 +502,44 @@ impl FederationSite {
     }
 
     /// The statements of every entry the held certificate lists, signed now
-    /// from the stored settings: what the platform is owed. None before a
-    /// certificate is held.
-    pub(crate) async fn statements(&self) -> Result<Vec<Vec<u8>>, FederationSiteError> {
+    /// from the stored settings, with those settings: what the platform is
+    /// owed. None before a certificate is held.
+    pub(crate) async fn statements(
+        &self,
+    ) -> Result<(LoginSettings, Vec<Vec<u8>>), FederationSiteError> {
         let now = SystemTime::now();
+        let settings = crate::login_settings::in_force(self.storage.as_ref()).await?;
         let Some(held) = self.storage.site_enrollment().await? else {
-            return Ok(Vec::new());
+            return Ok((settings, Vec::new()));
         };
         let accepted = self.accept(&held.certificate, &held.chain, now).await?;
         let mut statements = Vec::with_capacity(accepted.participant.mounts.len());
         for mount in &accepted.participant.mounts {
-            statements.push(self.signed(held.clone(), &accepted, mount, now).await?);
+            statements.push(
+                self.sealed_statement(&held, &accepted, mount, &settings, now)
+                    .await?,
+            );
         }
-        Ok(statements)
+        Ok((settings, statements))
+    }
+
+    /// Mark the settings `published` as not taken by the platform: they stay
+    /// in force here, and wait for the administrator's comparison before the
+    /// site states them again. Settings changed since are a newer revision
+    /// with a publication of their own, and are left as they are.
+    async fn not_accepted(&self, published: &LoginSettings) -> Result<(), FederationSiteError> {
+        let marked = LoginSettings {
+            pending_comparison: Some(PendingComparison {
+                reason: ComparisonReason::NotAccepted,
+                platform: None,
+            }),
+            ..published.clone()
+        };
+        let audit = AuditEntry::system("site_admission.not_accepted", "login_settings");
+        self.storage
+            .set_login_settings(&marked, Some(published), audit.into())
+            .await?;
+        Ok(())
     }
 
     /// The statement of `mount` under the held certificate `held`, accepted
@@ -523,6 +552,25 @@ impl FederationSite {
         now: SystemTime,
     ) -> Result<Vec<u8>, FederationSiteError> {
         let settings = crate::login_settings::in_force(self.storage.as_ref()).await?;
+        self.sealed_statement(&held, accepted, mount, &settings, now)
+            .await
+    }
+
+    /// The statement of `mount` stating `settings`, signed at `now`; refused
+    /// while the settings wait for comparison with the platform's record, so
+    /// neither an administrator's read nor a publication states settings
+    /// the administrator has not confirmed.
+    async fn sealed_statement(
+        &self,
+        held: &SiteEnrollment,
+        accepted: &AcceptedParticipant,
+        mount: &Mount,
+        settings: &LoginSettings,
+        now: SystemTime,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        if settings.pending_comparison.is_some() {
+            return Err(FederationSiteError::AwaitingComparison);
+        }
         let second = |at: SystemTime| {
             at.duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
@@ -547,8 +595,8 @@ impl FederationSite {
             not_before: second(now)?,
             // No longer than the certificate and its path stand.
             not_after: second(accepted.until)?,
-            certificate: held.certificate,
-            chain: held.chain,
+            certificate: held.certificate.clone(),
+            chain: held.chain.clone(),
         };
         let key = self.key().await?;
         sealed(&statement.payload(), |input| {
@@ -639,11 +687,12 @@ impl WorkHandler for AdmissionPublications {
         let Some((site, publisher)) = &self.site else {
             return WorkOutcome::Done(Some("no platform to publish to".into()));
         };
-        let statements = match site.statements().await {
-            Ok(statements) => statements,
+        let (settings, statements) = match site.statements().await {
+            Ok(owed) => owed,
             Err(e) if e.undecided() => return WorkOutcome::Retry(e.to_string()),
-            // A certificate that no longer stands has nothing to state; a
-            // renewal held later owes its own delivery.
+            // Settings waiting for comparison are stated by the publication
+            // their confirmation owes; a certificate that no longer stands
+            // has nothing to state, and a renewal held later owes its own.
             Err(e) => return WorkOutcome::Done(Some(format!("nothing to publish: {e}"))),
         };
         if statements.is_empty() {
@@ -651,7 +700,22 @@ impl WorkHandler for AdmissionPublications {
         }
         for statement in &statements {
             match publisher.publish(statement).await {
-                Ok(Published::Held | Published::Superseded) => {}
+                Ok(Published::Held) => {}
+                // The platform holds a newer revision, or other conditions
+                // at this one: these settings are not what it holds, and
+                // neither stating them again nor a higher revision chosen
+                // here can make them so. They stay in force; the site
+                // states nothing more until the administrator compares
+                // them with the platform's record.
+                Ok(answer @ (Published::Superseded | Published::RevisionConflict)) => {
+                    return match site.not_accepted(&settings).await {
+                        Ok(()) => WorkOutcome::Done(Some(format!(
+                            "revision {} not accepted: {answer:?}",
+                            settings.revision
+                        ))),
+                        Err(e) => WorkOutcome::Retry(e.to_string()),
+                    };
+                }
                 Err(PublishError::Unavailable(why)) => return WorkOutcome::Retry(why),
                 Err(PublishError::Refused(why)) => return WorkOutcome::Permanent(why),
             }

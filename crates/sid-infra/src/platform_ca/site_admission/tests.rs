@@ -14,11 +14,12 @@ fn refusal(reason: &str) -> Vec<u8> {
 }
 
 // The platform's answers read as the publication needs them: taken, a
-// newer revision already standing (nothing left to deliver), a platform
-// that is away or does not serve the route yet (ask again), and a refusal
-// of the statement itself (final). Bug prevented: a superseded statement
-// retried for two weeks, or an unreachable platform read as a final refusal
-// that drops the delivery.
+// newer revision or other conditions at this revision already standing
+// (not taken, nothing to retry), a platform that is away or does not serve
+// the route yet (ask again), and a refusal of the statement itself (final).
+// Bug prevented: a superseded statement retried for two weeks, a revision
+// conflict lost as a generic refusal so the site never learns its settings
+// were not taken, or an unreachable platform read as a final refusal.
 #[test]
 fn answers_read_as_the_publication_needs_them() {
     use reqwest::StatusCode;
@@ -31,6 +32,14 @@ fn answers_read_as_the_publication_needs_them() {
         .unwrap(),
         Published::Superseded
     );
+    assert_eq!(
+        answer(
+            StatusCode::BAD_REQUEST,
+            &refusal("SITE_ADMISSION_REVISION_CONFLICT")
+        )
+        .unwrap(),
+        Published::RevisionConflict
+    );
     for away in [
         StatusCode::SERVICE_UNAVAILABLE,
         StatusCode::BAD_GATEWAY,
@@ -42,10 +51,7 @@ fn answers_read_as_the_publication_needs_them() {
             "{away}"
         );
     }
-    for refused in [
-        "SITE_ADMISSION_NOT_AUTHENTIC",
-        "SITE_ADMISSION_REVISION_CONFLICT",
-    ] {
+    for refused in ["SITE_ADMISSION_NOT_AUTHENTIC"] {
         assert!(matches!(
             answer(StatusCode::FORBIDDEN, &refusal(refused)),
             Err(PublishError::Refused(why)) if why.contains(refused)

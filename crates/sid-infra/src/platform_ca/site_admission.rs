@@ -23,6 +23,12 @@ fn superseded() -> &'static str {
     sid_proto::sid::v1::common::ErrorReason::SiteAdmissionSuperseded.as_str_name()
 }
 
+/// The reason of a refusal because other conditions stand at the same
+/// revision, as the CE proto names it.
+fn revision_conflict() -> &'static str {
+    sid_proto::sid::v1::common::ErrorReason::SiteAdmissionRevisionConflict.as_str_name()
+}
+
 /// The longest answer read.
 pub(super) const MAX_ERROR_BODY: usize = 1 << 16;
 
@@ -79,6 +85,9 @@ fn answer(status: reqwest::StatusCode, body: &[u8]) -> Result<Published, Publish
     let reason = refusal_reason(body);
     if reason.as_deref() == Some(superseded()) {
         return Ok(Published::Superseded);
+    }
+    if reason.as_deref() == Some(revision_conflict()) {
+        return Ok(Published::RevisionConflict);
     }
     let described = format!(
         "{} {}",

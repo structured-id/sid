@@ -85,6 +85,16 @@ pub fn refusal(e: FederationSiteError) -> Status {
             "hold the certificate the platform issued for this site first",
         )
         .into(),
+        FederationSiteError::AwaitingComparison => ApiError::new(
+            ErrorReason::InvalidState,
+            "the login settings wait for comparison with the platform's record",
+        )
+        .with_precondition(
+            "ADMISSION_COMPARISON_PENDING",
+            "LoginSettings",
+            "confirm the login settings against the platform's record first",
+        )
+        .into(),
     }
 }
 

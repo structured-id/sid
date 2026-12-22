@@ -78,6 +78,34 @@ fn the_confirmed_revision_follows_the_platform_record() {
     assert_eq!(none.confirmed_revision(&settings(false, false, vec![])), 1);
 }
 
+// Saved switches and sources of a recovered site admit nobody until the
+// administrator confirms them; settings the platform did not accept keep
+// admitting what they name. Bug prevented: a recovered site reopening
+// federated sign-in by an ordinary save before comparing it with what the
+// platform holds, or a refused publication closing an open entry.
+#[test]
+fn a_recovered_site_admits_nobody_until_confirmed() {
+    let waiting = |reason| LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason,
+            platform: None,
+        }),
+        ..settings(true, true, vec![org(1)])
+    };
+    let recovered = waiting(ComparisonReason::Recovered);
+    assert!(!recovered.admission_open());
+    assert!(!recovered.admits_federated_sign_in());
+    assert!(!recovered.admits(Origin::Personal));
+    assert!(!recovered.admits(Origin::Corporate(org(1))));
+    assert!(!recovered.same_admission(&settings(true, true, vec![org(1)])));
+
+    let not_accepted = waiting(ComparisonReason::NotAccepted);
+    assert!(not_accepted.admits_federated_sign_in());
+    assert!(not_accepted.admits(Origin::Personal));
+    assert!(not_accepted.admits(Origin::Corporate(org(1))));
+    assert!(!not_accepted.admits(Origin::Corporate(org(2))));
+}
+
 // A record names each entry once and at least one entry, reads back from
 // its stored bytes as itself, and malformed bytes are refused. Bug
 // prevented: a stored comparison read back with an entry lost or an

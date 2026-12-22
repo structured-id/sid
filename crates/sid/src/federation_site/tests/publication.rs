@@ -5,7 +5,7 @@
 
 use std::sync::Mutex;
 
-use sid_core::models::{ClaimedWork, WorkId};
+use sid_core::models::{ClaimedWork, Origin, WorkId};
 use sid_proto::sid::v1::admin::UpdateLoginSettingsRequest;
 
 use super::*;
@@ -178,11 +178,6 @@ async fn the_work_delivers_the_current_statements() {
     assert!(stated.allow_personal_profiles);
     assert_eq!(stated.mount, Mount::parse(&i.mount).unwrap());
 
-    let superseded = Platform::answering(|| Ok(Published::Superseded));
-    assert!(matches!(
-        handler(&i, Some(superseded)).handle(&attempt()).await,
-        WorkOutcome::Done(_)
-    ));
     let away = Platform::answering(|| Err(PublishError::Unavailable("away".into())));
     assert!(matches!(
         handler(&i, Some(away)).handle(&attempt()).await,
@@ -198,4 +193,185 @@ async fn the_work_delivers_the_current_statements() {
         handler(&i, None).handle(&attempt()).await,
         WorkOutcome::Done(_)
     ));
+}
+
+// A newer revision, or other conditions at this revision, standing at the
+// platform end the work without a retry or a revision chosen here: the
+// settings stay in force and keep admitting, wait for the administrator's
+// comparison, and are stated nothing more of meanwhile. Bug prevented: a
+// superseded or conflicting statement retried for two weeks, a site
+// bumping its own revision past the platform's record, or a refused
+// publication closing an open entry.
+#[tokio::test]
+async fn settings_the_platform_did_not_take_wait_for_comparison() {
+    let answers: [(Published, fn() -> Result<Published, PublishError>); 2] = [
+        (Published::Superseded, || Ok(Published::Superseded)),
+        (Published::RevisionConflict, || {
+            Ok(Published::RevisionConflict)
+        }),
+    ];
+    for (answer, answering) in answers {
+        let i = installed().await;
+        let certificate = i
+            .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+            .await;
+        i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+        let settings = LoginSettings {
+            allow_personal_profiles: true,
+            revision: 3,
+            ..LoginSettings::default()
+        };
+        assert!(
+            i.storage
+                .set_login_settings(
+                    &settings,
+                    None,
+                    AuditEntry::system("test", "settings").into()
+                )
+                .await
+                .unwrap()
+        );
+        let platform = Platform::answering(answering);
+        assert!(
+            matches!(
+                handler(&i, Some(platform.clone())).handle(&attempt()).await,
+                WorkOutcome::Done(_)
+            ),
+            "{answer:?}"
+        );
+        let held = i.storage.login_settings().await.unwrap().unwrap();
+        assert_eq!(held.revision, 3, "{answer:?}");
+        assert_eq!(
+            held.pending_comparison.as_ref().map(|p| p.reason),
+            Some(ComparisonReason::NotAccepted),
+            "{answer:?}"
+        );
+        assert!(held.admits(Origin::Personal), "{answer:?}");
+
+        // Owed again later: nothing is stated while the comparison waits.
+        assert!(matches!(
+            handler(&i, Some(platform.clone())).handle(&attempt()).await,
+            WorkOutcome::Done(_)
+        ));
+        assert_eq!(platform.published.lock().unwrap().len(), 1, "{answer:?}");
+    }
+}
+
+// A recovered site holding its new certificate states nothing until its
+// administrator confirms the settings, though the switch was saved
+// meanwhile, and admits nobody. The confirmation of the conditions the
+// platform holds at
+// revision 2 owes a publication that the work delivers: the statement is
+// signed under the new certificate, states revision 2 and those
+// conditions, and the platform holds it. Bug prevented: a recovered site
+// stating unconfirmed settings, restating unchanged conditions at another
+// revision, or a confirmation whose publication only queues.
+#[tokio::test]
+async fn a_confirmed_recovery_states_the_platforms_revision() {
+    use sid_core::models::{AcceptedAdmission, EntryAdmission, PlatformAdmissions};
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let record = PlatformAdmissions::new(vec![EntryAdmission {
+        mount: i.mount.clone(),
+        accepted: Some(AcceptedAdmission {
+            revision: 2,
+            allow_personal_profiles: true,
+            allow_foreign_corporate_profiles: false,
+            admitted_sources: Default::default(),
+        }),
+    }])
+    .unwrap();
+    assert!(
+        i.storage
+            .set_login_settings(
+                &LoginSettings {
+                    pending_comparison: Some(PendingComparison {
+                        reason: ComparisonReason::Recovered,
+                        platform: Some(record),
+                    }),
+                    ..LoginSettings::default()
+                },
+                None,
+                AuditEntry::system("test", "settings").into()
+            )
+            .await
+            .unwrap()
+    );
+    let platform = Platform::answering(|| Ok(Published::Held));
+    assert!(matches!(
+        handler(&i, Some(platform.clone())).handle(&attempt()).await,
+        WorkOutcome::Done(_)
+    ));
+    assert!(platform.published.lock().unwrap().is_empty());
+
+    let settings = LoginSettingsAdmin::new(i.storage.clone());
+    let renamed = settings
+        .update(
+            &i.admin,
+            operation(i.storage.as_ref(), "switch").await,
+            UpdateLoginSettingsRequest {
+                allow_personal_profiles: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(renamed.comparison.is_some());
+    assert!(
+        renamed.allow_personal_profiles,
+        "the administrator sees the choice"
+    );
+    let saved = i.storage.login_settings().await.unwrap().unwrap();
+    assert!(
+        !saved.admits(Origin::Personal),
+        "and nobody is admitted yet"
+    );
+    assert!(matches!(
+        handler(&i, Some(platform.clone())).handle(&attempt()).await,
+        WorkOutcome::Done(_)
+    ));
+    assert!(platform.published.lock().unwrap().is_empty());
+
+    let confirmed = settings
+        .update(
+            &i.admin,
+            operation(i.storage.as_ref(), "confirm").await,
+            UpdateLoginSettingsRequest {
+                expected_revision: renamed.revision,
+                confirm_comparison: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.revision, 2);
+    // Owed: the new certificate's publication and the confirmation's.
+    let confirmation = AdmissionPublication::Settings(2).work().id;
+    let owed = owed(i.storage.as_ref()).await;
+    let owed = owed
+        .iter()
+        .find(|work| work.id == confirmation)
+        .expect("the confirmation's publication");
+    assert!(matches!(
+        handler(&i, Some(platform.clone())).handle(owed).await,
+        WorkOutcome::Done(_)
+    ));
+    let published = platform.published.lock().unwrap().clone();
+    assert_eq!(published.len(), 1, "one entry, one statement");
+    let stated = i
+        .recipient
+        .accept_admission(&published[0], &StatusPolicy::default(), SystemTime::now())
+        .await
+        .unwrap()
+        .admission;
+    assert_eq!(stated.revision, 2);
+    assert!(stated.allow_personal_profiles);
+    assert!(!stated.allow_foreign_corporate_profiles);
+    assert_eq!(stated.mount, Mount::parse(&i.mount).unwrap());
+    let held = i.storage.login_settings().await.unwrap().unwrap();
+    assert_eq!(held.pending_comparison, None);
+    assert!(held.admits(Origin::Personal));
 }

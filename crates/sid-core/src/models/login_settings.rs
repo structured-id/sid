@@ -515,7 +515,23 @@ impl LoginSettings {
     /// Whether any incoming federated sign-in is admitted: derived, never
     /// stored.
     pub const fn admits_federated_sign_in(&self) -> bool {
-        self.allow_personal_profiles || self.allow_foreign_corporate_profiles
+        self.admission_open()
+            && (self.allow_personal_profiles || self.allow_foreign_corporate_profiles)
+    }
+
+    /// Whether these settings decide sign-ins at all: settings of a
+    /// recovered site admit nobody until the administrator confirms them
+    /// against the platform's record, whatever was saved meanwhile; settings
+    /// the platform did not accept keep deciding (federation architecture,
+    /// recovery of an existing site).
+    pub const fn admission_open(&self) -> bool {
+        !matches!(
+            self.pending_comparison,
+            Some(PendingComparison {
+                reason: ComparisonReason::Recovered,
+                ..
+            })
+        )
     }
 
     /// Whether `other` admits exactly what these settings admit, under the
@@ -526,19 +542,22 @@ impl LoginSettings {
             && self.admitted_sources == other.admitted_sources
             && self.status_policy == other.status_policy
             && self.revision == other.revision
+            && self.admission_open() == other.admission_open()
     }
 
     /// Whether a Corporate Profile issued by `source`, another organization,
     /// is admitted: the kind is on and that organization is named.
     pub fn admits_corporate_of(&self, source: OrgId) -> bool {
-        self.allow_foreign_corporate_profiles && self.admitted_sources.contains(source)
+        self.admission_open()
+            && self.allow_foreign_corporate_profiles
+            && self.admitted_sources.contains(source)
     }
 
     /// Whether an outside identity of `origin` is admitted. The two kinds
     /// are decided independently: neither switch stands in for the other.
     pub fn admits(&self, origin: Origin) -> bool {
         match origin {
-            Origin::Personal => self.allow_personal_profiles,
+            Origin::Personal => self.admission_open() && self.allow_personal_profiles,
             Origin::Corporate(source) => self.admits_corporate_of(source),
         }
     }
