@@ -38,10 +38,21 @@ pub struct SiteRecovery {
     /// Verifies participant certificates on the platform's paths, under the
     /// installation's status policy.
     pub participants: Arc<dyn PresentedIdentities>,
+    /// The registered site chosen in setup from the platform's records: the
+    /// certificate must be this site's, or nothing is taken as own.
+    pub selected: SelectedSite,
     /// The certificate the platform issued for this installation's new key,
     /// when the organization's manager has obtained it; none to prepare the
     /// key and show what the manager needs.
     pub certificate: Option<SiteCertificate>,
+}
+
+/// The organization and site a recovery resumes, as the organization's
+/// manager selected them from the platform's registration records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedSite {
+    pub organization: OrgId,
+    pub site: uuid::Uuid,
 }
 
 /// A participant certificate as the platform issued it.
@@ -76,6 +87,18 @@ pub enum SiteRecoveryError {
     /// The certificate lists other addresses than this installation serves.
     #[error("site recovery: the certificate lists {certified}, this installation serves {served}")]
     OtherMounts { certified: String, served: String },
+    /// The certificate is of another organization or site than the one
+    /// selected for recovery.
+    #[error(
+        "site recovery: the certificate is for site {certified_site} of {certified_organization}, \
+         not the selected site {selected_site} of {selected_organization}"
+    )]
+    NotTheSelectedSite {
+        certified_organization: uuid::Uuid,
+        certified_site: uuid::Uuid,
+        selected_organization: OrgId,
+        selected_site: uuid::Uuid,
+    },
     /// The certificate names a value that is not an organization identifier.
     #[error("site recovery: the certificate names no organization")]
     NoOrganization,
@@ -143,6 +166,19 @@ pub(crate) async fn recover(
     .await?;
     let organization_id = OrgId::from_uuid(participant.organization)
         .map_err(|_| SiteRecoveryError::NoOrganization)?;
+    // The selection, not the certificate alone, names whose site this
+    // installation becomes: a current certificate of another site leaves
+    // the store in recovery.
+    if organization_id != recovery.selected.organization
+        || participant.site != recovery.selected.site
+    {
+        return Err(SiteRecoveryError::NotTheSelectedSite {
+            certified_organization: participant.organization,
+            certified_site: participant.site,
+            selected_organization: recovery.selected.organization,
+            selected_site: recovery.selected.site,
+        });
+    }
 
     // The certificate first, owing no publication: the site states whom it
     // admits only once its administrator confirmed the settings. An

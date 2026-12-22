@@ -408,21 +408,27 @@ async fn an_issuer_without_a_host_is_refused() {
 async fn a_pending_site_recovery_provisions_nothing() {
     let master = MasterKey::new();
     let storage = sqlite().await;
-    let participants = Arc::new(sid_fed::recipient::Recipient::new(
-        storage.clone(),
-        sid_fed::recipient::ClassicalVerdict,
-    ));
-    let mut recovering = settings(&master, None);
-    recovering.issuer_selection = IssuerSelection::RecoverAtRoot {
-        issuer: Url::parse("https://id.sid.example.com").unwrap(),
-        recovery: crate::site_recovery::SiteRecovery {
-            participants,
-            certificate: None,
-        },
+    let recovering = || {
+        let mut recovering = settings(&master, None);
+        recovering.issuer_selection = IssuerSelection::RecoverAtRoot {
+            issuer: Url::parse("https://id.sid.example.com").unwrap(),
+            recovery: crate::site_recovery::SiteRecovery {
+                participants: Arc::new(sid_fed::recipient::Recipient::new(
+                    storage.clone(),
+                    sid_fed::recipient::ClassicalVerdict,
+                )),
+                selected: crate::site_recovery::SelectedSite {
+                    organization: sid_core::models::OrgId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
+                    site: uuid::Uuid::now_v7(),
+                },
+                certificate: None,
+            },
+        };
+        recovering
     };
     let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
         request,
-    ))) = Installation::open(storage.clone(), recovering).await
+    ))) = Installation::open(storage.clone(), recovering()).await
     else {
         panic!("pending");
     };
@@ -442,21 +448,9 @@ async fn a_pending_site_recovery_provisions_nothing() {
         Err(InstallationError::RecoveryUnfinished)
     ));
     assert_eq!(storage.instance_organization().await.unwrap(), None);
-    let participants = Arc::new(sid_fed::recipient::Recipient::new(
-        storage.clone(),
-        sid_fed::recipient::ClassicalVerdict,
-    ));
-    let mut resumed = settings(&master, None);
-    resumed.issuer_selection = IssuerSelection::RecoverAtRoot {
-        issuer: Url::parse("https://id.sid.example.com").unwrap(),
-        recovery: crate::site_recovery::SiteRecovery {
-            participants,
-            certificate: None,
-        },
-    };
     let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
         again,
-    ))) = Installation::open(storage.clone(), resumed).await
+    ))) = Installation::open(storage.clone(), recovering()).await
     else {
         panic!("pending");
     };

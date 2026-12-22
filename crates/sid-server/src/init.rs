@@ -607,27 +607,64 @@ pub(crate) fn management_setting(setting: Option<&str>) -> anyhow::Result<Option
     }
 }
 
+/// What a site recovery is started with: the settings below.
+#[derive(Debug, Default, Clone, Copy)]
+struct SiteRecoverySettings<'a> {
+    /// `SID_SITE_RECOVERY`: `true` resumes the registered federation site on
+    /// an empty store.
+    enabled: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_ORGANIZATION`: the organization identifier the
+    /// manager selected from the platform's registration records.
+    organization: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_SITE`: the selected site's identifier.
+    site: Option<&'a str>,
+    /// `SID_SITE_RECOVERY_CERTIFICATE`: a file with the participant
+    /// certificate (DER) the platform issued for the new key, once the
+    /// manager obtained it.
+    certificate: Option<&'a str>,
+}
+
 /// Whether the installation resumes its registered federation site on an
-/// empty store (`SID_SITE_RECOVERY=true`), and the participant certificate
-/// (DER) the platform issued for its new key, once the organization's
-/// manager obtained it (`SID_SITE_RECOVERY_CERTIFICATE`, a file). A
-/// certificate without recovery is refused: it would be silently unused.
+/// empty store, which site, and the certificate for its new key when
+/// given. A selection or certificate without recovery is refused: it would
+/// be silently unused.
 fn site_recovery(
-    enabled: Option<&str>,
-    certificate: Option<&str>,
+    settings: SiteRecoverySettings<'_>,
     participants: &Arc<dyn sid_fed::recipient::PresentedIdentities>,
 ) -> anyhow::Result<Option<sid::site_recovery::SiteRecovery>> {
+    let SiteRecoverySettings {
+        enabled,
+        organization,
+        site,
+        certificate,
+    } = settings;
     let enabled = match enabled {
         None | Some("false") => false,
         Some("true") => true,
         Some(other) => anyhow::bail!("SID_SITE_RECOVERY {other:?}: expected `true` or `false`"),
     };
     if !enabled {
-        if certificate.is_some() {
-            anyhow::bail!("SID_SITE_RECOVERY_CERTIFICATE is set without SID_SITE_RECOVERY=true");
+        if organization.is_some() || site.is_some() || certificate.is_some() {
+            anyhow::bail!(
+                "SID_SITE_RECOVERY_ORGANIZATION, SID_SITE_RECOVERY_SITE and \
+                 SID_SITE_RECOVERY_CERTIFICATE apply only with SID_SITE_RECOVERY=true"
+            );
         }
         return Ok(None);
     }
+    let organization = organization
+        .context("SID_SITE_RECOVERY_ORGANIZATION: the selected organization is required")?;
+    let organization = uuid::Uuid::parse_str(organization)
+        .ok()
+        .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
+        .with_context(|| {
+            format!(
+                "SID_SITE_RECOVERY_ORGANIZATION {organization:?}: not an organization identifier"
+            )
+        })?;
+    let site = site.context("SID_SITE_RECOVERY_SITE: the selected site is required")?;
+    let site = uuid::Uuid::parse_str(site)
+        .with_context(|| format!("SID_SITE_RECOVERY_SITE {site:?}: not a site identifier"))?;
     let certificate = certificate
         .map(|path| {
             std::fs::read(path)
@@ -642,6 +679,7 @@ fn site_recovery(
         .transpose()?;
     Ok(Some(sid::site_recovery::SiteRecovery {
         participants: participants.clone(),
+        selected: sid::site_recovery::SelectedSite { organization, site },
         certificate,
     }))
 }
@@ -1066,9 +1104,19 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(handle) => (sid::IssuerSelection::Registered(handle), None),
         None => {
             let (selection, root) = root_issuer(setting("SID_ISSUER")?)?;
+            let (enabled, organization, site, certificate) = (
+                setting("SID_SITE_RECOVERY")?,
+                setting("SID_SITE_RECOVERY_ORGANIZATION")?,
+                setting("SID_SITE_RECOVERY_SITE")?,
+                setting("SID_SITE_RECOVERY_CERTIFICATE")?,
+            );
             let recovery = site_recovery(
-                setting("SID_SITE_RECOVERY")?.as_deref(),
-                setting("SID_SITE_RECOVERY_CERTIFICATE")?.as_deref(),
+                SiteRecoverySettings {
+                    enabled: enabled.as_deref(),
+                    organization: organization.as_deref(),
+                    site: site.as_deref(),
+                    certificate: certificate.as_deref(),
+                },
                 &identities,
             )?;
             match (selection, recovery) {

@@ -61,12 +61,22 @@ impl Empty {
         root: &str,
         certificate: Option<Vec<u8>>,
     ) -> Result<Organization, SiteRecoveryError> {
+        self.recover_selected(root, selected(), certificate).await
+    }
+
+    async fn recover_selected(
+        &self,
+        root: &str,
+        selected: SelectedSite,
+        certificate: Option<Vec<u8>>,
+    ) -> Result<Organization, SiteRecoveryError> {
         recover(
             self.storage.as_ref(),
             self.keys.as_ref(),
             &Url::parse(root).unwrap(),
             &SiteRecovery {
                 participants: self.recipient.clone(),
+                selected,
                 certificate: certificate.map(|certificate| SiteCertificate {
                     certificate,
                     chain: vec![],
@@ -91,6 +101,14 @@ impl Empty {
             .await
             .unwrap()
             .len()
+    }
+}
+
+/// The fixture site, as the manager selects it.
+fn selected() -> SelectedSite {
+    SelectedSite {
+        organization: OrgId::from_uuid(ORGANIZATIONS[1]).unwrap(),
+        site: site_id(),
     }
 }
 
@@ -204,6 +222,33 @@ async fn a_mismatched_or_revoked_certificate_recovers_nothing() {
     ));
     e.nothing_owned().await;
     assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
+}
+
+// A current certificate for the prepared key and address, but of another
+// site or organization than the one selected in setup, recovers nothing
+// and holds nothing. Bug prevented: an installation taking ownership from
+// whichever certificate it is handed instead of the site its manager chose.
+#[tokio::test]
+async fn a_certificate_of_another_site_than_selected_recovers_nothing() {
+    let e = empty().await.prepared(SITE_KEY).await;
+    for other in [
+        SelectedSite {
+            site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+            ..selected()
+        },
+        SelectedSite {
+            organization: OrgId::from_uuid(ORGANIZATIONS[2]).unwrap(),
+            ..selected()
+        },
+    ] {
+        assert!(matches!(
+            e.recover_selected(ROOT, other, Some(certificate(SITE_KEY)))
+                .await,
+            Err(SiteRecoveryError::NotTheSelectedSite { .. })
+        ));
+        e.nothing_owned().await;
+        assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
+    }
 }
 
 // A store that already holds an organization keeps it whatever certificate

@@ -964,13 +964,15 @@ fn management_setting_names_central_or_self() {
     }
 }
 
-/// Site recovery is off unless set to `true`; with it on, the certificate
-/// file is read when named and absent until the manager obtained it. A
-/// certificate named without recovery, an unreadable file and any other
-/// value stop the start. Bug prevented: a recovery certificate silently
-/// ignored, so the installation provisions a new organization instead.
+/// Site recovery is off unless set to `true`; with it on, the selected
+/// organization and site are required, and the certificate file is read
+/// when named and absent until the manager obtained it. A selection or
+/// certificate named without recovery, a missing or malformed selection,
+/// an unreadable file and any other value stop the start. Bug prevented: a
+/// recovery setting silently ignored, so the installation provisions a new
+/// organization or takes whichever site its certificate names.
 #[tokio::test]
-async fn site_recovery_setting_reads_the_certificate_only_in_recovery() {
+async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recovery() {
     let participants: Arc<dyn sid_fed::recipient::PresentedIdentities> = Arc::new(
         classical_recipient(Arc::new(
             sid_storage::sqlite::SqliteBackend::new_in_memory()
@@ -979,33 +981,82 @@ async fn site_recovery_setting_reads_the_certificate_only_in_recovery() {
         ))
         .unwrap(),
     );
-    assert!(site_recovery(None, None, &participants).unwrap().is_none());
+    let organization = uuid::Uuid::now_v7().to_string();
+    let site = uuid::Uuid::now_v7().to_string();
+    let selected = SiteRecoverySettings {
+        enabled: Some("true"),
+        organization: Some(&organization),
+        site: Some(&site),
+        certificate: None,
+    };
+    let recovery = |settings| site_recovery(settings, &participants);
+
+    assert!(recovery(SiteRecoverySettings::default()).unwrap().is_none());
     assert!(
-        site_recovery(Some("false"), None, &participants)
-            .unwrap()
-            .is_none()
-    );
-    let pending = site_recovery(Some("true"), None, &participants)
+        recovery(SiteRecoverySettings {
+            enabled: Some("false"),
+            ..Default::default()
+        })
         .unwrap()
-        .unwrap();
+        .is_none()
+    );
+    let pending = recovery(selected).unwrap().unwrap();
     assert_eq!(pending.certificate, None);
+    assert_eq!(pending.selected.organization.to_string(), organization);
+    assert_eq!(pending.selected.site.to_string(), site);
 
     let dir = std::env::temp_dir().join(format!("sid-site-recovery-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("participant.der");
     std::fs::write(&file, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
     let path = file.to_str().unwrap();
-    let given = site_recovery(Some("true"), Some(path), &participants)
-        .unwrap()
-        .unwrap();
+    let given = recovery(SiteRecoverySettings {
+        certificate: Some(path),
+        ..selected
+    })
+    .unwrap()
+    .unwrap();
     assert_eq!(
         given.certificate.unwrap().certificate,
         [0x30, 0x03, 0x02, 0x01, 0x01]
     );
-    assert!(site_recovery(None, Some(path), &participants).is_err());
-    assert!(site_recovery(Some("yes"), None, &participants).is_err());
     let missing = dir.join("missing.der");
-    assert!(site_recovery(Some("true"), missing.to_str(), &participants).is_err());
+    for refused in [
+        SiteRecoverySettings {
+            enabled: None,
+            ..selected
+        },
+        SiteRecoverySettings {
+            certificate: Some(path),
+            ..Default::default()
+        },
+        SiteRecoverySettings {
+            enabled: Some("yes"),
+            ..selected
+        },
+        SiteRecoverySettings {
+            organization: None,
+            ..selected
+        },
+        SiteRecoverySettings {
+            site: None,
+            ..selected
+        },
+        SiteRecoverySettings {
+            organization: Some("acme"),
+            ..selected
+        },
+        SiteRecoverySettings {
+            site: Some("root"),
+            ..selected
+        },
+        SiteRecoverySettings {
+            certificate: missing.to_str(),
+            ..selected
+        },
+    ] {
+        assert!(recovery(refused).is_err(), "{refused:?}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
