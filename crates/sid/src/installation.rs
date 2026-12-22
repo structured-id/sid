@@ -42,12 +42,22 @@ pub struct InstallationSettings {
 }
 
 /// How an open finds the installation's organization and issuer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum IssuerSelection {
     /// The organization named by `issuer`'s host and the base issuer at
     /// that root, created on the first start and kept after: a standalone
     /// or embedded installation provisions itself. The URL must have a host.
     ProvisionAtRoot { issuer: Url },
+    /// The base issuer at `issuer`, for a registered federation site resumed
+    /// on an empty store: the organization is the one the platform certified
+    /// this installation's new site key for, never a new one. Until that
+    /// certificate is given and accepted the open refuses with what the
+    /// organization's manager needs. A store already holding an organization
+    /// opens as [`ProvisionAtRoot`](Self::ProvisionAtRoot) would.
+    RecoverAtRoot {
+        issuer: Url,
+        recovery: crate::site_recovery::SiteRecovery,
+    },
     /// Only what the installation's preparation registered: the stored
     /// organization and its issuer, which must carry this handle; the issuer
     /// URL is that record's, no other. A missing or different one refuses the
@@ -141,6 +151,13 @@ pub enum InstallationError {
     /// registered with.
     #[error("the stored issuer {stored} is not the registered issuer {registered}")]
     IssuerMismatch { stored: String, registered: String },
+    /// The site is not recovered yet, or its certificate is refused.
+    #[error(transparent)]
+    SiteRecovery(#[from] crate::site_recovery::SiteRecoveryError),
+    /// A store part way through a site recovery opened to provision a new
+    /// organization: it stays in recovery instead.
+    #[error("the store is part way through a site recovery: open it to recover the site")]
+    RecoveryUnfinished,
 }
 
 fn store(step: &'static str) -> impl FnOnce(sid_core::Error) -> InstallationError {
@@ -182,11 +199,14 @@ impl Installation {
                 Selected::Registered(registered_binding(storage.as_ref(), handle).await?)
             }
             IssuerSelection::ProvisionAtRoot { issuer } => Selected::AtRoot {
-                domain: issuer
-                    .host_str()
-                    .map(str::to_ascii_lowercase)
-                    .ok_or_else(|| InstallationError::IssuerHost(issuer.clone()))?,
+                domain: root_domain(issuer)?,
                 issuer: issuer.clone(),
+                recovery: None,
+            },
+            IssuerSelection::RecoverAtRoot { issuer, recovery } => Selected::AtRoot {
+                domain: root_domain(issuer)?,
+                issuer: issuer.clone(),
+                recovery: Some(recovery.clone()),
             },
         };
         // The field keys open before anything is written: a custody whose
@@ -234,7 +254,30 @@ impl Installation {
         apply_management(storage.as_ref(), settings.management).await?;
 
         let organization = match &selection {
-            Selected::AtRoot { domain, .. } => {
+            Selected::AtRoot {
+                issuer,
+                recovery: Some(recovery),
+                ..
+            } => {
+                crate::site_recovery::recover(
+                    storage.as_ref(),
+                    key_manager.as_ref(),
+                    issuer,
+                    recovery,
+                )
+                .await?
+            }
+            Selected::AtRoot {
+                domain,
+                recovery: None,
+                ..
+            } => {
+                if crate::site_recovery::unfinished(storage.as_ref())
+                    .await
+                    .map_err(store("installation organization"))?
+                {
+                    return Err(InstallationError::RecoveryUnfinished);
+                }
                 sid_authn::instance_org::ensure(storage.as_ref(), domain)
                     .await
                     .map_err(store("installation organization"))?
@@ -362,7 +405,21 @@ impl Installation {
 /// issuer, or the root a self-provisioning installation is named by.
 enum Selected {
     Registered((Organization, OidcIssuer)),
-    AtRoot { domain: String, issuer: Url },
+    AtRoot {
+        domain: String,
+        issuer: Url,
+        /// The registered site to resume on an empty store, instead of a
+        /// new organization.
+        recovery: Option<crate::site_recovery::SiteRecovery>,
+    },
+}
+
+/// The host naming the organization of an installation at `issuer`.
+fn root_domain(issuer: &Url) -> Result<String, InstallationError> {
+    issuer
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| InstallationError::IssuerHost(issuer.clone()))
 }
 
 async fn registered_binding(

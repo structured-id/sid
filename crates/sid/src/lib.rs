@@ -46,6 +46,7 @@ pub mod session_commit_barrier;
 pub mod sign_in;
 pub mod signing_keys;
 pub mod site;
+pub mod site_recovery;
 pub mod snapshot;
 pub mod upstream;
 pub mod web_settings;

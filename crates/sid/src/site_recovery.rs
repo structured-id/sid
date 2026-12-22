@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Resuming a registered federation site on an empty store.
+//!
+//! In plain words: an installation that lost its whole store, with no copy
+//! to restore, is still known to the platform as its organization's site.
+//! Instead of starting as a new organization, it makes a new site key, shows
+//! the public half and the address it is entered at, and waits. The
+//! organization's manager has the platform certify that key for the same
+//! site, which replaces and revokes the lost key's certificate. Given that
+//! certificate, the installation checks it is current, for its key and its
+//! address, and only then takes the organization and site it names as its
+//! own. Until then nothing else is created: no organization, issuer or
+//! administrator claim.
+//!
+//! The certificate is not trusted for what it says alone: its path to the
+//! platform and its status are verified as every participant certificate is,
+//! so a replaced or revoked one leaves the installation in recovery.
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use sid_core::models::{
+    AuditEntry, InstanceSecret, MutationContext, OrgId, OrgStatus, OrgType, Organization,
+    SiteEnrollment,
+};
+use sid_fed::participant::{Mount, Participant, key_record};
+use sid_fed::recipient::{PresentedIdentities, RecipientError};
+use sid_fed::site_key::SiteKey;
+use sid_keys::KeyManager;
+use sid_plugin::storage::StorageBackend;
+use url::Url;
+
+use crate::federation_site::EnrollmentRequest;
+
+/// What an installation recovering its site is given by its host.
+#[derive(Clone)]
+pub struct SiteRecovery {
+    /// Verifies participant certificates on the platform's paths, under the
+    /// installation's status policy.
+    pub participants: Arc<dyn PresentedIdentities>,
+    /// The certificate the platform issued for this installation's new key,
+    /// when the organization's manager has obtained it; none to prepare the
+    /// key and show what the manager needs.
+    pub certificate: Option<SiteCertificate>,
+}
+
+/// A participant certificate as the platform issued it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteCertificate {
+    /// The certificate (DER).
+    pub certificate: Vec<u8>,
+    /// The certificates above it, nearest first (DER).
+    pub chain: Vec<Vec<u8>>,
+}
+
+/// Why a site is not recovered (yet).
+#[derive(Debug, thiserror::Error)]
+pub enum SiteRecoveryError {
+    /// No certificate for the new key yet: the manager has the platform
+    /// certify what this request names.
+    #[error(
+        "site recovery: have the organization's manager certify this site's new key \
+         (publish {} at _sid-fed under the organization's verified domain) for the \
+         addresses {}",
+        .0.key_record,
+        mounts(&.0.mounts)
+    )]
+    Pending(Box<EnrollmentRequest>),
+    /// The certificate is not a current one of an enrolled site, or its
+    /// status could not be established now.
+    #[error("site recovery: the certificate is refused: {0}")]
+    Refused(#[source] RecipientError),
+    /// The certificate certifies another key than the one prepared here.
+    #[error("site recovery: the certificate is for another key than this installation's")]
+    AnotherKey,
+    /// The certificate lists other addresses than this installation serves.
+    #[error("site recovery: the certificate lists {certified}, this installation serves {served}")]
+    OtherMounts { certified: String, served: String },
+    /// The certificate names a value that is not an organization identifier.
+    #[error("site recovery: the certificate names no organization")]
+    NoOrganization,
+    /// The installation's root is no address a site can be entered at.
+    #[error("site recovery: {0} is not an address a site is entered at")]
+    NotAMount(String),
+    /// The store holds an organization other than the certified one.
+    #[error("site recovery: the store already holds organization {0}")]
+    AnotherOrganization(OrgId),
+    /// The site key could not be made, opened or used.
+    #[error("site recovery: site key: {0}")]
+    Key(String),
+    /// The store failed.
+    #[error("site recovery: {0}")]
+    Store(#[from] sid_core::Error),
+}
+
+fn mounts(mounts: &[Mount]) -> String {
+    mounts
+        .iter()
+        .map(Mount::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The installation's organization, resumed from the certified site when the
+/// store holds none yet. A store that already holds an organization keeps
+/// it: recovery never changes the owner of an initialized installation.
+pub(crate) async fn recover(
+    storage: &dyn StorageBackend,
+    keys: &dyn KeyManager,
+    root: &Url,
+    recovery: &SiteRecovery,
+) -> Result<Organization, SiteRecoveryError> {
+    if let Some(organization) = storage.instance_organization().await? {
+        return Ok(organization);
+    }
+    let key = site_key(storage, keys).await?;
+    let public_key = key
+        .public_key()
+        .map_err(|e| SiteRecoveryError::Key(e.to_string()))?;
+    let served = root_mount(root)?;
+    // A certificate held before an interruption completes the recovery as
+    // a newly given one would: it is accepted again now.
+    let held = storage.site_enrollment().await?;
+    let Some(certificate) = recovery.certificate.clone().or_else(|| {
+        held.as_ref().map(|held| SiteCertificate {
+            certificate: held.certificate.clone(),
+            chain: held.chain.clone(),
+        })
+    }) else {
+        return Err(SiteRecoveryError::Pending(Box::new(EnrollmentRequest {
+            key_record: key_record(&public_key),
+            public_key,
+            mounts: vec![served],
+        })));
+    };
+    let participant = accept(
+        storage,
+        recovery.participants.as_ref(),
+        &certificate,
+        &public_key,
+        &served,
+    )
+    .await?;
+    let organization_id = OrgId::from_uuid(participant.organization)
+        .map_err(|_| SiteRecoveryError::NoOrganization)?;
+
+    // The certificate first, owing no publication: the site states whom it
+    // admits only once its administrator confirmed the settings. An
+    // interruption before the organization is stored resumes from it.
+    let enrollment = SiteEnrollment {
+        certificate: certificate.certificate,
+        chain: certificate.chain,
+    };
+    if held.as_ref() != Some(&enrollment) {
+        let stored = storage
+            .set_site_enrollment(
+                &enrollment,
+                held.as_ref(),
+                MutationContext::from(audit("site_recovery.hold_certificate", "site_enrollment")),
+            )
+            .await?;
+        // Another replica held a certificate meanwhile: it is accepted
+        // again on the next open, whichever stands.
+        if !stored {
+            return Err(SiteRecoveryError::Store(sid_core::Error::Storage(
+                "the site enrollment changed during recovery; open again".into(),
+            )));
+        }
+    }
+    let organization = Organization {
+        id: organization_id,
+        org_type: OrgType::Community,
+        status: OrgStatus::Active,
+        canonical_domain: root.host_str().map(str::to_ascii_lowercase),
+        created_at: jiff::Timestamp::now(),
+    };
+    storage
+        .insert_instance_organization(
+            &organization,
+            audit("organization.recovered", &organization.id.to_string()).into(),
+        )
+        .await?;
+    let stored = storage.instance_organization().await?.ok_or_else(|| {
+        sid_core::Error::Storage("organization missing right after recovery".into())
+    })?;
+    if stored.id != organization_id {
+        return Err(SiteRecoveryError::AnotherOrganization(stored.id));
+    }
+    tracing::info!(
+        organization = %organization_id,
+        site = %participant.site,
+        "federation site recovered with a new key"
+    );
+    Ok(stored)
+}
+
+/// Whether the store is part way through a recovery: a certificate held and
+/// no organization yet. Such a store is never provisioned as a new
+/// organization.
+pub(crate) async fn unfinished(storage: &dyn StorageBackend) -> Result<bool, sid_core::Error> {
+    Ok(storage.instance_organization().await?.is_none()
+        && storage.site_enrollment().await?.is_some())
+}
+
+/// The site key, made and sealed on first use, as the federation site keeps
+/// it: a restart resumes the same pending key.
+async fn site_key(
+    storage: &dyn StorageBackend,
+    keys: &dyn KeyManager,
+) -> Result<SiteKey, SiteRecoveryError> {
+    let sealed = sid_authn::instance_secret::load_or_create(
+        storage,
+        keys,
+        InstanceSecret::FederationSiteKey,
+        SiteKey::generate,
+    )
+    .await
+    .map_err(|e| match e {
+        sid_authn::instance_secret::InstanceSecretError::Storage(e) => SiteRecoveryError::Store(e),
+        other => SiteRecoveryError::Key(other.to_string()),
+    })?;
+    SiteKey::read(&sealed).map_err(|e| SiteRecoveryError::Key(e.to_string()))
+}
+
+/// The address the installation is entered at: its base issuer's.
+fn root_mount(root: &Url) -> Result<Mount, SiteRecoveryError> {
+    let url = sid_authn::issuer::base_issuer_url(root)
+        .map_err(|_| SiteRecoveryError::NotAMount(root.to_string()))?;
+    Mount::parse(&url).ok_or(SiteRecoveryError::NotAMount(url))
+}
+
+/// `certificate` accepted now as the current certificate of an enrolled
+/// site for `public_key`, entered exactly at `served`.
+async fn accept(
+    storage: &dyn StorageBackend,
+    participants: &dyn PresentedIdentities,
+    certificate: &SiteCertificate,
+    public_key: &[u8],
+    served: &Mount,
+) -> Result<Participant, SiteRecoveryError> {
+    let policy = crate::login_settings::in_force(storage)
+        .await?
+        .status_policy;
+    let accepted = participants
+        .accept_participant(
+            &certificate.certificate,
+            &certificate.chain,
+            &policy,
+            SystemTime::now(),
+        )
+        .await
+        .map_err(SiteRecoveryError::Refused)?;
+    if accepted.public_key != public_key {
+        return Err(SiteRecoveryError::AnotherKey);
+    }
+    // Exactly the served address: one the installation does not serve
+    // could not be entered, and one missing would not be recovered.
+    if accepted.participant.mounts.as_slice() != std::slice::from_ref(served) {
+        return Err(SiteRecoveryError::OtherMounts {
+            certified: mounts(&accepted.participant.mounts),
+            served: served.to_string(),
+        });
+    }
+    Ok(accepted.participant)
+}
+
+fn audit(action: &str, resource: &str) -> AuditEntry {
+    AuditEntry::system(action, resource)
+}
+
+#[cfg(test)]
+mod tests;
