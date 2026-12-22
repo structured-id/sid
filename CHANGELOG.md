@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.101](https://github.com/structured-id/sid/compare/v0.2.100...v0.2.101) - 2026-12-22
+
+### Added
+
+- *(federation)* recover a registered site on an empty installation ([#1191](https://github.com/structured-id/sid/pull/1191))
+
 ## [0.2.100](https://github.com/structured-id/sid/compare/v0.2.99...v0.2.100) - 2026-12-22
 
 ### Fixed
