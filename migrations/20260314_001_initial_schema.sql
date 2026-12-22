@@ -479,6 +479,9 @@ CREATE TABLE login_settings (
     admitted_sources uuid[] NOT NULL,
     status_policy bytea NOT NULL,
     revision bigint NOT NULL,
+    -- Local names of the admitted organizations, as SourceNames::to_bytes
+    -- writes them: presentation only, outside admission and its revision.
+    source_names bytea NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT login_settings_status_policy_check CHECK ((octet_length(status_policy) = 20)),
     CONSTRAINT login_settings_revision_check CHECK ((revision >= 0)),

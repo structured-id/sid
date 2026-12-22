@@ -54,7 +54,7 @@ fn settings_scope() -> coordinode_core::graph::types::Value {
 const SETTINGS: &str = "s.allow_personal_profiles AS personal,
     s.allow_foreign_corporate_profiles AS corporate,
     s.admitted_sources AS sources, s.status_policy AS status_policy,
-    s.revision AS revision";
+    s.revision AS revision, s.source_names AS source_names";
 
 /// The stored settings of `row`, read with [`SETTINGS`].
 fn stored(row: &super::Row) -> SidResult<sid_core::models::LoginSettings> {
@@ -73,6 +73,11 @@ fn stored(row: &super::Row) -> SidResult<sid_core::models::LoginSettings> {
         .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
         revision: u64::try_from(get_int(row, "revision")?)
             .map_err(|_| corrupt("negative revision"))?,
+        source_names: sid_core::models::SourceNames::from_bytes(&super::get_bytes(
+            row,
+            "source_names",
+        )?)
+        .map_err(|e| corrupt(&e.to_string()))?,
     })
 }
 
@@ -99,6 +104,11 @@ fn values(settings: &sid_core::models::LoginSettings) -> SidResult<Params> {
             Value::Binary(settings.status_policy.tag().to_vec()),
         )
         .with("revision", Value::Int(revision))
+        // Local names of the admitted organizations, as SourceNames writes them.
+        .with(
+            "source_names",
+            Value::Binary(settings.source_names.to_bytes()),
+        )
         .with("now", super::time(jiff::Timestamp::now())))
 }
 
@@ -107,7 +117,7 @@ const CREATE_SETTINGS: &str = "CREATE (s:SidLoginSettings {scope: $scope,
     allow_personal_profiles: $personal,
     allow_foreign_corporate_profiles: $corporate,
     admitted_sources: $sources, status_policy: $status_policy,
-    revision: $revision, updated_at: $now})";
+    revision: $revision, source_names: $source_names, updated_at: $now})";
 
 /// The reference accounts of the outside identities admitted from `origin`
 /// that hold a session now, read in `tx`: the assignment of their trusted
@@ -229,7 +239,7 @@ impl CoordinodeBackend {
                  SET s.allow_personal_profiles = $personal,
                      s.allow_foreign_corporate_profiles = $corporate,
                      s.admitted_sources = $sources, s.status_policy = $status_policy,
-                     s.revision = $revision,
+                     s.revision = $revision, s.source_names = $source_names,
                      s.updated_at = $now
                  RETURN s.scope AS scope",
                 values(&settings)?,
@@ -239,6 +249,15 @@ impl CoordinodeBackend {
                 // transaction looked: it then runs again, finds settings it
                 // did not expect and writes nothing.
                 tx.create_absent(CREATE_SETTINGS, values(&settings)?)?;
+            }
+            // A change of local names alone decides no sign-in differently:
+            // the epoch, and the sign-ins in progress under it, stay.
+            if expected
+                .as_ref()
+                .is_some_and(|held| held.same_admission(&settings))
+            {
+                super::finalize(tx, "installation:login_settings", ctx)?;
+                return Ok(super::Decision::Commit(true));
             }
             // A sign-in decided under the earlier settings no longer commits.
             advance_epoch(tx)?;

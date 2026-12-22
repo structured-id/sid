@@ -14,7 +14,8 @@ use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
     AdmissionPublication, AdmittedSources, AuditEntry, LoginSettings, MAX_ADMITTED_SOURCES,
-    MutationContext, OfflineLimits, OperationContext, StatusPolicy, StatusRequirement,
+    MAX_SOURCE_NAME_CHARS, MutationContext, OfflineLimits, OperationContext, OrgId, SourceNames,
+    StatusPolicy, StatusRequirement,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::realm_service as keyed;
@@ -69,7 +70,10 @@ fn view(settings: &LoginSettings) -> LoginSettingsView {
             .admitted_sources
             .as_slice()
             .iter()
-            .map(|id| sid_ids_proto::OrgId::from(*id))
+            .map(|id| wire::AdmittedSourceOrganization {
+                organization: Some(sid_ids_proto::OrgId::from(*id)),
+                name: settings.source_names.get(*id).map(str::to_owned),
+            })
             .collect(),
         revision: settings.revision,
         status_policy: Some(policy_view(settings.status_policy)),
@@ -130,12 +134,17 @@ fn replacement_policy(
 /// The field of a change that replaces the admitted source organizations.
 const SOURCES_FIELD: &str = "admitted_source_organizations";
 
+/// The source organizations `req` replaces the stored ones with, and the
+/// local names it gives them; `None` when it keeps the stored list.
+type Replacement = (AdmittedSources, Vec<(OrgId, Option<String>)>);
+
 /// The complete set of source organizations `req` replaces the stored one
-/// with; `None` when it keeps the stored set. Every id is validated before
-/// anything is read or written.
+/// with, and the names it gives; `None` when it keeps the stored set. Every
+/// entry is validated before anything is read or written: an identical
+/// entry repeated counts once, one id given two names is refused.
 fn replacement_sources(
     req: &UpdateLoginSettingsRequest,
-) -> Result<Option<AdmittedSources>, LoginSettingsError> {
+) -> Result<Option<Replacement>, LoginSettingsError> {
     let Some(replacement) = &req.admitted_source_organizations else {
         return Ok(None);
     };
@@ -149,14 +158,37 @@ fn replacement_sources(
             "at most {MAX_ADMITTED_SOURCES} organizations"
         )));
     }
-    let ids = replacement
+    let mut given = replacement
         .organizations
         .iter()
-        .map(|id| crate::wire::wire_id(Some(id), SOURCES_FIELD).map_err(|e| invalid(e.reason)))
+        .map(|entry| {
+            let id = crate::wire::wire_id(entry.organization.as_ref(), SOURCES_FIELD)
+                .map_err(|e| invalid(e.reason))?;
+            if let Some(name) = &entry.name
+                && !SourceNames::valid(name)
+            {
+                return Err(invalid(format!(
+                    "a name is at most {MAX_SOURCE_NAME_CHARS} characters without control \
+                     characters"
+                )));
+            }
+            Ok((id, entry.name.clone()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    AdmittedSources::try_from(ids)
-        .map(Some)
-        .map_err(|e| invalid(e.to_string()))
+    given.sort_unstable_by_key(|(id, _)| *id);
+    if let Some(pair) = given
+        .windows(2)
+        .find(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1)
+    {
+        return Err(invalid(format!(
+            "organization {} is given two names",
+            pair[0].0
+        )));
+    }
+    given.dedup();
+    let sources = AdmittedSources::try_from(given.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(Some((sources, given)))
 }
 
 /// The first setting `req` names that this build does not serve.
@@ -232,8 +264,9 @@ impl LoginSettingsAdmin {
     /// admitted source organizations are replaced whole when named. The
     /// change applies only over the revision it names: decided on settings
     /// another change has since replaced, it is refused with nothing changed,
-    /// so it never restores what that change removed. Every change that
-    /// lands is the next revision. A retry of a completed change answers
+    /// so it never restores what that change removed. Every change of what
+    /// is admitted is the next revision; a change of local names alone keeps
+    /// the revision and its publication. A retry of a completed change answers
     /// with the settings that change left and never writes them over a
     /// later change.
     pub async fn update(
@@ -262,6 +295,18 @@ impl LoginSettingsAdmin {
                 if held.revision != decided_on {
                     return Err(stale().into());
                 }
+                let (admitted_sources, source_names) = match &sources {
+                    Some((admitted, given)) => {
+                        let names = held.source_names.after(admitted, given).map_err(|e| {
+                            LoginSettingsError::InvalidField {
+                                field: SOURCES_FIELD,
+                                reason: e.to_string(),
+                            }
+                        })?;
+                        (admitted.clone(), names)
+                    }
+                    None => (held.admitted_sources.clone(), held.source_names.clone()),
+                };
                 let mut changed = LoginSettings {
                     allow_personal_profiles: req
                         .allow_personal_profiles
@@ -269,17 +314,17 @@ impl LoginSettingsAdmin {
                     allow_foreign_corporate_profiles: req
                         .allow_foreign_corporate_profiles
                         .unwrap_or(held.allow_foreign_corporate_profiles),
-                    admitted_sources: sources
-                        .clone()
-                        .unwrap_or_else(|| held.admitted_sources.clone()),
+                    admitted_sources,
                     status_policy: policy.unwrap_or(held.status_policy),
                     revision: held.revision,
+                    source_names,
                 };
                 // The revision numbers the changes of what is admitted: a
-                // command that leaves it as it was keeps the revision, so one
-                // revision never names two different contents. It counts
-                // landed changes, far below the type's end.
-                if changed != held {
+                // command that leaves admission as it was, renaming at most,
+                // keeps the revision, so one revision never names two
+                // different admissions and a rename owes no publication. It
+                // counts landed changes, far below the type's end.
+                if !changed.same_admission(&held) {
                     changed.revision += 1;
                 }
                 let response = view(&changed);

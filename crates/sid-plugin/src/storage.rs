@@ -1169,9 +1169,13 @@ pub trait StorageBackend:
 
     /// Store `settings` as the installation's login settings in place of
     /// `expected`, the ones the caller read (`None`: never set), with its
-    /// audit entry and an advance of the login policy epoch in the same
-    /// transaction: a sign-in decided under the earlier settings no longer
-    /// commits. `false`, with nothing written, when the stored settings are
+    /// audit entry. A write that changes the admission decision or the status
+    /// policy also advances the login policy epoch and ends the sessions it no
+    /// longer admits, in the same transaction: a sign-in decided under the
+    /// earlier settings no longer commits. A write of the stored settings
+    /// unchanged, or one changing only the sources' local names, keeps the
+    /// epoch and every session.
+    /// `false`, with nothing written, when the stored settings are
     /// no longer `expected`: the caller reads again, so a change of one
     /// setting never overwrites a concurrent change of another. The
     /// enrollment policy is a record of its own and is not touched.

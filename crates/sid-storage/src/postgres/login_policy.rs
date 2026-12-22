@@ -11,8 +11,8 @@ use crate::pg_time::ToPg as _;
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
 /// The stored login settings row: both admission switches, the admitted
-/// sources, the status policy and the revision.
-type SettingsRow = (bool, bool, Vec<uuid::Uuid>, Vec<u8>, i64);
+/// sources, the status policy, the revision and the sources' local names.
+type SettingsRow = (bool, bool, Vec<uuid::Uuid>, Vec<u8>, i64, Vec<u8>);
 
 /// The stored login settings read on `executor`; none before they were set.
 async fn stored_settings<'e, E>(executor: E) -> SidResult<Option<sid_core::models::LoginSettings>>
@@ -21,13 +21,13 @@ where
 {
     let row: Option<SettingsRow> = sqlx::query_as(
         "SELECT allow_personal_profiles, allow_foreign_corporate_profiles,
-                admitted_sources, status_policy, revision
+                admitted_sources, status_policy, revision, source_names
          FROM login_settings WHERE scope = 'installation'",
     )
     .fetch_optional(executor)
     .await
     .map_err(|e| SidError::Storage(format!("read login settings: {e}")))?;
-    row.map(|(personal, corporate, sources, policy, revision)| {
+    row.map(|(personal, corporate, sources, policy, revision, names)| {
         let corrupt = |what: &str| SidError::Storage(format!("stored login settings: {what}"));
         let sources = sources
             .into_iter()
@@ -43,6 +43,8 @@ where
             status_policy: sid_core::models::StatusPolicy::from_tag(&policy)
                 .ok_or_else(|| corrupt("a status policy no policy encodes"))?,
             revision: u64::try_from(revision).map_err(|_| corrupt("negative revision"))?,
+            source_names: sid_core::models::SourceNames::from_bytes(&names)
+                .map_err(|e| corrupt(&e.to_string()))?,
         })
     })
     .transpose()
@@ -217,14 +219,15 @@ impl PostgresBackend {
         sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
                  allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
-                 updated_at)
-             VALUES ('installation', $1, $2, $3, $4, $5, NOW())
+                 source_names, updated_at)
+             VALUES ('installation', $1, $2, $3, $4, $5, $6, NOW())
              ON CONFLICT (scope) DO UPDATE SET
                  allow_personal_profiles = EXCLUDED.allow_personal_profiles,
                  allow_foreign_corporate_profiles = EXCLUDED.allow_foreign_corporate_profiles,
                  admitted_sources = EXCLUDED.admitted_sources,
                  status_policy = EXCLUDED.status_policy,
                  revision = EXCLUDED.revision,
+                 source_names = EXCLUDED.source_names,
                  updated_at = NOW()",
         )
         .bind(settings.allow_personal_profiles)
@@ -232,9 +235,17 @@ impl PostgresBackend {
         .bind(sources(settings))
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
+        .bind(settings.source_names.to_bytes())
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
+        // A change of local names alone decides no sign-in differently: the
+        // epoch, and the sign-ins in progress under it, stay.
+        if expected.is_some_and(|held| held.same_admission(settings)) {
+            Self::audit_in_tx(&mut tx, "installation:login_settings", ctx).await?;
+            tx.commit().await.map_err(storage)?;
+            return Ok(true);
+        }
         // A sign-in decided under the earlier settings no longer commits:
         // its fence share-locks the epoch row this write updates.
         Self::advance_login_policy_epoch(&mut tx).await?;
@@ -258,14 +269,16 @@ impl PostgresBackend {
         // The row's insert serializes concurrent importers on its key.
         let inserted = sqlx::query(
             "INSERT INTO login_settings (scope, allow_personal_profiles,
-                 allow_foreign_corporate_profiles, admitted_sources, status_policy, revision)
-             VALUES ('installation', $1, $2, $3, $4, $5) ON CONFLICT (scope) DO NOTHING",
+                 allow_foreign_corporate_profiles, admitted_sources, status_policy, revision,
+                 source_names)
+             VALUES ('installation', $1, $2, $3, $4, $5, $6) ON CONFLICT (scope) DO NOTHING",
         )
         .bind(settings.allow_personal_profiles)
         .bind(settings.allow_foreign_corporate_profiles)
         .bind(sources(settings))
         .bind(settings.status_policy.tag().as_slice())
         .bind(revision(settings)?)
+        .bind(settings.source_names.to_bytes())
         .execute(&mut *tx)
         .await
         .map_err(storage)?

@@ -2137,6 +2137,9 @@ CREATE TABLE IF NOT EXISTS login_settings (
     -- What must be known of withdrawals, as the policy's 20-byte encoding.
     status_policy                    BLOB NOT NULL CHECK (length(status_policy) = 20),
     revision                         INTEGER NOT NULL CHECK (revision >= 0),
+    -- Local names of the admitted organizations, as SourceNames::to_bytes
+    -- writes them: presentation only, outside admission and its revision.
+    source_names                     BLOB NOT NULL,
     updated_at                       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 

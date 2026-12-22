@@ -8,7 +8,88 @@ fn settings(personal: bool, corporate: bool, sources: Vec<OrgId>) -> LoginSettin
         admitted_sources: AdmittedSources::try_from(sources).unwrap(),
         status_policy: crate::models::StatusPolicy::default(),
         revision: 1,
+        source_names: SourceNames::default(),
     }
+}
+
+// A name given sets it, an empty one clears it, a source given without a
+// name or not given keeps its name, and a source no longer admitted loses
+// it. Bug prevented: a list saved by a client that knows only OrgIds wiping
+// the names, or a removed organization's name lingering.
+#[test]
+fn names_follow_the_admitted_sources() {
+    let (a, b, c) = (OrgId::generate(), OrgId::generate(), OrgId::generate());
+    let named =
+        SourceNames::try_from(vec![(a, "Acme".to_owned()), (b, "Beta".to_owned())]).unwrap();
+    let sources = AdmittedSources::try_from(vec![a, b, c]).unwrap();
+    let after = named
+        .after(
+            &sources,
+            &[
+                (a, None),
+                (b, Some(String::new())),
+                (c, Some("Gamma".to_owned())),
+            ],
+        )
+        .unwrap();
+    assert_eq!(after.get(a), Some("Acme"));
+    assert_eq!(after.get(b), None);
+    assert_eq!(after.get(c), Some("Gamma"));
+
+    let only_c = AdmittedSources::try_from(vec![c]).unwrap();
+    let after = after.after(&only_c, &[]).unwrap();
+    assert_eq!(after.get(a), None);
+    assert_eq!(after.get(c), Some("Gamma"));
+
+    let long = "x".repeat(MAX_SOURCE_NAME_CHARS + 1);
+    assert_eq!(
+        named.after(&sources, &[(c, Some(long))]),
+        Err(InvalidSourceName::Name)
+    );
+    assert_eq!(
+        named.after(&sources, &[(c, Some("a\nb".to_owned()))]),
+        Err(InvalidSourceName::Name)
+    );
+}
+
+// The stored form reads back as written, and bytes that are not names are
+// refused. Bug prevented: names lost or misattributed across a restart.
+#[test]
+fn names_round_trip_their_stored_form() {
+    let (a, b) = (OrgId::generate(), OrgId::generate());
+    let named =
+        SourceNames::try_from(vec![(b, "Бета".to_owned()), (a, "Acme".to_owned())]).unwrap();
+    assert_eq!(SourceNames::from_bytes(&named.to_bytes()).unwrap(), named);
+    assert_eq!(
+        SourceNames::from_bytes(&[]).unwrap(),
+        SourceNames::default()
+    );
+    let mut truncated = named.to_bytes();
+    truncated.pop();
+    assert_eq!(
+        SourceNames::from_bytes(&truncated),
+        Err(InvalidSourceName::Malformed)
+    );
+}
+
+// Two settings differing only by names admit alike; any admission field or
+// the revision makes them differ. Bug prevented: a rename advancing the
+// admission revision, or an admission change taken for a rename.
+#[test]
+fn a_rename_is_the_same_admission() {
+    let a = OrgId::generate();
+    let plain = settings(false, true, vec![a]);
+    let renamed = LoginSettings {
+        source_names: SourceNames::try_from(vec![(a, "Acme".to_owned())]).unwrap(),
+        ..plain.clone()
+    };
+    assert!(plain.same_admission(&renamed));
+    assert_ne!(plain, renamed);
+    assert!(!plain.same_admission(&settings(true, true, vec![a])));
+    assert!(!plain.same_admission(&LoginSettings {
+        revision: 2,
+        ..plain.clone()
+    }));
 }
 
 // Nothing is admitted until an administrator turns an admission on, and

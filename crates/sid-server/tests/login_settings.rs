@@ -13,8 +13,8 @@ use sid_infra::grpc_error::extract_error_info;
 use sid_plugin::StorageBackend;
 use sid_proto::sid::v1::admin::realm_service_server::RealmService;
 use sid_proto::sid::v1::admin::{
-    AdmittedSourceOrganizations, GetLoginSettingsRequest, LoginSettings, RequiredAction,
-    UpdateLoginSettingsRequest,
+    AdmittedSourceOrganization, AdmittedSourceOrganizations, GetLoginSettingsRequest,
+    LoginSettings, RequiredAction, UpdateLoginSettingsRequest,
 };
 use sid_server::grpc::realm_service::RealmServiceImpl;
 use std::sync::Arc;
@@ -77,19 +77,55 @@ fn admissions(personal: bool, corporate: bool, revision: u64) -> LoginSettings {
     }
 }
 
+/// `id` as a list entry, with `name` when one is given.
+fn entry(id: sid_core::models::OrgId, name: Option<&str>) -> AdmittedSourceOrganization {
+    AdmittedSourceOrganization {
+        organization: Some(id.into()),
+        name: name.map(str::to_owned),
+    }
+}
+
 /// A change replacing the admitted source organizations with `sources`,
-/// decided on the settings at `revision`.
+/// unnamed, decided on the settings at `revision`.
 fn replace_sources(
     sources: &[sid_core::models::OrgId],
     revision: u64,
 ) -> UpdateLoginSettingsRequest {
+    replace_named(
+        &sources
+            .iter()
+            .map(|id| entry(*id, None))
+            .collect::<Vec<_>>(),
+        revision,
+    )
+}
+
+/// A change replacing the admitted source organizations with `entries`,
+/// decided on the settings at `revision`.
+fn replace_named(
+    entries: &[AdmittedSourceOrganization],
+    revision: u64,
+) -> UpdateLoginSettingsRequest {
     UpdateLoginSettingsRequest {
         admitted_source_organizations: Some(AdmittedSourceOrganizations {
-            organizations: sources.iter().map(|id| (*id).into()).collect(),
+            organizations: entries.to_vec(),
         }),
         expected_revision: revision,
         ..Default::default()
     }
+}
+
+/// The admitted organizations an answer lists, in its order.
+fn listed(answer: &LoginSettings) -> Vec<sid_ids_proto::OrgId> {
+    answer
+        .admitted_source_organizations
+        .iter()
+        .map(|e| {
+            e.organization
+                .clone()
+                .expect("an entry names its organization")
+        })
+        .collect()
 }
 
 // Nothing is admitted until an administrator says so, each admission is
@@ -149,9 +185,6 @@ async fn the_admitted_source_organizations_are_replaced_whole() {
     let token = admin_token();
     let (a, b) = (OrgId::generate(), OrgId::generate());
     let (first, second) = if a < b { (a, b) } else { (b, a) };
-    let listed = |answer: &LoginSettings| -> Vec<sid_ids_proto::OrgId> {
-        answer.admitted_source_organizations.clone()
-    };
 
     // Named in any order and twice: answered in id order, each once.
     let answered = svc
@@ -236,7 +269,7 @@ async fn a_change_decided_on_an_earlier_revision_is_refused() {
             UpdateLoginSettingsRequest {
                 allow_foreign_corporate_profiles: Some(true),
                 admitted_source_organizations: Some(AdmittedSourceOrganizations {
-                    organizations: vec![a.into(), b.into()],
+                    organizations: vec![entry(a, None), entry(b, None)],
                 }),
                 ..Default::default()
             },
@@ -305,13 +338,115 @@ async fn a_change_decided_on_an_earlier_revision_is_refused() {
         .into_inner();
     assert_eq!(reviewed.revision, 3);
     assert!(reviewed.allow_personal_profiles);
-    assert_eq!(reviewed.admitted_source_organizations, vec![b.into()]);
+    assert_eq!(listed(&reviewed), vec![b.into()]);
 }
 
-// A list naming something that is no organization id, or more organizations
-// than the settings hold, is refused before anything is changed, the switch
-// sent with it included. Bug prevented: a half-applied change, or a stored
-// list no reader can decode.
+// Each admitted organization may carry a local name. A rename changes no
+// admission: the revision stays, and a change at that revision still lands
+// after it. A source given without a name keeps its name, an empty name
+// removes it, a switch change keeps every name, and an identical entry
+// repeated counts once. Bug prevented: a rename refusing other
+// administrators' pending saves as stale, or a client that knows only OrgIds
+// erasing the names.
+#[tokio::test]
+async fn a_local_name_is_kept_apart_from_admission() {
+    use sid_core::models::OrgId;
+    let (svc, storage) = services();
+    let token = admin_token();
+    let (a, b) = (OrgId::generate(), OrgId::generate());
+    // Names in the answer's order, which is id order.
+    let named = |answer: &LoginSettings| -> Vec<Option<String>> {
+        answer
+            .admitted_source_organizations
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    let (first, second) = if a < b { (a, b) } else { (b, a) };
+
+    let admitted = svc
+        .update_login_settings(from(
+            replace_named(
+                &[
+                    entry(first, Some("Acme")),
+                    entry(second, None),
+                    entry(first, Some("Acme")),
+                ],
+                0,
+            ),
+            &token,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(admitted.revision, 1);
+    assert_eq!(listed(&admitted), vec![first.into(), second.into()]);
+    assert_eq!(named(&admitted), vec![Some("Acme".to_owned()), None]);
+
+    // Rename only: the revision and the admission stay.
+    let renamed = svc
+        .update_login_settings(from(
+            replace_named(&[entry(first, None), entry(second, Some("Beta"))], 1),
+            &token,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(renamed.revision, 1);
+    assert_eq!(
+        named(&renamed),
+        vec![Some("Acme".to_owned()), Some("Beta".to_owned())]
+    );
+    let stored = storage.login_settings().await.unwrap().unwrap();
+    assert_eq!(stored.revision, 1);
+    assert_eq!(stored.source_names.get(second), Some("Beta"));
+
+    // A change decided at revision 1 before the rename still lands, and its
+    // switch keeps the names.
+    let switched = svc
+        .update_login_settings(from(
+            UpdateLoginSettingsRequest {
+                allow_foreign_corporate_profiles: Some(true),
+                expected_revision: 1,
+                ..Default::default()
+            },
+            &token,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(switched.revision, 2);
+    assert_eq!(named(&switched), named(&renamed));
+
+    // An empty name removes it; removing a source drops its name.
+    let cleared = svc
+        .update_login_settings(from(
+            replace_named(&[entry(first, Some(""))], 2),
+            &token,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(cleared.revision, 3);
+    assert_eq!(named(&cleared), vec![None]);
+    let readmitted = svc
+        .update_login_settings(from(replace_sources(&[first, second], 3), &token, None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(named(&readmitted), vec![None, None]);
+    assert_eq!(read(&svc, &token).await, readmitted);
+}
+
+// A list naming something that is no organization id, more organizations
+// than the settings hold, one organization under two names or a name past
+// its bound is refused before anything is changed, the switch sent with it
+// included. Bug prevented: a half-applied change, a stored list no reader
+// can decode, or one of two conflicting names kept by chance.
 #[tokio::test]
 async fn an_invalid_source_list_is_refused_and_changes_nothing() {
     use sid_core::models::{MAX_ADMITTED_SOURCES, OrgId};
@@ -323,14 +458,31 @@ async fn an_invalid_source_list_is_refused_and_changes_nothing() {
         ..Default::default()
     };
     let malformed = AdmittedSourceOrganizations {
-        organizations: vec![sid_ids_proto::OrgId { value: vec![7; 15] }],
+        organizations: vec![AdmittedSourceOrganization {
+            organization: Some(sid_ids_proto::OrgId { value: vec![7; 15] }),
+            name: None,
+        }],
     };
     let too_many = AdmittedSourceOrganizations {
         organizations: (0..=MAX_ADMITTED_SOURCES)
-            .map(|_| OrgId::generate().into())
+            .map(|_| entry(OrgId::generate(), None))
             .collect(),
     };
-    for list in [malformed, too_many] {
+    // One organization given two different names.
+    let twice_named = {
+        let id = OrgId::generate();
+        AdmittedSourceOrganizations {
+            organizations: vec![entry(id, Some("Acme")), entry(id, Some("Other"))],
+        }
+    };
+    // A name past the bound.
+    let long_name = AdmittedSourceOrganizations {
+        organizations: vec![entry(
+            OrgId::generate(),
+            Some(&"x".repeat(sid_core::models::MAX_SOURCE_NAME_CHARS + 1)),
+        )],
+    };
+    for list in [malformed, too_many, twice_named, long_name] {
         let refused = svc
             .update_login_settings(from(with_switch(list), &token, None))
             .await
