@@ -122,20 +122,9 @@ pub enum SiteRecoveryError {
         selected_organization: OrgId,
         selected_site: uuid::Uuid,
     },
-    /// The platform's record is of another organization or site than the
-    /// one selected for recovery.
-    #[error("site recovery: the platform's record is of another site than the selected one")]
-    RecordOfAnotherSite,
-    /// The platform's record names other entries than the certificate lists:
-    /// an incomplete record is not the platform's absence of statements.
-    #[error(
-        "site recovery: the platform's record names {recorded}, the certificate lists {certified}"
-    )]
-    RecordOtherMounts { recorded: String, certified: String },
-    /// A statement of the platform's record is not that site's statement of
-    /// that entry as it signed it.
-    #[error("site recovery: the platform's statement for {mount} is refused: {reason}")]
-    RecordRefused { mount: String, reason: String },
+    /// The platform's record brought in setup is not the selected site's.
+    #[error("site recovery: {0}")]
+    Record(#[from] RecordError),
     /// The certificate names a value that is not an organization identifier.
     #[error("site recovery: the certificate names no organization")]
     NoOrganization,
@@ -151,6 +140,22 @@ pub enum SiteRecoveryError {
     /// The store failed.
     #[error("site recovery: {0}")]
     Store(#[from] sid_core::Error),
+}
+
+/// Why the platform's record of a site is not taken for comparison.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    /// The record is of another organization or site.
+    #[error("the platform's record is of another site")]
+    AnotherSite,
+    /// The record names other entries than the site's certificate lists: an
+    /// incomplete record is not the platform's absence of statements.
+    #[error("the platform's record names {recorded}, the certificate lists {certified}")]
+    OtherMounts { recorded: String, certified: String },
+    /// A statement of the record is not that site's statement of that entry
+    /// as it signed it.
+    #[error("the platform's statement for {mount} is refused: {reason}")]
+    Refused { mount: String, reason: String },
 }
 
 fn mounts(mounts: &[Mount]) -> String {
@@ -224,14 +229,14 @@ pub(crate) async fn recover(
             platform_record(
                 recovery.participants.as_ref(),
                 recovery.selected,
-                &participant,
+                &participant.mounts,
                 recorded,
             )
             .await?,
         ),
         None => None,
     };
-    wait_for_comparison(storage, platform).await?;
+    wait_for_comparison(storage).await?;
 
     // The certificate next, owing no publication: the site states whom it
     // admits only once its administrator confirmed the settings. An
@@ -240,7 +245,8 @@ pub(crate) async fn recover(
         certificate: certificate.certificate,
         chain: certificate.chain,
     };
-    if held.as_ref() != Some(&enrollment) {
+    let changed = held.as_ref() != Some(&enrollment);
+    if changed {
         let stored = storage
             .set_site_enrollment(
                 &enrollment,
@@ -254,6 +260,21 @@ pub(crate) async fn recover(
             return Err(SiteRecoveryError::Store(sid_core::Error::Storage(
                 "the site enrollment changed during recovery; open again".into(),
             )));
+        }
+    }
+    // The record is kept with the certificate it was checked against: a
+    // record brought now replaces the one kept, another certificate drops
+    // it, and a resumed recovery without one keeps what stands.
+    if platform.is_some() || changed {
+        let kept =
+            crate::federation_site::keep_platform_record(storage, &enrollment, platform, || {
+                audit("site_recovery.keep_platform_record", "login_settings")
+            })
+            .await?;
+        if kept != crate::federation_site::RecordKept::Kept {
+            return Err(SiteRecoveryError::Store(sid_core::Error::Storage(format!(
+                "the platform's record could not be kept ({kept:?}); open again"
+            ))));
         }
     }
     let organization = Organization {
@@ -283,33 +304,33 @@ pub(crate) async fn recover(
     Ok(stored)
 }
 
-/// The platform's record `recorded` of the selected site, checked for
-/// comparison: of the selected organization and site, naming exactly the
-/// entries the certificate lists, each statement that site's own statement
-/// of that entry as it signed it. Its conditions are read, nothing more.
-async fn platform_record(
+/// The platform's record `recorded` of the site `selected` whose certificate
+/// lists `certified`, checked for comparison: of that organization and site,
+/// naming exactly those entries, each statement that site's own statement of
+/// that entry as it signed it. Its conditions are read, nothing more.
+pub(crate) async fn platform_record(
     participants: &dyn PresentedIdentities,
     selected: SelectedSite,
-    participant: &Participant,
+    certified: &[Mount],
     recorded: &RecordedAdmissions,
-) -> Result<PlatformAdmissions, SiteRecoveryError> {
+) -> Result<PlatformAdmissions, RecordError> {
     if recorded.organization != selected.organization || recorded.site != selected.site {
-        return Err(SiteRecoveryError::RecordOfAnotherSite);
+        return Err(RecordError::AnotherSite);
     }
     let mut recorded_mounts: Vec<&str> =
         recorded.entries.iter().map(|e| e.mount.as_str()).collect();
     recorded_mounts.sort_unstable();
-    let mut certified: Vec<&str> = participant.mounts.iter().map(Mount::as_str).collect();
+    let mut certified: Vec<&str> = certified.iter().map(Mount::as_str).collect();
     certified.sort_unstable();
     if recorded_mounts != certified {
-        return Err(SiteRecoveryError::RecordOtherMounts {
+        return Err(RecordError::OtherMounts {
             recorded: recorded_mounts.join(", "),
             certified: certified.join(", "),
         });
     }
     let mut entries = Vec::with_capacity(recorded.entries.len());
     for entry in &recorded.entries {
-        let refused = |reason: String| SiteRecoveryError::RecordRefused {
+        let refused = |reason: String| RecordError::Refused {
             mount: entry.mount.clone(),
             reason,
         };
@@ -350,36 +371,27 @@ async fn platform_record(
             accepted,
         });
     }
-    PlatformAdmissions::new(entries).map_err(|e| SiteRecoveryError::RecordRefused {
+    PlatformAdmissions::new(entries).map_err(|e| RecordError::Refused {
         mount: String::new(),
         reason: e.to_string(),
     })
 }
 
 /// Store settings that admit nobody and wait for comparison as a recovered
-/// site's, with the platform's record when brought. Settings stored before
-/// an interruption keep waiting; a record brought now is added to settings
-/// that waited without one.
-async fn wait_for_comparison(
-    storage: &dyn StorageBackend,
-    platform: Option<PlatformAdmissions>,
-) -> Result<(), SiteRecoveryError> {
+/// site's, with no record yet: the record is kept only once the certificate
+/// it was checked against is held. Settings stored before an interruption
+/// keep waiting as they are.
+async fn wait_for_comparison(storage: &dyn StorageBackend) -> Result<(), SiteRecoveryError> {
     let held = storage.login_settings().await?;
-    if let Some(held) = &held
-        && (platform.is_none()
-            || held
-                .pending_comparison
-                .as_ref()
-                .is_none_or(|pending| pending.platform.is_some()))
-    {
+    if held.is_some() {
         return Ok(());
     }
     let waiting = LoginSettings {
         pending_comparison: Some(PendingComparison {
             reason: ComparisonReason::Recovered,
-            platform,
+            platform: None,
         }),
-        ..held.clone().unwrap_or_default()
+        ..LoginSettings::default()
     };
     if !storage
         .set_login_settings(

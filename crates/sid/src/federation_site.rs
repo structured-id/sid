@@ -19,13 +19,14 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::site_recovery::RecordedAdmissions;
 use sid_authn::caller::{Caller, CallerError};
 use sid_authn::instance_secret::{self, InstanceSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::Error as SidError;
 use sid_core::models::{
     AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, IssuerAuthority,
-    LoginSettings, MutationContext, OrgId, PendingComparison, SiteEnrollment,
+    LoginSettings, MutationContext, OrgId, PendingComparison, PlatformAdmissions, SiteEnrollment,
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
@@ -46,6 +47,80 @@ const INVITATION_VALIDITY: Duration = Duration::from_secs(5 * 60);
 /// How many times a certificate is held again when another one lands
 /// between its read and its write.
 const WRITE_ATTEMPTS: usize = 4;
+
+/// What became of a platform record kept for comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordKept {
+    /// The waiting settings carry the given record (or none, when dropped).
+    Kept,
+    /// No settings wait for comparison: there is nothing to keep it with.
+    NothingWaits,
+    /// Another certificate than the one the record was checked against is
+    /// held now: the record is not this certificate's to keep.
+    AnotherEnrollment,
+}
+
+/// Keep `platform` (or drop the record, with none) as what the waiting
+/// settings are compared with, whatever they wait for, only while
+/// `enrollment` is the certificate held: a record is always the held
+/// site's. A certificate held while the record is written drops it again:
+/// either its own drop reads the record written here, or the enrollment
+/// read after the write here sees that certificate and drops the record.
+pub(crate) async fn keep_platform_record(
+    storage: &dyn StorageBackend,
+    enrollment: &SiteEnrollment,
+    platform: Option<PlatformAdmissions>,
+    audit_entry: impl Fn() -> AuditEntry,
+) -> Result<RecordKept, SidError> {
+    let mut expected = Some(enrollment.clone());
+    let mut platform = platform;
+    let mut outcome = RecordKept::Kept;
+    for _ in 0..WRITE_ATTEMPTS {
+        let Some(held) = storage.login_settings().await? else {
+            return Ok(RecordKept::NothingWaits);
+        };
+        let Some(pending) = &held.pending_comparison else {
+            return Ok(RecordKept::NothingWaits);
+        };
+        let current = storage.site_enrollment().await?;
+        if current != expected {
+            if platform.is_none() {
+                return Ok(outcome);
+            }
+            return Ok(RecordKept::AnotherEnrollment);
+        }
+        if pending.platform != platform {
+            let kept = LoginSettings {
+                pending_comparison: Some(PendingComparison {
+                    reason: pending.reason,
+                    platform: platform.clone(),
+                }),
+                ..held.clone()
+            };
+            if !storage
+                .set_login_settings(&kept, Some(&held), audit_entry().into())
+                .await?
+            {
+                continue;
+            }
+        }
+        if platform.is_none() {
+            return Ok(outcome);
+        }
+        // Written: if another certificate was held meanwhile, drop the
+        // record from the settings that wait under it.
+        let after = storage.site_enrollment().await?;
+        if after == expected {
+            return Ok(RecordKept::Kept);
+        }
+        expected = after;
+        platform = None;
+        outcome = RecordKept::AnotherEnrollment;
+    }
+    Err(SidError::Storage(
+        "the login settings kept changing while the platform's record was kept".into(),
+    ))
+}
 
 /// Why a site operation was refused or failed.
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +164,14 @@ pub enum FederationSiteError {
     /// the platform last accepted: the site states nothing of them meanwhile.
     #[error("the login settings wait for comparison with the platform's record")]
     AwaitingComparison,
+    /// The platform's record brought with the certificate is not this
+    /// site's.
+    #[error(transparent)]
+    Record(#[from] crate::site_recovery::RecordError),
+    /// A record was brought while no settings wait for comparison: it would
+    /// go unused.
+    #[error("no login settings wait for comparison with the platform's record")]
+    NothingToCompare,
 }
 
 impl FederationSiteError {
@@ -287,6 +370,62 @@ impl FederationSite {
         .await
     }
 
+    /// [`hold`](Self::hold), and keep the platform's record `recorded` of
+    /// this site with the settings that wait for comparison, after it is
+    /// checked as this site's record of the entries the certificate lists.
+    pub async fn hold_with_platform_record(
+        &self,
+        caller: &Caller,
+        certificate: Vec<u8>,
+        chain: Vec<Vec<u8>>,
+        recorded: RecordedAdmissions,
+    ) -> Result<Participant, FederationSiteError> {
+        caller.require_admin()?;
+        let audit_entry = |action: &str, resource: &str| {
+            AuditEntry::admin(caller.profile_id.to_string(), action, resource)
+        };
+        // Checked before anything is written: a record that would go unused
+        // or is not this site's leaves the certificate as it was.
+        let waiting = self.storage.login_settings().await?;
+        if waiting
+            .as_ref()
+            .is_none_or(|settings| settings.pending_comparison.is_none())
+        {
+            return Err(FederationSiteError::NothingToCompare);
+        }
+        let accepted = self.accept(&certificate, &chain, SystemTime::now()).await?;
+        let platform = crate::site_recovery::platform_record(
+            self.identities.as_ref(),
+            crate::site_recovery::SelectedSite {
+                organization: self.organization,
+                site: accepted.participant.site,
+            },
+            &accepted.participant.mounts,
+            &recorded,
+        )
+        .await?;
+        let enrollment = SiteEnrollment {
+            certificate: certificate.clone(),
+            chain: chain.clone(),
+        };
+        let participant = self
+            .hold_as(
+                || audit_entry("federation_site.hold_enrollment", "site_enrollment"),
+                certificate,
+                chain,
+            )
+            .await?;
+        match keep_platform_record(self.storage.as_ref(), &enrollment, Some(platform), || {
+            audit_entry("federation_site.keep_platform_record", "login_settings")
+        })
+        .await?
+        {
+            RecordKept::Kept => Ok(participant),
+            RecordKept::NothingWaits => Err(FederationSiteError::NothingToCompare),
+            RecordKept::AnotherEnrollment => Err(FederationSiteError::Contended),
+        }
+    }
+
     /// Hold the certificate the platform issued for this site, for the host
     /// that provisions it (`actor`, its audit name), with the same checks and
     /// publication as an administrator's [`hold`](Self::hold).
@@ -324,6 +463,12 @@ impl FederationSite {
                 .set_site_enrollment(&enrollment, held.as_ref(), audit)
                 .await?
             {
+                // A record kept for comparison was checked against the
+                // certificate replaced here: it is dropped, not carried over
+                // to another site. Settings that wait for nothing, or a hold
+                // that replaced this one meanwhile, leave nothing to drop.
+                keep_platform_record(self.storage.as_ref(), &enrollment, None, &audit_entry)
+                    .await?;
                 return Ok(accepted.participant);
             }
         }

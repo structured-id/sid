@@ -95,7 +95,61 @@ pub fn refusal(e: FederationSiteError) -> Status {
             "confirm the login settings against the platform's record first",
         )
         .into(),
+        FederationSiteError::Record(refused) => {
+            invalid_field("admission_reference", refused.to_string())
+        }
+        FederationSiteError::NothingToCompare => ApiError::new(
+            ErrorReason::InvalidState,
+            "no login settings wait for comparison with the platform's record",
+        )
+        .with_precondition(
+            "NO_ADMISSION_COMPARISON",
+            "LoginSettings",
+            "bring the platform's record only while the settings wait for comparison",
+        )
+        .into(),
     }
+}
+
+/// The platform's record of a site as the manager read it: every entry with
+/// its statement or the platform's confirmed absence of one. An entry saying
+/// neither is refused: an incomplete read is not the platform holding nothing.
+pub fn recorded_admissions(
+    reference: sid_proto::sid::v1::federation::SiteAdmissionReference,
+) -> Result<sid::site_recovery::RecordedAdmissions, String> {
+    use sid_proto::sid::v1::federation::entry_admission_reference::Accepted;
+    let organization = reference
+        .organization
+        .as_ref()
+        .and_then(|id| uuid::Uuid::from_slice(&id.value).ok())
+        .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
+        .ok_or("the record names no organization")?;
+    let site = uuid::Uuid::parse_str(&reference.site).map_err(|_| "the record names no site")?;
+    let entries = reference
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let statement = match entry.accepted {
+                Some(Accepted::Statement(statement)) => Some(statement),
+                Some(Accepted::None(_)) => None,
+                None => {
+                    return Err(format!(
+                        "the entry {} says nothing of what was accepted",
+                        entry.mount
+                    ));
+                }
+            };
+            Ok(sid::site_recovery::RecordedEntry {
+                mount: entry.mount,
+                statement,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(sid::site_recovery::RecordedAdmissions {
+        organization,
+        site,
+        entries,
+    })
 }
 
 /// The site as an administrator reads it.
@@ -164,9 +218,17 @@ impl FederationSiteService for FederationSiteServiceImpl {
     ) -> Result<Response<wire::FederationSite>, Status> {
         let caller = self.admin(&request).await?;
         let held = request.into_inner();
-        self.site
-            .hold(&caller, held.certificate, held.chain)
-            .await
+        let held_site = match held.admission_reference {
+            None => self.site.hold(&caller, held.certificate, held.chain).await,
+            Some(reference) => {
+                let recorded = recorded_admissions(reference)
+                    .map_err(|reason| invalid_field("admission_reference", reason))?;
+                self.site
+                    .hold_with_platform_record(&caller, held.certificate, held.chain, recorded)
+                    .await
+            }
+        };
+        held_site
             .map(|site| Response::new(view(site)))
             .map_err(refusal)
     }

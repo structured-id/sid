@@ -2,7 +2,7 @@
 //! Recovery of a registered site on a real empty store, against the
 //! certificates of the development platform of `sid_fed::test_support`.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use sid_core::models::{SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::participant::key_of_record;
@@ -269,31 +269,7 @@ async fn a_certificate_of_another_site_than_selected_recovers_nothing() {
 /// The lost installation's statement of `revision` at `mount`, signed with
 /// the key of `seed` under its certificate then: what the platform recorded.
 fn recorded_statement(seed: u8, mount: &str, revision: u64) -> Vec<u8> {
-    let now = i64::try_from(
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap();
-    let statement = sid_fed::admission::Admission {
-        recipient_org: ORGANIZATIONS[1],
-        site: site_id(),
-        mount: Mount::parse(mount).unwrap(),
-        revision,
-        allow_personal_profiles: true,
-        allow_foreign_corporate_profiles: false,
-        admitted_sources: vec![],
-        not_before: now - 3600,
-        not_after: now + 3600,
-        certificate: certificate(seed),
-        chain: vec![],
-    };
-    let key = SiteKey::read(&sid_fed::test_support::site_key(seed)).unwrap();
-    sid_fed::admission::sealed(&statement.payload(), |input| {
-        Ok::<_, std::convert::Infallible>(key.sign(input))
-    })
-    .unwrap()
+    sid_fed::test_support::site_statement(seed, ORGANIZATIONS[1], site_id(), mount, revision)
 }
 
 fn record(entries: Vec<RecordedEntry>) -> RecordedAdmissions {
@@ -402,18 +378,124 @@ async fn a_record_that_is_not_the_selected_sites_recovers_nothing() {
             )
             .await;
         assert!(
-            matches!(
-                refused,
-                Err(SiteRecoveryError::RecordOfAnotherSite
-                    | SiteRecoveryError::RecordOtherMounts { .. }
-                    | SiteRecoveryError::RecordRefused { .. })
-            ),
+            matches!(refused, Err(SiteRecoveryError::Record(_))),
             "{case}: {refused:?}"
         );
         e.nothing_owned().await;
         assert_eq!(e.storage.site_enrollment().await.unwrap(), None, "{case}");
         assert_eq!(e.settings().await, None, "{case}");
     }
+}
+
+/// The record of the fixture site's only entry stating `revision`.
+fn recorded_at(revision: u64) -> RecordedAdmissions {
+    record(vec![RecordedEntry {
+        mount: Mount::parse(ROOT).unwrap().to_string(),
+        statement: Some(recorded_statement(OTHER_SITE_KEY, ROOT, revision)),
+    }])
+}
+
+/// The revision the waiting settings' record states for the only entry.
+async fn kept_revision(e: &Empty) -> Option<u64> {
+    let platform = e.settings().await?.pending_comparison?.platform?;
+    platform
+        .entries()
+        .first()?
+        .accepted
+        .as_ref()
+        .map(|a| a.revision)
+}
+
+// A recovery interrupted after its certificate was held, with the record
+// the manager read then, is resumed: the record read again and brought now
+// replaces the kept one, and a resume that brings none keeps the record
+// already checked for that certificate. Bug prevented: an administrator
+// comparing with a stale revision after the newer record was accepted, or
+// a resume without the file losing the verified record.
+#[tokio::test]
+async fn a_resumed_recovery_keeps_the_record_brought_last() {
+    let e = empty().await.prepared(SITE_KEY).await;
+    let interrupted = e
+        .recover_with(
+            ROOT,
+            selected(),
+            Some(certificate(SITE_KEY)),
+            Some(recorded_at(2)),
+        )
+        .await;
+    assert!(interrupted.is_ok(), "{interrupted:?}");
+    assert_eq!(kept_revision(&e).await, Some(2));
+    // As an interruption before the organization is stored leaves it.
+    let e = empty().await.prepared(SITE_KEY).await;
+    assert!(
+        e.storage
+            .set_site_enrollment(
+                &SiteEnrollment {
+                    certificate: certificate(SITE_KEY),
+                    chain: vec![],
+                },
+                None,
+                AuditEntry::system("test", "site_enrollment").into(),
+            )
+            .await
+            .unwrap()
+    );
+    let platform = platform_record(
+        e.recipient.as_ref(),
+        selected(),
+        &[Mount::parse(ROOT).unwrap()],
+        &recorded_at(2),
+    )
+    .await
+    .unwrap();
+    assert!(
+        e.storage
+            .set_login_settings(
+                &LoginSettings {
+                    pending_comparison: Some(PendingComparison {
+                        reason: ComparisonReason::Recovered,
+                        platform: Some(platform),
+                    }),
+                    ..LoginSettings::default()
+                },
+                None,
+                AuditEntry::system("test", "login_settings").into(),
+            )
+            .await
+            .unwrap()
+    );
+    let resumed = e
+        .recover_with(ROOT, selected(), None, Some(recorded_at(3)))
+        .await;
+    assert!(resumed.is_ok(), "{resumed:?}");
+    assert_eq!(kept_revision(&e).await, Some(3), "the record brought now");
+
+    let e2 = empty().await.prepared(SITE_KEY).await;
+    assert!(
+        e2.storage
+            .set_site_enrollment(
+                &SiteEnrollment {
+                    certificate: certificate(SITE_KEY),
+                    chain: vec![],
+                },
+                None,
+                AuditEntry::system("test", "site_enrollment").into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        e2.storage
+            .set_login_settings(
+                &e.settings().await.unwrap(),
+                None,
+                AuditEntry::system("test", "login_settings").into(),
+            )
+            .await
+            .unwrap()
+    );
+    e2.recover(ROOT, None).await.unwrap();
+    assert_eq!(kept_revision(&e2).await, Some(3), "kept without a new file");
 }
 
 // A store that already holds an organization keeps it whatever certificate

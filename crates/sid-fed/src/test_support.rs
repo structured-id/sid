@@ -183,6 +183,44 @@ pub fn enroll(organization: Uuid, site: Uuid, public_key: &[u8], mounts: &[&str]
         .to_vec()
 }
 
+/// The statement of revision `revision` that site `site` of `organization`,
+/// holding the key of `seed`, signed for its only entry `mount`: its first
+/// admission switch on, the second off, no source organizations, good for
+/// an hour around now, under its certificate for that key and entry.
+pub fn site_statement(
+    seed: u8,
+    organization: Uuid,
+    site: Uuid,
+    mount: &str,
+    revision: u64,
+) -> Vec<u8> {
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs(),
+    )
+    .expect("a second count");
+    let statement = crate::admission::Admission {
+        recipient_org: organization,
+        site,
+        mount: crate::participant::Mount::parse(mount).expect("an entry"),
+        revision,
+        allow_personal_profiles: true,
+        allow_foreign_corporate_profiles: false,
+        admitted_sources: vec![],
+        not_before: now - 3600,
+        not_after: now + 3600,
+        certificate: enroll(organization, site, &site_public_key(seed), &[mount]),
+        chain: vec![],
+    };
+    let key = crate::site_key::SiteKey::read(&site_key(seed)).expect("a site key");
+    crate::admission::sealed(&statement.payload(), |input| {
+        Ok::<_, std::convert::Infallible>(key.sign(input))
+    })
+    .expect("a sealed statement")
+}
+
 /// List `number` of the authority of organization `source`, revoking the
 /// passports whose serials are `revoked`.
 pub fn organization_status(source: Uuid, number: u8, revoked: &[u32]) -> Vec<u8> {

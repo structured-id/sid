@@ -630,46 +630,12 @@ struct SiteRecoverySettings<'a> {
 }
 
 /// The platform's record of a site, read from its binary
-/// `SiteAdmissionReference`: every entry with its statement, or the
-/// platform's confirmed absence of one.
+/// `SiteAdmissionReference`.
 fn recorded_admissions(bytes: &[u8]) -> anyhow::Result<sid::site_recovery::RecordedAdmissions> {
     use prost::Message;
-    use sid_proto::sid::v1::federation::{
-        SiteAdmissionReference, entry_admission_reference::Accepted,
-    };
-    let reference = SiteAdmissionReference::decode(bytes).context("not a site admission record")?;
-    let organization = reference
-        .organization
-        .as_ref()
-        .and_then(|id| uuid::Uuid::from_slice(&id.value).ok())
-        .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
-        .context("the record names no organization")?;
-    let site = uuid::Uuid::parse_str(&reference.site).context("the record names no site")?;
-    let entries = reference
-        .entries
-        .into_iter()
-        .map(|entry| {
-            let statement = match entry.accepted {
-                Some(Accepted::Statement(statement)) => Some(statement),
-                Some(Accepted::None(_)) => None,
-                // Neither a statement nor a confirmed absence: an incomplete
-                // read is not the platform holding nothing.
-                None => anyhow::bail!(
-                    "the entry {} says nothing of what was accepted",
-                    entry.mount
-                ),
-            };
-            Ok(sid::site_recovery::RecordedEntry {
-                mount: entry.mount,
-                statement,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(sid::site_recovery::RecordedAdmissions {
-        organization,
-        site,
-        entries,
-    })
+    let reference = sid_proto::sid::v1::federation::SiteAdmissionReference::decode(bytes)
+        .context("not a site admission record")?;
+    crate::grpc::federation_site_service::recorded_admissions(reference).map_err(anyhow::Error::msg)
 }
 
 /// Whether the installation resumes its registered federation site on an

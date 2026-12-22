@@ -601,3 +601,148 @@ async fn a_refusal_marks_the_stated_revision_only() {
     site.not_accepted(&read).await.unwrap();
     assert_eq!(i.storage.login_settings().await.unwrap().unwrap(), newer);
 }
+
+// A certificate held with the platform's record of the site keeps that
+// record, read from the site's own statement, with the settings that wait
+// for comparison, whatever they wait for; holding it again changes nothing.
+// A record while nothing waits, of another site, or naming other entries is
+// refused before anything is written. Bug prevented: a record that goes
+// silently unused, an incomplete record taken as the platform holding
+// nothing, or a refused record leaving a new certificate held.
+#[tokio::test]
+async fn a_held_certificate_brings_the_platforms_record_for_comparison() {
+    use crate::site_recovery::{RecordError, RecordedAdmissions, RecordedEntry};
+    use sid_core::models::{AcceptedAdmission, EntryAdmission, PlatformAdmissions};
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    let record = |entries: Vec<RecordedEntry>| RecordedAdmissions {
+        organization: i.organization,
+        site: site_id(),
+        entries,
+    };
+    let statement = sid_fed::test_support::site_statement(
+        sid_fed::test_support::SITE_KEY,
+        i.organization.into_uuid(),
+        site_id(),
+        &i.mount,
+        2,
+    );
+    let full = record(vec![RecordedEntry {
+        mount: i.mount.clone(),
+        statement: Some(statement),
+    }]);
+    let hold = |recorded: RecordedAdmissions| {
+        i.site
+            .hold_with_platform_record(&i.admin, certificate.clone(), vec![], recorded)
+    };
+
+    assert!(matches!(
+        hold(full.clone()).await,
+        Err(FederationSiteError::NothingToCompare)
+    ));
+    assert_eq!(i.storage.site_enrollment().await.unwrap(), None);
+
+    let waiting = LoginSettings {
+        pending_comparison: Some(PendingComparison {
+            reason: ComparisonReason::NotAccepted,
+            platform: None,
+        }),
+        ..LoginSettings::default()
+    };
+    assert!(
+        i.storage
+            .set_login_settings(
+                &waiting,
+                None,
+                AuditEntry::system("test", "settings").into()
+            )
+            .await
+            .unwrap()
+    );
+    for (refused, case) in [
+        (
+            RecordedAdmissions {
+                site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+                ..full.clone()
+            },
+            "another site",
+        ),
+        (record(vec![]), "no entry"),
+    ] {
+        assert!(
+            matches!(
+                hold(refused).await,
+                Err(FederationSiteError::Record(
+                    RecordError::AnotherSite | RecordError::OtherMounts { .. }
+                ))
+            ),
+            "{case}"
+        );
+        assert_eq!(i.storage.site_enrollment().await.unwrap(), None, "{case}");
+    }
+
+    hold(full.clone()).await.unwrap();
+    hold(full).await.unwrap();
+    let kept = i.storage.login_settings().await.unwrap().unwrap();
+    assert_eq!(
+        kept.pending_comparison,
+        Some(PendingComparison {
+            reason: ComparisonReason::NotAccepted,
+            platform: Some(
+                PlatformAdmissions::new(vec![EntryAdmission {
+                    mount: i.mount.clone(),
+                    accepted: Some(AcceptedAdmission {
+                        revision: 2,
+                        allow_personal_profiles: true,
+                        allow_foreign_corporate_profiles: false,
+                        admitted_sources: Default::default(),
+                    }),
+                }])
+                .unwrap()
+            ),
+        })
+    );
+    let held = i.storage.site_enrollment().await.unwrap().unwrap();
+
+    // Another certificate held in its place: the record checked against the
+    // replaced one is dropped, and it is not kept for a certificate it was
+    // not checked against.
+    let other = SiteEnrollment {
+        certificate: vec![0x30, 0x00],
+        chain: vec![],
+    };
+    assert!(
+        i.storage
+            .set_site_enrollment(
+                &other,
+                Some(&held),
+                AuditEntry::system("test", "other").into()
+            )
+            .await
+            .unwrap()
+    );
+    i.site
+        .hold(&i.admin, certificate.clone(), vec![])
+        .await
+        .unwrap();
+    let dropped = i.storage.login_settings().await.unwrap().unwrap();
+    assert_eq!(
+        dropped.pending_comparison,
+        Some(PendingComparison {
+            reason: ComparisonReason::NotAccepted,
+            platform: None,
+        })
+    );
+    let kept_platform = kept.pending_comparison.unwrap().platform;
+    assert_eq!(
+        keep_platform_record(i.storage.as_ref(), &other, kept_platform, || {
+            AuditEntry::system("test", "keep")
+        })
+        .await
+        .unwrap(),
+        RecordKept::AnotherEnrollment
+    );
+    assert_eq!(i.storage.login_settings().await.unwrap().unwrap(), dropped);
+}
