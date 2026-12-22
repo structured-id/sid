@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.100](https://github.com/structured-id/sid/compare/v0.2.99...v0.2.100) - 2026-12-22
+
+### Fixed
+
+- *(oidc)* sign in at the request's issuer and show account sources ([#1188](https://github.com/structured-id/sid/pull/1188))
+
 ## [0.2.99](https://github.com/structured-id/sid/compare/v0.2.98...v0.2.99) - 2026-12-22
 
 ### Added
