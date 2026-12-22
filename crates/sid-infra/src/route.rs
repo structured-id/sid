@@ -269,6 +269,9 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
 #[derive(Debug, Clone, Default)]
 pub struct BrowserSurface {
     own_session: std::collections::HashSet<String>,
+    /// Pages of the host below the issuer (exact paths) that read the
+    /// browser's session, each registered by name.
+    session_pages: std::collections::HashSet<String>,
 }
 
 /// A host service named for a browser surface that its descriptor set does
@@ -300,6 +303,15 @@ impl BrowserSurface {
             own_session_methods(&pool, &service, &mut self.own_session);
         }
         Ok(self)
+    }
+
+    /// This surface with the host page at `path` (below the issuer, exact)
+    /// reading the browser's session and setting none. Only a page registered
+    /// here reads it: being a place the federated entry may return to does not
+    /// make a page one.
+    pub fn with_session_page(mut self, path: &str) -> Self {
+        self.session_pages.insert(path.to_owned());
+        self
     }
 
     /// Whether the browser RPC `method` (its gRPC path) admits the caller's
@@ -348,6 +360,7 @@ impl BrowserSurface {
         };
         let session = match endpoint {
             "/oauth2/authorize" => Some(SessionCookieUse::Read),
+            page if self.session_pages.contains(page) => Some(SessionCookieUse::Read),
             "/oauth2/end-session" => Some(SessionCookieUse::ReadAndClear),
             _ => match api_method(endpoint) {
                 Some(method)
@@ -405,7 +418,10 @@ static BUILTIN_SURFACE: std::sync::LazyLock<BrowserSurface> = std::sync::LazyLoc
         for service in pool.services() {
             own_session_methods(&pool, &service, &mut own_session);
         }
-        BrowserSurface { own_session }
+        BrowserSurface {
+            own_session,
+            session_pages: std::collections::HashSet::new(),
+        }
     }
     #[cfg(not(feature = "issuer-routes"))]
     BrowserSurface::default()
