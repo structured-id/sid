@@ -288,10 +288,12 @@ pub async fn concurrent_imports_under_one_period_all_land(store: &dyn OperationR
 
 /// A completion whose result is larger than the policy keeps is refused as
 /// exhausted and writes nothing, with or without a period; one exactly at
-/// the limit is recorded.
+/// the limit is recorded. A store starts with the limit every keyed command
+/// of this build completes within.
 pub async fn an_oversized_result_is_refused(store: &dyn OperationResultStore) {
-    let limit = usize::try_from(store.operation_period_policy().await.unwrap().result_bytes)
-        .expect("a result limit within memory");
+    let result_bytes = store.operation_period_policy().await.unwrap().result_bytes;
+    assert_eq!(result_bytes, sid_core::models::DEFAULT_RESULT_BYTES);
+    let limit = usize::try_from(result_bytes).expect("a result limit within memory");
     let period = store
         .current_operation_period(jiff::Timestamp::now(), jiff::SignedDuration::from_hours(1))
         .await

@@ -228,9 +228,9 @@ pub use oidc_issuer::{
     KeyActivationRefusal, KeyState, OidcIssuer, SigningAlgorithm,
 };
 pub use operation::{
-    IssuedOperationPeriod, OperationCompletion, OperationContext, OperationKey, OperationPeriod,
-    OperationPeriodPolicy, OperationPeriodRecord, OperationPeriodRefusal, OperationPeriodState,
-    OperationRecord, OperationResourceBinding,
+    DEFAULT_RESULT_BYTES, IssuedOperationPeriod, OperationCompletion, OperationContext,
+    OperationKey, OperationPeriod, OperationPeriodPolicy, OperationPeriodRecord,
+    OperationPeriodRefusal, OperationPeriodState, OperationRecord, OperationResourceBinding,
 };
 pub use organization::{OrgId, OrgStatus, OrgType, Organization, OrganizationReference};
 pub use password_history::{

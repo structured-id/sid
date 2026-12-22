@@ -816,7 +816,7 @@ CREATE TABLE IF NOT EXISTS operation_period_state (
     issued_through     INTEGER NOT NULL DEFAULT 0 CHECK (issued_through >= 0),
     acceptance_seconds INTEGER NOT NULL DEFAULT 3600 CHECK (acceptance_seconds > 0),
     retention_seconds  INTEGER NOT NULL DEFAULT 86400 CHECK (retention_seconds >= 0),
-    result_bytes       INTEGER NOT NULL DEFAULT 65536 CHECK (result_bytes > 0)
+    result_bytes       INTEGER NOT NULL DEFAULT 1048576 CHECK (result_bytes > 0)
 ) STRICT;
 INSERT OR IGNORE INTO operation_period_state (id) VALUES (1);
 

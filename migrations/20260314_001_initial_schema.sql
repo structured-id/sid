@@ -627,7 +627,7 @@ CREATE TABLE operation_period_state (
     acceptance_seconds bigint DEFAULT 3600 NOT NULL,
     retention_seconds bigint DEFAULT 86400 NOT NULL,
     -- The largest result one completion keeps.
-    result_bytes bigint DEFAULT 65536 NOT NULL,
+    result_bytes bigint DEFAULT 1048576 NOT NULL,
     CONSTRAINT operation_period_state_pkey PRIMARY KEY (id),
     CONSTRAINT operation_period_state_id_check CHECK (id),
     CONSTRAINT operation_period_state_issued_through_check CHECK (issued_through >= 0),

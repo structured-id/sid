@@ -202,3 +202,58 @@ async fn a_policy_change_names_both_requirements() {
     }
     assert_eq!(storage.login_settings().await.unwrap(), None);
 }
+
+/// The largest change the settings take, every source named with the longest
+/// name of four-byte characters and the widest status policy, is stored with
+/// its result, and its retry answers that result. Bug prevented: a valid
+/// list refused and rolled back because its recorded result outgrew the
+/// store's result limit.
+#[tokio::test]
+async fn the_largest_change_is_stored_with_its_result() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let settings = LoginSettingsAdmin::new(storage.clone());
+    let name = "\u{1D538}".repeat(MAX_SOURCE_NAME_CHARS);
+    let largest = || UpdateLoginSettingsRequest {
+        allow_personal_profiles: Some(true),
+        allow_foreign_corporate_profiles: Some(true),
+        admitted_source_organizations: Some(wire::AdmittedSourceOrganizations {
+            organizations: (0..MAX_ADMITTED_SOURCES)
+                .map(|_| wire::AdmittedSourceOrganization {
+                    organization: Some(OrgId::generate().into()),
+                    name: Some(name.clone()),
+                })
+                .collect(),
+        }),
+        status_policy: Some(wire::StatusPolicy {
+            issuer: Some(offline(true, Some(u64::MAX))),
+            authorities: Some(offline(true, Some(u64::MAX))),
+        }),
+        ..Default::default()
+    };
+    let request = largest();
+
+    let stored = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "largest").await,
+            request.clone(),
+        )
+        .await
+        .expect("the largest valid change is stored");
+    assert_eq!(
+        stored.admitted_source_organizations.len(),
+        MAX_ADMITTED_SOURCES
+    );
+    assert_eq!(settings.settings(&admin).await.unwrap(), stored);
+
+    let repeated = settings
+        .update(
+            &admin,
+            operation(storage.as_ref(), "largest").await,
+            request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated, stored);
+}

@@ -2415,7 +2415,7 @@ impl sid_plugin::OperationResultStore for MockStorage {
         Ok(sid_core::models::OperationPeriodPolicy {
             acceptance: jiff::SignedDuration::from_hours(1),
             retention: jiff::SignedDuration::from_hours(24),
-            result_bytes: 65_536,
+            result_bytes: sid_core::models::DEFAULT_RESULT_BYTES,
         })
     }
     async fn current_operation_period(
