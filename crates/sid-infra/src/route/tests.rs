@@ -223,6 +223,27 @@ fn an_enabled_host_service_reads_the_session_on_its_surface() {
     );
 }
 
+/// A host's page registered on the surface as reading the session receives
+/// the issuer's session cookie and may set none; the same path on a surface
+/// without that registration, SID's built-in one included, receives nothing.
+/// Bug prevented: an edge stripping the session from a host page the
+/// federated entry returns the signed-in browser to, so the page found no
+/// session and sent the browser to sign in again, in a loop.
+#[test]
+fn a_registered_host_page_reads_the_session_on_its_surface() {
+    let page = "/host-page";
+    let surface = BrowserSurface::default().with_session_page(page);
+    let cookies = surface.issuer_cookies(page);
+    assert_eq!(cookies.session, Some(SessionCookieUse::Read));
+    assert!(cookies.receives_session());
+    assert!(!cookies.sets_session());
+    assert_eq!(cookies.entry, None);
+    assert!(!cookies.account);
+    assert_eq!(surface.issuer_cookies("/host-page/other").session, None);
+    assert_eq!(surface.issuer_cookies("/other-page").session, None);
+    assert_eq!(BrowserSurface::builtin().issuer_cookies(page).session, None);
+}
+
 /// A console signing out of the installation's own session reads it and
 /// clears its cookie in the answer.
 /// Bug prevented: an edge reading the sign-out as a read only, stripping the

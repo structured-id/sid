@@ -679,6 +679,10 @@ pub struct CeHost {
     /// at their addressed mounts there. None for an installation entered at
     /// its issuers' own URLs.
     pub shared_entry: Option<url::Origin>,
+    /// Where the host addresses the issuers the installation keeps for other
+    /// organizations' federation sites; none for an installation whose
+    /// issuers are served wherever it is reached.
+    pub issuer_addressing: Option<Arc<dyn sid::projects::IssuerAddressing>>,
     /// What the creation of the installation's administrative Work also
     /// owes for its holder, committed with it; none owes nothing beyond the
     /// installation.
@@ -1627,7 +1631,11 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(sid::projects::SiteRegistrar {
             identities: identities.clone(),
             keys: key_manager.clone(),
-            base: issuer_base.clone(),
+            // A recipient's issuer sits beside the installation's own one,
+            // not below its path.
+            base: sid_authn::issuer::issuer_location(&local_issuer)
+                .context("the installation's issuer location")?,
+            addressing: host.issuer_addressing.clone(),
         }),
     ));
 

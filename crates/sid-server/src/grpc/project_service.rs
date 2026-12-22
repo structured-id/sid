@@ -112,6 +112,10 @@ fn refusal(e: ProjectError) -> Status {
         ProjectError::SiteEvidenceUnavailable(reason) => {
             dependency_unavailable("the platform's certificate status", reason)
         }
+        // The hosting platform did not record the issuer yet: retried.
+        ProjectError::IssuerAddressUnavailable(reason) => {
+            dependency_unavailable("the host's issuer addressing", reason)
+        }
         ProjectError::MissingField(field) => missing_field(field),
         ProjectError::InvalidField { field, reason } => invalid_field(field, reason),
         ProjectError::Metadata { field, message } => metadata_refusal(field, message),
