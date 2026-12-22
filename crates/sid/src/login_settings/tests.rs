@@ -298,13 +298,22 @@ async fn recovered(storage: &dyn StorageBackend, platform: bool) {
     );
 }
 
-/// Whether the publication of `revision` is owed.
-async fn publication_owed(storage: &dyn StorageBackend, revision: u64) -> bool {
+/// How many publications are owed now, claimed from the queue as a worker
+/// claims them.
+async fn publications_owed(storage: &dyn StorageBackend) -> usize {
     storage
-        .get_work(AdmissionPublication::Settings(revision).work().id)
+        .claim_work(
+            &[
+                sid_core::models::WorkKind::new(sid_core::models::SITE_ADMISSION_PUBLICATION_KIND)
+                    .unwrap(),
+            ],
+            "test",
+            100,
+            std::time::Duration::from_secs(60),
+        )
         .await
         .unwrap()
-        .is_some()
+        .len()
 }
 
 /// Settings waiting for comparison stay waiting through a change that does
@@ -343,8 +352,7 @@ async fn only_an_explicit_confirmation_ends_a_comparison() {
     assert_eq!(comparison.entries.len(), 2);
     assert_eq!(comparison.entries[0].accepted.as_ref().unwrap().revision, 2);
     assert!(comparison.entries[1].accepted.is_none());
-    assert!(!publication_owed(storage.as_ref(), unrelated.revision).await);
-    assert!(!publication_owed(storage.as_ref(), 2).await);
+    assert_eq!(publications_owed(storage.as_ref()).await, 0);
 
     let confirmed = settings
         .update(
@@ -362,7 +370,7 @@ async fn only_an_explicit_confirmation_ends_a_comparison() {
     assert_eq!(confirmed.comparison, None);
     assert_eq!(confirmed.revision, 2);
     assert!(confirmed.allow_personal_profiles);
-    assert!(publication_owed(storage.as_ref(), 2).await);
+    assert_eq!(publications_owed(storage.as_ref()).await, 1);
     assert_eq!(
         in_force(storage.as_ref()).await.unwrap().pending_comparison,
         None
@@ -392,7 +400,7 @@ async fn confirmed_changed_conditions_take_the_next_revision() {
         .await
         .unwrap();
     assert_eq!(confirmed.revision, 3);
-    assert!(publication_owed(storage.as_ref(), 3).await);
+    assert_eq!(publications_owed(storage.as_ref()).await, 1);
 }
 
 /// A confirmation is refused with nothing changed while the platform's
@@ -433,5 +441,5 @@ async fn a_confirmation_needs_a_waiting_comparison_and_its_record() {
     let held = in_force(storage.as_ref()).await.unwrap();
     assert!(held.pending_comparison.is_some());
     assert_eq!(held.revision, 0);
-    assert!(!publication_owed(storage.as_ref(), 1).await);
+    assert_eq!(publications_owed(storage.as_ref()).await, 0);
 }

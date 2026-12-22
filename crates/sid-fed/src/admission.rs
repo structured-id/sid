@@ -317,6 +317,22 @@ pub fn verify_admission(
 ) -> Result<VerifiedAdmission, AdmissionError> {
     let envelope = Envelope::parse_typed(jws, ADMISSION_TYP)?;
     let admission = Admission::read(&envelope.payload)?;
+    verify_read_admission(policy, purposes, &envelope, admission, anchors, at)
+}
+
+/// Verify `admission`, read from `envelope`, at `at`: its participant
+/// certificate on a path to one of `anchors` under `policy`, the site's
+/// signature with that certificate's key, and its scope and time. Status
+/// of the certificate is the caller's: a statement checked for comparison
+/// only reads none.
+pub fn verify_read_admission(
+    policy: &impl PathPolicy,
+    purposes: &PurposeProfile,
+    envelope: &Envelope,
+    admission: Admission,
+    anchors: &[Vec<u8>],
+    at: SystemTime,
+) -> Result<VerifiedAdmission, AdmissionError> {
     let participant = accept_participant(
         policy,
         purposes,
@@ -325,12 +341,24 @@ pub fn verify_admission(
         anchors,
         at,
     )?;
-    verify_site_signature(&envelope, &admission.certificate)?;
+    verify_site_signature(envelope, &admission.certificate)?;
     admission.within(&participant.participant, at)?;
     Ok(VerifiedAdmission {
         admission,
         participant,
     })
+}
+
+impl Admission {
+    /// When the site signed this statement: its `not_before`.
+    pub fn signed_at(&self) -> Result<SystemTime, AdmissionError> {
+        u64::try_from(self.not_before)
+            .ok()
+            .and_then(|second| {
+                SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(second))
+            })
+            .ok_or(AdmissionError::Time)
+    }
 }
 
 impl Admission {

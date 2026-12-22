@@ -405,8 +405,9 @@ impl LoginSettingsAdmin {
                 // A new revision owes the platform the site's statements of
                 // it, committed with it: a lost delivery is retried, and the
                 // settings are enforced here meanwhile.
-                if confirmed
-                    || (changed.pending_comparison.is_none() && changed.revision != held.revision)
+                if confirmed {
+                    audit.work.push(AdmissionPublication::Confirmation.work());
+                } else if changed.pending_comparison.is_none() && changed.revision != held.revision
                 {
                     audit
                         .work

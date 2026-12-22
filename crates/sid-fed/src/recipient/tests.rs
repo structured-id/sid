@@ -1698,4 +1698,23 @@ async fn an_enrolled_site_stands_by_its_generations_list() {
         ));
         assert!(!refused.undecided());
     }
+
+    // What the site stated then is still read, for comparison only, though
+    // its certificate was withdrawn since; another key's signature is not.
+    let recorded = recipient
+        .read_recorded_admission(&admission_by(SITE))
+        .await
+        .unwrap();
+    assert_eq!(recorded.admission.revision, 4);
+    assert_eq!(recorded.participant.participant.site, site());
+    let forged = recipient
+        .read_recorded_admission(&admission_by(HOLDER))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        forged,
+        RecipientError::Admission(crate::admission::AdmissionError::Envelope(
+            PresentationError::Signature
+        ))
+    ));
 }

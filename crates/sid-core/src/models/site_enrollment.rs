@@ -33,23 +33,33 @@ pub enum AdmissionPublication<'a> {
     Settings(u64),
     /// This certificate was held: a first enrollment or a renewal.
     Enrollment(&'a SiteEnrollment),
+    /// The administrator confirmed settings that waited for comparison with
+    /// the platform's record. Each confirmation is its own publication, even
+    /// at a revision published before; the command that confirms is run
+    /// once per operation, so a replay owes nothing new.
+    Confirmation,
 }
 
 impl AdmissionPublication<'_> {
     /// The durable work that publishes the statements in force when it runs.
-    /// Its id follows from the change, so committing the same change again
-    /// owes nothing new.
+    /// A settings or certificate change names its work, so committing the
+    /// same change again owes nothing new.
     pub fn work(self) -> NewWork {
         let name = match self {
-            Self::Settings(revision) => [b"settings:".as_slice(), &revision.to_be_bytes()].concat(),
-            Self::Enrollment(enrollment) => {
-                [b"enrollment:".as_slice(), &enrollment.certificate].concat()
+            Self::Settings(revision) => {
+                Some([b"settings:".as_slice(), &revision.to_be_bytes()].concat())
             }
+            Self::Enrollment(enrollment) => {
+                Some([b"enrollment:".as_slice(), &enrollment.certificate].concat())
+            }
+            Self::Confirmation => None,
         };
         let kind =
             WorkKind::new(SITE_ADMISSION_PUBLICATION_KIND).expect("the publication kind is valid");
         let mut work = NewWork::new(kind, Vec::new());
-        work.id = WorkId(Uuid::new_v5(&PUBLICATION_NAMESPACE, &name));
+        if let Some(name) = name {
+            work.id = WorkId(Uuid::new_v5(&PUBLICATION_NAMESPACE, &name));
+        }
         work.max_attempts = SITE_ADMISSION_PUBLICATION_ATTEMPTS;
         work
     }

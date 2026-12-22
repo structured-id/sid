@@ -525,21 +525,38 @@ impl FederationSite {
 
     /// Mark the settings `published` as not taken by the platform: they stay
     /// in force here, and wait for the administrator's comparison before the
-    /// site states them again. Settings changed since are a newer revision
-    /// with a publication of their own, and are left as they are.
-    async fn not_accepted(&self, published: &LoginSettings) -> Result<(), FederationSiteError> {
-        let marked = LoginSettings {
-            pending_comparison: Some(PendingComparison {
-                reason: ComparisonReason::NotAccepted,
-                platform: None,
-            }),
-            ..published.clone()
-        };
-        let audit = AuditEntry::system("site_admission.not_accepted", "login_settings");
-        self.storage
-            .set_login_settings(&marked, Some(published), audit.into())
-            .await?;
-        Ok(())
+    /// site states them again. A rename since keeps the admission stated and
+    /// is kept with the mark; settings changed since in what they admit, or
+    /// already waiting, are left as they are: a newer revision owes its own
+    /// publication.
+    pub(crate) async fn not_accepted(
+        &self,
+        published: &LoginSettings,
+    ) -> Result<(), FederationSiteError> {
+        for _ in 0..WRITE_ATTEMPTS {
+            let Some(held) = self.storage.login_settings().await? else {
+                return Ok(());
+            };
+            if held.pending_comparison.is_some() || !held.same_admission(published) {
+                return Ok(());
+            }
+            let marked = LoginSettings {
+                pending_comparison: Some(PendingComparison {
+                    reason: ComparisonReason::NotAccepted,
+                    platform: None,
+                }),
+                ..held.clone()
+            };
+            let audit = AuditEntry::system("site_admission.not_accepted", "login_settings");
+            if self
+                .storage
+                .set_login_settings(&marked, Some(&held), audit.into())
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(FederationSiteError::Contended)
     }
 
     /// The statement of `mount` under the held certificate `held`, accepted
