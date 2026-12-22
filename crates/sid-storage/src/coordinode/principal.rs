@@ -415,6 +415,62 @@ impl CoordinodeBackend {
         self.read(move |tx| held_by(tx, holder)).await
     }
 
+    /// The claims of every profile of a page: their bindings, then the
+    /// principals they bind, each read a bounded batch of ids per statement
+    /// (on a CoordiNode server each statement is a round trip), not one
+    /// statement per profile and per binding.
+    pub(super) async fn principals_of_profiles(
+        &self,
+        holders: &[ProfileId],
+    ) -> SidResult<Vec<Principal>> {
+        /// Ids per statement: bounds the statement's parameters.
+        const BATCH: usize = 1024;
+        let holders = holders.to_vec();
+        self.read(move |tx| {
+            let mut claims = Vec::new();
+            for batch in holders.chunks(BATCH) {
+                let rows = tx.run(
+                    &format!(
+                        "MATCH (b:SidPrincipalBinding) WHERE b.profile_id IN $holders RETURN {BINDING}"
+                    ),
+                    Params::default().with(
+                        "holders",
+                        Value::Array(batch.iter().map(|h| profile_value(*h)).collect()),
+                    ),
+                )?;
+                for row in &rows {
+                    claims.push(binding(row)?);
+                }
+            }
+            let mut ids: Vec<PrincipalId> = claims.iter().map(|c| c.principal_id).collect();
+            ids.sort_unstable_by_key(|id| id.0);
+            ids.dedup();
+            let mut entities = std::collections::HashMap::with_capacity(ids.len());
+            for batch in ids.chunks(BATCH) {
+                let rows = tx.run(
+                    &format!("MATCH (p:SidPrincipal) WHERE p.id IN $ids RETURN {ENTITY}"),
+                    Params::default().with(
+                        "ids",
+                        Value::Array(batch.iter().map(|id| uuid(&id.0)).collect()),
+                    ),
+                )?;
+                for row in &rows {
+                    let found = entity(row)?;
+                    entities.insert(found.id, found);
+                }
+            }
+            Ok(claims
+                .iter()
+                .filter_map(|claim| {
+                    entities
+                        .get(&claim.principal_id)
+                        .map(|found| claimed(found.clone(), claim))
+                })
+                .collect())
+        })
+        .await
+    }
+
     pub(super) async fn get_profile_by_principal(
         &self,
         principal_type: PrincipalType,

@@ -5014,6 +5014,173 @@ async fn test_admin_list_profiles_carries_primary_email() {
     assert_eq!(row.email.as_deref(), Some("listed@sid.example.com"));
 }
 
+/// The administrator's user list and card tell an external account from the
+/// installation's own profile: a federated record carries the source it was
+/// admitted from (Personal, or a Corporate organization with the
+/// installation's own label), an own Corporate Profile whose holder's
+/// subject is assigned carries none, nor does a federated record without an
+/// assigned subject (unknown, never Personal); a local account lists its
+/// login handles, and no row exposes a federated subject. The user reading
+/// their own profile gets no administrative labels.
+/// Bug prevented: nameless rows the administrator could not tell apart, an
+/// own Corporate Profile shown as an external account, a missing source
+/// shown as Personal.
+#[tokio::test]
+async fn test_admin_view_tells_external_accounts_apart() {
+    use sid_core::models::{LoginSettings, OrgId, Origin, Principal, ProfileType, SourceNames};
+    use sid_proto::sid::v1::federated_source::Origin as Wire;
+
+    const ISSUER: &str = "https://issuer.sid.example.com";
+    let federated = |tag: &str| {
+        let mut p = Profile::new(None::<String>);
+        p.profile_type = ProfileType::Federated;
+        p.given_name = Some(tag.to_string());
+        p
+    };
+    let personal = federated("personal");
+    let corporate = federated("corporate");
+    let unassigned = federated("unassigned");
+    let mut own = Profile::new(None::<String>);
+    own.profile_type = ProfileType::Corporate;
+    let local = Profile::new(Some("local-user"));
+    let svc = TestServices::new(
+        MockStorage::unclaimed()
+            .with_profile(personal.clone())
+            .with_profile(corporate.clone())
+            .with_profile(unassigned.clone())
+            .with_profile(own.clone())
+            .with_profile(local.clone()),
+    );
+    let org = OrgId::generate();
+    let save = async |p: Principal| {
+        svc.storage
+            .save_principal(&p, AuditEntry::system("test", "principal").into())
+            .await
+            .unwrap();
+    };
+    save(Principal::new_admitted_subject(
+        personal.id,
+        ISSUER,
+        "subject-personal",
+        Origin::Personal,
+    ))
+    .await;
+    save(Principal::new_admitted_subject(
+        corporate.id,
+        ISSUER,
+        "subject-corporate",
+        Origin::Corporate(org),
+    ))
+    .await;
+    // The holder's subject of the installation's own Corporate Profile.
+    save(Principal::new_admitted_subject(
+        own.id,
+        ISSUER,
+        "subject-own",
+        Origin::Personal,
+    ))
+    .await;
+    // `unassigned` holds no subject: its source is unknown.
+    save(Principal::new_email(local.id, "local@sid.example.com")).await;
+    // A physical factor is no display identifier.
+    save(Principal::new(
+        local.id,
+        sid_core::models::PrincipalType::NfcTag,
+        "nfc-tag-local".to_string(),
+    ))
+    .await;
+    let sources = vec![org].try_into().unwrap();
+    let names = SourceNames::default()
+        .after(&sources, &[(org, Some("Acme branch".to_string()))])
+        .unwrap();
+    svc.storage
+        .set_login_settings(
+            &LoginSettings {
+                allow_personal_profiles: true,
+                allow_foreign_corporate_profiles: true,
+                admitted_sources: sources,
+                status_policy: Default::default(),
+                revision: 1,
+                source_names: names,
+            },
+            None,
+            AuditEntry::system("test", "login_settings").into(),
+        )
+        .await
+        .unwrap();
+
+    let listed = svc
+        .identity
+        .list_profiles(admin_request(
+            &svc,
+            ListProfilesRequest {
+                page_size: 100,
+                page_token: String::new(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .profiles;
+    let row = |id: sid_core::models::ProfileId| {
+        listed
+            .iter()
+            .find(|p| p.id == Some(id.into()))
+            .expect("listed")
+            .clone()
+    };
+    let personal_row = row(personal.id);
+    assert_eq!(
+        personal_row.federated_source.and_then(|s| s.origin),
+        Some(Wire::Personal(()))
+    );
+    let corporate_source = row(corporate.id).federated_source.expect("a source");
+    assert_eq!(
+        corporate_source.origin,
+        Some(Wire::CorporateOrg(org.into()))
+    );
+    assert_eq!(
+        corporate_source.local_source_name.as_deref(),
+        Some("Acme branch")
+    );
+    assert_eq!(row(own.id).federated_source, None, "own Corporate Profile");
+    assert_eq!(row(unassigned.id).federated_source, None, "unknown source");
+    let local_row = row(local.id);
+    assert_eq!(local_row.federated_source, None);
+    assert_eq!(
+        local_row
+            .principals
+            .iter()
+            .map(|p| p.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["local@sid.example.com"]
+    );
+    assert!(
+        listed
+            .iter()
+            .flat_map(|p| &p.principals)
+            .all(|p| !p.value.contains("subject-")),
+        "a federated subject was exposed"
+    );
+    assert_eq!(local_row.last_login_at, None, "no sign-in record is kept");
+
+    // The card shows the same as the row.
+    let card = svc
+        .identity
+        .get_profile(admin_request(
+            &svc,
+            GetProfileRequest {
+                identifier: Some(get_profile_request::Identifier::Id(corporate.id.into())),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .profile
+        .unwrap();
+    assert_eq!(card.federated_source, Some(corporate_source));
+}
+
 #[tokio::test]
 async fn test_admin_delete_profile() {
     let profile = test_profile();

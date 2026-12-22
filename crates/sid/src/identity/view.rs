@@ -78,9 +78,81 @@ pub(crate) fn profile_to_proto_with_contacts(
         visibility: visibility.into(),
         created_at: Some(to_timestamp(p.created_at)),
         updated_at: Some(to_timestamp(p.updated_at)),
+        // No record of a sign-in into the profile is kept: unknown, never
+        // "has not signed in".
         last_login_at: None,
         principals: vec![],
+        federated_source: None,
     }
+}
+
+/// `p` as an administrator sees it in the user list and card: with its
+/// primary contacts, its login names among `principals` (the principals
+/// bound to `p`, and only those), and,
+/// for a federated record, the source it was admitted from, labelled with
+/// the installation's own `names`.
+pub(crate) fn administered_profile(
+    p: &Profile,
+    primary_email: Option<&ProfileEmail>,
+    primary_phone: Option<&ProfilePhone>,
+    principals: &[sid_core::models::Principal],
+    names: &sid_core::models::SourceNames,
+) -> Result<v1::Profile, IdentityError> {
+    use sid_core::models::PrincipalType;
+
+    let mut profile = profile_to_proto_with_contacts(p, primary_email, primary_phone);
+    // Only the login names an administrator can read: a physical or
+    // biometric factor's value is no display identifier, and a federated
+    // subject is no login name.
+    for principal in principals.iter().filter(|q| {
+        matches!(
+            q.principal_type,
+            PrincipalType::Email | PrincipalType::Phone | PrincipalType::Username
+        )
+    }) {
+        if let Some(handle) = principal_to_proto(principal)? {
+            profile.principals.push(handle);
+        }
+    }
+    profile.federated_source = federated_source(p, principals, names)?;
+    Ok(profile)
+}
+
+/// Where the installation admitted federated record `p` from: the origin of
+/// the outside identity assigned to it. Only a record of type Federated has
+/// one (the installation's own Corporate Profile, whose holder's subject is
+/// assigned too, is no external account), and only while a subject is
+/// assigned to it: without one the source is unknown, never Personal. The
+/// subject itself and its issuer are never given.
+fn federated_source(
+    p: &Profile,
+    principals: &[sid_core::models::Principal],
+    names: &sid_core::models::SourceNames,
+) -> Result<Option<v1::FederatedSource>, IdentityError> {
+    use sid_core::models::{Origin, PrincipalEntity, PrincipalType, ProfileType};
+    use v1::federated_source::Origin as Wire;
+
+    if p.profile_type != ProfileType::Federated {
+        return Ok(None);
+    }
+    let Some(subject) = principals.iter().find(|q| {
+        q.principal_type == PrincipalType::FederatedSubject && q.assigned_profile_id == Some(p.id)
+    }) else {
+        return Ok(None);
+    };
+    let origin = PrincipalEntity::from(subject)
+        .admitted_origin()
+        .map_err(|e| internal("admitted origin", e))?;
+    Ok(Some(match origin {
+        Origin::Personal => v1::FederatedSource {
+            origin: Some(Wire::Personal(())),
+            local_source_name: None,
+        },
+        Origin::Corporate(org) => v1::FederatedSource {
+            origin: Some(Wire::CorporateOrg(org.into())),
+            local_source_name: names.get(org).map(str::to_owned),
+        },
+    }))
 }
 
 /// `p` as a login handle its holder manages; none for a federated subject,

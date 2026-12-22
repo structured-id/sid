@@ -398,6 +398,11 @@ pub trait StorageBackend:
     /// Get all principals bound to a profile.
     async fn get_principals_by_profile(&self, profile_id: ProfileId) -> Result<Vec<Principal>>;
 
+    /// The principals bound to each of `profile_ids`, read in one batch (a
+    /// listing page), not one read per profile: each with the profile of its
+    /// binding in [`Principal::profile_id`]. Order unspecified.
+    async fn principals_of_profiles(&self, profile_ids: &[ProfileId]) -> Result<Vec<Principal>>;
+
     /// The profile a principal is assigned to, while that profile still
     /// claims it. Other claimants are never returned.
     async fn get_profile_by_principal(

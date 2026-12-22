@@ -112,6 +112,54 @@ pub async fn test_claimant_view_carries_no_proof(backend: &dyn StorageBackend) {
     assert!(held.verified, "the holder lost sight of its proof");
 }
 
+/// A page's batch read gives each listed profile exactly what reading that
+/// profile alone gives (a claimant's view without the holder's proof), and
+/// nothing of a profile not asked for. Bug prevented: a listing page that
+/// showed another account's handles, or a claim as verified.
+pub async fn test_principals_of_profiles_match_each_profile(backend: &dyn StorageBackend) {
+    let value = address();
+    let holder = verified_holder(backend, &value).await;
+    let claimant = profile(backend, "claimant").await;
+    claim(backend, &claimant, &value).await;
+    let other = profile(backend, "other").await;
+    claim(backend, &other, &address()).await;
+    let empty = profile(backend, "empty").await;
+
+    let page = backend
+        .principals_of_profiles(&[holder.id, claimant.id, empty.id])
+        .await
+        .unwrap();
+    assert!(
+        page.iter().all(|p| p.profile_id != other.id),
+        "a profile not asked for was read"
+    );
+    let view = |principals: Vec<Principal>| {
+        let mut seen: Vec<(String, bool)> = principals
+            .into_iter()
+            .map(|p| (p.value, p.verified))
+            .collect();
+        seen.sort();
+        seen
+    };
+    for asked in [holder.id, claimant.id, empty.id] {
+        let alone = backend.get_principals_by_profile(asked).await.unwrap();
+        let batched = page
+            .iter()
+            .filter(|p| p.profile_id == asked)
+            .cloned()
+            .collect();
+        assert_eq!(view(batched), view(alone), "profile {asked}");
+    }
+    assert!(
+        backend
+            .principals_of_profiles(&[])
+            .await
+            .unwrap()
+            .is_empty(),
+        "no profiles asked, none read"
+    );
+}
+
 /// A user name is a login handle, never shared: another account claiming it
 /// is refused and the holder's entity stays as it was.
 pub async fn test_login_handle_claim_is_conflict(backend: &dyn StorageBackend) {

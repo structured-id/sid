@@ -45,8 +45,8 @@ use crate::wire::{FieldError, to_timestamp, wire_id};
 mod view;
 
 use view::{
-    credential_to_proto, device_to_proto, export_status_to_proto, principal_to_proto,
-    profile_to_proto_with_contacts,
+    administered_profile, credential_to_proto, device_to_proto, export_status_to_proto,
+    principal_to_proto, profile_to_proto_with_contacts,
 };
 
 /// Profiles per ListProfiles page when the request names no size.
@@ -876,6 +876,11 @@ impl Identity {
             None => return Err(IdentityError::MissingField("identifier")),
         };
         let p = profile?.ok_or(IdentityError::ProfileNotFound(named))?;
+        // An administrator reads the card the user list links to; a user
+        // reading their own profile sees no administrative labels.
+        if caller.is_admin() {
+            return self.administered_response(p).await;
+        }
         self.profile_response(p).await
     }
 
@@ -1076,12 +1081,58 @@ impl Identity {
             .into_iter()
             .map(|p| (p.profile_id, p))
             .collect();
+        // Their login handles and admitted sources, one batch for the page,
+        // as the card shows them.
+        let mut principals: HashMap<ProfileId, Vec<sid_core::models::Principal>> =
+            HashMap::with_capacity(ids.len());
+        for principal in self.storage.principals_of_profiles(&ids).await? {
+            principals
+                .entry(principal.profile_id)
+                .or_default()
+                .push(principal);
+        }
+        let names = self.source_names().await?;
         Ok(ListProfilesResponse {
             profiles: profiles
                 .iter()
-                .map(|p| profile_to_proto_with_contacts(p, emails.get(&p.id), phones.get(&p.id)))
-                .collect(),
+                .map(|p| {
+                    administered_profile(
+                        p,
+                        emails.get(&p.id),
+                        phones.get(&p.id),
+                        principals.get(&p.id).map_or(&[], Vec::as_slice),
+                        &names,
+                    )
+                })
+                .collect::<Result<_, _>>()?,
             next_page_token,
+        })
+    }
+
+    /// The installation's own labels for the organizations it admits.
+    async fn source_names(&self) -> Result<sid_core::models::SourceNames, IdentityError> {
+        Ok(self
+            .storage
+            .login_settings()
+            .await?
+            .map(|settings| settings.source_names)
+            .unwrap_or_default())
+    }
+
+    /// `p` as the administrator's card shows it, as its row in the user
+    /// list does.
+    async fn administered_response(&self, p: Profile) -> Result<GetProfileResponse, IdentityError> {
+        let (primary_email, primary_phone) = self.primary_contacts(p.id).await?;
+        let principals = self.storage.get_principals_by_profile(p.id).await?;
+        let names = self.source_names().await?;
+        Ok(GetProfileResponse {
+            profile: Some(administered_profile(
+                &p,
+                primary_email.as_ref(),
+                primary_phone.as_ref(),
+                &principals,
+                &names,
+            )?),
         })
     }
 
