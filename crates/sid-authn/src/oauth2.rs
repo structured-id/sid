@@ -436,7 +436,10 @@ impl OAuth2Server {
             used: false,
             session_id: None,
             authentication,
-            // Made by the authorization endpoint, for a foreign recipient.
+            // Made by the authorization endpoint for a foreign recipient, with
+            // the issuing site's enrollment beside it: the issuer's own when it
+            // presents directly, the one the platform registered when it
+            // relays another organization's presentation.
             presentation: None,
             issuer_site: None,
         };
