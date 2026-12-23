@@ -888,6 +888,8 @@ pub struct AuthCodeRow {
     pub elevation_level: Option<String>,
     pub elevation_until: Option<PgTime>,
     pub presentation: Option<Vec<u8>>,
+    pub issuer_site_certificate: Option<Vec<u8>>,
+    pub issuer_site_chain: Option<Vec<u8>>,
     pub external_sign_in: Option<String>,
 }
 
@@ -915,6 +917,14 @@ impl AuthCodeRow {
             used: self.used,
             session_id: self.session_id,
             presentation: self.presentation,
+            issuer_site: self
+                .issuer_site_certificate
+                .map(|certificate| {
+                    let chain = self.issuer_site_chain.unwrap_or_default();
+                    sid_core::models::SiteEnrollment::from_stored(certificate, &chain)
+                        .ok_or_else(|| SidError::Storage("column issuer_site: malformed".into()))
+                })
+                .transpose()?,
         })
     }
 }

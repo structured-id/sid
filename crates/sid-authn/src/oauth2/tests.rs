@@ -502,7 +502,7 @@ async fn test_issue_tokens() {
             Some("nonce123"),
             None,
             None,
-            Some(IdTokenSource { presentation: None }),
+            Some(IdTokenSource::default()),
         )
         .expect("Token issuance should succeed");
 
@@ -598,6 +598,10 @@ async fn the_id_token_alone_carries_the_binding_presentation() {
             None,
             Some(IdTokenSource {
                 presentation: Some(&presentation),
+                issuer_site: Some(&sid_core::models::SiteEnrollment {
+                    certificate: vec![0x30, 0x00],
+                    chain: vec![vec![0x30, 0x01, 0x05]],
+                }),
             }),
         )
         .unwrap();
@@ -607,10 +611,20 @@ async fn the_id_token_alone_carries_the_binding_presentation() {
         id_token[crate::federated_entry::PRESENTATION_CLAIM],
         presentation
     );
+    // The issuing site goes beside it, in the x5c form the receiver reads.
+    assert_eq!(
+        id_token[crate::federated_entry::ISSUER_SITE_CLAIM],
+        serde_json::json!(["MAA=", "MAEF"])
+    );
     let access_token = payload(&response.access_token);
     assert!(
         access_token
             .get(crate::federated_entry::PRESENTATION_CLAIM)
+            .is_none()
+    );
+    assert!(
+        access_token
+            .get(crate::federated_entry::ISSUER_SITE_CLAIM)
             .is_none()
     );
 }

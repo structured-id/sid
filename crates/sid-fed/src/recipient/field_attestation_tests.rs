@@ -128,6 +128,7 @@ async fn accept(
     recipient
         .accept_presentation(
             jws,
+            None,
             &Expected {
                 recipient: recipient_org(),
                 binding: None,
@@ -468,6 +469,7 @@ async fn the_sources_signature_is_checked_by_the_compositions_verdict() {
     recipient
         .accept_presentation(
             &jws,
+            None,
             &Expected {
                 recipient: recipient_org(),
                 binding: None,

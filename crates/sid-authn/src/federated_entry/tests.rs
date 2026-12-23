@@ -1351,3 +1351,34 @@ fn basic_credentials_are_form_encoded() {
     assert_eq!(form_encode("a b:c/d"), "a+b%3Ac%2Fd");
     assert_eq!(form_encode("plain-id_1.2~"), "plain-id_1.2%7E");
 }
+
+// The issuing site beside a presentation is read as the x5c array it is
+// sent as: its certificate first, the issuers above it after; none sent is
+// none; anything else, a chain longer than an enrollment holds included, is
+// refused rather than read as some other address. Bug prevented: a
+// malformed value silently dropped or partly read, sending the status read
+// to the wrong place.
+#[test]
+fn the_issuing_site_is_read_as_its_certificates() {
+    assert_eq!(issuer_site(None).unwrap(), None);
+    assert_eq!(
+        issuer_site(Some(&json!(["MAA=", "MAEF"]))).unwrap(),
+        Some(SiteEnrollment {
+            certificate: vec![0x30, 0x00],
+            chain: vec![vec![0x30, 0x01, 0x05]],
+        })
+    );
+    let too_many = vec![json!("MAA="); sid_core::models::site_enrollment::MAX_CHAIN + 2];
+    for malformed in [
+        json!([]),
+        json!("MAA="),
+        json!(["MAA=", 5]),
+        json!(["not base64!"]),
+        json!(too_many),
+    ] {
+        assert!(
+            matches!(issuer_site(Some(&malformed)), Err(EntryError::Token(_))),
+            "{malformed}"
+        );
+    }
+}

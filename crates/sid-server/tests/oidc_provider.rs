@@ -6569,7 +6569,7 @@ impl Browser {
                 &self.user.profile.id.to_string(),
                 &session,
                 None,
-                None,
+                sid_authn::oauth2::IdTokenSource::default(),
             )
             .unwrap();
         (session, id_token)

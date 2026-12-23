@@ -61,7 +61,8 @@ const CODE: &str = "a.code_hash AS code_hash, a.profile_id AS profile_id,
     a.amr AS amr, a.assurance_level AS assurance_level, a.elevation_level AS elevation_level,
     a.elevation_until AS elevation_until, a.expires_at AS expires_at,
     a.created_at AS created_at, a.used AS used, a.session_id AS session_id,
-    a.presentation AS presentation, a.external_sign_in AS external_sign_in";
+    a.presentation AS presentation, a.issuer_site_certificate AS issuer_site_certificate,
+    a.issuer_site_chain AS issuer_site_chain, a.external_sign_in AS external_sign_in";
 
 const GENERATION: &str = "g.id AS id, g.session_id AS session_id, g.key_jkt AS key_jkt,
     g.expires_at AS expires_at, g.created_at AS created_at, g.exchange AS exchange,
@@ -881,6 +882,13 @@ fn code(row: &Row) -> SidResult<AuthorizationCode> {
         used: get_bool(row, "used")?,
         session_id: get_opt_id(row, "session_id")?,
         presentation: get_opt_bytes(row, "presentation")?,
+        issuer_site: get_opt_bytes(row, "issuer_site_certificate")?
+            .map(|certificate| {
+                let chain = get_opt_bytes(row, "issuer_site_chain")?.unwrap_or_default();
+                sid_core::models::SiteEnrollment::from_stored(certificate, &chain)
+                    .ok_or_else(|| SidError::Storage("issuer_site: malformed".into()))
+            })
+            .transpose()?,
     })
 }
 
@@ -1965,6 +1973,9 @@ pub(super) fn store_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidRe
 
 /// Store `code` in `tx` as given, its redemption included.
 fn insert_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidResult<()> {
+    if let Some(site) = &code.issuer_site {
+        site.check()?;
+    }
     tx.run(
         "CREATE (a:SidAuthCode {code_hash: $hash, profile_id: $profile_id,
             client_id: $client_id, redirect_uri: $redirect_uri, scopes: $scopes,
@@ -1974,12 +1985,25 @@ fn insert_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidResult<()> {
             authenticated_at: $authenticated_at, amr: $amr,
             assurance_level: $assurance_level, elevation_level: $elevation_level,
             elevation_until: $elevation_until, presentation: $presentation,
-            external_sign_in: $external_sign_in})",
+            issuer_site_certificate: $issuer_site_certificate,
+            issuer_site_chain: $issuer_site_chain, external_sign_in: $external_sign_in})",
         grant_authentication_params(
             Params::default()
                 .with(
                     "presentation",
                     code.presentation.clone().map_or(Value::Null, Value::Binary),
+                )
+                .with(
+                    "issuer_site_certificate",
+                    code.issuer_site
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::Binary(s.certificate.clone())),
+                )
+                .with(
+                    "issuer_site_chain",
+                    code.issuer_site
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::Binary(s.chain_bytes())),
                 )
                 .with("hash", Value::Binary(code.code_hash.clone()))
                 .with("profile_id", profile_value(code.profile_id))

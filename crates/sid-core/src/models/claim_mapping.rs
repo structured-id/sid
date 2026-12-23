@@ -48,6 +48,14 @@ pub enum ClaimTransform {
 /// federated entry. The issuer places it, in the ID Token alone.
 pub const PRESENTATION_CLAIM: &str = "https://structured.id/claims/binding-presentation";
 
+/// The ID Token claim beside [`PRESENTATION_CLAIM`] that carries the
+/// participant certificate of the installation that issued the presented
+/// passport, as an `x5c` array (RFC 7517 §4.7: standard base64 DER, the
+/// participant certificate first, then its issuers). It only says where that
+/// organization's publication is read; the recipient verifies it as any
+/// participant certificate and it grants nothing.
+pub const ISSUER_SITE_CLAIM: &str = "https://structured.id/claims/binding-issuer-site";
+
 /// The token fields the issuer owns: identity and routing, validity, session
 /// and token identity, authentication evidence, key and delegation binding,
 /// effective authorization, the protocol's own fields (RFC 7519 §4.1,
@@ -56,6 +64,7 @@ pub const PRESENTATION_CLAIM: &str = "https://structured.id/claims/binding-prese
 /// whether or not a given token carries it.
 pub const SYSTEM_TOKEN_FIELDS: &[&str] = &[
     PRESENTATION_CLAIM,
+    ISSUER_SITE_CLAIM,
     "iss",
     "sub",
     "aud",

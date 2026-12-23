@@ -230,6 +230,7 @@ async fn accept(
     recipient
         .accept_presentation(
             jws,
+            None,
             &Expected {
                 recipient: recipient_org(),
                 binding: None,

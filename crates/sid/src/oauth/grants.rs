@@ -235,7 +235,10 @@ impl GrantHost for ProfileGrant<'_> {
         Ok(AccountClaims {
             sub,
             roles,
-            id_token: Some(IdTokenAccount { presentation: None }),
+            id_token: Some(IdTokenAccount {
+                presentation: None,
+                issuer_site: None,
+            }),
             custom_claims,
         })
     }
@@ -826,7 +829,7 @@ impl OAuth {
                 None,
                 dpop_binding.as_ref(),
                 None,
-                Some(IdTokenSource { presentation: None }),
+                Some(IdTokenSource::default()),
             )
             .map_err(|e| internal("issue tokens", e))?;
         // The code, the session and the refresh token are committed

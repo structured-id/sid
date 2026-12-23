@@ -77,12 +77,16 @@ pub struct IdTokenAccount {
     /// when the client is a SID installation's federation client and the
     /// holder's executor made one for it; carried in the ID token only.
     pub presentation: Option<serde_json::Value>,
+    /// The enrollment of the installation that issued that presentation's
+    /// passport, received with it.
+    pub issuer_site: Option<sid_core::models::SiteEnrollment>,
 }
 
 impl IdTokenAccount {
     fn source(&self) -> IdTokenSource<'_> {
         IdTokenSource {
             presentation: self.presentation.as_ref(),
+            issuer_site: self.issuer_site.as_ref(),
         }
     }
 }
@@ -452,6 +456,7 @@ pub async fn redeem_code<H: GrantHost>(
                 "the code's presentation is not JSON: {e}"
             )))
         })?);
+        id_token.issuer_site = exchanged.issuer_site().cloned();
     }
     // The session keeps who its tokens name the user as, for the logout it
     // owes this client when it ends.

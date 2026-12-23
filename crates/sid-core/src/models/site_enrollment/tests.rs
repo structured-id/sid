@@ -63,3 +63,17 @@ fn an_enrollment_is_bounded() {
     stored.extend_from_slice(&over[4..]);
     assert_eq!(SiteEnrollment::chain_from_bytes(&stored), None);
 }
+
+// What a store kept reads back as the same enrollment, and a kept value no
+// store writes (an empty certificate, a malformed chain) reads as none.
+// Bug prevented: a damaged row taken for an issuing site's address.
+#[test]
+fn a_stored_enrollment_reads_back_whole() {
+    let enrollment = enrolled(vec![vec![2], vec![3, 3]]);
+    assert_eq!(
+        SiteEnrollment::from_stored(enrollment.certificate.clone(), &enrollment.chain_bytes()),
+        Some(enrollment)
+    );
+    assert_eq!(SiteEnrollment::from_stored(vec![], &[]), None);
+    assert_eq!(SiteEnrollment::from_stored(vec![1], &[0, 0, 0, 9, 1]), None);
+}

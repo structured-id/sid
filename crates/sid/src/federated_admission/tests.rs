@@ -176,6 +176,7 @@ impl Installed {
             subject,
             Pending {
                 presentation,
+                issuer_site: None,
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &[],
@@ -198,6 +199,7 @@ impl Installed {
             subject,
             Pending {
                 presentation: Some(presentation),
+                issuer_site: None,
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &[],
@@ -500,6 +502,7 @@ impl Installed {
             subject,
             Pending {
                 presentation: Some(&jws),
+                issuer_site: None,
                 challenge: CHALLENGE,
                 verifier_context: &self.connection.callback,
                 claims: &claims,
@@ -566,6 +569,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
                 subject,
                 Pending {
                     presentation: Some(&jws),
+                    issuer_site: None,
                     challenge: CHALLENGE,
                     verifier_context: &i.connection.callback,
                     claims: &claims,
@@ -804,6 +808,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
                 subject,
                 Pending {
                     presentation: Some(&jws),
+                    issuer_site: None,
                     challenge,
                     verifier_context: &i.connection.callback,
                     claims,
@@ -980,6 +985,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
         Uuid::now_v7(),
         Pending {
             presentation: Some(&reused),
+            issuer_site: None,
             challenge: REPEAT,
             verifier_context: &i.connection.callback,
             claims: &claims,
@@ -1317,6 +1323,7 @@ fn returned(i: &Installed, subject: &str, presentation: Option<Vec<u8>>) -> Retu
         operation: "operation".into(),
         deadline: Timestamp::now() + jiff::SignedDuration::from_mins(5),
         presentation,
+        issuer_site: None,
         challenge: CHALLENGE.into(),
         verifier_context: i.connection.callback.clone(),
         condition: None,

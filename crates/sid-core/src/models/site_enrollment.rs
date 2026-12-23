@@ -127,6 +127,18 @@ impl SiteEnrollment {
         }
         Some(chain)
     }
+
+    /// The enrollment a store keeps as its certificate and its
+    /// [`SiteEnrollment::chain_bytes`]; none when either is not what a
+    /// store writes.
+    pub fn from_stored(certificate: Vec<u8>, chain: &[u8]) -> Option<Self> {
+        let enrollment = Self {
+            certificate,
+            chain: Self::chain_from_bytes(chain)?,
+        };
+        enrollment.check().ok()?;
+        Some(enrollment)
+    }
 }
 
 #[cfg(test)]

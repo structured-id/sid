@@ -459,6 +459,18 @@ pub struct IdTokenClaims {
         skip_serializing_if = "Option::is_none"
     )]
     pub binding_presentation: Option<serde_json::Value>,
+
+    /// The participant certificate of the installation that issued the
+    /// presentation's passport, then its issuers, as standard base64 DER
+    /// (the `x5c` form, RFC 7517 4.7), when it was received beside it
+    /// (`crate::federated_entry::ISSUER_SITE_CLAIM`): where that
+    /// installation publishes, nothing more.
+    #[serde(
+        rename = "https://structured.id/claims/binding-issuer-site",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding_issuer_site: Option<Vec<String>>,
 }
 
 /// Back-channel logout token claims (OpenID Connect Back-Channel Logout 1.0).
@@ -750,7 +762,7 @@ impl JwtService {
             sub,
             session,
             nonce,
-            None,
+            crate::oauth2::IdTokenSource::default(),
         )
     }
 }
@@ -915,9 +927,10 @@ impl TokenIssuance {
     }
 
     /// An ID token issued by `signer` with these lifetimes; otherwise as
-    /// [`JwtService::issue_id_token`]. `presentation` is the Binding
+    /// [`JwtService::issue_id_token`]. `source` gives the Binding
     /// presentation of a SID installation's federation return, carried as
-    /// given. It carries the authentication and the subject only: every
+    /// given, with the issuing installation's participant certificate
+    /// received beside it. It carries the authentication and the subject only: every
     /// flow issuing it also issues an access token, so the claims the scopes
     /// ask for go to UserInfo, from the holder's approved disclosure
     /// (consent-flow.md, OIDC scope requests; OIDC Core 1.0 §5.4).
@@ -928,10 +941,22 @@ impl TokenIssuance {
         sub: &str,
         session: &Session<O>,
         nonce: Option<&str>,
-        presentation: Option<&serde_json::Value>,
+        source: crate::oauth2::IdTokenSource<'_>,
     ) -> SidResult<String> {
+        use base64::Engine as _;
         let now = Timestamp::now();
         let exp = now + self.id_token_ttl;
+        // Only beside a presentation: alone it answers nothing.
+        // The x5c form: the site's certificate first, its issuers after it.
+        let binding_issuer_site = source
+            .issuer_site
+            .filter(|_| source.presentation.is_some())
+            .map(|site| {
+                std::iter::once(&site.certificate)
+                    .chain(&site.chain)
+                    .map(|der| base64::engine::general_purpose::STANDARD.encode(der))
+                    .collect()
+            });
 
         let claims = IdTokenClaims {
             sub: sub.to_string(),
@@ -947,7 +972,8 @@ impl TokenIssuance {
             email: None,
             name: None,
             preferred_username: None,
-            binding_presentation: presentation.cloned(),
+            binding_presentation: source.presentation.cloned(),
+            binding_issuer_site,
         };
 
         signer.sign_claims_as(recipient.algorithm, None, &claims)
