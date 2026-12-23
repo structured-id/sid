@@ -1842,7 +1842,7 @@ pub async fn test_login_history_signals(backend: &dyn StorageBackend) {
     );
 
     backend
-        .record_login_location(profile.id, "UA", 50.45, 30.52, 2)
+        .record_login_location(profile.id, "UA", 2)
         .await
         .unwrap();
     assert!(
@@ -1853,7 +1853,7 @@ pub async fn test_login_history_signals(backend: &dyn StorageBackend) {
             .is_empty()
     );
     backend
-        .record_login_location(profile.id, "UA", 50.45, 30.52, 2)
+        .record_login_location(profile.id, "UA", 2)
         .await
         .unwrap();
     assert_eq!(

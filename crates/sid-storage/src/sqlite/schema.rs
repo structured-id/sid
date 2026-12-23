@@ -1999,8 +1999,6 @@ CREATE TABLE IF NOT EXISTS ip_allowlist_entries (
 CREATE TABLE IF NOT EXISTS profile_locations (
     profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     country     TEXT NOT NULL,
-    latitude    REAL NOT NULL,
-    longitude   REAL NOT NULL,
     login_count INTEGER NOT NULL,
     first_seen  TEXT NOT NULL,
     last_seen   TEXT NOT NULL,

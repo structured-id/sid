@@ -442,8 +442,9 @@ impl AnomalyDetector {
     /// the minimum, triggers StepUp — UNLESS both locations are designated
     /// (known locations for this user, e.g. roaming between WiFi and mobile data).
     ///
-    /// Requires both current and previous lat/lon to be available.
-    /// When either geo is None, the rule is skipped (cannot evaluate).
+    /// Requires both current and previous lat/lon, which a city database
+    /// states and a country database does not. Without either the rule is
+    /// skipped (cannot evaluate).
     fn check_impossible_travel(&self, ctx: &LoginContext) -> Option<RuleMatch> {
         let lat1 = ctx.prev_latitude?;
         let lon1 = ctx.prev_longitude?;
@@ -509,7 +510,7 @@ impl AnomalyDetector {
     /// Check datacenter/hosting IP rule.
     ///
     /// Reads `block_datacenter_ips` from NetworkPolicy. The `is_datacenter_ip`
-    /// flag on LoginContext is set by the caller (MaxMind ASN lookup).
+    /// flag on LoginContext is set by the caller (IP intelligence).
     fn check_datacenter_ip(&self, ctx: &LoginContext) -> Option<RuleMatch> {
         if !self.network_policy.block_datacenter_ips || !ctx.is_datacenter_ip {
             return None;

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! GeoIP Provider — pluggable IP-to-location resolution.
 //!
-//! Enriches `LoginContext.country` (and lat/lon for impossible travel)
-//! before anomaly rule evaluation.
-//!
-//! Providers: MaxMind MMDB (local file), HTTP API (configurable endpoint).
+//! Enriches `LoginContext.country` (and the coordinates impossible travel
+//! measures from) before anomaly rule evaluation.
 
 use std::net::IpAddr;
 
@@ -17,9 +15,14 @@ pub struct GeoLocation {
     pub country: String,
     /// City name (if available).
     pub city: Option<String>,
-    /// Latitude (WGS84).
+    /// Where it is, when the source states it: a country database does not.
+    pub coordinates: Option<Coordinates>,
+}
+
+/// A point on Earth (WGS84), in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coordinates {
     pub latitude: f64,
-    /// Longitude (WGS84).
     pub longitude: f64,
 }
 
@@ -34,20 +37,12 @@ pub enum GeoIpError {
     NotFound,
     #[error("database file error: {0}")]
     Database(String),
-    #[error("HTTP request failed: {0}")]
-    Http(String),
-    #[error("parse error: {0}")]
-    Parse(String),
 }
 
 /// Pluggable GeoIP provider.
 ///
 /// Resolves an IP address to a geographic location.
 /// Providers are queried in priority order; first success wins.
-///
-/// Built-in:
-/// - MaxMind MMDB (local file, zero latency)
-/// - HTTP API (configurable URL, fallback)
 #[async_trait]
 pub trait GeoIpProvider: Send + Sync {
     /// Resolve an IP address to a geographic location.

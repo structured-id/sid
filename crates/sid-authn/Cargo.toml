@@ -77,7 +77,7 @@ hex = { workspace = true }
 # Atomic swap for lock-free IP intelligence data updates
 arc-swap = { workspace = true }
 
-# GeoIP (MaxMind MMDB)
+# GeoIP (location databases in the MaxMind DB format)
 maxminddb = { workspace = true }
 
 # CIDR range matching (IP intelligence: cloud ranges, FireHOL)

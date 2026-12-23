@@ -1,0 +1,8 @@
+dbip-country-lite.mmdb is the IP to Country Lite database by DB-IP
+(https://db-ip.com), from https://db-ip.com/db/download/ip-to-country-lite.
+
+It is licensed under the Creative Commons Attribution 4.0 International
+License: https://creativecommons.org/licenses/by/4.0/. The license of the
+software it is delivered with does not apply to it.
+
+Changes: decompressed and renamed; the data is unmodified.

@@ -1201,10 +1201,10 @@ fn build_auth_service(
         cache.clone(),
         Arc::new(sid_authn::ip_intelligence::IpIntelligenceAggregator::new(
             vec![],
-            cache.clone(),
+            cache,
             std::time::Duration::from_secs(60),
         )),
-        Arc::new(sid_authn::geoip::GeoIpChain::empty(cache)),
+        Arc::new(sid_authn::geoip::GeoIpChain::empty()),
         test_key_manager(),
         cascade,
         Arc::new(sid_authz::CeAuthzEngine::new(storage)),

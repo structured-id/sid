@@ -2,7 +2,9 @@
 # StructuredID CE: PostgreSQL storage, bundled NATS, REST beside gRPC, the
 # account pages and the administration console.
 #
-# Build: docker build -t sid .
+# Build: docker build --no-cache-filter geoip -t sid .
+# (the filter fetches the location database again; a cached layer would keep
+# an old edition)
 #
 # The binary compiles in a Debian build stage of the release the runtime
 # runs: it then needs the runtime's glibc and the baseline x86-64 ISA, never
@@ -70,6 +72,12 @@ RUN --mount=type=cache,id=sid-yarn-cache,target=/root/.yarn/berry/cache,sharing=
 # nats-server as a child process (JetStream under SID_DATA_DIR/nats).
 FROM docker.io/library/nats:2.15-alpine AS nats
 
+# The database that says which country a client address is in, the newest
+# edition at the time of the build.
+FROM docker.io/library/rust:trixie AS geoip
+COPY crates/sid-server/packaging/geoip/ /geoip/
+RUN sh /geoip/fetch.sh /geoip/dbip-country-lite.mmdb
+
 # ── Stage 2: Runtime ────────────────────────────────────────────
 FROM docker.io/library/debian:trixie-slim
 
@@ -84,6 +92,8 @@ COPY --from=builder /out/sid /usr/local/bin/sid
 # directory the server looks in by itself.
 COPY --from=ui /ui/apps/ui-profile/dist/spa /usr/share/sid/ui/account
 COPY --from=ui /ui/apps/ui-admin/dist/spa /usr/share/sid/ui/admin
+COPY --from=geoip /geoip/dbip-country-lite.mmdb /geoip/NOTICE /usr/share/sid/geoip/
+ENV SID_GEOIP_MMDB_PATH=/usr/share/sid/geoip/dbip-country-lite.mmdb
 
 # Data directory for auto-generated keys and runtime state
 RUN mkdir -p /var/lib/sid && chown nobody:nogroup /var/lib/sid

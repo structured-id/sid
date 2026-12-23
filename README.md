@@ -131,7 +131,20 @@ another account and a request with no session are refused.
 | `SID_EDGE_TRUSTED_PROXIES` | unset | Proxies in front of the HTTP address, comma-separated addresses or networks |
 | `SID_EDGE_CLIENT_HEADER` | `x-forwarded-for` | What those proxies report the client in: `x-forwarded-for` or `x-real-ip` |
 | `SID_GRPC_TRUSTED_PROXIES` | unset | Proxies in front of the gRPC address, set separately |
+| `SID_GEOIP_MMDB_PATH` | the bundled country database | Database file that says where a client address is |
 | `RUST_LOG` | `sid=info` | Log level |
+
+### Where a sign-in comes from
+
+Country rules look the client address up in a database file inside the image;
+no address is sent anywhere. The bundled database knows countries only. The
+impossible travel rule measures distances and needs coordinates: mount a city
+database in the MaxMind DB format (DB-IP and MaxMind publish them) and name it
+in `SID_GEOIP_MMDB_PATH`. The server does not start when the named file cannot
+be read.
+
+A build of your own, outside the images, has no database until you name one,
+and evaluates neither rule.
 
 ### Client addresses behind a proxy
 
@@ -178,5 +191,7 @@ not in a public issue.
 AGPL-3.0-only, see [LICENSE](LICENSE). Copyright 2026 Dmitry Prudnikov, see [NOTICE](NOTICE). Each crate's `Cargo.toml` names its license: `sid-crypto` and `sid-keys` are Apache-2.0 primitives and carry their own license file.
 
 > Proto definitions (`proto/`) are licensed separately under Apache 2.0 to allow unrestricted integration by third parties.
+
+The images carry the IP to Country Lite database, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): [IP Geolocation by DB-IP](https://db-ip.com).
 
 Contributions are accepted under the [Structured World Contributor License Agreement](https://sw.foundation/cla); see [CONTRIBUTING.md](CONTRIBUTING.md).

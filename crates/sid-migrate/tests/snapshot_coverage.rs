@@ -1151,7 +1151,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         .await
         .unwrap();
     source
-        .record_login_location(profile.id, "UA", 50.45, 30.52, 3)
+        .record_login_location(profile.id, "UA", 3)
         .await
         .unwrap();
     let org = source.instance_organization().await.unwrap().unwrap();

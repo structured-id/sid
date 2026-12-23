@@ -1294,6 +1294,35 @@ async fn shared_parts_carry_the_enabled_public_feeds() {
     assert!(none.ip_feeds.is_empty());
 }
 
+/// A location database the settings name but the server cannot read, an empty
+/// name included, stops the start and names the setting; with none named nothing is located. Bug
+/// prevented: the server warned and started with its country rules off.
+#[tokio::test]
+async fn an_unreadable_location_database_stops_the_start() {
+    let build = |database: Option<&str>| {
+        let mut values =
+            std::collections::HashMap::from([("SID_IPINTEL_PROVIDERS".into(), "none".into())]);
+        values.extend(database.map(|path| ("SID_GEOIP_MMDB_PATH".into(), path.into())));
+        let settings = Settings::of(values);
+        async move {
+            SharedParts::build(
+                &settings,
+                Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
+            )
+            .await
+        }
+    };
+    // An empty value is set, not absent: it selects no default.
+    for unreadable in ["/nonexistent/country.mmdb", ""] {
+        let refused = build(Some(unreadable)).await.err().unwrap();
+        assert!(
+            format!("{refused:#}").contains("SID_GEOIP_MMDB_PATH"),
+            "{refused:#}"
+        );
+    }
+    assert_eq!(build(None).await.unwrap().geoip.provider_count(), 0);
+}
+
 /// The address intelligence providers an installation runs are those its
 /// own settings enable, not the process environment's. Bug prevented: a
 /// host composing installations selected each one's allowlist and learned

@@ -172,7 +172,7 @@ sha1 = "0.11"
 # Key derivation for field-level encryption (sid-keys)
 hkdf = "0.13"
 
-# HTTP client (feature flags polling, GeoIP API)
+# HTTP client (feature flags polling, federation, public address feeds)
 # 0.13 dropped `rustls-tls` (ring). `rustls` would pull aws-lc-rs, which a CE
 # build does not link, so the provider comes from the process default instead.
 # Server certificates are verified against the platform trust store, so a
@@ -182,7 +182,7 @@ reqwest = { version = "0.13", features = ["json", "form", "rustls-no-provider"],
 # SMTP email delivery
 lettre = { version = "0.11", features = ["tokio1", "smtp-transport", "tokio1-rustls-tls", "pool", "hostname", "builder"], default-features = false }
 
-# MaxMind GeoIP2 MMDB reader (GeoIP resolution)
+# Reader of location databases in the MaxMind DB format (GeoIP resolution)
 maxminddb = "0.34"
 
 # CIDR range matching (IP intelligence providers)

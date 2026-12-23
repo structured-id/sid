@@ -76,24 +76,18 @@ impl SignInHistoryStore for PostgresBackend {
         &self,
         profile_id: ProfileId,
         country: &str,
-        latitude: f64,
-        longitude: f64,
         designated_threshold: u32,
     ) -> SidResult<()> {
         sqlx::query(
-            "INSERT INTO profile_locations (profile_id, country, latitude, longitude, login_count, first_seen, last_seen, designated)
-             VALUES ($1, $2, $3, $4, 1, now(), now(), 1 >= $5)
+            "INSERT INTO profile_locations (profile_id, country, login_count, first_seen, last_seen, designated)
+             VALUES ($1, $2, 1, now(), now(), 1 >= $3)
              ON CONFLICT (profile_id, country)
              DO UPDATE SET
                 login_count = profile_locations.login_count + 1,
                 last_seen = now(),
-                latitude = $3,
-                longitude = $4,
-                designated = (profile_locations.login_count + 1) >= $5",
+                designated = (profile_locations.login_count + 1) >= $3",
         ).bind(profile_id)
         .bind(country)
-        .bind(latitude)
-        .bind(longitude)
         .bind(designated_threshold as i32)
         .execute(&self.pool)
         .await
@@ -113,9 +107,8 @@ impl SignInHistoryStore for PostgresBackend {
     }
 
     async fn export_login_locations(&self) -> SidResult<Vec<(ProfileId, LoginLocation)>> {
-        let rows: Vec<(ProfileId, String, f64, f64, i32, Time, Time, bool)> = sqlx::query_as(
-            "SELECT profile_id, country, latitude, longitude, login_count, first_seen, last_seen,
-                    designated
+        let rows: Vec<(ProfileId, String, i32, Time, Time, bool)> = sqlx::query_as(
+            "SELECT profile_id, country, login_count, first_seen, last_seen, designated
              FROM profile_locations ORDER BY profile_id, country",
         )
         .fetch_all(&self.pool)
@@ -123,14 +116,12 @@ impl SignInHistoryStore for PostgresBackend {
         .map_err(|e| SidError::Storage(format!("export login locations: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(
-                |(owner, country, lat, lon, count, first, last, designated)| {
-                    (
-                        owner,
-                        location_of((country, lat, lon, count, first, last, designated)),
-                    )
-                },
-            )
+            .map(|(owner, country, count, first, last, designated)| {
+                (
+                    owner,
+                    location_of((country, count, first, last, designated)),
+                )
+            })
             .collect())
     }
 
@@ -145,7 +136,7 @@ impl SignInHistoryStore for PostgresBackend {
             .map_err(|_| SidError::Validation("login count is out of range".into()))?;
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let held: Option<LocationRow> = sqlx::query_as(
-            "SELECT country, latitude, longitude, login_count, first_seen, last_seen, designated
+            "SELECT country, login_count, first_seen, last_seen, designated
              FROM profile_locations WHERE profile_id = $1 AND country = $2",
         )
         .bind(owner)
@@ -157,14 +148,12 @@ impl SignInHistoryStore for PostgresBackend {
             return crate::transfer_repeat(&location_of(row), location, "login location");
         }
         sqlx::query(
-            "INSERT INTO profile_locations (profile_id, country, latitude, longitude, login_count,
-                 first_seen, last_seen, designated)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO profile_locations (profile_id, country, login_count, first_seen,
+                 last_seen, designated)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(owner)
         .bind(&location.country)
-        .bind(location.latitude)
-        .bind(location.longitude)
         .bind(count)
         .bind(location.first_seen.pg())
         .bind(location.last_seen.pg())
@@ -180,15 +169,13 @@ impl SignInHistoryStore for PostgresBackend {
 
 type Time = PgTime;
 
-/// country, latitude, longitude, login_count, first_seen, last_seen, designated
-type LocationRow = (String, f64, f64, i32, Time, Time, bool);
+/// country, login_count, first_seen, last_seen, designated
+type LocationRow = (String, i32, Time, Time, bool);
 
 fn location_of(row: LocationRow) -> LoginLocation {
-    let (country, latitude, longitude, login_count, first_seen, last_seen, designated) = row;
+    let (country, login_count, first_seen, last_seen, designated) = row;
     LoginLocation {
         country,
-        latitude,
-        longitude,
         login_count: i64::from(login_count),
         first_seen: first_seen.jiff(),
         last_seen: last_seen.jiff(),

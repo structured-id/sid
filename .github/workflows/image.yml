@@ -108,6 +108,9 @@ jobs:
           context: .
           file: ${{ matrix.file }}
           platforms: ${{ matrix.platform }}
+          # The location database is fetched by every build: a cached layer
+          # would carry an old edition into a new image.
+          no-cache-filters: geoip
           # Both images compile inside their build, with the toolchain and
           # glibc of the Debian release they run on: a binary built on the
           # runner's distribution carried its ISA level (x86-64-v3) and glibc

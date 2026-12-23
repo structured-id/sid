@@ -141,7 +141,7 @@ async fn test_pg_record_login_location_builds_designation() {
 
     // First login from RO → not designated yet (threshold=3).
     storage
-        .record_login_location(profile_id, "RO", 44.43, 26.10, 3)
+        .record_login_location(profile_id, "RO", 3)
         .await
         .expect("record location should succeed");
 
@@ -153,7 +153,7 @@ async fn test_pg_record_login_location_builds_designation() {
 
     // Second login.
     storage
-        .record_login_location(profile_id, "RO", 44.43, 26.10, 3)
+        .record_login_location(profile_id, "RO", 3)
         .await
         .expect("record location should succeed");
 
@@ -165,7 +165,7 @@ async fn test_pg_record_login_location_builds_designation() {
 
     // Third login → designated!
     storage
-        .record_login_location(profile_id, "RO", 44.43, 26.10, 3)
+        .record_login_location(profile_id, "RO", 3)
         .await
         .expect("record location should succeed");
 
@@ -185,14 +185,14 @@ async fn test_pg_designated_locations_per_profile_isolation() {
     // Profile A: 3 logins from UA → designated.
     for _ in 0..3 {
         storage
-            .record_login_location(profile_a, "UA", 50.45, 30.52, 3)
+            .record_login_location(profile_a, "UA", 3)
             .await
             .unwrap();
     }
 
     // Profile B: 1 login from UA → not designated.
     storage
-        .record_login_location(profile_b, "UA", 50.45, 30.52, 3)
+        .record_login_location(profile_b, "UA", 3)
         .await
         .unwrap();
 
@@ -214,11 +214,11 @@ async fn test_pg_multiple_designated_countries() {
     // 3 logins from UA and 3 from RO.
     for _ in 0..3 {
         storage
-            .record_login_location(profile_id, "UA", 50.45, 30.52, 3)
+            .record_login_location(profile_id, "UA", 3)
             .await
             .unwrap();
         storage
-            .record_login_location(profile_id, "RO", 44.43, 26.10, 3)
+            .record_login_location(profile_id, "RO", 3)
             .await
             .unwrap();
     }
