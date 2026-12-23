@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.105](https://github.com/structured-id/sid/compare/v0.2.104...v0.2.105) - 2026-12-23
+
+### Added
+
+- *(authn)* locate clients in a bundled database ([#1201](https://github.com/structured-id/sid/pull/1201))
+
 ## [0.2.104](https://github.com/structured-id/sid/compare/v0.2.103...v0.2.104) - 2026-12-23
 
 ### Fixed
