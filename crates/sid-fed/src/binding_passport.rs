@@ -191,12 +191,13 @@ impl Passport {
         let tbs = certificate.tbs_certificate();
         let extensions: &[Extension] = tbs.extensions().map_or(&[], Vec::as_slice);
         if *profile != DEVELOPMENT_PASSPORT {
-            let development: Vec<_> = DEVELOPMENT_PASSPORT.identifiers().collect();
+            let development =
+                |oid: &ObjectIdentifier| DEVELOPMENT_PASSPORT.identifiers().any(|d| d == *oid);
             let carries_development = extensions.iter().any(|e| {
-                development.contains(&e.extn_id)
+                development(&e.extn_id)
                     || (e.extn_id == ExtendedKeyUsage::OID
                         && ExtendedKeyUsage::from_der(e.extn_value.as_bytes())
-                            .is_ok_and(|eku| eku.0.iter().any(|oid| development.contains(oid))))
+                            .is_ok_and(|eku| eku.0.iter().any(development)))
             });
             if carries_development {
                 return Err(PassportError::DevelopmentPassport);

@@ -33,18 +33,12 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
         "binding_passport/critical-assurance" => {
             include_bytes!("binding_passport/critical-assurance.der")
         }
-        "binding_passport/critical-instance" => {
-            include_bytes!("binding_passport/critical-instance.der")
-        }
         "binding_passport/critical-recipient" => {
             include_bytes!("binding_passport/critical-recipient.der")
         }
         "binding_passport/critical-root" => include_bytes!("binding_passport/critical-root.der"),
         "binding_passport/duplicate-assurance" => {
             include_bytes!("binding_passport/duplicate-assurance.der")
-        }
-        "binding_passport/duplicate-instance" => {
-            include_bytes!("binding_passport/duplicate-instance.der")
         }
         "binding_passport/duplicate-recipient" => {
             include_bytes!("binding_passport/duplicate-recipient.der")
@@ -53,18 +47,12 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
         "binding_passport/malformed-assurance" => {
             include_bytes!("binding_passport/malformed-assurance.der")
         }
-        "binding_passport/malformed-instance" => {
-            include_bytes!("binding_passport/malformed-instance.der")
-        }
         "binding_passport/malformed-recipient" => {
             include_bytes!("binding_passport/malformed-recipient.der")
         }
         "binding_passport/malformed-root" => include_bytes!("binding_passport/malformed-root.der"),
         "binding_passport/missing-assurance" => {
             include_bytes!("binding_passport/missing-assurance.der")
-        }
-        "binding_passport/missing-instance" => {
-            include_bytes!("binding_passport/missing-instance.der")
         }
         "binding_passport/missing-recipient" => {
             include_bytes!("binding_passport/missing-recipient.der")
@@ -75,6 +63,9 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
         }
         "binding_passport/other-purpose" => include_bytes!("binding_passport/other-purpose.der"),
         "binding_passport/personal" => include_bytes!("binding_passport/personal.der"),
+        "binding_passport/retired-instance" => {
+            include_bytes!("binding_passport/retired-instance.der")
+        }
         "binding_passport/subject-0" => include_bytes!("binding_passport/subject-0.der"),
         "binding_passport/subject-1" => include_bytes!("binding_passport/subject-1.der"),
         "binding_passport/subject-2" => include_bytes!("binding_passport/subject-2.der"),
@@ -83,6 +74,9 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
         "binding_passport/subject-5" => include_bytes!("binding_passport/subject-5.der"),
         "binding_passport/subject-6" => include_bytes!("binding_passport/subject-6.der"),
         "binding_passport/subject-7" => include_bytes!("binding_passport/subject-7.der"),
+        "binding_passport/unrelated-extension" => {
+            include_bytes!("binding_passport/unrelated-extension.der")
+        }
         "binding_passport/without-purpose" => {
             include_bytes!("binding_passport/without-purpose.der")
         }
