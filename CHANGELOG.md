@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.103](https://github.com/structured-id/sid/compare/v0.2.102...v0.2.103) - 2026-12-23
+
+### Fixed
+
+- *(federation)* read the issuer's status where its site publishes ([#1196](https://github.com/structured-id/sid/pull/1196))
+
 ## [0.2.102](https://github.com/structured-id/sid/compare/v0.2.101...v0.2.102) - 2026-12-22
 
 ### Fixed
