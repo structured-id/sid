@@ -1161,6 +1161,16 @@ impl OAuth {
                 offered.as_ref(),
             )
             .await?;
+        // Beside a presentation, this site's own enrollment: where a recipient
+        // with no connection to this organization reads its status. It only
+        // points there, so an unread enrollment leaves the recipient its own
+        // connections rather than refusing the sign-in.
+        if auth_code.presentation.is_some() {
+            auth_code.issuer_site = self.storage.site_enrollment().await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "the site's enrollment is not read");
+                None
+            });
+        }
         let mut ctx = MutationContext::from(AuditEntry::user(
             profile_id.to_string(),
             "auth_code.create",
