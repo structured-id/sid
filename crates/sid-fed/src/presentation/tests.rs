@@ -222,8 +222,9 @@ fn a_key_not_certified_to_sign_makes_no_presentation() {
 
 // A presentation answers one pending request of one recipient. Bug
 // prevented: a presentation made for another challenge, verifier context or
-// organization replayed here, or a statement naming a connection or
-// recipient other than the certificate's.
+// organization replayed here, or a statement naming a connection other
+// than the certificate's or a recipient other than the pending request's
+// (the passport names no recipient).
 #[test]
 fn a_presentation_for_another_request_is_refused() {
     let jws = presented(&statement(|_| {}));
