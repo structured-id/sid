@@ -71,7 +71,6 @@ fn stated(source_org: Option<Uuid>) -> Passport {
         source_org,
         recipient_org: recipient_org(),
         merkle_root: [7; 32],
-        instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     }
 }

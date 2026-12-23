@@ -14,7 +14,6 @@ fn stated(source_org: Option<uuid::Uuid>) -> Passport {
         source_org,
         recipient_org: ORGANIZATIONS[1],
         merkle_root: [7; 32],
-        instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     }
 }
@@ -30,14 +29,13 @@ fn label(oid: ObjectIdentifier) -> &'static str {
     match oid {
         o if o == PROFILE.recipient_org => "recipient",
         o if o == PROFILE.merkle_root => "root",
-        o if o == PROFILE.instance_id => "instance",
         _ => "assurance",
     }
 }
 
 // What is written is what is read: a Personal passport names no source
 // organization, a Corporate one names it in its subject, and both keep their
-// BindingId, recipient, root, instance and assurance. Bug prevented: a
+// BindingId, recipient, root and assurance. Bug prevented: a
 // reader and a writer of the format drifting apart, or the source
 // organization of a Corporate passport being lost or invented.
 #[test]
@@ -73,7 +71,7 @@ fn only_a_certificate_certified_as_a_passport_is_one() {
     }
 }
 
-// Each of the four extensions is required once, non-critical, in its exact
+// Each of the three extensions is required once, non-critical, in its exact
 // encoding: a missing, repeated, critical or wrongly sized one refuses the
 // passport and names the extension. Bug prevented: a recipient of 15 octets
 // or a root of 31 read as some value, a second recipient extension ignored.
@@ -83,7 +81,6 @@ fn each_extension_is_required_once_in_its_encoding() {
     for oid in [
         PROFILE.recipient_org,
         PROFILE.merkle_root,
-        PROFILE.instance_id,
         PROFILE.assurance_level,
     ] {
         let part = label(oid);
@@ -99,8 +96,8 @@ fn each_extension_is_required_once_in_its_encoding() {
             refused(format!("critical-{part}")),
             PassportError::Critical(oid)
         );
-        // A recipient of 15 octets, a root of 31, an empty instance, an
-        // assurance that is no level.
+        // A recipient of 15 octets, a root of 31, an assurance that is no
+        // level.
         assert_eq!(
             refused(format!("malformed-{part}")),
             PassportError::Malformed(oid)
@@ -129,9 +126,8 @@ fn only_the_canonical_subject_is_a_binding() {
 
 // Production has no allocation, and a profile other than the development
 // one refuses a certificate carrying development identifiers, in an
-// extension or in its key usage. An empty instance is not written. Bug
-// prevented: a development passport accepted by an installation that is not
-// a development one.
+// extension or in its key usage. Bug prevented: a development passport
+// accepted by an installation that is not a development one.
 #[test]
 fn a_development_passport_stays_in_development() {
     assert_eq!(
@@ -147,8 +143,8 @@ fn a_development_passport_stays_in_development() {
         key_usage: oid(1),
         recipient_org: oid(2),
         merkle_root: oid(3),
-        instance_id: oid(4),
         assurance_level: oid(5),
+        retired: &[],
     };
     assert_eq!(
         Passport::read(&registered, &certified("personal")),
@@ -159,9 +155,23 @@ fn a_development_passport_stays_in_development() {
         Passport::read(&registered, &certified("mixed-allocation")),
         Err(PassportError::DevelopmentPassport)
     );
-    let unnamed = Passport {
-        instance_id: String::new(),
-        ..stated(None)
-    };
-    assert_eq!(unnamed.extensions(&PROFILE), Err(PassportError::InstanceId));
+}
+
+// The former installation extension is retired: a passport carrying it,
+// with any value, is outside the profile and is refused naming it, while
+// an unrelated extension beside the three is not read. Bug prevented: a
+// passport of the previous format still accepted, or its installation
+// value read and trusted.
+#[test]
+fn a_passport_with_the_retired_installation_is_outside_the_profile() {
+    let retired = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.4");
+    assert_eq!(PROFILE.retired, &[retired]);
+    assert_eq!(
+        Passport::read(&PROFILE, &certified("retired-instance")),
+        Err(PassportError::Retired(retired))
+    );
+    assert_eq!(
+        Passport::read(&PROFILE, &certified("unrelated-extension")),
+        Ok(stated(None))
+    );
 }

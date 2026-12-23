@@ -277,7 +277,6 @@ fn stated(source_org: Option<Uuid>, binding: Uuid, recipient: Uuid) -> Passport 
         source_org,
         recipient_org: recipient,
         merkle_root: MERKLE_ROOT,
-        instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     }
 }

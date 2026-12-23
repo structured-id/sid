@@ -42,7 +42,6 @@ fn passport(n: u8) -> Accepted {
             source_org: Some(uuid::Uuid::from_bytes([2; 16])),
             recipient_org: uuid::Uuid::from_bytes([3; 16]),
             merkle_root: [n; 32],
-            instance_id: "sid.example.com".into(),
             assurance_level: AssuranceLevel::Loa1,
         },
         issuer: StatusEvidence::Fresh,

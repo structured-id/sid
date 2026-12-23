@@ -18,7 +18,7 @@
 //! decided by the path verifier; whether its holder is present is decided by
 //! the presentation verifier.
 //!
-//! The extended key usage and the four SID extensions are read under one
+//! The extended key usage and the three SID extensions are read under one
 //! explicit [`PassportProfile`]; production has no allocation until the
 //! structured.id enterprise number is assigned, so it accepts no passport,
 //! and a development passport is refused under any other profile.
@@ -31,8 +31,10 @@
 //! - `sid.binding.recipient_org`: `OCTET STRING (SIZE (16))`, the registered
 //!   OrgId's UUID octets; a domain is never part of it;
 //! - `sid.merkle_root`: `OCTET STRING (SIZE (32))`;
-//! - `sid.instance_id`: `UTF8String`;
 //! - `sid.assurance_level`: `ENUMERATED` of [`AssuranceLevel`].
+//!
+//! A passport names no installation: the issuing site is bound in its
+//! authority's delegation, not in the leaf.
 
 use std::str::FromStr;
 
@@ -54,8 +56,10 @@ pub struct PassportProfile {
     pub key_usage: ObjectIdentifier,
     pub recipient_org: ObjectIdentifier,
     pub merkle_root: ObjectIdentifier,
-    pub instance_id: ObjectIdentifier,
     pub assurance_level: ObjectIdentifier,
+    /// Identifiers of this allocation that are retired: a certificate
+    /// carrying one is outside the profile, and they are never reassigned.
+    pub retired: &'static [ObjectIdentifier],
 }
 
 /// The temporary allocation of development installations, under the
@@ -64,8 +68,9 @@ pub const DEVELOPMENT_PASSPORT: PassportProfile = PassportProfile {
     key_usage: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.1"),
     recipient_org: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.2"),
     merkle_root: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.3"),
-    instance_id: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.4"),
     assurance_level: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.5"),
+    // The former installation extension.
+    retired: &[ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.4")],
 };
 
 /// The registered structured.id allocation: none until the enterprise number
@@ -84,20 +89,21 @@ impl PassportProfile {
         }
     }
 
-    fn identifiers(&self) -> [ObjectIdentifier; 5] {
+    /// Every identifier of the allocation, retired ones included.
+    fn identifiers(&self) -> impl Iterator<Item = ObjectIdentifier> + '_ {
         [
             self.key_usage,
             self.recipient_org,
             self.merkle_root,
-            self.instance_id,
             self.assurance_level,
         ]
+        .into_iter()
+        .chain(self.retired.iter().copied())
     }
 
     fn shares_identifiers_with(&self, other: &Self) -> bool {
         self.identifiers()
-            .iter()
-            .any(|oid| other.identifiers().contains(oid))
+            .any(|oid| other.identifiers().any(|o| o == oid))
     }
 }
 
@@ -131,8 +137,6 @@ pub struct Passport {
     /// revision this Binding's data was approved at. Passports of different
     /// Bindings share it only when they certify the same revision.
     pub merkle_root: [u8; 32],
-    /// The issuing instance.
-    pub instance_id: String,
     pub assurance_level: AssuranceLevel,
 }
 
@@ -142,9 +146,9 @@ pub enum PassportError {
     /// Production has no registered allocation yet.
     #[error("no registered Binding Passport identifier allocation")]
     NoAllocation,
-    /// The instance identifier is empty.
-    #[error("the instance identifier is empty")]
-    InstanceId,
+    /// The certificate carries a retired identifier of the allocation.
+    #[error("passport extension {0} is retired")]
+    Retired(ObjectIdentifier),
     /// The certificate carries identifiers of the development allocation
     /// while read under another one.
     #[error("a development Binding Passport is not accepted under this allocation")]
@@ -187,7 +191,7 @@ impl Passport {
         let tbs = certificate.tbs_certificate();
         let extensions: &[Extension] = tbs.extensions().map_or(&[], Vec::as_slice);
         if *profile != DEVELOPMENT_PASSPORT {
-            let development = DEVELOPMENT_PASSPORT.identifiers();
+            let development: Vec<_> = DEVELOPMENT_PASSPORT.identifiers().collect();
             let carries_development = extensions.iter().any(|e| {
                 development.contains(&e.extn_id)
                     || (e.extn_id == ExtendedKeyUsage::OID
@@ -197,6 +201,14 @@ impl Passport {
             if carries_development {
                 return Err(PassportError::DevelopmentPassport);
             }
+        }
+        // A retired extension puts the certificate outside the profile; its
+        // value is not read.
+        if let Some(e) = extensions
+            .iter()
+            .find(|e| profile.retired.contains(&e.extn_id))
+        {
+            return Err(PassportError::Retired(e.extn_id));
         }
         let eku = ExtendedKeyUsage::from_der(
             single(extensions, ExtendedKeyUsage::OID)?
@@ -223,10 +235,6 @@ impl Passport {
             .ok()
             .and_then(|o| <[u8; 32]>::try_from(o.as_bytes()).ok())
             .ok_or(PassportError::Malformed(profile.merkle_root))?;
-        let instance_id = String::from_der(value(profile.instance_id)?)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or(PassportError::Malformed(profile.instance_id))?;
         let assurance_level = AssuranceLevel::from_der(value(profile.assurance_level)?)
             .map_err(|_| PassportError::Malformed(profile.assurance_level))?;
         let (binding_id, source_org) = binding_subject(tbs.subject())?;
@@ -235,18 +243,13 @@ impl Passport {
             source_org,
             recipient_org,
             merkle_root,
-            instance_id,
             assurance_level,
         })
     }
 
-    /// The four SID extensions of this passport under `profile`, as a
-    /// certificate carries them, in the order recipient, root, instance,
-    /// assurance.
+    /// The three SID extensions of this passport under `profile`, as a
+    /// certificate carries them, in the order recipient, root, assurance.
     pub fn extensions(&self, profile: &PassportProfile) -> Result<Vec<Extension>, PassportError> {
-        if self.instance_id.is_empty() {
-            return Err(PassportError::InstanceId);
-        }
         let encoding = |e: der::Error| PassportError::Encoding(e.to_string());
         let recipient = OctetString::new(self.recipient_org.as_bytes().to_vec())
             .map_err(encoding)?
@@ -256,12 +259,10 @@ impl Passport {
             .map_err(encoding)?
             .to_der()
             .map_err(encoding)?;
-        let instance = self.instance_id.to_der().map_err(encoding)?;
         let assurance = self.assurance_level.to_der().map_err(encoding)?;
         [
             (profile.recipient_org, recipient),
             (profile.merkle_root, root),
-            (profile.instance_id, instance),
             (profile.assurance_level, assurance),
         ]
         .into_iter()
