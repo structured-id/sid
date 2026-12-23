@@ -922,8 +922,8 @@ impl Statement {
     }
 
     /// The statement is the accepted `passport`'s own, for the request the
-    /// recipient is holding: the same Binding, recipient and root as the
-    /// certificate, and the pending challenge and verifier context exactly;
+    /// recipient is holding: the same Binding and root as the certificate,
+    /// and the pending recipient, challenge and verifier context exactly;
     /// then every disclosed field is proven at that certified root, and the
     /// proven fields are returned. The challenge is compared in constant
     /// time; the caller consumes it. `passport` is the one read from this
@@ -942,8 +942,8 @@ impl Statement {
     }
 
     /// The statement is the `passport`'s own for exactly the pending request
-    /// `expected`: the same Binding, recipient and root as the certificate,
-    /// the pending challenge (compared in constant time) and the verifier
+    /// `expected`: the same Binding and root as the certificate, the pending
+    /// recipient, the challenge (compared in constant time) and the verifier
     /// context. Decided before any held evidence it refers to is read.
     pub(crate) fn for_request(
         &self,
@@ -958,8 +958,9 @@ impl Statement {
         if expected.binding.is_some_and(|named| named != self.binding) {
             return Err(PresentationError::AnotherIdentity);
         }
-        if self.recipient_org != passport.recipient_org || self.recipient_org != expected.recipient
-        {
+        // Whom the use is for is what the holder signed in this presentation,
+        // against the recipient's own request; the passport names no recipient.
+        if self.recipient_org != expected.recipient {
             return Err(PresentationError::Context("recipient"));
         }
         if self.merkle_root != passport.merkle_root {
@@ -1273,7 +1274,6 @@ pub fn verify_presentation(
         &presented.statement.certificate,
         &presented.statement.chain,
         anchors,
-        expected.recipient,
         at,
     )?;
     // Each attestation's signer on its own path, apart from the passport's,

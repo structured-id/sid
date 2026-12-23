@@ -40,7 +40,6 @@ fn passport(n: u8) -> Accepted {
         passport: Passport {
             binding_id: uuid::Uuid::from_bytes([n; 16]),
             source_org: Some(uuid::Uuid::from_bytes([2; 16])),
-            recipient_org: uuid::Uuid::from_bytes([3; 16]),
             merkle_root: [n; 32],
             assurance_level: AssuranceLevel::Loa1,
         },
@@ -91,33 +90,22 @@ async fn the_bound_drops_the_soonest_ending_result() {
 }
 
 // Every input the acceptance depends on is part of the key, and the parts
-// cannot run into each other: the allocation, the status policy, the
-// recipient, and where the passport ends and the chain begins. Bug
-// prevented: a path accepted under an offline policy answered from the
-// cache after the installation turned strict.
+// cannot run into each other: the allocation, the status policy, and where
+// the passport ends and the chain begins. Bug prevented: a path accepted
+// under an offline policy answered from the cache after the installation
+// turned strict.
 #[test]
 fn the_key_separates_every_input() {
-    let recipient = uuid::Uuid::from_bytes([3; 16]);
     let policy = StatusPolicy::default().tag();
     let strict = StatusPolicy {
         issuer: StatusRequirement::Fresh,
         authorities: StatusRequirement::Fresh,
     }
     .tag();
-    let base = key(0, &policy, recipient, b"ab", &[b"c".to_vec()]);
-    assert_ne!(base, key(1, &policy, recipient, b"ab", &[b"c".to_vec()]));
-    assert_ne!(base, key(0, &strict, recipient, b"ab", &[b"c".to_vec()]));
-    assert_ne!(
-        base,
-        key(
-            0,
-            &policy,
-            uuid::Uuid::from_bytes([4; 16]),
-            b"ab",
-            &[b"c".to_vec()]
-        )
-    );
-    assert_ne!(base, key(0, &policy, recipient, b"a", &[b"bc".to_vec()]));
-    assert_ne!(base, key(0, &policy, recipient, b"abc", &[]));
-    assert_eq!(base, key(0, &policy, recipient, b"ab", &[b"c".to_vec()]));
+    let base = key(0, &policy, b"ab", &[b"c".to_vec()]);
+    assert_ne!(base, key(1, &policy, b"ab", &[b"c".to_vec()]));
+    assert_ne!(base, key(0, &strict, b"ab", &[b"c".to_vec()]));
+    assert_ne!(base, key(0, &policy, b"a", &[b"bc".to_vec()]));
+    assert_ne!(base, key(0, &policy, b"abc", &[]));
+    assert_eq!(base, key(0, &policy, b"ab", &[b"c".to_vec()]));
 }

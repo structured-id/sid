@@ -4,9 +4,9 @@
 //! In plain words: when a user connects one of their Profiles to an
 //! organization, that connection (a Binding) gets its own identifier and its
 //! own signing key. The Binding Passport is the certificate an issuer signs
-//! for that connection: it says which connection this is, which organization
-//! it is for, and which key speaks for it. It is not a government passport
-//! and it does not describe the user's Profile.
+//! for that connection: it says which connection this is and which key
+//! speaks for it. It is not a government passport and it does not describe
+//! the user's Profile.
 //!
 //! Technically it is the end-entity certificate of one authorized signer of
 //! a Binding, with the BindingId as its subject.
@@ -18,7 +18,7 @@
 //! decided by the path verifier; whether its holder is present is decided by
 //! the presentation verifier.
 //!
-//! The extended key usage and the three SID extensions are read under one
+//! The extended key usage and the two SID extensions are read under one
 //! explicit [`PassportProfile`]; production has no allocation until the
 //! structured.id enterprise number is assigned, so it accepts no passport,
 //! and a development passport is refused under any other profile.
@@ -27,14 +27,13 @@
 //! (`O=<OrgId>`), so it lies inside the name constraints of that
 //! organization's authority; a Personal Binding's does not.
 //!
-//! Encodings (all extensions non-critical):
-//! - `sid.binding.recipient_org`: `OCTET STRING (SIZE (16))`, the registered
-//!   OrgId's UUID octets; a domain is never part of it;
+//! Encodings (both extensions non-critical):
 //! - `sid.merkle_root`: `OCTET STRING (SIZE (32))`;
 //! - `sid.assurance_level`: `ENUMERATED` of [`AssuranceLevel`].
 //!
-//! A passport names no installation: the issuing site is bound in its
-//! authority's delegation, not in the leaf.
+//! A passport names neither an installation nor a recipient: the issuing
+//! site is bound in its authority's delegation, and the recipient is checked
+//! on the holder's signed presentation against the recipient's own request.
 
 use std::str::FromStr;
 
@@ -54,7 +53,6 @@ use crate::allocation::ContextAllocation;
 pub struct PassportProfile {
     /// Extended key usage `id-sid-binding-passport`.
     pub key_usage: ObjectIdentifier,
-    pub recipient_org: ObjectIdentifier,
     pub merkle_root: ObjectIdentifier,
     pub assurance_level: ObjectIdentifier,
     /// Identifiers of this allocation that are retired: a certificate
@@ -66,11 +64,13 @@ pub struct PassportProfile {
 /// enterprise number reserved for documentation (RFC 5612).
 pub const DEVELOPMENT_PASSPORT: PassportProfile = PassportProfile {
     key_usage: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.1"),
-    recipient_org: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.2"),
     merkle_root: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.3"),
     assurance_level: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.5"),
-    // The former installation extension.
-    retired: &[ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.4")],
+    // The former recipient and installation extensions.
+    retired: &[
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.2"),
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.2.4"),
+    ],
 };
 
 /// The registered structured.id allocation: none until the enterprise number
@@ -91,14 +91,9 @@ impl PassportProfile {
 
     /// Every identifier of the allocation, retired ones included.
     fn identifiers(&self) -> impl Iterator<Item = ObjectIdentifier> + '_ {
-        [
-            self.key_usage,
-            self.recipient_org,
-            self.merkle_root,
-            self.assurance_level,
-        ]
-        .into_iter()
-        .chain(self.retired.iter().copied())
+        [self.key_usage, self.merkle_root, self.assurance_level]
+            .into_iter()
+            .chain(self.retired.iter().copied())
     }
 
     fn shares_identifiers_with(&self, other: &Self) -> bool {
@@ -130,9 +125,6 @@ pub struct Passport {
     /// The source organization of a Corporate Binding, written into the
     /// subject; none for a Personal Binding.
     pub source_org: Option<uuid::Uuid>,
-    /// The registered OrgId of the recipient organization: a domain change
-    /// leaves it, and so the certificate, unchanged.
-    pub recipient_org: uuid::Uuid,
     /// The root of one certified revision of the source Profile: the
     /// revision this Binding's data was approved at. Passports of different
     /// Bindings share it only when they certify the same revision.
@@ -228,10 +220,6 @@ impl Passport {
             }
             Ok(e.extn_value.as_bytes())
         };
-        let recipient_org = OctetString::from_der(value(profile.recipient_org)?)
-            .ok()
-            .and_then(|o| uuid::Uuid::from_slice(o.as_bytes()).ok())
-            .ok_or(PassportError::Malformed(profile.recipient_org))?;
         let merkle_root = OctetString::from_der(value(profile.merkle_root)?)
             .ok()
             .and_then(|o| <[u8; 32]>::try_from(o.as_bytes()).ok())
@@ -242,27 +230,21 @@ impl Passport {
         Ok(Self {
             binding_id,
             source_org,
-            recipient_org,
             merkle_root,
             assurance_level,
         })
     }
 
-    /// The three SID extensions of this passport under `profile`, as a
-    /// certificate carries them, in the order recipient, root, assurance.
+    /// The two SID extensions of this passport under `profile`, as a
+    /// certificate carries them, in the order root, assurance.
     pub fn extensions(&self, profile: &PassportProfile) -> Result<Vec<Extension>, PassportError> {
         let encoding = |e: der::Error| PassportError::Encoding(e.to_string());
-        let recipient = OctetString::new(self.recipient_org.as_bytes().to_vec())
-            .map_err(encoding)?
-            .to_der()
-            .map_err(encoding)?;
         let root = OctetString::new(self.merkle_root.to_vec())
             .map_err(encoding)?
             .to_der()
             .map_err(encoding)?;
         let assurance = self.assurance_level.to_der().map_err(encoding)?;
         [
-            (profile.recipient_org, recipient),
             (profile.merkle_root, root),
             (profile.assurance_level, assurance),
         ]

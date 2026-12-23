@@ -62,9 +62,6 @@ pub enum PathError {
     /// The certificate is not a Binding Passport of the profile.
     #[error(transparent)]
     Passport(#[from] PassportError),
-    /// The passport is for another recipient organization.
-    #[error("the passport is for another recipient organization")]
-    Recipient,
     /// The certificate is not an enrolled site's participant certificate.
     #[error(transparent)]
     Participant(#[from] ParticipantError),
@@ -226,12 +223,13 @@ pub enum Trust {
     OwnOrganization(uuid::Uuid),
 }
 
-/// Verify and accept the passport `certificate` (DER) for the recipient
-/// organization `recipient` at `at`: `chain` holds the authorities above it,
-/// its issuer first, and may go on to the certificate of the anchor it
-/// reaches and above it, which are then not part of the path (RFC 5280
-/// §6.1). `anchors` are the certificates the caller admits for this purpose,
-/// and `trust` says what they are.
+/// Verify and accept the passport `certificate` (DER) at `at`: `chain` holds
+/// the authorities above it, its issuer first, and may go on to the
+/// certificate of the anchor it reaches and above it, which are then not part
+/// of the path (RFC 5280 §6.1). `anchors` are the certificates the caller
+/// admits for this purpose, and `trust` says what they are. The passport
+/// names no recipient: whom a use is for is checked on the holder's signed
+/// presentation against the recipient's own request.
 #[allow(clippy::too_many_arguments)]
 pub fn accept_passport(
     policy: &impl PathPolicy,
@@ -241,7 +239,6 @@ pub fn accept_passport(
     certificate: &[u8],
     chain: &[Vec<u8>],
     anchors: &[Vec<u8>],
-    recipient: uuid::Uuid,
     at: SystemTime,
 ) -> Result<AcceptedPassport, PathError> {
     let path = validate_path(policy, certificate, chain, anchors, at)?;
@@ -263,9 +260,6 @@ pub fn accept_passport(
         issued_as(&passport),
         passport.source_org,
     )?;
-    if passport.recipient_org != recipient {
-        return Err(PathError::Recipient);
-    }
     let mut until = not_after(&leaf);
     for der in path.issuers.iter().chain(std::iter::once(&path.anchor)) {
         until = until.min(not_after(&read(der)?));

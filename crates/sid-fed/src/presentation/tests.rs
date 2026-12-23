@@ -141,7 +141,6 @@ fn the_holders_presentation_for_the_pending_request_is_verified() {
     let payload = statement(|_| {});
     let verified = verify(&presented(&payload), &expected()).unwrap();
     assert_eq!(verified.accepted.passport.binding_id, binding());
-    assert_eq!(verified.accepted.passport.recipient_org, recipient());
     assert_eq!(verified.created, 1_771_063_260);
 
     let other_algorithm = json!({
@@ -241,9 +240,12 @@ fn a_presentation_for_another_request_is_refused() {
         context(&|e| e.domain = "login.other.sid.example.com"),
         PresentationError::Context("verifier")
     );
+    // A presentation the holder signed for this recipient, verified by
+    // another organization: the passport names no recipient, the signed
+    // statement does.
     assert_eq!(
         context(&|e| e.recipient = binding()),
-        PresentationError::Path(PathError::Recipient)
+        PresentationError::Context("recipient")
     );
 
     let stated = |edit: &dyn Fn(&mut Value)| {

@@ -957,9 +957,9 @@ impl<V: Verdict> Recipient<V> {
     }
 
     /// Accepts the Binding Passport `certificate` (DER), with the
-    /// authorities `chain` presented above it, for the recipient
-    /// organization `recipient` at `at`, under the installation's status
-    /// `policy`.
+    /// authorities `chain` presented above it, at `at`, under the
+    /// installation's status `policy`. The passport names no recipient:
+    /// whom a use is for is checked on the presentation.
     ///
     /// A passport issued by this installation's own authority (its issuer
     /// is, byte for byte, one of the certificates installed here) is
@@ -976,11 +976,10 @@ impl<V: Verdict> Recipient<V> {
         &self,
         certificate: &[u8],
         chain: &[Vec<u8>],
-        recipient: Uuid,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<Accepted, RecipientError> {
-        self.accept_issued((certificate, chain), None, recipient, policy, at)
+        self.accept_issued((certificate, chain), None, policy, at)
             .await
     }
 
@@ -991,7 +990,6 @@ impl<V: Verdict> Recipient<V> {
         &self,
         (certificate, chain): (&[u8], &[Vec<u8>]),
         issuer_site: Option<&SiteEnrollment>,
-        recipient: Uuid,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<Accepted, RecipientError> {
@@ -1004,17 +1002,17 @@ impl<V: Verdict> Recipient<V> {
             let installed = own.authorities().await?;
             if installed.iter().any(|authority| authority == issuer) {
                 return self
-                    .accept_own(own.as_ref(), &installed, certificate, chain, recipient, at)
+                    .accept_own(own.as_ref(), &installed, certificate, chain, at)
                     .await;
             }
         }
-        self.accept_under_platform((certificate, chain), issuer_site, recipient, policy, at)
+        self.accept_under_platform((certificate, chain), issuer_site, policy, at)
             .await
     }
 
     /// Accepts a passport this installation's own authority issued, from
     /// that authority alone: its signature under one of the `installed`
-    /// certificates, its validity, purpose and recipient, and the
+    /// certificates, its validity and purpose, and the
     /// installation's own record of what it withdrew. No platform set,
     /// published list or network is consulted, so an installation cut off
     /// from everything still signs its own people in. A passport the
@@ -1026,7 +1024,6 @@ impl<V: Verdict> Recipient<V> {
         installed: &[Vec<u8>],
         certificate: &[u8],
         chain: &[Vec<u8>],
-        recipient: Uuid,
         at: SystemTime,
     ) -> Result<Accepted, RecipientError> {
         let now = seconds(at)?;
@@ -1044,7 +1041,6 @@ impl<V: Verdict> Recipient<V> {
             certificate,
             chain,
             installed,
-            recipient,
             at,
         )
         .map_err(RecipientError::Path)?;
@@ -1203,7 +1199,6 @@ impl<V: Verdict> Recipient<V> {
         &self,
         (certificate, chain): (&[u8], &[Vec<u8>]),
         issuer_site: Option<&SiteEnrollment>,
-        recipient: Uuid,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<Accepted, RecipientError> {
@@ -1221,7 +1216,6 @@ impl<V: Verdict> Recipient<V> {
         let key = admitted_paths::key(
             allocation_tag(allocation),
             &policy.tag(),
-            recipient,
             certificate,
             chain,
         );
@@ -1236,7 +1230,6 @@ impl<V: Verdict> Recipient<V> {
             certificate,
             chain,
             &view.held.anchors,
-            recipient,
             at,
         )
         .map_err(RecipientError::Path)?;
@@ -1308,7 +1301,6 @@ impl<V: Verdict> Recipient<V> {
             .accept_issued(
                 (&presented.statement.certificate, &presented.statement.chain),
                 issuer_site,
-                expected.recipient,
                 policy,
                 at,
             )

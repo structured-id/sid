@@ -69,7 +69,6 @@ fn stated(source_org: Option<Uuid>) -> Passport {
     Passport {
         binding_id: binding(),
         source_org,
-        recipient_org: recipient_org(),
         merkle_root: [7; 32],
         assurance_level: AssuranceLevel::Loa2,
     }
@@ -168,13 +167,7 @@ async fn accept_under(
     policy: &StatusPolicy,
 ) -> Result<Accepted, RecipientError> {
     recipient
-        .accept_passport(
-            certificate,
-            chain,
-            recipient_org(),
-            policy,
-            SystemTime::now(),
-        )
+        .accept_passport(certificate, chain, policy, SystemTime::now())
         .await
 }
 
@@ -556,7 +549,7 @@ async fn an_answer_kept_on_unknown_status_ends_at_the_next_read() {
         let (recipient, chain, offline) = (&recipient, &chain, &offline);
         async move {
             recipient
-                .accept_passport(&corporate(), chain, recipient_org(), offline, at)
+                .accept_passport(&corporate(), chain, offline, at)
                 .await
         }
     };
@@ -725,13 +718,7 @@ async fn accept_beside(
     at: SystemTime,
 ) -> Result<Accepted, RecipientError> {
     recipient
-        .accept_issued(
-            (&corporate(), &[organization_ca()]),
-            site,
-            recipient_org(),
-            policy,
-            at,
-        )
+        .accept_issued((&corporate(), &[organization_ca()]), site, policy, at)
         .await
 }
 
@@ -905,7 +892,7 @@ async fn an_expired_list_admits_only_within_the_policys_age() {
         let (recipient, chain) = (&recipient, &chain);
         async move {
             recipient
-                .accept_passport(&corporate(), chain, recipient_org(), &policy, later)
+                .accept_passport(&corporate(), chain, &policy, later)
                 .await
         }
     };
@@ -952,7 +939,7 @@ async fn a_set_past_its_refresh_time_anchors_by_policy() {
         let recipient = &recipient;
         async move {
             recipient
-                .accept_passport(&personal(), &[], recipient_org(), &policy, later)
+                .accept_passport(&personal(), &[], &policy, later)
                 .await
         }
     };
@@ -1401,13 +1388,7 @@ async fn one_failing_list_does_not_stop_the_others() {
         .unwrap();
     let under_successor = recipient_fixture("personal-under-successor");
     let decided = recipient
-        .accept_passport(
-            &under_successor,
-            &[],
-            recipient_org(),
-            &STRICT,
-            SystemTime::now(),
-        )
+        .accept_passport(&under_successor, &[], &STRICT, SystemTime::now())
         .await;
     assert!(decided.is_ok(), "{decided:?}");
 }
@@ -1470,7 +1451,7 @@ async fn a_list_near_its_end_is_asked_for_again_after_the_backoff() {
     let at = |ahead: u64| now + Duration::from_secs(ahead);
     let decide = async |at: SystemTime| {
         recipient
-            .accept_passport(&personal(), &[], recipient_org(), &STRICT, at)
+            .accept_passport(&personal(), &[], &STRICT, at)
             .await
     };
     decide(at(0)).await.unwrap();
@@ -1696,7 +1677,6 @@ async fn an_acceptance_is_kept_no_longer_than_its_status() {
                 .accept_passport(
                     &corporate(),
                     chain,
-                    recipient_org(),
                     &StatusPolicy::default(),
                     start() + Duration::from_secs(120) + later,
                 )
