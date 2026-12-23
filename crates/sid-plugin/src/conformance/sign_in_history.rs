@@ -211,10 +211,7 @@ pub async fn location_is_designated_at_threshold<H: SignInHistoryHarness>(h: &H)
     let store = h.store();
     let (owner, other) = (h.owner().await, h.owner().await);
     let record = |who: H::Owner, country: &'static str| async move {
-        store
-            .record_login_location(who, country, 50.45, 30.52, 3)
-            .await
-            .unwrap();
+        store.record_login_location(who, country, 3).await.unwrap();
     };
     assert!(
         store

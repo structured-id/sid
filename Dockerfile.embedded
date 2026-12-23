@@ -2,8 +2,10 @@
 # StructuredID Embedded — Minimal Docker image with SQLite
 #
 # Multi-stage build: Rust builder + distroless runtime (~15 MB).
-# Build: docker build -f Dockerfile.embedded -t sid:embedded .
-# Multi-arch: docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile.embedded -t sid:embedded .
+# Build: docker build --no-cache-filter geoip -f Dockerfile.embedded -t sid:embedded .
+# Multi-arch: docker buildx build --no-cache-filter geoip --platform linux/amd64,linux/arm64 -f Dockerfile.embedded -t sid:embedded .
+# (the filter fetches the location database again; a cached layer would keep
+# an old edition)
 #
 # Compilation cache: the registry, the git checkouts and the build directory
 # are BuildKit cache mounts, so a rebuild compiles what changed instead of the
@@ -89,6 +91,12 @@ RUN --mount=type=cache,id=sid-yarn-cache,target=/root/.yarn/berry/cache,sharing=
 RUN --mount=type=cache,id=sid-yarn-cache,target=/root/.yarn/berry/cache,sharing=locked \
     cd apps/ui-admin && yarn install --immutable && yarn build
 
+# The database that says which country a client address is in, the newest
+# edition at the time of the build.
+FROM docker.io/library/rust:trixie AS geoip
+COPY crates/sid-server/packaging/geoip/ /geoip/
+RUN sh /geoip/fetch.sh /geoip/dbip-country-lite.mmdb
+
 # ── Stage 3: Runtime ────────────────────────────────────────────
 FROM gcr.io/distroless/cc-debian13:nonroot
 
@@ -98,6 +106,8 @@ COPY --from=builder /out/sid /usr/local/bin/sid
 # directory the server looks in by itself.
 COPY --from=ui /ui/apps/ui-profile/dist/spa /usr/share/sid/ui/account
 COPY --from=ui /ui/apps/ui-admin/dist/spa /usr/share/sid/ui/admin
+COPY --from=geoip /geoip/dbip-country-lite.mmdb /geoip/NOTICE /usr/share/sid/geoip/
+ENV SID_GEOIP_MMDB_PATH=/usr/share/sid/geoip/dbip-country-lite.mmdb
 
 # Data directory for SQLite database and auto-generated keys, owned by the
 # nonroot user (65532) the server runs as: a new volume mounted here takes

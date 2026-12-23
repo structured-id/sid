@@ -1018,8 +1018,6 @@ CREATE TABLE profile_emails (
 CREATE TABLE profile_locations (
     profile_id uuid NOT NULL,
     country character varying(2) NOT NULL,
-    latitude double precision NOT NULL,
-    longitude double precision NOT NULL,
     login_count integer DEFAULT 1 NOT NULL,
     first_seen timestamp with time zone DEFAULT now() NOT NULL,
     last_seen timestamp with time zone DEFAULT now() NOT NULL,

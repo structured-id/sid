@@ -11,8 +11,6 @@ use super::{SqliteBackend, col, fmt_dt};
 fn row_to_location(row: &sqlx::sqlite::SqliteRow) -> SidResult<LoginLocation> {
     Ok(LoginLocation {
         country: col(row, "country")?,
-        latitude: col(row, "latitude")?,
-        longitude: col(row, "longitude")?,
         login_count: col(row, "login_count")?,
         first_seen: super::dt_col(row, "first_seen")?,
         last_seen: super::dt_col(row, "last_seen")?,
@@ -101,23 +99,18 @@ impl SqliteBackend {
         &self,
         profile_id: ProfileId,
         country: &str,
-        latitude: f64,
-        longitude: f64,
         designated_threshold: u32,
     ) -> SidResult<()> {
         let now = fmt_dt(&jiff::Timestamp::now());
         sqlx::query(
-            "INSERT INTO profile_locations (profile_id, country, latitude, longitude, login_count, first_seen, last_seen, designated) \
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, 1 >= ?6) \
+            "INSERT INTO profile_locations (profile_id, country, login_count, first_seen, last_seen, designated) \
+             VALUES (?1, ?2, 1, ?3, ?3, 1 >= ?4) \
              ON CONFLICT(profile_id, country) DO UPDATE SET \
-                login_count = login_count + 1, last_seen = ?5, \
-                latitude = ?3, longitude = ?4, \
-                designated = login_count + 1 >= ?6",
+                login_count = login_count + 1, last_seen = ?3, \
+                designated = login_count + 1 >= ?4",
         )
         .bind(profile_id)
         .bind(country)
-        .bind(latitude)
-        .bind(longitude)
         .bind(now)
         .bind(i64::from(designated_threshold))
         .execute(&self.writer)
@@ -156,14 +149,12 @@ impl SqliteBackend {
             return crate::transfer_repeat(&row_to_location(&row)?, location, "login location");
         }
         sqlx::query(
-            "INSERT INTO profile_locations (profile_id, country, latitude, longitude, login_count, \
-                 first_seen, last_seen, designated) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO profile_locations (profile_id, country, login_count, first_seen, \
+                 last_seen, designated) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(profile_id)
         .bind(&location.country)
-        .bind(location.latitude)
-        .bind(location.longitude)
         .bind(location.login_count)
         .bind(fmt_dt(&location.first_seen))
         .bind(fmt_dt(&location.last_seen))

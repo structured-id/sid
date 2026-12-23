@@ -2777,8 +2777,6 @@ impl sid_plugin::SignInHistoryStore for MockStorage {
         &self,
         _profile_id: ProfileId,
         _country: &str,
-        _latitude: f64,
-        _longitude: f64,
         _designated_threshold: u32,
     ) -> SidResult<()> {
         Ok(())

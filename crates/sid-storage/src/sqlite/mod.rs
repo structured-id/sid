@@ -877,18 +877,10 @@ impl sid_plugin::SignInHistoryStore for SqliteBackend {
         &self,
         profile_id: sid_core::models::ProfileId,
         country: &str,
-        latitude: f64,
-        longitude: f64,
         designated_threshold: u32,
     ) -> SidResult<()> {
-        self.record_login_location_impl(
-            profile_id,
-            country,
-            latitude,
-            longitude,
-            designated_threshold,
-        )
-        .await
+        self.record_login_location_impl(profile_id, country, designated_threshold)
+            .await
     }
 
     async fn get_designated_countries(

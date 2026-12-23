@@ -91,8 +91,6 @@ impl CoordinodeBackend {
         &self,
         profile: ProfileId,
         country: &str,
-        latitude: f64,
-        longitude: f64,
         designated_threshold: u32,
     ) -> SidResult<()> {
         let country = country.to_owned();
@@ -113,8 +111,6 @@ impl CoordinodeBackend {
                 .with("pair", pair)
                 .with("profile", Value::Binary(profile.as_bytes().to_vec()))
                 .with("country", Value::String(country.clone()))
-                .with("latitude", Value::Float(latitude))
-                .with("longitude", Value::Float(longitude))
                 .with("count", Value::Int(logins))
                 .with(
                     "designated",
@@ -125,16 +121,15 @@ impl CoordinodeBackend {
                 super::profile::claim_profile(tx, profile)?;
                 tx.run(
                     "CREATE (l:SidLoginLocation {pair: $pair, profile_id: $profile,
-                        country: $country, latitude: $latitude, longitude: $longitude,
-                        login_count: $count, first_seen: $now, last_seen: $now,
-                        designated: $designated})",
+                        country: $country, login_count: $count, first_seen: $now,
+                        last_seen: $now, designated: $designated})",
                     params,
                 )?;
             } else {
                 tx.run(
                     "MATCH (l:SidLoginLocation) WHERE l.pair = $pair
-                     SET l.login_count = $count, l.last_seen = $now, l.latitude = $latitude,
-                         l.longitude = $longitude, l.designated = $designated",
+                     SET l.login_count = $count, l.last_seen = $now,
+                         l.designated = $designated",
                     params,
                 )?;
             }
@@ -205,15 +200,12 @@ impl CoordinodeBackend {
             super::profile::claim_profile(tx, profile)?;
             tx.run(
                 "CREATE (l:SidLoginLocation {pair: $pair, profile_id: $profile,
-                    country: $country, latitude: $latitude, longitude: $longitude,
-                    login_count: $count, first_seen: $first, last_seen: $last,
-                    designated: $designated})",
+                    country: $country, login_count: $count, first_seen: $first,
+                    last_seen: $last, designated: $designated})",
                 Params::default()
                     .with("pair", pair)
                     .with("profile", Value::Binary(profile.as_bytes().to_vec()))
                     .with("country", Value::String(l.country.clone()))
-                    .with("latitude", Value::Float(l.latitude))
-                    .with("longitude", Value::Float(l.longitude))
                     .with("count", Value::Int(l.login_count))
                     .with("first", time(l.first_seen))
                     .with("last", time(l.last_seen))
@@ -226,21 +218,12 @@ impl CoordinodeBackend {
     }
 }
 
-const LOCATION: &str = "l.country AS country, l.latitude AS latitude, l.longitude AS longitude,
-    l.login_count AS login_count, l.first_seen AS first_seen, l.last_seen AS last_seen,
-    l.designated AS designated";
+const LOCATION: &str = "l.country AS country, l.login_count AS login_count,
+    l.first_seen AS first_seen, l.last_seen AS last_seen, l.designated AS designated";
 
 fn location(row: &super::Row) -> SidResult<LoginLocation> {
-    let float = |name: &str| match row.get(name) {
-        Some(Value::Float(v)) => Ok(*v),
-        other => Err(SidError::Storage(format!(
-            "{name} is not a float: {other:?}"
-        ))),
-    };
     Ok(LoginLocation {
         country: get_text(row, "country")?,
-        latitude: float("latitude")?,
-        longitude: float("longitude")?,
         login_count: get_int(row, "login_count")?,
         first_seen: super::get_time(row, "first_seen")?,
         last_seen: super::get_time(row, "last_seen")?,

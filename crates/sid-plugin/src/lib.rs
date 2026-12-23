@@ -61,7 +61,7 @@ pub use crypto::{
     SessionKey, StoredCredential,
 };
 pub use event_bus::{EventBus, EventBusError, EventBusResult, InProcessEventBus};
-pub use geoip::{GeoIpError, GeoIpProvider, GeoLocation};
+pub use geoip::{Coordinates, GeoIpError, GeoIpProvider, GeoLocation};
 pub use grant_store::GrantStore;
 pub use http::client_builder;
 pub use instance_secret_store::InstanceSecretStore;

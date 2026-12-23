@@ -55,10 +55,10 @@ fn sign_in_with(storage: Arc<dyn StorageBackend>, jwt: Option<Arc<JwtService>>) 
         anomaly: Arc::new(AnomalyDetector::ce_default(ceremonies.clone())),
         ip_intelligence: Arc::new(IpIntelligenceAggregator::new(
             vec![],
-            cache.clone(),
+            cache,
             std::time::Duration::from_secs(60),
         )),
-        geoip: Arc::new(GeoIpChain::empty(cache)),
+        geoip: Arc::new(GeoIpChain::empty()),
         captcha_gate: CaptchaGate::new(ceremonies, keys()),
         captcha_provider: Arc::new(sid_authn::captcha::SidPowProvider::new([0u8; 32], 4, 300)),
         opaque: opaque(),

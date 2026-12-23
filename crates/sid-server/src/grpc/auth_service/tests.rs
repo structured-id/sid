@@ -490,8 +490,6 @@ use std::time::Duration;
 /// Stub GeoIP provider that returns a configurable country for any IP.
 struct StubGeoIpProvider {
     country: String,
-    lat: f64,
-    lon: f64,
 }
 
 #[async_trait::async_trait]
@@ -499,9 +497,8 @@ impl GeoIpProvider for StubGeoIpProvider {
     async fn resolve(&self, _ip: std::net::IpAddr) -> Result<GeoLocation, GeoIpError> {
         Ok(GeoLocation {
             country: self.country.clone(),
-            city: Some("TestCity".to_string()),
-            latitude: self.lat,
-            longitude: self.lon,
+            city: None,
+            coordinates: None,
         })
     }
     fn provider_name(&self) -> &str {
@@ -534,10 +531,8 @@ async fn test_geoip_country_feeds_country_restriction_block() {
     // Build GeoIP chain with stub returning "CN".
     let geoip_provider = std::sync::Arc::new(StubGeoIpProvider {
         country: "CN".to_string(),
-        lat: 39.9,
-        lon: 116.4,
     }) as std::sync::Arc<dyn GeoIpProvider>;
-    let geoip = GeoIpChain::new(vec![geoip_provider], cache.clone(), Duration::from_secs(60));
+    let geoip = GeoIpChain::new(vec![geoip_provider]);
 
     // Build anomaly detector with country block list.
     let policy = sid_core::models::security_policy::NetworkPolicy {
@@ -592,14 +587,10 @@ async fn test_geoip_country_feeds_country_restriction_block() {
 async fn test_geoip_country_feeds_country_restriction_allow() {
     // Scenario: GeoIP resolves to "US", country allow list contains "US".
     // Pipeline: GeoIP → country="US" → country_restriction → Allow.
-    let cache = std::sync::Arc::new(NoCacheBackend);
-
     let geoip_provider = std::sync::Arc::new(StubGeoIpProvider {
         country: "US".to_string(),
-        lat: 37.8,
-        lon: -122.4,
     }) as std::sync::Arc<dyn GeoIpProvider>;
-    let geoip = GeoIpChain::new(vec![geoip_provider], cache.clone(), Duration::from_secs(60));
+    let geoip = GeoIpChain::new(vec![geoip_provider]);
 
     let policy = sid_core::models::security_policy::NetworkPolicy {
         country_mode: sid_core::models::security_policy::CountryMode::AllowList,
@@ -638,13 +629,7 @@ async fn test_geoip_country_feeds_country_restriction_allow() {
 #[tokio::test]
 async fn test_geoip_not_found_skips_country_rule() {
     // Scenario: GeoIP returns NotFound → country=None → country rule skipped.
-    let cache = std::sync::Arc::new(NoCacheBackend);
-
-    let geoip = GeoIpChain::new(
-        vec![std::sync::Arc::new(NotFoundGeoIpProvider) as std::sync::Arc<dyn GeoIpProvider>],
-        cache.clone(),
-        Duration::from_secs(60),
-    );
+    let geoip = GeoIpChain::new(vec![std::sync::Arc::new(NotFoundGeoIpProvider)]);
 
     let policy = sid_core::models::security_policy::NetworkPolicy {
         country_mode: sid_core::models::security_policy::CountryMode::AllowList,
@@ -686,14 +671,10 @@ async fn test_geoip_chain_with_ip_intelligence_combined() {
     // Scenario: IP is Tor exit AND from blocked country.
     // Priority: blocklist > brute_force > country > tor.
     // Country restriction (priority 3) should fire before Tor (priority 4).
-    let cache = std::sync::Arc::new(NoCacheBackend);
-
     let geoip_provider = std::sync::Arc::new(StubGeoIpProvider {
         country: "KP".to_string(),
-        lat: 39.0,
-        lon: 125.8,
     }) as std::sync::Arc<dyn GeoIpProvider>;
-    let geoip = GeoIpChain::new(vec![geoip_provider], cache.clone(), Duration::from_secs(60));
+    let geoip = GeoIpChain::new(vec![geoip_provider]);
 
     let policy = sid_core::models::security_policy::NetworkPolicy {
         country_mode: sid_core::models::security_policy::CountryMode::BlockList,
@@ -734,8 +715,7 @@ async fn test_geoip_chain_with_ip_intelligence_combined() {
 #[tokio::test]
 async fn test_geoip_no_providers_returns_none_country() {
     // Empty GeoIP chain → no country → country rules skipped.
-    let cache = std::sync::Arc::new(NoCacheBackend);
-    let geoip = GeoIpChain::empty(cache.clone());
+    let geoip = GeoIpChain::empty();
 
     let client_ip: std::net::IpAddr = "8.8.8.8".parse().unwrap();
     let result = geoip.resolve(client_ip).await;

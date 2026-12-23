@@ -530,19 +530,10 @@ impl SignInHistoryStore for CoordinodeBackend {
         &self,
         profile_id: ProfileId,
         country: &str,
-        latitude: f64,
-        longitude: f64,
         designated_threshold: u32,
     ) -> Result<()> {
-        CoordinodeBackend::record_login_location(
-            self,
-            profile_id,
-            country,
-            latitude,
-            longitude,
-            designated_threshold,
-        )
-        .await
+        CoordinodeBackend::record_login_location(self, profile_id, country, designated_threshold)
+            .await
     }
 
     async fn get_designated_countries(&self, profile_id: ProfileId) -> Result<Vec<String>> {

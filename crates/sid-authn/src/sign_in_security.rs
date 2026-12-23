@@ -639,17 +639,12 @@ async fn judge_into<H: SignInSecurityHost>(
 
     // The previous session's location, resolved only with a current one to
     // compare against.
-    let (prev_latitude, prev_longitude, prev_country) = match (&geo_location, &previous) {
-        (Some(_), Some((prev_ip, _))) => match host.geoip().resolve(*prev_ip).await {
-            Some(prev) => (
-                Some(prev.latitude),
-                Some(prev.longitude),
-                Some(prev.country),
-            ),
-            None => (None, None, None),
-        },
-        _ => (None, None, None),
+    let prev_location = match (&geo_location, &previous) {
+        (Some(_), Some((prev_ip, _))) => host.geoip().resolve(*prev_ip).await,
+        _ => None,
     };
+    let coordinates = geo_location.as_ref().and_then(|g| g.coordinates);
+    let prev_coordinates = prev_location.as_ref().and_then(|g| g.coordinates);
 
     let designated_countries = history
         .get_designated_countries(owner.clone())
@@ -674,12 +669,12 @@ async fn judge_into<H: SignInSecurityHost>(
         is_tor_exit: ip_classification.is_tor_exit(),
         is_datacenter_ip: ip_classification.is_datacenter(),
         is_blocklisted: ip_classification.is_blocklisted(),
-        latitude: geo_location.as_ref().map(|g| g.latitude),
-        longitude: geo_location.as_ref().map(|g| g.longitude),
-        prev_latitude,
-        prev_longitude,
+        latitude: coordinates.map(|c| c.latitude),
+        longitude: coordinates.map(|c| c.longitude),
+        prev_latitude: prev_coordinates.map(|c| c.latitude),
+        prev_longitude: prev_coordinates.map(|c| c.longitude),
         prev_login_at,
-        prev_country,
+        prev_country: prev_location.map(|g| g.country),
         designated_countries,
     };
 
@@ -924,13 +919,7 @@ async fn record_evidence<H: SignInSecurityHost>(
     if let Some(geo) = geo_location
         && let Err(e) = host
             .history()
-            .record_login_location(
-                owner.clone(),
-                &geo.country,
-                geo.latitude,
-                geo.longitude,
-                DESIGNATED_THRESHOLD,
-            )
+            .record_login_location(owner.clone(), &geo.country, DESIGNATED_THRESHOLD)
             .await
     {
         warn!(error = %e, "failed to record login location");

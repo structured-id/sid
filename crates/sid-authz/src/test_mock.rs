@@ -742,14 +742,7 @@ impl sid_plugin::SignInHistoryStore for MockStorage {
     ) -> Result<bool> {
         Ok(false)
     }
-    async fn record_login_location(
-        &self,
-        _: ProfileId,
-        _: &str,
-        _: f64,
-        _: f64,
-        _: u32,
-    ) -> Result<()> {
+    async fn record_login_location(&self, _: ProfileId, _: &str, _: u32) -> Result<()> {
         Ok(())
     }
     async fn get_designated_countries(&self, _: ProfileId) -> Result<Vec<String>> {

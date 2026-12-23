@@ -181,10 +181,10 @@ fn sign_in_with(
         )),
         ip_intelligence: Arc::new(sid_authn::ip_intelligence::IpIntelligenceAggregator::new(
             vec![],
-            cache.clone(),
+            cache,
             std::time::Duration::from_secs(60),
         )),
-        geoip: Arc::new(sid_authn::geoip::GeoIpChain::empty(cache)),
+        geoip: Arc::new(sid_authn::geoip::GeoIpChain::empty()),
         captcha_gate: sid_authn::captcha::CaptchaGate::new(ceremonies, keys()),
         captcha_provider: Arc::new(sid_authn::captcha::SidPowProvider::new([0u8; 32], 4, 300)),
         opaque: Arc::new(sid_authn::opaque::OpaqueRouter::new(primary, setup)),

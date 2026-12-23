@@ -485,7 +485,7 @@ pub async fn test_sign_in_records_move_as_stored(backend: &dyn StorageBackend) {
         .await
         .unwrap();
     backend
-        .record_login_location(profile.id, "PL", 52.2, 21.0, 2)
+        .record_login_location(profile.id, "PL", 2)
         .await
         .unwrap();
     let held = backend
@@ -515,7 +515,6 @@ pub async fn test_sign_in_records_move_as_stored(backend: &dyn StorageBackend) {
         designated: true,
         first_seen: instant() - days(9),
         last_seen: instant(),
-        ..held
     };
     assert!(
         backend

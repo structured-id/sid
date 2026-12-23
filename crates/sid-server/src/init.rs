@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use sid_authn::account_closure::AccountClosureService;
 use sid_authn::data_export::DataExportService;
-use sid_authn::geoip::build_geoip_chain_from_env;
+use sid_authn::geoip::chain_over_database;
 use sid_authn::ip_intelligence::{
     AllowlistProvider, IpIntelligenceAggregator, IpIntelligenceProvider,
     SelfLearnedReputationProvider,
@@ -896,7 +896,8 @@ impl SharedParts {
     /// The parts a process builds once over its `cache`: the public feeds
     /// `settings` enable (`SID_IPINTEL_PROVIDERS`: tor, cloud, firehol;
     /// `SID_IPINTEL_AZURE_URL`), started from what the replicas already
-    /// published and refreshed hourly, the GeoIP chain and the metrics.
+    /// published and refreshed hourly, the GeoIP chain over the database
+    /// `SID_GEOIP_MMDB_PATH` names and the metrics.
     pub async fn build(settings: &Settings, cache: Arc<dyn CacheBackend>) -> anyhow::Result<Self> {
         let ip_feeds = sid_authn::ip_intelligence::public_feeds(
             &enabled_ip_providers(settings)?,
@@ -917,10 +918,14 @@ impl SharedParts {
             refresh.hold(&sid_authn::ip_intelligence::spawn_refresh_task(
                 refresher,
                 std::time::Duration::from_secs(3600),
-                cache.clone(),
+                cache,
             ));
         }
-        let geoip = Arc::new(build_geoip_chain_from_env(cache)?);
+        let database = settings.get("SID_GEOIP_MMDB_PATH")?;
+        let geoip = Arc::new(
+            chain_over_database(database.as_deref().map(std::path::Path::new))
+                .context("SID_GEOIP_MMDB_PATH")?,
+        );
         #[cfg(feature = "telemetry")]
         let metrics = {
             let registry = prometheus::Registry::new();
@@ -1608,7 +1613,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         ));
     }
 
-    // ── GeoIP resolution: priority chain with cache ──
+    // ── GeoIP resolution ──
     let geoip = shared.geoip.clone();
 
     // A provider that was asked for and cannot run stops startup.

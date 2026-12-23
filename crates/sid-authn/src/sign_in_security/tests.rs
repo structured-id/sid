@@ -50,14 +50,7 @@ impl SignInHistoryStore for KnownElsewhere {
         Ok(false)
     }
 
-    async fn record_login_location(
-        &self,
-        _: ProfileId,
-        _: &str,
-        _: f64,
-        _: f64,
-        _: u32,
-    ) -> sid_core::Result<()> {
+    async fn record_login_location(&self, _: ProfileId, _: &str, _: u32) -> sid_core::Result<()> {
         Ok(())
     }
 
@@ -117,7 +110,7 @@ impl Host {
                 cache.clone(),
                 Duration::from_secs(60),
             ),
-            geoip: GeoIpChain::empty(cache.clone()),
+            geoip: GeoIpChain::empty(),
             gate: CaptchaGate::new(
                 Arc::new(sid_plugin::InProcessCeremonyState::new()),
                 crate::test_support::key_manager(),

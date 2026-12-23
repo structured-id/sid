@@ -53,8 +53,6 @@ pub trait SignInHistoryStore: Send + Sync {
         &self,
         profile_id: Self::Owner,
         country: &str,
-        latitude: f64,
-        longitude: f64,
         designated_threshold: u32,
     ) -> Result<()>;
 
@@ -91,8 +89,6 @@ pub trait SignInHistoryStore: Send + Sync {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LoginLocation {
     pub country: String,
-    pub latitude: f64,
-    pub longitude: f64,
     pub login_count: i64,
     pub first_seen: jiff::Timestamp,
     pub last_seen: jiff::Timestamp,

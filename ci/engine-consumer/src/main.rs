@@ -185,10 +185,10 @@ fn sign_in_parts(installation: &Installation, jwt: Option<Arc<JwtService>>) -> S
         )),
         ip_intelligence: Arc::new(sid_authn::ip_intelligence::IpIntelligenceAggregator::new(
             vec![],
-            cache.clone(),
+            cache,
             Duration::from_secs(60),
         )),
-        geoip: Arc::new(sid_authn::geoip::GeoIpChain::empty(cache)),
+        geoip: Arc::new(sid_authn::geoip::GeoIpChain::empty()),
         captcha_gate: sid_authn::captcha::CaptchaGate::new(
             ceremonies,
             installation.key_manager.clone(),
