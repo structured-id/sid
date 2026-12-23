@@ -241,21 +241,24 @@ pub struct Issued {
     pub chain: Vec<Vec<u8>>,
     /// What the passport states.
     pub passport: Passport,
+    /// The organization the holder's presentations are addressed to: the
+    /// passport itself names no recipient.
+    pub recipient: Uuid,
 }
 
-/// The fixture of `passport`: one stating the default root, or the root
-/// fixture the generator wrote for it.
-fn issued(passport: Passport) -> Issued {
-    let (binding, recipient) = (passport.binding_id, passport.recipient_org);
+/// The fixture of `passport`, presented to `recipient`: one stating the
+/// default root, or the root fixture the generator wrote for it.
+fn issued(passport: Passport, recipient: Uuid) -> Issued {
+    let binding = passport.binding_id;
     let issuer = match passport.source_org {
         None => "personal".to_owned(),
         Some(source) => format!("corporate/{source}"),
     };
     let name = if passport.merkle_root == MERKLE_ROOT {
-        format!("passport/{issuer}/{binding}/{recipient}")
+        format!("passport/{issuer}/{binding}")
     } else {
         format!(
-            "passport/{issuer}/{binding}/{recipient}/{}",
+            "passport/{issuer}/{binding}/{}",
             hex::encode(passport.merkle_root)
         )
     };
@@ -268,26 +271,25 @@ fn issued(passport: Passport) -> Issued {
         certificate: fixture(&name),
         chain,
         passport,
+        recipient,
     }
 }
 
-fn stated(source_org: Option<Uuid>, binding: Uuid, recipient: Uuid) -> Passport {
+fn stated(source_org: Option<Uuid>, binding: Uuid) -> Passport {
     Passport {
         binding_id: binding,
         source_org,
-        recipient_org: recipient,
         merkle_root: MERKLE_ROOT,
-        instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     }
 }
 
-/// A Personal passport of `binding` for `recipient` certifying the Profile
-/// root `root`.
+/// A Personal passport of `binding` certifying the Profile root `root`,
+/// presented to `recipient`.
 pub fn personal_at(binding: Uuid, recipient: Uuid, root: [u8; 32]) -> Issued {
-    let mut passport = stated(None, binding, recipient);
+    let mut passport = stated(None, binding);
     passport.merkle_root = root;
-    issued(passport)
+    issued(passport, recipient)
 }
 
 /// A Profile tree over `leaves` (a power of two of them), built here as an
@@ -368,24 +370,24 @@ pub fn disclosed(
     })
 }
 
-/// A Personal passport of `binding` for `recipient`: issued by the platform
-/// intermediate itself.
+/// A Personal passport of `binding`, issued by the platform intermediate
+/// itself and presented to `recipient`.
 pub fn personal(binding: Uuid, recipient: Uuid) -> Issued {
-    issued(stated(None, binding, recipient))
+    issued(stated(None, binding), recipient)
 }
 
-/// A Corporate passport of `binding` for `recipient`: issued by the
-/// authority of organization `source`.
+/// A Corporate passport of `binding`, issued by the authority of
+/// organization `source` and presented to `recipient`.
 pub fn corporate(source: Uuid, binding: Uuid, recipient: Uuid) -> Issued {
-    issued(stated(Some(source), binding, recipient))
+    issued(stated(Some(source), binding), recipient)
 }
 
-/// A Corporate passport of `binding` for `recipient` certifying the Profile
-/// root `root`.
+/// A Corporate passport of `binding` certifying the Profile root `root`,
+/// presented to `recipient`.
 pub fn corporate_at(source: Uuid, binding: Uuid, recipient: Uuid, root: [u8; 32]) -> Issued {
-    let mut passport = stated(Some(source), binding, recipient);
+    let mut passport = stated(Some(source), binding);
     passport.merkle_root = root;
-    issued(passport)
+    issued(passport, recipient)
 }
 
 /// The field attestation purpose these tests assign in isolation: an arc of
@@ -540,7 +542,7 @@ impl Issued {
             "type": "SIDBindingPresentation",
             "version": 1,
             "purpose": "authentication",
-            "recipient_org": self.passport.recipient_org.to_string(),
+            "recipient_org": self.recipient.to_string(),
             "created": epoch(SystemTime::now()),
             "challenge": challenge,
             "domain": domain,

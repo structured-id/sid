@@ -53,9 +53,7 @@ fn stated(source_org: Option<Uuid>) -> Passport {
     Passport {
         binding_id: BINDINGS[0],
         source_org,
-        recipient_org: recipient(),
         merkle_root: [7; 32],
-        instance_id: "instance.sid.example.com".into(),
         assurance_level: AssuranceLevel::Loa2,
     }
 }
@@ -84,7 +82,6 @@ fn accept(
         certificate,
         &owned(chain),
         &owned(anchors),
-        recipient(),
         at,
     )
 }
@@ -105,7 +102,6 @@ fn accept_own(
         certificate,
         &owned(chain),
         &owned(own),
-        recipient(),
         SystemTime::now(),
     )
 }
@@ -262,24 +258,6 @@ fn an_expired_trust_point_anchors_nothing() {
         accept(&passport, &[&authority], &[&anchor], at(FROM + 2 * DAY)),
         Err(PathError::Anchor("not valid at that time"))
     );
-}
-
-// The recipient extension scopes where the passport may be used. Bug
-// prevented: a passport issued for one organization presented to another.
-#[test]
-fn another_recipient_refuses_the_passport() {
-    let refused = accept_passport(
-        &Classical,
-        &DEVELOPMENT_PASSPORT,
-        &DEVELOPMENT_PURPOSES,
-        Trust::Platform,
-        &corporate(),
-        &[organization_ca(source())],
-        &[intermediate()],
-        source(),
-        SystemTime::now(),
-    );
-    assert_eq!(refused, Err(PathError::Recipient));
 }
 
 // A passport signed by a key that is not its issuer's, or past its validity,

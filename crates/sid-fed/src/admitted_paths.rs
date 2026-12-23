@@ -88,25 +88,19 @@ impl AnchorView {
 
 /// The exact inputs a passport's acceptance depends on besides the anchors:
 /// the profile allocation, the status policy it was decided under (its
-/// `policy` tag), the recipient, the passport and the presented chain, each
-/// length-prefixed. A result reached under one policy is never another's.
+/// `policy` tag), the passport and the presented chain, each length-prefixed.
+/// A result reached under one policy is never another's.
 pub(crate) fn key(
     allocation: u8,
     policy: &[u8],
-    recipient: uuid::Uuid,
     certificate: &[u8],
     chain: &[Vec<u8>],
 ) -> Box<[u8]> {
-    let size = 1
-        + policy.len()
-        + 16
-        + 4
-        + certificate.len()
-        + chain.iter().map(|c| 4 + c.len()).sum::<usize>();
+    let size =
+        1 + policy.len() + 4 + certificate.len() + chain.iter().map(|c| 4 + c.len()).sum::<usize>();
     let mut key = Vec::with_capacity(size);
     key.push(allocation);
     key.extend_from_slice(policy);
-    key.extend_from_slice(recipient.as_bytes());
     for part in std::iter::once(certificate).chain(chain.iter().map(Vec::as_slice)) {
         // A certificate is far below 4 GiB; the length only separates parts.
         key.extend_from_slice(&(part.len() as u32).to_be_bytes());
