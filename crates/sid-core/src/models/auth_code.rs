@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use super::site_enrollment::SiteEnrollment;
 use super::{GrantAuthentication, ProfileId, ResourceId, SessionId};
 
 /// Errors during authorization code exchange.
@@ -82,6 +83,14 @@ pub struct AuthorizationCode<O = ProfileId> {
     /// returned once, in the ID Token this code is redeemed for.
     #[serde(default)]
     pub presentation: Option<Vec<u8>>,
+
+    /// The enrollment of the installation that issued the presentation's
+    /// passport (its participant certificate and the issuers above it),
+    /// when it was received with a presentation made there: returned beside
+    /// it so the recipient knows where that installation publishes. It
+    /// grants nothing.
+    #[serde(default)]
+    pub issuer_site: Option<SiteEnrollment>,
 }
 
 /// Outcome of redeeming an authorization code in storage.
@@ -147,6 +156,11 @@ impl<O> ExchangedCode<O> {
     /// The holder's proof made for this code's sign-in, if one was.
     pub fn presentation(&self) -> Option<&[u8]> {
         self.inner.presentation.as_deref()
+    }
+
+    /// The issuing installation's enrollment received with that proof.
+    pub fn issuer_site(&self) -> Option<&SiteEnrollment> {
+        self.inner.issuer_site.as_ref()
     }
 
     /// SHA-256 hash of the code (for storage marking).

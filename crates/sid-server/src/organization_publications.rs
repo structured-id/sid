@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Where an issuing organization's own publication is read: at the
-//! installation this one is connected to for that organization. The
+//! Where an issuing organization's own publication is read: first at the
+//! addresses the issuing installation's accepted participant certificate
+//! registers for that organization, then at the installation this one is
+//! connected to for that organization. The
 //! entry connection an administrator registered for exactly that source
 //! organization is the installation's association with it; its issuer's
 //! origin serves the organization's CA generations in the platform
@@ -10,6 +12,7 @@
 
 use std::sync::Arc;
 
+use sid_fed::participant::Mount;
 use sid_fed::recipient::{OrganizationPublications, PublishedIssuer};
 use sid_infra::platform_ca::{PlatformCaPublication, publication_at, set_of};
 use sid_plugin::entry_connection::EntryConnectionStore;
@@ -61,27 +64,76 @@ impl OrganizationPublications for ConnectedPublications {
         &self,
         organization: Uuid,
         issuer: &[u8],
+        discovered: &[Mount],
     ) -> Result<Option<PublishedIssuer>, String> {
-        first_listing(
-            self.publications(organization).await?,
-            issuer,
-            |publication: &PlatformCaPublication| {
-                Box::pin(async move {
-                    let wire = publication.fetch().await.map_err(|e| e.to_string())?;
-                    set_of(wire).map_err(|e| e.to_string())
-                })
+        site_first(
+            async {
+                if discovered.is_empty() {
+                    return Ok(None);
+                }
+                read_listing(
+                    discovered
+                        .iter()
+                        .map(|mount| publication(mount.as_str()))
+                        .collect(),
+                    issuer,
+                )
+                .await
             },
-            |publication: &PlatformCaPublication, generation| {
-                Box::pin(async move {
-                    publication
-                        .fetch_crl(generation)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-            },
+            || async { read_listing(self.publications(organization).await?, issuer).await },
         )
         .await
     }
+}
+
+/// The publication read `at_site` (the addresses an accepted participant
+/// certificate of exactly the organization registers), and only when it
+/// found none, the one `connected` reads through the registered
+/// connections: a publication found at the site decides without the
+/// connections ever being listed or read. A failure at either is kept,
+/// the site's first, never turned into "not published".
+async fn site_first<S, C, F>(at_site: S, connected: C) -> Result<Option<PublishedIssuer>, String>
+where
+    S: std::future::Future<Output = Result<Option<PublishedIssuer>, String>>,
+    C: FnOnce() -> F,
+    F: std::future::Future<Output = Result<Option<PublishedIssuer>, String>>,
+{
+    let site_failure = match at_site.await {
+        Ok(Some(published)) => return Ok(Some(published)),
+        Ok(None) => None,
+        Err(reason) => Some(reason),
+    };
+    match connected().await {
+        Ok(Some(published)) => Ok(Some(published)),
+        Ok(None) => site_failure.map_or(Ok(None), Err),
+        Err(reason) => Err(site_failure.unwrap_or(reason)),
+    }
+}
+
+/// [`first_listing`] over `candidates` read over the network.
+async fn read_listing(
+    candidates: Vec<Result<PlatformCaPublication, String>>,
+    issuer: &[u8],
+) -> Result<Option<PublishedIssuer>, String> {
+    first_listing(
+        candidates,
+        issuer,
+        |publication: &PlatformCaPublication| {
+            Box::pin(async move {
+                let wire = publication.fetch().await.map_err(|e| e.to_string())?;
+                set_of(wire).map_err(|e| e.to_string())
+            })
+        },
+        |publication: &PlatformCaPublication, generation| {
+            Box::pin(async move {
+                publication
+                    .fetch_crl(generation)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        },
+    )
+    .await
 }
 
 /// One read of a candidate publication, borrowing it.

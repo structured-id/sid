@@ -176,6 +176,11 @@ async fn code<H: GrantHarness>(
         session_id: None,
         // The holder's proof made for its sign-in: bytes kept as given.
         presentation: Some(br#"{"payload":"e30","signatures":[]}"#.to_vec()),
+        // The issuing site received with it, in order, each certificate whole.
+        issuer_site: Some(sid_core::models::SiteEnrollment {
+            certificate: vec![0x30, 0x01, 0x07],
+            chain: vec![vec![0x30, 0x00], vec![0x30, 0x01, 0x09]],
+        }),
     }
 }
 
@@ -1112,6 +1117,9 @@ pub async fn auth_code_roundtrip<H: GrantHarness>(h: &H) {
     assert_eq!(stored.nonce, code.nonce);
     assert_eq!(stored.resource, code.resource);
     assert_eq!(stored.authentication, code.authentication);
+    // The proof and the issuing site received with it, byte for byte.
+    assert_eq!(stored.presentation, code.presentation);
+    assert_eq!(stored.issuer_site, code.issuer_site);
     assert!(
         h.store()
             .get_auth_code_by_hash(Uuid::now_v7().as_bytes())

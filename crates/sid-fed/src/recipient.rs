@@ -45,7 +45,7 @@ use std::time::SystemTime;
 use der::Decode;
 use sha2::{Digest, Sha256};
 use sid_core::models::{
-    AuditEntry, MutationContext, StatusEvidence, StatusPolicy, StatusRequirement,
+    AuditEntry, MutationContext, SiteEnrollment, StatusEvidence, StatusPolicy, StatusRequirement,
 };
 use sid_plugin::platform_ca::{
     AnchorStatus, Applied, GenerationStatus, HeldAnchors, IssuerStatus, PlatformCa,
@@ -60,6 +60,7 @@ use crate::admitted_paths::{self, AnchorView};
 use crate::allocation::ContextAllocation;
 use crate::binding_passport::{Passport, PassportProfile};
 use crate::disclosure::DisclosedField;
+use crate::participant::Mount;
 use crate::passport_path::{
     AcceptedParticipant, Classical, PathError, PathPolicy, Trust, ValidatedPath,
     accept_organization_ca, accept_participant, accept_passport,
@@ -420,11 +421,13 @@ fn authorities_standing(
 pub trait PresentedIdentities: Send + Sync {
     /// The passport of the presentation `jws`, accepted as its holder's
     /// answer to `expected` under the installation's `policy`, with what
-    /// was known of withdrawals and the fields it proves; see
+    /// was known of withdrawals and the fields it proves; `issuer_site` is
+    /// the issuing installation's enrollment received beside it, if any; see
     /// [`Recipient::accept_presentation`].
     async fn accept_presentation(
         &self,
         jws: &[u8],
+        issuer_site: Option<&SiteEnrollment>,
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
@@ -487,11 +490,14 @@ pub trait OrganizationPublications: Send + Sync {
     /// (DER) of that generation read from that same publication: one
     /// location answers both, so a publication without the certificate
     /// never hides another that has it, nor lends it another one's list.
-    /// `Ok(None)` when no known location publishes that certificate.
+    /// `discovered` are the addresses an accepted participant certificate of
+    /// exactly that organization registers, read before any other known
+    /// location. `Ok(None)` when no location publishes that certificate.
     async fn issuer_status(
         &self,
         organization: Uuid,
         issuer: &[u8],
+        discovered: &[Mount],
     ) -> Result<Option<PublishedIssuer>, String>;
 }
 
@@ -566,17 +572,53 @@ impl<V: Verdict> Recipient<V> {
         self
     }
 
+    /// The addresses at which `issuer_site` (a site's enrollment) registers
+    /// a site of exactly `organization`, once accepted under `policy` at
+    /// `at`; none when it is absent, not accepted or another organization's.
+    /// It only says where to read: what is read there is checked as anything
+    /// read anywhere.
+    async fn discovered(
+        &self,
+        organization: Uuid,
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Vec<Mount> {
+        let Some(site) = issuer_site else {
+            return Vec::new();
+        };
+        match self
+            .accept_participant(&site.certificate, &site.chain, policy, at)
+            .await
+        {
+            Ok(site) if site.participant.organization == organization => site.participant.mounts,
+            Ok(site) => {
+                tracing::warn!(
+                    %organization,
+                    other = %site.participant.organization,
+                    "an issuer site of another organization is not read"
+                );
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::warn!(%organization, error = %e, "issuer site not accepted");
+                Vec::new()
+            }
+        }
+    }
+
     /// Read `organization`'s publication and hold the list of its generation
-    /// `issuer` (with `chain` above it): whether a list of that generation
+    /// `issuer` (with `chain` above it), first at the addresses `issuer_site`
+    /// registers for that organization: whether a list of that generation
     /// was found and recorded. A failure is logged and answers false; it is
     /// not asked again within [`SOURCE_BACKOFF`].
     async fn refresh_issuer_status(
         &self,
         allocation: ContextAllocation,
         organization: Uuid,
-        issuer: &[u8],
-        chain: &[Vec<u8>],
-        at: SystemTime,
+        (issuer, chain): (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        (policy, at): (&StatusPolicy, SystemTime),
     ) -> bool {
         let Some(publications) = &self.publications else {
             return false;
@@ -604,21 +646,24 @@ impl<V: Verdict> Recipient<V> {
                 return false;
             }
         }
-        let PublishedIssuer { publication, crl } =
-            match publications.issuer_status(organization, issuer).await {
-                Ok(Some(published)) => published,
-                Ok(None) => return false,
-                Err(reason) => {
-                    tracing::warn!(%organization, %reason, "organization publication not read");
-                    backoff(
-                        &mut self
-                            .publication_failed_at
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    );
-                    return false;
-                }
-            };
+        let discovered = self.discovered(organization, issuer_site, policy, at).await;
+        let PublishedIssuer { publication, crl } = match publications
+            .issuer_status(organization, issuer, &discovered)
+            .await
+        {
+            Ok(Some(published)) => published,
+            Ok(None) => return false,
+            Err(reason) => {
+                tracing::warn!(%organization, %reason, "organization publication not read");
+                backoff(
+                    &mut self
+                        .publication_failed_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                return false;
+            }
+        };
         // The generation is the one whose certificate issued the passport,
         // listed by the very publication its list came from.
         if !publication
@@ -935,6 +980,21 @@ impl<V: Verdict> Recipient<V> {
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<Accepted, RecipientError> {
+        self.accept_issued((certificate, chain), None, recipient, policy, at)
+            .await
+    }
+
+    /// [`Self::accept_passport`], with the issuing installation's participant
+    /// certificate `issuer_site` received beside the passport read first for
+    /// where its organization's publication is.
+    async fn accept_issued(
+        &self,
+        (certificate, chain): (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        recipient: Uuid,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<Accepted, RecipientError> {
         // Chosen by the certificates installed here, never by what the
         // passport or its presenter says of its source: a certificate
         // another organization presents is not one of them.
@@ -948,7 +1008,7 @@ impl<V: Verdict> Recipient<V> {
                     .await;
             }
         }
-        self.accept_under_platform(certificate, chain, recipient, policy, at)
+        self.accept_under_platform((certificate, chain), issuer_site, recipient, policy, at)
             .await
     }
 
@@ -1009,11 +1069,17 @@ impl<V: Verdict> Recipient<V> {
     /// allowance decides what happens when no current list can be had, it
     /// never stops a reachable one, which may revoke the certificate, from
     /// being read. Issued by the platform generation itself: that
-    /// generation's.
+    /// generation's. `issuer_site` is the issuing installation's participant
+    /// certificate received beside what is accepted, read first for where
+    /// that publication is.
     async fn issued_standing(
         &self,
         view: &AnchorView,
-        (allocation, source_org): (ContextAllocation, Option<Uuid>),
+        (allocation, source_org, issuer_site): (
+            ContextAllocation,
+            Option<Uuid>,
+            Option<&SiteEnrollment>,
+        ),
         path: &ValidatedPath,
         serial: &[u8],
         (policy, at): (&StatusPolicy, SystemTime),
@@ -1038,9 +1104,9 @@ impl<V: Verdict> Recipient<V> {
                         .refresh_issuer_status(
                             allocation,
                             organization,
-                            issuer,
-                            &path.issuers[1..],
-                            at,
+                            (issuer, &path.issuers[1..]),
+                            issuer_site,
+                            (policy, at),
                         )
                         .await
                 {
@@ -1062,11 +1128,14 @@ impl<V: Verdict> Recipient<V> {
     /// platform intermediate the held set admits, issued as that source's
     /// signer, with the authorities above standing and the signer itself
     /// not withdrawn, as `policy` requires of what the platform or the
-    /// organization issued.
+    /// organization issued. `issuer_site` is the participant certificate
+    /// received beside it, read first for where an organization's
+    /// publication is.
     pub async fn accept_field_signer(
         &self,
         (certificate, chain): (&[u8], &[Vec<u8>]),
         source: crate::field_attestation::FieldSource,
+        issuer_site: Option<&SiteEnrollment>,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<SignerStanding, RecipientError> {
@@ -1098,7 +1167,7 @@ impl<V: Verdict> Recipient<V> {
         let (issuer, _) = self
             .issued_standing(
                 &view,
-                (allocation, organization),
+                (allocation, organization, issuer_site),
                 &accepted.path,
                 &serial_of(certificate)?,
                 (policy, at),
@@ -1132,8 +1201,8 @@ impl<V: Verdict> Recipient<V> {
     /// withdrawal seen of any of them refuses under every policy.
     async fn accept_under_platform(
         &self,
-        certificate: &[u8],
-        chain: &[Vec<u8>],
+        (certificate, chain): (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
         recipient: Uuid,
         policy: &StatusPolicy,
         at: SystemTime,
@@ -1177,7 +1246,7 @@ impl<V: Verdict> Recipient<V> {
         let leaf = self
             .issued_standing(
                 &view,
-                (allocation, path.passport.source_org),
+                (allocation, path.passport.source_org, issuer_site),
                 &path.path,
                 &serial,
                 (policy, at),
@@ -1219,18 +1288,26 @@ impl<V: Verdict> Recipient<V> {
     /// context; and every field it discloses is proven at the passport's
     /// certified root. A passport kept from an earlier acceptance saves the
     /// path work only. The caller consumes the challenge.
+    ///
+    /// `issuer_site` is the enrollment of the installation that issued the
+    /// passport, received beside the presentation (none when none was):
+    /// where an issuer's status must be
+    /// read, the publication at the addresses it registers for exactly the
+    /// passport's organization is read first. It is accepted as any
+    /// participant certificate and proves nothing of the presentation.
     pub async fn accept_presentation(
         &self,
         jws: &[u8],
+        issuer_site: Option<&SiteEnrollment>,
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<AcceptedPresentation, RecipientError> {
         let presented = Presented::read(jws).map_err(RecipientError::Presentation)?;
         let accepted = self
-            .accept_passport(
-                &presented.statement.certificate,
-                &presented.statement.chain,
+            .accept_issued(
+                (&presented.statement.certificate, &presented.statement.chain),
+                issuer_site,
                 expected.recipient,
                 policy,
                 at,
@@ -1265,6 +1342,7 @@ impl<V: Verdict> Recipient<V> {
                 .accept_field_signer(
                     (&attestation.signer, &attestation.chain),
                     attestation.attestation.source,
+                    issuer_site,
                     policy,
                     at,
                 )
@@ -1520,11 +1598,12 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
     async fn accept_presentation(
         &self,
         jws: &[u8],
+        issuer_site: Option<&SiteEnrollment>,
         expected: &Expected<'_>,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<AcceptedPresentation, RecipientError> {
-        Recipient::accept_presentation(self, jws, expected, policy, at).await
+        Recipient::accept_presentation(self, jws, issuer_site, expected, policy, at).await
     }
 
     async fn accept_participant(

@@ -1476,10 +1476,31 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .authorize_with(&client, &issuer, &session, holding, false)
         .await
         .unwrap();
-    assert!(
-        matches!(answered, crate::oauth::authorization::Authorized::Code(_)),
-        "a matching answer is issued at once"
+    let crate::oauth::authorization::Authorized::Code(issued) = answered else {
+        panic!("a matching answer is issued at once");
+    };
+    // The code keeps the issuing site's enrollment beside the presentation:
+    // a recipient with no connection to this organization reads its status
+    // where the site publishes. Bug prevented: the issuer-site claim never
+    // emitted on a direct entry.
+    let Some(sid_proto::sid::v1::o_auth2_authorize_response::Result::AuthorizationCode(raw)) =
+        issued.result
+    else {
+        panic!("an authorization code");
+    };
+    let stored = i
+        .storage
+        .get_auth_code_by_hash(&<sha2::Sha256 as sha2::Digest>::digest(raw.as_bytes()))
+        .await
+        .unwrap()
+        .expect("the stored code");
+    assert!(stored.presentation.is_some(), "the presentation");
+    assert_eq!(
+        stored.issuer_site,
+        i.storage.site_enrollment().await.unwrap(),
+        "the issuing site's enrollment"
     );
+    assert!(stored.issuer_site.is_some());
     assert_eq!(
         presented.referenced.lock().unwrap().last().unwrap(),
         &Some(condition)

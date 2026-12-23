@@ -141,6 +141,10 @@ fn unavailable(e: impl std::fmt::Display) -> Refused {
 pub struct Pending<'a> {
     /// The presentation the issuer returned, as received.
     pub presentation: Option<&'a [u8]>,
+    /// The issuing installation's participant certificate and its issuers
+    /// (DER) the issuer returned beside the presentation, as received; empty
+    /// when it returned none.
+    pub issuer_site: Option<&'a sid_core::models::SiteEnrollment>,
     /// The entry's one-time challenge.
     pub challenge: &'a str,
     /// The verifier context the entry was started for.
@@ -159,6 +163,7 @@ impl<'a> From<&'a Returned> for Pending<'a> {
     fn from(returned: &'a Returned) -> Self {
         Self {
             presentation: returned.presentation.as_deref(),
+            issuer_site: returned.issuer_site.as_ref(),
             challenge: &returned.challenge,
             verifier_context: &returned.verifier_context,
             claims: &returned.requested.claims,
@@ -635,7 +640,13 @@ pub async fn admit(
     // policy, read with the settings for this completion: an issuer that
     // cannot be reached never makes it more permissive.
     let accepted_presentation = match identities
-        .accept_presentation(presentation, &expected, &settings.status_policy, at)
+        .accept_presentation(
+            presentation,
+            returned.issuer_site,
+            &expected,
+            &settings.status_policy,
+            at,
+        )
         .await
     {
         // The held answer the entry offered is lost: the identity stands

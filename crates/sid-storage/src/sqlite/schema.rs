@@ -762,7 +762,13 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     elevation_until TEXT,
     -- The holder's proof made for this code's sign-in, if one was.
     presentation    BLOB,
+    -- The issuing installation's enrollment received with that proof: its
+    -- participant certificate, and the certificates above it as a site
+    -- enrollment's chain is stored.
+    issuer_site_certificate BLOB,
+    issuer_site_chain BLOB,
     external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
+    CHECK ((issuer_site_certificate IS NULL) = (issuer_site_chain IS NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
 ) STRICT;

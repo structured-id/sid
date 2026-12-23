@@ -392,6 +392,8 @@ struct OrganizationPublished {
 struct Published {
     answer: std::sync::Mutex<Result<Option<OrganizationPublished>, String>>,
     reads: AtomicUsize,
+    /// The addresses each read was offered as discovered, in order.
+    discovered: std::sync::Mutex<Vec<Vec<Mount>>>,
 }
 
 impl Published {
@@ -399,11 +401,16 @@ impl Published {
         Arc::new(Self {
             answer: std::sync::Mutex::new(answer),
             reads: AtomicUsize::new(0),
+            discovered: std::sync::Mutex::default(),
         })
     }
 
     fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    fn discovered(&self) -> Vec<Vec<Mount>> {
+        self.discovered.lock().unwrap().clone()
     }
 }
 
@@ -413,9 +420,11 @@ impl OrganizationPublications for Published {
         &self,
         organization: Uuid,
         issuer: &[u8],
+        discovered: &[Mount],
     ) -> Result<Option<PublishedIssuer>, String> {
         assert_eq!(organization, source(), "the passport's own organization");
         assert_eq!(issuer, organization_ca(), "the passport's issuer");
+        self.discovered.lock().unwrap().push(discovered.to_vec());
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.answer.lock().unwrap().clone().map(|published| {
             published.map(|p| PublishedIssuer {
@@ -440,6 +449,7 @@ impl OrganizationPublications for Rotating {
         &self,
         organization: Uuid,
         issuer: &[u8],
+        _discovered: &[Mount],
     ) -> Result<Option<PublishedIssuer>, String> {
         assert_eq!(organization, source());
         let current = issuer == organization_ca();
@@ -484,7 +494,13 @@ async fn a_failing_generation_does_not_hold_back_the_current_one() {
         let recipient = &recipient;
         async move {
             recipient
-                .refresh_issuer_status(ContextAllocation::Development, source(), &issuer, &[], at)
+                .refresh_issuer_status(
+                    ContextAllocation::Development,
+                    source(),
+                    (&issuer, &[]),
+                    None,
+                    (&STRICT, at),
+                )
                 .await
         }
     };
@@ -682,6 +698,121 @@ async fn an_organizations_list_is_read_from_its_publication() {
         1,
         "a failing publication is not read at once again"
     );
+}
+
+/// The entry the issuing site's participant certificate of the tests
+/// registers.
+const ISSUER_MOUNT: &str = "https://b.sid.example.com";
+
+/// The enrollment of the source organization's site, entered at
+/// [`ISSUER_MOUNT`], under the platform intermediate.
+fn issuer_site() -> SiteEnrollment {
+    SiteEnrollment {
+        certificate: crate::test_support::enroll(
+            source(),
+            site(),
+            &crate::test_support::site_public_key(crate::test_support::SITE_KEY),
+            &[ISSUER_MOUNT],
+        ),
+        chain: Vec::new(),
+    }
+}
+
+/// A Corporate passport accepted with `site` received beside it.
+async fn accept_beside(
+    recipient: &Recipient,
+    site: Option<&SiteEnrollment>,
+    policy: &StatusPolicy,
+    at: SystemTime,
+) -> Result<Accepted, RecipientError> {
+    recipient
+        .accept_issued(
+            (&corporate(), &[organization_ca()]),
+            site,
+            recipient_org(),
+            policy,
+            at,
+        )
+        .await
+}
+
+/// The issuing installation's participant certificate received with a
+/// passport says where its organization publishes: with no connection to
+/// that organization the list is read there first (a cold read), held, and
+/// a later sign-in with a new challenge reads nothing while it is current;
+/// once the publication is gone the held list still decides, and a list
+/// revoking the passport refuses it. A participant certificate of another
+/// organization names no address of this one. Bug prevented: a recipient
+/// reached through an intermediary never finding the issuing organization's
+/// status, or reading it at an address a third party's certificate names.
+#[tokio::test]
+async fn the_issuing_site_says_where_its_organization_publishes() {
+    let published = Published::of(Ok(Some(organization_publication(organization_list(
+        1,
+        &[],
+    )))));
+    let with = |published: Arc<Published>| async move {
+        let installed = recipient().await.with_organization_publications(published);
+        hold(
+            &installed,
+            1,
+            PlatformCaState::Active,
+            Some(platform_list(1, &[])),
+        )
+        .await
+        .unwrap();
+        installed
+    };
+    let reading = with(published.clone()).await;
+    let now = SystemTime::now();
+    let accepted = accept_beside(&reading, Some(&issuer_site()), &STRICT, now)
+        .await
+        .unwrap();
+    assert_eq!(accepted.issuer, StatusEvidence::Fresh);
+    assert_eq!(
+        published.discovered(),
+        [vec![Mount::parse(ISSUER_MOUNT).unwrap()]],
+        "the cold read goes to the issuing site's own entry"
+    );
+    // Held: a new sign-in of the same passport reads nothing.
+    accept_beside(&reading, Some(&issuer_site()), &STRICT, now)
+        .await
+        .unwrap();
+    assert_eq!(published.reads(), 1);
+    // The publication gone, what is held still decides.
+    *published.answer.lock().unwrap() = Err("the issuing site is down".into());
+    let offline = accept_beside(&reading, Some(&issuer_site()), &STRICT, now)
+        .await
+        .unwrap();
+    assert_eq!(offline.issuer, StatusEvidence::Fresh);
+
+    // A known withdrawal read there refuses it.
+    let revoking = with(Published::of(Ok(Some(organization_publication(
+        organization_list(2, &[PASSPORT_SERIAL]),
+    )))))
+    .await;
+    assert!(matches!(
+        accept_beside(&revoking, Some(&issuer_site()), &STRICT, now).await,
+        Err(RecipientError::PassportRevoked)
+    ));
+
+    // Another organization's participant certificate names no address.
+    let elsewhere = Published::of(Ok(None));
+    let unlocated = with(elsewhere.clone()).await;
+    assert!(matches!(
+        accept_beside(
+            &unlocated,
+            Some(&SiteEnrollment {
+                certificate: enrolled(),
+                chain: Vec::new(),
+            }),
+            &STRICT,
+            now
+        )
+        .await,
+        Err(RecipientError::PassportStatusUnavailable)
+    ));
+    assert_eq!(elsewhere.discovered(), [Vec::<Mount>::new()]);
 }
 
 /// A Personal passport is issued by the platform generation itself, so its
@@ -1071,6 +1202,7 @@ async fn a_presentation_answers_one_pending_request() {
         identities
             .accept_presentation(
                 &jws,
+                None,
                 &expected(),
                 &StatusPolicy::default(),
                 SystemTime::now(),

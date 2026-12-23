@@ -141,6 +141,7 @@ fn code(operation: &AuthorizationOperation, session: &Session) -> AuthorizationC
         used: false,
         session_id: None,
         presentation: None,
+        issuer_site: None,
     }
 }
 

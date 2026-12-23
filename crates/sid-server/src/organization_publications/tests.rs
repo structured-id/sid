@@ -63,7 +63,7 @@ async fn an_organization_is_read_only_where_it_is_connected() {
     let issuer = [0x30, 0x00];
     assert_eq!(
         publications
-            .issuer_status(source.into_uuid(), &issuer)
+            .issuer_status(source.into_uuid(), &issuer, &[])
             .await,
         Ok(None)
     );
@@ -78,14 +78,63 @@ async fn an_organization_is_read_only_where_it_is_connected() {
         .unwrap();
     assert!(
         publications
-            .issuer_status(source.into_uuid(), &issuer)
+            .issuer_status(source.into_uuid(), &issuer, &[])
             .await
             .is_err()
     );
     assert_eq!(
-        publications.issuer_status(Uuid::now_v7(), &issuer).await,
+        publications
+            .issuer_status(Uuid::now_v7(), &issuer, &[])
+            .await,
         Ok(None)
     );
+}
+
+/// A published answer for these tests.
+fn published(crl: u8) -> PublishedIssuer {
+    PublishedIssuer {
+        publication: listing(&[0x30, 0x00]),
+        crl: vec![crl],
+    }
+}
+
+/// A publication found at the address the issuing site's accepted
+/// certificate registers decides without the connections being listed or
+/// read; only when the site has none are they asked, and a failure at the
+/// site is kept rather than turned into "not published". Bug prevented: a
+/// recipient with a usable address of the issuing installation still failing
+/// on, or waiting for, the list of its own connections.
+#[tokio::test]
+async fn the_issuing_site_is_read_before_any_connection() {
+    let found = site_first(async { Ok(Some(published(1))) }, || async {
+        panic!("the connections are not read once the site answered")
+    })
+    .await;
+    assert_eq!(found, Ok(Some(published(1))));
+
+    // Nothing at the site: the connections answer, or fail as they do.
+    let connected = site_first(async { Ok(None) }, || async { Ok(Some(published(2))) }).await;
+    assert_eq!(connected, Ok(Some(published(2))));
+    let unreadable = site_first(async { Ok(None) }, || async {
+        Err("connections unreadable".to_owned())
+    })
+    .await;
+    assert_eq!(unreadable, Err("connections unreadable".to_owned()));
+
+    // The site failing: a connection that has it still answers; otherwise
+    // the site's failure, not "not published", whatever the connections say.
+    let rescued = site_first(async { Err("site down".to_owned()) }, || async {
+        Ok(Some(published(3)))
+    })
+    .await;
+    assert_eq!(rescued, Ok(Some(published(3))));
+    for connections in [Ok(None), Err("connections unreadable".to_owned())] {
+        let failed = site_first(async { Err("site down".to_owned()) }, || async {
+            connections
+        })
+        .await;
+        assert_eq!(failed, Err("site down".to_owned()));
+    }
 }
 
 /// A set of one generation holding `certificate`.

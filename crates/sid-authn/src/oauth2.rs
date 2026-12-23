@@ -304,11 +304,15 @@ impl From<TokenResponse> for sid_proto::sid::v1::OAuth2TokenResponse {
 /// What an ID token carries beyond the authentication and the subject. No
 /// Profile claim: those reach UserInfo from the holder's approved
 /// disclosure.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct IdTokenSource<'a> {
     /// The Binding presentation of a SID installation's federation return:
     /// in the ID token only, never in the access token.
     pub presentation: Option<&'a serde_json::Value>,
+    /// The enrollment of the installation that issued that presentation's
+    /// passport, when it was received with it; carried only beside the
+    /// presentation.
+    pub issuer_site: Option<&'a sid_core::models::SiteEnrollment>,
 }
 
 /// OAuth2 error response.
@@ -432,8 +436,12 @@ impl OAuth2Server {
             used: false,
             session_id: None,
             authentication,
-            // Made by the authorization endpoint, for a foreign recipient.
+            // Made by the authorization endpoint for a foreign recipient, with
+            // the issuing site's enrollment beside it: the issuer's own when it
+            // presents directly, the one the platform registered when it
+            // relays another organization's presentation.
             presentation: None,
+            issuer_site: None,
         };
 
         Ok((raw_code, code))
@@ -638,7 +646,7 @@ impl OAuth2Server {
                 sub,
                 session,
                 nonce,
-                source.presentation,
+                source,
             )?)
         } else {
             None

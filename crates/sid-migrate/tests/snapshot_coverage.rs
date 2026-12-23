@@ -442,6 +442,11 @@ async fn signed_in(source: &SqliteBackend, installation: &Installation) -> Profi
         session_id: None,
         // A snapshot carries the proof made for the code's sign-in.
         presentation: Some(br#"{"payload":"e30","signatures":[]}"#.to_vec()),
+        // And the issuing site received with that proof.
+        issuer_site: Some(sid_core::models::SiteEnrollment {
+            certificate: vec![0x30, 0x00],
+            chain: vec![vec![0x30, 0x01, 0x05]],
+        }),
     };
     source.create_auth_code(&code, ctx()).await.unwrap();
     let session = Session::new(profile.id, None, expires);

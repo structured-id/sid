@@ -18,8 +18,8 @@ use jiff::{SignedDuration, Timestamp};
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use sid_core::models::AuthLevel;
 use sid_core::models::session::AcceptedEvidence;
+use sid_core::models::{AuthLevel, SiteEnrollment};
 use sid_keys::KeyManager;
 use sid_plugin::CeremonyStateStore;
 
@@ -37,6 +37,43 @@ pub const PENDING_TTL: Duration = Duration::from_secs(600);
 /// this entry. A claim name, not an address to fetch. It is one of the
 /// issuer's own fields, which no enrichment writes.
 pub use sid_core::models::claim_mapping::PRESENTATION_CLAIM;
+
+/// The ID Token claim carrying the issuing installation's participant
+/// certificate beside the presentation.
+pub use sid_core::models::claim_mapping::ISSUER_SITE_CLAIM;
+
+/// The presentation an ID Token carried and the issuing site's enrollment
+/// beside it.
+type Carried = (Option<Vec<u8>>, Option<SiteEnrollment>);
+
+/// The enrollment an [`ISSUER_SITE_CLAIM`] value carries: an `x5c` array of
+/// standard base64 DER (RFC 7517 §4.7), the site's certificate first, within
+/// what an enrollment holds; none when the token carries none.
+fn issuer_site(value: Option<&serde_json::Value>) -> Result<Option<SiteEnrollment>, EntryError> {
+    use base64::Engine as _;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let malformed = || EntryError::Token("a malformed issuer site certificate".into());
+    let mut certificates = value
+        .as_array()
+        .ok_or_else(malformed)?
+        .iter()
+        .map(|c| {
+            c.as_str()
+                .and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
+                .ok_or_else(malformed)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    let certificate = certificates.next().ok_or_else(malformed)?;
+    let enrollment = SiteEnrollment {
+        certificate,
+        chain: certificates.collect(),
+    };
+    enrollment.check().map_err(|_| malformed())?;
+    Ok(Some(enrollment))
+}
 
 /// The cache namespace of pending entries.
 const NAMESPACE: &str = "federated-entry";
@@ -218,6 +255,8 @@ enum Progress {
         evidence: AcceptedEvidence,
         /// The Binding presentation the ID Token carried, when it carried one.
         presentation: Option<Vec<u8>>,
+        /// The issuing site's enrollment beside it.
+        issuer_site: Option<SiteEnrollment>,
     },
     /// An exchange may have spent the code without a retained answer: the
     /// entry can only be started again, continuing where it would have and
@@ -266,6 +305,11 @@ pub struct Returned {
     /// [`Self::verifier_context`]. None when the ID Token carried none; the
     /// issuer's signature on the token does not stand in for it.
     pub presentation: Option<Vec<u8>>,
+    /// The enrollment of the installation that issued the presented
+    /// passport, as the ID Token carried it beside the presentation
+    /// ([`ISSUER_SITE_CLAIM`]). NOT verified here: it only says where that
+    /// organization's publication is read, once the caller accepted it.
+    pub issuer_site: Option<SiteEnrollment>,
     /// The one-time challenge a presentation of this entry must answer: the
     /// entry's nonce.
     pub challenge: String,
@@ -693,7 +737,7 @@ impl FederatedEntry {
                 Progress::Ended => return Err(EntryError::Unknown),
                 Progress::Received { pending, id_token } => {
                     let pending = pending.clone();
-                    let (subject, evidence, presentation) =
+                    let (subject, evidence, (presentation, issuer_site)) =
                         match self.validate(id_token, &pending).await {
                             Ok(validated) => validated,
                             Err(e @ EntryError::Token(_)) => {
@@ -707,6 +751,7 @@ impl FederatedEntry {
                         subject,
                         evidence,
                         presentation,
+                        issuer_site,
                     };
                     self.pending
                         .replace(&key, &read, &next, pending.deadline)
@@ -717,6 +762,7 @@ impl FederatedEntry {
                     subject,
                     evidence,
                     presentation,
+                    issuer_site,
                 } => {
                     return Ok(Returned {
                         subject: subject.clone(),
@@ -726,6 +772,7 @@ impl FederatedEntry {
                         operation,
                         deadline: pending.deadline,
                         presentation: presentation.clone(),
+                        issuer_site: issuer_site.clone(),
                         challenge: pending.nonce.clone(),
                         verifier_context: pending.redirect_uri.clone(),
                         condition: pending.condition.clone(),
@@ -782,13 +829,14 @@ impl FederatedEntry {
 
     /// The subject and evidence of `token`, the ID Token answered for
     /// `pending`, validated against the trusted issuer (OpenID Connect Core
-    /// 1.0 §3.1.3.7), with the Binding presentation it carries, if any. The
-    /// presentation is only taken out of the token here.
+    /// 1.0 §3.1.3.7), with the Binding presentation it carries, if any, and
+    /// the issuing installation's participant certificate beside it. Both
+    /// are only taken out of the token here.
     async fn validate(
         &self,
         token: &str,
         pending: &Pending,
-    ) -> Result<(String, AcceptedEvidence, Option<Vec<u8>>), EntryError> {
+    ) -> Result<(String, AcceptedEvidence, Carried), EntryError> {
         let discovery = discover(&self.http, &self.trusted.issuer)
             .await
             .map_err(|e| EntryError::Issuer(e.to_string()))?;
@@ -855,7 +903,8 @@ impl FederatedEntry {
                 ));
             }
         };
-        Ok((subject, evidence, presentation))
+        let issuer_site = issuer_site(claims.get(ISSUER_SITE_CLAIM))?;
+        Ok((subject, evidence, (presentation, issuer_site)))
     }
 
     /// The store key of `state` started in the browser holding `browser`:
