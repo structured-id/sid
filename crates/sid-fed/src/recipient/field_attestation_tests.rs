@@ -422,6 +422,127 @@ async fn evidence_is_accepted_only_from_the_source_for_the_certified_field() {
     ));
 }
 
+/// The classical verdict, counting the certificate paths it validated.
+#[derive(Default)]
+struct CountingPaths(std::sync::atomic::AtomicUsize);
+
+impl Verdict for CountingPaths {
+    type Path<'a> = Classical;
+
+    fn path(&self) -> Classical {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Classical
+    }
+
+    fn status(&self, crl: &[u8], issuer: &[u8]) -> Result<IssuedStatus, StatusError> {
+        ClassicalVerdict.status(crl, issuer)
+    }
+
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
+        ClassicalVerdict.proof(envelope, certificate)
+    }
+}
+
+// A passport accepted before saves only the validation of its path: on that
+// same passport a correctly signed presentation whose disclosed field has
+// another value, salt, position or sibling is refused, and the untouched
+// field and identity alone are accepted still. Bug prevented: a disclosed
+// field taken as proven because its passport was already accepted.
+#[tokio::test]
+async fn a_tampered_field_is_refused_on_an_already_accepted_passport() {
+    use crate::disclosure::DisclosureError;
+    let store = Arc::new(SqliteBackend::new_in_memory().await.unwrap());
+    let recipient = Recipient::new(store, CountingPaths::default());
+    hold_platform(&recipient, 1, &[]).await;
+    recipient
+        .record_issuer_status(
+            ContextAllocation::Development,
+            source(),
+            &organization_ca(source()),
+            &[],
+            &organization_status(source(), 1, &[]),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
+    let (tree, leaf) = snapshot();
+    let good = disclosed(&tree, "v1", EMAIL, &SALT, 1, &leaf);
+    let changed = |member: &str, value: serde_json::Value| {
+        let mut field = good.clone();
+        field[member] = value;
+        field
+    };
+    let mut siblings = good["merkle_proof"].clone();
+    siblings[2] = json!(format!("0x{}", hex::encode([0u8; 32])));
+    let commitment = || DisclosureError::Commitment("email".into());
+    let inclusion = || DisclosureError::Inclusion("email".into());
+    let tampered = [
+        (
+            changed("value", json!("mallory@sid.example.com")),
+            commitment(),
+        ),
+        (
+            changed("salt", json!(format!("0x{}", hex::encode([0x5b; 32])))),
+            commitment(),
+        ),
+        (changed("leaf_index", json!(2)), inclusion()),
+        (changed("merkle_proof", siblings), inclusion()),
+    ];
+    let asked = asking(ClaimRequest::required("email", ClaimType::Data));
+    for work in [false, true] {
+        let issued = passport(work, tree.root());
+        let answer = |fields: serde_json::Value, decided: serde_json::Value| {
+            issued.presentation_attesting(CHALLENGE, DOMAIN, (fields, json!({})), decided)
+        };
+        let recipient = &recipient;
+        let accept = |jws: Vec<u8>, claims: Vec<ClaimRequest>| async move {
+            recipient
+                .accept_presentation(
+                    &jws,
+                    None,
+                    &Expected {
+                        recipient: recipient_org(),
+                        binding: None,
+                        challenge: CHALLENGE,
+                        domain: DOMAIN,
+                        claims: &claims,
+                        condition: None,
+                    },
+                    &RELAXED,
+                    SystemTime::now(),
+                )
+                .await
+        };
+        let whole = || answer(json!({ "email": good.clone() }), decision());
+        let first = accept(whole(), asked.clone()).await.unwrap();
+        assert_eq!(first.disclosed[0].value, EMAIL);
+        let validated = recipient.verdict.0.load(Ordering::Relaxed);
+
+        for (field, reason) in &tampered {
+            let refused = accept(answer(json!({ "email": field }), decision()), asked.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    RecipientError::Presentation(PresentationError::Disclosure(e)) if e == reason
+                ),
+                "{refused:?}, expected {reason:?}"
+            );
+        }
+        assert_eq!(accept(whole(), asked.clone()).await.unwrap(), first);
+        let identity = accept(answer(json!({}), serde_json::Value::Null), Vec::new())
+            .await
+            .unwrap();
+        assert!(identity.disclosed.is_empty());
+        assert_eq!(
+            recipient.verdict.0.load(Ordering::Relaxed),
+            validated,
+            "the accepted path was reused throughout"
+        );
+    }
+}
+
 /// The classical verdict, recording each certificate a proof was checked
 /// against.
 #[derive(Default)]
