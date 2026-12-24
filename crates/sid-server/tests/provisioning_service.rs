@@ -74,7 +74,9 @@ async fn fixture() -> Fixture {
     let scim = ScimServiceImpl::new(
         svc.storage.clone(),
         sid_scim::mapping::ScimOrgContext {
-            org_domain: "corp.sid.example.com".into(),
+            logins: sid_core::models::DirectoryLogins::Qualified {
+                domain: "corp.sid.example.com".into(),
+            },
             project_id: ProjectId::SYSTEM,
         },
         "https://sid.example.com".into(),

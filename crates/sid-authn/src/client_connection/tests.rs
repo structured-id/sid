@@ -44,7 +44,7 @@ impl Registration {
 
 async fn registration() -> Registration {
     let storage = SqliteBackend::new_in_memory().await.unwrap();
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     storage
         .insert_instance_organization(&org, ctx())
         .await

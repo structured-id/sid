@@ -11699,7 +11699,7 @@ async fn test_delete_profile_owes_its_history_key_purge() {
     let profile = test_profile();
     let pid = profile.id;
     let storage = MockStorage::new().with_profile(profile);
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     storage
         .insert_instance_organization(&org, AuditEntry::system("test", "org").into())
         .await

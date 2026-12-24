@@ -33,7 +33,7 @@ async fn site_b(site: Uuid) -> SiteB {
     let keys = keys();
     // The organization, site key and address the participant fixtures
     // certify: B's base issuer at `B` itself.
-    let mut fixed = model::Organization::implicit_community("b.sid.example.com");
+    let mut fixed = model::Organization::implicit_community();
     fixed.id = model::OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
     storage
         .insert_instance_organization(
@@ -54,7 +54,7 @@ async fn site_b(site: Uuid) -> SiteB {
     )
     .await
     .unwrap();
-    let org = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
+    let org = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     let issuer = sid_authn::issuer::ensure_base_issuer(
@@ -105,7 +105,7 @@ async fn installation_a() -> InstallationA {
 async fn installation_a_addressed(addressing: Option<Arc<dyn IssuerAddressing>>) -> InstallationA {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
-    let org = sid_authn::instance_org::ensure(storage.as_ref(), "a.sid.example.com")
+    let org = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     let issuer = sid_authn::issuer::ensure_local_issuer(

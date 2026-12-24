@@ -55,7 +55,7 @@ async fn installed_in(
     root: bool,
     platform: PlatformScope,
 ) -> Installed {
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let ctx = || MutationContext::from(AuditEntry::system("test", "installation"));
     storage
         .insert_instance_organization(&org, ctx())

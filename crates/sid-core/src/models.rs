@@ -161,8 +161,8 @@ pub use directory::{
     GroupAssignment, ManagementOutcome, SourceWrite,
 };
 pub use directory_query::{
-    DirectoryAttribute, DirectoryFilter, DirectoryOperator, DirectoryPage, DirectoryQuery,
-    DirectoryUser,
+    DirectoryAttribute, DirectoryFilter, DirectoryLogins, DirectoryOperator, DirectoryPage,
+    DirectoryQuery, DirectoryUser,
 };
 pub use dpop::{DPopBinding, DPopProof, HttpMethod};
 pub use durable_work::{

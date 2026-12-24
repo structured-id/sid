@@ -28,12 +28,12 @@ fn stored_names_roundtrip() {
     assert!("".parse::<OrgStatus>().is_err());
 }
 
-/// A CE installation's organization is an active Community with the
-/// instance domain as its canonical domain.
+/// A CE installation's organization is an active Community that has proved
+/// no domain.
 #[test]
 fn implicit_community_is_active() {
-    let org = Organization::implicit_community("id.sid.example.com");
-    assert_eq!(org.org_type, OrgType::Community);
+    let org = Organization::implicit_community();
+    assert_eq!(org.org_type, Some(OrgType::Community));
     assert_eq!(org.status, OrgStatus::Active);
-    assert_eq!(org.canonical_domain.as_deref(), Some("id.sid.example.com"));
+    assert_eq!(org.canonical_domain, None);
 }

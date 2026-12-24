@@ -193,7 +193,7 @@ async fn a_profile_deletion_owes_its_purge() {
     let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
         .await
         .unwrap();
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     storage
         .insert_instance_organization(&org, AuditEntry::system("test", "org").into())
         .await

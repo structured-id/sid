@@ -78,7 +78,7 @@ impl ScimServiceImpl {
         active: bool,
     ) -> crate::mapping::ScimPlace<'a> {
         crate::mapping::ScimPlace {
-            org_domain: &self.org_ctx.org_domain,
+            logins: &self.org_ctx.logins,
             base_url: &self.base_url,
             external_id,
             active,
@@ -154,12 +154,12 @@ impl ScimServiceImpl {
         write: &mut DirectoryUserWrite,
         effects: &mut DirectoryRights,
     ) -> Result<(), Status> {
-        let suffix = format!("#{}", self.org_ctx.org_domain);
+        let logins = &self.org_ctx.logins;
         let login = held
             .iter()
-            .find(|i| i.principal_type == PrincipalType::Username && i.value.ends_with(&suffix));
-        let name = login.and_then(|i| i.value.strip_suffix(&suffix));
-        if name.is_some_and(|name| name.to_lowercase() == wanted.to_lowercase()) {
+            .filter(|i| i.principal_type == PrincipalType::Username)
+            .find_map(|i| logins.user_name(&i.value).map(|name| (i.id, name)));
+        if login.is_some_and(|(_, name)| name.to_lowercase() == wanted.to_lowercase()) {
             return Ok(());
         }
         // The login of an identity that signs in elsewhere is its issuer's:
@@ -174,14 +174,12 @@ impl ScimServiceImpl {
         if wanted.is_empty() {
             return Err(refusal::required("userName"));
         }
-        if let Some(login) = login {
-            write.unbind.push(login.id);
+        let renamed = crate::mapping::directory_login(account.id, wanted, logins)
+            .map_err(refusal::mapping)?;
+        if let Some((held, _)) = login {
+            write.unbind.push(held);
         }
-        write.bind.push(crate::mapping::organization_login(
-            account.id,
-            wanted,
-            &self.org_ctx.org_domain,
-        ));
+        write.bind.push(renamed);
         *effects = effects.with(DirectoryRight::UserName);
         Ok(())
     }
@@ -565,7 +563,7 @@ impl ScimService for ScimServiceImpl {
                 "profile_id": profile_id_str,
                 "user_name": req.user_name,
                 "email": email,
-                "org_domain": self.org_ctx.org_domain,
+                "org_domain": self.org_ctx.logins.domain(),
             }));
 
         // One write: an account whose login handle is taken (RFC 7644 §3.3,
@@ -637,7 +635,7 @@ impl ScimService for ScimServiceImpl {
             Some(filter::to_directory(&parsed).map_err(|_| refusal::invalid_filter())?)
         };
         let query = sid_core::models::DirectoryQuery {
-            org_domain: self.org_ctx.org_domain.clone(),
+            logins: self.org_ctx.logins.clone(),
             filter,
             offset: u64::try_from(start_index - 1).expect("start_index is at least 1"),
             limit: u64::try_from(count).expect("count is positive"),
@@ -906,7 +904,7 @@ impl ScimService for ScimServiceImpl {
             .with_data(serde_json::json!({
                 "profile_id": profile_id_str,
                 "trigger": "scim_replace",
-                "org_domain": self.org_ctx.org_domain,
+                "org_domain": self.org_ctx.logins.domain(),
             }));
         self.write_user(
             &write,
@@ -1193,7 +1191,7 @@ impl ScimService for ScimServiceImpl {
             .with_data(serde_json::json!({
                 "profile_id": profile_id_str,
                 "trigger": "scim_patch",
-                "org_domain": self.org_ctx.org_domain,
+                "org_domain": self.org_ctx.logins.domain(),
             }));
         self.write_user(
             &write,

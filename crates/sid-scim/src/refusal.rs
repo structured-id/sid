@@ -66,6 +66,12 @@ pub(crate) fn mapping(e: MappingError) -> Status {
             attribute,
             "more than one value is primary",
         ),
+        MappingError::InvalidUserName(_) => invalid(
+            ErrorReason::InvalidFieldValue,
+            "invalidValue",
+            "userName",
+            "must not contain '#'",
+        ),
         MappingError::InvalidPhone(_) => invalid(
             ErrorReason::InvalidFieldValue,
             "invalidValue",

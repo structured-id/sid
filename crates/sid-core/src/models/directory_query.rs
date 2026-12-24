@@ -4,13 +4,65 @@
 //! pagination, the total of the whole matching set, and one page of users
 //! read in batches.
 
-use crate::models::{Principal, Profile, ProfileEmail, ProfileMetadata, ProfilePhone};
+use crate::models::{
+    Organization, Principal, Profile, ProfileEmail, ProfileMetadata, ProfilePhone,
+};
+
+/// How the logins of the installation's directory are spelled: the one place
+/// a SCIM `userName` becomes a login and a login a `userName`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryLogins {
+    /// Qualified by the organization's proven domain: `{userName}#{domain}`.
+    Qualified { domain: String },
+    /// Local to the installation, whose organization has proved no domain:
+    /// the `userName` itself. No address stands in for the missing domain.
+    Local,
+}
+
+impl DirectoryLogins {
+    /// The spelling `org`'s directory uses.
+    pub fn of(org: &Organization) -> Self {
+        match &org.canonical_domain {
+            Some(domain) => Self::Qualified {
+                domain: domain.clone(),
+            },
+            None => Self::Local,
+        }
+    }
+
+    /// The login of `user_name`. None for a local name containing `#`: it
+    /// would read as a login qualified by a domain nobody proved here.
+    pub fn login(&self, user_name: &str) -> Option<String> {
+        match self {
+            Self::Qualified { domain } => Some(format!("{user_name}#{domain}")),
+            Self::Local => (!user_name.contains('#')).then(|| user_name.to_owned()),
+        }
+    }
+
+    /// The `userName` the username principal `login` shows, when it is a
+    /// login of this directory.
+    pub fn user_name<'a>(&self, login: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Qualified { domain } => login.strip_suffix(domain.as_str())?.strip_suffix('#'),
+            Self::Local => (!login.contains('#')).then_some(login),
+        }
+        .filter(|name| !name.is_empty())
+    }
+
+    /// The proven domain, if any.
+    pub fn domain(&self) -> Option<&str> {
+        match self {
+            Self::Qualified { domain } => Some(domain),
+            Self::Local => None,
+        }
+    }
+}
 
 /// An attribute a directory filter compares, with the SCIM attribute it
 /// stands for (RFC 7643 §4.1, enterprise extension §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryAttribute {
-    /// `userName`: the corporate login without its `#domain` suffix.
+    /// `userName`: the name a directory login shows ([`DirectoryLogins`]).
     UserName,
     /// `displayName`: the formatted name.
     DisplayName,
@@ -81,9 +133,8 @@ pub enum DirectoryFilter {
 /// One page of the directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryQuery {
-    /// The installation's organization domain: a corporate login is
-    /// `{userName}#{domain}`.
-    pub org_domain: String,
+    /// How the directory's logins are spelled.
+    pub logins: DirectoryLogins,
     pub filter: Option<DirectoryFilter>,
     /// The provisioning source asking. `externalId` is a source's own
     /// identifier of a resource: the page carries, and a filter on it

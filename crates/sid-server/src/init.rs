@@ -355,7 +355,7 @@ pub fn password_resets(
     Some((resets, mail))
 }
 
-/// The root a self-provisioning installation is named by: `SID_ISSUER`, as
+/// The root a self-provisioning installation is served at: `SID_ISSUER`, as
 /// `value` holds it, required and a URL. Only an installation the host did
 /// not register reads it.
 fn root_issuer(value: Option<String>) -> anyhow::Result<(sid::IssuerSelection, Option<String>)> {
@@ -1147,9 +1147,9 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 
     // ── JWT keys ──
     let data_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| "/var/lib/sid".into());
-    // A self-provisioning installation is named by SID_ISSUER, with no
-    // default: the issuer names every token and the installation's
-    // organization domain, so a guessed one would be wrong everywhere. A
+    // A self-provisioning installation is served at SID_ISSUER, with no
+    // default: the issuer names every token, so a guessed one would be
+    // wrong everywhere. A
     // registered one uses the issuer its preparation stored, and no
     // process value stands in for it.
     // The recipient side verifies what other installations present, and

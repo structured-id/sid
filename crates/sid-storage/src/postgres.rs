@@ -5289,7 +5289,7 @@ impl StorageBackend for PostgresBackend {
     async fn instance_organization(&self) -> SidResult<Option<sid_core::models::Organization>> {
         let row: Option<(
             sid_core::models::OrgId,
-            String,
+            Option<String>,
             String,
             Option<String>,
             PgTime,
@@ -5304,7 +5304,7 @@ impl StorageBackend for PostgresBackend {
             let stored = |e: String| SidError::Storage(format!("organization {id}: {e}"));
             Ok(sid_core::models::Organization {
                 id,
-                org_type: org_type.parse().map_err(stored)?,
+                org_type: org_type.map(|t| t.parse()).transpose().map_err(stored)?,
                 status: status.parse().map_err(stored)?,
                 canonical_domain,
                 created_at: created_at.jiff(),
@@ -5329,7 +5329,7 @@ impl StorageBackend for PostgresBackend {
              ON CONFLICT (is_instance) WHERE is_instance DO NOTHING",
         )
         .bind(org.id)
-        .bind(org.org_type.as_str())
+        .bind(org.org_type.map(|t| t.as_str()))
         .bind(org.status.as_str())
         .bind(&org.canonical_domain)
         .bind(org.created_at.pg())

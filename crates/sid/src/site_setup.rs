@@ -27,7 +27,7 @@ use std::time::SystemTime;
 
 use sid_core::models::{
     AcceptedAdmission, AdmissionPublication, AuditEntry, ComparisonReason, EntryAdmission,
-    InstanceSecret, LoginSettings, MutationContext, OrgId, OrgStatus, OrgType, Organization,
+    InstanceSecret, LoginSettings, MutationContext, OrgId, OrgStatus, Organization,
     PendingComparison, PlatformAdmissions, SiteEnrollment,
 };
 use sid_fed::participant::{Mount, Participant, key_record};
@@ -313,7 +313,6 @@ async fn keep_record_of_recovered(
 pub(crate) async fn set_up(
     storage: &dyn StorageBackend,
     keys: &dyn KeyManager,
-    root: &Url,
     served: &[Mount],
     setup: &SiteSetup,
 ) -> Result<Organization, SiteSetupError> {
@@ -436,11 +435,14 @@ pub(crate) async fn set_up(
             }
         }
     }
+    // The certificate proves the organization, the site, its key and its
+    // entries, nothing else about the organization: neither its kind nor a
+    // domain is taken from where this site is served.
     let organization = Organization {
         id: certified.organization,
-        org_type: OrgType::Community,
+        org_type: None,
         status: OrgStatus::Active,
-        canonical_domain: root.host_str().map(str::to_ascii_lowercase),
+        canonical_domain: None,
         created_at: jiff::Timestamp::now(),
     };
     let action = if recovered {

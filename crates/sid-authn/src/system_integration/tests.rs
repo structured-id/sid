@@ -27,7 +27,7 @@ fn settings(url: &str, kid: &str) -> AccountSettings {
 /// A store with the installation organization and its local issuer.
 async fn store() -> (SqliteBackend, OidcIssuer) {
     let storage = SqliteBackend::new_in_memory().await.unwrap();
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     storage
         .insert_instance_organization(&org, ctx())
         .await

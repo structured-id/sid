@@ -92,23 +92,14 @@ impl Empty {
         certificate: Option<Vec<u8>>,
         admissions: Option<RecordedAdmissions>,
     ) -> Result<Organization, SiteSetupError> {
-        let root = Url::parse(root).unwrap();
-        let served = [base_issuer_entry(&root).unwrap()];
-        self.recover_serving(
-            &root,
-            &served,
-            registered,
-            selected,
-            certificate,
-            admissions,
-        )
-        .await
+        let served = [base_issuer_entry(&Url::parse(root).unwrap()).unwrap()];
+        self.recover_serving(&served, registered, selected, certificate, admissions)
+            .await
     }
 
     /// Recovery on a host whose trusted configuration binds `served`.
     async fn recover_serving(
         &self,
-        root: &Url,
         served: &[Mount],
         registered: &[&str],
         selected: CertifiedSite,
@@ -119,15 +110,8 @@ impl Empty {
             site: selected.site,
             admissions,
         };
-        self.set_up(
-            root,
-            served,
-            registered,
-            selected.organization,
-            site,
-            certificate,
-        )
-        .await
+        self.set_up(served, registered, selected.organization, site, certificate)
+            .await
     }
 
     /// Setup as a new site of `organization`, entered at [`ROOT`].
@@ -136,22 +120,13 @@ impl Empty {
         organization: OrgId,
         certificate: Option<Vec<u8>>,
     ) -> Result<Organization, SiteSetupError> {
-        let root = Url::parse(ROOT).unwrap();
-        let served = [base_issuer_entry(&root).unwrap()];
-        self.set_up(
-            &root,
-            &served,
-            &[ROOT],
-            organization,
-            SetupSite::New,
-            certificate,
-        )
-        .await
+        let served = [base_issuer_entry(&Url::parse(ROOT).unwrap()).unwrap()];
+        self.set_up(&served, &[ROOT], organization, SetupSite::New, certificate)
+            .await
     }
 
     async fn set_up(
         &self,
-        root: &Url,
         served: &[Mount],
         entries: &[&str],
         organization: OrgId,
@@ -161,7 +136,6 @@ impl Empty {
         set_up(
             self.storage.as_ref(),
             self.keys.as_ref(),
-            root,
             served,
             &SiteSetup {
                 participants: self.recipient.clone(),
@@ -262,6 +236,8 @@ async fn the_certified_site_becomes_the_installations_own() {
     );
     assert_eq!(e.publications_owed().await, 0);
     assert_eq!(e.recover(ROOT, None).await.unwrap(), organization);
+    // The address it is served at says nothing of the organization's domain.
+    assert_eq!(organization.canonical_domain, None);
 }
 
 // An interruption after the certificate was held and before the
@@ -406,6 +382,9 @@ async fn a_new_site_takes_the_chosen_organization_and_its_assigned_site() {
         .unwrap();
     assert_eq!(opened, own);
     assert_eq!(e.publications_owed().await, 1);
+    // An organization whose domain is example.com can serve this site at
+    // id.eu.example.com: the address never becomes its domain.
+    assert_eq!(own.canonical_domain, None);
 }
 
 // A certificate of another organization, for another key, for other
@@ -435,7 +414,6 @@ async fn a_new_site_refuses_a_certificate_that_is_not_its_own() {
     let elsewhere = Url::parse(ELSEWHERE).unwrap();
     let refused = e
         .set_up(
-            &elsewhere,
             &[base_issuer_entry(&elsewhere).unwrap()],
             &[ELSEWHERE],
             organization,
@@ -659,11 +637,10 @@ async fn a_site_with_two_served_entries_recovers_both() {
     // The second entry as a host binding a scoped issuer of its own
     // organization would serve it, under the same root.
     const SECOND: &str = "https://b.sid.example.com/i/0123456789abcdef0123456789abcdef";
-    let root = Url::parse(ROOT).unwrap();
     let served = [Mount::parse(ROOT).unwrap(), Mount::parse(SECOND).unwrap()];
     let e = empty().await;
     let Err(SiteSetupError::Pending(request)) = e
-        .recover_serving(&root, &served, &[SECOND, ROOT], selected(), None, None)
+        .recover_serving(&served, &[SECOND, ROOT], selected(), None, None)
         .await
     else {
         panic!("pending");
@@ -680,15 +657,8 @@ async fn a_site_with_two_served_entries_recovers_both() {
         &[ROOT],
     );
     assert!(matches!(
-        e.recover_serving(
-            &root,
-            &served,
-            &[ROOT, SECOND],
-            selected(),
-            Some(root_only),
-            None
-        )
-        .await,
+        e.recover_serving(&served, &[ROOT, SECOND], selected(), Some(root_only), None)
+            .await,
         Err(SiteSetupError::OtherMounts { .. })
     ));
     e.nothing_owned().await;
@@ -700,14 +670,7 @@ async fn a_site_with_two_served_entries_recovers_both() {
         &[ROOT, SECOND],
     );
     let organization = e
-        .recover_serving(
-            &root,
-            &served,
-            &[ROOT, SECOND],
-            selected(),
-            Some(both),
-            None,
-        )
+        .recover_serving(&served, &[ROOT, SECOND], selected(), Some(both), None)
         .await
         .unwrap();
     assert_eq!(organization.id, selected().organization);
@@ -995,7 +958,7 @@ async fn a_record_brought_after_recovery_is_kept() {
 #[tokio::test]
 async fn an_initialized_store_keeps_its_organization() {
     let e = empty().await.prepared(SITE_KEY).await;
-    let own = sid_authn::instance_org::ensure(e.storage.as_ref(), "b.sid.example.com")
+    let own = sid_authn::instance_org::ensure(e.storage.as_ref())
         .await
         .unwrap();
     let opened = e.recover(ROOT, Some(certificate(SITE_KEY))).await.unwrap();

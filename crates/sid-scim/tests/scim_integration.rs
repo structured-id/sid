@@ -65,7 +65,9 @@ async fn setup_directory() -> (
     let project_id = ProjectId::SYSTEM;
 
     let org_ctx = ScimOrgContext {
-        org_domain: "acme.corp".into(),
+        logins: sid_core::models::DirectoryLogins::Qualified {
+            domain: "acme.corp".into(),
+        },
         project_id,
     };
 
@@ -98,9 +100,7 @@ async fn registered_directory(storage: &dyn StorageBackend) -> ResourceId {
         .ensure_system_project(AuditEntry::system("project.ensure_system", "system").into())
         .await
         .unwrap();
-    let organization = sid_authn::instance_org::ensure(storage, "sid.example.com")
-        .await
-        .unwrap();
+    let organization = sid_authn::instance_org::ensure(storage).await.unwrap();
     let keys = sid_keys::SoftwareKeyManager::new(
         secrecy::SecretBox::new(Box::new([0x5Au8; 32])),
         vec![sid_keys::KeyVersionParams::new(1, vec![0x01; 32], "key-v1")],

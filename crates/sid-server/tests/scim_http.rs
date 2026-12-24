@@ -104,7 +104,7 @@ async fn installation(engine: Engine) -> Installation {
         .ensure_system_project(AuditEntry::system("project.ensure_system", "system").into())
         .await
         .unwrap();
-    let organization = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let organization = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     let org = organization.id;
@@ -220,8 +220,7 @@ impl Installation {
         .unwrap();
         let scim = ScimServiceImpl::new(
             storage.clone(),
-            sid_scim::mapping::ScimOrgContext::installation(&self.organization)
-                .expect("the installation's proven domain"),
+            sid_scim::mapping::ScimOrgContext::installation(&self.organization),
             "https://sid.example.com".into(),
             ScimDirectory {
                 org: self.org,
@@ -559,12 +558,11 @@ async fn lifecycle(replica: &Replica, storage: &dyn StorageBackend, bearer: &str
         .expect("provisioned profile");
     // A provisioned corporate profile waits for its holder to claim it.
     assert_eq!(profile.status, sid_core::models::ProfileStatus::Provisioned);
-    // Its login is federated under the installation organization's domain.
+    // The installation's organization has proved no domain: the login is the
+    // installation's own, never one under the address it is served at.
     let principals = storage.get_principals_by_profile(profile.id).await.unwrap();
     assert!(
-        principals
-            .iter()
-            .any(|p| p.value == format!("{user_name}#sid.example.com")),
+        principals.iter().any(|p| p.value == user_name),
         "{principals:?}"
     );
 

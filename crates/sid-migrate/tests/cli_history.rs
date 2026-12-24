@@ -133,7 +133,7 @@ async fn source_with_history(dir: &std::path::Path, org: &Organization) -> Sourc
 #[tokio::test]
 async fn cli_refuses_a_schema_for_sqlite() {
     let dir = tempfile::tempdir().unwrap();
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = source_with_history(dir.path(), &org).await;
     let output_path = dir.path().join("snapshot.sidsnap");
     let key = key_file(dir.path());
@@ -329,7 +329,7 @@ async fn cli_moves_history_and_protects_the_export() {
     let target_url = format!("sqlite://{}", target_path.display());
     // The target is an uninitialized installation, the only kind a snapshot
     // is imported into.
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = source_with_history(dir.path(), &org).await;
     let key = key_file(dir.path());
     let key = key.to_str().unwrap();
@@ -449,7 +449,7 @@ fn database_url() -> String {
 async fn cli_restores_history_keys_into_the_evaluators_own_database() {
     let dir = tempfile::tempdir().unwrap();
     let output_path = dir.path().join("snapshot.sidsnap");
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = source_with_history(dir.path(), &org).await;
     let key = key_file(dir.path());
     let key = key.to_str().unwrap();

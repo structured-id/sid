@@ -8,10 +8,10 @@
 use jiff::Timestamp;
 use sid_core::models::profile_email::EmailLabel;
 use sid_core::models::{
-    DirectoryAttribute as Attr, DirectoryFilter as F, DirectoryOperator as Op, DirectoryQuery,
-    DirectoryRights, DirectorySource, DirectoryUserWrite, DirectoryWriteMode, OrgId, Principal,
-    PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfileMetadata, ProfileStatus,
-    ProvisioningConnector, ProvisioningConnectorId, ProvisioningDirection,
+    DirectoryAttribute as Attr, DirectoryFilter as F, DirectoryLogins, DirectoryOperator as Op,
+    DirectoryQuery, DirectoryRights, DirectorySource, DirectoryUserWrite, DirectoryWriteMode,
+    OrgId, Principal, PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfileMetadata,
+    ProfileStatus, ProvisioningConnector, ProvisioningConnectorId, ProvisioningDirection,
 };
 use sid_plugin::storage::StorageBackend;
 
@@ -101,7 +101,9 @@ async fn try_add_user(
 /// users, and only this run's have a login of its unique domain.
 fn query(domain: &str, filter: F, offset: u64, limit: u64) -> DirectoryQuery {
     DirectoryQuery {
-        org_domain: domain.to_string(),
+        logins: DirectoryLogins::Qualified {
+            domain: domain.to_string(),
+        },
         filter: Some(F::And(
             Box::new(F::Present(Attr::UserName)),
             Box::new(filter),
@@ -134,7 +136,6 @@ async fn names(backend: &dyn StorageBackend, q: &DirectoryQuery) -> (u64, Vec<St
         .query_directory(q)
         .await
         .expect("the directory answers");
-    let suffix = format!("#{}", q.org_domain);
     let names = page
         .users
         .iter()
@@ -142,12 +143,58 @@ async fn names(backend: &dyn StorageBackend, q: &DirectoryQuery) -> (u64, Vec<St
             user.principals
                 .iter()
                 .find(|p| p.principal_type == PrincipalType::Username)
-                .and_then(|p| p.value.strip_suffix(&suffix))
-                .expect("a directory user of this domain has its login")
+                .and_then(|p| q.logins.user_name(&p.value))
+                .expect("a user of this directory has its login")
                 .to_string()
         })
         .collect();
     (page.total, names)
+}
+
+/// The directory of an organization without a proven domain has local
+/// logins: the whole username is the userName, compared as any userName is,
+/// and a login qualified by a domain is no userName of it. Bug prevented: a
+/// directory that could name its users only under a domain, so an
+/// installation without one either had none or borrowed its address.
+pub async fn test_directory_local_logins(backend: &dyn StorageBackend) {
+    // A name of this run only: local logins share the installation.
+    let name = format!("Local.{}", uuid::Uuid::now_v7().simple());
+    let mut local = Profile::new(None::<String>);
+    local.given_name = Some("Local".into());
+    let mut write = DirectoryUserWrite::new(DirectoryWriteMode::Create, local.clone());
+    write.bind.push(Principal::new(
+        local.id,
+        PrincipalType::Username,
+        name.clone(),
+    ));
+    backend
+        .write_directory_user(&write, test_audit())
+        .await
+        .unwrap();
+    add_user(backend, &domain(), &name, &[], &[]).await;
+
+    let found = async |operator: Op, value: &str| {
+        let q = DirectoryQuery {
+            logins: DirectoryLogins::Local,
+            filter: Some(compare(Attr::UserName, operator, value)),
+            offset: 0,
+            limit: 10,
+            source: None,
+        };
+        names(backend, &q).await
+    };
+    for (operator, value) in [
+        (Op::Eq, name.to_uppercase()),
+        (Op::StartsWith, name.to_lowercase()),
+        (Op::EndsWith, name["Local.".len()..].to_owned()),
+    ] {
+        assert_eq!(
+            found(operator, &value).await,
+            (1, vec![name.clone()]),
+            "{operator:?}"
+        );
+    }
+    assert_eq!(found(Op::Contains, "#").await, (0, vec![]));
 }
 
 /// The profiles a directory must hold before the user that
@@ -752,7 +799,7 @@ pub async fn test_directory_relationship_activity_is_its_own(backend: &dyn Stora
         let found = async |value: &str| {
             backend
                 .query_directory(&DirectoryQuery {
-                    org_domain: domain(),
+                    logins: DirectoryLogins::Local,
                     filter: Some(F::And(
                         Box::new(compare(Attr::Title, Op::Eq, &mark)),
                         Box::new(compare(Attr::Active, Op::Eq, value)),

@@ -32,7 +32,7 @@ async fn installed() -> Installed {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
     // The organization and site key the participant fixtures certify.
-    let mut fixed = sid_core::models::Organization::implicit_community("b.sid.example.com");
+    let mut fixed = sid_core::models::Organization::implicit_community();
     fixed.id = OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
     storage
         .insert_instance_organization(
@@ -53,7 +53,7 @@ async fn installed() -> Installed {
     )
     .await
     .unwrap();
-    let organization = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
+    let organization = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     // The base issuer at `ISSUER` itself: the fixed address the participant

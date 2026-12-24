@@ -234,7 +234,7 @@ async fn a_split_history_evaluator_takes_preparation_internally_only() {
     let (evaluator_url, stop_client, serving_client) =
         evaluator_listener(evaluation, Arc::new(ClientListener)).await;
 
-    let organization = sid_authn::instance_org::ensure(issuer.storage.as_ref(), "sid.example.com")
+    let organization = sid_authn::instance_org::ensure(issuer.storage.as_ref())
         .await
         .unwrap();
     let auth = auth_service(

@@ -226,6 +226,7 @@ macro_rules! __storage_conformance {
                 test_directory_filters_before_pagination
                 test_directory_comparison_semantics
                 test_directory_folds_unicode_case
+                test_directory_local_logins
                 test_directory_users_carry_their_attributes
                 test_directory_phone_filter_follows_the_served_numbers
                 test_directory_omits_retired_profiles

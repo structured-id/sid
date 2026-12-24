@@ -81,7 +81,7 @@ pub fn test_audit() -> MutationContext {
 /// The backend's installation organization, created by the first test that
 /// needs one: clients reference an existing organization.
 pub async fn instance_org(backend: &dyn StorageBackend) -> sid_core::models::OrgId {
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     backend
         .insert_instance_organization(&org, test_audit())
         .await

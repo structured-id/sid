@@ -231,7 +231,7 @@ struct Installation {
 }
 
 async fn installation(source: &SqliteBackend) -> Installation {
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     source
         .insert_instance_organization(&org, ctx())
         .await

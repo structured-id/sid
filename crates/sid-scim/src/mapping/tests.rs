@@ -2,7 +2,9 @@ use super::*;
 
 fn test_org_ctx() -> ScimOrgContext {
     ScimOrgContext {
-        org_domain: "acme.corp".into(),
+        logins: DirectoryLogins::Qualified {
+            domain: "acme.corp".into(),
+        },
         project_id: sid_core::models::ProjectId::generate(),
     }
 }
@@ -70,22 +72,54 @@ fn test_create_user_corporate_login_principal() {
     assert!(!login.verified); // Awaiting claim
 }
 
-/// An organization that has proved no domain has no SCIM context: its
-/// `login#domain` usernames cannot be formed, and none is guessed.
+/// The users of an organization that has proved no domain are provisioned
+/// under local logins, served back as the same `userName`; no domain is
+/// guessed, and a name that would read as qualified by one is refused.
 #[test]
-fn test_installation_without_a_domain_has_no_context() {
-    let mut org = sid_core::models::Organization::implicit_community("unused.sid.example.com");
-    org.canonical_domain = None;
-    assert!(ScimOrgContext::installation(&org).is_none());
+fn test_installation_without_a_domain_has_local_logins() {
+    let org = sid_core::models::Organization::implicit_community();
+    let ctx = ScimOrgContext::installation(&org);
+    let mut req = test_create_request();
+    let mapping = scim_create_user_to_sid(&req, &ctx).unwrap();
+    let login = mapping
+        .principals
+        .iter()
+        .find(|p| p.principal_type == PrincipalType::Username)
+        .unwrap();
+    assert_eq!(login.value, "alice.smith");
+    let shown = sid_to_scim_user(
+        DirectoryUserId::new(),
+        &mapping.profile,
+        &mapping.principals,
+        &[],
+        &[],
+        &[],
+        &[],
+        ScimPlace {
+            logins: &ctx.logins,
+            base_url: "https://sid.example.com",
+            external_id: None,
+            active: true,
+        },
+    );
+    assert_eq!(shown.user_name, "alice.smith");
+
+    req.user_name = "alice#corp.sid.example.com".into();
+    assert_eq!(
+        scim_create_user_to_sid(&req, &ctx).err(),
+        Some(MappingError::InvalidUserName(req.user_name.clone()))
+    );
 }
 
-/// An installation's SCIM logins carry its organization's own domain (the
-/// `login#domain` federated username), never a guessed or configured one.
+/// An installation's SCIM logins carry its organization's own proven domain
+/// (the `login#domain` federated username), never a guessed or configured
+/// one.
 #[test]
 fn test_installation_context_uses_the_organization_domain() {
-    let org = sid_core::models::Organization::implicit_community("corp.sid.example.com");
-    let ctx = ScimOrgContext::installation(&org).expect("a proven domain");
-    assert_eq!(ctx.org_domain, "corp.sid.example.com");
+    let mut org = sid_core::models::Organization::implicit_community();
+    org.canonical_domain = Some("corp.sid.example.com".into());
+    let ctx = ScimOrgContext::installation(&org);
+    assert_eq!(ctx.logins.domain(), Some("corp.sid.example.com"));
     assert_eq!(ctx.project_id, sid_core::models::ProjectId::SYSTEM);
 
     let mapping = scim_create_user_to_sid(&test_create_request(), &ctx).unwrap();
@@ -201,7 +235,7 @@ fn test_sid_to_scim_user_roundtrip() {
         &mapping.metadata,
         &[],
         ScimPlace {
-            org_domain: &ctx.org_domain,
+            logins: &ctx.logins,
             base_url: "https://sid.example.com",
             external_id: Some("EMP-42"),
             active: true,
@@ -267,7 +301,7 @@ fn test_active_is_the_projection_given() {
         &mapping.metadata,
         &[],
         ScimPlace {
-            org_domain: &ctx.org_domain,
+            logins: &ctx.logins,
             base_url: "https://sid.example.com",
             external_id: None,
             active: false,

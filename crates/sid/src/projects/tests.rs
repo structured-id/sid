@@ -133,7 +133,7 @@ async fn installation_over(
 ) {
     use crate::test_support::{administrator, operation, storage, stored_profile};
     let storage: Arc<dyn StorageBackend> = storage().await;
-    let org = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let org = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     let issuer = sid_authn::issuer::ensure_local_issuer(

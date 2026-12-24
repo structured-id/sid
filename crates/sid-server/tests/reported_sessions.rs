@@ -97,7 +97,7 @@ async fn world() -> World {
     let (storage, installation) = common::own_pg_installation().await;
     common::adopt_operation_period(storage.as_ref()).await;
     let keys = common::test_key_manager();
-    let org = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let org = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap()
         .id;

@@ -78,7 +78,7 @@ async fn installation(engine: Engine) -> Installation {
         .ensure_system_project(AuditEntry::system("project.ensure_system", "system").into())
         .await
         .unwrap();
-    let organization = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let organization = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     let issuer = sid_authn::issuer::ensure_local_issuer(

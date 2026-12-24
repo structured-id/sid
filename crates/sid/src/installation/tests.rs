@@ -156,9 +156,9 @@ async fn store_administrator(storage: &dyn StorageBackend) {
         .unwrap();
 }
 
-/// The first open creates the organization named by the issuer's host and
-/// its base issuer at the configured root origin, not `/i/<handle>`
-/// (auth/oidc-issuer-model.md, stable issuer identity); a later open, as a
+/// The first open creates the organization and its base issuer at the
+/// configured root origin, not `/i/<handle>`; the host it is served at is no
+/// proof of a domain, so the organization has none. A later open, as a
 /// restart or another replica does, finds the same organization, issuer,
 /// resources and keys.
 #[tokio::test]
@@ -167,10 +167,7 @@ async fn an_installation_reopens_as_it_was_created() {
     let first = Installation::open(storage.clone(), settings(&master, None))
         .await
         .unwrap();
-    assert_eq!(
-        first.organization.canonical_domain.as_deref(),
-        Some("id.sid.example.com")
-    );
+    assert_eq!(first.organization.canonical_domain, None);
     assert_eq!(first.issuer.recipient_org, first.organization.id);
     assert_eq!(first.issuer.canonical_url, "https://id.sid.example.com");
 
@@ -384,7 +381,7 @@ async fn the_cluster_kek_rotates_without_touching_the_opaque_setup() {
     );
 }
 
-/// An issuer without a host names no organization and is refused.
+/// An issuer without a host serves no installation and is refused.
 #[tokio::test]
 async fn an_issuer_without_a_host_is_refused() {
     let master = MasterKey::new();

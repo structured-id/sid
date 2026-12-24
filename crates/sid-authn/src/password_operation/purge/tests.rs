@@ -45,7 +45,7 @@ async fn owner_with_a_key() -> (
     Arc<HistoryEvaluation>,
 ) {
     let storage = sqlite().await;
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     storage
         .insert_instance_organization(&org, AuditEntry::system("test", "org").into())
         .await
