@@ -23,6 +23,7 @@ pub mod federated_record;
 pub mod federation_site;
 pub mod first_factor;
 pub mod flows;
+pub mod held_freshness;
 pub mod identity;
 pub mod installation;
 pub mod lifecycle;

@@ -18,6 +18,7 @@ pub mod authorization_operation;
 pub mod blob_store;
 pub mod cache;
 pub mod ceremony_state;
+pub mod claim_freshness;
 pub mod client_registry;
 #[cfg(feature = "conformance")]
 pub mod conformance;

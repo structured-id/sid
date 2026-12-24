@@ -456,6 +456,19 @@ pub trait PresentedIdentities: Send + Sync {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError>;
 
+    /// A source's signed answer `jws` on the freshness of its fields,
+    /// accepted as signed by that source's own field signer (`signer`, its
+    /// certificate and those above it); see
+    /// [`Recipient::accept_freshness_result`].
+    async fn accept_freshness_result(
+        &self,
+        jws: &[u8],
+        signer: (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::FreshnessResult, RecipientError>;
+
     /// A statement the platform recorded as accepted from a site, read as
     /// the site signed it then, for comparison only; see
     /// [`Recipient::read_recorded_admission`].
@@ -1675,6 +1688,17 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError> {
         Recipient::accept_admission(self, jws, policy, at).await
+    }
+
+    async fn accept_freshness_result(
+        &self,
+        jws: &[u8],
+        signer: (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::FreshnessResult, RecipientError> {
+        Recipient::accept_freshness_result(self, jws, signer, issuer_site, policy, at).await
     }
 
     async fn read_recorded_admission(

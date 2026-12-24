@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! An enrolled installation asking about the answer it keeps, over a real
+//! store, real certificates and signatures; only the network is a stand-in.
+
+use std::sync::{Arc, Mutex};
+
+use jiff::Timestamp;
+use sid_core::models::admitted_disclosure::{
+    AdmittedDisclosure, AdmittedValue, FieldEvidence, KeptClaim, UseDecision,
+};
+use sid_core::models::consent::ClaimType;
+use sid_core::models::{
+    AuditEntry, ClientCredential, ClientRegistration, ConnectionOwner, EntryHandle,
+    MutationContext, OrgId, Origin,
+};
+use sid_fed::allocation::ContextAllocation;
+use sid_fed::claim_freshness::{FreshnessRequest, request_digest};
+use sid_fed::recipient::{ClassicalVerdict, Recipient};
+use sid_fed::test_support::{
+    ISOLATED_FIELD_PURPOSE, ORGANIZATIONS, SITE_KEY, Tree, disclosed, enroll, freshness_result,
+    hold_platform, organization_ca, organization_status, site_key, site_public_key,
+};
+use sid_plugin::claim_freshness::ClaimFact;
+use uuid::Uuid;
+
+use super::*;
+use crate::test_support::{administrator, keys, storage, stored_profile};
+
+const MOUNT: &str = "https://b.sid.example.com";
+const ISSUER: &str = "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef";
+const SCOPE: [u8; 32] = [3; 32];
+const SALT: [u8; 32] = [0xa0; 32];
+
+fn source() -> Uuid {
+    ORGANIZATIONS[0]
+}
+
+fn other_source() -> Uuid {
+    ORGANIZATIONS[2]
+}
+
+fn audit() -> MutationContext {
+    AuditEntry::system("test", "held_freshness").into()
+}
+
+/// The issuer's side: what it was asked, the copy that replaces the held one
+/// before it answers, and its answer to the question's digest.
+struct Issuer<'a> {
+    asked: Mutex<Vec<(String, Vec<u8>)>>,
+    replaces: Option<(&'a Installed, AdmittedDisclosure)>,
+    answer: Box<dyn Fn([u8; 32]) -> Result<FreshnessAnswer, FreshnessCheckError> + Send + Sync>,
+}
+
+impl<'a> Issuer<'a> {
+    fn answering(
+        answer: impl Fn([u8; 32]) -> Result<FreshnessAnswer, FreshnessCheckError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            asked: Mutex::default(),
+            replaces: None,
+            answer: Box::new(answer),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ClaimFreshnessTransport for Issuer<'_> {
+    async fn check(
+        &self,
+        issuer: &url::Url,
+        request: &[u8],
+    ) -> Result<FreshnessAnswer, FreshnessCheckError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((issuer.to_string(), request.to_vec()));
+        if let Some((installed, next)) = &self.replaces {
+            installed.keep(next).await;
+        }
+        (self.answer)(request_digest(request))
+    }
+}
+
+struct Installed {
+    storage: Arc<dyn StorageBackend>,
+    recipient: Arc<Recipient>,
+    site: FederationSite,
+    profile: ProfileId,
+    binding: Uuid,
+}
+
+/// An enrolled installation connected to [`ISSUER`], registered for
+/// `registered`, that keeps the given name of an identity `held_of` issued.
+async fn installed(registered: Option<Uuid>, held_of: Option<Uuid>) -> Installed {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let keys = keys();
+    // The organization the participant fixtures certify.
+    let organization = OrgId::from_uuid(ORGANIZATIONS[1]).unwrap();
+    let mut own = sid_core::models::Organization::implicit_community();
+    own.id = organization;
+    storage
+        .insert_instance_organization(&own, audit())
+        .await
+        .unwrap();
+    let base = sid_authn::issuer::ensure_base_issuer(
+        storage.as_ref(),
+        keys.as_ref(),
+        &url::Url::parse(MOUNT).unwrap(),
+        organization,
+    )
+    .await
+    .unwrap();
+    sid_authn::instance_secret::load_or_create(
+        storage.as_ref(),
+        keys.as_ref(),
+        sid_core::models::InstanceSecret::FederationSiteKey,
+        || Ok::<_, std::convert::Infallible>(site_key(SITE_KEY)),
+    )
+    .await
+    .unwrap();
+    let recipient = Arc::new(
+        Recipient::new(storage.clone(), ClassicalVerdict)
+            .with_isolated_field_purpose(ISOLATED_FIELD_PURPOSE),
+    );
+    hold_platform(recipient.as_ref(), 1, &[]).await;
+    for source in [source(), other_source()] {
+        recipient
+            .record_issuer_status(
+                ContextAllocation::Development,
+                source,
+                &organization_ca(source),
+                &[],
+                &organization_status(source, 1, &[]),
+                SystemTime::now(),
+            )
+            .await
+            .unwrap();
+    }
+    let site = FederationSite::new(storage.clone(), keys, recipient.clone(), organization);
+    let admin = administrator(stored_profile(storage.as_ref(), "admin").await);
+    let certificate = enroll(
+        organization.into_uuid(),
+        Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c),
+        &site_public_key(SITE_KEY),
+        &[base.canonical_url.as_str()],
+    );
+    site.hold(&admin, certificate, vec![]).await.unwrap();
+
+    let now = Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap();
+    let handle = EntryHandle::generate();
+    let connection = EntryConnection {
+        handle,
+        owner: ConnectionOwner::Administration,
+        name: "Source".into(),
+        issuer: ISSUER.into(),
+        source: registered.map(|source| OrgId::from_uuid(source).unwrap()),
+        recipient_issuer: base.id,
+        callback: format!("{MOUNT}/auth/federation/{handle}/callback"),
+        use_return: None,
+        client_id: "b-client".into(),
+        client_registration: ClientRegistration::FederationSite,
+        credential: ClientCredential::SecretBasic(sid_keys::EncryptedField {
+            ciphertext: vec![5; 48],
+            nonce: [5; 12],
+            key_version: 1,
+            context: "test".into(),
+        }),
+        enabled: true,
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    storage
+        .create_entry_connection(&connection, audit())
+        .await
+        .unwrap();
+    let binding = Uuid::now_v7();
+    let origin = Origin::of(
+        held_of.map(|source| OrgId::from_uuid(source).unwrap()),
+        organization,
+    )
+    .unwrap();
+    let profile =
+        crate::federated_record::record_of(storage.as_ref(), ISSUER, binding, origin, audit())
+            .await
+            .unwrap()
+            .profile
+            .id;
+    let installed = Installed {
+        storage,
+        recipient,
+        site,
+        profile,
+        binding,
+    };
+    installed.keep(&installed.copy(held_of, 1, "Alice")).await;
+    installed
+}
+
+fn claims() -> Vec<ClaimRequest> {
+    vec![ClaimRequest::optional("given_name", ClaimType::Data)]
+}
+
+impl Installed {
+    /// The whole answer of `revision`: the given name `name` alone.
+    fn copy(&self, source: Option<Uuid>, revision: u64, name: &str) -> AdmittedDisclosure {
+        let leaf = sid_crypto::profile_tree::field_leaf("v1", "given_name", &SALT, name.as_bytes());
+        let tree = Tree::new(&[leaf, [9; 32]]);
+        let opening = disclosed(&tree, "v1", name, &SALT, 0, &leaf);
+        AdmittedDisclosure {
+            local_reference: self.profile,
+            revision,
+            complete: true,
+            root: tree.root(),
+            assurance: 1,
+            values: vec![AdmittedValue {
+                schema_version: "v1".into(),
+                name: "given_name".into(),
+                value: Some(name.into()),
+                verification: None,
+                evidence: FieldEvidence {
+                    disclosed: Some(serde_json::to_vec(&opening).unwrap()),
+                    ..FieldEvidence::default()
+                },
+            }],
+            decisions: vec![UseDecision {
+                scope: SCOPE,
+                whole_for: Some(vec![KeptClaim {
+                    name: "given_name".into(),
+                    attestation: false,
+                    requires_verification: false,
+                }]),
+                declined: vec![],
+            }],
+            source,
+        }
+    }
+
+    async fn kept(&self) -> Option<AdmittedDisclosure> {
+        self.storage
+            .admitted_disclosure(self.profile)
+            .await
+            .unwrap()
+    }
+
+    async fn keep(&self, next: &AdmittedDisclosure) {
+        let held = self.kept().await;
+        assert!(
+            self.storage
+                .set_admitted_disclosure(next, held.as_ref(), audit())
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn check(&self, issuer: &Issuer<'_>) -> Result<CopyFreshness, HeldFreshnessError> {
+        self.check_as(issuer, SCOPE).await
+    }
+
+    async fn check_as(
+        &self,
+        issuer: &Issuer<'_>,
+        scope: [u8; 32],
+    ) -> Result<CopyFreshness, HeldFreshnessError> {
+        HeldFreshness {
+            storage: self.storage.as_ref(),
+            site: &self.site,
+            identities: self.recipient.as_ref(),
+            transport: issuer,
+        }
+        .check(self.profile, scope, &claims())
+        .await
+    }
+}
+
+/// That the given name stands, or not, said without a signature.
+fn direct(current: bool) -> Result<FreshnessAnswer, FreshnessCheckError> {
+    Ok(FreshnessAnswer::Facts(vec![ClaimFact {
+        name: "given_name".into(),
+        value_current: Some(current),
+        confirmation_current: None,
+    }]))
+}
+
+fn told(current: bool) -> CopyFreshness {
+    CopyFreshness::Facts(vec![FactFreshness {
+        name: "given_name".into(),
+        value: Some(current),
+        confirmation: None,
+    }])
+}
+
+/// The answer about `source`'s fields to the question `request`, signed by
+/// the field signer of `signer`.
+fn signed(
+    request: [u8; 32],
+    source: Uuid,
+    signer: Uuid,
+    current: bool,
+) -> Result<FreshnessAnswer, FreshnessCheckError> {
+    let (statement, certificate, chain) = freshness_result(
+        &FreshnessResult {
+            source: FieldSource::Organization(source),
+            request,
+            checked_at: unix_second(SystemTime::now()).unwrap(),
+            copy: told(current),
+        },
+        FieldSource::Organization(signer),
+    );
+    Ok(FreshnessAnswer::Signed(SignedFreshness {
+        statement,
+        signer: std::iter::once(certificate).chain(chain).collect(),
+        source_site: vec![],
+    }))
+}
+
+// The three ways to a source: the platform answers for a Personal Profile,
+// an organization's installation for its own Corporate Profile, and through
+// the platform that organization's signed answer. Each question is the
+// site's own, about its client, Binding and copy, new each time, and what is
+// kept does not change. Bug prevented: a check that works on one route only,
+// or that marks the kept copy.
+#[tokio::test]
+async fn the_source_answers_on_each_route() {
+    for (registered, held_of) in [
+        (None, None),
+        (Some(source()), Some(source())),
+        (None, Some(source())),
+    ] {
+        let i = installed(registered, held_of).await;
+        let kept = i.kept().await;
+        let relayed = registered.is_none() && held_of.is_some();
+        for current in [true, false] {
+            let issuer = Issuer::answering(move |request| {
+                if relayed {
+                    signed(request, source(), source(), current)
+                } else {
+                    direct(current)
+                }
+            });
+            assert_eq!(i.check(&issuer).await.unwrap(), told(current));
+            i.check(&issuer).await.unwrap();
+            let asked = issuer.asked.lock().unwrap().clone();
+            let mut questions: Vec<FreshnessRequest> = Vec::new();
+            for (address, jws) in &asked {
+                assert_eq!(address, ISSUER);
+                let verified = i
+                    .recipient
+                    .accept_freshness_request(
+                        jws,
+                        &sid_core::models::StatusPolicy::default(),
+                        SystemTime::now(),
+                    )
+                    .await
+                    .unwrap();
+                questions.push(verified.request);
+            }
+            assert_eq!(questions[0].issuer, ISSUER);
+            assert_eq!(questions[0].client_id, "b-client");
+            assert_eq!(questions[0].binding, i.binding);
+            assert_ne!(questions[0].nonce, questions[1].nonce);
+            assert_ne!(questions[0].held_disclosure, questions[1].held_disclosure);
+        }
+        assert_eq!(i.kept().await, kept);
+    }
+}
+
+// Whoever is asked answers unsigned for its own fields alone: the platform
+// for a Corporate Profile and an organization for another identity are not
+// believed, and a signed answer must be the source's, by its own signer, to
+// this very question. Bug prevented: a relay answering from its own copy,
+// or another tenant's answer applied here.
+#[tokio::test]
+async fn only_the_source_is_believed() {
+    for (registered, held_of) in [(None, Some(source())), (Some(source()), None)] {
+        let i = installed(registered, held_of).await;
+        for answer in [direct(true), Ok(FreshnessAnswer::NotTheApprovedCopy)] {
+            let answer = answer.unwrap();
+            let issuer = Issuer::answering(move |_| Ok(answer.clone()));
+            let refused = i.check(&issuer).await;
+            assert!(
+                matches!(refused, Err(HeldFreshnessError::NotTheSource)),
+                "{refused:?}"
+            );
+        }
+    }
+    let i = installed(None, Some(source())).await;
+    let foreign = i
+        .check(&Issuer::answering(|request| {
+            signed(request, source(), other_source(), true)
+        }))
+        .await;
+    assert!(
+        matches!(foreign, Err(HeldFreshnessError::Source(_))),
+        "{foreign:?}"
+    );
+    for (answer, about) in [
+        (
+            Issuer::answering(|request| signed(request, other_source(), other_source(), true)),
+            "source",
+        ),
+        (
+            Issuer::answering(|_| signed([1; 32], source(), source(), true)),
+            "request",
+        ),
+    ] {
+        let refused = i.check(&answer).await;
+        assert!(
+            matches!(
+                refused,
+                Err(HeldFreshnessError::Answer(FreshnessError::OtherQuestion(what))) if what == about
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
+// An answer that arrives after the copy was replaced is not applied to the
+// replacement, which can be asked about at once. Bug prevented: a late
+// "stale" about the previous name read as one about the new name.
+#[tokio::test]
+async fn a_late_answer_says_nothing_of_the_replacement() {
+    let i = installed(Some(source()), Some(source())).await;
+    let mut late = Issuer::answering(|_| direct(false));
+    late.replaces = Some((&i, i.copy(Some(source()), 2, "Alicia")));
+    let refused = i.check(&late).await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            HeldFreshnessError::Answer(FreshnessError::CopyReplaced)
+        ),
+        "{refused:?}"
+    );
+    assert!(refused.undecided());
+    assert_eq!(
+        i.check(&Issuer::answering(|_| direct(true))).await.unwrap(),
+        told(true)
+    );
+}
+
+// Without an answer nothing is known: a lost one may be asked for again, a
+// refusal is final, and a use that holds nothing, or a connection turned
+// off, asks nobody. Bug prevented: an unreachable or refusing issuer read as
+// "current", or the other uses' answer revealed by asking.
+#[tokio::test]
+async fn no_answer_leaves_the_copy_unknown() {
+    let i = installed(None, None).await;
+    let lost = Issuer::answering(|_| Err(FreshnessCheckError::Unavailable("lost".into())));
+    assert!(i.check(&lost).await.unwrap_err().undecided());
+    assert_eq!(
+        i.check(&Issuer::answering(|_| direct(true))).await.unwrap(),
+        told(true)
+    );
+    let refusing = Issuer::answering(|_| Err(FreshnessCheckError::Refused("withdrawn".into())));
+    assert!(!i.check(&refusing).await.unwrap_err().undecided());
+
+    let nobody = Issuer::answering(|_| direct(true));
+    let another_use = i.check_as(&nobody, [4; 32]).await;
+    assert!(
+        matches!(another_use, Err(HeldFreshnessError::NothingHeld)),
+        "{another_use:?}"
+    );
+    let connection = i
+        .storage
+        .entry_connection_of_issuer(ISSUER)
+        .await
+        .unwrap()
+        .unwrap();
+    let off = EntryConnection {
+        enabled: false,
+        ..connection
+    };
+    assert!(
+        i.storage
+            .update_entry_connection(&off, audit())
+            .await
+            .unwrap()
+    );
+    let disconnected = i.check(&nobody).await;
+    assert!(
+        matches!(disconnected, Err(HeldFreshnessError::NotConnected)),
+        "{disconnected:?}"
+    );
+    assert!(nobody.asked.lock().unwrap().is_empty());
+}
