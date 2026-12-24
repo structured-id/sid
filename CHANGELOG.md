@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.108](https://github.com/structured-id/sid/compare/v0.2.107...v0.2.108) - 2026-12-24
+
+### Other
+
+- *(sid)* complete a site recovery through open ([#1213](https://github.com/structured-id/sid/pull/1213))
+
 ## [0.2.107](https://github.com/structured-id/sid/compare/v0.2.106...v0.2.107) - 2026-12-24
 
 ### Fixed
