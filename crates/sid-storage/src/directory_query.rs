@@ -264,7 +264,10 @@ impl Writer {
                 // the page.
                 let (source, owner, column) = self.values_of(attr);
                 let matches = self.comparison(&column, op, value, attr.case_exact());
+                #[cfg(feature = "storage-pg")]
                 let indexed = self.indexed_login(attr, op, value);
+                #[cfg(not(feature = "storage-pg"))]
+                let indexed = "";
                 self.sql.push_str(&format!(
                     "p.id IN (SELECT {owner} FROM {source} AND {column} <> '' AND {matches}{indexed})"
                 ));
@@ -284,9 +287,9 @@ impl Writer {
     /// scan; otherwise nothing. A local login is compared whole already.
     /// SQLite has no such index: it folds with `sid_fold`, which an index
     /// would need on every connection that writes the file.
+    #[cfg(feature = "storage-pg")]
     fn indexed_login(&mut self, attr: Attr, op: Op, value: &str) -> String {
         match (self.dialect, attr, op, &self.logins) {
-            #[cfg(feature = "storage-pg")]
             (Dialect::Postgres, Attr::UserName, Op::Eq, DirectoryLogins::Qualified { domain }) => {
                 let login = format!("{value}#{domain}");
                 let login = self.bind(login);
