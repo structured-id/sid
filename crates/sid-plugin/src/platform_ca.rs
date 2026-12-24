@@ -202,6 +202,15 @@ pub struct PlatformCaSet {
 }
 
 impl PlatformCaSet {
+    /// Whether this set is an older statement than `held`: a lower revision,
+    /// or the same one signed earlier. The platform signs an unchanged set
+    /// again with later times, so the revision alone does not order two
+    /// statements.
+    pub fn is_older_than(&self, held: &HeldSet) -> bool {
+        self.revision < held.revision
+            || (self.revision == held.revision && self.issued_at < held.issued_at)
+    }
+
     /// Whether holding this set leaves a store exactly as it is, given the
     /// held set and, for each generation this set lists in order, the held
     /// one (`None` where none is held). A store then writes nothing, its
@@ -318,7 +327,8 @@ pub trait PlatformCaStore: Send + Sync {
     /// certificate than the one held is [`PlatformCaError::Conflict`] and
     /// nothing of the set is held; so is a new generation whose recorded
     /// status was authenticated under another certificate. A set older than
-    /// the one held writes nothing, its audit entry included, and so does a
+    /// the one held ([`PlatformCaSet::is_older_than`]) is answered as stale
+    /// and writes nothing, its audit entry included, and so does a
     /// set that changes nothing held ([`PlatformCaSet::changes_nothing`]),
     /// answered as held.
     async fn apply_platform_cas(

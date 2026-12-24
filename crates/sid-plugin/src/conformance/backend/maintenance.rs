@@ -320,10 +320,11 @@ pub async fn test_maintenance_holds_proof_expiry(backend: &dyn StorageBackend) {
 }
 
 /// The platform CA set already held, applied again under BACKUP and FULL, is
-/// held and writes nothing, its audit entry included; a set that would change
-/// what is held is still a change. Bug prevented: an installation restarted
-/// during a backup failing to start because holding the set its build
-/// carries, unchanged, was refused as a change.
+/// held and writes nothing, its audit entry included, and so does the same
+/// revision signed earlier; a set that would change what is held is still a
+/// change. Bug prevented: an installation restarted during a backup failing
+/// to start because holding the set its build carries, unchanged or signed
+/// before the held one, was refused as a change.
 pub async fn test_maintenance_keeps_the_held_platform_ca_set(backend: &dyn StorageBackend) {
     use sid_plugin::platform_ca::PlatformCaState::{Active, VerificationOnly};
     use sid_plugin::platform_ca::{Applied, PlatformCa, PlatformCaError, PlatformCaSet};
@@ -371,6 +372,20 @@ pub async fn test_maintenance_keeps_the_held_platform_ca_set(backend: &dyn Stora
                 .await
                 .unwrap(),
             Applied::Current,
+            "{level:?}"
+        );
+        assert_eq!(backend.export_platform_cas().await.unwrap(), before);
+        let carried = PlatformCaSet {
+            issued_at: held.issued_at - 60,
+            next_update: held.next_update - 60,
+            ..held.clone()
+        };
+        assert_eq!(
+            backend
+                .apply_platform_cas(&carried, test_audit())
+                .await
+                .unwrap(),
+            Applied::Stale,
             "{level:?}"
         );
         assert_eq!(backend.export_platform_cas().await.unwrap(), before);

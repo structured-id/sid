@@ -295,7 +295,7 @@ fn apply(
         Params::default(),
     )?;
     let held_set = held.first().map(held_set_of).transpose()?;
-    if held_set.is_some_and(|held| held.revision > set.revision) {
+    if held_set.is_some_and(|held| set.is_older_than(&held)) {
         return Ok(Decision::Abandon(Outcome::Applied(Applied::Stale)));
     }
     // Every generation is read before anything is written: a set naming a

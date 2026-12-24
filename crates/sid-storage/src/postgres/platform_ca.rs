@@ -336,7 +336,8 @@ impl PlatformCaStore for PostgresBackend {
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage("read the held set"))?;
-        if held_set.is_some_and(|(held, _, _)| held > revision) {
+        let held_set = held_set.map(held_set_of).transpose()?;
+        if held_set.is_some_and(|held| set.is_older_than(&held)) {
             return Ok(Applied::Stale);
         }
         // Every generation is checked before anything is written: a set
@@ -373,7 +374,7 @@ impl PlatformCaStore for PostgresBackend {
             }
             held_generations.push(held);
         }
-        if set.changes_nothing(held_set.map(held_set_of).transpose()?, &held_generations) {
+        if set.changes_nothing(held_set, &held_generations) {
             return Ok(Applied::Current);
         }
         sqlx::query(
