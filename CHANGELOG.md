@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.106](https://github.com/structured-id/sid/compare/v0.2.105...v0.2.106) - 2026-12-24
+
+### Added
+
+- *(federation)* add sites and check kept identity data ([#1207](https://github.com/structured-id/sid/pull/1207))
+
 ## [0.2.105](https://github.com/structured-id/sid/compare/v0.2.104...v0.2.105) - 2026-12-23
 
 ### Added
