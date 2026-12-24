@@ -43,7 +43,7 @@ services:
   # A separately running CoordiNode server for the storage adapter's network
   # placement; each scenario works in a namespace of its own on it.
   coordinode-test:
-    image: ghcr.io/structured-world/coordinode:0.18
+    image: ghcr.io/structured-world/coordinode:0.19
     container_name: sid-test-coordinode
     # The server refuses to start until client access is chosen. The test
     # stack is one local trust domain, reached only from this machine.
