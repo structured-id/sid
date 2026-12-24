@@ -35,6 +35,8 @@ pub struct FreshnessQuery<'a> {
     pub disclosure: &'a SiteDisclosure,
     /// The verified question, naming the copy by its digest.
     pub request: &'a FreshnessRequest,
+    /// The time the copy is checked at.
+    pub at: SystemTime,
 }
 
 /// Why a question is not answered.
@@ -168,6 +170,7 @@ impl OAuth {
                 recipient: issuer.recipient_org,
                 disclosure: &disclosure,
                 request,
+                at,
             })
             .await
             .map_err(|e| match e {

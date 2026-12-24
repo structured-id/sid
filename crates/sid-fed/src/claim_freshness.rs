@@ -386,23 +386,39 @@ pub struct FactFreshness {
     pub confirmation: Option<bool>,
 }
 
+/// The value and the confirmation an answer discloses; none for a claim
+/// refused or absent.
+fn disclosed(
+    answer: ClaimAnswer<'_>,
+) -> Option<(Option<&CommittedField>, Option<&PresentedAttestation>)> {
+    match answer {
+        ClaimAnswer::Absent | ClaimAnswer::Refused => None,
+        ClaimAnswer::Value(field) => Some((Some(field), None)),
+        ClaimAnswer::Confirmation(evidence) => Some((None, Some(evidence))),
+        ClaimAnswer::VerifiedValue(field, evidence) => Some((Some(field), Some(evidence))),
+    }
+}
+
 /// Decide each fact `answers` disclosed for `claims`, `holds` telling
 /// whether that fact is still the source's now: the one rule every source
 /// and every way of asking applies. It is asked only about disclosed facts:
 /// a claim refused or absent is left out, so nothing tells whether that
 /// field exists. An error of `holds` leaves the whole answer unknown.
+///
+/// A confirmation stands only while the very statement disclosed is within
+/// its own time `at` that moment
+/// ([`crate::field_attestation::FieldAttestation::holds_at`]): the source
+/// having confirmed the same value again does not extend it.
 pub fn assess<E>(
     claims: &[RequestedClaim],
     answers: &[ClaimAnswer<'_>],
+    at: SystemTime,
     mut holds: impl FnMut(&str, DisclosedFact<'_>) -> Result<bool, E>,
 ) -> Result<Vec<FactFreshness>, E> {
     let mut facts = Vec::new();
     for (claim, answer) in claims.iter().zip(answers) {
-        let (value, confirmation) = match *answer {
-            ClaimAnswer::Absent | ClaimAnswer::Refused => continue,
-            ClaimAnswer::Value(field) => (Some(field), None),
-            ClaimAnswer::Confirmation(evidence) => (None, Some(evidence)),
-            ClaimAnswer::VerifiedValue(field, evidence) => (Some(field), Some(evidence)),
+        let Some((value, confirmation)) = disclosed(*answer) else {
+            continue;
         };
         facts.push(FactFreshness {
             name: claim.name.clone(),
@@ -410,7 +426,10 @@ pub fn assess<E>(
                 .map(|field| holds(&claim.name, DisclosedFact::Value(field)))
                 .transpose()?,
             confirmation: confirmation
-                .map(|evidence| holds(&claim.name, DisclosedFact::Confirmation(evidence)))
+                .map(|evidence| {
+                    Ok(evidence.attestation.holds_at(at).is_ok()
+                        && holds(&claim.name, DisclosedFact::Confirmation(evidence))?)
+                })
                 .transpose()?,
         });
     }
@@ -619,16 +638,23 @@ impl PendingCheck {
                 .prepare_on(&self.request.claims)
                 .ok_or(FreshnessError::CopyReplaced)?;
             let answers = prepared.answers(&self.request.claims);
-            let Ok(disclosed) = assess(&self.request.claims, &answers, |_, _| {
-                Ok::<_, std::convert::Infallible>(true)
-            });
-            let same = facts.len() == disclosed.len()
-                && facts.iter().zip(&disclosed).all(|(told, held)| {
-                    told.name == held.name
-                        && told.value.is_some() == held.value.is_some()
-                        && told.confirmation.is_some() == held.confirmation.is_some()
+            let held = self
+                .request
+                .claims
+                .iter()
+                .zip(&answers)
+                .filter_map(|(claim, answer)| {
+                    let (value, confirmation) = disclosed(*answer)?;
+                    Some((claim.name.as_str(), value.is_some(), confirmation.is_some()))
                 });
-            if !same {
+            let told = facts.iter().map(|fact| {
+                (
+                    fact.name.as_str(),
+                    fact.value.is_some(),
+                    fact.confirmation.is_some(),
+                )
+            });
+            if !held.eq(told) {
                 return Err(other("set of facts"));
             }
         }

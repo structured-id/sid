@@ -126,6 +126,15 @@ impl Current {
 /// B's copy of a Work answer: the email in `form`, the given name when
 /// `named`, and a refused phone number.
 fn copy(form: Form, named: bool) -> (HeldAnswer, Vec<RequestedClaim>) {
+    copy_until(form, named, None)
+}
+
+/// [`copy`] whose confirmation ends at `valid_until`.
+fn copy_until(
+    form: Form,
+    named: bool,
+    valid_until: Option<i64>,
+) -> (HeldAnswer, Vec<RequestedClaim>) {
     let email = leaf("email", "alice@sid.example.com");
     let given = leaf("given_name", "Alice");
     let tree = Tree::new(&[email, given]);
@@ -137,7 +146,7 @@ fn copy(form: Form, named: bool) -> (HeldAnswer, Vec<RequestedClaim>) {
         method: "email_code".into(),
         assurance_level: "basic".into(),
         verified_at: now() - 60,
-        valid_until: None,
+        valid_until,
     };
     let mut claims = vec![form.claim()];
     let mut fields = Map::new();
@@ -238,9 +247,12 @@ fn answer(request: &FreshnessRequest, approved: &HeldAnswer, current: &Current) 
     if !request.names(&stated, organization()) {
         return CopyFreshness::NotTheApprovedCopy;
     }
-    let Ok(facts) = assess(&request.claims, &answers, |name, fact| {
-        Ok::<_, std::convert::Infallible>(current.holds(name, fact))
-    });
+    let Ok(facts) = assess(
+        &request.claims,
+        &answers,
+        SystemTime::now(),
+        |name, fact| Ok::<_, std::convert::Infallible>(current.holds(name, fact)),
+    );
     CopyFreshness::Facts(facts)
 }
 
@@ -462,15 +474,43 @@ fn unavailable_evidence_answers_nothing() {
     let (held, claims) = copy(Form::Verified, true);
     let prepared = held.prepare_on(&claims).unwrap();
     assert_eq!(
-        assess(&claims, &prepared.answers(&claims), |name, _| {
-            if name == "email" {
-                Ok(true)
-            } else {
-                Err("unavailable")
+        assess(
+            &claims,
+            &prepared.answers(&claims),
+            SystemTime::now(),
+            |name, _| {
+                if name == "email" {
+                    Ok(true)
+                } else {
+                    Err("unavailable")
+                }
             }
-        }),
+        ),
         Err("unavailable")
     );
+}
+
+// A confirmation that ends stops standing at its end though the source
+// still holds the same value confirmed; the value beside it stays current.
+// Bug prevented: an expired statement reported as standing because the
+// source confirmed that address again.
+#[test]
+fn a_confirmation_stands_no_longer_than_its_statement() {
+    let ends = now() + 60;
+    for form in [Form::Confirmation, Form::Verified] {
+        let (held, claims) = copy_until(form, false, Some(ends));
+        let prepared = held.prepare_on(&claims).unwrap();
+        let told = |at: i64| {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap());
+            let Ok(facts) = assess(&claims, &prepared.answers(&claims), at, |name, fact| {
+                Ok::<_, std::convert::Infallible>(Current::first().holds(name, fact))
+            });
+            facts
+        };
+        let value = (form == Form::Verified).then_some(true);
+        assert_eq!(told(ends - 1), [fact("email", value, Some(true))]);
+        assert_eq!(told(ends), [fact("email", value, Some(false))]);
+    }
 }
 
 // An answer applies only to the question and copy it was given for: a late
