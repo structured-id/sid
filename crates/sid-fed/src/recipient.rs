@@ -456,6 +456,16 @@ pub trait PresentedIdentities: Send + Sync {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError>;
 
+    /// A site's question `jws` whether the fields it was given still hold,
+    /// accepted as that site's own; see
+    /// [`Recipient::accept_freshness_request`].
+    async fn accept_freshness_request(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::VerifiedFreshnessRequest, RecipientError>;
+
     /// A source's signed answer `jws` on the freshness of its fields,
     /// accepted as signed by that source's own field signer (`signer`, its
     /// certificate and those above it); see
@@ -1688,6 +1698,15 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError> {
         Recipient::accept_admission(self, jws, policy, at).await
+    }
+
+    async fn accept_freshness_request(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::VerifiedFreshnessRequest, RecipientError> {
+        Recipient::accept_freshness_request(self, jws, policy, at).await
     }
 
     async fn accept_freshness_result(

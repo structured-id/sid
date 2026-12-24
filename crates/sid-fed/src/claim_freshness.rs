@@ -428,6 +428,26 @@ pub enum CopyFreshness {
     Facts(Vec<FactFreshness>),
 }
 
+/// The answer a source gives for itself, unsigned: the authenticated
+/// connection to it tells whose it is.
+impl From<CopyFreshness> for sid_plugin::claim_freshness::FreshnessAnswer {
+    fn from(copy: CopyFreshness) -> Self {
+        match copy {
+            CopyFreshness::NotTheApprovedCopy => Self::NotTheApprovedCopy,
+            CopyFreshness::Facts(facts) => Self::Facts(
+                facts
+                    .into_iter()
+                    .map(|fact| sid_plugin::claim_freshness::ClaimFact {
+                        name: fact.name,
+                        value_current: fact.value,
+                        confirmation_current: fact.confirmation,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// A source's answer to one question. Parsed is not verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshnessResult {

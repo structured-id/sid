@@ -1578,6 +1578,13 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::service_binding(self, profile_id, scope, ctx).await
     }
 
+    async fn service_binding_by_id(
+        &self,
+        id: sid_core::models::BindingId,
+    ) -> Result<Option<sid_core::models::ServiceBinding>> {
+        CoordinodeBackend::service_binding_by_id(self, id).await
+    }
+
     async fn list_service_bindings(
         &self,
         profile_id: ProfileId,

@@ -428,6 +428,20 @@ impl CeServices {
             ))
             .await;
 
+        // Only an installation whose own Profiles sign in elsewhere with a
+        // proof has fields another installation can ask about.
+        if c.auth_svc.oauth().answers_claim_freshness() {
+            services
+                .add(
+                    sid_proto::sid::v1::federation::claim_freshness_service_server::ClaimFreshnessServiceServer::new(
+                        crate::grpc::claim_freshness_service::ClaimFreshnessServiceImpl::new(
+                            c.auth_svc.clone(),
+                        ),
+                    ),
+                )
+                .await;
+        }
+
         // Password operations are served once the ZKPP keys are ready; a
         // deployment's readiness names them when it serves them.
         services

@@ -5825,6 +5825,13 @@ impl StorageBackend for PostgresBackend {
         binding::find(&self.pool, profile_id, scope).await
     }
 
+    async fn service_binding_by_id(
+        &self,
+        id: sid_core::models::BindingId,
+    ) -> SidResult<Option<sid_core::models::ServiceBinding>> {
+        binding::by_id(&self.pool, id).await
+    }
+
     async fn list_service_bindings(
         &self,
         profile_id: ProfileId,

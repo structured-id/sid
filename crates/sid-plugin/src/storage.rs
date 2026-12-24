@@ -1404,6 +1404,13 @@ pub trait StorageBackend:
         scope: &sid_core::models::BindingScope,
     ) -> Result<Option<sid_core::models::ServiceBinding>>;
 
+    /// The binding `id` names, when a recipient states the subject it knows.
+    /// Whether that recipient is the binding's own is the caller's to check.
+    async fn service_binding_by_id(
+        &self,
+        id: sid_core::models::BindingId,
+    ) -> Result<Option<sid_core::models::ServiceBinding>>;
+
     /// Credentials of one type across all profiles, ordered by id, `limit`
     /// at a time after `after` (for maintenance passes such as sealing
     /// secrets stored before field encryption).

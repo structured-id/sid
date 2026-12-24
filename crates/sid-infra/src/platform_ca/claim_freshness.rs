@@ -12,6 +12,7 @@ use prost::Message;
 use sid_plugin::claim_freshness::{
     ClaimFact, ClaimFreshnessTransport, FreshnessAnswer, FreshnessCheckError, SignedFreshness,
 };
+use sid_proto::sid::v1::federation as wire;
 use sid_proto::sid::v1::federation::CheckClaimFreshnessResponse;
 use sid_proto::sid::v1::federation::check_claim_freshness_response::Answer;
 
@@ -82,6 +83,32 @@ fn read(message: &prost_reflect::MessageDescriptor, body: &[u8]) -> Option<Fresh
             source_site: signed.source_site,
         }),
     })
+}
+
+/// `answer` as an issuer sends it: the inverse of what
+/// [`IssuerClaimFreshness`] reads.
+pub fn response(answer: FreshnessAnswer) -> CheckClaimFreshnessResponse {
+    let answer = match answer {
+        FreshnessAnswer::NotTheApprovedCopy => Answer::NotTheApprovedCopy(()),
+        FreshnessAnswer::Facts(facts) => Answer::Facts(wire::ClaimFacts {
+            claims: facts
+                .into_iter()
+                .map(|fact| wire::ClaimFact {
+                    name: fact.name,
+                    value_current: fact.value_current,
+                    confirmation_current: fact.confirmation_current,
+                })
+                .collect(),
+        }),
+        FreshnessAnswer::Signed(signed) => Answer::Signed(wire::SignedClaimFreshness {
+            statement: signed.statement,
+            signer: signed.signer,
+            source_site: signed.source_site,
+        }),
+    };
+    CheckClaimFreshnessResponse {
+        answer: Some(answer),
+    }
 }
 
 /// How the issuer's answer of `status` with `body` reads.

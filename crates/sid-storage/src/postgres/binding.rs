@@ -88,6 +88,15 @@ pub(super) async fn find(
     row.map(binding).transpose()
 }
 
+pub(super) async fn by_id(pool: &PgPool, id: BindingId) -> SidResult<Option<ServiceBinding>> {
+    let row: Option<Row> = sqlx::query_as(BY_ID)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(storage("find service binding by id"))?;
+    row.map(binding).transpose()
+}
+
 pub(super) async fn list(pool: &PgPool, profile_id: ProfileId) -> SidResult<Vec<ServiceBinding>> {
     let rows: Vec<Row> = sqlx::query_as(LIST)
         .bind(profile_id)

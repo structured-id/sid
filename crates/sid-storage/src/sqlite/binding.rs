@@ -95,6 +95,18 @@ impl SqliteBackend {
         row.map(binding).transpose()
     }
 
+    pub(crate) async fn service_binding_by_id_impl(
+        &self,
+        id: BindingId,
+    ) -> SidResult<Option<ServiceBinding>> {
+        let row: Option<Row> = sqlx::query_as(BY_ID)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage("find service binding by id"))?;
+        row.map(binding).transpose()
+    }
+
     pub(crate) async fn list_service_bindings_impl(
         &self,
         profile_id: ProfileId,

@@ -46,6 +46,43 @@ fn an_answer_reads_as_given() {
     );
 }
 
+// What an issuer sends is what the asking installation reads, each kind of
+// answer and each absent fact included. Bug prevented: the two sides mapping
+// a fact differently, so a withdrawn confirmation reads as a stale value.
+#[test]
+fn an_answer_sent_is_the_answer_read() {
+    let message = answer_message().unwrap();
+    for sent in [
+        FreshnessAnswer::Facts(vec![
+            ClaimFact {
+                name: "email".into(),
+                value_current: Some(true),
+                confirmation_current: Some(false),
+            },
+            ClaimFact {
+                name: "phone_number".into(),
+                value_current: None,
+                confirmation_current: Some(true),
+            },
+        ]),
+        FreshnessAnswer::Facts(vec![]),
+        FreshnessAnswer::NotTheApprovedCopy,
+        FreshnessAnswer::Signed(SignedFreshness {
+            statement: b"jws".to_vec(),
+            signer: vec![b"leaf".to_vec()],
+            source_site: vec![b"site".to_vec()],
+        }),
+    ] {
+        let wire = prost_reflect::DynamicMessage::decode(
+            message.clone(),
+            response(sent.clone()).encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        let body = serde_json::to_vec(&wire).unwrap();
+        assert_eq!(answer(&message, StatusCode::OK, &body).unwrap(), sent);
+    }
+}
+
 // A success that states no answer, and an issuer that is away, leave the
 // freshness unknown; a refusal is final and names its reason. Bug prevented:
 // an empty answer read as "nothing is stale", or a withdrawn client asking

@@ -5337,6 +5337,17 @@ impl StorageBackend for MockStorage {
             .find(|b| b.profile_id == profile_id && b.scope == *scope)
             .cloned())
     }
+    async fn service_binding_by_id(
+        &self,
+        id: sid_core::models::BindingId,
+    ) -> SidResult<Option<sid_core::models::ServiceBinding>> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .service_bindings
+            .iter()
+            .find(|b| b.binding_id == id)
+            .cloned())
+    }
     async fn list_service_bindings(
         &self,
         profile_id: ProfileId,

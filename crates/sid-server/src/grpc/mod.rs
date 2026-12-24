@@ -10,6 +10,7 @@ pub mod auth_flow_service;
 pub mod auth_service;
 pub mod authz_service;
 pub mod branding_service;
+pub mod claim_freshness_service;
 pub(crate) mod convert;
 pub mod delivery_service;
 pub mod enrollment_service;

@@ -56,6 +56,21 @@ pub async fn test_binding_is_stable(backend: &dyn StorageBackend) {
     // the same instants however fine the caller's clock is.
     assert_eq!(found.created_at, first.created_at);
     assert_eq!(found.last_used_at, again.last_used_at);
+
+    // Its id alone names the same binding, among those of other scopes; an
+    // id never allocated names none.
+    backend
+        .service_binding(holder.id, &self::scope(), test_audit())
+        .await
+        .unwrap();
+    let named = backend
+        .service_binding_by_id(first.binding_id)
+        .await
+        .unwrap();
+    assert_eq!(named, Some(found));
+    let unknown = sid_core::models::BindingId::generate();
+    let named = backend.service_binding_by_id(unknown).await.unwrap();
+    assert_eq!(named, None);
 }
 
 /// Different scopes of one profile get different bindings with distinct
