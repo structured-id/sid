@@ -485,6 +485,108 @@ async fn pending_setup_provisions_nothing(site: crate::site_setup::SetupSite) {
     assert_eq!(storage.instance_organization().await.unwrap(), None);
 }
 
+/// A recovery completed through the call an embedding application makes: the
+/// pending request's key, once certified for the registered site, opens the
+/// installation as that site's organization, with an issuer at its address
+/// and the administrator claim open. Later opens, with the setup settings or
+/// without them, find the same organization and issuer. Bug prevented: a
+/// recovery that holds its certificate but opens as another organization, or
+/// as a second one after the setup settings are removed.
+#[tokio::test]
+async fn a_certified_recovery_opens_as_the_registered_organization() {
+    use sid_fed::test_support::{
+        ORGANIZATIONS, SITE_KEY, enroll, hold_platform, site_key, site_public_key,
+    };
+
+    use crate::site_setup::{SetupSite, SiteCertificate, SiteSetup, SiteSetupError};
+
+    // The address and site the platform fixtures certify.
+    const ROOT: &str = "https://b.sid.example.com";
+    let site = uuid::uuid!("0192f3a4-0000-7000-8000-000000000c0c");
+    let master = MasterKey::new();
+    let storage = sqlite().await;
+    // The fixtures certify a fixed key: it is stored as an earlier attempt
+    // of this recovery leaves its own.
+    let store: &dyn StorageBackend = storage.as_ref();
+    let keys = sid_authn::field_keys::field_key_manager(
+        store,
+        &master.path(),
+        Arc::new(sid_crypto::RustCryptoPrimitives::new()),
+    )
+    .await
+    .unwrap();
+    sid_authn::instance_secret::load_or_create(
+        storage.as_ref(),
+        keys.as_ref(),
+        InstanceSecret::FederationSiteKey,
+        || Ok::<_, std::convert::Infallible>(site_key(SITE_KEY)),
+    )
+    .await
+    .unwrap();
+    let participants = Arc::new(sid_fed::recipient::Recipient::new(
+        storage.clone(),
+        sid_fed::recipient::ClassicalVerdict,
+    ));
+    hold_platform(participants.as_ref(), 1, &[]).await;
+    let recovering = |certificate: Option<Vec<u8>>| {
+        let mut recovering = settings(&master, Some(Management::SelfManaged));
+        recovering.issuer_selection = IssuerSelection::ExistingOrganizationAtRoot {
+            issuer: Url::parse(ROOT).unwrap(),
+            setup: SiteSetup {
+                participants: participants.clone(),
+                organization: sid_core::models::OrgId::from_uuid(ORGANIZATIONS[1]).unwrap(),
+                site: SetupSite::Registered {
+                    site,
+                    admissions: None,
+                },
+                mounts: vec![sid_fed::participant::Mount::parse(ROOT).unwrap()],
+                certificate: certificate.map(|certificate| SiteCertificate {
+                    certificate,
+                    chain: vec![],
+                }),
+            },
+        };
+        recovering
+    };
+    let Err(InstallationError::SiteSetup(SiteSetupError::Pending(request))) =
+        Installation::open(storage.clone(), recovering(None)).await
+    else {
+        panic!("pending");
+    };
+    assert_eq!(request.public_key, site_public_key(SITE_KEY));
+    assert_eq!(storage.instance_organization().await.unwrap(), None);
+
+    let certificate = enroll(ORGANIZATIONS[1], site, &request.public_key, &[ROOT]);
+    let recovered = Installation::open(storage.clone(), recovering(Some(certificate.clone())))
+        .await
+        .unwrap();
+    assert_eq!(recovered.organization.id.into_uuid(), ORGANIZATIONS[1]);
+    assert_eq!(
+        Url::parse(&recovered.issuer.canonical_url).unwrap(),
+        Url::parse(ROOT).unwrap()
+    );
+    assert!(recovered.admin_claim().await.unwrap().is_some());
+    assert_eq!(
+        storage
+            .site_enrollment()
+            .await
+            .unwrap()
+            .unwrap()
+            .certificate,
+        certificate
+    );
+
+    let mut without_setup = settings(&master, Some(Management::SelfManaged));
+    without_setup.issuer_selection = IssuerSelection::ProvisionAtRoot {
+        issuer: Url::parse(ROOT).unwrap(),
+    };
+    for later in [recovering(None), without_setup] {
+        let opened = Installation::open(storage.clone(), later).await.unwrap();
+        assert_eq!(opened.organization, recovered.organization);
+        assert_eq!(opened.issuer.handle, recovered.issuer.handle);
+    }
+}
+
 /// A fresh installation offers its administrator claim; one with an
 /// administrator offers none. Opening grants no role.
 #[tokio::test]
