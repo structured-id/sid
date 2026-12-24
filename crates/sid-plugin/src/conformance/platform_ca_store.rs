@@ -172,6 +172,33 @@ pub async fn what_is_held_only_narrows(backend: &dyn PlatformCaStore) {
     assert!(anchors(store, NOW).await.is_empty());
 }
 
+/// The platform signs its set again without a new revision, each time with
+/// later times: of two such statements the later signed one is held, in
+/// whichever order they arrive. Bug prevented: a restart holding the set its
+/// build carries over the same revision signed since, so a current set
+/// counts as past its refresh time.
+pub async fn an_earlier_signed_set_of_the_held_revision_is_stale(backend: &dyn PlatformCaStore) {
+    let store = &Audited(backend);
+    let signed = |at: i64| PlatformCaSet {
+        issued_at: at,
+        next_update: at + 3600,
+        ..set(1, vec![ca(1, PlatformCaState::Active, None)])
+    };
+    store.apply_platform_cas(&signed(NOW)).await.unwrap();
+    assert_eq!(
+        store.apply_platform_cas(&signed(NOW + 60)).await.unwrap(),
+        Applied::Current
+    );
+    let held = store.0.export_platform_cas().await.unwrap();
+    assert_eq!(held.set.unwrap().next_update, NOW + 3660);
+
+    assert_eq!(
+        store.apply_platform_cas(&signed(NOW)).await.unwrap(),
+        Applied::Stale
+    );
+    assert_eq!(store.0.export_platform_cas().await.unwrap(), held);
+}
+
 /// A generation the held revision does not list anchors nothing, whatever
 /// state an earlier revision left it in: only the held revision's
 /// generations are answered.

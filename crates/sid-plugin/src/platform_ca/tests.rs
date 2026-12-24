@@ -57,6 +57,32 @@ fn published() -> PlatformCaSet {
     )
 }
 
+/// The revision orders two sets first and the signing time only within one
+/// revision; the held set itself is not older. Bug prevented: a set signed
+/// before the held one of the same revision replacing it, or a new revision
+/// refused because its publisher's clock was behind.
+#[test]
+fn a_set_is_older_by_revision_then_by_signing_time() {
+    let held = HeldSet {
+        revision: 3,
+        issued_at: ISSUED,
+        next_update: ISSUED + 3600,
+    };
+    for (revision, issued_at, older) in [
+        (3, ISSUED, false),
+        (3, ISSUED + 1, false),
+        (3, ISSUED - 1, true),
+        (2, ISSUED + 1, true),
+        (4, ISSUED - 1, false),
+    ] {
+        let set = PlatformCaSet {
+            issued_at,
+            ..set(revision, Vec::new())
+        };
+        assert_eq!(set.is_older_than(&held), older, "{revision} at {issued_at}");
+    }
+}
+
 /// The held set itself changes nothing. Bug prevented: a restart with the
 /// set the build carries counted as a change and refused under maintenance.
 #[test]

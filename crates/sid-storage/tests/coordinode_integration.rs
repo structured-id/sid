@@ -818,6 +818,7 @@ mod platform_ca_store {
         anchors_follow_the_published_states,
         a_set_past_its_refresh_time_still_anchors,
         what_is_held_only_narrows,
+        an_earlier_signed_set_of_the_held_revision_is_stale,
         only_the_held_revision_anchors,
         an_anchor_answers_for_the_cas_it_issued,
         a_revocation_seen_once_stays,
