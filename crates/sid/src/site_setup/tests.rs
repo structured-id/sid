@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Recovery of a registered site on a real empty store, against the
-//! certificates of the development platform of `sid_fed::test_support`.
+//! Setup of a real empty store as a new site or as a recovered one, against
+//! the certificates of the development platform of `sid_fed::test_support`.
 
 use std::time::Duration;
 
@@ -60,26 +60,26 @@ impl Empty {
         &self,
         root: &str,
         certificate: Option<Vec<u8>>,
-    ) -> Result<Organization, SiteRecoveryError> {
+    ) -> Result<Organization, SiteSetupError> {
         self.recover_selected(root, selected(), certificate).await
     }
 
     async fn recover_selected(
         &self,
         root: &str,
-        selected: SelectedSite,
+        selected: CertifiedSite,
         certificate: Option<Vec<u8>>,
-    ) -> Result<Organization, SiteRecoveryError> {
+    ) -> Result<Organization, SiteSetupError> {
         self.recover_with(root, selected, certificate, None).await
     }
 
     async fn recover_with(
         &self,
         root: &str,
-        selected: SelectedSite,
+        selected: CertifiedSite,
         certificate: Option<Vec<u8>>,
         admissions: Option<RecordedAdmissions>,
-    ) -> Result<Organization, SiteRecoveryError> {
+    ) -> Result<Organization, SiteSetupError> {
         self.recover_at(root, &[ROOT], selected, certificate, admissions)
             .await
     }
@@ -88,10 +88,10 @@ impl Empty {
         &self,
         root: &str,
         registered: &[&str],
-        selected: SelectedSite,
+        selected: CertifiedSite,
         certificate: Option<Vec<u8>>,
         admissions: Option<RecordedAdmissions>,
-    ) -> Result<Organization, SiteRecoveryError> {
+    ) -> Result<Organization, SiteSetupError> {
         let root = Url::parse(root).unwrap();
         let served = [base_issuer_entry(&root).unwrap()];
         self.recover_serving(
@@ -111,19 +111,63 @@ impl Empty {
         root: &Url,
         served: &[Mount],
         registered: &[&str],
-        selected: SelectedSite,
+        selected: CertifiedSite,
         certificate: Option<Vec<u8>>,
         admissions: Option<RecordedAdmissions>,
-    ) -> Result<Organization, SiteRecoveryError> {
-        recover(
+    ) -> Result<Organization, SiteSetupError> {
+        let site = SetupSite::Registered {
+            site: selected.site,
+            admissions,
+        };
+        self.set_up(
+            root,
+            served,
+            registered,
+            selected.organization,
+            site,
+            certificate,
+        )
+        .await
+    }
+
+    /// Setup as a new site of `organization`, entered at [`ROOT`].
+    async fn add(
+        &self,
+        organization: OrgId,
+        certificate: Option<Vec<u8>>,
+    ) -> Result<Organization, SiteSetupError> {
+        let root = Url::parse(ROOT).unwrap();
+        let served = [base_issuer_entry(&root).unwrap()];
+        self.set_up(
+            &root,
+            &served,
+            &[ROOT],
+            organization,
+            SetupSite::New,
+            certificate,
+        )
+        .await
+    }
+
+    async fn set_up(
+        &self,
+        root: &Url,
+        served: &[Mount],
+        entries: &[&str],
+        organization: OrgId,
+        site: SetupSite,
+        certificate: Option<Vec<u8>>,
+    ) -> Result<Organization, SiteSetupError> {
+        set_up(
             self.storage.as_ref(),
             self.keys.as_ref(),
             root,
             served,
-            &SiteRecovery {
+            &SiteSetup {
                 participants: self.recipient.clone(),
-                selected,
-                mounts: registered
+                organization,
+                site,
+                mounts: entries
                     .iter()
                     .map(|entry| Mount::parse(entry).unwrap())
                     .collect(),
@@ -131,7 +175,6 @@ impl Empty {
                     certificate,
                     chain: vec![],
                 }),
-                admissions,
             },
         )
         .await
@@ -160,8 +203,8 @@ impl Empty {
 }
 
 /// The fixture site, as the manager selects it.
-fn selected() -> SelectedSite {
-    SelectedSite {
+fn selected() -> CertifiedSite {
+    CertifiedSite {
         organization: OrgId::from_uuid(ORGANIZATIONS[1]).unwrap(),
         site: site_id(),
     }
@@ -181,7 +224,7 @@ fn certificate(seed: u8) -> Vec<u8> {
 #[tokio::test]
 async fn a_recovery_without_a_certificate_shows_one_pending_key() {
     let e = empty().await;
-    let Err(SiteRecoveryError::Pending(first)) = e.recover(ROOT, None).await else {
+    let Err(SiteSetupError::Pending(first)) = e.recover(ROOT, None).await else {
         panic!("pending");
     };
     assert_eq!(
@@ -189,7 +232,7 @@ async fn a_recovery_without_a_certificate_shows_one_pending_key() {
         Some(first.public_key.as_slice())
     );
     assert_eq!(first.mounts, [Mount::parse(ROOT).unwrap()]);
-    let Err(SiteRecoveryError::Pending(again)) = e.recover(ROOT, None).await else {
+    let Err(SiteSetupError::Pending(again)) = e.recover(ROOT, None).await else {
         panic!("pending");
     };
     assert_eq!(again, first);
@@ -258,7 +301,7 @@ async fn a_mismatched_or_revoked_certificate_recovers_nothing() {
     let e = empty().await.prepared(OTHER_SITE_KEY).await;
     assert!(matches!(
         e.recover(ROOT, Some(certificate(SITE_KEY))).await,
-        Err(SiteRecoveryError::AnotherKey)
+        Err(SiteSetupError::AnotherKey)
     ));
     e.nothing_owned().await;
 
@@ -273,14 +316,14 @@ async fn a_mismatched_or_revoked_certificate_recovers_nothing() {
             None
         )
         .await,
-        Err(SiteRecoveryError::OtherMounts { .. })
+        Err(SiteSetupError::OtherMounts { .. })
     ));
     e.nothing_owned().await;
 
     hold_platform(e.recipient.as_ref(), 2, &[PARTICIPANT_SERIAL]).await;
     assert!(matches!(
         e.recover(ROOT, Some(certificate(SITE_KEY))).await,
-        Err(SiteRecoveryError::Refused(_))
+        Err(SiteSetupError::Refused(_))
     ));
     e.nothing_owned().await;
     assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
@@ -293,24 +336,154 @@ async fn a_mismatched_or_revoked_certificate_recovers_nothing() {
 #[tokio::test]
 async fn a_certificate_of_another_site_than_selected_recovers_nothing() {
     let e = empty().await.prepared(SITE_KEY).await;
-    for other in [
-        SelectedSite {
-            site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
-            ..selected()
-        },
-        SelectedSite {
-            organization: OrgId::from_uuid(ORGANIZATIONS[2]).unwrap(),
-            ..selected()
-        },
-    ] {
-        assert!(matches!(
-            e.recover_selected(ROOT, other, Some(certificate(SITE_KEY)))
-                .await,
-            Err(SiteRecoveryError::NotTheSelectedSite { .. })
-        ));
-        e.nothing_owned().await;
-        assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
-    }
+    let another_site = CertifiedSite {
+        site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+        ..selected()
+    };
+    let refused = e
+        .recover_selected(ROOT, another_site, Some(certificate(SITE_KEY)))
+        .await;
+    assert!(
+        matches!(refused, Err(SiteSetupError::NotTheSelectedSite { .. })),
+        "{refused:?}"
+    );
+    e.nothing_owned().await;
+    assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
+
+    let another_organization = CertifiedSite {
+        organization: OrgId::from_uuid(ORGANIZATIONS[2]).unwrap(),
+        ..selected()
+    };
+    let refused = e
+        .recover_selected(ROOT, another_organization, Some(certificate(SITE_KEY)))
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(SiteSetupError::NotTheSelectedOrganization { .. })
+        ),
+        "{refused:?}"
+    );
+    e.nothing_owned().await;
+    assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
+}
+
+// An empty installation set up as a new site waits with one key while no
+// certificate is given, then takes the chosen organization with the
+// certificate of the site the platform assigned. Its settings wait for no
+// comparison and its first statements are owed, once: opening again changes
+// nothing. Bug prevented: a further installation starting under another
+// organization identifier, one asking its operator for a site identifier
+// only the platform can assign, or one the platform never hears from.
+#[tokio::test]
+async fn a_new_site_takes_the_chosen_organization_and_its_assigned_site() {
+    let organization = selected().organization;
+    let e = empty().await;
+    let Err(SiteSetupError::Pending(first)) = e.add(organization, None).await else {
+        panic!("pending");
+    };
+    let Err(SiteSetupError::Pending(again)) = e.add(organization, None).await else {
+        panic!("pending");
+    };
+    assert_eq!(
+        again.public_key, first.public_key,
+        "a restart shows the same key"
+    );
+    e.nothing_owned().await;
+
+    let e = empty().await.prepared(SITE_KEY).await;
+    let own = e
+        .add(organization, Some(certificate(SITE_KEY)))
+        .await
+        .unwrap();
+    assert_eq!(own.id, organization);
+    let held = e.storage.site_enrollment().await.unwrap().unwrap();
+    assert_eq!(held.certificate, certificate(SITE_KEY));
+    assert!(e.settings().await.is_none(), "nothing to compare with");
+    let opened = e
+        .add(organization, Some(certificate(SITE_KEY)))
+        .await
+        .unwrap();
+    assert_eq!(opened, own);
+    assert_eq!(e.publications_owed().await, 1);
+}
+
+// A certificate of another organization, for another key, for other
+// addresses, or one the platform revoked sets up nothing: no organization,
+// no certificate, no publication. Bug prevented: a new site, whose
+// identifier is not known beforehand, taking its organization from whichever
+// certificate it is given.
+#[tokio::test]
+async fn a_new_site_refuses_a_certificate_that_is_not_its_own() {
+    let e = empty().await.prepared(SITE_KEY).await;
+    let organization = selected().organization;
+    let another = OrgId::from_uuid(ORGANIZATIONS[2]).unwrap();
+    let refused = e.add(another, Some(certificate(SITE_KEY))).await;
+    assert!(
+        matches!(
+            refused,
+            Err(SiteSetupError::NotTheSelectedOrganization { .. })
+        ),
+        "{refused:?}"
+    );
+    let refused = e.add(organization, Some(certificate(OTHER_SITE_KEY))).await;
+    assert!(
+        matches!(refused, Err(SiteSetupError::AnotherKey)),
+        "{refused:?}"
+    );
+    const ELSEWHERE: &str = "https://c.sid.example.com";
+    let elsewhere = Url::parse(ELSEWHERE).unwrap();
+    let refused = e
+        .set_up(
+            &elsewhere,
+            &[base_issuer_entry(&elsewhere).unwrap()],
+            &[ELSEWHERE],
+            organization,
+            SetupSite::New,
+            Some(certificate(SITE_KEY)),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(SiteSetupError::OtherMounts { .. })),
+        "{refused:?}"
+    );
+    hold_platform(e.recipient.as_ref(), 2, &[PARTICIPANT_SERIAL]).await;
+    let refused = e.add(organization, Some(certificate(SITE_KEY))).await;
+    assert!(
+        matches!(refused, Err(SiteSetupError::Refused(_))),
+        "{refused:?}"
+    );
+    e.nothing_owned().await;
+    assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
+    assert_eq!(e.publications_owed().await, 0);
+}
+
+// A new site interrupted after its certificate was held and before the
+// organization was stored resumes from that certificate, without being given
+// it again, and is not provisioned as another organization meanwhile. Bug
+// prevented: a crash between the two writes that needs a second enrollment,
+// leaving the platform with a site nobody runs.
+#[tokio::test]
+async fn an_interrupted_new_site_resumes_from_the_held_certificate() {
+    let e = empty().await.prepared(SITE_KEY).await;
+    let held = SiteEnrollment {
+        certificate: certificate(SITE_KEY),
+        chain: vec![],
+    };
+    assert!(
+        e.storage
+            .set_site_enrollment(
+                &held,
+                None,
+                AuditEntry::system("test", "site_enrollment").into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(unfinished(e.storage.as_ref()).await.unwrap());
+    let own = e.add(selected().organization, None).await.unwrap();
+    assert_eq!(own.id, selected().organization);
+    assert!(!unfinished(e.storage.as_ref()).await.unwrap());
 }
 
 /// The lost installation's statement of `revision` at `mount`, signed with
@@ -428,7 +601,7 @@ async fn a_record_that_is_not_the_selected_sites_recovers_nothing() {
             )
             .await;
         assert!(
-            matches!(refused, Err(SiteRecoveryError::Record(_))),
+            matches!(refused, Err(SiteSetupError::Record(_))),
             "{case}: {refused:?}"
         );
         e.nothing_owned().await;
@@ -457,18 +630,18 @@ async fn the_registered_entries_must_be_served_here() {
         )
         .await;
     assert!(
-        matches!(&unserved, Err(SiteRecoveryError::NotServed { unserved, .. })
+        matches!(&unserved, Err(SiteSetupError::NotServed { unserved, .. })
             if unserved.contains("/work")),
         "{unserved:?}"
     );
     for named in [&[][..], &[ROOT, ROOT][..]] {
         assert!(matches!(
             e.recover_at(ROOT, named, selected(), None, None).await,
-            Err(SiteRecoveryError::NoEntries)
+            Err(SiteSetupError::NoEntries)
         ));
     }
     e.nothing_owned().await;
-    let Err(SiteRecoveryError::Pending(request)) =
+    let Err(SiteSetupError::Pending(request)) =
         e.recover_at(ROOT, &[ROOT], selected(), None, None).await
     else {
         panic!("pending");
@@ -489,7 +662,7 @@ async fn a_site_with_two_served_entries_recovers_both() {
     let root = Url::parse(ROOT).unwrap();
     let served = [Mount::parse(ROOT).unwrap(), Mount::parse(SECOND).unwrap()];
     let e = empty().await;
-    let Err(SiteRecoveryError::Pending(request)) = e
+    let Err(SiteSetupError::Pending(request)) = e
         .recover_serving(&root, &served, &[SECOND, ROOT], selected(), None, None)
         .await
     else {
@@ -516,7 +689,7 @@ async fn a_site_with_two_served_entries_recovers_both() {
             None
         )
         .await,
-        Err(SiteRecoveryError::OtherMounts { .. })
+        Err(SiteSetupError::OtherMounts { .. })
     ));
     e.nothing_owned().await;
 
@@ -751,7 +924,7 @@ async fn a_record_brought_after_recovery_is_kept() {
     assert!(
         matches!(
             refused,
-            Err(SiteRecoveryError::Record(RecordError::AnotherSite))
+            Err(SiteSetupError::Record(RecordError::AnotherSite))
         ),
         "{refused:?}"
     );
@@ -770,7 +943,7 @@ async fn a_record_brought_after_recovery_is_kept() {
     let refused = e
         .recover_with(
             ROOT,
-            SelectedSite {
+            CertifiedSite {
                 organization: selected().organization,
                 site: another,
             },
@@ -788,7 +961,7 @@ async fn a_record_brought_after_recovery_is_kept() {
         )
         .await;
     assert!(
-        matches!(refused, Err(SiteRecoveryError::NotTheSelectedSite { .. })),
+        matches!(refused, Err(SiteSetupError::NotTheSelectedSite { .. })),
         "{refused:?}"
     );
     assert_eq!(kept_revision(&e).await, Some(2), "the record kept stays");
@@ -826,6 +999,11 @@ async fn an_initialized_store_keeps_its_organization() {
         .await
         .unwrap();
     let opened = e.recover(ROOT, Some(certificate(SITE_KEY))).await.unwrap();
+    assert_eq!(opened, own);
+    let opened = e
+        .add(selected().organization, Some(certificate(SITE_KEY)))
+        .await
+        .unwrap();
     assert_eq!(opened, own);
     assert_eq!(e.storage.site_enrollment().await.unwrap(), None);
 }

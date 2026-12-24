@@ -116,7 +116,7 @@ pub fn refusal(e: FederationSiteError) -> Status {
 /// neither is refused: an incomplete read is not the platform holding nothing.
 pub fn recorded_admissions(
     reference: sid_proto::sid::v1::federation::SiteAdmissionReference,
-) -> Result<sid::site_recovery::RecordedAdmissions, String> {
+) -> Result<sid::site_setup::RecordedAdmissions, String> {
     use sid_proto::sid::v1::federation::entry_admission_reference::Accepted;
     let organization = reference
         .organization
@@ -139,13 +139,13 @@ pub fn recorded_admissions(
                     ));
                 }
             };
-            Ok(sid::site_recovery::RecordedEntry {
+            Ok(sid::site_setup::RecordedEntry {
                 mount: entry.mount,
                 statement,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(sid::site_recovery::RecordedAdmissions {
+    Ok(sid::site_setup::RecordedAdmissions {
         organization,
         site,
         entries,

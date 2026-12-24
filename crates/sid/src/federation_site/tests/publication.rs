@@ -657,7 +657,7 @@ async fn a_refusal_marks_the_stated_revision_only() {
 // nothing, or a refused record leaving a new certificate held.
 #[tokio::test]
 async fn a_held_certificate_brings_the_platforms_record_for_comparison() {
-    use crate::site_recovery::{RecordError, RecordedAdmissions, RecordedEntry};
+    use crate::site_setup::{RecordError, RecordedAdmissions, RecordedEntry};
     use sid_core::models::{AcceptedAdmission, EntryAdmission, PlatformAdmissions};
     let i = installed().await;
     let certificate = i

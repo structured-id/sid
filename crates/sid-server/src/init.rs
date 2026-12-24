@@ -607,26 +607,30 @@ pub(crate) fn management_setting(setting: Option<&str>) -> anyhow::Result<Option
     }
 }
 
-/// What a site recovery is started with: the settings below.
+/// What an empty installation is set up with as a site of an existing
+/// organization: the settings below.
 #[derive(Debug, Default, Clone, Copy)]
-struct SiteRecoverySettings<'a> {
-    /// `SID_SITE_RECOVERY`: `true` resumes the registered federation site on
-    /// an empty store.
-    enabled: Option<&'a str>,
-    /// `SID_SITE_RECOVERY_ORGANIZATION`: the organization identifier the
-    /// manager selected from the platform's registration records.
+struct SiteSetupSettings<'a> {
+    /// `SID_SITE_SETUP`: `new` adds a site to the organization, `recover`
+    /// resumes a registered one that lost its store. Unset, an empty
+    /// installation starts as an organization of its own.
+    mode: Option<&'a str>,
+    /// `SID_SITE_SETUP_ORGANIZATION`: the organization's identifier as the
+    /// platform holds it.
     organization: Option<&'a str>,
-    /// `SID_SITE_RECOVERY_SITE`: the selected site's identifier.
+    /// `SID_SITE_SETUP_SITE`: the identifier of the site to recover. A new
+    /// site has none: the platform assigns it with the certificate.
     site: Option<&'a str>,
-    /// `SID_SITE_RECOVERY_MOUNTS`: the selected site's entries exactly as
-    /// the platform's registration records them, separated by commas.
+    /// `SID_SITE_SETUP_MOUNTS`: the addresses the site is entered at,
+    /// separated by commas; for `recover` exactly as the platform's
+    /// registration records them.
     mounts: Option<&'a str>,
-    /// `SID_SITE_RECOVERY_CERTIFICATE`: a file with the participant
+    /// `SID_SITE_SETUP_CERTIFICATE`: a file with the participant
     /// certificate (DER) the platform issued for the new key, once the
     /// manager obtained it.
     certificate: Option<&'a str>,
-    /// `SID_SITE_RECOVERY_ADMISSIONS`: a file with the platform's record of
-    /// what it last accepted at each entry of the selected site
+    /// `SID_SITE_SETUP_ADMISSIONS`: for `recover`, a file with the
+    /// platform's record of what it last accepted at each entry of the site
     /// (`sid.v1.federation.SiteAdmissionReference`, binary), as the manager
     /// read it; compared before the administrator confirms the settings.
     admissions: Option<&'a str>,
@@ -634,76 +638,96 @@ struct SiteRecoverySettings<'a> {
 
 /// The platform's record of a site, read from its binary
 /// `SiteAdmissionReference`.
-fn recorded_admissions(bytes: &[u8]) -> anyhow::Result<sid::site_recovery::RecordedAdmissions> {
+fn recorded_admissions(bytes: &[u8]) -> anyhow::Result<sid::site_setup::RecordedAdmissions> {
     use prost::Message;
     let reference = sid_proto::sid::v1::federation::SiteAdmissionReference::decode(bytes)
         .context("not a site admission record")?;
     crate::grpc::federation_site_service::recorded_admissions(reference).map_err(anyhow::Error::msg)
 }
 
-/// Whether the installation resumes its registered federation site on an
-/// empty store, which site, and the certificate for its new key when
-/// given. A selection or certificate without recovery is refused: it would
-/// be silently unused.
-fn site_recovery(
-    settings: SiteRecoverySettings<'_>,
+/// Whether an empty installation is set up as a site of an existing
+/// organization, which one, and the certificate for its new key when given.
+/// A setting the chosen setup does not use is refused: it would be silently
+/// unused.
+fn site_setup(
+    settings: SiteSetupSettings<'_>,
     participants: &Arc<dyn sid_fed::recipient::PresentedIdentities>,
-) -> anyhow::Result<Option<sid::site_recovery::SiteRecovery>> {
-    let SiteRecoverySettings {
-        enabled,
+) -> anyhow::Result<Option<sid::site_setup::SiteSetup>> {
+    use sid::site_setup::SetupSite;
+    let SiteSetupSettings {
+        mode,
         organization,
         site,
         mounts,
         certificate,
         admissions,
     } = settings;
-    let enabled = match enabled {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(other) => anyhow::bail!("SID_SITE_RECOVERY {other:?}: expected `true` or `false`"),
-    };
-    if !enabled {
-        if organization.is_some()
-            || site.is_some()
-            || mounts.is_some()
-            || certificate.is_some()
-            || admissions.is_some()
-        {
-            anyhow::bail!(
-                "SID_SITE_RECOVERY_ORGANIZATION, SID_SITE_RECOVERY_SITE, \
-                 SID_SITE_RECOVERY_MOUNTS, SID_SITE_RECOVERY_CERTIFICATE and \
-                 SID_SITE_RECOVERY_ADMISSIONS apply only with SID_SITE_RECOVERY=true"
-            );
+    let site = match mode {
+        None => {
+            if organization.is_some()
+                || site.is_some()
+                || mounts.is_some()
+                || certificate.is_some()
+                || admissions.is_some()
+            {
+                anyhow::bail!(
+                    "SID_SITE_SETUP_ORGANIZATION, SID_SITE_SETUP_SITE, \
+                     SID_SITE_SETUP_MOUNTS, SID_SITE_SETUP_CERTIFICATE and \
+                     SID_SITE_SETUP_ADMISSIONS apply only with SID_SITE_SETUP"
+                );
+            }
+            return Ok(None);
         }
-        return Ok(None);
-    }
-    let organization = organization
-        .context("SID_SITE_RECOVERY_ORGANIZATION: the selected organization is required")?;
+        Some("new") => {
+            if site.is_some() || admissions.is_some() {
+                anyhow::bail!(
+                    "SID_SITE_SETUP_SITE and SID_SITE_SETUP_ADMISSIONS apply only with \
+                     SID_SITE_SETUP=recover: the platform assigns a new site's identifier \
+                     and holds no record of it"
+                );
+            }
+            SetupSite::New
+        }
+        Some("recover") => {
+            let site = site.context("SID_SITE_SETUP_SITE: the site to recover is required")?;
+            SetupSite::Registered {
+                site: uuid::Uuid::parse_str(site).with_context(|| {
+                    format!("SID_SITE_SETUP_SITE {site:?}: not a site identifier")
+                })?,
+                admissions: admissions
+                    .map(|path| {
+                        let bytes = std::fs::read(path)
+                            .with_context(|| format!("read SID_SITE_SETUP_ADMISSIONS {path}"))?;
+                        recorded_admissions(&bytes)
+                            .with_context(|| format!("SID_SITE_SETUP_ADMISSIONS {path}"))
+                    })
+                    .transpose()?,
+            }
+        }
+        Some(other) => anyhow::bail!("SID_SITE_SETUP {other:?}: expected `new` or `recover`"),
+    };
+    let organization =
+        organization.context("SID_SITE_SETUP_ORGANIZATION: the organization is required")?;
     let organization = uuid::Uuid::parse_str(organization)
         .ok()
         .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
         .with_context(|| {
-            format!(
-                "SID_SITE_RECOVERY_ORGANIZATION {organization:?}: not an organization identifier"
-            )
+            format!("SID_SITE_SETUP_ORGANIZATION {organization:?}: not an organization identifier")
         })?;
-    let site = site.context("SID_SITE_RECOVERY_SITE: the selected site is required")?;
-    let site = uuid::Uuid::parse_str(site)
-        .with_context(|| format!("SID_SITE_RECOVERY_SITE {site:?}: not a site identifier"))?;
     let mounts = mounts
-        .context("SID_SITE_RECOVERY_MOUNTS: the selected site's registered entries are required")?
+        .context("SID_SITE_SETUP_MOUNTS: the site's entries are required")?
         .split(',')
         .map(|entry| {
             sid_fed::participant::Mount::parse(entry.trim()).with_context(|| {
-                format!("SID_SITE_RECOVERY_MOUNTS {entry:?}: not an address a site is entered at")
+                format!("SID_SITE_SETUP_MOUNTS {entry:?}: not an address a site is entered at")
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let certificate = certificate
         .map(|path| {
             std::fs::read(path)
-                .with_context(|| format!("read SID_SITE_RECOVERY_CERTIFICATE {path}"))
-                .map(|certificate| sid::site_recovery::SiteCertificate {
+                .with_context(|| format!("read SID_SITE_SETUP_CERTIFICATE {path}"))
+                .map(|certificate| sid::site_setup::SiteCertificate {
                     certificate,
                     // The build carries the platform's intermediates: the
                     // certificate is verified on a path to them.
@@ -711,20 +735,12 @@ fn site_recovery(
                 })
         })
         .transpose()?;
-    let admissions = admissions
-        .map(|path| {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("read SID_SITE_RECOVERY_ADMISSIONS {path}"))?;
-            recorded_admissions(&bytes)
-                .with_context(|| format!("SID_SITE_RECOVERY_ADMISSIONS {path}"))
-        })
-        .transpose()?;
-    Ok(Some(sid::site_recovery::SiteRecovery {
+    Ok(Some(sid::site_setup::SiteSetup {
         participants: participants.clone(),
-        selected: sid::site_recovery::SelectedSite { organization, site },
+        organization,
+        site,
         mounts,
         certificate,
-        admissions,
     }))
 }
 
@@ -1139,7 +1155,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // The recipient side verifies what other installations present, and
     // the admissions their sites were registered on as clients here.
     // Its edition's verdict, when the host states one, so every part
-    // verifies as the delivery requires from the start, a site recovery's
+    // verifies as the delivery requires from the start, a site setup's
     // certificate included.
     let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
         Some(source) => source(storage.clone()).await?,
@@ -1153,17 +1169,17 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(handle) => (sid::IssuerSelection::Registered(handle), None),
         None => {
             let (selection, root) = root_issuer(setting("SID_ISSUER")?)?;
-            let (enabled, organization, site, mounts, certificate, admissions) = (
-                setting("SID_SITE_RECOVERY")?,
-                setting("SID_SITE_RECOVERY_ORGANIZATION")?,
-                setting("SID_SITE_RECOVERY_SITE")?,
-                setting("SID_SITE_RECOVERY_MOUNTS")?,
-                setting("SID_SITE_RECOVERY_CERTIFICATE")?,
-                setting("SID_SITE_RECOVERY_ADMISSIONS")?,
+            let (mode, organization, site, mounts, certificate, admissions) = (
+                setting("SID_SITE_SETUP")?,
+                setting("SID_SITE_SETUP_ORGANIZATION")?,
+                setting("SID_SITE_SETUP_SITE")?,
+                setting("SID_SITE_SETUP_MOUNTS")?,
+                setting("SID_SITE_SETUP_CERTIFICATE")?,
+                setting("SID_SITE_SETUP_ADMISSIONS")?,
             );
-            let recovery = site_recovery(
-                SiteRecoverySettings {
-                    enabled: enabled.as_deref(),
+            let setup = site_setup(
+                SiteSetupSettings {
+                    mode: mode.as_deref(),
                     organization: organization.as_deref(),
                     site: site.as_deref(),
                     mounts: mounts.as_deref(),
@@ -1172,9 +1188,9 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
                 },
                 &identities,
             )?;
-            match (selection, recovery) {
-                (sid::IssuerSelection::ProvisionAtRoot { issuer }, Some(recovery)) => (
-                    sid::IssuerSelection::RecoverAtRoot { issuer, recovery },
+            match (selection, setup) {
+                (sid::IssuerSelection::ProvisionAtRoot { issuer }, Some(setup)) => (
+                    sid::IssuerSelection::ExistingOrganizationAtRoot { issuer, setup },
                     root,
                 ),
                 (selection, _) => (selection, root),

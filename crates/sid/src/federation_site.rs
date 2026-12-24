@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::site_recovery::RecordedAdmissions;
+use crate::site_setup::RecordedAdmissions;
 use sid_authn::caller::{Caller, CallerError};
 use sid_authn::instance_secret::{self, InstanceSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
@@ -167,7 +167,7 @@ pub enum FederationSiteError {
     /// The platform's record brought with the certificate is not this
     /// site's.
     #[error(transparent)]
-    Record(#[from] crate::site_recovery::RecordError),
+    Record(#[from] crate::site_setup::RecordError),
     /// A record was brought while no settings wait for comparison: it would
     /// go unused.
     #[error("no login settings wait for comparison with the platform's record")]
@@ -394,9 +394,9 @@ impl FederationSite {
             return Err(FederationSiteError::NothingToCompare);
         }
         let accepted = self.accept(&certificate, &chain, SystemTime::now()).await?;
-        let platform = crate::site_recovery::platform_record(
+        let platform = crate::site_setup::platform_record(
             self.identities.as_ref(),
-            crate::site_recovery::SelectedSite {
+            crate::site_setup::CertifiedSite {
                 organization: self.organization,
                 site: accepted.participant.site,
             },
