@@ -22,7 +22,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::disclosure_request::{ClaimKind, ClaimLevel, ClaimSubscription, DisclosureRequest};
+use crate::disclosure_request::{
+    ClaimKind, ClaimLevel, ClaimSubscription, DisclosureRequest, RequestedClaim,
+};
 use crate::presentation::{DisclosureDecision, PresentationError, PresentedAttestation, Statement};
 
 /// The domain separation tag of a version 1 condition.
@@ -270,11 +272,16 @@ impl HeldAnswer {
     /// at the root, so the claim is projected absent, the condition does not
     /// match the source's answer and the delivery is ordinary.
     pub fn projected(&self, request: &DisclosureRequest) -> Self {
+        self.projected_on(&request.claims)
+    }
+
+    /// [`Self::projected`] on the requested `claims` alone.
+    fn projected_on(&self, claims: &[RequestedClaim]) -> Self {
         let mut disclosed_fields = Map::new();
         let mut attestations = Map::new();
         let mut confirmations = Map::new();
         let mut declined = Vec::new();
-        for claim in &request.claims {
+        for claim in claims {
             let name = &claim.name;
             // A refusal answers only the claim asked under the same terms.
             if let Some(refusal) = self.declined.iter().find(|r| r.answers(claim)) {
@@ -307,15 +314,14 @@ impl HeldAnswer {
         let asks_all = self
             .answered
             .iter()
-            .all(|asked| request.claims.iter().any(|claim| asked.answers(claim)));
+            .all(|asked| claims.iter().any(|claim| asked.answers(claim)));
         Self {
             source: self.source,
             binding: self.binding,
             revision: self.revision,
             complete: self.complete && asks_all,
             root: self.root,
-            answered: request
-                .claims
+            answered: claims
                 .iter()
                 .filter(|claim| self.answered.iter().any(|asked| asked.answers(claim)))
                 .map(ClaimTerms::asked)
@@ -384,10 +390,15 @@ impl HeldAnswer {
     /// all taken from this one reading. None for an answer whose evidence
     /// cannot be read, which is never offered nor matched.
     pub fn prepare(&self, request: &DisclosureRequest) -> Option<PreparedAnswer> {
-        let projected = self.projected(request);
+        self.prepare_on(&request.claims)
+    }
+
+    /// [`Self::prepare`] on the requested `claims` alone.
+    pub(crate) fn prepare_on(&self, claims: &[RequestedClaim]) -> Option<PreparedAnswer> {
+        let projected = self.projected_on(claims);
         let attestations = projected.presented_attestations().ok()?;
-        let mut fields = Vec::with_capacity(request.claims.len());
-        for claim in &request.claims {
+        let mut fields = Vec::with_capacity(claims.len());
+        for claim in claims {
             fields.push(match projected.disclosed_fields.get(&claim.name) {
                 Some(field) => Some(CommittedField::read(field)?),
                 None => None,
@@ -436,9 +447,12 @@ impl PreparedAnswer {
     /// The condition naming the answer in the entry `context`, whose request
     /// it was prepared on.
     pub fn condition(&self, context: &ConditionContext<'_>) -> Option<[u8; 32]> {
-        let answers = context
-            .request
-            .claims
+        self.condition_in(&ConditionRequest::from(context.request), context.recipient)
+    }
+
+    /// How the answer answers each of the `claims` it was prepared on.
+    pub(crate) fn answers(&self, claims: &[RequestedClaim]) -> Vec<ClaimAnswer<'_>> {
+        claims
             .iter()
             .zip(&self.fields)
             .map(|(claim, field)| {
@@ -449,7 +463,17 @@ impl PreparedAnswer {
                     self.attestations.iter().find(|a| a.name == claim.name),
                 )
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// The condition naming the answer in the context `request`, whose
+    /// claims it was prepared on, at `recipient`.
+    pub(crate) fn condition_in(
+        &self,
+        request: &ConditionRequest,
+        recipient: Uuid,
+    ) -> Option<[u8; 32]> {
+        let answers = self.answers(&request.claims);
         ApprovedAnswer {
             source: self.projected.source,
             binding: self.projected.binding,
@@ -458,7 +482,7 @@ impl PreparedAnswer {
             root: self.projected.root,
             answers: &answers,
         }
-        .condition(&ConditionRequest::from(context.request), context.recipient)
+        .condition(request, recipient)
     }
 
     /// The projected answer.

@@ -257,6 +257,10 @@ pub enum RecipientError {
     /// envelope, the site's signature, its scope or its time.
     #[error(transparent)]
     Admission(crate::admission::AdmissionError),
+    /// A site's question whether disclosed fields still hold is not that
+    /// site's own, or a source's answer is not that source's.
+    #[error(transparent)]
+    ClaimFreshness(crate::claim_freshness::FreshnessError),
     /// A published revocation list is not its issuer's.
     #[error(transparent)]
     List(StatusError),
@@ -1488,6 +1492,62 @@ impl<V: Verdict> Recipient<V> {
             admission,
             participant,
         })
+    }
+
+    /// Accepts the question `jws` whether disclosed fields still hold as
+    /// the asking site's own at `at`: its participant certificate as
+    /// [`Self::accept_participant`] accepts one, the site's signature with
+    /// that certificate's key, its organization and site, and its time.
+    /// Whether the client it names may ask is its registration owner's.
+    pub async fn accept_freshness_request(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::VerifiedFreshnessRequest, RecipientError> {
+        use crate::claim_freshness::{
+            FreshnessRequest, REQUEST_TYP, VerifiedFreshnessRequest, request_digest,
+        };
+        let envelope = Envelope::parse_typed(jws, REQUEST_TYP)
+            .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
+        let request =
+            FreshnessRequest::read(&envelope.payload).map_err(RecipientError::ClaimFreshness)?;
+        let accepted = self
+            .accept_participant(&request.certificate, &request.chain, policy, at)
+            .await?;
+        verify_site_signature(&envelope, &request.certificate)
+            .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
+        request
+            .within(&accepted.participant, at)
+            .map_err(RecipientError::ClaimFreshness)?;
+        Ok(VerifiedFreshnessRequest {
+            request,
+            participant: accepted.participant,
+            digest: request_digest(jws),
+        })
+    }
+
+    /// Accepts the relayed answer `jws` as signed by the field attestation
+    /// signer `certificate` (DER, with the `chain` above it) of the very
+    /// source it names, at `at`: whoever delivered it, only that source's
+    /// signer can answer for its fields. Which question and copy it answers
+    /// is [`crate::claim_freshness::PendingCheck::apply`]'s.
+    pub async fn accept_freshness_result(
+        &self,
+        jws: &[u8],
+        (certificate, chain): (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::FreshnessResult, RecipientError> {
+        let (envelope, result) = crate::claim_freshness::FreshnessResult::read_signed(jws)
+            .map_err(RecipientError::ClaimFreshness)?;
+        self.accept_field_signer((certificate, chain), result.source, issuer_site, policy, at)
+            .await?;
+        self.verdict
+            .proof(&envelope, certificate)
+            .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
+        Ok(result)
     }
 
     /// Reads the statement `jws` the platform recorded as accepted from a

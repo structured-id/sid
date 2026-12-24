@@ -225,7 +225,7 @@ impl From<&RequestedClaim> for sid_core::models::consent::ClaimRequest {
 }
 
 impl RequestedClaim {
-    fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         let mut claim = Map::new();
         // Members in the order of their names.
         if let Some(justification) = &self.justification {
@@ -245,7 +245,7 @@ impl RequestedClaim {
         Value::Object(claim)
     }
 
-    fn read(value: &Value) -> Result<Self, DisclosureRequestError> {
+    pub(crate) fn read(value: &Value) -> Result<Self, DisclosureRequestError> {
         let malformed = DisclosureRequestError::Statement;
         let mut members = Vec::with_capacity(6);
         if value.get("justification").is_some() {

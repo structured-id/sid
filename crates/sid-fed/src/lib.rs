@@ -31,6 +31,7 @@ pub mod admission;
 mod admitted_paths;
 pub mod allocation;
 pub mod binding_passport;
+pub mod claim_freshness;
 pub mod cross_instance_linking;
 pub mod disclosure;
 pub mod disclosure_request;
