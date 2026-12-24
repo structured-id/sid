@@ -360,12 +360,8 @@ pub fn site_disclosure_request(
 
 /// The admission `client` was registered on as a federation site; none for
 /// any other client or one whose admission cannot be read.
-pub(super) fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
-    let statement = client.participant_admission.as_deref()?;
-    let envelope =
-        sid_fed::presentation::Envelope::parse_typed(statement, sid_fed::admission::ADMISSION_TYP)
-            .ok()?;
-    sid_fed::admission::Admission::read(&envelope.payload).ok()
+fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
+    sid_fed::admission::Admission::registered(client.participant_admission.as_deref()?)
 }
 
 /// The answer the site names as held, with where its verified request

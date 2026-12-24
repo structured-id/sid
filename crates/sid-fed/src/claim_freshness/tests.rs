@@ -359,6 +359,115 @@ async fn only_the_enrolled_site_asks() {
     ));
 }
 
+// The issuer asked answers only the client registered with it now for exactly
+// the site that signed. Each case differs from the permitted one in a single
+// fact: the question's issuer, the issuer's organization, the client's
+// identifier, activity, organization and admission, and the site or
+// organization that admission states. Bug prevented: a site's lasting key
+// standing for a client withdrawn or registered for another site.
+#[tokio::test]
+async fn only_the_signing_sites_registered_client_asks() {
+    use sid_core::models::OrgId;
+    use sid_core::models::oidc_issuer::{IssuerAuthority, IssuerHandle, IssuerId};
+    let (held, claims) = copy(Form::Value, true);
+    let request = question(&held, &claims, "n-1");
+    let verified = recipient()
+        .await
+        .accept_freshness_request(&signed(&request, SITE_KEY), &RELAXED, SystemTime::now())
+        .await
+        .unwrap();
+    let org = |id: Uuid| OrgId::from_uuid(id).unwrap();
+    let issuer = OidcIssuer {
+        id: IssuerId::generate(),
+        handle: IssuerHandle::generate(),
+        canonical_url: request.issuer.clone(),
+        authority: IssuerAuthority::Local,
+        recipient_org: org(organization()),
+        created_at: jiff::Timestamp::now(),
+    };
+    let admitted = |recipient_org: Uuid, site: Uuid| {
+        let admission = Admission {
+            recipient_org,
+            site,
+            mount: crate::participant::Mount::parse(MOUNT).unwrap(),
+            revision: 1,
+            allow_personal_profiles: true,
+            allow_foreign_corporate_profiles: false,
+            admitted_sources: vec![],
+            not_before: now() - 60,
+            not_after: now() + 60,
+            certificate: request.certificate.clone(),
+            chain: vec![],
+        };
+        let key = SiteKey::read(&site_key(SITE_KEY)).unwrap();
+        crate::admission::sealed(&admission.payload(), |input| {
+            Ok::<_, std::convert::Infallible>(key.sign(input))
+        })
+        .ok()
+    };
+    let client = OAuth2Client {
+        client_id: request.client_id.clone(),
+        org_id: Some(org(organization())),
+        participant_admission: admitted(organization(), site()),
+        ..sid_plugin::conformance::client_registry::client()
+    };
+    verified.check_client(&issuer, &client).unwrap();
+
+    let another_issuer = OidcIssuer {
+        canonical_url: "https://sid.example.com/i/b".into(),
+        ..issuer.clone()
+    };
+    let another_organizations = OidcIssuer {
+        recipient_org: org(source()),
+        ..issuer.clone()
+    };
+    let changed = |change: &dyn Fn(&mut OAuth2Client)| {
+        let mut client = client.clone();
+        change(&mut client);
+        client
+    };
+    for (what, issuer, client) in [
+        ("another issuer", &another_issuer, client.clone()),
+        (
+            "an issuer of another organization",
+            &another_organizations,
+            changed(&|c| c.org_id = Some(org(source()))),
+        ),
+        (
+            "another client",
+            &issuer,
+            changed(&|c| c.client_id = "other".into()),
+        ),
+        ("withdrawn", &issuer, changed(&|c| c.active = false)),
+        (
+            "a client of another organization",
+            &issuer,
+            changed(&|c| c.org_id = Some(org(source()))),
+        ),
+        (
+            "no site's client",
+            &issuer,
+            changed(&|c| c.participant_admission = None),
+        ),
+        (
+            "another site's client",
+            &issuer,
+            changed(&|c| c.participant_admission = admitted(organization(), source())),
+        ),
+        (
+            "a site of another organization",
+            &issuer,
+            changed(&|c| c.participant_admission = admitted(source(), site())),
+        ),
+    ] {
+        let answer = verified.check_client(issuer, &client);
+        assert!(
+            matches!(answer, Err(FreshnessRefused::NotPermitted)),
+            "{what}: {answer:?}"
+        );
+    }
+}
+
 // For each form of an email the source says exactly what the copy holds: a
 // value, a confirmation, or both, each on its own. A lost confirmation
 // leaves the value current; a changed or removed value is stale. The

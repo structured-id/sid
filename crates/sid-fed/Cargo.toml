@@ -45,4 +45,6 @@ test-support = []
 [dev-dependencies]
 # The recipient is exercised over a real store.
 sid-storage = { workspace = true, features = ["storage-sqlite"] }
+# A registered client to start from.
+sid-plugin = { workspace = true, features = ["conformance"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

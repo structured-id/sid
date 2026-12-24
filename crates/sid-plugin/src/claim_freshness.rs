@@ -46,6 +46,33 @@ pub struct SignedFreshness {
     pub source_site: Vec<Vec<u8>>,
 }
 
+/// Why an asked issuer or source does not answer a question.
+#[derive(Debug, thiserror::Error)]
+pub enum FreshnessRefused {
+    /// The caller may not ask this. What failed goes to the log only: it
+    /// would tell of accounts, consents or clients the caller does not know.
+    #[error("the question is not permitted")]
+    NotPermitted,
+    /// It cannot be decided now: what the caller holds is neither confirmed
+    /// nor stale.
+    #[error("{what} unavailable: {cause}")]
+    Unavailable { what: &'static str, cause: String },
+}
+
+/// The refusal of a question that failed `check`, which is logged here.
+pub fn refused(check: impl std::fmt::Display) -> FreshnessRefused {
+    tracing::info!(%check, "a claim freshness question is refused");
+    FreshnessRefused::NotPermitted
+}
+
+/// The question cannot be decided now: `what` could not be read for `cause`.
+pub fn unavailable(what: &'static str, cause: impl std::fmt::Display) -> FreshnessRefused {
+    FreshnessRefused::Unavailable {
+        what,
+        cause: cause.to_string(),
+    }
+}
+
 /// Why there is no answer: what is held is then neither confirmed nor stale.
 #[derive(Debug, thiserror::Error)]
 pub enum FreshnessCheckError {

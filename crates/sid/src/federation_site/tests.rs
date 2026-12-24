@@ -836,13 +836,13 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
 // holder approved for another.
 #[tokio::test]
 async fn a_source_answers_only_a_question_its_client_may_ask() {
-    use crate::oauth::claim_freshness::FreshnessRefused;
     use sid_core::models::consent::{
         ClaimGrant, ClaimRequest, ClaimType, ConsentMode, ConsentRecord, ConsentStatus,
         DisclosedValue,
     };
     use sid_core::models::{BindingScope, Profile};
     use sid_fed::claim_freshness::CopyFreshness;
+    use sid_plugin::claim_freshness::FreshnessRefused;
     let audit = || AuditEntry::system("test", "freshness");
     let i = installed().await;
     let certificate = i

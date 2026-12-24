@@ -27,8 +27,11 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sid_core::models::admitted_disclosure::SourceAuthority;
+use sid_core::models::{OAuth2Client, OidcIssuer};
+use sid_plugin::claim_freshness::{FreshnessRefused, refused};
 use uuid::Uuid;
 
+use crate::admission::Admission;
 use crate::disclosure_request::{DisclosureRequestError, MAX_CLAIMS, RequestedClaim};
 use crate::field_attestation::FieldSource;
 use crate::held_disclosure::{
@@ -404,6 +407,45 @@ pub struct VerifiedFreshnessRequest {
     pub participant: Participant,
     /// The digest of the bytes received.
     pub digest: [u8; 32],
+}
+
+impl VerifiedFreshnessRequest {
+    /// Whether `client`, as registered at `issuer` now, may ask this
+    /// question there: the one rule of every issuer asked. The question is
+    /// to this issuer about a copy of the organization it serves, and the
+    /// client is an active one of that organization, registered for exactly
+    /// the site that signed. A site keeps its key after its client is
+    /// withdrawn, so the signature never stands for the registration. What
+    /// else must stand, the holder's consent or the site's stated entry, is
+    /// the registration owner's to check.
+    pub fn check_client(
+        &self,
+        issuer: &OidcIssuer,
+        client: &OAuth2Client,
+    ) -> Result<(), FreshnessRefused> {
+        let organization = self.participant.organization;
+        if self.request.issuer != issuer.canonical_url
+            || issuer.recipient_org.into_uuid() != organization
+        {
+            return Err(refused("issuer"));
+        }
+        if client.client_id != self.request.client_id
+            || !client.active
+            || !issuer.serves(client.org_id)
+        {
+            return Err(refused("client"));
+        }
+        let registered = client
+            .participant_admission
+            .as_deref()
+            .and_then(Admission::registered);
+        if registered.is_none_or(|admission| {
+            (admission.recipient_org, admission.site) != (organization, self.participant.site)
+        }) {
+            return Err(refused("site"));
+        }
+        Ok(())
+    }
 }
 
 /// One fact a recipient holds, as the source checks it.

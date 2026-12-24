@@ -271,6 +271,14 @@ impl Admission {
         }
         Ok(read)
     }
+
+    /// What the admission envelope `statement` a site's client was
+    /// registered on states, read as the registry holds it; none when it
+    /// does not read as one. It was verified when it was admitted.
+    pub fn registered(statement: &[u8]) -> Option<Self> {
+        let envelope = Envelope::parse_typed(statement, ADMISSION_TYP).ok()?;
+        Self::read(&envelope.payload).ok()
+    }
 }
 
 /// The envelope carrying `payload` under one ES256 proof: `sign` gets the

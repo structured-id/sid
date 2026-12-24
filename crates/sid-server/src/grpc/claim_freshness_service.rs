@@ -6,10 +6,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use sid::oauth::claim_freshness::FreshnessRefused;
-use sid_infra::grpc_error::refuse::dependency_unavailable;
-use sid_infra::grpc_error::{ApiError, ErrorReason};
-use sid_infra::platform_ca::claim_freshness::response;
+use sid_infra::platform_ca::claim_freshness::{refusal, response};
 use sid_proto::sid::v1::federation::claim_freshness_service_server::ClaimFreshnessService;
 use sid_proto::sid::v1::federation::{CheckClaimFreshnessRequest, CheckClaimFreshnessResponse};
 use tonic::{Request, Response, Status};
@@ -23,18 +20,6 @@ pub struct ClaimFreshnessServiceImpl {
 impl ClaimFreshnessServiceImpl {
     pub fn new(auth: Arc<AuthServiceImpl>) -> Self {
         Self { auth }
-    }
-}
-
-/// The status a refusal answers with; what failed is never told.
-fn refusal(refused: FreshnessRefused) -> Status {
-    match refused {
-        FreshnessRefused::NotPermitted => ApiError::new(
-            ErrorReason::ClaimFreshnessNotPermitted,
-            "the question is not permitted",
-        )
-        .into(),
-        FreshnessRefused::Unavailable { what, cause } => dependency_unavailable(what, cause),
     }
 }
 

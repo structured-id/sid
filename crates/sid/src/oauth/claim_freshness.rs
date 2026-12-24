@@ -19,6 +19,7 @@ use std::time::SystemTime;
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{BindingId, OrgId, ProfileId};
 use sid_fed::claim_freshness::{CopyFreshness, FreshnessRequest};
+use sid_plugin::claim_freshness::{FreshnessRefused, refused, unavailable};
 
 use super::{OAuth, OAuthError, PresentationRefused, SiteDisclosure};
 
@@ -37,30 +38,6 @@ pub struct FreshnessQuery<'a> {
     pub request: &'a FreshnessRequest,
     /// The time the copy is checked at.
     pub at: SystemTime,
-}
-
-/// Why a question is not answered.
-#[derive(Debug, thiserror::Error)]
-pub enum FreshnessRefused {
-    /// The caller may not ask this. What failed goes to the log only.
-    #[error("the question is not permitted")]
-    NotPermitted,
-    /// It cannot be decided now: what the caller holds is neither confirmed
-    /// nor stale.
-    #[error("{what} unavailable: {cause}")]
-    Unavailable { what: &'static str, cause: String },
-}
-
-fn refused(check: &'static str) -> FreshnessRefused {
-    tracing::info!(check, "a claim freshness question is refused");
-    FreshnessRefused::NotPermitted
-}
-
-fn unavailable(what: &'static str, cause: impl std::fmt::Display) -> FreshnessRefused {
-    FreshnessRefused::Unavailable {
-        what,
-        cause: cause.to_string(),
-    }
 }
 
 impl OAuth {
@@ -94,35 +71,26 @@ impl OAuth {
                 if e.undecided() {
                     unavailable("site certificate status", e)
                 } else {
-                    tracing::info!(error = %e, "a claim freshness question is not authentic");
-                    FreshnessRefused::NotPermitted
+                    refused(e)
                 }
             })?;
-        let (request, participant) = (&verified.request, &verified.participant);
+        let request = &verified.request;
 
-        // The client is this issuer's, registered now for exactly the site
-        // that signed: a site keeps its key after its client is withdrawn.
+        let issuer = self
+            .routed_issuer(issuer_handle)
+            .await
+            .map_err(store)?
+            .ok_or_else(|| refused("issuer"))?;
         let client = self
             .storage
             .get_oauth2_client(&request.client_id)
             .await
             .map_err(store)?
             .ok_or_else(|| refused("client"))?;
-        let issuer = self
-            .routed_issuer(issuer_handle)
-            .await
-            .map_err(store)?
-            .filter(|issuer| issuer.serves(client.org_id) && issuer.canonical_url == request.issuer)
-            .ok_or_else(|| refused("issuer"))?;
-        if !client.active || issuer.recipient_org == self.installation_org {
-            return Err(refused("client"));
+        verified.check_client(&issuer, &client)?;
+        if issuer.recipient_org == self.installation_org {
+            return Err(refused("this organization's own application"));
         }
-        super::authorization::site_admission(&client)
-            .filter(|admission| {
-                admission.recipient_org == participant.organization
-                    && admission.site == participant.site
-            })
-            .ok_or_else(|| refused("site"))?;
         self.check_site_evidence(&client)
             .await
             .map_err(|e| match e {
@@ -174,10 +142,7 @@ impl OAuth {
             })
             .await
             .map_err(|e| match e {
-                PresentationRefused::Denied(reason) => {
-                    tracing::info!(%reason, "a claim freshness question is refused");
-                    FreshnessRefused::NotPermitted
-                }
+                PresentationRefused::Denied(reason) => refused(reason),
                 PresentationRefused::Unavailable(cause) => {
                     unavailable("claim freshness evidence", cause)
                 }

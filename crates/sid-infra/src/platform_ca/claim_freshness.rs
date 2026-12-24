@@ -111,6 +111,21 @@ pub fn response(answer: FreshnessAnswer) -> CheckClaimFreshnessResponse {
     }
 }
 
+/// The status an issuer, or a source a question is relayed to, refuses it
+/// with; what failed is never told.
+#[cfg(feature = "grpc")]
+pub fn refusal(refused: sid_plugin::claim_freshness::FreshnessRefused) -> tonic::Status {
+    use crate::grpc_error::refuse::dependency_unavailable;
+    use crate::grpc_error::{ApiError, ErrorReason};
+    use sid_plugin::claim_freshness::FreshnessRefused;
+    match refused {
+        FreshnessRefused::NotPermitted => {
+            ApiError::new(ErrorReason::ClaimFreshnessNotPermitted, refused.to_string()).into()
+        }
+        FreshnessRefused::Unavailable { what, cause } => dependency_unavailable(what, cause),
+    }
+}
+
 /// How the issuer's answer of `status` with `body` reads.
 fn answer(
     message: &prost_reflect::MessageDescriptor,
