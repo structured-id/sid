@@ -19,6 +19,7 @@ use sid_fed::recipient::{ClassicalVerdict, Recipient};
 use sid_fed::test_support::{
     ISOLATED_FIELD_PURPOSE, ORGANIZATIONS, SITE_KEY, Tree, disclosed, enroll, freshness_result,
     hold_platform, organization_ca, organization_status, site_key, site_public_key,
+    source_authority,
 };
 use sid_plugin::claim_freshness::ClaimFact;
 use uuid::Uuid;
@@ -240,7 +241,7 @@ impl Installed {
                 }]),
                 declined: vec![],
             }],
-            source,
+            source: source.map(source_authority),
         }
     }
 
@@ -366,6 +367,7 @@ async fn the_source_answers_on_each_route() {
             assert_eq!(questions[0].issuer, ISSUER);
             assert_eq!(questions[0].client_id, "b-client");
             assert_eq!(questions[0].binding, i.binding);
+            assert_eq!(questions[0].source, held_of.map(source_authority));
             assert_ne!(questions[0].nonce, questions[1].nonce);
             assert_ne!(questions[0].held_disclosure, questions[1].held_disclosure);
         }

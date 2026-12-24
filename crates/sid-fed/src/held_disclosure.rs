@@ -20,6 +20,7 @@
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use uuid::Uuid;
 
 use crate::disclosure_request::{
@@ -36,9 +37,10 @@ const CONDITION_TAG: &[u8] = b"sid-held-disclosure/v1";
 /// recipient beside the kept disclosure in this serialized form.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeldAnswer {
-    /// The organization that issued the Binding's passport; none for a
-    /// Personal one.
-    pub source: Option<Uuid>,
+    /// The organization that issued the Binding's passport, with its
+    /// authority; none for a Personal one. A condition names the
+    /// organization alone: a renewed authority changes no answer.
+    pub source: Option<SourceAuthority>,
     pub binding: Uuid,
     /// The approved revision and whether the answer was the whole snapshot.
     pub revision: u64,
@@ -215,7 +217,7 @@ impl HeldAnswer {
     /// form; each refusal with the terms it was asked under.
     pub fn of(
         statement: &Statement,
-        source: Option<Uuid>,
+        source: Option<SourceAuthority>,
         claims: &[sid_core::models::consent::ClaimRequest],
     ) -> Option<Self> {
         let decision = statement.disclosure?;
@@ -475,7 +477,7 @@ impl PreparedAnswer {
     ) -> Option<[u8; 32]> {
         let answers = self.answers(&request.claims);
         ApprovedAnswer {
-            source: self.projected.source,
+            source: self.projected.source.map(|source| source.organization),
             binding: self.projected.binding,
             revision: self.projected.revision,
             complete: self.projected.complete,

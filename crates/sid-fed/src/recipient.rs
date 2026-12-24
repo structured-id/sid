@@ -44,6 +44,7 @@ use std::time::SystemTime;
 
 use der::Decode;
 use sha2::{Digest, Sha256};
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use sid_core::models::{
     AuditEntry, MutationContext, SiteEnrollment, StatusEvidence, StatusPolicy, StatusRequirement,
 };
@@ -98,6 +99,9 @@ fn status_renew_at(held: &HeldAnchors) -> i64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
     pub passport: Passport,
+    /// The passport's source organization with the authority certificate
+    /// its accepted path has directly above it; none for a Personal one.
+    pub source: Option<SourceAuthority>,
     /// Of the passport, by its issuer's status.
     pub issuer: StatusEvidence,
     /// Of the authorities above the issuer and of the platform's set; none
@@ -345,6 +349,16 @@ fn serial_of(der: &[u8]) -> Result<Vec<u8>, RecipientError> {
 /// certificate (DER).
 pub fn issuer_name(certificate: &[u8]) -> [u8; 32] {
     Sha256::digest(certificate).into()
+}
+
+/// The source of a passport accepted on `path`: the organization it names
+/// with the certificate that issued it, the first above it.
+fn source_of(passport: &Passport, path: &ValidatedPath) -> Option<SourceAuthority> {
+    let issuer = path.issuers.first().unwrap_or(&path.anchor);
+    passport.source_org.map(|organization| SourceAuthority {
+        organization,
+        certificate: issuer_name(issuer),
+    })
 }
 
 fn audit(action: &str) -> MutationContext {
@@ -1077,6 +1091,7 @@ impl<V: Verdict> Recipient<V> {
             .await?
             .ok_or(RecipientError::PassportStatusUnavailable)?;
         Ok(Accepted {
+            source: source_of(&accepted.passport, &accepted.path),
             passport: accepted.passport,
             issuer: StatusEvidence::Fresh,
             authorities: None,
@@ -1292,6 +1307,7 @@ impl<V: Verdict> Recipient<V> {
             until = until.min(now + SOURCE_BACKOFF);
         }
         let accepted = Accepted {
+            source: source_of(&path.passport, &path.path),
             passport: path.passport,
             issuer,
             authorities: Some(authorities),
@@ -1387,7 +1403,7 @@ impl<V: Verdict> Recipient<V> {
             .map_err(RecipientError::Presentation)?;
         let held = crate::held_disclosure::HeldAnswer::of(
             &presented.statement,
-            accepted.passport.source_org,
+            accepted.source,
             expected.claims,
         );
         Ok(AcceptedPresentation {

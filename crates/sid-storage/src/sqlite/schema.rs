@@ -2195,7 +2195,9 @@ CREATE TABLE IF NOT EXISTS admitted_disclosures (
     "values"    BLOB NOT NULL,
     decisions   BLOB NOT NULL,
     source      BLOB CHECK (source IS NULL OR length(source) = 16),
-    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    source_authority BLOB CHECK (source_authority IS NULL OR length(source_authority) = 32),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    CHECK ((source IS NULL) = (source_authority IS NULL))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS site_enrollment (

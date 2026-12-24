@@ -903,7 +903,7 @@ impl Statement {
             return Err(PresentationError::HeldAnswerChanged);
         }
         let (held, attestations) = prepared.into_parts();
-        if held.source != source
+        if held.source.map(|held| held.organization) != source
             || held.binding != self.binding
             || held.root != self.merkle_root
             || held.revision != decision.revision

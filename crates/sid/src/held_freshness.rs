@@ -214,7 +214,7 @@ fn answering(
     held: &HeldAnswer,
 ) -> Result<FieldSource, HeldFreshnessError> {
     let registered = connection.source.map(uuid::Uuid::from);
-    if registered != held.source {
+    if registered != held.source.map(|source| source.organization) {
         return Err(HeldFreshnessError::NotTheSource);
     }
     Ok(registered.map_or(FieldSource::Platform, FieldSource::Organization))

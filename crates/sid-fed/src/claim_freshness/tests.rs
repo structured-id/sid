@@ -19,7 +19,7 @@ use crate::site_key::SiteKey;
 use crate::test_support::{
     ISOLATED_FIELD_PURPOSE, OTHER_SITE_KEY, SITE_KEY, Tree, attested, disclosed, enroll,
     freshness_result, hold_platform, organization_ca, organization_status, site_key,
-    site_public_key,
+    site_public_key, source_authority,
 };
 
 const MOUNT: &str = "https://b.sid.example.com";
@@ -182,7 +182,7 @@ fn copy_until(
     };
     claims.push(phone.clone());
     let held = HeldAnswer {
-        source: Some(source()),
+        source: Some(source_authority(source())),
         binding: Uuid::from_u128(7),
         revision: 3,
         complete: true,
@@ -204,6 +204,7 @@ fn question(held: &HeldAnswer, claims: &[RequestedClaim], nonce: &str) -> Freshn
         issuer: "https://sid.example.com/i/a".into(),
         client_id: "b-site".into(),
         binding: held.binding,
+        source: None,
         nonce: nonce.into(),
         not_after: now() + 60,
         claims: claims.to_vec(),
@@ -237,7 +238,7 @@ fn answer(request: &FreshnessRequest, approved: &HeldAnswer, current: &Current) 
     let prepared = approved.prepare_on(&request.claims).unwrap();
     let answers = prepared.answers(&request.claims);
     let stated = ApprovedAnswer {
-        source: approved.source,
+        source: approved.source.map(|source| source.organization),
         binding: approved.binding,
         revision: approved.revision,
         complete: prepared.answer().complete,
@@ -640,6 +641,52 @@ async fn a_relayed_answer_is_its_sources_own() {
             .await,
         Err(RecipientError::ClaimFreshness(FreshnessError::Envelope(_)))
     ));
+}
+
+// The question names the installation its copy came from: the organization
+// with the authority certificate the site verified, or the platform. A copy
+// whose authority was succeeded is still the same copy. Bug prevented: a
+// relay left to pick one of an organization's installations, or a renewed
+// authority making the same answer look like another one.
+#[test]
+fn a_question_names_the_authority_its_copy_was_issued_under() {
+    let (held, claims) = copy(Form::Value, true);
+    let request = question(&held, &claims, "n-1");
+    assert_eq!(request.source, Some(source_authority(source())));
+    let successor = HeldAnswer {
+        source: Some(SourceAuthority {
+            organization: source(),
+            certificate: [9; 32],
+        }),
+        ..held.clone()
+    };
+    let renewed = question(&successor, &claims, "n-1");
+    assert_ne!(renewed.source, request.source);
+    assert_eq!(renewed.held_disclosure, request.held_disclosure);
+
+    let personal = HeldAnswer {
+        source: None,
+        ..held
+    };
+    let platform = question(&personal, &claims, "n-1");
+    assert_eq!(platform.source, None);
+    let written: Value = serde_json::from_slice(&platform.payload()).unwrap();
+    assert_eq!(written["source"], json!("platform"));
+    assert_eq!(
+        FreshnessRequest::read(&platform.payload()),
+        Ok(platform.clone())
+    );
+
+    let mut document: Map<String, Value> = serde_json::from_slice(&request.payload()).unwrap();
+    for unnamed in [
+        json!(null),
+        json!(source().to_string()),
+        json!({ "organization": source().to_string() }),
+        json!({ "authority": "AA", "organization": source().to_string() }),
+    ] {
+        document.insert("source".into(), unnamed);
+        assert!(FreshnessRequest::read(&serde_json::to_vec(&document).unwrap()).is_err());
+    }
 }
 
 // Each statement has one spelling and exactly its members. Bug prevented:

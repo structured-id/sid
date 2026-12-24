@@ -691,6 +691,7 @@ impl FederationSite {
             issuer: issuer.to_owned(),
             client_id: client_id.to_owned(),
             binding: held.binding,
+            source: held.source,
             nonce: base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(rand::random::<[u8; 32]>()),
             not_after,

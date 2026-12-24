@@ -26,6 +26,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use uuid::Uuid;
 
 use crate::disclosure_request::{DisclosureRequestError, MAX_CLAIMS, RequestedClaim};
@@ -99,6 +100,11 @@ pub struct FreshnessRequest {
     pub issuer: String,
     pub client_id: String,
     pub binding: Uuid,
+    /// Who issued the passport of the copy asked about, as the site verified
+    /// it; none for the platform, whose answer a Personal Binding takes. An
+    /// issuer that relays the question finds the one installation to ask
+    /// from it: an organization may run several. It grants nothing.
+    pub source: Option<SourceAuthority>,
     /// Fresh for each question.
     pub nonce: String,
     /// The last second the question stands.
@@ -131,6 +137,24 @@ fn digest_member(statement: &Map<String, Value>, name: &str) -> Result<[u8; 32],
         ))
 }
 
+/// The source a question names: the platform, or an organization with the
+/// authority certificate its passport was issued under.
+fn asked_source(value: &Value) -> Result<Option<SourceAuthority>, FreshnessError> {
+    if value.as_str().and_then(FieldSource::read) == Some(FieldSource::Platform) {
+        return Ok(None);
+    }
+    let malformed = || FreshnessError::Statement("without the source of its copy");
+    let source = exactly(value, &["authority", "organization"]).ok_or_else(malformed)?;
+    let organization = source["organization"]
+        .as_str()
+        .and_then(canonical_uuid)
+        .ok_or_else(malformed)?;
+    Ok(Some(SourceAuthority {
+        organization,
+        certificate: digest_member(source, "authority")?,
+    }))
+}
+
 /// That `statement` is a version 1 statement of `kind` for this purpose.
 fn of_kind(statement: &Map<String, Value>, kind: &str) -> Result<(), FreshnessError> {
     let malformed = FreshnessError::Statement;
@@ -160,10 +184,12 @@ impl FreshnessRequest {
         }
     }
 
-    /// This question about the copy `held`, allocated for `recipient`; none
-    /// when the copy is another Binding's or its evidence cannot be read.
+    /// This question about the copy `held`, allocated for `recipient`, and to
+    /// that copy's source; none when the copy is another Binding's or its
+    /// evidence cannot be read.
     pub fn about(mut self, held: &HeldAnswer, recipient: Uuid) -> Option<Self> {
         self.held_disclosure = self.naming(held, recipient)?;
+        self.source = held.source;
         Some(self)
     }
 
@@ -207,6 +233,18 @@ impl FreshnessRequest {
         put("organization", json!(self.organization.to_string()));
         put("purpose", json!(CLAIM_FRESHNESS));
         put("site", json!(self.site.to_string()));
+        put(
+            "source",
+            self.source.map_or_else(
+                || json!(FieldSource::Platform.text()),
+                |source| {
+                    json!({
+                        "authority": URL_SAFE_NO_PAD.encode(source.certificate),
+                        "organization": source.organization.to_string(),
+                    })
+                },
+            ),
+        );
         put("type", json!(REQUEST_TYPE));
         put("version", json!(1));
         // Certificates in `x5c` are base64, not base64url (RFC 7515 §4.1.6).
@@ -240,6 +278,7 @@ impl FreshnessRequest {
                 "issuer",
                 "client_id",
                 "binding",
+                "source",
                 "nonce",
                 "not_after",
                 "claims",
@@ -293,6 +332,7 @@ impl FreshnessRequest {
             issuer: text("issuer")?,
             client_id: text("client_id")?,
             binding: identifier("binding")?,
+            source: asked_source(&statement["source"])?,
             nonce: text("nonce")?,
             not_after: second(statement, "not_after")?,
             claims,
@@ -620,9 +660,9 @@ impl PendingCheck {
         if result.request != self.digest {
             return Err(other("request"));
         }
-        let source = held
-            .source
-            .map_or(FieldSource::Platform, FieldSource::Organization);
+        let source = held.source.map_or(FieldSource::Platform, |source| {
+            FieldSource::Organization(source.organization)
+        });
         if result.source != source {
             return Err(other("source"));
         }

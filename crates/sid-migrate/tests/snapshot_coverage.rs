@@ -1393,7 +1393,10 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         whole_for: None,
                         declined: Vec::new(),
                     }],
-                    source: Some(source_a.into_uuid()),
+                    source: Some(sid_core::models::admitted_disclosure::SourceAuthority {
+                        organization: source_a.into_uuid(),
+                        certificate: [0x5c; 32],
+                    }),
                 },
                 None,
                 ctx(),

@@ -14,6 +14,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer;
 use serde_json::json;
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use sid_plugin::platform_ca::{PlatformCa, PlatformCaSet, PlatformCaState};
 use uuid::Uuid;
 
@@ -77,6 +78,15 @@ fn intermediate() -> Vec<u8> {
 /// the platform intermediate.
 pub fn organization_ca(source: Uuid) -> Vec<u8> {
     fixture(&format!("organization/{source}/ca"))
+}
+
+/// `source` as the source of an identity its authority of [`organization_ca`]
+/// issued.
+pub fn source_authority(source: Uuid) -> SourceAuthority {
+    SourceAuthority {
+        organization: source,
+        certificate: crate::recipient::issuer_name(&organization_ca(source)),
+    }
 }
 
 /// The platform's set at `revision`: the intermediate as generation 1,

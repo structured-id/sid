@@ -4,7 +4,7 @@
 //! one its writer read.
 
 use sid_core::models::ProfileId;
-use sid_core::models::admitted_disclosure::AdmittedDisclosure;
+use sid_core::models::admitted_disclosure::{AdmittedDisclosure, SourceAuthority};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::PostgresBackend;
@@ -17,6 +17,7 @@ type Row = (
     Vec<u8>,
     Vec<u8>,
     Option<uuid::Uuid>,
+    Option<Vec<u8>>,
 );
 
 fn corrupt(what: &str) -> SidError {
@@ -32,7 +33,8 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     let row: Option<Row> = sqlx::query_as(
-        r#"SELECT revision, complete, root, assurance, "values", decisions, source
+        r#"SELECT revision, complete, root, assurance, "values", decisions, source,
+                  source_authority
            FROM admitted_disclosures WHERE profile_id = $1"#,
     )
     .bind(profile.into_uuid())
@@ -40,7 +42,7 @@ where
     .await
     .map_err(|e| SidError::Storage(format!("read admitted disclosure: {e}")))?;
     row.map(
-        |(revision, complete, root, assurance, values, decisions, source)| {
+        |(revision, complete, root, assurance, values, decisions, source, authority)| {
             Ok(AdmittedDisclosure {
                 local_reference: profile,
                 revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
@@ -51,7 +53,16 @@ where
                     .ok_or_else(|| corrupt("values"))?,
                 decisions: AdmittedDisclosure::decisions_from_bytes(&decisions)
                     .ok_or_else(|| corrupt("decisions"))?,
-                source,
+                source: match (source, authority) {
+                    (None, None) => None,
+                    (Some(organization), Some(certificate)) => Some(SourceAuthority {
+                        organization,
+                        certificate: certificate
+                            .try_into()
+                            .map_err(|_| corrupt("source authority"))?,
+                    }),
+                    _ => return Err(corrupt("source")),
+                },
             })
         },
     )
@@ -96,8 +107,8 @@ impl PostgresBackend {
         sqlx::query(
             r#"INSERT INTO admitted_disclosures
                    (profile_id, revision, complete, root, assurance, "values", decisions,
-                    source, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+                    source, source_authority, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
                ON CONFLICT (profile_id) DO UPDATE SET
                    revision = EXCLUDED.revision,
                    complete = EXCLUDED.complete,
@@ -106,6 +117,7 @@ impl PostgresBackend {
                    "values" = EXCLUDED."values",
                    decisions = EXCLUDED.decisions,
                    source = EXCLUDED.source,
+                   source_authority = EXCLUDED.source_authority,
                    updated_at = NOW()"#,
         )
         .bind(disclosure.local_reference.into_uuid())
@@ -115,7 +127,8 @@ impl PostgresBackend {
         .bind(i16::from(disclosure.assurance))
         .bind(disclosure.values_bytes())
         .bind(disclosure.decisions_bytes())
-        .bind(disclosure.source)
+        .bind(disclosure.source.map(|source| source.organization))
+        .bind(disclosure.source.map(|source| source.certificate.to_vec()))
         .execute(&mut *tx)
         .await
         .map_err(storage)?;

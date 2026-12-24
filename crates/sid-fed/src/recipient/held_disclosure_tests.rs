@@ -22,7 +22,7 @@ use crate::held_disclosure::{Condition, ConditionContext, HeldAnswer};
 use crate::presentation::PresentationError;
 use crate::test_support::{
     ISOLATED_FIELD_PURPOSE, Issued, Tree, attested, corporate_at, disclosed, hold_platform,
-    organization_ca, organization_status, personal_at,
+    organization_ca, organization_status, personal_at, source_authority,
 };
 
 const FIRST: &str = "nonce-of-the-first-entry";
@@ -305,7 +305,9 @@ async fn each_form_is_answered_again_by_reference() {
             .await
             .unwrap();
             let held = first.held.clone().expect("inline evidence is held");
-            assert_eq!(held.source, work.then(source));
+            // The authority named is the certificate directly above the
+            // passport, on the path that was verified.
+            assert_eq!(held.source, work.then(|| source_authority(source())));
 
             let (condition, digest) = offer(&held, &claims, "b-site");
             let again = accept(

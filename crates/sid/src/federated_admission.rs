@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use sid_authn::federated_entry::Returned;
 use sid_core::models::admitted_disclosure::{
     AdmittedDisclosure, AdmittedValue, AdmittedVerification, FieldEvidence, KeptClaim, MergeError,
-    Merged, Presented, PresentedUse,
+    Merged, Presented, PresentedUse, SourceAuthority,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
@@ -426,9 +426,9 @@ pub struct Admitted {
     pub root: [u8; 32],
     /// The assurance level the accepted passport states.
     pub assurance: AssuranceLevel,
-    /// The organization the accepted passport names as its source; none
-    /// for a Personal Binding.
-    pub source: Option<Uuid>,
+    /// The organization the accepted passport names as its source, with the
+    /// authority it was issued under; none for a Personal Binding.
+    pub source: Option<SourceAuthority>,
     /// The exact evidence the presentation carried inline, kept with the
     /// snapshot once the session commits; none for a reference or identity
     /// alone.
@@ -755,7 +755,7 @@ pub async fn admit(
         declined,
         root: accepted.passport.merkle_root,
         assurance: accepted.passport.assurance_level,
-        source: accepted.passport.source_org,
+        source: accepted.source,
         held,
         asked: returned.claims.to_vec(),
         use_scope: returned.use_scope,
