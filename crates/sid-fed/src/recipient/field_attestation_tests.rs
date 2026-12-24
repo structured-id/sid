@@ -514,9 +514,11 @@ async fn a_tampered_field_is_refused_on_an_already_accepted_passport() {
                 .await
         };
         let whole = || answer(json!({ "email": good.clone() }), decision());
+        let before = recipient.verdict.0.load(Ordering::Relaxed);
         let first = accept(whole(), asked.clone()).await.unwrap();
         assert_eq!(first.disclosed[0].value, EMAIL);
         let validated = recipient.verdict.0.load(Ordering::Relaxed);
+        assert!(validated > before, "a new passport's path is validated");
 
         for (field, reason) in &tampered {
             let refused = accept(answer(json!({ "email": field }), decision()), asked.clone())
