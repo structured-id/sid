@@ -371,6 +371,55 @@ async fn a_list_issued_in_the_future_is_not_held() {
         .unwrap();
 }
 
+/// The classical verdict on lists their issuer signs only when they are
+/// read: each verified list states the moment of its reading as its issue
+/// time.
+struct IssuedWhenRead;
+
+impl Verdict for IssuedWhenRead {
+    type Path<'a> = Classical;
+
+    fn path(&self) -> Classical {
+        Classical
+    }
+
+    fn status(&self, crl: &[u8], issuer: &[u8]) -> Result<IssuedStatus, StatusError> {
+        let verified = ClassicalVerdict.status(crl, issuer)?;
+        Ok(IssuedStatus {
+            this_update: SystemTime::now(),
+            ..verified
+        })
+    }
+
+    fn proof(&self, envelope: &Envelope, certificate: &[u8]) -> Result<(), PresentationError> {
+        ClassicalVerdict.proof(envelope, certificate)
+    }
+}
+
+/// A list its organization issues while the recipient reads it, after the
+/// sign-in began, decides that sign-in. Bug prevented: the list's issue time
+/// compared with the sign-in's start, so a list signed on that very read was
+/// refused as one from the future, and the backoff then refused the retry.
+#[tokio::test]
+async fn a_list_issued_during_the_sign_in_decides_it() {
+    let published = Published::of(Ok(Some(organization_publication(organization_list(
+        1,
+        &[],
+    )))));
+    let recipient = Recipient::new(store().await, IssuedWhenRead)
+        .with_organization_publications(published.clone());
+    crate::test_support::hold_platform(&recipient, 1, &[]).await;
+    // The sign-in began a second before its list is read.
+    let began = SystemTime::now() - Duration::from_secs(1);
+    let accepted = recipient
+        .accept_passport(&corporate(), &[organization_ca()], &STRICT, began)
+        .await
+        .unwrap();
+    assert_eq!(accepted.passport, stated(Some(source())));
+    assert_eq!(accepted.issuer, StatusEvidence::Fresh);
+    assert_eq!(published.reads(), 1);
+}
+
 /// What an organization's installation publishes: its CA generations and,
 /// served apart, generation 1's list.
 #[derive(Clone)]

@@ -502,18 +502,16 @@ pub trait PresentedIdentities: Send + Sync {
     ) -> Result<VerifiedAdmission, RecipientError>;
 }
 
-/// Whether the list `verified` was issued by `at`: one whose thisUpdate is
+/// Whether the list `verified` is already issued: one whose thisUpdate is
 /// still ahead is not yet the issuer's status (RFC 5280 §5.1.2.4, §6.3.3),
 /// and holding it would both count as fresh and, by its number, keep the
-/// current list out. Such a list is not recorded.
-fn issued_by_now(
-    verified: &IssuedStatus,
-    at: SystemTime,
-    field: &'static str,
-) -> Result<(), RecipientError> {
-    if verified.this_update > at {
+/// current list out. Such a list is not recorded. The clock is read here,
+/// never taken from the request the list was read for: the issuer may sign
+/// its list on that very read, after the request began.
+fn issued_by_now(verified: &IssuedStatus) -> Result<(), RecipientError> {
+    if verified.this_update > SystemTime::now() {
         return Err(RecipientError::Invalid {
-            field,
+            field: "crl",
             reason: "a list issued later than now".into(),
         });
     }
@@ -832,7 +830,7 @@ impl<V: Verdict> Recipient<V> {
                 field: "crl",
                 reason: e.to_string(),
             })?;
-        issued_by_now(&verified, SystemTime::now(), "crl")?;
+        issued_by_now(&verified)?;
         let status = GenerationStatus {
             generation: generation.generation,
             certificate: generation.certificate.clone(),
@@ -1665,7 +1663,7 @@ impl<V: Verdict> Recipient<V> {
             .verdict
             .status(crl, certificate)
             .map_err(RecipientError::List)?;
-        issued_by_now(&verified, at, "crl")?;
+        issued_by_now(&verified)?;
         let mut slot = self.view.write().await;
         self.store
             .record_issuer_status(
