@@ -44,10 +44,12 @@ fn audit() -> MutationContext {
 }
 
 /// The issuer's side: what it was asked, the copy that replaces the held one
-/// before it answers, and its answer to the question's digest.
+/// before it answers, how long its answer then travels, and that answer to
+/// the question's digest.
 struct Issuer<'a> {
     asked: Mutex<Vec<(String, Vec<u8>)>>,
     replaces: Option<(&'a Installed, AdmittedDisclosure)>,
+    travels: std::time::Duration,
     answer: Box<dyn Fn([u8; 32]) -> Result<FreshnessAnswer, FreshnessCheckError> + Send + Sync>,
 }
 
@@ -61,6 +63,7 @@ impl<'a> Issuer<'a> {
         Self {
             asked: Mutex::default(),
             replaces: None,
+            travels: std::time::Duration::ZERO,
             answer: Box::new(answer),
         }
     }
@@ -80,7 +83,9 @@ impl ClaimFreshnessTransport for Issuer<'_> {
         if let Some((installed, next)) = &self.replaces {
             installed.keep(next).await;
         }
-        (self.answer)(request_digest(request))
+        let answer = (self.answer)(request_digest(request));
+        tokio::time::sleep(self.travels).await;
+        answer
     }
 }
 
@@ -257,14 +262,14 @@ impl Installed {
     }
 
     async fn check(&self, issuer: &Issuer<'_>) -> Result<CopyFreshness, HeldFreshnessError> {
-        self.check_as(issuer, SCOPE).await
+        self.check_as(issuer, SCOPE).await.map(|result| result.copy)
     }
 
     async fn check_as(
         &self,
         issuer: &Issuer<'_>,
         scope: [u8; 32],
-    ) -> Result<CopyFreshness, HeldFreshnessError> {
+    ) -> Result<FreshnessResult, HeldFreshnessError> {
         HeldFreshness {
             storage: self.storage.as_ref(),
             site: &self.site,
@@ -439,6 +444,41 @@ async fn a_late_answer_says_nothing_of_the_replacement() {
         i.check(&Issuer::answering(|_| direct(true))).await.unwrap(),
         told(true)
     );
+}
+
+// An answer about the same copy that was long on its way says when the source
+// checked, not when it arrived: an application that needs evidence as recent
+// as the arrival does not have it, and gets it by asking again. Bug
+// prevented: a delayed "current" passing for a check made just now.
+#[tokio::test]
+async fn a_delayed_answer_is_no_more_recent_than_its_check() {
+    for registered in [Some(source()), None] {
+        let i = installed(registered, Some(source())).await;
+        let issuer = |travels| {
+            let mut issuer = Issuer::answering(move |request| {
+                if registered.is_some() {
+                    direct(true)
+                } else {
+                    signed(request, source(), source(), true)
+                }
+            });
+            issuer.travels = travels;
+            issuer
+        };
+        // Longer than the second the time of a check is stated in.
+        let delayed = issuer(std::time::Duration::from_millis(1100));
+        let told_late = i.check_as(&delayed, SCOPE).await.unwrap();
+        let needed = unix_second(SystemTime::now()).unwrap();
+        assert_eq!(told_late.copy, told(true));
+        assert!(told_late.checked_at < needed, "{told_late:?}");
+
+        let again = i
+            .check_as(&issuer(std::time::Duration::ZERO), SCOPE)
+            .await
+            .unwrap();
+        assert_eq!(again.copy, told_late.copy);
+        assert!(again.checked_at >= needed, "{again:?}");
+    }
 }
 
 // Without an answer nothing is known: a lost one may be asked for again, a

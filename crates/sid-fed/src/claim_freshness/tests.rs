@@ -394,7 +394,8 @@ fn each_disclosed_fact_is_answered_apart() {
             let told = answer(&request, &held, current);
             assert_eq!(told, CopyFreshness::Facts(vec![expected]));
             let check = pending(&request);
-            assert_eq!(check.apply(result(&check, told.clone()), &held), Ok(told));
+            let given = result(&check, told);
+            assert_eq!(check.apply(given.clone(), &held), Ok(given));
         }
     }
 }
@@ -486,7 +487,12 @@ fn an_answer_applies_only_to_the_copy_asked_about() {
     let given = result(&check, told.clone());
     // A lost reply is asked for again against the same copy.
     let again = pending(&question(&held, &claims, "n-2"));
-    assert_eq!(again.apply(result(&again, told.clone()), &held), Ok(told));
+    // One checked earlier in the question's time keeps that time.
+    let earlier = FreshnessResult {
+        checked_at: now() - 60,
+        ..result(&again, told)
+    };
+    assert_eq!(again.apply(earlier.clone(), &held), Ok(earlier));
 
     let mut replaced = held.clone();
     replaced.revision += 1;

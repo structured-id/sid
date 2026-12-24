@@ -565,17 +565,18 @@ pub struct PendingCheck {
 }
 
 impl PendingCheck {
-    /// What the authenticated answer `result` says of the copy `held` now:
-    /// it answers exactly this question, was checked within its time, comes
-    /// from the copy's own source, and that copy is still the one the
-    /// question named. Its facts are exactly those the copy discloses. A
-    /// late answer about a copy replaced meanwhile is refused, never
-    /// applied to the replacement.
+    /// The authenticated answer `result`, once it is one about the copy
+    /// `held` now: it answers exactly this question, was checked within its
+    /// time, comes from the copy's own source, and that copy is still the
+    /// one the question named. Its facts are exactly those the copy
+    /// discloses. A late answer about a copy replaced meanwhile is refused,
+    /// never applied to the replacement; one about the same copy keeps the
+    /// time of its check, however long it was on its way.
     pub fn apply(
         &self,
         result: FreshnessResult,
         held: &HeldAnswer,
-    ) -> Result<CopyFreshness, FreshnessError> {
+    ) -> Result<FreshnessResult, FreshnessError> {
         let other = FreshnessError::OtherQuestion;
         if result.request != self.digest {
             return Err(other("request"));
@@ -611,7 +612,7 @@ impl PendingCheck {
                 return Err(other("set of facts"));
             }
         }
-        Ok(result.copy)
+        Ok(result)
     }
 }
 

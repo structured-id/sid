@@ -89,13 +89,15 @@ pub struct HeldFreshness<'a> {
 
 impl HeldFreshness<'_> {
     /// Whether the answer kept for the outside identity `profile`, as the
-    /// use `scope` received it, still stands for `claims`.
+    /// use `scope` received it, still stands for `claims`, as of the
+    /// result's `checked_at`. An application that needs more recent evidence
+    /// compares it with that time, never with when this returned.
     pub async fn check(
         &self,
         profile: ProfileId,
         scope: [u8; 32],
         claims: &[ClaimRequest],
-    ) -> Result<CopyFreshness, HeldFreshnessError> {
+    ) -> Result<FreshnessResult, HeldFreshnessError> {
         let Some((issuer, held)) = self.held(profile, scope).await? else {
             return Err(HeldFreshnessError::NothingHeld);
         };
