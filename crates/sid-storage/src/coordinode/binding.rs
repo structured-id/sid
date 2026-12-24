@@ -56,6 +56,14 @@ fn find(
     rows.first().map(binding).transpose()
 }
 
+fn by_id(tx: &Statements<'_>, id: BindingId) -> SidResult<Option<ServiceBinding>> {
+    let rows = tx.run(
+        &format!("MATCH (b:SidBinding) WHERE b.binding_id = $id RETURN {BINDING}"),
+        Params::default().with("id", uuid(id.as_uuid())),
+    )?;
+    rows.first().map(binding).transpose()
+}
+
 fn list(tx: &Statements<'_>, profile: ProfileId) -> SidResult<Vec<ServiceBinding>> {
     let rows = tx.run(
         &format!("MATCH (b:SidBinding) WHERE b.profile_id = $id RETURN {BINDING}"),
@@ -171,6 +179,13 @@ impl CoordinodeBackend {
         self.read(move |tx| find(tx, profile, &scope)).await
     }
 
+    pub(super) async fn service_binding_by_id(
+        &self,
+        id: BindingId,
+    ) -> SidResult<Option<ServiceBinding>> {
+        self.read(move |tx| by_id(tx, id)).await
+    }
+
     pub(super) async fn list_service_bindings(
         &self,
         profile: ProfileId,
@@ -189,11 +204,7 @@ impl CoordinodeBackend {
         let imported = imported.clone();
         self.transaction(move |tx| {
             binding_turn(tx, imported.profile_id)?;
-            let rows = tx.run(
-                &format!("MATCH (b:SidBinding) WHERE b.binding_id = $id RETURN {BINDING}"),
-                Params::default().with("id", uuid(imported.binding_id.as_uuid())),
-            )?;
-            if let Some(stored) = rows.first().map(binding).transpose()? {
+            if let Some(stored) = by_id(tx, imported.binding_id)? {
                 if stored.profile_id == imported.profile_id
                     && stored.scope == imported.scope
                     && stored.binding_index == imported.binding_index

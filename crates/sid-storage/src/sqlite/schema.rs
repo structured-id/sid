@@ -1007,10 +1007,10 @@ CREATE TABLE IF NOT EXISTS organizations (
     canonical_domain  TEXT,
     is_instance       INTEGER NOT NULL DEFAULT 0 CHECK (is_instance IN (0, 1)),
     created_at        TEXT NOT NULL,
-    -- The installation's own organization holds its lifecycle, and its
-    -- domain once it proved one; another organization this one issues to is
-    -- a reference and holds none.
-    CHECK ((is_instance = 1 AND org_type IS NOT NULL AND status IS NOT NULL)
+    -- The installation's own organization holds its lifecycle, its kind
+    -- where that is known here, and its domain once it proved one; another
+    -- organization this one issues to is a reference and holds none.
+    CHECK ((is_instance = 1 AND status IS NOT NULL)
         OR (is_instance = 0 AND org_type IS NULL AND status IS NULL
                 AND canonical_domain IS NULL))
 ) STRICT;
@@ -2195,7 +2195,9 @@ CREATE TABLE IF NOT EXISTS admitted_disclosures (
     "values"    BLOB NOT NULL,
     decisions   BLOB NOT NULL,
     source      BLOB CHECK (source IS NULL OR length(source) = 16),
-    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    source_authority BLOB CHECK (source_authority IS NULL OR length(source_authority) = 32),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    CHECK ((source IS NULL) = (source_authority IS NULL))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS site_enrollment (

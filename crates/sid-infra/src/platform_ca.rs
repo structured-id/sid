@@ -15,6 +15,7 @@ use prost::Message;
 use sid_plugin::platform_ca::{PlatformCa, PlatformCaSet, PlatformCaSource, PlatformCaState};
 use sid_proto::sid::v1::PlatformCas;
 
+pub mod claim_freshness;
 pub mod discovery;
 pub mod registration_invitation;
 pub mod site_admission;
@@ -155,6 +156,11 @@ fn platform_origin(platform: &str) -> Result<url::Url, PublicationError> {
 /// root of its host at the host's own path. A shared host's other
 /// installations are never read in its place.
 pub fn publication_at(issuer: &url::Url) -> Result<url::Url, PublicationError> {
+    below_issuer(issuer, PUBLICATION_PATH.trim_start_matches('/'))
+}
+
+/// `path` below the path of the issuer `issuer`, an `https` identifier.
+fn below_issuer(issuer: &url::Url, path: &str) -> Result<url::Url, PublicationError> {
     if issuer.scheme() != "https"
         || issuer.host_str().is_none()
         || issuer.query().is_some()
@@ -166,12 +172,10 @@ pub fn publication_at(issuer: &url::Url) -> Result<url::Url, PublicationError> {
     }
     let mut scope = issuer.clone();
     if !scope.path().ends_with('/') {
-        let path = format!("{}/", scope.path());
-        scope.set_path(&path);
+        let scoped = format!("{}/", scope.path());
+        scope.set_path(&scoped);
     }
-    scope
-        .join(PUBLICATION_PATH.trim_start_matches('/'))
-        .map_err(|_| PublicationError::NotHttps)
+    scope.join(path).map_err(|_| PublicationError::NotHttps)
 }
 
 /// Where generation `generation`'s CRL is read for the publication at

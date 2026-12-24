@@ -156,9 +156,9 @@ async fn store_administrator(storage: &dyn StorageBackend) {
         .unwrap();
 }
 
-/// The first open creates the organization named by the issuer's host and
-/// its base issuer at the configured root origin, not `/i/<handle>`
-/// (auth/oidc-issuer-model.md, stable issuer identity); a later open, as a
+/// The first open creates the organization and its base issuer at the
+/// configured root origin, not `/i/<handle>`; the host it is served at is no
+/// proof of a domain, so the organization has none. A later open, as a
 /// restart or another replica does, finds the same organization, issuer,
 /// resources and keys.
 #[tokio::test]
@@ -167,10 +167,7 @@ async fn an_installation_reopens_as_it_was_created() {
     let first = Installation::open(storage.clone(), settings(&master, None))
         .await
         .unwrap();
-    assert_eq!(
-        first.organization.canonical_domain.as_deref(),
-        Some("id.sid.example.com")
-    );
+    assert_eq!(first.organization.canonical_domain, None);
     assert_eq!(first.issuer.recipient_org, first.organization.id);
     assert_eq!(first.issuer.canonical_url, "https://id.sid.example.com");
 
@@ -384,7 +381,7 @@ async fn the_cluster_kek_rotates_without_touching_the_opaque_setup() {
     );
 }
 
-/// An issuer without a host names no organization and is refused.
+/// An issuer without a host serves no installation and is refused.
 #[tokio::test]
 async fn an_issuer_without_a_host_is_refused() {
     let master = MasterKey::new();
@@ -398,41 +395,50 @@ async fn an_issuer_without_a_host_is_refused() {
     ));
 }
 
-/// A site recovery open on an empty store creates no organization, issuer or
-/// claim and refuses with the key and address the manager needs; a store
-/// holding a recovered certificate without its organization is not
-/// provisioned as a new one when opened to provision. Bug prevented: an
-/// installation that becomes a new organization beside the site it was
-/// recovering.
+/// An empty store opened to be set up as a site of an existing organization,
+/// a new site or a recovered one, creates no organization, issuer or claim
+/// and refuses with the key and address the manager needs; a store holding
+/// the site's certificate without its organization is not provisioned as a
+/// new one when opened to provision. Bug prevented: an installation that
+/// becomes a new organization instead of the existing one's site.
 #[tokio::test]
-async fn a_pending_site_recovery_provisions_nothing() {
+async fn a_pending_site_setup_provisions_nothing() {
+    use crate::site_setup::SetupSite;
+    for site in [
+        SetupSite::New,
+        SetupSite::Registered {
+            site: uuid::Uuid::now_v7(),
+            admissions: None,
+        },
+    ] {
+        pending_setup_provisions_nothing(site).await;
+    }
+}
+
+async fn pending_setup_provisions_nothing(site: crate::site_setup::SetupSite) {
     let master = MasterKey::new();
     let storage = sqlite().await;
-    let recovering = || {
-        let mut recovering = settings(&master, None);
-        recovering.issuer_selection = IssuerSelection::RecoverAtRoot {
+    let in_setup = || {
+        let mut in_setup = settings(&master, None);
+        in_setup.issuer_selection = IssuerSelection::ExistingOrganizationAtRoot {
             issuer: Url::parse("https://id.sid.example.com").unwrap(),
-            recovery: crate::site_recovery::SiteRecovery {
+            setup: crate::site_setup::SiteSetup {
                 participants: Arc::new(sid_fed::recipient::Recipient::new(
                     storage.clone(),
                     sid_fed::recipient::ClassicalVerdict,
                 )),
-                selected: crate::site_recovery::SelectedSite {
-                    organization: sid_core::models::OrgId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
-                    site: uuid::Uuid::now_v7(),
-                },
+                organization: sid_core::models::OrgId::from_uuid(uuid::Uuid::now_v7()).unwrap(),
+                site: site.clone(),
                 mounts: vec![
                     sid_fed::participant::Mount::parse("https://id.sid.example.com").unwrap(),
                 ],
                 certificate: None,
-                admissions: None,
             },
         };
-        recovering
+        in_setup
     };
-    let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
-        request,
-    ))) = Installation::open(storage.clone(), recovering()).await
+    let Err(InstallationError::SiteSetup(crate::site_setup::SiteSetupError::Pending(request))) =
+        Installation::open(storage.clone(), in_setup()).await
     else {
         panic!("pending");
     };
@@ -445,16 +451,15 @@ async fn a_pending_site_recovery_provisions_nothing() {
             .unwrap()
             .is_empty()
     );
-    // Restarted to provision before the certificate came: still in
-    // recovery, owning nothing, and recovery resumes with the same key.
+    // Restarted to provision before the certificate came: still in setup,
+    // owning nothing, and setup resumes with the same key.
     assert!(matches!(
         Installation::open(storage.clone(), settings(&master, None)).await,
-        Err(InstallationError::RecoveryUnfinished)
+        Err(InstallationError::SiteSetupUnfinished)
     ));
     assert_eq!(storage.instance_organization().await.unwrap(), None);
-    let Err(InstallationError::SiteRecovery(crate::site_recovery::SiteRecoveryError::Pending(
-        again,
-    ))) = Installation::open(storage.clone(), recovering()).await
+    let Err(InstallationError::SiteSetup(crate::site_setup::SiteSetupError::Pending(again))) =
+        Installation::open(storage.clone(), in_setup()).await
     else {
         panic!("pending");
     };
@@ -475,7 +480,7 @@ async fn a_pending_site_recovery_provisions_nothing() {
     );
     assert!(matches!(
         Installation::open(storage.clone(), settings(&master, None)).await,
-        Err(InstallationError::RecoveryUnfinished)
+        Err(InstallationError::SiteSetupUnfinished)
     ));
     assert_eq!(storage.instance_organization().await.unwrap(), None);
 }

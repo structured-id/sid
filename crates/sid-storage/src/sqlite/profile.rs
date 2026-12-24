@@ -1410,7 +1410,10 @@ impl SqliteBackend {
         row.map(|row| {
             Ok(sid_core::models::Organization {
                 id: col(&row, "id")?,
-                org_type: parsed_col(&row, "org_type")?,
+                org_type: col::<Option<String>>(&row, "org_type")?
+                    .map(|t| t.parse())
+                    .transpose()
+                    .map_err(|e: String| SidError::Storage(format!("column org_type: {e}")))?,
                 status: parsed_col(&row, "status")?,
                 canonical_domain: col(&row, "canonical_domain")?,
                 created_at: dt_col(&row, "created_at")?,
@@ -1431,7 +1434,7 @@ impl SqliteBackend {
              ON CONFLICT (is_instance) WHERE is_instance DO NOTHING",
         )
         .bind(org.id)
-        .bind(org.org_type.as_str())
+        .bind(org.org_type.map(|t| t.as_str()))
         .bind(org.status.as_str())
         .bind(&org.canonical_domain)
         .bind(fmt_dt(&org.created_at))

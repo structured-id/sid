@@ -44,14 +44,14 @@ pub enum FieldSource {
 }
 
 impl FieldSource {
-    fn read(text: &str) -> Option<Self> {
+    pub(crate) fn read(text: &str) -> Option<Self> {
         match text {
             "platform" => Some(Self::Platform),
             other => canonical_uuid(other).map(Self::Organization),
         }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             Self::Platform => "platform".into(),
             Self::Organization(organization) => organization.hyphenated().to_string(),

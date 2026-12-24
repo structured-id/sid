@@ -169,6 +169,42 @@ fn presented(revision: u64, complete: bool, root: u8, values: Vec<AdmittedValue>
     }
 }
 
+// One Binding has one source organization, whose authority may be succeeded:
+// the same revision under the successor adds nothing, a newer one is kept
+// with it, and another organization or none contradicts what is kept. Bug
+// prevented: an entry refused after the source renewed its authority, or a
+// snapshot passing from one organization to another.
+#[test]
+fn a_succeeded_authority_is_the_same_source() {
+    let local_reference = ProfileId::generate();
+    let under = |organization: u128, certificate: u8, revision: u64| Presented {
+        source: Some(SourceAuthority {
+            organization: uuid::Uuid::from_u128(organization),
+            certificate: [certificate; 32],
+        }),
+        ..presented(revision, true, 7, vec![value("email", "a@sid.example.com")])
+    };
+    let first = kept(AdmittedDisclosure::merge(local_reference, None, under(1, 1, 1)).unwrap());
+    assert_eq!(
+        AdmittedDisclosure::merge(local_reference, Some(&first), under(1, 2, 1)),
+        Ok(Merged::Kept)
+    );
+    let newer = under(1, 2, 2);
+    let source = newer.source;
+    let next = kept(AdmittedDisclosure::merge(local_reference, Some(&first), newer).unwrap());
+    assert_eq!(next.source, source);
+    let unsourced = Presented {
+        source: None,
+        ..under(1, 1, 2)
+    };
+    for other in [under(2, 1, 2), unsourced] {
+        assert_eq!(
+            AdmittedDisclosure::merge(local_reference, Some(&first), other),
+            Err(MergeError::Contradicts)
+        );
+    }
+}
+
 // An answer by reference joins only the kept revision it was offered for:
 // with nothing kept it creates nothing, with that revision replaced it
 // changes nothing and is refused, while the same answer delivered inline

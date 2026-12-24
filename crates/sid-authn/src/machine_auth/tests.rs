@@ -34,7 +34,7 @@ struct Fixture {
 async fn fixture() -> Fixture {
     let storage = Arc::new(SqliteBackend::new_in_memory().await.unwrap());
     storage.ensure_system_project(audit()).await.unwrap();
-    let org = crate::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let org = crate::instance_org::ensure(storage.as_ref())
         .await
         .unwrap()
         .id;

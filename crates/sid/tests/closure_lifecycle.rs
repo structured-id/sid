@@ -356,7 +356,7 @@ async fn closed_profile_is_purged_at_quarantine_end() {
     // The installation's authority, as the shared database may already hold.
     storage
         .insert_instance_organization(
-            &sid_core::models::Organization::implicit_community("sid.example.com"),
+            &sid_core::models::Organization::implicit_community(),
             AuditEntry::system("test", "org").into(),
         )
         .await

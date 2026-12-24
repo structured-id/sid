@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use sid_core::models::{StatusEvidence, StatusPolicy, StatusRequirement};
 
 use super::*;
@@ -43,6 +44,10 @@ fn passport(n: u8) -> Accepted {
             merkle_root: [n; 32],
             assurance_level: AssuranceLevel::Loa1,
         },
+        source: Some(SourceAuthority {
+            organization: uuid::Uuid::from_bytes([2; 16]),
+            certificate: [3; 32],
+        }),
         issuer: StatusEvidence::Fresh,
         authorities: Some(StatusEvidence::Stale),
     }

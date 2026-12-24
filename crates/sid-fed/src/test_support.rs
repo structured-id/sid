@@ -14,6 +14,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer;
 use serde_json::json;
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use sid_plugin::platform_ca::{PlatformCa, PlatformCaSet, PlatformCaState};
 use uuid::Uuid;
 
@@ -77,6 +78,15 @@ fn intermediate() -> Vec<u8> {
 /// the platform intermediate.
 pub fn organization_ca(source: Uuid) -> Vec<u8> {
     fixture(&format!("organization/{source}/ca"))
+}
+
+/// `source` as the source of an identity its authority of [`organization_ca`]
+/// issued.
+pub fn source_authority(source: Uuid) -> SourceAuthority {
+    SourceAuthority {
+        organization: source,
+        certificate: crate::recipient::issuer_name(&organization_ca(source)),
+    }
 }
 
 /// The platform's set at `revision`: the intermediate as generation 1,
@@ -472,6 +482,30 @@ pub fn attested_by(
         );
     }
     entry
+}
+
+/// The answer `result` to a claim freshness request, signed by the
+/// fixture's field signer of `signer` (the source itself, or another one)
+/// under [`ISOLATED_FIELD_PURPOSE`], with that signer's certificate and the
+/// chain above it.
+pub fn freshness_result(
+    result: &crate::claim_freshness::FreshnessResult,
+    signer: crate::field_attestation::FieldSource,
+) -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+    let (certificate, chain) = field_signer_under(signer, ISOLATED_FIELD_PURPOSE);
+    let protected = URL_SAFE_NO_PAD
+        .encode(json!({ "alg": "ES256", "typ": crate::claim_freshness::RESULT_TYP }).to_string());
+    let encoded = URL_SAFE_NO_PAD.encode(result.payload());
+    let signature: p256::ecdsa::Signature =
+        key(FIELD_SIGNER).sign(&signing_input(&protected, &encoded));
+    let jws = json!({
+        "payload": encoded,
+        "signatures": [{
+            "protected": protected,
+            "signature": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        }]
+    });
+    (jws.to_string().into_bytes(), certificate, chain)
 }
 
 impl Issued {

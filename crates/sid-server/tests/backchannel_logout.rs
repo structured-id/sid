@@ -843,7 +843,7 @@ async fn ended_session<S: Store>(
     url: &str,
     retries: u32,
 ) -> (Session, sid_core::models::WorkId, sid_core::models::OrgId) {
-    let org = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let org = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap()
         .id;

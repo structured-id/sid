@@ -199,7 +199,7 @@ async fn the_consoles_direct_sign_in_offers_its_federated_entry() {
             .unwrap(),
     );
     let keys = common::test_key_manager();
-    let organization = sid_core::models::Organization::implicit_community("sid.example.com");
+    let organization = sid_core::models::Organization::implicit_community();
     storage
         .insert_instance_organization(
             &organization,

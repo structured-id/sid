@@ -720,9 +720,6 @@ fn compare(stored: &str, op: Op, wanted: &str, case_exact: bool) -> bool {
 
 /// The directory's users matching `query`, oldest first, then by id.
 fn query_directory(tx: &Statements<'_>, query: &DirectoryQuery) -> SidResult<DirectoryPage> {
-    // A corporate login is `{userName}#{domain}`: only logins of this domain
-    // carry a userName, the suffix stripped.
-    let suffix = format!("#{}", query.org_domain);
     let mut matching = Vec::new();
     let mut resources = Vec::new();
     // The asking source's live correlations, read once for the whole scan.
@@ -757,12 +754,7 @@ fn query_directory(tx: &Statements<'_>, query: &DirectoryQuery) -> SidResult<Dir
             usernames: principals
                 .iter()
                 .filter(|p| p.principal_type == PrincipalType::Username)
-                .filter_map(|p| {
-                    p.value
-                        .strip_suffix(&suffix)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                })
+                .filter_map(|p| query.logins.user_name(&p.value).map(str::to_owned))
                 .collect(),
             // The numbers served: the contacts (`ProfilePhone::served`).
             phones: super::profile::phones_of(tx, profile.id)?

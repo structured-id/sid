@@ -92,7 +92,10 @@ parse_stored!(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Organization {
     pub id: OrgId,
-    pub org_type: OrgType,
+    /// Absent at an installation set up as a site of an existing
+    /// organization: its site certificate names the organization, not its
+    /// kind, and running the installation here makes it no other kind.
+    pub org_type: Option<OrgType>,
     pub status: OrgStatus,
     /// The domain shown in binding certificates; never part of identity.
     /// Absent until the organization proves one: no host it is served from
@@ -103,13 +106,13 @@ pub struct Organization {
 
 impl Organization {
     /// The implicit Community organization of a CE installation, active from
-    /// first boot, with the instance's domain as canonical domain.
-    pub fn implicit_community(canonical_domain: impl Into<String>) -> Self {
+    /// first boot. It has proved no domain.
+    pub fn implicit_community() -> Self {
         Self {
             id: OrgId::generate(),
-            org_type: OrgType::Community,
+            org_type: Some(OrgType::Community),
             status: OrgStatus::Active,
-            canonical_domain: Some(canonical_domain.into()),
+            canonical_domain: None,
             created_at: Timestamp::now(),
         }
     }

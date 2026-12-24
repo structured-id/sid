@@ -6,8 +6,8 @@
 
 #[cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 use sid_core::models::{
-    DirectoryAttribute as Attr, DirectoryFilter, DirectoryOperator as Op, DirectoryQuery,
-    directory_query::metadata_keys,
+    DirectoryAttribute as Attr, DirectoryFilter, DirectoryLogins, DirectoryOperator as Op,
+    DirectoryQuery, directory_query::metadata_keys,
 };
 #[cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 use sid_core::{Error as SidError, Result as SidResult};
@@ -44,7 +44,7 @@ pub(crate) fn condition(dialect: Dialect, query: &DirectoryQuery) -> SidResult<C
              (SELECT d.profile_id FROM directory_users d WHERE d.deleted_at IS NULL)",
         ),
         binds: Vec::new(),
-        suffix: format!("#{}", query.org_domain),
+        logins: query.logins.clone(),
         source: query
             .source
             .map(|connector| connector.into_uuid().simple().to_string()),
@@ -159,8 +159,8 @@ struct Writer {
     dialect: Dialect,
     sql: String,
     binds: Vec<String>,
-    /// `#{domain}`: what ends a corporate login.
-    suffix: String,
+    /// How the directory's logins are spelled.
+    logins: DirectoryLogins,
     /// The asking provisioning source, as 32 hex digits: `externalId` is
     /// that source's own identifier of a resource.
     source: Option<String>,
@@ -264,7 +264,10 @@ impl Writer {
                 // the page.
                 let (source, owner, column) = self.values_of(attr);
                 let matches = self.comparison(&column, op, value, attr.case_exact());
+                #[cfg(feature = "storage-pg")]
                 let indexed = self.indexed_login(attr, op, value);
+                #[cfg(not(feature = "storage-pg"))]
+                let indexed = "";
                 self.sql.push_str(&format!(
                     "p.id IN (SELECT {owner} FROM {source} AND {column} <> '' AND {matches}{indexed})"
                 ));
@@ -281,14 +284,15 @@ impl Writer {
 
     /// For a PostgreSQL `userName eq`, the same match on the whole login, so
     /// the login index (principal_type, folded value) finds it without a
-    /// scan; otherwise nothing. SQLite has no such index: it folds with
-    /// `sid_fold`, which an index would need on every connection that writes
-    /// the file.
+    /// scan; otherwise nothing. A local login is compared whole already.
+    /// SQLite has no such index: it folds with `sid_fold`, which an index
+    /// would need on every connection that writes the file.
+    #[cfg(feature = "storage-pg")]
     fn indexed_login(&mut self, attr: Attr, op: Op, value: &str) -> String {
-        match (self.dialect, attr, op, value) {
-            #[cfg(feature = "storage-pg")]
-            (Dialect::Postgres, Attr::UserName, Op::Eq, value) => {
-                let login = self.bind(format!("{value}{}", self.suffix));
+        match (self.dialect, attr, op, &self.logins) {
+            (Dialect::Postgres, Attr::UserName, Op::Eq, DirectoryLogins::Qualified { domain }) => {
+                let login = format!("{value}#{domain}");
+                let login = self.bind(login);
                 format!(" AND {} = {}", self.fold("pr.value"), self.fold(&login))
             }
             _ => String::new(),
@@ -444,20 +448,26 @@ impl Writer {
                     "pv.number".into(),
                 )
             }
-            Attr::UserName => {
-                // A corporate login is `{userName}#{domain}`: only logins of
-                // this domain carry a userName, the suffix stripped.
-                let suffix = self.bind(self.suffix.clone());
-                (
-                    format!(
-                        "{} AND length(pr.value) > length({suffix}) \
-                         AND substr(pr.value, length(pr.value) - length({suffix}) + 1) = {suffix}",
-                        bound("username")
-                    ),
+            // `DirectoryLogins::user_name` in SQL.
+            Attr::UserName => match self.logins.domain().map(|domain| format!("#{domain}")) {
+                Some(suffix) => {
+                    let suffix = self.bind(suffix);
+                    (
+                        format!(
+                            "{} AND length(pr.value) > length({suffix}) \
+                             AND substr(pr.value, length(pr.value) - length({suffix}) + 1) = {suffix}",
+                            bound("username")
+                        ),
+                        "pb.profile_id",
+                        format!("substr(pr.value, 1, length(pr.value) - length({suffix}))"),
+                    )
+                }
+                None => (
+                    format!("{} AND pr.value NOT LIKE '%#%'", bound("username")),
                     "pb.profile_id",
-                    format!("substr(pr.value, 1, length(pr.value) - length({suffix}))"),
-                )
-            }
+                    "pr.value".into(),
+                ),
+            },
             _ => unreachable!("{attr:?} is a single value"),
         }
     }

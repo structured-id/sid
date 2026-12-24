@@ -15,10 +15,7 @@ async fn installation() -> (SqliteBackend, OrgId) {
     let storage = SqliteBackend::new_in_memory()
         .await
         .expect("in-memory SQLite");
-    let org = crate::instance_org::ensure(&storage, "sid.example.com")
-        .await
-        .unwrap()
-        .id;
+    let org = crate::instance_org::ensure(&storage).await.unwrap().id;
     (storage, org)
 }
 

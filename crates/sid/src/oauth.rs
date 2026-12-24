@@ -38,6 +38,7 @@ use tracing::warn;
 use crate::rate_limit::{RateLimitStats, RateLimiter};
 
 pub mod authorization;
+pub mod claim_freshness;
 pub mod consent;
 pub mod device_approval;
 pub mod end_session;
@@ -338,6 +339,15 @@ pub trait OwnPresentations: Send + Sync {
     /// it is, the entry is presented by reference and the holder's client
     /// prepares no field; otherwise the answer is presented whole.
     async fn answers_held(&self, query: HeldAnswerQuery<'_>) -> Result<bool, PresentationRefused>;
+
+    /// Whether the copy `query` names is the answer the holder approved and,
+    /// when it is, which of the facts it discloses still stand now
+    /// ([`sid_fed::claim_freshness::assess`]). Nothing is said of a field
+    /// that copy does not disclose, and nothing is signed, stored or marked.
+    async fn freshness_of(
+        &self,
+        query: claim_freshness::FreshnessQuery<'_>,
+    ) -> Result<sid_fed::claim_freshness::CopyFreshness, PresentationRefused>;
 
     /// The current version of `profile`'s fields a review of a disclosure to
     /// `recipient` is read over, from the owner of its evidence, with the

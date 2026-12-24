@@ -60,10 +60,7 @@ struct Fixture {
 async fn fixture() -> Fixture {
     let storage = SqliteBackend::new_in_memory().await.unwrap();
     storage.ensure_system_project(audit()).await.unwrap();
-    let org = crate::instance_org::ensure(&storage, "sid.example.com")
-        .await
-        .unwrap()
-        .id;
+    let org = crate::instance_org::ensure(&storage).await.unwrap().id;
     let now = Timestamp::now();
     let app = Application {
         id: ApplicationId::generate(),

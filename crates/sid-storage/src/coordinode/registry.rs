@@ -129,7 +129,7 @@ fn authority_key(authority: IssuerAuthority, org: OrgId) -> SidResult<Value> {
 fn organization(row: &Row) -> SidResult<Organization> {
     Ok(Organization {
         id: OrgId::from_uuid(get_uuid(row, "id")?).map_err(stored("org id"))?,
-        org_type: get_parsed(row, "org_type")?,
+        org_type: super::get_opt_parsed(row, "org_type")?,
         status: get_parsed(row, "status")?,
         canonical_domain: get_opt_text(row, "canonical_domain")?,
         created_at: get_time(row, "created_at")?,
@@ -1172,7 +1172,7 @@ impl CoordinodeBackend {
                     canonical_domain: $domain, is_instance: true, created_at: $created_at})",
                 Params::default()
                     .with("id", uuid(org.id.as_uuid()))
-                    .with("org_type", text(org.org_type.as_str()))
+                    .with("org_type", opt_text(org.org_type.map(|t| t.as_str())))
                     .with("status", text(org.status.as_str()))
                     .with("domain", opt_text(org.canonical_domain.as_deref()))
                     .with("created_at", time(org.created_at)),

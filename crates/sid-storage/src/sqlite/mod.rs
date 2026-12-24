@@ -2290,6 +2290,13 @@ impl StorageBackend for SqliteBackend {
         self.find_service_binding_impl(profile_id, scope).await
     }
 
+    async fn service_binding_by_id(
+        &self,
+        id: sid_core::models::BindingId,
+    ) -> SidResult<Option<sid_core::models::ServiceBinding>> {
+        self.service_binding_by_id_impl(id).await
+    }
+
     async fn list_service_bindings(
         &self,
         profile_id: sid_core::models::ProfileId,

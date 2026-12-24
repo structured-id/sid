@@ -4,12 +4,21 @@
 //! one its writer read.
 
 use sid_core::models::ProfileId;
-use sid_core::models::admitted_disclosure::AdmittedDisclosure;
+use sid_core::models::admitted_disclosure::{AdmittedDisclosure, SourceAuthority};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::SqliteBackend;
 
-type Row = (i64, i64, Vec<u8>, i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+type Row = (
+    i64,
+    i64,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
 
 fn corrupt(what: &str) -> SidError {
     SidError::Storage(format!("stored admitted disclosure: {what}"))
@@ -24,7 +33,8 @@ where
     E: sqlx::SqliteExecutor<'e>,
 {
     let row: Option<Row> = sqlx::query_as(
-        r#"SELECT revision, complete, root, assurance, "values", decisions, source
+        r#"SELECT revision, complete, root, assurance, "values", decisions, source,
+                  source_authority
            FROM admitted_disclosures WHERE profile_id = ?"#,
     )
     .bind(profile.into_uuid().as_bytes().as_slice())
@@ -32,7 +42,7 @@ where
     .await
     .map_err(|e| SidError::Storage(format!("read admitted disclosure: {e}")))?;
     row.map(
-        |(revision, complete, root, assurance, values, decisions, source)| {
+        |(revision, complete, root, assurance, values, decisions, source, authority)| {
             Ok(AdmittedDisclosure {
                 local_reference: profile,
                 revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
@@ -43,9 +53,17 @@ where
                     .ok_or_else(|| corrupt("values"))?,
                 decisions: AdmittedDisclosure::decisions_from_bytes(&decisions)
                     .ok_or_else(|| corrupt("decisions"))?,
-                source: source
-                    .map(|bytes| uuid::Uuid::from_slice(&bytes).map_err(|_| corrupt("source")))
-                    .transpose()?,
+                source: match (source, authority) {
+                    (None, None) => None,
+                    (Some(organization), Some(certificate)) => Some(SourceAuthority {
+                        organization: uuid::Uuid::from_slice(&organization)
+                            .map_err(|_| corrupt("source"))?,
+                        certificate: certificate
+                            .try_into()
+                            .map_err(|_| corrupt("source authority"))?,
+                    }),
+                    _ => return Err(corrupt("source")),
+                },
             })
         },
     )
@@ -92,8 +110,8 @@ impl SqliteBackend {
         sqlx::query(
             r#"INSERT INTO admitted_disclosures
                    (profile_id, revision, complete, root, assurance, "values", decisions,
-                    source, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    source, source_authority, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                ON CONFLICT (profile_id) DO UPDATE SET
                    revision = excluded.revision,
                    complete = excluded.complete,
@@ -102,6 +120,7 @@ impl SqliteBackend {
                    "values" = excluded."values",
                    decisions = excluded.decisions,
                    source = excluded.source,
+                   source_authority = excluded.source_authority,
                    updated_at = excluded.updated_at"#,
         )
         .bind(profile.as_bytes().as_slice())
@@ -111,7 +130,12 @@ impl SqliteBackend {
         .bind(i64::from(disclosure.assurance))
         .bind(disclosure.values_bytes())
         .bind(disclosure.decisions_bytes())
-        .bind(disclosure.source.map(|source| source.as_bytes().to_vec()))
+        .bind(
+            disclosure
+                .source
+                .map(|source| source.organization.as_bytes().to_vec()),
+        )
+        .bind(disclosure.source.map(|source| source.certificate.to_vec()))
         .execute(&mut *tx)
         .await
         .map_err(storage)?;

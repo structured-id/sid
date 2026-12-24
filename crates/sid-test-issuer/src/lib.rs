@@ -158,7 +158,7 @@ impl TestIssuer {
             .await
             .expect("system project");
         let keys = key_manager();
-        let organization = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+        let organization = sid_authn::instance_org::ensure(storage.as_ref())
             .await
             .expect("installation organization");
         let issuer = sid_authn::issuer::ensure_local_issuer(

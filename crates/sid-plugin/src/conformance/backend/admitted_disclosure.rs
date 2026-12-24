@@ -4,7 +4,7 @@
 
 use sid_core::models::admitted_disclosure::{
     AdmittedDisclosure, AdmittedValue, FieldEvidence, KeptClaim, Merged, Presented, PresentedUse,
-    UseDecision,
+    SourceAuthority, UseDecision,
 };
 use sid_core::models::{
     NewRegistration, Principal, Profile, ProfileId, ProfileType, RegistrationTarget,
@@ -80,10 +80,13 @@ fn snapshot(
     }
 }
 
-/// The organization every scenario's Binding comes from: a Work one, so the
-/// source is stored and read back.
-fn source() -> Uuid {
-    Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0a0a)
+/// The organization and authority every scenario's Binding comes from: a
+/// Corporate one, so the source is stored and read back.
+fn source() -> SourceAuthority {
+    SourceAuthority {
+        organization: Uuid::from_u128(0x0192_f3a4_7c1e_7b2a_9d4e_3f5a_6b7c_0a0a),
+        certificate: [0x5c; 32],
+    }
 }
 
 /// Merge `presented` into what is kept and keep the result, as an admission
@@ -253,9 +256,40 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
     let kept = admit(backend, reference, presented(1, true, whole)).await;
     assert_eq!(kept, Some(snapshot(reference, 2, false, vec![phone])));
 
-    // A whole replacement with nothing shared keeps an empty snapshot.
-    let kept = admit(backend, reference, presented(3, true, Vec::new())).await;
-    assert_eq!(kept, Some(snapshot(reference, 3, true, Vec::new())));
+    // A whole replacement with nothing shared keeps an empty snapshot, under
+    // the authority that succeeded the organization's earlier one.
+    let successor = Some(SourceAuthority {
+        certificate: [0x5d; 32],
+        ..source()
+    });
+    let replacement = Presented {
+        source: successor,
+        ..presented(3, true, Vec::new())
+    };
+    let kept = admit(backend, reference, replacement).await;
+    assert_eq!(
+        kept,
+        Some(AdmittedDisclosure {
+            source: successor,
+            ..snapshot(reference, 3, true, Vec::new())
+        })
+    );
+    // A Personal Binding's snapshot has no source.
+    let personal = local_reference(backend).await;
+    let unsourced = AdmittedDisclosure {
+        source: None,
+        ..snapshot(personal, 1, true, Vec::new())
+    };
+    assert!(
+        backend
+            .set_admitted_disclosure(&unsourced, None, test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend.admitted_disclosure(personal).await.unwrap(),
+        Some(unsourced)
+    );
     assert_eq!(
         backend.admitted_disclosure(other).await.unwrap(),
         kept_other

@@ -84,6 +84,7 @@ pub enum ErrorReason {
     RegistrationRestricted,
     CsrfTokenInvalid,
     SiteAdmissionNotAuthentic,
+    ClaimFreshnessNotPermitted,
 
     // ALREADY_EXISTS
     ProfileAlreadyExists,
@@ -157,7 +158,8 @@ pub enum ErrorReason {
 
 impl ErrorReason {
     /// Every reason, for exhaustive checks against the proto enum.
-    pub const ALL: [ErrorReason; 94] = [
+    pub const ALL: [ErrorReason; 95] = [
+        Self::ClaimFreshnessNotPermitted,
         Self::SigningKeyNotFound,
         Self::SigningKeyNotYetPublished,
         Self::DeliveryNotFound,
@@ -342,6 +344,7 @@ impl ErrorReason {
             Self::RegistrationDisabled => "REGISTRATION_DISABLED",
             Self::RoleAssignmentSetChanged => "ROLE_ASSIGNMENT_SET_CHANGED",
             Self::SiteAdmissionNotAuthentic => "SITE_ADMISSION_NOT_AUTHENTIC",
+            Self::ClaimFreshnessNotPermitted => "CLAIM_FRESHNESS_NOT_PERMITTED",
             Self::SiteAdmissionRevisionConflict => "SITE_ADMISSION_REVISION_CONFLICT",
             Self::SiteAdmissionSuperseded => "SITE_ADMISSION_SUPERSEDED",
             Self::DeliveryNotFound => "DELIVERY_NOT_FOUND",
@@ -401,7 +404,8 @@ impl ErrorReason {
             | Self::SignInRefused
             | Self::RegistrationRestricted
             | Self::CsrfTokenInvalid
-            | Self::SiteAdmissionNotAuthentic => Code::PermissionDenied,
+            | Self::SiteAdmissionNotAuthentic
+            | Self::ClaimFreshnessNotPermitted => Code::PermissionDenied,
 
             Self::ProfileAlreadyExists
             | Self::EmailAlreadyRegistered

@@ -32,7 +32,7 @@ async fn installed() -> Installed {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
     // The organization and site key the participant fixtures certify.
-    let mut fixed = sid_core::models::Organization::implicit_community("b.sid.example.com");
+    let mut fixed = sid_core::models::Organization::implicit_community();
     fixed.id = OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
     storage
         .insert_instance_organization(
@@ -53,7 +53,7 @@ async fn installed() -> Installed {
     )
     .await
     .unwrap();
-    let organization = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
+    let organization = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     // The base issuer at `ISSUER` itself: the fixed address the participant
@@ -456,6 +456,10 @@ struct RecordedPresentations {
     /// condition each proof was told the site holds.
     holds: std::sync::Mutex<Option<[u8; 32]>>,
     referenced: std::sync::Mutex<Vec<Option<[u8; 32]>>>,
+    /// The Profile and claims presented of each question it was asked, and
+    /// whether it can answer.
+    freshness_asked: std::sync::Mutex<Vec<(sid_core::models::ProfileId, Vec<String>)>>,
+    away: std::sync::atomic::AtomicBool,
     storage: Arc<dyn sid_plugin::storage::StorageBackend>,
 }
 
@@ -471,6 +475,8 @@ impl RecordedPresentations {
             unconfirmed: Default::default(),
             holds: Default::default(),
             referenced: Default::default(),
+            freshness_asked: Default::default(),
+            away: Default::default(),
             storage,
         }
     }
@@ -715,6 +721,38 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         Ok(holds == Some(query.offer.condition))
     }
 
+    // Every presented value stands.
+    async fn freshness_of(
+        &self,
+        query: crate::oauth::claim_freshness::FreshnessQuery<'_>,
+    ) -> Result<sid_fed::claim_freshness::CopyFreshness, crate::oauth::PresentationRefused> {
+        let presented: Vec<String> = query
+            .disclosure
+            .presented
+            .iter()
+            .map(|grant| grant.claim_name.clone())
+            .collect();
+        self.freshness_asked
+            .lock()
+            .unwrap()
+            .push((query.profile, presented.clone()));
+        if self.away.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::oauth::PresentationRefused::Unavailable(
+                "away".into(),
+            ));
+        }
+        Ok(sid_fed::claim_freshness::CopyFreshness::Facts(
+            presented
+                .into_iter()
+                .map(|name| sid_fed::claim_freshness::FactFreshness {
+                    name,
+                    value: Some(true),
+                    confirmation: None,
+                })
+                .collect(),
+        ))
+    }
+
     async fn present(
         &self,
         sign_in: crate::oauth::PresentedSignIn<'_>,
@@ -785,6 +823,307 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         ));
         Ok(b"proof".to_vec())
     }
+}
+
+// A source answers a site's question about the fields it was given only
+// while everything that lets it ask stands: the client registered here for
+// exactly that site, the Binding allocated for its organization, and the
+// holder's consent to that client for the claims asked. Withdrawing the
+// client leaves the site its key, and its questions are refused. Every
+// refusal is the same one, before the evidence is read; evidence that cannot
+// be read is no refusal. Bug prevented: a withdrawn client reading statuses
+// with the key it still holds, or one application asking about claims the
+// holder approved for another.
+#[tokio::test]
+async fn a_source_answers_only_a_question_its_client_may_ask() {
+    use sid_core::models::consent::{
+        ClaimGrant, ClaimRequest, ClaimType, ConsentMode, ConsentRecord, ConsentStatus,
+        DisclosedValue,
+    };
+    use sid_core::models::{BindingScope, Profile};
+    use sid_fed::claim_freshness::CopyFreshness;
+    use sid_plugin::claim_freshness::FreshnessRefused;
+    let audit = || AuditEntry::system("test", "freshness");
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let admission = i
+        .site
+        .admission(&i.admin, &Mount::parse(&i.mount).unwrap())
+        .await
+        .unwrap();
+    let issuer = sid_authn::issuer::ensure_local_issuer(
+        i.storage.as_ref(),
+        keys().as_ref(),
+        &url::Url::parse(ISSUER).unwrap(),
+        i.organization,
+    )
+    .await
+    .unwrap();
+    i.storage
+        .ensure_system_project(audit().into())
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now();
+    let register = |client_id: &'static str, admission: Option<Vec<u8>>| {
+        let (storage, organization) = (i.storage.clone(), i.organization);
+        async move {
+            let app = sid_core::models::Application {
+                id: sid_core::models::ApplicationId::generate(),
+                project_id: sid_core::models::ProjectId::SYSTEM,
+                name: client_id.into(),
+                system: None,
+                revision: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            let mut client = crate::test_support::web_client();
+            client.client_id = client_id.into();
+            client.participant_admission = admission;
+            client.org_id = Some(organization);
+            client.application_id = app.id;
+            storage
+                .create_application(
+                    &app,
+                    Some(&client),
+                    None,
+                    AuditEntry::system("test", "client").into(),
+                )
+                .await
+                .unwrap();
+            client
+        }
+    };
+    let client = register("site-b", Some(admission.clone())).await;
+    register("site-b-second", Some(admission)).await;
+    register("ordinary", None).await;
+    let presented = Arc::new(RecordedPresentations::new(i.storage.clone()));
+    let oauth = crate::test_support::oauth(
+        i.storage.clone(),
+        &issuer,
+        OrgId::generate(),
+        i.recipient.clone(),
+        presented.clone(),
+    );
+
+    // The holder gave the first client the given name alone.
+    let holder = Profile::new(Some("holder"));
+    i.storage
+        .create_profile(&holder, audit().into())
+        .await
+        .unwrap();
+    let bound = |scope: String| {
+        let storage = i.storage.clone();
+        async move {
+            storage
+                .service_binding(
+                    holder.id,
+                    &BindingScope::try_from(scope).unwrap(),
+                    AuditEntry::system("test", "binding").into(),
+                )
+                .await
+                .unwrap()
+                .binding_id
+        }
+    };
+    let binding = bound(i.organization.to_string()).await;
+    let elsewhere = bound(OrgId::generate().to_string()).await;
+    let mut consent = ConsentRecord::new(holder.id, client.client_id.clone());
+    consent.status = ConsentStatus::Active;
+    let mut grant = ClaimGrant::new(
+        consent.id,
+        "given_name",
+        ClaimType::Data,
+        ConsentMode::Static,
+    );
+    grant.disclosed = Some(DisclosedValue {
+        value: "Ann".into(),
+        verified: None,
+    });
+    consent.grants.push(grant);
+    i.storage
+        .create_consent(&consent, audit().into())
+        .await
+        .unwrap();
+
+    // The site's signed question.
+    let given = ClaimRequest::optional("given_name", ClaimType::Data);
+    let question = |issuer: String,
+                    client_id: &'static str,
+                    binding: sid_core::models::BindingId,
+                    claims: Vec<ClaimRequest>| {
+        let site = &i.site;
+        async move {
+            let held = sid_fed::held_disclosure::HeldAnswer {
+                source: None,
+                binding: binding.into(),
+                revision: 1,
+                complete: false,
+                root: [7; 32],
+                answered: Vec::new(),
+                declined: Vec::new(),
+                disclosed_fields: serde_json::Map::new(),
+                attestations: serde_json::Map::new(),
+                confirmations: serde_json::Map::new(),
+            };
+            site.sign_freshness_request((&issuer, client_id), &held, &claims, SystemTime::now())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        }
+    };
+    let here = || issuer.canonical_url.clone();
+    let ask = |jws: Vec<u8>| {
+        let oauth = &oauth;
+        async move { oauth.claim_freshness("", &jws, SystemTime::now()).await }
+    };
+    let permitted = question(here(), "site-b", binding, vec![given.clone()]).await;
+    let answered = ask(permitted.clone()).await.unwrap();
+    assert!(
+        matches!(&answered, CopyFreshness::Facts(facts) if facts.len() == 1),
+        "{answered:?}"
+    );
+    assert_eq!(
+        *presented.freshness_asked.lock().unwrap(),
+        [(holder.id, vec!["given_name".to_owned()])]
+    );
+
+    let family = ClaimRequest::required("family_name", ClaimType::Data);
+    let mut forged = permitted.clone();
+    let at = forged.len() / 3;
+    forged[at] ^= 1;
+    for (what, jws) in [
+        ("forged", forged),
+        (
+            "another issuer",
+            question(
+                "https://other.sid.example.com".into(),
+                "site-b",
+                binding,
+                vec![given.clone()],
+            )
+            .await,
+        ),
+        (
+            "an unknown client",
+            question(here(), "nobody", binding, vec![given.clone()]).await,
+        ),
+        (
+            "a client that is no site",
+            question(here(), "ordinary", binding, vec![given.clone()]).await,
+        ),
+        (
+            "a client the holder gave nothing",
+            question(here(), "site-b-second", binding, vec![given.clone()]).await,
+        ),
+        (
+            "another organization's binding",
+            question(here(), "site-b", elsewhere, vec![given.clone()]).await,
+        ),
+        (
+            "an unknown binding",
+            question(
+                here(),
+                "site-b",
+                sid_core::models::BindingId::generate(),
+                vec![given.clone()],
+            )
+            .await,
+        ),
+        (
+            "a required claim not approved",
+            question(here(), "site-b", binding, vec![family]).await,
+        ),
+    ] {
+        let refused = ask(jws).await;
+        assert!(
+            matches!(refused, Err(FreshnessRefused::NotPermitted)),
+            "{what}: {refused:?}"
+        );
+    }
+    // Sent to `/i/{handle}`, where this root-addressed issuer is not.
+    let misrouted = oauth
+        .claim_freshness(issuer.handle.as_str(), &permitted, SystemTime::now())
+        .await;
+    assert!(
+        matches!(misrouted, Err(FreshnessRefused::NotPermitted)),
+        "{misrouted:?}"
+    );
+    // The time the site signed for has passed.
+    let late = oauth
+        .claim_freshness(
+            "",
+            &permitted,
+            SystemTime::now() + std::time::Duration::from_secs(3600),
+        )
+        .await;
+    assert!(
+        matches!(late, Err(FreshnessRefused::NotPermitted)),
+        "{late:?}"
+    );
+    assert_eq!(presented.freshness_asked.lock().unwrap().len(), 1);
+
+    presented
+        .away
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let away = ask(permitted.clone()).await;
+    assert!(
+        matches!(away, Err(FreshnessRefused::Unavailable { .. })),
+        "{away:?}"
+    );
+    presented
+        .away
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // The client is withdrawn; the site still holds its key.
+    let mut withdrawn = i
+        .storage
+        .get_oauth2_client("site-b")
+        .await
+        .unwrap()
+        .unwrap();
+    withdrawn.active = false;
+    assert!(
+        i.storage
+            .update_oauth2_client(&withdrawn, audit().into())
+            .await
+            .unwrap()
+    );
+    let asked = question(here(), "site-b", binding, vec![given.clone()]).await;
+    let refused = ask(asked).await;
+    assert!(
+        matches!(refused, Err(FreshnessRefused::NotPermitted)),
+        "{refused:?}"
+    );
+
+    // Registered again, but the holder withdrew the consent.
+    let mut restored = i
+        .storage
+        .get_oauth2_client("site-b")
+        .await
+        .unwrap()
+        .unwrap();
+    restored.active = true;
+    assert!(
+        i.storage
+            .update_oauth2_client(&restored, audit().into())
+            .await
+            .unwrap()
+    );
+    let asked = question(here(), "site-b", binding, vec![given]).await;
+    ask(asked.clone()).await.unwrap();
+    i.storage
+        .revoke_consents_by_profile(holder.id, audit().into())
+        .await
+        .unwrap();
+    let refused = ask(asked).await;
+    assert!(
+        matches!(refused, Err(FreshnessRefused::NotPermitted)),
+        "{refused:?}"
+    );
 }
 
 // At the source of a direct entry, a site's signed request is what the
@@ -884,6 +1223,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     let presented = Arc::new(RecordedPresentations::new(i.storage.clone()));
     let oauth = crate::test_support::oauth(
         i.storage.clone(),
+        &issuer,
         OrgId::generate(),
         i.recipient.clone(),
         presented.clone(),

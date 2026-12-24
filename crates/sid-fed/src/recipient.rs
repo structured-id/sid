@@ -44,6 +44,7 @@ use std::time::SystemTime;
 
 use der::Decode;
 use sha2::{Digest, Sha256};
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use sid_core::models::{
     AuditEntry, MutationContext, SiteEnrollment, StatusEvidence, StatusPolicy, StatusRequirement,
 };
@@ -98,6 +99,9 @@ fn status_renew_at(held: &HeldAnchors) -> i64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
     pub passport: Passport,
+    /// The passport's source organization with the authority certificate
+    /// its accepted path has directly above it; none for a Personal one.
+    pub source: Option<SourceAuthority>,
     /// Of the passport, by its issuer's status.
     pub issuer: StatusEvidence,
     /// Of the authorities above the issuer and of the platform's set; none
@@ -257,6 +261,10 @@ pub enum RecipientError {
     /// envelope, the site's signature, its scope or its time.
     #[error(transparent)]
     Admission(crate::admission::AdmissionError),
+    /// A site's question whether disclosed fields still hold is not that
+    /// site's own, or a source's answer is not that source's.
+    #[error(transparent)]
+    ClaimFreshness(crate::claim_freshness::FreshnessError),
     /// A published revocation list is not its issuer's.
     #[error(transparent)]
     List(StatusError),
@@ -341,6 +349,16 @@ fn serial_of(der: &[u8]) -> Result<Vec<u8>, RecipientError> {
 /// certificate (DER).
 pub fn issuer_name(certificate: &[u8]) -> [u8; 32] {
     Sha256::digest(certificate).into()
+}
+
+/// The source of a passport accepted on `path`: the organization it names
+/// with the certificate that issued it, the first above it.
+fn source_of(passport: &Passport, path: &ValidatedPath) -> Option<SourceAuthority> {
+    let issuer = path.issuers.first().unwrap_or(&path.anchor);
+    passport.source_org.map(|organization| SourceAuthority {
+        organization,
+        certificate: issuer_name(issuer),
+    })
 }
 
 fn audit(action: &str) -> MutationContext {
@@ -451,6 +469,29 @@ pub trait PresentedIdentities: Send + Sync {
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError>;
+
+    /// A site's question `jws` whether the fields it was given still hold,
+    /// accepted as that site's own; see
+    /// [`Recipient::accept_freshness_request`].
+    async fn accept_freshness_request(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::VerifiedFreshnessRequest, RecipientError>;
+
+    /// A source's signed answer `jws` on the freshness of its fields,
+    /// accepted as signed by that source's own field signer (`signer`, its
+    /// certificate and those above it); see
+    /// [`Recipient::accept_freshness_result`].
+    async fn accept_freshness_result(
+        &self,
+        jws: &[u8],
+        signer: (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::FreshnessResult, RecipientError>;
 
     /// A statement the platform recorded as accepted from a site, read as
     /// the site signed it then, for comparison only; see
@@ -1050,6 +1091,7 @@ impl<V: Verdict> Recipient<V> {
             .await?
             .ok_or(RecipientError::PassportStatusUnavailable)?;
         Ok(Accepted {
+            source: source_of(&accepted.passport, &accepted.path),
             passport: accepted.passport,
             issuer: StatusEvidence::Fresh,
             authorities: None,
@@ -1265,6 +1307,7 @@ impl<V: Verdict> Recipient<V> {
             until = until.min(now + SOURCE_BACKOFF);
         }
         let accepted = Accepted {
+            source: source_of(&path.passport, &path.path),
             passport: path.passport,
             issuer,
             authorities: Some(authorities),
@@ -1360,7 +1403,7 @@ impl<V: Verdict> Recipient<V> {
             .map_err(RecipientError::Presentation)?;
         let held = crate::held_disclosure::HeldAnswer::of(
             &presented.statement,
-            accepted.passport.source_org,
+            accepted.source,
             expected.claims,
         );
         Ok(AcceptedPresentation {
@@ -1490,6 +1533,62 @@ impl<V: Verdict> Recipient<V> {
         })
     }
 
+    /// Accepts the question `jws` whether disclosed fields still hold as
+    /// the asking site's own at `at`: its participant certificate as
+    /// [`Self::accept_participant`] accepts one, the site's signature with
+    /// that certificate's key, its organization and site, and its time.
+    /// Whether the client it names may ask is its registration owner's.
+    pub async fn accept_freshness_request(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::VerifiedFreshnessRequest, RecipientError> {
+        use crate::claim_freshness::{
+            FreshnessRequest, REQUEST_TYP, VerifiedFreshnessRequest, request_digest,
+        };
+        let envelope = Envelope::parse_typed(jws, REQUEST_TYP)
+            .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
+        let request =
+            FreshnessRequest::read(&envelope.payload).map_err(RecipientError::ClaimFreshness)?;
+        let accepted = self
+            .accept_participant(&request.certificate, &request.chain, policy, at)
+            .await?;
+        verify_site_signature(&envelope, &request.certificate)
+            .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
+        request
+            .within(&accepted.participant, at)
+            .map_err(RecipientError::ClaimFreshness)?;
+        Ok(VerifiedFreshnessRequest {
+            request,
+            participant: accepted.participant,
+            digest: request_digest(jws),
+        })
+    }
+
+    /// Accepts the relayed answer `jws` as signed by the field attestation
+    /// signer `certificate` (DER, with the `chain` above it) of the very
+    /// source it names, at `at`: whoever delivered it, only that source's
+    /// signer can answer for its fields. Which question and copy it answers
+    /// is [`crate::claim_freshness::PendingCheck::apply`]'s.
+    pub async fn accept_freshness_result(
+        &self,
+        jws: &[u8],
+        (certificate, chain): (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::FreshnessResult, RecipientError> {
+        let (envelope, result) = crate::claim_freshness::FreshnessResult::read_signed(jws)
+            .map_err(RecipientError::ClaimFreshness)?;
+        self.accept_field_signer((certificate, chain), result.source, issuer_site, policy, at)
+            .await?;
+        self.verdict
+            .proof(&envelope, certificate)
+            .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
+        Ok(result)
+    }
+
     /// Reads the statement `jws` the platform recorded as accepted from a
     /// site, as that site signed it when it was made: its participant
     /// certificate on a path to a held platform anchor and within its
@@ -1615,6 +1714,26 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError> {
         Recipient::accept_admission(self, jws, policy, at).await
+    }
+
+    async fn accept_freshness_request(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::VerifiedFreshnessRequest, RecipientError> {
+        Recipient::accept_freshness_request(self, jws, policy, at).await
+    }
+
+    async fn accept_freshness_result(
+        &self,
+        jws: &[u8],
+        signer: (&[u8], &[Vec<u8>]),
+        issuer_site: Option<&SiteEnrollment>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::claim_freshness::FreshnessResult, RecipientError> {
+        Recipient::accept_freshness_result(self, jws, signer, issuer_site, policy, at).await
     }
 
     async fn read_recorded_admission(

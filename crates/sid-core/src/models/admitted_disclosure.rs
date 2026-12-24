@@ -200,6 +200,18 @@ fn covered(inner: &[AdmittedValue], outer: &[AdmittedValue]) -> bool {
     })
 }
 
+/// The organization that issued a Corporate Binding's passport, with the
+/// authority certificate directly above it on the path that was verified.
+/// The certificate tells which of the organization's installations issued
+/// it, to whoever delegated that authority; it is no permission, and a later
+/// one of the same installation takes nothing from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceAuthority {
+    pub organization: uuid::Uuid,
+    /// The SHA-256 of the exact authority certificate (DER).
+    pub certificate: [u8; 32],
+}
+
 /// The snapshot a recipient keeps for one admitted outside identity, under
 /// its reference account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,10 +238,11 @@ pub struct AdmittedDisclosure {
     /// answered for, in scope order: part of the verified answer for that
     /// use alone, never a grant and never another use's.
     pub decisions: Vec<UseDecision>,
-    /// The organization whose authority issued the accepted passport, as
-    /// verified from it; none for a Personal Binding. One Binding has one
-    /// source, whatever issuer relayed it.
-    pub source: Option<uuid::Uuid>,
+    /// The organization and its authority that issued the accepted passport,
+    /// as verified with it; none for a Personal Binding. One Binding has one
+    /// source organization, whatever issuer relayed it; its authority may be
+    /// succeeded by another.
+    pub source: Option<SourceAuthority>,
 }
 
 /// A claim as it was asked: its name and the terms that decide which form
@@ -267,8 +280,8 @@ pub struct Presented {
     /// The use the entry continued and what its request asked and declined;
     /// none for an entry not bound to one.
     pub decision: Option<PresentedUse>,
-    /// The verified source organization of the accepted passport.
-    pub source: Option<uuid::Uuid>,
+    /// The verified source of the accepted passport.
+    pub source: Option<SourceAuthority>,
     /// The presentation answered by reference to the answer held for its
     /// revision, carrying no evidence of its own: it joins only that kept
     /// revision, and nothing once it is lost or replaced.
@@ -624,8 +637,10 @@ impl AdmittedDisclosure {
         let Some(kept) = kept else {
             return Ok(Merged::Replaced(fresh(presented)));
         };
-        // One Binding, one source.
-        if presented.source != kept.source {
+        // One Binding, one source: an authority that succeeded the kept one
+        // is the same organization's.
+        let organization = |source: Option<SourceAuthority>| source.map(|s| s.organization);
+        if organization(presented.source) != organization(kept.source) {
             return Err(MergeError::Contradicts);
         }
         // A reference establishes nothing the kept revision does not hold

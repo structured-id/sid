@@ -41,7 +41,7 @@ async fn installed() -> Installed {
     let keys = test_key_manager();
     // The organization, site key and address the participant fixtures
     // certify: the base issuer at `https://b.sid.example.com` itself.
-    let mut fixed = sid_core::models::Organization::implicit_community("b.sid.example.com");
+    let mut fixed = sid_core::models::Organization::implicit_community();
     fixed.id = sid_core::models::OrgId::from_uuid(sid_fed::test_support::ORGANIZATIONS[1]).unwrap();
     storage
         .insert_instance_organization(
@@ -62,7 +62,7 @@ async fn installed() -> Installed {
     )
     .await
     .unwrap();
-    let organization = sid_authn::instance_org::ensure(storage.as_ref(), "b.sid.example.com")
+    let organization = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap();
     sid_authn::issuer::ensure_base_issuer(

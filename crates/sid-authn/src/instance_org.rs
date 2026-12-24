@@ -8,17 +8,13 @@
 use sid_core::models::{AuditEntry, Organization};
 use sid_plugin::StorageBackend;
 
-/// The installation's organization, created with `canonical_domain` on the
-/// first start. A later start keeps the stored one, whatever domain it is
-/// given: the organization's id never changes.
-pub async fn ensure(
-    storage: &dyn StorageBackend,
-    canonical_domain: &str,
-) -> sid_core::Result<Organization> {
+/// The installation's organization, created on the first start and read back
+/// by every later one: the organization's id never changes.
+pub async fn ensure(storage: &dyn StorageBackend) -> sid_core::Result<Organization> {
     if let Some(org) = storage.instance_organization().await? {
         return Ok(org);
     }
-    let fresh = Organization::implicit_community(canonical_domain);
+    let fresh = Organization::implicit_community();
     // Replicas starting together race here: the first insert is kept and
     // every one of them reads that one back below.
     storage

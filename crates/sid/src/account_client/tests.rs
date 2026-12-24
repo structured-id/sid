@@ -19,7 +19,7 @@ fn ctx() -> MutationContext {
 /// account integration registered for the key [`KID`].
 async fn installation(provisioned: bool) -> (Arc<dyn StorageBackend>, OidcIssuer) {
     let storage = crate::test_support::storage().await;
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     storage
         .insert_instance_organization(&org, ctx())
         .await

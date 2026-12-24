@@ -35,7 +35,8 @@ async fn services(admin_contact: Option<&str>) -> Services {
     let organization = match storage.instance_organization().await.unwrap() {
         Some(organization) => organization,
         None => {
-            let organization = Organization::implicit_community("id.sid.example.com");
+            let mut organization = Organization::implicit_community();
+            organization.canonical_domain = Some("sid.example.com".into());
             storage
                 .insert_instance_organization(
                     &organization,
@@ -147,9 +148,10 @@ async fn the_summary_reads_the_installation() {
         Some(s.organization.id.into()),
         "the installation's own organization"
     );
+    // Empty for an organization that has proved no domain.
     assert_eq!(
-        Some(summary.primary_domain),
-        s.organization.canonical_domain
+        summary.primary_domain,
+        s.organization.canonical_domain.unwrap_or_default()
     );
     assert_eq!(summary.version, "9.8.7");
     assert_eq!(summary.edition, "CE");

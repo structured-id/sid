@@ -964,15 +964,17 @@ fn management_setting_names_central_or_self() {
     }
 }
 
-/// Site recovery is off unless set to `true`; with it on, the selected
-/// organization and site are required, and the certificate file is read
-/// when named and absent until the manager obtained it. A selection or
-/// certificate named without recovery, a missing or malformed selection,
-/// an unreadable file and any other value stop the start. Bug prevented: a
-/// recovery setting silently ignored, so the installation provisions a new
-/// organization or takes whichever site its certificate names.
+/// An installation is set up as a site of an existing organization only when
+/// told which way: `new` takes the organization and entries, `recover` the
+/// site as well, and the certificate file is read when named and absent
+/// until the manager obtained it. A setting the chosen way does not use, a
+/// missing or malformed one, an unreadable file and any other value stop the
+/// start. Bug prevented: a setup setting silently ignored, so the
+/// installation provisions a new organization or takes whichever site its
+/// certificate names.
 #[tokio::test]
-async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recovery() {
+async fn site_setup_reads_the_settings_of_the_chosen_way_only() {
+    use sid::site_setup::SetupSite;
     let participants: Arc<dyn sid_fed::recipient::PresentedIdentities> = Arc::new(
         classical_recipient(Arc::new(
             sid_storage::sqlite::SqliteBackend::new_in_memory()
@@ -983,29 +985,37 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
     );
     let organization = uuid::Uuid::now_v7().to_string();
     let site = uuid::Uuid::now_v7().to_string();
-    let selected = SiteRecoverySettings {
-        enabled: Some("true"),
+    let selected = SiteSetupSettings {
+        mode: Some("recover"),
         organization: Some(&organization),
         site: Some(&site),
         mounts: Some("https://b.sid.example.com, https://b.sid.example.com/work"),
         certificate: None,
         admissions: None,
     };
-    let recovery = |settings| site_recovery(settings, &participants);
+    let setup = |settings| site_setup(settings, &participants);
 
-    assert!(recovery(SiteRecoverySettings::default()).unwrap().is_none());
-    assert!(
-        recovery(SiteRecoverySettings {
-            enabled: Some("false"),
-            ..Default::default()
-        })
-        .unwrap()
-        .is_none()
-    );
-    let pending = recovery(selected).unwrap().unwrap();
+    assert!(setup(SiteSetupSettings::default()).unwrap().is_none());
+    let added = SiteSetupSettings {
+        mode: Some("new"),
+        site: None,
+        ..selected
+    };
+    let new = setup(added).unwrap().unwrap();
+    assert_eq!(new.organization.to_string(), organization);
+    assert_eq!(new.site, SetupSite::New);
+    assert_eq!(new.mounts.len(), 2);
+    assert_eq!(new.certificate, None);
+    let pending = setup(selected).unwrap().unwrap();
     assert_eq!(pending.certificate, None);
-    assert_eq!(pending.selected.organization.to_string(), organization);
-    assert_eq!(pending.selected.site.to_string(), site);
+    assert_eq!(pending.organization.to_string(), organization);
+    assert_eq!(
+        pending.site,
+        SetupSite::Registered {
+            site: uuid::Uuid::parse_str(&site).unwrap(),
+            admissions: None,
+        }
+    );
     assert_eq!(
         pending
             .mounts
@@ -1027,7 +1037,7 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
     let file = dir.join("participant.der");
     std::fs::write(&file, [0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
     let path = file.to_str().unwrap();
-    let given = recovery(SiteRecoverySettings {
+    let given = setup(SiteSetupSettings {
         certificate: Some(path),
         ..selected
     })
@@ -1067,24 +1077,29 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
         .encode_to_vec(),
     )
     .unwrap();
-    let recorded = recovery(SiteRecoverySettings {
+    let SetupSite::Registered {
+        admissions: Some(recorded),
+        ..
+    } = setup(SiteSetupSettings {
         admissions: record.to_str(),
         ..selected
     })
     .unwrap()
     .unwrap()
-    .admissions
-    .unwrap();
+    .site
+    else {
+        panic!("the record is read");
+    };
     assert_eq!(recorded.organization.into_uuid(), org_uuid);
     assert_eq!(recorded.site.to_string(), site);
     assert_eq!(
         recorded.entries,
         [
-            sid::site_recovery::RecordedEntry {
+            sid::site_setup::RecordedEntry {
                 mount: "https://b.sid.example.com/".into(),
                 statement: Some(vec![1, 2, 3]),
             },
-            sid::site_recovery::RecordedEntry {
+            sid::site_setup::RecordedEntry {
                 mount: "https://b.sid.example.com/work".into(),
                 statement: None,
             },
@@ -1105,71 +1120,84 @@ async fn site_recovery_setting_reads_the_selection_and_certificate_only_in_recov
 
     let missing = dir.join("missing.der");
     for refused in [
-        SiteRecoverySettings {
+        SiteSetupSettings {
             mounts: None,
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             mounts: Some("https://b.sid.example.com, b.sid.example.com"),
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             mounts: selected.mounts,
-            enabled: None,
-            organization: None,
-            site: None,
             ..Default::default()
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
+            site: Some(&site),
+            ..added
+        },
+        SiteSetupSettings {
+            admissions: record.to_str(),
+            ..added
+        },
+        SiteSetupSettings {
+            organization: None,
+            ..added
+        },
+        SiteSetupSettings {
+            mounts: None,
+            ..added
+        },
+        SiteSetupSettings {
             admissions: record.to_str(),
             ..Default::default()
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             admissions: silent.to_str(),
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             admissions: garbage.to_str(),
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             admissions: missing.to_str(),
             ..selected
         },
-        SiteRecoverySettings {
-            enabled: None,
+        SiteSetupSettings {
+            mode: None,
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             certificate: Some(path),
             ..Default::default()
         },
-        SiteRecoverySettings {
-            enabled: Some("yes"),
+        SiteSetupSettings {
+            mode: Some("true"),
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             organization: None,
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             site: None,
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             organization: Some("acme"),
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             site: Some("root"),
             ..selected
         },
-        SiteRecoverySettings {
+        SiteSetupSettings {
             certificate: missing.to_str(),
             ..selected
         },
     ] {
-        assert!(recovery(refused).is_err(), "{refused:?}");
+        assert!(setup(refused).is_err(), "{refused:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

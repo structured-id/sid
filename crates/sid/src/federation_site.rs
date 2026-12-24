@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::site_recovery::RecordedAdmissions;
+use crate::site_setup::RecordedAdmissions;
 use sid_authn::caller::{Caller, CallerError};
 use sid_authn::instance_secret::{self, InstanceSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
@@ -43,6 +43,10 @@ use sid_plugin::storage::StorageBackend;
 /// How long a site's registration invitation is good for: it is handed to
 /// the platform at once, not kept.
 const INVITATION_VALIDITY: Duration = Duration::from_secs(5 * 60);
+
+/// How long a site's freshness question stands: it is answered at once. Well
+/// within what a source accepts, so clocks that differ a little agree on it.
+const FRESHNESS_VALIDITY: Duration = Duration::from_secs(2 * 60);
 
 /// How many times a certificate is held again when another one lands
 /// between its read and its write.
@@ -167,7 +171,7 @@ pub enum FederationSiteError {
     /// The platform's record brought with the certificate is not this
     /// site's.
     #[error(transparent)]
-    Record(#[from] crate::site_recovery::RecordError),
+    Record(#[from] crate::site_setup::RecordError),
     /// A record was brought while no settings wait for comparison: it would
     /// go unused.
     #[error("no login settings wait for comparison with the platform's record")]
@@ -394,9 +398,9 @@ impl FederationSite {
             return Err(FederationSiteError::NothingToCompare);
         }
         let accepted = self.accept(&certificate, &chain, SystemTime::now()).await?;
-        let platform = crate::site_recovery::platform_record(
+        let platform = crate::site_setup::platform_record(
             self.identities.as_ref(),
-            crate::site_recovery::SelectedSite {
+            crate::site_setup::CertifiedSite {
                 organization: self.organization,
                 site: accepted.participant.site,
             },
@@ -645,6 +649,73 @@ impl FederationSite {
             statement: signed,
             condition: statement.held_disclosure.map(|_| payload),
         })
+    }
+
+    /// The site's signed question whether `held`, the answer it verified for
+    /// the Binding known at `issuer` to its client `client_id`, still stands
+    /// for `claims`, with what its answer is applied by. None when the
+    /// evidence of the copy cannot be read: there is nothing to ask about.
+    pub async fn sign_freshness_request(
+        &self,
+        (issuer, client_id): (&str, &str),
+        held: &HeldAnswer,
+        claims: &[sid_core::models::consent::ClaimRequest],
+        now: SystemTime,
+    ) -> Result<Option<(Vec<u8>, sid_fed::claim_freshness::PendingCheck)>, FederationSiteError>
+    {
+        use base64::Engine as _;
+        use sid_fed::claim_freshness::{
+            FreshnessRequest, PendingCheck, request_digest, sealed_request,
+        };
+        let enrollment = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self
+            .accept(&enrollment.certificate, &enrollment.chain, now)
+            .await?;
+        let recipient = accepted.participant.organization;
+        let mut claims: Vec<sid_fed::disclosure_request::RequestedClaim> =
+            claims.iter().map(Into::into).collect();
+        claims.sort_by(|a, b| a.name.cmp(&b.name));
+        let not_after = (now + FRESHNESS_VALIDITY)
+            .min(accepted.until)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+            .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))?;
+        let Some(request) = (FreshnessRequest {
+            organization: recipient,
+            site: accepted.participant.site,
+            issuer: issuer.to_owned(),
+            client_id: client_id.to_owned(),
+            binding: held.binding,
+            source: held.source,
+            nonce: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(rand::random::<[u8; 32]>()),
+            not_after,
+            claims,
+            held_disclosure: [0; 32],
+            certificate: enrollment.certificate,
+            chain: enrollment.chain,
+        })
+        .about(held, recipient) else {
+            return Ok(None);
+        };
+        let key = self.key().await?;
+        let signed = sealed_request(&request.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })?;
+        let digest = request_digest(&signed);
+        Ok(Some((
+            signed,
+            PendingCheck {
+                request,
+                digest,
+                recipient,
+            },
+        )))
     }
 
     /// The statements of every entry the held certificate lists, signed now

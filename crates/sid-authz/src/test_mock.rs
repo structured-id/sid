@@ -1469,6 +1469,12 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Option<sid_core::models::ServiceBinding>> {
         unimplemented!()
     }
+    async fn service_binding_by_id(
+        &self,
+        _: sid_core::models::BindingId,
+    ) -> Result<Option<sid_core::models::ServiceBinding>> {
+        unimplemented!()
+    }
     async fn list_service_bindings(
         &self,
         _: ProfileId,

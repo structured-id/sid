@@ -21,9 +21,7 @@ use std::sync::Arc;
 
 /// The installation organization's local issuer in `storage`.
 async fn issuer(storage: &PostgresBackend) -> OidcIssuer {
-    let org = sid_authn::instance_org::ensure(storage, "sid.example.com")
-        .await
-        .unwrap();
+    let org = sid_authn::instance_org::ensure(storage).await.unwrap();
     let now = Timestamp::from_millisecond(Timestamp::now().as_millisecond()).unwrap();
     let handle = IssuerHandle::generate();
     let issuer = OidcIssuer {

@@ -108,9 +108,10 @@ pub(crate) fn sign_in(storage: Arc<dyn StorageBackend>) -> SignIn {
 /// The OAuth endpoints of an installation of organization `installation_org`
 /// over `storage`, under the CE default login policy, verifying federation
 /// sites' admissions with `site_evidence` and making own Profiles' proofs
-/// with `presentations`.
+/// with `presentations`. `base` is the installation's base issuer.
 pub(crate) fn oauth(
     storage: Arc<dyn StorageBackend>,
+    base: &sid_core::models::OidcIssuer,
     installation_org: sid_core::models::OrgId,
     site_evidence: Arc<dyn sid_fed::recipient::PresentedIdentities>,
     presentations: Arc<dyn crate::oauth::OwnPresentations>,
@@ -130,10 +131,9 @@ pub(crate) fn oauth(
     let mut oauth = crate::oauth::OAuth::new(crate::oauth::OAuthParts {
         oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
         jwt: Some(Arc::new(jwt)),
-        issuers: Arc::new(sid_authn::issuer::IssuerRegistry::new(
-            storage.clone(),
-            keys(),
-        )),
+        issuers: Arc::new(
+            sid_authn::issuer::IssuerRegistry::new(storage.clone(), keys()).with_base_issuer(base),
+        ),
         installation_org,
         authz: Arc::new(sid_authz::CeAuthzEngine::new(storage.clone())),
         revocation: revocation.clone(),

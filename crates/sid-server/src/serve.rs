@@ -428,6 +428,20 @@ impl CeServices {
             ))
             .await;
 
+        // Only an installation whose own Profiles sign in elsewhere with a
+        // proof has fields another installation can ask about.
+        if c.auth_svc.oauth().answers_claim_freshness() {
+            services
+                .add(
+                    sid_proto::sid::v1::federation::claim_freshness_service_server::ClaimFreshnessServiceServer::new(
+                        crate::grpc::claim_freshness_service::ClaimFreshnessServiceImpl::new(
+                            c.auth_svc.clone(),
+                        ),
+                    ),
+                )
+                .await;
+        }
+
         // Password operations are served once the ZKPP keys are ready; a
         // deployment's readiness names them when it serves them.
         services
@@ -449,21 +463,14 @@ impl CeServices {
         #[cfg(feature = "scim")]
         {
             // One SCIM service: typed for gRPC callers, and behind the RFC 7644
-            // HTTP endpoint SCIM clients use. Its logins carry the
-            // organization's proven domain: without one there is none to
-            // serve until the installation opens again with it.
-            match scim_service(c).await? {
-                Some(scim) => {
-                    let scim = std::sync::Arc::new(scim);
-                    services
-                        .add(ScimProtocolServiceServer::new(
-                            sid_scim::protocol::ScimProtocolServiceImpl::new(scim.clone()),
-                        ))
-                        .await;
-                    services.add(ScimServiceServer::from_arc(scim)).await;
-                }
-                None => info!("SCIM inbound provisioning waits for a proven organization domain"),
-            }
+            // HTTP endpoint SCIM clients use.
+            let scim = std::sync::Arc::new(scim_service(c).await?);
+            services
+                .add(ScimProtocolServiceServer::new(
+                    sid_scim::protocol::ScimProtocolServiceImpl::new(scim.clone()),
+                ))
+                .await;
+            services.add(ScimServiceServer::from_arc(scim)).await;
             services
                 .add(ProvisioningServiceServer::new(
                     crate::grpc::provisioning_service::ProvisioningServiceImpl::new(
@@ -599,13 +606,9 @@ fn scim_server_url(c: &CeComponents) -> anyhow::Result<String> {
 }
 
 /// The SCIM endpoint: a connector authenticates by its SCIM bearer or by an
-/// access token of the SCIM resource from its issuer. None while the
-/// organization has no proven domain to form its logins with.
+/// access token of the SCIM resource from its issuer.
 #[cfg(feature = "scim")]
-async fn scim_service(c: &CeComponents) -> anyhow::Result<Option<sid_scim::grpc::ScimServiceImpl>> {
-    let Some(org_ctx) = sid_scim::mapping::ScimOrgContext::installation(&c.organization) else {
-        return Ok(None);
-    };
+async fn scim_service(c: &CeComponents) -> anyhow::Result<sid_scim::grpc::ScimServiceImpl> {
     let tokens = sid_authn::resource_token::ResourceTokenVerifier::new(
         c.issuers.clone(),
         c.scim_issuer.clone(),
@@ -613,18 +616,15 @@ async fn scim_service(c: &CeComponents) -> anyhow::Result<Option<sid_scim::grpc:
     )
     .await
     .map_err(|e| anyhow::anyhow!("SCIM resource token keys: {e}"))?;
-    let base_url = scim_server_url(c)?;
-    Ok(Some(
-        sid_scim::grpc::ScimServiceImpl::new(
-            c.storage.clone(),
-            org_ctx,
-            base_url,
-            c.scim_directory,
-            c.authz_engine.clone(),
-            c.revocation_cache.clone(),
-        )
-        .with_access_tokens(std::sync::Arc::new(tokens)),
-    ))
+    Ok(sid_scim::grpc::ScimServiceImpl::new(
+        c.storage.clone(),
+        sid_scim::mapping::ScimOrgContext::installation(&c.organization),
+        scim_server_url(c)?,
+        c.scim_directory,
+        c.authz_engine.clone(),
+        c.revocation_cache.clone(),
+    )
+    .with_access_tokens(std::sync::Arc::new(tokens)))
 }
 
 /// Configured targets that cannot be loaded or served stop startup: running

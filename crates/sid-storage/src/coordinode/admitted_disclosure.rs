@@ -5,7 +5,7 @@
 
 use coordinode_core::graph::types::Value;
 use sid_core::models::ProfileId;
-use sid_core::models::admitted_disclosure::AdmittedDisclosure;
+use sid_core::models::admitted_disclosure::{AdmittedDisclosure, SourceAuthority};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::profile::profile_value;
@@ -17,7 +17,7 @@ fn corrupt(what: &str) -> SidError {
 
 pub(super) const FIELDS: &str = "d.revision AS revision, d.complete AS complete, d.root AS root,
      d.assurance AS assurance, d.values AS values, d.decisions AS decisions,
-     d.source AS source";
+     d.source AS source, d.source_authority AS source_authority";
 
 /// The kept disclosure of `profile` in `row`.
 pub(super) fn kept(row: &super::Row, profile: ProfileId) -> SidResult<AdmittedDisclosure> {
@@ -33,10 +33,21 @@ pub(super) fn kept(row: &super::Row, profile: ProfileId) -> SidResult<AdmittedDi
             .ok_or_else(|| corrupt("values"))?,
         decisions: AdmittedDisclosure::decisions_from_bytes(&get_bytes(row, "decisions")?)
             .ok_or_else(|| corrupt("decisions"))?,
-        // An empty value stands for a Personal Binding, which has no source.
-        source: match get_bytes(row, "source")? {
-            bytes if bytes.is_empty() => None,
-            bytes => Some(uuid::Uuid::from_slice(&bytes).map_err(|_| corrupt("source"))?),
+        // Two empty values stand for a Personal Binding, which has no source.
+        source: match (
+            get_bytes(row, "source")?,
+            get_bytes(row, "source_authority")?,
+        ) {
+            (organization, certificate) if organization.is_empty() && certificate.is_empty() => {
+                None
+            }
+            (organization, certificate) => Some(SourceAuthority {
+                organization: uuid::Uuid::from_slice(&organization)
+                    .map_err(|_| corrupt("source"))?,
+                certificate: certificate
+                    .try_into()
+                    .map_err(|_| corrupt("source authority"))?,
+            }),
         },
     })
 }
@@ -59,7 +70,16 @@ fn values(disclosure: &AdmittedDisclosure) -> SidResult<Params> {
             Value::Binary(
                 disclosure
                     .source
-                    .map(|source| source.as_bytes().to_vec())
+                    .map(|source| source.organization.as_bytes().to_vec())
+                    .unwrap_or_default(),
+            ),
+        )
+        .with(
+            "source_authority",
+            Value::Binary(
+                disclosure
+                    .source
+                    .map(|source| source.certificate.to_vec())
                     .unwrap_or_default(),
             ),
         )
@@ -128,7 +148,8 @@ impl CoordinodeBackend {
                 "MATCH (d:SidAdmittedDisclosure) WHERE d.profile_id = $id
                  SET d.revision = $revision, d.complete = $complete, d.root = $root,
                      d.assurance = $assurance, d.values = $values, d.decisions = $decisions,
-                     d.source = $source, d.updated_at = $now
+                     d.source = $source, d.source_authority = $source_authority,
+                     d.updated_at = $now
                  RETURN d.profile_id AS id",
                 values(&disclosure)?,
             )?;
@@ -140,7 +161,7 @@ impl CoordinodeBackend {
                     "CREATE (d:SidAdmittedDisclosure {profile_id: $id, revision: $revision,
                          complete: $complete, root: $root, assurance: $assurance,
                          values: $values, decisions: $decisions, source: $source,
-                         updated_at: $now})",
+                         source_authority: $source_authority, updated_at: $now})",
                     values(&disclosure)?,
                 )?;
             }

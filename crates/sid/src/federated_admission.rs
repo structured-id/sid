@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use sid_authn::federated_entry::Returned;
 use sid_core::models::admitted_disclosure::{
     AdmittedDisclosure, AdmittedValue, AdmittedVerification, FieldEvidence, KeptClaim, MergeError,
-    Merged, Presented, PresentedUse,
+    Merged, Presented, PresentedUse, SourceAuthority,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
@@ -193,6 +193,21 @@ pub fn use_scope(client_id: &str, resource: Option<&str>) -> [u8; 32] {
     digest.finalize().into()
 }
 
+/// The issuer and the Binding `principal` signs `profile` in by; none for a
+/// principal of another kind or not assigned to it.
+pub(crate) fn federated_subject(
+    principal: &sid_core::models::Principal,
+    profile: ProfileId,
+) -> Option<(&str, Uuid)> {
+    if principal.principal_type != PrincipalType::FederatedSubject
+        || principal.assigned_profile_id != Some(profile)
+    {
+        return None;
+    }
+    let (issuer, subject) = sid_core::models::federated_subject_parts(&principal.value)?;
+    Some((issuer, Uuid::parse_str(subject).ok()?))
+}
+
 /// The held answer a new entry through the connection of `issuer` may offer
 /// for the use `scope`, handed to the entry signer as it is: only when this
 /// installation's session `session`, one the caller found may still
@@ -216,12 +231,8 @@ pub async fn held_offer(
         .await
         .map_err(unavailable)?;
     let Some(subject) = principals.iter().find_map(|p| {
-        let (of, subject) = sid_core::models::federated_subject_parts(&p.value)?;
-        (p.principal_type == PrincipalType::FederatedSubject
-            && p.assigned_profile_id == Some(session.profile_id)
-            && of == issuer)
-            .then(|| Uuid::parse_str(subject).ok())
-            .flatten()
+        let (of, subject) = federated_subject(p, session.profile_id)?;
+        (of == issuer).then_some(subject)
     }) else {
         return Ok(None);
     };
@@ -415,9 +426,9 @@ pub struct Admitted {
     pub root: [u8; 32],
     /// The assurance level the accepted passport states.
     pub assurance: AssuranceLevel,
-    /// The organization the accepted passport names as its source; none
-    /// for a Personal Binding.
-    pub source: Option<Uuid>,
+    /// The organization the accepted passport names as its source, with the
+    /// authority it was issued under; none for a Personal Binding.
+    pub source: Option<SourceAuthority>,
     /// The exact evidence the presentation carried inline, kept with the
     /// snapshot once the session commits; none for a reference or identity
     /// alone.
@@ -744,7 +755,7 @@ pub async fn admit(
         declined,
         root: accepted.passport.merkle_root,
         assurance: accepted.passport.assurance_level,
-        source: accepted.passport.source_org,
+        source: accepted.source,
         held,
         asked: returned.claims.to_vec(),
         use_scope: returned.use_scope,

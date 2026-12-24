@@ -68,7 +68,7 @@ async fn served() -> Served {
         .ensure_system_project(AuditEntry::system("project.ensure_system", "system").into())
         .await
         .unwrap();
-    let org = sid_authn::instance_org::ensure(storage.as_ref(), "sid.example.com")
+    let org = sid_authn::instance_org::ensure(storage.as_ref())
         .await
         .unwrap()
         .id;

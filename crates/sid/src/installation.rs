@@ -44,19 +44,21 @@ pub struct InstallationSettings {
 /// How an open finds the installation's organization and issuer.
 #[derive(Clone)]
 pub enum IssuerSelection {
-    /// The organization named by `issuer`'s host and the base issuer at
-    /// that root, created on the first start and kept after: a standalone
-    /// or embedded installation provisions itself. The URL must have a host.
+    /// The implicit Community organization and its base issuer at `issuer`,
+    /// created on the first start and kept after: a standalone or embedded
+    /// installation provisions itself. The URL must have a host; that host
+    /// is an address, never the organization's domain.
     ProvisionAtRoot { issuer: Url },
-    /// The base issuer at `issuer`, for a registered federation site resumed
-    /// on an empty store: the organization is the one the platform certified
-    /// this installation's new site key for, never a new one. Until that
+    /// The base issuer at `issuer`, for an empty store set up as a site of an
+    /// existing organization, a new one or a registered one resumed: the
+    /// organization is the chosen one the platform certified this
+    /// installation's new site key for, never a new one. Until that
     /// certificate is given and accepted the open refuses with what the
     /// organization's manager needs. A store already holding an organization
     /// opens as [`ProvisionAtRoot`](Self::ProvisionAtRoot) would.
-    RecoverAtRoot {
+    ExistingOrganizationAtRoot {
         issuer: Url,
-        recovery: crate::site_recovery::SiteRecovery,
+        setup: crate::site_setup::SiteSetup,
     },
     /// Only what the installation's preparation registered: the stored
     /// organization and its issuer, which must carry this handle; the issuer
@@ -137,7 +139,7 @@ pub enum InstallationError {
     },
     #[error("OPAQUE server setup: {0}")]
     Opaque(#[source] sid_authn::opaque::server_setup::ServerSetupError),
-    #[error("the issuer {0} has no host to name the installation's organization")]
+    #[error("the issuer {0} has no host")]
     IssuerHost(Url),
     #[error("the installation has a local administrator: it is self-managed")]
     LocalAdministrator,
@@ -151,13 +153,17 @@ pub enum InstallationError {
     /// registered with.
     #[error("the stored issuer {stored} is not the registered issuer {registered}")]
     IssuerMismatch { stored: String, registered: String },
-    /// The site is not recovered yet, or its certificate is refused.
+    /// The installation is not set up as its site yet, or its certificate is
+    /// refused.
     #[error(transparent)]
-    SiteRecovery(#[from] crate::site_recovery::SiteRecoveryError),
-    /// A store part way through a site recovery opened to provision a new
-    /// organization: it stays in recovery instead.
-    #[error("the store is part way through a site recovery: open it to recover the site")]
-    RecoveryUnfinished,
+    SiteSetup(#[from] crate::site_setup::SiteSetupError),
+    /// A store part way through a site setup opened to provision a new
+    /// organization: it stays in setup instead.
+    #[error(
+        "the store is part way through its setup as a site of an existing organization: \
+         open it with that setup"
+    )]
+    SiteSetupUnfinished,
 }
 
 fn store(step: &'static str) -> impl FnOnce(sid_core::Error) -> InstallationError {
@@ -193,20 +199,19 @@ impl Installation {
     ) -> Result<Self, InstallationError> {
         // A registered installation is checked against its store before
         // anything is written there: a store that is not the registered one
-        // is refused unchanged. A self-provisioning one is named by its root.
+        // is refused unchanged. A self-provisioning one needs a root with a
+        // host.
         let selection = match &settings.issuer_selection {
             IssuerSelection::Registered(handle) => {
                 Selected::Registered(registered_binding(storage.as_ref(), handle).await?)
             }
             IssuerSelection::ProvisionAtRoot { issuer } => Selected::AtRoot {
-                domain: root_domain(issuer)?,
-                issuer: issuer.clone(),
-                recovery: None,
+                issuer: with_host(issuer)?,
+                setup: None,
             },
-            IssuerSelection::RecoverAtRoot { issuer, recovery } => Selected::AtRoot {
-                domain: root_domain(issuer)?,
-                issuer: issuer.clone(),
-                recovery: Some(recovery.clone()),
+            IssuerSelection::ExistingOrganizationAtRoot { issuer, setup } => Selected::AtRoot {
+                issuer: with_host(issuer)?,
+                setup: Some(setup.clone()),
             },
         };
         // The field keys open before anything is written: a custody whose
@@ -256,34 +261,23 @@ impl Installation {
         let organization = match &selection {
             Selected::AtRoot {
                 issuer,
-                recovery: Some(recovery),
-                ..
+                setup: Some(setup),
             } => {
                 // An installation provisioned at its root serves exactly its
                 // base issuer there, the address FederationSite::served
                 // derives from the stored issuer after start.
-                let served = [crate::site_recovery::base_issuer_entry(issuer)?];
-                crate::site_recovery::recover(
-                    storage.as_ref(),
-                    key_manager.as_ref(),
-                    issuer,
-                    &served,
-                    recovery,
-                )
-                .await?
+                let served = [crate::site_setup::base_issuer_entry(issuer)?];
+                crate::site_setup::set_up(storage.as_ref(), key_manager.as_ref(), &served, setup)
+                    .await?
             }
-            Selected::AtRoot {
-                domain,
-                recovery: None,
-                ..
-            } => {
-                if crate::site_recovery::unfinished(storage.as_ref())
+            Selected::AtRoot { setup: None, .. } => {
+                if crate::site_setup::unfinished(storage.as_ref())
                     .await
                     .map_err(store("installation organization"))?
                 {
-                    return Err(InstallationError::RecoveryUnfinished);
+                    return Err(InstallationError::SiteSetupUnfinished);
                 }
-                sid_authn::instance_org::ensure(storage.as_ref(), domain)
+                sid_authn::instance_org::ensure(storage.as_ref())
                     .await
                     .map_err(store("installation organization"))?
             }
@@ -403,30 +397,29 @@ impl Installation {
     }
 }
 
-/// The organization and issuer a registered installation's preparation
-/// stored, its issuer carrying `handle`. A store missing either, or whose
-/// issuer carries another handle, is not the registered installation.
 /// What an open selected before writing: the registered organization and
-/// issuer, or the root a self-provisioning installation is named by.
+/// issuer, or the root a self-provisioning installation is served at.
 enum Selected {
     Registered((Organization, OidcIssuer)),
     AtRoot {
-        domain: String,
         issuer: Url,
-        /// The registered site to resume on an empty store, instead of a
-        /// new organization.
-        recovery: Option<crate::site_recovery::SiteRecovery>,
+        /// The site of an existing organization an empty store is set up
+        /// as, instead of a new organization.
+        setup: Option<crate::site_setup::SiteSetup>,
     },
 }
 
-/// The host naming the organization of an installation at `issuer`.
-fn root_domain(issuer: &Url) -> Result<String, InstallationError> {
-    issuer
-        .host_str()
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| InstallationError::IssuerHost(issuer.clone()))
+/// `issuer`, when it has a host to serve an installation at.
+fn with_host(issuer: &Url) -> Result<Url, InstallationError> {
+    if issuer.host().is_none() {
+        return Err(InstallationError::IssuerHost(issuer.clone()));
+    }
+    Ok(issuer.clone())
 }
 
+/// The organization and issuer a registered installation's preparation
+/// stored, its issuer carrying `handle`. A store missing either, or whose
+/// issuer carries another handle, is not the registered installation.
 async fn registered_binding(
     storage: &dyn StorageBackend,
     handle: &sid_core::models::oidc_issuer::IssuerHandle,

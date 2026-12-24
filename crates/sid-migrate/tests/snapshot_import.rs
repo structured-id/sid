@@ -283,7 +283,7 @@ async fn a_passkey_signs_in_on_the_target_without_registering_again() {
 
     const RP: &str = "sid.example.com";
     const ORIGIN: &str = "https://sid.example.com";
-    let org = sid_core::models::Organization::implicit_community(RP);
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "passkey-transfer").into();
     let profile = Profile::new(Some("passkey-transfer"));
@@ -376,7 +376,7 @@ async fn opaque_login_survives_serialized_transfer_and_restart() {
     use std::sync::Arc;
 
     use sid_plugin::history_keys::HistoryKeyStore;
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let installation_id = *org.id.as_bytes();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "opaque-restore").into();
@@ -908,7 +908,7 @@ async fn restored_history_refuses_passwords_from_active_and_rotated_epochs() {
             .await
     }
 
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let installation_id = *org.id.as_bytes();
     let source = installation(&org).await;
     let profile = Profile::new(Some("restore-enforcement"));
@@ -1271,7 +1271,7 @@ fn sealed_epoch(
 #[tokio::test]
 async fn password_history_survives_migration() {
     use sid_plugin::history_keys::HistoryKeyStore;
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     let profile = Profile::new(Some("history-migration"));
     let ctx = || AuditEntry::system("test", "history").into();
@@ -1427,7 +1427,7 @@ async fn password_history_survives_migration() {
 async fn history_transfer_refuses_a_different_authority() {
     let source = SqliteBackend::new_in_memory().await.unwrap();
     let ctx = || AuditEntry::system("test", "authority").into();
-    let org = sid_core::models::Organization::implicit_community("source.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     source
         .insert_instance_organization(&org, ctx())
         .await
@@ -1435,10 +1435,7 @@ async fn history_transfer_refuses_a_different_authority() {
     let profile = Profile::new(Some("authority-transfer"));
     source.create_profile(&profile, ctx()).await.unwrap();
     let snapshot = export(&source).await.unwrap();
-    let target = installation(&sid_core::models::Organization::implicit_community(
-        "other.example.com",
-    ))
-    .await;
+    let target = installation(&sid_core::models::Organization::implicit_community()).await;
     assert!(matches!(
         import(&target, &snapshot).await,
         Err(SnapshotError::Target(_))
@@ -1453,7 +1450,7 @@ async fn history_transfer_refuses_a_different_authority() {
 #[tokio::test]
 async fn a_registered_profile_moves_with_its_contacts() {
     use sid_core::models::*;
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = installation(&org).await;
     let profile = Profile::new(Some("registered"));
     let registration = NewRegistration::new(
@@ -1507,7 +1504,7 @@ async fn a_registered_profile_moves_with_its_contacts() {
 #[tokio::test]
 async fn pending_and_cancelled_closures_move_as_they_stand() {
     use sid_core::models::*;
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = installation(&org).await;
     let mut closures = Vec::new();
     for cancel in [false, true] {
@@ -1581,7 +1578,7 @@ async fn pending_and_cancelled_closures_move_as_they_stand() {
 /// written.
 #[tokio::test]
 async fn only_the_same_snapshot_resumes_into_an_initialized_target() {
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "resume").into();
     source
@@ -1631,7 +1628,7 @@ async fn only_the_same_snapshot_resumes_into_an_initialized_target() {
 #[tokio::test]
 async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
     use sid_core::models::*;
-    let mut org = Organization::implicit_community("sid.example.com");
+    let mut org = Organization::implicit_community();
     // A time below the microsecond, as a host clock reporting nanoseconds
     // gives it.
     org.created_at = with_nanos(org.created_at, 123_456_789);
@@ -1741,7 +1738,7 @@ async fn the_issuer_registry_and_device_bindings_move_with_the_snapshot() {
 #[tokio::test]
 async fn an_issuer_for_a_referenced_organization_moves_with_it() {
     use sid_core::models::*;
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let now = now_in(jiff::Unit::Millisecond);
     let issuer_for = |recipient_org: OrgId| {
         let handle = IssuerHandle::generate();
@@ -1812,7 +1809,7 @@ async fn an_issuer_for_a_referenced_organization_moves_with_it() {
 async fn an_archive_moves_a_snapshot_encrypted() {
     use sid_storage::snapshot::archive;
     let crypto = sid_crypto::RustCryptoPrimitives::new();
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     source
         .create_profile(
@@ -1857,7 +1854,7 @@ async fn history_key_restore_requires_the_original_external_key() {
     };
     use sid_plugin::history_keys::HistoryKeyStore;
     let keys = manager([9u8; 32]);
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "restore").into();
     let profile = Profile::new(Some("history-key-restore"));
@@ -1953,7 +1950,7 @@ async fn history_keys_move_with_the_evaluators_own_key_versions() {
         )
         .unwrap()
     };
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "custody").into();
     let profile = Profile::new(Some("evaluator-custody"));
@@ -2032,7 +2029,7 @@ async fn history_write_cutoffs_move_with_the_snapshot() {
     use sid_core::models::*;
     use sid_plugin::history_keys::HistoryKeyStore;
     let at = |micros| jiff::Timestamp::from_microsecond(micros).unwrap();
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let source = installation(&org).await;
     let credential_cutoff = at(1_790_000_000_000_000);
     let evaluator_cutoff = at(1_790_000_001_000_000);
@@ -2093,10 +2090,7 @@ async fn history_write_cutoffs_move_with_the_snapshot() {
 /// holds: the bindings move with their ids, and a second import is a no-op.
 #[tokio::test]
 async fn service_bindings_survive_migration() {
-    let source = installation(&sid_core::models::Organization::implicit_community(
-        "sid.example.com",
-    ))
-    .await;
+    let source = installation(&sid_core::models::Organization::implicit_community()).await;
     let profile = Profile::new(Some("migrating"));
     source
         .create_profile(&profile, AuditEntry::system("test", "profile").into())
@@ -2137,10 +2131,7 @@ async fn service_bindings_survive_migration() {
 async fn credentials_with_microsecond_timestamps_resume_their_import() {
     use sid_core::models::{Credential, CredentialType};
 
-    let source = installation(&sid_core::models::Organization::implicit_community(
-        "sid.example.com",
-    ))
-    .await;
+    let source = installation(&sid_core::models::Organization::implicit_community()).await;
     let profile = Profile::new(Some("microseconds"));
     source
         .create_profile(&profile, AuditEntry::system("test", "profile").into())
@@ -2202,7 +2193,7 @@ async fn applications_resources_and_access_survive_migration() {
         ResourceState,
     };
 
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let handle = IssuerHandle::generate();
     let now = now_in(jiff::Unit::Millisecond);
     let issuer = OidcIssuer {
@@ -2414,7 +2405,7 @@ async fn a_snapshot_with_mappings_that_break_field_ownership_is_refused() {
         Organization, ProjectId,
     };
 
-    let org = Organization::implicit_community("sid.example.com");
+    let org = Organization::implicit_community();
     let handle = IssuerHandle::generate();
     let now = now_in(jiff::Unit::Millisecond);
     let issuer = OidcIssuer {
@@ -2619,10 +2610,7 @@ async fn work_claimed_at_the_source_verifies_once_restored() {
     use sid_core::models::{NewWork, WorkKind, WorkState};
     use sid_plugin::WorkStore;
 
-    let source = installation(&sid_core::models::Organization::implicit_community(
-        "sid.example.com",
-    ))
-    .await;
+    let source = installation(&sid_core::models::Organization::implicit_community()).await;
     let kind = WorkKind::new("snapshot_probe").unwrap();
     let work = NewWork::new(kind.clone(), vec![]);
     source.enqueue_work(&work).await.unwrap();
@@ -2720,10 +2708,7 @@ async fn administrative_assignments_survive_migration() {
         RoleAssignment, RoleAssignmentPrincipal,
     };
 
-    let source = installation(&sid_core::models::Organization::implicit_community(
-        "sid.example.com",
-    ))
-    .await;
+    let source = installation(&sid_core::models::Organization::implicit_community()).await;
     let ctx = || -> MutationContext { AuditEntry::system("test", "admin").into() };
     source.ensure_system_project(ctx()).await.unwrap();
     let mut working = Role::new(ProjectId::SYSTEM, "editor", "Editor");
@@ -2843,7 +2828,7 @@ async fn a_resumed_import_refuses_a_changed_target_record() {
         Device, DeviceType, ImpersonationGrant, ImpersonationTargetType, MachineOwner, MachineUser,
         ProfileMetadata, ProjectId,
     };
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "changed").into();
     let profile = Profile::new(Some("changed-owner"));
@@ -2924,7 +2909,7 @@ async fn a_resumed_import_refuses_a_changed_target_record() {
 #[tokio::test]
 async fn a_resumed_import_restores_one_of_a_members_groups() {
     use sid_core::models::{Group, GroupMember, ProjectId};
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "groups").into();
     let profile = Profile::new(Some("two-groups"));
@@ -2976,7 +2961,7 @@ async fn a_resumed_import_restores_one_of_a_members_groups() {
 async fn dependents_listed_first_restore_after_their_references() {
     use sid_core::models::{Group, ProjectId, Session};
     use sid_plugin::GrantStore;
-    let org = sid_core::models::Organization::implicit_community("sid.example.com");
+    let org = sid_core::models::Organization::implicit_community();
     let source = installation(&org).await;
     let ctx = || AuditEntry::system("test", "order").into();
     let profile = Profile::new(Some("ordered"));
@@ -3090,10 +3075,7 @@ async fn a_completed_claim_restores_its_prepared_work() {
     };
 
     // The source prepares its account and the claim enrolls it.
-    let source = installation(&sid_core::models::Organization::implicit_community(
-        "sid.example.com",
-    ))
-    .await;
+    let source = installation(&sid_core::models::Organization::implicit_community()).await;
     let work = source
         .prepare_administrative_work(&empty_work(), ctx())
         .await

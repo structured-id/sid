@@ -4,7 +4,8 @@
 //! Maps SCIM 2.0 resources (RFC 7643) to SID domain models.
 //!
 //! Key rules from identity model:
-//! - SCIM `userName` → Principal(Username, `{value}#{domain}`) — federated org login
+//! - SCIM `userName` → Principal(Username), spelled as [`DirectoryLogins`] says:
+//!   qualified by the organization's proven domain, else local to the installation
 //! - SCIM `emails` → Principal(Email) — contact email as login handle
 //! - SCIM `phoneNumbers` → Principal(Phone) — contact phone as login handle
 //! - Corporate profiles start as `Provisioned` (unclaimed by their user)
@@ -12,17 +13,17 @@
 
 use jiff::Timestamp;
 use sid_core::models::{
-    DirectoryUserId, Group, GroupId, Principal, PrincipalId, PrincipalType, Profile, ProfileEmail,
-    ProfileEmailId, ProfileId, ProfileMetadata, ProfilePhone, ProfilePhoneId, ProfileStatus,
-    ProfileType, ProfileVisibility, profile_email::EmailLabel, profile_phone::PhoneLabel,
+    DirectoryLogins, DirectoryUserId, Group, GroupId, Principal, PrincipalId, PrincipalType,
+    Profile, ProfileEmail, ProfileEmailId, ProfileId, ProfileMetadata, ProfilePhone,
+    ProfilePhoneId, ProfileStatus, ProfileType, ProfileVisibility, profile_email::EmailLabel,
+    profile_phone::PhoneLabel,
 };
 use sid_proto::sid::v1 as proto;
 
-/// Context for SCIM operations: organization domain for corporate login formatting.
+/// Context for SCIM operations: whose directory it is.
 pub struct ScimOrgContext {
-    /// Organization domain (e.g., "acme.corp").
-    /// Used to construct corporate login identifiers: `{userName}#{domain}`.
-    pub org_domain: String,
+    /// How the logins made of `userName` are spelled.
+    pub logins: DirectoryLogins,
 
     /// Project ID for group scoping.
     pub project_id: sid_core::models::ProjectId,
@@ -30,14 +31,13 @@ pub struct ScimOrgContext {
 
 impl ScimOrgContext {
     /// The context of an installation whose directory belongs to `org`: its
-    /// logins carry the organization's own domain, its groups the system
-    /// project. None while the organization has proved no domain: its
-    /// logins cannot be formed.
-    pub fn installation(org: &sid_core::models::Organization) -> Option<Self> {
-        Some(Self {
-            org_domain: org.canonical_domain.clone()?,
+    /// logins are spelled as that organization's, its groups are the system
+    /// project's.
+    pub fn installation(org: &sid_core::models::Organization) -> Self {
+        Self {
+            logins: DirectoryLogins::of(org),
             project_id: sid_core::models::ProjectId::SYSTEM,
-        })
+        }
     }
 }
 
@@ -47,6 +47,10 @@ pub enum MappingError {
     /// RFC 7643 §2.4: the `primary` attribute is true for at most one value.
     #[error("{0}: more than one value is primary")]
     MultiplePrimary(&'static str),
+    /// A name local to the installation that would read as one qualified by
+    /// a domain ([`DirectoryLogins::login`]).
+    #[error("userName: '{0}' contains '#'")]
+    InvalidUserName(String),
     #[error("phoneNumbers: '{0}' is not a telephone number")]
     InvalidPhone(String),
     #[error("emails: '{0}' is not an admissible email address: {1}")]
@@ -91,13 +95,9 @@ pub fn scim_create_user_to_sid(
     let mut principals = Vec::new();
     let mut metadata = Vec::new();
 
-    // userName → Principal(Username, "{userName}#{domain}") — federated org login
+    // userName → Principal(Username), the directory's login
     if !req.user_name.is_empty() {
-        principals.push(organization_login(
-            profile_id,
-            &req.user_name,
-            &ctx.org_domain,
-        ));
+        principals.push(directory_login(profile_id, &req.user_name, &ctx.logins)?);
     }
 
     let mut emails = Vec::new();
@@ -266,12 +266,12 @@ pub fn phone_login(profile_id: ProfileId, value: &str, primary: bool) -> Princip
     )
 }
 
-/// Where and for whom a user resource is rendered: the organization domain
-/// its corporate login ends with, the base address its location is under,
-/// and the asking source's own identifier of the user, if it has one.
+/// Where and for whom a user resource is rendered: how its login is
+/// spelled, the base address its location is under, and the asking source's
+/// own identifier of the user, if it has one.
 #[derive(Debug, Clone, Copy)]
 pub struct ScimPlace<'a> {
-    pub org_domain: &'a str,
+    pub logins: &'a DirectoryLogins,
     pub base_url: &'a str,
     pub external_id: Option<&'a str>,
     /// SCIM `active` of the user: its directory relationship is active and
@@ -320,7 +320,7 @@ pub fn sid_to_scim_user(
     place: ScimPlace<'_>,
 ) -> proto::ScimUser {
     let ScimPlace {
-        org_domain,
+        logins,
         base_url,
         external_id,
         active,
@@ -332,15 +332,13 @@ pub fn sid_to_scim_user(
         ..Default::default()
     };
 
-    // Extract userName from federated username principal ({value}#{domain})
-    let domain_suffix = format!("#{}", org_domain);
-    for principal in principals {
-        if principal.principal_type == PrincipalType::Username
-            && principal.value.ends_with(&domain_suffix)
-        {
-            // Strip #domain to get userName
-            user.user_name = principal.value.trim_end_matches(&domain_suffix).to_string();
-        }
+    // userName is the name the directory's login shows.
+    if let Some(name) = principals
+        .iter()
+        .filter(|p| p.principal_type == PrincipalType::Username)
+        .find_map(|p| logins.user_name(&p.value))
+    {
+        user.user_name = name.to_owned();
     }
     // The phone numbers are the contacts, whether or not a login is made of
     // one: the set a replacement is compared with. A number a login holds is
@@ -564,13 +562,19 @@ impl ProfileExt for Profile {
     }
 }
 
-/// The organization's login of `profile_id` for SCIM `userName`:
-/// `{userName}#{domain}`, the one form a create and a rename assign.
-pub fn organization_login(profile_id: ProfileId, user_name: &str, org_domain: &str) -> Principal {
-    let value = format!("{user_name}#{org_domain}");
+/// The directory's login of `profile_id` for SCIM `userName`, the one form
+/// a create and a rename assign.
+pub fn directory_login(
+    profile_id: ProfileId,
+    user_name: &str,
+    logins: &DirectoryLogins,
+) -> Result<Principal, MappingError> {
+    let value = logins
+        .login(user_name)
+        .ok_or_else(|| MappingError::InvalidUserName(user_name.to_owned()))?;
     let mut login = corporate_contact(profile_id, PrincipalType::Username, value, true);
     login.source_field = None;
-    login
+    Ok(login)
 }
 
 #[cfg(test)]
