@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.113](https://github.com/structured-id/sid/compare/v0.2.112...v0.2.113) - 2026-12-25
+
+### Fixed
+
+- *(identity)* treat an empty name as no value ([#1229](https://github.com/structured-id/sid/pull/1229))
+
 ## [0.2.112](https://github.com/structured-id/sid/compare/v0.2.111...v0.2.112) - 2026-12-25
 
 ### Other
