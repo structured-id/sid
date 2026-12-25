@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use common::mock_storage::MockStorage;
 use sid_authn::browser_session::{BrowserCookie, BrowserSecret};
-use sid_core::models::{AuditEntry, CookieScope, WebSettings};
+use sid_core::models::{AuditEntry, CookieScope, IssuerHandle, WebSettings};
 use sid_plugin::StorageBackend;
 use sid_server::cookie_scope::CookieScopeEdge;
 use tonic::codegen::http::{self, header};
@@ -158,6 +158,74 @@ async fn a_narrowed_scope_removes_the_widened_cookie() {
     assert_eq!(
         sent,
         vec![BrowserCookie::default().clear_for_domain("sid.example.com")]
+    );
+}
+
+// Every issuer of the installation has its own session cookie, and the scope
+// covers each under its own name: a sign-in at an addressed issuer is widened
+// like the installation's, and two issuers' widened cookies sent together
+// reach the services as two cookies. Bug prevented: a session at an addressed
+// issuer lost on the subdomains the administrator included.
+#[tokio::test]
+async fn every_subdomain_widens_each_issuers_own_cookie() {
+    let storage = Arc::new(MockStorage::new());
+    with_scope(&storage, CookieScope::AllSubdomains).await;
+    let (one, two) = (
+        BrowserCookie::for_issuer(&IssuerHandle::generate()),
+        BrowserCookie::for_issuer(&IssuerHandle::generate()),
+    );
+    let (first, second) = (BrowserSecret::generate(), BrowserSecret::generate());
+    let (_, sent) = call(&storage, None, Some(one.set(&first, 600))).await;
+    assert_eq!(
+        sent,
+        vec![
+            one.for_domain(&one.set(&first, 600), "sid.example.com")
+                .unwrap(),
+            one.clear(),
+        ]
+    );
+
+    let both = format!(
+        "{}={}; {}={}",
+        one.domain_name(),
+        first.encode().as_str(),
+        two.domain_name(),
+        second.encode().as_str()
+    );
+    let (got, _) = call(&storage, Some(&both), None).await;
+    for (cookie, secret) in [(&one, &first), (&two, &second)] {
+        let read = cookie.secret(got.iter().map(String::as_str)).unwrap();
+        assert_eq!(read.hash(), secret.hash());
+    }
+}
+
+// Narrowing covers every issuer's cookie: none of the widened copies is read
+// and each is removed at the base domain. Bug prevented: an addressed
+// issuer's wide cookie lingering after the administrator narrowed the scope.
+#[tokio::test]
+async fn a_narrowed_scope_removes_each_issuers_widened_cookie() {
+    let storage = Arc::new(MockStorage::new());
+    with_scope(&storage, CookieScope::AllSubdomains).await;
+    with_scope(&storage, CookieScope::ThisHost).await;
+    let (one, two) = (
+        BrowserCookie::for_issuer(&IssuerHandle::generate()),
+        BrowserCookie::for_issuer(&IssuerHandle::generate()),
+    );
+    let sent = format!(
+        "{}={}; theme=dark; {}={}",
+        one.domain_name(),
+        BrowserSecret::generate().encode().as_str(),
+        two.domain_name(),
+        BrowserSecret::generate().encode().as_str()
+    );
+    let (got, cleared) = call(&storage, Some(&sent), None).await;
+    assert_eq!(got, vec!["theme=dark".to_owned()]);
+    assert_eq!(
+        cleared,
+        vec![
+            one.clear_for_domain("sid.example.com"),
+            two.clear_for_domain("sid.example.com"),
+        ]
     );
 }
 

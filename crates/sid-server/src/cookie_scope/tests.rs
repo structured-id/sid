@@ -24,7 +24,7 @@ fn widening_rescopes_only_the_installation_cookie() {
         &mut headers,
         "__Host-sid_account=x; Path=/; Secure; HttpOnly",
     );
-    assert!(sets(&headers, &cookie()));
+    assert_eq!(set_sessions(&headers, &cookie()), vec![cookie()]);
     widen(&mut headers, &cookie(), "sid.example.com");
     let set = set_cookies(&headers);
     let value = secret.encode();
@@ -46,7 +46,7 @@ fn widening_rescopes_only_the_installation_cookie() {
 fn other_cookies_alone_are_not_rescoped() {
     let mut headers = http::HeaderMap::new();
     append(&mut headers, "__Host-sid_account=x; Path=/");
-    assert!(!sets(&headers, &cookie()));
+    assert!(set_sessions(&headers, &cookie()).is_empty());
     widen(&mut headers, &cookie(), "sid.example.com");
     assert_eq!(set_cookies(&headers), vec!["__Host-sid_account=x; Path=/"]);
 }

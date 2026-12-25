@@ -935,7 +935,8 @@ fn assemble(
             .into_iter()
             .map(|(prefix, build)| (prefix, build(routes.clone())))
             .collect();
-        // The installation cookie reaches as far as its scope setting says.
+        // Every issuer's session cookie reaches as far as the scope setting
+        // says.
         let upstream = crate::cookie_scope::CookieScopeEdge::new(
             transcoder_upstream(routes.clone(), issuers, mounts, browser_surface),
             web_settings,

@@ -97,6 +97,28 @@ fn test_an_issuer_names_its_cookie_after_its_handle() {
     );
 }
 
+/// An issuer's cookie is recognized by its host-only and its widened name,
+/// and nothing else is taken for one: not the unsuffixed cookie, a context
+/// cookie named under a session's, or a malformed handle.
+#[test]
+fn test_an_issuers_cookie_is_known_by_its_name() {
+    let handle = sid_core::models::IssuerHandle::generate();
+    let own = BrowserCookie::for_issuer(&handle);
+    for name in [own.name().to_owned(), own.domain_name()] {
+        assert_eq!(BrowserCookie::of_issuer_named(&name), Some(own.clone()));
+    }
+    for other in [
+        "__Host-sid_session",
+        "__Host-sid_session-",
+        "__Host-sid_session-abc",
+        &format!("{}_enrollment", own.name()),
+        &format!("sid_session-{handle}"),
+        &format!("__Host-sid_account-i-{handle}"),
+    ] {
+        assert_eq!(BrowserCookie::of_issuer_named(other), None, "{other:?}");
+    }
+}
+
 /// Widened to a domain, the cookie keeps its value, lifetime and secure
 /// attributes, gains `Domain` and takes the `__Secure-` name, since browsers
 /// reject a `__Host-` cookie with `Domain` (RFC 6265bis §4.1.3.2). A removal

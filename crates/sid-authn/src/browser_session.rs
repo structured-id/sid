@@ -73,6 +73,20 @@ impl BrowserCookie {
         }
     }
 
+    /// The cookie of the issuer whose session cookie, host-only or widened to
+    /// a domain, is named `name`; none for any other cookie's name.
+    pub fn of_issuer_named(name: &str) -> Option<Self> {
+        let rest = name
+            .strip_prefix(HOST_PREFIX)
+            .or_else(|| name.strip_prefix(SECURE_PREFIX))?;
+        let handle = rest
+            .strip_prefix(DEFAULT_COOKIE_NAME.strip_prefix(HOST_PREFIX)?)?
+            .strip_prefix('-')?;
+        sid_core::models::IssuerHandle::parse(handle)
+            .ok()
+            .map(|handle| Self::for_issuer(&handle))
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
