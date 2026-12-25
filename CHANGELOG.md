@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.112](https://github.com/structured-id/sid/compare/v0.2.111...v0.2.112) - 2026-12-25
+
+### Other
+
+- *(deps)* move the CoordiNode crates to 0.19 ([#1226](https://github.com/structured-id/sid/pull/1226))
+- update Cargo.lock dependencies
+
 ## [0.2.111](https://github.com/structured-id/sid/compare/v0.2.110...v0.2.111) - 2026-12-25
 
 ### Fixed
