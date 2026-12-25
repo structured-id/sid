@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.111](https://github.com/structured-id/sid/compare/v0.2.110...v0.2.111) - 2026-12-25
+
+### Fixed
+
+- *(authn)* keep each issuer's session in its own cookie ([#1223](https://github.com/structured-id/sid/pull/1223))
+
 ## [0.2.110](https://github.com/structured-id/sid/compare/v0.2.109...v0.2.110) - 2026-12-25
 
 ### Other
