@@ -3,11 +3,6 @@
 
 [advisories]
 ignore = [
-    # chrono unmaintained (no vulnerability). This workspace no longer uses
-    # it; it stays only as a dependency of cedar-policy-core 4.15 (sid-authz)
-    # and of coordinode-query 0.9 (sid-storage). Remove once cedar drops
-    # chrono and a crates.io release of coordinode without it is taken.
-    "RUSTSEC-2026-0543",
     # curve25519-dalek AVX-512 scalar multiplication. The workspace's own
     # line is on the patched 5.1. What remains is 4.1.3 under nkeys 0.4.5
     # (async-nats), the latest nkeys release, still on ed25519-dalek 2. In
