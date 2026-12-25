@@ -15,7 +15,7 @@ use sid_core::models::{
 };
 use sid_fed::allocation::ContextAllocation;
 use sid_fed::claim_freshness::{FreshnessRequest, request_digest};
-use sid_fed::recipient::{ClassicalVerdict, Recipient};
+use sid_fed::recipient::{ClassicalVerdict, OrganizationPublications, PublishedIssuer, Recipient};
 use sid_fed::test_support::{
     ISOLATED_FIELD_PURPOSE, ORGANIZATIONS, SITE_KEY, Tree, disclosed, enroll, freshness_result,
     hold_platform, organization_ca, organization_status, site_key, site_public_key,
@@ -90,8 +90,37 @@ impl ClaimFreshnessTransport for Issuer<'_> {
     }
 }
 
+/// What the installations publish of their own authorities, by issuer; one
+/// not listed cannot be read.
+#[derive(Default)]
+struct Publications(Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>);
+
+impl Publications {
+    fn publish(&self, issuer: &str, authorities: Vec<Vec<u8>>) {
+        self.0.lock().unwrap().insert(issuer.into(), authorities);
+    }
+}
+
+#[async_trait::async_trait]
+impl OrganizationPublications for Publications {
+    async fn issuer_status(
+        &self,
+        _organization: Uuid,
+        _issuer: &[u8],
+        _discovered: &[sid_fed::participant::Mount],
+    ) -> Result<Option<PublishedIssuer>, String> {
+        Ok(None)
+    }
+
+    async fn authorities(&self, issuer: &str) -> Result<Vec<Vec<u8>>, String> {
+        let published = self.0.lock().unwrap();
+        published.get(issuer).cloned().ok_or("down".to_owned())
+    }
+}
+
 struct Installed {
     storage: Arc<dyn StorageBackend>,
+    publications: Arc<Publications>,
     recipient: Arc<Recipient>,
     site: FederationSite,
     profile: ProfileId,
@@ -100,6 +129,8 @@ struct Installed {
 
 /// An enrolled installation connected to [`ISSUER`], registered for
 /// `registered`, that keeps the given name of an identity `held_of` issued.
+/// An installation registered for an organization publishes the authority
+/// that organization's fixtures issue under.
 async fn installed(registered: Option<Uuid>, held_of: Option<Uuid>) -> Installed {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let keys = keys();
@@ -127,9 +158,14 @@ async fn installed(registered: Option<Uuid>, held_of: Option<Uuid>) -> Installed
     )
     .await
     .unwrap();
+    let publications = Arc::new(Publications::default());
+    if let Some(source) = registered {
+        publications.publish(ISSUER, vec![organization_ca(source)]);
+    }
     let recipient = Arc::new(
         Recipient::new(storage.clone(), ClassicalVerdict)
-            .with_isolated_field_purpose(ISOLATED_FIELD_PURPOSE),
+            .with_isolated_field_purpose(ISOLATED_FIELD_PURPOSE)
+            .with_organization_publications(publications.clone()),
     );
     hold_platform(recipient.as_ref(), 1, &[]).await;
     for source in [source(), other_source()] {
@@ -197,6 +233,7 @@ async fn installed(registered: Option<Uuid>, held_of: Option<Uuid>) -> Installed
             .id;
     let installed = Installed {
         storage,
+        publications,
         recipient,
         site,
         profile,
@@ -243,6 +280,71 @@ impl Installed {
             }],
             source: source.map(source_authority),
         }
+    }
+
+    /// Register one more connection, to `issuer` of `source`, publishing the
+    /// authority the fixtures of `source` issue under.
+    async fn connect(&self, issuer: &str, source: Option<Uuid>) {
+        if let Some(source) = source {
+            self.publications
+                .publish(issuer, vec![organization_ca(source)]);
+        }
+        let first = self.connection(ISSUER).await;
+        let added = EntryConnection {
+            handle: EntryHandle::generate(),
+            issuer: issuer.into(),
+            source: source.map(|source| OrgId::from_uuid(source).unwrap()),
+            ..first
+        };
+        self.storage
+            .create_entry_connection(&added, audit())
+            .await
+            .unwrap();
+    }
+
+    /// The connection to `issuer`.
+    async fn connection(&self, issuer: &str) -> EntryConnection {
+        self.storage
+            .list_entry_connections()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|connection| connection.issuer == issuer)
+            .unwrap()
+    }
+
+    /// Whether a new entry of the identity's session through the connection
+    /// to `issuer` offers the kept copy.
+    async fn offers(&self, issuer: &str) -> bool {
+        let session = sid_core::models::Session::new(
+            self.profile,
+            None,
+            Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        );
+        crate::federated_admission::held_offer(
+            self.storage.as_ref(),
+            self.recipient.as_ref(),
+            &self.connection(issuer).await,
+            Some(&session),
+            Some(SCOPE),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    }
+
+    /// Turn off the connection to `issuer`.
+    async fn turn_off(&self, issuer: &str) {
+        let changed = EntryConnection {
+            enabled: false,
+            ..self.connection(issuer).await
+        };
+        assert!(
+            self.storage
+                .update_entry_connection(&changed, audit())
+                .await
+                .unwrap()
+        );
     }
 
     async fn kept(&self) -> Option<AdmittedDisclosure> {
@@ -375,26 +477,135 @@ async fn the_source_answers_on_each_route() {
     }
 }
 
+// The question goes to the source whichever route the identity first came
+// over: to its own installation while that is connected, else through the
+// platform, whose answer must then be the source's signed one. Bug
+// prevented: a copy whose freshness could be asked only over the route of
+// the first sign-in, and never again once that connection was turned off.
+#[tokio::test]
+async fn the_source_is_asked_whatever_the_first_route() {
+    const OTHER: &str = "https://other.sid.example.com/i/0123456789abcdef0123456789abcdef";
+    for (first, second) in [(None, Some(source())), (Some(source()), None)] {
+        let i = installed(first, Some(source())).await;
+        i.connect(OTHER, second).await;
+        let (own, platform) = if first.is_some() {
+            (ISSUER, OTHER)
+        } else {
+            (OTHER, ISSUER)
+        };
+        // A new entry offers the copy over either route to its source.
+        assert!(i.offers(own).await);
+        assert!(i.offers(platform).await);
+
+        let issuer = Issuer::answering(|_| direct(true));
+        assert_eq!(i.check(&issuer).await.unwrap(), told(true));
+        assert_eq!(issuer.asked.lock().unwrap()[0].0, own);
+
+        i.turn_off(own).await;
+        let relay = Issuer::answering(|request| signed(request, source(), source(), false));
+        assert_eq!(i.check(&relay).await.unwrap(), told(false));
+        assert_eq!(relay.asked.lock().unwrap()[0].0, platform);
+        let unsigned = i.check(&Issuer::answering(|_| direct(true))).await;
+        assert!(
+            matches!(unsigned, Err(HeldFreshnessError::NotTheSource)),
+            "{unsigned:?}"
+        );
+    }
+}
+
+// Of two installations issuing for one organization, only the one whose
+// authority issued the copy is asked about it or offered it, though the
+// sibling was connected first and though the issuing one has rotated its
+// authority since. With the issuing one gone, or its publication
+// unreadable, the platform finds it; with no platform either, the sibling
+// is still not asked. Bug prevented: a copy issued at one installation
+// revealed to, or judged by, another of the same organization.
+#[tokio::test]
+async fn a_sibling_installation_never_stands_for_the_issuing_one() {
+    const ISSUING: &str = "https://issuing.sid.example.com/i/0123456789abcdef0123456789abcdef";
+    const PLATFORM: &str = "https://central.sid.example.com/i/0123456789abcdef0123456789abcdef";
+    let sibling = ISSUER;
+    let rotated = || vec![vec![0x30, 0x02], organization_ca(source())];
+    let connected = async || {
+        let i = installed(Some(source()), Some(source())).await;
+        i.publications.publish(sibling, vec![vec![0x30, 0x01]]);
+        i.connect(ISSUING, Some(source())).await;
+        i.publications.publish(ISSUING, rotated());
+        i
+    };
+
+    let i = connected().await;
+    assert!(i.offers(ISSUING).await);
+    assert!(!i.offers(sibling).await);
+    let issuer = Issuer::answering(|_| direct(true));
+    assert_eq!(i.check(&issuer).await.unwrap(), told(true));
+    assert_eq!(issuer.asked.lock().unwrap()[0].0, ISSUING);
+
+    i.turn_off(ISSUING).await;
+    let nobody = Issuer::answering(|_| direct(true));
+    let refused = i.check(&nobody).await;
+    assert!(
+        matches!(refused, Err(HeldFreshnessError::NotConnected)),
+        "{refused:?}"
+    );
+    assert!(nobody.asked.lock().unwrap().is_empty());
+    i.connect(PLATFORM, None).await;
+    let relay = Issuer::answering(|request| signed(request, source(), source(), true));
+    assert_eq!(i.check(&relay).await.unwrap(), told(true));
+    assert_eq!(relay.asked.lock().unwrap()[0].0, PLATFORM);
+
+    // Unreadable: not established, so an ordinary delivery and no question
+    // there; asking again later may be answered.
+    let i = connected().await;
+    i.publications.0.lock().unwrap().remove(ISSUING);
+    assert!(!i.offers(ISSUING).await);
+    let undecided = i.check(&nobody).await.unwrap_err();
+    assert!(undecided.undecided(), "{undecided:?}");
+    assert!(nobody.asked.lock().unwrap().is_empty());
+}
+
+// A copy is made known only towards its source: another organization's
+// installation, or an organization's for a Personal Profile, is neither
+// asked about it nor offered it on a new entry, while the source's own
+// installation and the platform are, whichever delivered it. Bug
+// prevented: what one organization vouched for revealed to another.
+#[tokio::test]
+async fn a_copy_is_made_known_only_towards_its_source() {
+    const OTHER: &str = "https://other.sid.example.com/i/0123456789abcdef0123456789abcdef";
+    for (held_of, stranger) in [(Some(source()), other_source()), (None, source())] {
+        let i = installed(held_of, held_of).await;
+        i.connect(OTHER, Some(stranger)).await;
+        assert!(i.offers(ISSUER).await);
+        assert!(!i.offers(OTHER).await);
+
+        i.turn_off(ISSUER).await;
+        let nobody = Issuer::answering(|_| direct(true));
+        let refused = i.check(&nobody).await;
+        assert!(
+            matches!(refused, Err(HeldFreshnessError::NotConnected)),
+            "{refused:?}"
+        );
+        assert!(nobody.asked.lock().unwrap().is_empty());
+    }
+}
+
 // Whoever is asked answers unsigned for its own fields alone: the platform
-// for a Corporate Profile and an organization for another identity are not
-// believed, and a signed answer must be the source's, by its own signer, to
-// this very question. Bug prevented: a relay answering from its own copy,
-// or another tenant's answer applied here.
+// is not believed for a Corporate Profile, and a signed answer must be the
+// source's, by its own signer, to this very question. Bug prevented: a
+// relay answering from its own copy, or another tenant's answer applied
+// here.
 #[tokio::test]
 async fn only_the_source_is_believed() {
-    for (registered, held_of) in [(None, Some(source())), (Some(source()), None)] {
-        let i = installed(registered, held_of).await;
-        for answer in [direct(true), Ok(FreshnessAnswer::NotTheApprovedCopy)] {
-            let answer = answer.unwrap();
-            let issuer = Issuer::answering(move |_| Ok(answer.clone()));
-            let refused = i.check(&issuer).await;
-            assert!(
-                matches!(refused, Err(HeldFreshnessError::NotTheSource)),
-                "{refused:?}"
-            );
-        }
-    }
     let i = installed(None, Some(source())).await;
+    for answer in [direct(true), Ok(FreshnessAnswer::NotTheApprovedCopy)] {
+        let answer = answer.unwrap();
+        let issuer = Issuer::answering(move |_| Ok(answer.clone()));
+        let refused = i.check(&issuer).await;
+        assert!(
+            matches!(refused, Err(HeldFreshnessError::NotTheSource)),
+            "{refused:?}"
+        );
+    }
     let foreign = i
         .check(&Issuer::answering(|request| {
             signed(request, source(), other_source(), true)
@@ -505,22 +716,7 @@ async fn no_answer_leaves_the_copy_unknown() {
         matches!(another_use, Err(HeldFreshnessError::NothingHeld)),
         "{another_use:?}"
     );
-    let connection = i
-        .storage
-        .entry_connection_of_issuer(ISSUER)
-        .await
-        .unwrap()
-        .unwrap();
-    let off = EntryConnection {
-        enabled: false,
-        ..connection
-    };
-    assert!(
-        i.storage
-            .update_entry_connection(&off, audit())
-            .await
-            .unwrap()
-    );
+    i.turn_off(ISSUER).await;
     let disconnected = i.check(&nobody).await;
     assert!(
         matches!(disconnected, Err(HeldFreshnessError::NotConnected)),

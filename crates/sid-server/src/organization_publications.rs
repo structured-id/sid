@@ -84,6 +84,15 @@ impl OrganizationPublications for ConnectedPublications {
         )
         .await
     }
+
+    async fn authorities(&self, issuer: &str) -> Result<Vec<Vec<u8>>, String> {
+        let wire = publication(issuer)?
+            .fetch()
+            .await
+            .map_err(|e| e.to_string())?;
+        let set = set_of(wire).map_err(|e| e.to_string())?;
+        Ok(set.generations.into_iter().map(|g| g.certificate).collect())
+    }
 }
 
 /// The publication read `at_site` (the addresses an accepted participant

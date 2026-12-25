@@ -112,17 +112,6 @@ impl EntryConnectionStore for PostgresBackend {
             .transpose()
     }
 
-    async fn entry_connection_of_issuer(&self, issuer: &str) -> SidResult<Option<EntryConnection>> {
-        sqlx::query("SELECT * FROM entry_connections WHERE issuer = $1")
-            .bind(issuer)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage("read an issuer's entry connection"))?
-            .as_ref()
-            .map(connection_of)
-            .transpose()
-    }
-
     async fn list_entry_connections(&self) -> SidResult<Vec<EntryConnection>> {
         // By the handle's bytes, as every store orders them.
         sqlx::query("SELECT * FROM entry_connections ORDER BY created_at, uuid_send(handle)")

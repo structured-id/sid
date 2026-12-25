@@ -222,8 +222,7 @@ pub struct EntryConnection {
     pub owner: ConnectionOwner,
     /// How the sign-in page names it; presentation only.
     pub name: String,
-    /// The exact issuer identifier, as its ID Tokens name it; never changes.
-    /// An identity recorded here is found by this issuer and its subject, so
+    /// The exact issuer identifier, as its ID Tokens name it; never changes:
     /// one issuer has one connection and a changed issuer is another one.
     pub issuer: String,
     /// The organization whose installation issues there, when the

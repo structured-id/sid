@@ -217,7 +217,8 @@ pub struct SourceAuthority {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmittedDisclosure {
     /// This installation's own Federated reference record the identity signs
-    /// in as: one per issuer and received subject. A local id, never sent to
+    /// in as: one per issuing authority and received subject, whichever route
+    /// brought it. A local id, never sent to
     /// a federation partner; neither the holder's source Profile id at its
     /// issuer nor the subject it received.
     pub local_reference: ProfileId,

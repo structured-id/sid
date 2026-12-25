@@ -115,20 +115,6 @@ impl EntryConnectionStore for CoordinodeBackend {
             .await
     }
 
-    async fn entry_connection_of_issuer(&self, issuer: &str) -> SidResult<Option<EntryConnection>> {
-        let issuer = issuer.to_owned();
-        self.read(move |tx| {
-            tx.run(
-                &format!("MATCH (c:SidEntryConnection) WHERE c.issuer = $issuer RETURN {FIELDS}"),
-                Params::default().with("issuer", Value::String(issuer.clone())),
-            )?
-            .first()
-            .map(connection_of)
-            .transpose()
-        })
-        .await
-    }
-
     async fn list_entry_connections(&self) -> SidResult<Vec<EntryConnection>> {
         let mut connections = self
             .read(|tx| {

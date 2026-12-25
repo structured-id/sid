@@ -3,9 +3,9 @@
 //! ([`EntryConnection`]): read on every entry, so every replica sees a
 //! change at once.
 //!
-//! One issuer has one connection: the issuer is what an identity recorded
-//! here is found by, so a second registration of the same issuer is refused
-//! rather than held beside the first. A change is written only over the
+//! One issuer has one connection: a return is matched to its connection by
+//! the issuer that answered, so a second registration of the same issuer is
+//! refused rather than held beside the first. A change is written only over the
 //! revision it was read at and never alters what identifies the
 //! registration.
 
@@ -18,9 +18,6 @@ use sid_core::models::{EntryConnection, EntryHandle, MutationContext};
 pub trait EntryConnectionStore: Send + Sync {
     /// The connection `handle` names.
     async fn entry_connection(&self, handle: EntryHandle) -> Result<Option<EntryConnection>>;
-
-    /// The connection registered for exactly `issuer`.
-    async fn entry_connection_of_issuer(&self, issuer: &str) -> Result<Option<EntryConnection>>;
 
     /// Every connection, enabled or not, oldest first, then by handle.
     async fn list_entry_connections(&self) -> Result<Vec<EntryConnection>>;

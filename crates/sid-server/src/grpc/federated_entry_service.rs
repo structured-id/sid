@@ -851,10 +851,11 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
             }
             Continuation::Host(_) => EntryRequest::default(),
         };
-        // A live session here that is already the identity this connection
-        // brings back, by its exact (issuer, subject): the entry offers the
-        // answer held for this use. Anything less is an ordinary delivery;
-        // nothing is looked up by a last sign-in or named in the URL.
+        // A live session here of an admitted outside identity whose held
+        // answer comes from a source this connection leads to: the entry
+        // offers the answer held for this use. Anything less is an ordinary
+        // delivery; nothing is looked up by a last sign-in or named in the
+        // URL.
         // An entry asking for no claims, continuing no application, or through
         // an ordinary client, whose request carries no offer, has nothing to
         // offer: neither the session nor the snapshot is read.
@@ -871,7 +872,8 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
         let held = match session {
             Ok(session) => sid::federated_admission::held_offer(
                 self.storage.as_ref(),
-                &step.connection.issuer,
+                self.identities.as_ref(),
+                &step.connection,
                 session.as_ref(),
                 request.use_scope,
             )

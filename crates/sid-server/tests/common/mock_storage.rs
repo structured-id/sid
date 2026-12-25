@@ -2189,12 +2189,6 @@ impl sid_plugin::entry_connection::EntryConnectionStore for MockStorage {
     ) -> SidResult<Option<sid_core::models::EntryConnection>> {
         Ok(None)
     }
-    async fn entry_connection_of_issuer(
-        &self,
-        _issuer: &str,
-    ) -> SidResult<Option<sid_core::models::EntryConnection>> {
-        Ok(None)
-    }
     async fn list_entry_connections(&self) -> SidResult<Vec<sid_core::models::EntryConnection>> {
         Ok(Vec::new())
     }

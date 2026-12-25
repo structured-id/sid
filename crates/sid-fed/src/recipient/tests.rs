@@ -474,6 +474,65 @@ impl OrganizationPublications for Published {
             })
         })
     }
+
+    async fn authorities(&self, issuer: &str) -> Result<Vec<Vec<u8>>, String> {
+        assert_eq!(issuer, SOURCE_ISSUER);
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.answer.lock().unwrap().clone().map(|published| {
+            published.map_or_else(Vec::new, |p| {
+                p.set
+                    .generations
+                    .into_iter()
+                    .map(|g| g.certificate)
+                    .collect()
+            })
+        })
+    }
+}
+
+/// The issuer of the installation [`Published`] speaks for.
+const SOURCE_ISSUER: &str = "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef";
+
+// An installation holds exactly the authorities its own publication lists.
+// What it was seen to hold is not read again; an unreadable publication
+// establishes nothing and is asked again only after the backoff; a
+// recipient reading no publications establishes none. Bug prevented: a
+// sibling installation of the organization taken for the one that issued,
+// or an outage read as "not this one".
+#[tokio::test]
+async fn an_installation_holds_the_authorities_it_publishes() {
+    let own = issuer_name(&organization_ca());
+    let published = Published::of(Ok(Some(organization_publication(organization_list(
+        1,
+        &[],
+    )))));
+    let reading = recipient()
+        .await
+        .with_organization_publications(published.clone());
+    assert_eq!(reading.holds_authority(SOURCE_ISSUER, &own).await, Ok(true));
+    assert_eq!(reading.holds_authority(SOURCE_ISSUER, &own).await, Ok(true));
+    assert_eq!(published.reads(), 1);
+    assert_eq!(
+        reading.holds_authority(SOURCE_ISSUER, &[7; 32]).await,
+        Ok(false)
+    );
+
+    let down = Published::of(Err("down".into()));
+    let unread = recipient()
+        .await
+        .with_organization_publications(down.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            unread.holds_authority(SOURCE_ISSUER, &own).await,
+            Err("down".to_owned())
+        );
+    }
+    assert_eq!(down.reads(), 1);
+
+    assert_eq!(
+        recipient().await.holds_authority(SOURCE_ISSUER, &own).await,
+        Ok(false)
+    );
 }
 
 /// An organization's publications during a rotation: the source's current
@@ -503,6 +562,10 @@ impl OrganizationPublications for Rotating {
         } else {
             Err("the old generation's publication is down".into())
         }
+    }
+
+    async fn authorities(&self, _issuer: &str) -> Result<Vec<Vec<u8>>, String> {
+        unreachable!("no copy is asked about here")
     }
 }
 
