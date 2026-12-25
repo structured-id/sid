@@ -5,9 +5,10 @@
 
 use sid_core::models::{
     DirectoryGroupWrite, DirectoryResource, DirectorySource, DirectoryUserId, DirectoryUserWrite,
-    DirectoryWriteMode, Group, GroupId, GroupMember, MutationContext, Principal, PrincipalId,
-    PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfileId, ProfileMetadata, ProfilePhone,
-    ProfilePhoneId, ProvisioningConnectorId, Session, SessionEnd, SourceWrite,
+    DirectoryWriteMode, ExternalSignIn, Group, GroupId, GroupMember, MutationContext, Principal,
+    PrincipalId, PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfileId, ProfileMetadata,
+    ProfilePhone, ProfilePhoneId, ProfileRevocation, ProvisioningConnectorId, Session, SessionEnd,
+    SourceWrite,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -413,6 +414,90 @@ impl SqliteBackend {
     pub async fn bind_principal_in_tx(tx: &mut WriteTx, p: &Principal) -> SidResult<()> {
         bind_principal(tx, p).await
     }
+
+    /// Release `profile_id`'s claim on `principal_id` in `tx`, a host's own
+    /// write transaction that commits it with the host's state (a withdrawn
+    /// federation association), as
+    /// [`sid_plugin::IdentityStore::unbind_principal`] releases one. `false`
+    /// when there was no such claim.
+    pub async fn unbind_principal_in_tx(
+        tx: &mut WriteTx,
+        principal_id: PrincipalId,
+        profile_id: ProfileId,
+    ) -> SidResult<bool> {
+        unbind_principal(tx, principal_id, profile_id).await
+    }
+
+    /// End, in a host's own write transaction, the sessions of `profile_id`
+    /// that a trusted issuer signed in, with the application sessions granted
+    /// from them; the ones it opened with its own credentials stay. What each
+    /// ended session owes under `end` is added to `ctx`, which the host
+    /// finalizes the transaction with. Their access tokens stop once the
+    /// host revokes the returned sessions in the revocation cache.
+    pub async fn end_federated_sessions_in_tx(
+        tx: &mut WriteTx,
+        profile_id: ProfileId,
+        end: &SessionEnd,
+        ctx: &mut MutationContext,
+    ) -> SidResult<Vec<Session>> {
+        let sessions = sqlx::query(
+            "DELETE FROM sessions WHERE profile_id = ? AND external_sign_in = ? RETURNING *",
+        )
+        .bind(profile_id)
+        .bind(ExternalSignIn::Federated.as_str())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(storage("end federated sessions"))?
+        .iter()
+        .map(row_to_session)
+        .collect::<SidResult<Vec<Session>>>()?;
+        super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await?;
+        Ok(sessions)
+    }
+
+    /// End, in a host's own write transaction, everything the user of
+    /// `profile_id` holds: its sessions, PATs, credentials and consents. The
+    /// Profile and its status stay, so another user can enroll in it. What
+    /// each ended session owes under `end` is added to `ctx`, which the host
+    /// finalizes the transaction with; the returned sessions' access tokens
+    /// stop once the host revokes them in the revocation cache.
+    pub async fn revoke_access_in_tx(
+        tx: &mut WriteTx,
+        profile_id: ProfileId,
+        end: &SessionEnd,
+        revoked_by: &str,
+        ctx: &mut MutationContext,
+    ) -> SidResult<ProfileRevocation> {
+        revoke_access(tx, profile_id, end, revoked_by, ctx).await
+    }
+}
+
+/// End what `profile_id`'s user holds, each ended session's owed work added
+/// to `ctx`.
+pub(super) async fn revoke_access(
+    tx: &mut WriteTx,
+    profile_id: ProfileId,
+    end: &SessionEnd,
+    revoked_by: &str,
+    ctx: &mut MutationContext,
+) -> SidResult<ProfileRevocation> {
+    let sessions = end_sessions(tx, profile_id, end, ctx).await?;
+    let pats = revoke_pats(tx, profile_id, revoked_by).await?;
+    let credentials = sqlx::query(
+        "UPDATE credentials SET status = 'revoked' WHERE profile_id = ? AND status = 'active'",
+    )
+    .bind(profile_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage("revoke credentials"))?
+    .rows_affected();
+    let consents = super::consent::revoke_consents_in(tx, profile_id).await?;
+    Ok(ProfileRevocation {
+        sessions,
+        pats,
+        credentials,
+        consents,
+    })
 }
 
 /// Record `p`'s claim; other holders keep theirs and the assignment stays.

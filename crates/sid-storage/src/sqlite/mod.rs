@@ -1761,23 +1761,8 @@ impl StorageBackend for SqliteBackend {
         if !directory::update_profile(&mut tx, profile).await? {
             return Ok(None);
         }
-        let sessions = directory::end_sessions(&mut tx, profile.id, end, &mut ctx).await?;
-        let pats = directory::revoke_pats(&mut tx, profile.id, revoked_by).await?;
-        let credentials = sqlx::query(
-            "UPDATE credentials SET status = 'revoked' WHERE profile_id = ? AND status = 'active'",
-        )
-        .bind(profile.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(format!("revoke credentials: {e}")))?
-        .rows_affected();
-        let consents = consent::revoke_consents_in(&mut tx, profile.id).await?;
-        let revocation = sid_core::models::ProfileRevocation {
-            sessions,
-            pats,
-            credentials,
-            consents,
-        };
+        let revocation =
+            directory::revoke_access(&mut tx, profile.id, end, revoked_by, &mut ctx).await?;
         revocation.record(profile.id, end, &mut ctx)?;
         Self::commit_mutation(tx, &format!("profile:{}:revocation", profile.id), ctx).await?;
         Ok(Some(revocation))
