@@ -473,12 +473,6 @@ impl sid_plugin::entry_connection::EntryConnectionStore for MockStorage {
     ) -> Result<Option<sid_core::models::EntryConnection>> {
         unimplemented!()
     }
-    async fn entry_connection_of_issuer(
-        &self,
-        _: &str,
-    ) -> Result<Option<sid_core::models::EntryConnection>> {
-        unimplemented!()
-    }
     async fn list_entry_connections(&self) -> Result<Vec<sid_core::models::EntryConnection>> {
         unimplemented!()
     }

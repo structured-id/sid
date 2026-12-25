@@ -58,9 +58,8 @@ fn connection(n: u8, owner: ConnectionOwner) -> EntryConnection {
     }
 }
 
-/// A connection reads back exactly as stored, by its handle and by its
-/// issuer; another handle or issuer names nothing. Both owners and both
-/// shapes of the source are kept.
+/// A connection reads back exactly as stored by its handle; another handle
+/// names nothing. Both owners and both shapes of the source are kept.
 pub async fn a_connection_reads_back_as_stored(store: &dyn EntryConnectionStore) {
     assert!(store.list_entry_connections().await.unwrap().is_empty());
     let external = connection(1, ConnectionOwner::Administration);
@@ -71,14 +70,6 @@ pub async fn a_connection_reads_back_as_stored(store: &dyn EntryConnectionStore)
             store.entry_connection(held.handle).await.unwrap().as_ref(),
             Some(held)
         );
-        assert_eq!(
-            store
-                .entry_connection_of_issuer(&held.issuer)
-                .await
-                .unwrap()
-                .as_ref(),
-            Some(held)
-        );
     }
     assert_eq!(
         store
@@ -87,20 +78,13 @@ pub async fn a_connection_reads_back_as_stored(store: &dyn EntryConnectionStore)
             .unwrap(),
         None
     );
-    // An issuer is matched exactly, not by prefix or case.
-    for near in [
-        external.issuer.to_uppercase(),
-        format!("{}/", external.issuer),
-        external.issuer[..external.issuer.len() - 1].to_owned(),
-    ] {
-        assert_eq!(store.entry_connection_of_issuer(&near).await.unwrap(), None);
-    }
 }
 
 /// Bug prevented: a second registration standing beside the first for the
-/// same issuer, so an identity recorded under that issuer would be reached
-/// through either. An existing handle or issuer is refused and the held
-/// connection is untouched.
+/// same issuer, so a return from that issuer would answer to either. An
+/// existing handle or issuer is refused and the held connection is
+/// untouched; an issuer is matched exactly, so one that differs by case or
+/// a trailing character is another issuer.
 pub async fn one_issuer_has_one_connection(store: &dyn EntryConnectionStore) {
     let held = connection(1, ConnectionOwner::Provisioning);
     store.create_entry_connection(&held, audit()).await.unwrap();
@@ -117,7 +101,18 @@ pub async fn one_issuer_has_one_connection(store: &dyn EntryConnectionStore) {
         store.create_entry_connection(&same_handle, audit()).await,
         Err(Error::Conflict(_))
     ));
-    assert_eq!(store.list_entry_connections().await.unwrap(), vec![held]);
+    assert_eq!(
+        store.list_entry_connections().await.unwrap(),
+        vec![held.clone()]
+    );
+    for near in [held.issuer.to_uppercase(), format!("{}/", held.issuer)] {
+        let mut another = connection(6, ConnectionOwner::Administration);
+        another.issuer = near;
+        store
+            .create_entry_connection(&another, audit())
+            .await
+            .unwrap();
+    }
 }
 
 /// Connections are listed oldest first, then by handle, whatever their
@@ -249,13 +244,6 @@ pub async fn a_removal_applies_over_the_revision_it_read(store: &dyn EntryConnec
             .unwrap()
     );
     assert_eq!(store.entry_connection(held.handle).await.unwrap(), None);
-    assert_eq!(
-        store
-            .entry_connection_of_issuer(&held.issuer)
-            .await
-            .unwrap(),
-        None
-    );
     assert!(
         !store
             .remove_entry_connection(held.handle, 1, audit())
@@ -269,13 +257,7 @@ pub async fn a_removal_applies_over_the_revision_it_read(store: &dyn EntryConnec
         .create_entry_connection(&again, audit())
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .entry_connection_of_issuer(&held.issuer)
-            .await
-            .unwrap(),
-        Some(again)
-    );
+    assert_eq!(store.list_entry_connections().await.unwrap(), vec![again]);
 }
 
 /// A written change and a removal each advance the login-policy epoch in the

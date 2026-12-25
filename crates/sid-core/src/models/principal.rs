@@ -219,8 +219,9 @@ pub struct Principal {
     /// For a trusted issuer's subject assigned to an admitted outside
     /// identity's reference account, the organization that issued that
     /// identity, as its accepted passport named it; `None` for a Personal
-    /// one. An attribute of the accepted (issuer, subject) pair, never part
-    /// of its lookup key; meaningless for every other principal.
+    /// one. Together with the subject it is that identity; the issuer in the
+    /// value is the one it was first admitted through. Meaningless for every
+    /// other principal.
     pub issuing_organization: Option<Uuid>,
 
     /// Whether this is the primary principal for its type within the binding.

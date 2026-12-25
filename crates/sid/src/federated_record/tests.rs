@@ -7,6 +7,9 @@ use crate::test_support::{storage, stored_profile};
 
 const ISSUER: &str = "https://central.sid.example.com/i/recipient";
 
+/// Another issuer the same identities return through.
+const DIRECT: &str = "https://source.sid.example.com/i/recipient";
+
 fn ctx() -> MutationContext {
     AuditEntry::system("federated_entry", "federated_record").into()
 }
@@ -113,11 +116,11 @@ async fn a_record_keeps_the_origin_it_was_admitted_from() {
     assert_eq!(again.origin, Origin::Corporate(a));
 }
 
-// Each identity has its own record: two subjects of one issuer, or two
-// issuers' different subjects, never share an account here. Bug prevented:
-// two identities answering to one account.
+// Each identity has its own record: different subjects, of one issuer or of
+// two, never share an account here. Bug prevented: two identities answering
+// to one account.
 #[tokio::test]
-async fn each_issuer_and_subject_has_its_own_record() {
+async fn each_subject_has_its_own_record() {
     let storage = storage().await;
     let a = record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx())
         .await
@@ -139,47 +142,104 @@ async fn each_issuer_and_subject_has_its_own_record() {
     assert!(other_subject.created && other_issuer.created);
 }
 
-// The received subject is the one the installation's own applications get
-// for the record, so it names one account only: a second issuer naming a
-// subject another issuer's record already holds is refused, with nothing
-// created, and the first record keeps it. Bug prevented: one `sub` at the
-// installation's applications standing for two outside identities.
+// One identity has one record whichever issuer its return came through: the
+// second route, in either order, reaches the record, assignment and origin
+// the first one made, a suspended record included. Bug prevented: a
+// Corporate Profile that entered through the platform refused when it came
+// from its own organization, or a ban escaped by taking the other route.
 #[tokio::test]
-async fn a_subject_held_by_another_issuers_record_is_refused() {
+async fn an_identity_has_one_record_over_every_route() {
     let storage = storage().await;
-    let first = record_of(storage.as_ref(), ISSUER, subject(1), PERSONAL, ctx())
-        .await
-        .unwrap();
-    let refused = record_of(
-        storage.as_ref(),
-        "https://other.sid.example.com/i/recipient",
-        subject(1),
-        PERSONAL,
-        ctx(),
-    )
-    .await;
+    let source = Origin::Corporate(OrgId::generate());
+    for (n, origin, routes) in [
+        (1, source, [ISSUER, DIRECT]),
+        (2, source, [DIRECT, ISSUER]),
+        (3, PERSONAL, [ISSUER, DIRECT]),
+    ] {
+        let first = record_of(storage.as_ref(), routes[0], subject(n), origin, ctx())
+            .await
+            .unwrap();
+        assert!(first.created);
+        let mut suspended = first.profile.clone();
+        suspended.status = ProfileStatus::Suspended;
+        assert!(storage.update_profile(&suspended, ctx()).await.unwrap());
+        for route in routes {
+            let again = record_of(storage.as_ref(), route, subject(n), origin, ctx())
+                .await
+                .unwrap();
+            assert!(!again.created);
+            assert_eq!(again.profile.id, first.profile.id);
+            assert_eq!(again.profile.status, ProfileStatus::Suspended);
+            assert_eq!(again.assignment, first.assignment);
+            assert_eq!(again.origin, origin);
+        }
+        let principals = storage
+            .get_principals_by_profile(first.profile.id)
+            .await
+            .unwrap();
+        assert_eq!(principals.len(), 1);
+    }
+}
+
+// The received subject is the one the installation's own applications get
+// for the record, so it names one identity only: another organization's, or
+// one of the other kind, naming it over any route is refused, and so is one
+// equal to a local account's id. Nothing is created or rewritten. Bug
+// prevented: accounts linked by a bare subject, or one `sub` at the
+// installation's applications standing for two identities.
+#[tokio::test]
+async fn a_subject_held_by_another_identity_is_refused() {
+    let storage = storage().await;
+    let (a, b) = (
+        Origin::Corporate(OrgId::generate()),
+        Origin::Corporate(OrgId::generate()),
+    );
+    for (n, held, others) in [(1, a, [b, PERSONAL]), (2, PERSONAL, [a, b])] {
+        let first = record_of(storage.as_ref(), ISSUER, subject(n), held, ctx())
+            .await
+            .unwrap();
+        for route in [ISSUER, DIRECT] {
+            for other in others {
+                let refused = record_of(storage.as_ref(), route, subject(n), other, ctx()).await;
+                assert!(
+                    matches!(refused, Err(RecordError::AnotherOrigin)),
+                    "{refused:?}"
+                );
+            }
+        }
+        assert_eq!(
+            storage.issued_subject_owner(subject(n)).await.unwrap(),
+            Some(first.profile.id)
+        );
+        let kept = record_of(storage.as_ref(), ISSUER, subject(n), held, ctx())
+            .await
+            .unwrap();
+        assert!(!kept.created);
+        assert_eq!(kept.assignment, first.assignment);
+    }
+
+    let local = stored_profile(storage.as_ref(), "alice").await;
+    let refused = record_of(storage.as_ref(), ISSUER, local.into_uuid(), a, ctx()).await;
     assert!(
         matches!(refused, Err(RecordError::SubjectHeld)),
         "{refused:?}"
     );
-    assert_eq!(
-        storage.issued_subject_owner(subject(1)).await.unwrap(),
-        Some(first.profile.id)
-    );
 }
 
-// Entries of one new identity arriving together end at one record, with the
-// one origin they all name. Bug prevented: a duplicate account per
-// concurrent first sign-in, each with its own permissions later.
+// Entries of one new identity arriving together, over one route or two, end
+// at one record, with the one origin they all name. Bug prevented: a
+// duplicate account per concurrent first sign-in, each with its own
+// permissions later.
 #[tokio::test]
 async fn concurrent_first_entries_end_at_one_record() {
     let storage = storage().await;
     let source = Origin::Corporate(OrgId::generate());
     let mut entries = tokio::task::JoinSet::new();
-    for _ in 0..8 {
+    for n in 0..8 {
         let storage = storage.clone();
+        let route = if n % 2 == 0 { ISSUER } else { DIRECT };
         entries.spawn(async move {
-            record_of(storage.as_ref(), ISSUER, subject(1), source, ctx()).await
+            record_of(storage.as_ref(), route, subject(1), source, ctx()).await
         });
     }
     let mut records = Vec::new();

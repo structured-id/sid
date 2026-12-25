@@ -850,7 +850,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     let held = held_answer(&kept, subject, scope).expect("held for this use");
 
     // A new entry offers it only for a session here that is already this
-    // identity, by the exact (issuer, subject), and for this use.
+    // identity, for this use and towards its source.
     let session = sid_core::models::Session::new(
         reference,
         None,
@@ -858,7 +858,8 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
     );
     let offered = held_offer(
         i.storage.as_ref(),
-        &i.connection.issuer,
+        &i.recipient,
+        &i.connection,
         Some(&session),
         Some(scope),
     )
@@ -871,27 +872,29 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
         None,
         Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    for (issuer, use_scope, offered_for) in [
-        // Another issuer's connection: not this identity's pair.
-        (
-            "https://other.sid.example.com/i/r",
-            Some(scope),
-            Some(&session),
-        ),
+    // An organization's installation: not the source of a Personal answer.
+    let of_an_organization = EntryConnection {
+        source: Some(org(0)),
+        ..i.connection.clone()
+    };
+    for (connection, use_scope, offered_for) in [
+        (&of_an_organization, Some(scope), Some(&session)),
         // Another use.
-        (
-            i.connection.issuer.as_str(),
-            Some([0x77; 32]),
-            Some(&session),
-        ),
+        (&i.connection, Some([0x77; 32]), Some(&session)),
         // No session here, or another account's.
-        (i.connection.issuer.as_str(), Some(scope), None),
-        (i.connection.issuer.as_str(), Some(scope), Some(&stranger)),
+        (&i.connection, Some(scope), None),
+        (&i.connection, Some(scope), Some(&stranger)),
     ] {
         assert_eq!(
-            held_offer(i.storage.as_ref(), issuer, offered_for, use_scope)
-                .await
-                .unwrap(),
+            held_offer(
+                i.storage.as_ref(),
+                &i.recipient,
+                connection,
+                offered_for,
+                use_scope
+            )
+            .await
+            .unwrap(),
             None,
             "an ordinary delivery"
         );
@@ -1306,6 +1309,108 @@ async fn a_connection_of_one_organization_brings_in_no_other() {
     let visitor = binding(4);
     let jws = i.present(&personal(visitor, i.organization()));
     assert!(i.admit(visitor, Some(&jws)).await.unwrap().created);
+}
+
+// One Corporate Profile of A, presented through the platform and then
+// through A's own installation, each entry with its own connection, answer
+// and passport check, ends at one record; suspending it holds over both
+// routes, and turning A's connection off closes that route alone. Another
+// organization's passport naming the same Binding, or a Personal one, is
+// refused and leaves the record as it was. Bug prevented: the second route
+// refused as another account's subject, or accounts linked by a bare
+// subject.
+#[tokio::test]
+async fn one_corporate_profile_is_one_record_over_both_routes() {
+    let (a, c) = (org(0), org(2));
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, true, &[a, c]).await;
+    i.status(a, 1, &[]).await;
+    i.status(c, 1, &[]).await;
+    let handle = EntryHandle::generate();
+    let direct = EntryConnection {
+        handle,
+        issuer: "https://a.sid.example.com/i/0123456789abcdef0123456789abcdef".into(),
+        source: Some(a),
+        callback: format!(
+            "{}/auth/federation/{handle}/callback",
+            i.issuer.canonical_url
+        ),
+        ..i.connection.clone()
+    };
+    i.storage
+        .create_entry_connection(&direct, audit())
+        .await
+        .unwrap();
+    let subject = binding(1);
+    let enter = async |connection: &EntryConnection, issued: Issued| {
+        let jws = issued.presentation(CHALLENGE, &connection.callback);
+        admit(
+            i.storage.as_ref(),
+            &i.recipient,
+            i.issuer.recipient_org,
+            connection,
+            subject,
+            Pending {
+                presentation: Some(&jws),
+                issuer_site: None,
+                challenge: CHALLENGE,
+                verifier_context: &connection.callback,
+                claims: &[],
+                condition: None,
+                use_scope: None,
+            },
+            SystemTime::now(),
+        )
+        .await
+        .map(|admitted| admitted.record)
+    };
+    let of_a = || corporate(a.into(), subject, i.organization());
+
+    let first = enter(&i.connection, of_a()).await.unwrap();
+    assert!(first.created);
+    let second = enter(&direct, of_a()).await.unwrap();
+    assert!(!second.created);
+    assert_eq!(second.assignment, first.assignment);
+
+    for stranger in [
+        corporate(c.into(), subject, i.organization()),
+        personal(subject, i.organization()),
+    ] {
+        let refused = enter(&i.connection, stranger).await;
+        assert!(
+            matches!(refused, Err(Refused::AnotherSource)),
+            "{refused:?}"
+        );
+    }
+
+    let mut suspended = first.profile.clone();
+    suspended.status = sid_core::models::ProfileStatus::Suspended;
+    assert!(i.storage.update_profile(&suspended, audit()).await.unwrap());
+    for connection in [&i.connection, &direct] {
+        let kept = enter(connection, of_a()).await.unwrap();
+        assert_eq!(kept.profile.id, first.profile.id);
+        assert!(!kept.profile.status.can_authenticate());
+    }
+
+    let off = EntryConnection {
+        enabled: false,
+        ..direct.clone()
+    };
+    assert!(
+        i.storage
+            .update_entry_connection(&off, audit())
+            .await
+            .unwrap()
+    );
+    let closed = enter(&direct, of_a()).await;
+    assert!(
+        matches!(closed, Err(Refused::ConnectionChanged)),
+        "{closed:?}"
+    );
+    assert_eq!(
+        enter(&i.connection, of_a()).await.unwrap().assignment,
+        first.assignment
+    );
 }
 
 /// A returned entry as the engine hands it over.

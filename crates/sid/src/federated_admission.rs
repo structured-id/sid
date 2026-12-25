@@ -28,8 +28,9 @@ use sid_core::models::admitted_disclosure::{
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
-    ActorFence, AuditEntry, ConnectionOwner, EntryConnection, OidcIssuer, OrgId, Origin,
-    PrincipalAssignmentFence, PrincipalType, Profile, ProfileId, federated_subject_value,
+    ActorFence, AuditEntry, ClientRegistration, ConnectionOwner, EntryConnection, OidcIssuer,
+    OrgId, Origin, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId,
+    federated_subject_value,
 };
 use sid_fed::binding_passport::{AssuranceLevel, Passport};
 use sid_fed::presentation::Expected;
@@ -37,7 +38,7 @@ use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
-use crate::federated_record::{Record, RecordError, existing_record, record_of};
+use crate::federated_record::{Record, RecordError, assigned_binding, existing_record, record_of};
 
 /// The origin of the accepted `passport` at the recipient `organization`,
 /// decided by the organization the passport names as its source; `Ok(None)`
@@ -193,33 +194,49 @@ pub fn use_scope(client_id: &str, resource: Option<&str>) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// The issuer and the Binding `principal` signs `profile` in by; none for a
-/// principal of another kind or not assigned to it.
-pub(crate) fn federated_subject(
-    principal: &sid_core::models::Principal,
-    profile: ProfileId,
-) -> Option<(&str, Uuid)> {
-    if principal.principal_type != PrincipalType::FederatedSubject
-        || principal.assigned_profile_id != Some(profile)
-    {
-        return None;
+/// Whether `connection` leads to the source of a kept answer: `source`, the
+/// organization and the authority that issued it, or none for a Personal
+/// one. An issuer that signs in identities of more than one origin, the
+/// platform, leads to every source: it answers for Personal Profiles, and
+/// finds the issuing installation by that authority for an organization's.
+/// An organization's own connection leads only to the installation that
+/// holds the authority, an earlier generation of it included: neither
+/// another organization nor a sibling installation of the same one is told
+/// of the copy. The route the answer was first delivered over decides
+/// nothing. `Err` when it cannot be established now.
+pub(crate) async fn leads_to(
+    identities: &dyn PresentedIdentities,
+    connection: &EntryConnection,
+    source: Option<SourceAuthority>,
+) -> Result<bool, String> {
+    if connection.client_registration != ClientRegistration::FederationSite {
+        return Ok(false);
     }
-    let (issuer, subject) = sid_core::models::federated_subject_parts(&principal.value)?;
-    Some((issuer, Uuid::parse_str(subject).ok()?))
+    match (connection.source, source) {
+        (None, _) => Ok(true),
+        (Some(registered), Some(source)) if Uuid::from(registered) == source.organization => {
+            identities
+                .holds_authority(&connection.issuer, &source.certificate)
+                .await
+        }
+        _ => Ok(false),
+    }
 }
 
-/// The held answer a new entry through the connection of `issuer` may offer
-/// for the use `scope`, handed to the entry signer as it is: only when this
+/// The held answer a new entry through `connection` may offer for the use
+/// `scope`, handed to the entry signer as it is: only when this
 /// installation's session `session`, one the caller found may still
-/// authorize an application, is already that identity's, by the exact
-/// (issuer, subject) its confirmed assignment holds, and its kept snapshot
-/// holds a decision for that use. None otherwise (no such session, another
-/// identity or issuer, nothing held): the delivery is then ordinary. An
-/// offer decides nothing: the issuer still authenticates, and the holder may
-/// answer in full or choose another permitted Profile.
+/// authorize an application, is an admitted outside identity's by its
+/// confirmed assignment, its kept snapshot holds a decision for that use,
+/// and the connection leads to that answer's source. None otherwise (no such
+/// session, nothing held, another installation, or one that cannot be told
+/// from another now): the delivery is then ordinary. An offer decides
+/// nothing: the issuer still authenticates, and the holder may answer in
+/// full or choose another permitted Profile.
 pub async fn held_offer(
     storage: &dyn StorageBackend,
-    issuer: &str,
+    identities: &dyn PresentedIdentities,
+    connection: &EntryConnection,
     session: Option<&sid_core::models::Session>,
     scope: Option<[u8; 32]>,
 ) -> Result<Option<sid_fed::held_disclosure::HeldAnswer>, Refused> {
@@ -230,10 +247,10 @@ pub async fn held_offer(
         .get_principals_by_profile(session.profile_id)
         .await
         .map_err(unavailable)?;
-    let Some(subject) = principals.iter().find_map(|p| {
-        let (of, subject) = federated_subject(p, session.profile_id)?;
-        (of == issuer).then_some(subject)
-    }) else {
+    let Some(subject) = principals
+        .iter()
+        .find_map(|p| assigned_binding(p, session.profile_id))
+    else {
         return Ok(None);
     };
     let Some(kept) = storage
@@ -243,7 +260,20 @@ pub async fn held_offer(
     else {
         return Ok(None);
     };
-    Ok(held_answer(&kept, subject, scope))
+    let Some(held) = held_answer(&kept, subject, scope) else {
+        return Ok(None);
+    };
+    match leads_to(identities, connection, held.source).await {
+        Ok(leads) => Ok(leads.then_some(held)),
+        Err(reason) => {
+            tracing::warn!(
+                connection = %connection.handle,
+                %reason,
+                "the issuing installation is not established, the held answer is not offered"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The answer `kept` holds for the Binding `binding` as the use `scope`
@@ -627,9 +657,7 @@ pub async fn admit(
         assignment: held_under,
         kept: held_from,
     } = match (returned.condition, returned.use_scope) {
-        (Some(offered), Some(scope)) => {
-            held_condition(storage, &connection.issuer, subject, offered, scope).await?
-        }
+        (Some(offered), Some(scope)) => held_condition(storage, subject, offered, scope).await?,
         _ => HeldCondition::default(),
     };
     let expected = Expected {
@@ -665,7 +693,7 @@ pub async fn admit(
         // host to repeat what committed. No record is created here.
         Err(sid_fed::recipient::RecipientError::HeldAnswerLost(accepted)) => {
             let origin = admitted_origin(&accepted.passport, organization, connection, &settings)?;
-            let existing = existing_record(storage, &connection.issuer, subject)
+            let existing = existing_record(storage, subject)
                 .await
                 .map_err(record_refusal)?
                 .map(|record| record.of_origin(origin))
@@ -731,7 +759,7 @@ pub async fn admit(
     // from.
     let by_reference = disclosure.as_ref().is_some_and(|d| d.reuse.is_some());
     let record = if by_reference {
-        existing_record(storage, &connection.issuer, subject)
+        existing_record(storage, subject)
             .await
             .map_err(record_refusal)?
             .filter(|record| Some(record.assignment) == held_under)
@@ -829,13 +857,12 @@ fn admitted_origin(
 }
 
 /// The condition the entry offered in `offered` (its signed request's
-/// payload), with the answer the identity `issuer` signs in as `subject`
-/// holds now for the use `scope`. The offer stays when that answer is gone
+/// payload), with the answer the identity of the Binding `subject` holds
+/// now for the use `scope`. The offer stays when that answer is gone
 /// (the reference, snapshot or use decision lost since), so a reference to
 /// it is told apart as a lost copy, not as one never asked for.
 async fn held_condition(
     storage: &dyn StorageBackend,
-    issuer: &str,
     subject: Uuid,
     offered: &[u8],
     scope: [u8; 32],
@@ -843,7 +870,7 @@ async fn held_condition(
     let Ok(request) = sid_fed::disclosure_request::DisclosureRequest::read(offered) else {
         return Ok(HeldCondition::default());
     };
-    let (held, assignment, kept) = held_now(storage, issuer, subject, scope).await?;
+    let (held, assignment, kept) = held_now(storage, subject, scope).await?;
     Ok(HeldCondition {
         condition: Some(sid_fed::held_disclosure::Condition { request, held }),
         assignment,
@@ -862,12 +889,12 @@ struct HeldCondition {
     kept: Option<AdmittedDisclosure>,
 }
 
-/// The answer the identity `issuer` signs in as `subject` holds now for
-/// the use `scope`, if any, with the assignment and kept snapshot it was
-/// read from.
+/// The answer the identity of the Binding `subject` holds now for the use
+/// `scope`, if any, with the assignment and kept snapshot it was read from:
+/// a candidate only, until the entry's presentation is accepted and names
+/// the record's own origin.
 async fn held_now(
     storage: &dyn StorageBackend,
-    issuer: &str,
     subject: Uuid,
     scope: [u8; 32],
 ) -> Result<
@@ -878,17 +905,12 @@ async fn held_now(
     ),
     Refused,
 > {
-    let Some(reference) = storage
-        .get_principal_by_value(
-            PrincipalType::FederatedSubject,
-            &federated_subject_value(issuer, &subject.to_string()),
-        )
-        .await
-        .map_err(unavailable)?
-        .as_ref()
-        .and_then(PrincipalAssignmentFence::of)
-    else {
-        return Ok((None, None, None));
+    let reference = match existing_record(storage, subject).await {
+        Ok(Some(record)) => record.assignment,
+        Err(RecordError::Storage(e)) => return Err(unavailable(e)),
+        // Nothing is held; whether the identity itself is refused is decided
+        // once its presentation is accepted.
+        Ok(None) | Err(_) => return Ok((None, None, None)),
     };
     let kept = storage
         .admitted_disclosure(reference.profile)

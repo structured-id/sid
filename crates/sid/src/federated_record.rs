@@ -6,8 +6,11 @@
 //! own to attach that visitor's sessions and permissions to. That is a
 //! Profile record of type [`ProfileType::Federated`]: a reference to the
 //! outside identity, with no password, passkey, login name or key here. It
-//! is found only by the pair the trusted issuer signs in: its own
-//! identifier and the subject it names for this installation.
+//! is found by what the identity's accepted passport establishes: the
+//! authority that issued it and the Binding it names for this installation.
+//! The issuer a return came through is not part of it: one identity can come
+//! through its own organization or through the platform, and it is the same
+//! visitor.
 //!
 //! The record comes into being on the first admitted entry and is the same
 //! one on every later entry. Creating it grants nothing: roles and access
@@ -20,8 +23,9 @@
 //! organization confirmed beforehand.
 
 use sid_core::models::{
-    MutationContext, NewRegistration, Origin, Principal, PrincipalAssignmentFence, PrincipalType,
-    Profile, ProfileType, RegistrationTarget, SourceRecording, federated_subject_value,
+    MutationContext, NewRegistration, Origin, Principal, PrincipalAssignmentFence, PrincipalEntity,
+    PrincipalType, Profile, ProfileId, ProfileType, RegistrationTarget, SourceRecording,
+    federated_subject_value, issued_subject_of,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -40,13 +44,13 @@ pub enum RecordError {
     /// entry can be made again.
     #[error("the identity's assignment routes to no record")]
     Released,
-    /// The issuer's subject is already the subject another account here is
-    /// issued under (a local Profile's id, or another issuer's record): the
-    /// record is not created and nothing is written.
+    /// The received subject is the one a local account here is issued under:
+    /// the record is not created and nothing is written.
     #[error("the received subject is already issued for another account")]
     SubjectHeld,
-    /// The record of the issuer's subject was admitted from another origin
-    /// than the accepted passport names now: the origin is never rewritten.
+    /// The subject's record was admitted from another origin than the
+    /// accepted passport names now, so it is another identity's: nothing is
+    /// linked and the origin is never rewritten.
     #[error("the identity was admitted from another origin")]
     AnotherOrigin,
     #[error(transparent)]
@@ -76,12 +80,14 @@ impl Record {
     }
 }
 
-/// The record of the identity `issuer` signs in as `subject`, admitted from
-/// `origin` (as its accepted passport names it), created with its assignment
-/// and that origin in one transaction the first time. Two first entries at
-/// once end at one record: the assignment's uniqueness decides, and the one
-/// that lost reads the winner's. A record admitted from another origin is
-/// refused, never rewritten.
+/// The record of the identity whose accepted passport names the Binding
+/// `subject` and `origin` as its issuing authority, whichever `issuer` its
+/// return came through. It is created with its assignment and that origin in
+/// one transaction the first time; the assignment then keeps the issuer it
+/// was first admitted through, as registration context only. Two first
+/// entries at once, over one route or two, end at one record: the subject's
+/// single owner decides, and the one that lost reads the winner's. A record
+/// admitted from another origin is refused, never rewritten.
 pub async fn record_of(
     storage: &dyn StorageBackend,
     issuer: &str,
@@ -89,8 +95,7 @@ pub async fn record_of(
     origin: Origin,
     ctx: MutationContext,
 ) -> Result<Record, RecordError> {
-    let value = federated_subject_value(issuer, &subject.to_string());
-    if let Some(found) = existing(storage, &value).await? {
+    if let Some(found) = existing_record(storage, subject).await? {
         return found.of_origin(origin);
     }
     let mut profile = Profile::new(None::<&str>);
@@ -112,21 +117,29 @@ pub async fn record_of(
     };
     match storage.register_profile(&registration, ctx).await {
         Ok(()) => {}
-        // Another entry of the same identity created it first, or the
-        // subject is issued for another account already.
+        // Another entry of the same identity created it first, or this
+        // issuer's subject is assigned already: an own Profile's confirmed
+        // assignment does not make it the subject's owner.
         Err(sid_core::Error::Conflict(_)) => {
-            if let Some(found) = existing(storage, &value).await? {
+            if let Some(found) = existing_record(storage, subject).await? {
                 return found.of_origin(origin);
             }
-            return Err(if storage.issued_subject_owner(subject).await?.is_some() {
-                RecordError::SubjectHeld
-            } else {
-                RecordError::Released
+            let assigned = storage
+                .get_profile_by_principal(
+                    PrincipalType::FederatedSubject,
+                    &federated_subject_value(issuer, &subject.to_string()),
+                )
+                .await?;
+            return Err(match assigned {
+                Some(profile) if profile.profile_type != ProfileType::Federated => {
+                    RecordError::OwnProfile
+                }
+                _ => RecordError::Released,
             });
         }
         Err(e) => return Err(e.into()),
     }
-    let mut created = existing(storage, &value)
+    let mut created = existing_record(storage, subject)
         .await?
         .ok_or(RecordError::Released)?
         .of_origin(origin)?;
@@ -134,45 +147,46 @@ pub async fn record_of(
     Ok(created)
 }
 
-/// The record `value` is assigned to, if the assignment exists.
-/// The existing record of the identity `issuer` signs in as `subject`,
-/// never created: none when it has none yet.
+/// The existing record issued under the Binding `subject`, never created:
+/// none when the subject is issued for nobody. A bare subject proves no
+/// identity: the caller holds the record to the origin of the accepted
+/// passport ([`Record::of_origin`]) before anything is done as it.
 pub async fn existing_record(
     storage: &dyn StorageBackend,
-    issuer: &str,
     subject: Uuid,
 ) -> Result<Option<Record>, RecordError> {
-    existing(
-        storage,
-        &federated_subject_value(issuer, &subject.to_string()),
-    )
-    .await
-}
-
-async fn existing(
-    storage: &dyn StorageBackend,
-    value: &str,
-) -> Result<Option<Record>, RecordError> {
-    let Some(principal) = storage
-        .get_principal_by_value(PrincipalType::FederatedSubject, value)
-        .await?
-    else {
+    let Some(owner) = storage.issued_subject_owner(subject).await? else {
         return Ok(None);
     };
-    let assignment = PrincipalAssignmentFence::of(&principal).ok_or(RecordError::Released)?;
     let profile = storage
-        .get_profile(assignment.profile)
+        .get_profile(owner)
         .await?
         .ok_or(RecordError::Released)?;
     if profile.profile_type != ProfileType::Federated {
-        return Err(RecordError::OwnProfile);
+        return Err(RecordError::SubjectHeld);
     }
+    let principal = storage
+        .get_principals_by_profile(owner)
+        .await?
+        .iter()
+        .find(|principal| assigned_binding(principal, owner) == Some(subject))
+        .map(PrincipalEntity::from)
+        .ok_or(RecordError::Released)?;
+    let assignment = PrincipalAssignmentFence::of(&principal).ok_or(RecordError::Released)?;
     Ok(Some(Record {
         profile,
         assignment,
         origin: principal.admitted_origin()?,
         created: false,
     }))
+}
+
+/// The Binding `principal` signs `profile` in by; none for a principal of
+/// another kind or not assigned to it.
+pub(crate) fn assigned_binding(principal: &Principal, profile: ProfileId) -> Option<Uuid> {
+    (principal.assigned_profile_id == Some(profile))
+        .then(|| issued_subject_of(principal.principal_type, &principal.value))
+        .flatten()
 }
 
 #[cfg(test)]

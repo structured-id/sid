@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Whether what this installation keeps of an outside identity still stands,
-//! asked at that identity's issuer between sign-ins.
+//! asked at the source of its fields between sign-ins.
 //!
 //! In plain words: a visitor signed in from another organization, or with
 //! their own profile, and allowed this installation to know their name. Later
 //! the installation wants to know whether that name is still right. It asks
-//! the place the visitor signed in at, naming the copy it keeps, and learns
-//! of each field only whether it still stands: never a new value, and nothing
-//! of a field it was not given. The visitor is not involved, and nothing kept
-//! here changes. To receive a new value the visitor approves it at an
-//! ordinary sign-in.
+//! the place that vouched for it, directly or through the platform, naming
+//! the copy it keeps, and learns of each field only whether it still stands:
+//! never a new value, and nothing of a field it was not given. The visitor is
+//! not involved, and nothing kept here changes. To receive a new value the
+//! visitor approves it at an ordinary sign-in.
 //!
 //! The answer describes the copy as of the check. It is not stored: keeping
 //! it would let an old answer pass for a recent one.
@@ -17,6 +17,7 @@
 use std::time::SystemTime;
 
 use sid_core::Error as SidError;
+use sid_core::models::admitted_disclosure::SourceAuthority;
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{EntryConnection, ProfileId, SiteEnrollment};
 use sid_fed::claim_freshness::{CopyFreshness, FactFreshness, FreshnessError, FreshnessResult};
@@ -28,7 +29,8 @@ use sid_plugin::claim_freshness::{
 };
 use sid_plugin::storage::StorageBackend;
 
-use crate::federated_admission::{federated_subject, held_answer};
+use crate::federated_admission::{held_answer, leads_to};
+use crate::federated_record::assigned_binding;
 use crate::federation_site::{FederationSite, FederationSiteError};
 
 /// Why nothing is known of the copy's freshness. In every case what is kept
@@ -39,8 +41,9 @@ pub enum HeldFreshnessError {
     /// one whose evidence cannot be read.
     #[error("no answer of an outside identity is held for this use")]
     NothingHeld,
-    /// The issuer the identity came through is not connected now.
-    #[error("the identity's issuer is not connected")]
+    /// Neither the installation that issued the fields nor an issuer that
+    /// relays its answer is connected now.
+    #[error("no connected issuer leads to the source of the fields")]
     NotConnected,
     /// The issuer that answered is not the source of the fields, and brought
     /// no answer of the source.
@@ -98,15 +101,10 @@ impl HeldFreshness<'_> {
         scope: [u8; 32],
         claims: &[ClaimRequest],
     ) -> Result<FreshnessResult, HeldFreshnessError> {
-        let Some((issuer, held)) = self.held(profile, scope).await? else {
+        let Some(held) = self.held(profile, scope).await? else {
             return Err(HeldFreshnessError::NothingHeld);
         };
-        let connection = self
-            .storage
-            .entry_connection_of_issuer(&issuer)
-            .await?
-            .filter(|connection| connection.enabled)
-            .ok_or(HeldFreshnessError::NotConnected)?;
+        let connection = self.towards(held.source).await?;
         let address =
             url::Url::parse(&connection.issuer).map_err(|_| HeldFreshnessError::NotConnected)?;
         let asked_at = SystemTime::now();
@@ -146,30 +144,57 @@ impl HeldFreshness<'_> {
         };
         // The answer speaks of the copy the question named: read again, one
         // that replaced it meanwhile gets no answer from it.
-        let Some((_, held)) = self.held(profile, scope).await? else {
+        let Some(held) = self.held(profile, scope).await? else {
             return Err(FreshnessError::CopyReplaced.into());
         };
         Ok(pending.apply(result, &held)?)
     }
 
-    /// The answer kept for `profile` and `scope`, with the issuer it came
-    /// through.
+    /// The connection a question about fields of `source` (none for a
+    /// Personal Profile's) goes through now, whichever one the identity
+    /// signed in over: the installation that issued them when it is
+    /// connected, otherwise an issuer that relays its signed answer. A
+    /// sibling installation of the same organization is never asked in its
+    /// place, even when nothing else is connected.
+    async fn towards(
+        &self,
+        source: Option<SourceAuthority>,
+    ) -> Result<EntryConnection, HeldFreshnessError> {
+        let mut connections = self.storage.list_entry_connections().await?;
+        connections.retain(|connection| connection.enabled);
+        // Organizations' own installations first; stable, so among equals
+        // the oldest registration.
+        connections.sort_by_key(|connection| connection.source.is_none());
+        let mut unread = None;
+        for connection in connections {
+            match leads_to(self.identities, &connection, source).await {
+                Ok(true) => return Ok(connection),
+                Ok(false) => {}
+                Err(reason) => unread = Some(reason),
+            }
+        }
+        // Which installation issued could not be read now, so asking again
+        // may be answered; read everywhere, none connected is it.
+        Err(unread.map_or(HeldFreshnessError::NotConnected, |reason| {
+            FreshnessCheckError::Unavailable(reason).into()
+        }))
+    }
+
+    /// The answer kept for `profile` and `scope`.
     async fn held(
         &self,
         profile: ProfileId,
         scope: [u8; 32],
-    ) -> Result<Option<(String, HeldAnswer)>, SidError> {
+    ) -> Result<Option<HeldAnswer>, SidError> {
         let Some(kept) = self.storage.admitted_disclosure(profile).await? else {
             return Ok(None);
         };
-        // A reference record is one issuer's and one subject's.
+        // A reference record holds one assignment, of one Binding.
         let principals = self.storage.get_principals_by_profile(profile).await?;
         Ok(principals
             .iter()
-            .find_map(|principal| federated_subject(principal, profile))
-            .and_then(|(issuer, binding)| {
-                Some((issuer.to_owned(), held_answer(&kept, binding, scope)?))
-            }))
+            .find_map(|principal| assigned_binding(principal, profile))
+            .and_then(|binding| held_answer(&kept, binding, scope)))
     }
 
     /// The source's answer another installation relayed, accepted as signed
@@ -206,9 +231,9 @@ impl HeldFreshness<'_> {
 }
 
 /// The source the issuer of `connection` answers as without a signature:
-/// only of its own fields. A connection registered for one organization is
-/// that organization's installation; one registered for none is the platform,
-/// which answers itself for Personal Profiles alone.
+/// only of its own fields. A connection registered for one organization was
+/// chosen as the installation that issued them; one registered for none is
+/// the platform, which answers itself for Personal Profiles alone.
 fn answering(
     connection: &EntryConnection,
     held: &HeldAnswer,

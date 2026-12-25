@@ -500,6 +500,11 @@ pub trait PresentedIdentities: Send + Sync {
         &self,
         jws: &[u8],
     ) -> Result<VerifiedAdmission, RecipientError>;
+
+    /// Whether the installation whose issuer is `issuer` holds the authority
+    /// certificate of the digest `authority` as one of its generations; see
+    /// [`Recipient::holds_authority`].
+    async fn holds_authority(&self, issuer: &str, authority: &[u8; 32]) -> Result<bool, String>;
 }
 
 /// Whether the list `verified` is already issued: one whose thisUpdate is
@@ -538,6 +543,10 @@ pub trait OrganizationPublications: Send + Sync {
         issuer: &[u8],
         discovered: &[Mount],
     ) -> Result<Option<PublishedIssuer>, String>;
+
+    /// Every authority certificate (DER) the installation whose issuer is
+    /// `issuer` publishes as its own generations, whatever their state.
+    async fn authorities(&self, issuer: &str) -> Result<Vec<Vec<u8>>, String>;
 }
 
 /// An organization's publication listing an issuer's certificate, and the
@@ -571,9 +580,23 @@ pub struct Recipient<V = ClassicalVerdict> {
     /// digest of its certificate) last failed (seconds since the epoch), so
     /// a failing one is not asked on every sign-in.
     publication_failed_at: std::sync::Mutex<std::collections::HashMap<(Uuid, [u8; 32]), i64>>,
+    /// What [`Self::holds_authority`] read of an installation (its issuer)
+    /// and an authority (its certificate's digest).
+    installations: std::sync::Mutex<std::collections::HashMap<(String, [u8; 32]), AuthorityRead>>,
     /// A field attestation purpose a test assigns, while its allocation
     /// assigns none; never set outside tests.
     isolated_field_purpose: Option<der::asn1::ObjectIdentifier>,
+}
+
+/// A read of an installation's publication for one authority, kept by a
+/// recipient to spare the network; losing it only costs another read.
+enum AuthorityRead {
+    /// The installation publishes it. An authority belongs to the one
+    /// installation it was certified for, so this never changes.
+    Held,
+    /// The publication could not be read, when (seconds since the epoch)
+    /// and why.
+    Failed(i64, String),
 }
 
 impl<V: Verdict> Recipient<V> {
@@ -587,6 +610,7 @@ impl<V: Verdict> Recipient<V> {
             failed_at: AtomicI64::new(i64::MIN),
             publications: None,
             publication_failed_at: std::sync::Mutex::default(),
+            installations: std::sync::Mutex::default(),
             isolated_field_purpose: None,
         }
     }
@@ -609,6 +633,55 @@ impl<V: Verdict> Recipient<V> {
     ) -> Self {
         self.publications = Some(publications);
         self
+    }
+
+    /// Whether the installation whose issuer is `issuer` holds the authority
+    /// whose certificate has the digest `authority` as one of its own
+    /// generations, by its own publication. An organization may issue at
+    /// several installations, each with its own authority: this tells which
+    /// of them an authority is, an earlier generation included, and grants
+    /// nothing. `Err` when the publication cannot be read: nothing is then
+    /// established either way, and it is not asked again within
+    /// [`SOURCE_BACKOFF`]. A recipient that reads no publications
+    /// establishes none.
+    pub async fn holds_authority(
+        &self,
+        issuer: &str,
+        authority: &[u8; 32],
+    ) -> Result<bool, String> {
+        let Some(publications) = &self.publications else {
+            return Ok(false);
+        };
+        let now = seconds(SystemTime::now()).map_err(|e| e.to_string())?;
+        let key = (issuer.to_owned(), *authority);
+        let known = || {
+            self.installations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        match known().get(&key) {
+            Some(AuthorityRead::Held) => return Ok(true),
+            // Both are seconds since the epoch: the sum stays in range.
+            Some(AuthorityRead::Failed(at, reason)) if now < at + SOURCE_BACKOFF => {
+                return Err(reason.clone());
+            }
+            _ => {}
+        }
+        match publications.authorities(issuer).await {
+            Ok(listed) => {
+                let held = listed.iter().any(|ca| issuer_name(ca) == *authority);
+                if held {
+                    known().insert(key, AuthorityRead::Held);
+                } else {
+                    known().remove(&key);
+                }
+                Ok(held)
+            }
+            Err(reason) => {
+                known().insert(key, AuthorityRead::Failed(now, reason.clone()));
+                Err(reason)
+            }
+        }
     }
 
     /// The addresses at which `issuer_site` (a site's enrollment) registers
@@ -1739,6 +1812,10 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         jws: &[u8],
     ) -> Result<VerifiedAdmission, RecipientError> {
         Recipient::read_recorded_admission(self, jws).await
+    }
+
+    async fn holds_authority(&self, issuer: &str, authority: &[u8; 32]) -> Result<bool, String> {
+        Recipient::holds_authority(self, issuer, authority).await
     }
 }
 
