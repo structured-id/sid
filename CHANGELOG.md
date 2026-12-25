@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.116](https://github.com/structured-id/sid/compare/v0.2.115...v0.2.116) - 2026-12-25
+
+### Fixed
+
+- *(ui)* return console sign-ins to the opened page ([#1240](https://github.com/structured-id/sid/pull/1240))
+
 ## [0.2.115](https://github.com/structured-id/sid/compare/v0.2.114...v0.2.115) - 2026-12-25
 
 ### Added
