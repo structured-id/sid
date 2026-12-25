@@ -178,6 +178,10 @@ fn test_registry_routes_each_type_once() {
         Some(EventRoute::Fact(EventFamily::Platform))
     );
     assert_eq!(
+        event_route(event_types::ORG_WORK_AGREEMENT),
+        Some(EventRoute::Fact(EventFamily::Platform))
+    );
+    assert_eq!(
         event_route(event_types::PASSWORD_HISTORY_CLEANUP_SETTLED),
         Some(EventRoute::Addressed(EventFamily::Identity))
     );
