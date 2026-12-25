@@ -11643,6 +11643,69 @@ async fn test_event_profile_claim_changed_on_update() {
     );
 }
 
+/// An update with an empty name component removes it, and one left out stays;
+/// a profile created with empty components has none. Bug prevented: a cleared
+/// name kept as an empty value, which a consent review then offers to share
+/// (OIDC Core 1.0 §5.3.2: a claim without a value is omitted, not empty).
+#[tokio::test]
+async fn test_an_empty_name_component_is_no_value() {
+    let mut profile = test_profile();
+    profile.given_name = Some("Alice".into());
+    profile.middle_name = Some("Beth".into());
+    profile.family_name = Some("Smith".into());
+    let pid = profile.id;
+    let storage = MockStorage::new().with_profile(profile.clone());
+    let svc = TestServices::new(storage);
+    let bearer = issue_token(
+        &svc.jwt,
+        &profile,
+        &["openid".to_string(), "profile".to_string()],
+    );
+
+    let answered = svc
+        .identity
+        .update_profile(authed_request(
+            UpdateProfileRequest {
+                id: Some(pid.into()),
+                given_name: Some(String::new()),
+                middle_name: Some(String::new()),
+                ..Default::default()
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .profile
+        .unwrap();
+    assert_eq!(answered.given_name, None);
+    let stored = svc.storage.get_profile(pid).await.unwrap().unwrap();
+    assert_eq!(stored.given_name, None);
+    assert_eq!(stored.middle_name, None);
+    assert_eq!(stored.family_name.as_deref(), Some("Smith"));
+
+    let created = svc
+        .identity
+        .create_profile(admin_request(
+            &svc,
+            CreateProfileRequest {
+                username: Some("nameless".into()),
+                given_name: Some(String::new()),
+                family_name: Some("Jones".into()),
+                honorific_suffix: Some(String::new()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .profile
+        .unwrap();
+    assert_eq!(created.given_name, None);
+    assert_eq!(created.honorific_suffix, None);
+    assert_eq!(created.family_name.as_deref(), Some("Jones"));
+}
+
 #[tokio::test]
 async fn test_event_user_deleted_on_delete_profile() {
     use sid_core::models::event::{EventFilter, event_types};

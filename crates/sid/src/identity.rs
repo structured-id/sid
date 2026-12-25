@@ -736,11 +736,11 @@ impl Identity {
         }
 
         let mut profile = Profile::new(provided_username.as_ref().map(|u| u.normalized.as_str()));
-        profile.given_name = req.given_name.clone();
-        profile.family_name = req.family_name.clone();
-        profile.middle_name = req.middle_name.clone();
-        profile.honorific_prefix = req.honorific_prefix.clone();
-        profile.honorific_suffix = req.honorific_suffix.clone();
+        profile.given_name = req.given_name.clone().and_then(name_component);
+        profile.family_name = req.family_name.clone().and_then(name_component);
+        profile.middle_name = req.middle_name.clone().and_then(name_component);
+        profile.honorific_prefix = req.honorific_prefix.clone().and_then(name_component);
+        profile.honorific_suffix = req.honorific_suffix.clone().and_then(name_component);
 
         let principal_type = signup.principal_type.to_principal_type();
         let principal_field = match principal_type {
@@ -932,20 +932,21 @@ impl Identity {
                     .await?
                     .ok_or_else(|| IdentityError::ProfileNotFound(pid.to_string()))?;
                 let req = req.clone();
+                // A component left out stays; an empty one removes the value.
                 if let Some(v) = req.given_name {
-                    profile.given_name = Some(v);
+                    profile.given_name = name_component(v);
                 }
                 if let Some(v) = req.family_name {
-                    profile.family_name = Some(v);
+                    profile.family_name = name_component(v);
                 }
                 if let Some(v) = req.middle_name {
-                    profile.middle_name = Some(v);
+                    profile.middle_name = name_component(v);
                 }
                 if let Some(v) = req.honorific_prefix {
-                    profile.honorific_prefix = Some(v);
+                    profile.honorific_prefix = name_component(v);
                 }
                 if let Some(v) = req.honorific_suffix {
-                    profile.honorific_suffix = Some(v);
+                    profile.honorific_suffix = name_component(v);
                 }
                 profile.updated_at = jiff::Timestamp::now();
 
@@ -2058,6 +2059,12 @@ impl Identity {
             .map_err(CommandError::refusal)?;
         Ok(device_to_proto(&device))
     }
+}
+
+/// A given name component as the profile keeps it: an empty one is no value
+/// (OIDC Core 1.0 §5.3.2: a claim without a value is omitted, not empty).
+fn name_component(given: String) -> Option<String> {
+    (!given.is_empty()).then_some(given)
 }
 
 /// Whether a profile holding `passkeys` (its WebAuthn credentials, revoked
