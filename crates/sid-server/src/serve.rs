@@ -573,15 +573,15 @@ pub fn federated_entry(
         .build()
         .map_err(|e| anyhow::anyhow!("entry connection issuer client: {e}"))?;
     let ceremonies: std::sync::Arc<dyn sid_plugin::CeremonyStateStore> = c.storage.clone();
-    let (keys, cookie) = (c.key_manager.clone(), c.auth_svc.browser_cookie().clone());
+    let keys = c.key_manager.clone();
     let entries: crate::grpc::federated_entry_service::Entries =
-        std::sync::Arc::new(move |trusted| {
+        std::sync::Arc::new(move |trusted, issuer| {
             FederatedEntry::new(
                 trusted,
                 http.clone(),
                 ceremonies.clone(),
                 keys.clone(),
-                cookie.clone(),
+                sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle),
             )
         });
     Ok(
@@ -935,7 +935,8 @@ fn assemble(
             .into_iter()
             .map(|(prefix, build)| (prefix, build(routes.clone())))
             .collect();
-        // The installation cookie reaches as far as its scope setting says.
+        // Every issuer's session cookie reaches as far as the scope setting
+        // says.
         let upstream = crate::cookie_scope::CookieScopeEdge::new(
             transcoder_upstream(routes.clone(), issuers, mounts, browser_surface),
             web_settings,

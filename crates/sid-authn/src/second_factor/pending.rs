@@ -524,7 +524,7 @@ pub async fn installed_by_completion<H: PendingSignInHost>(
     )
     .await
     .map_err(PendingError::from)?;
-    Ok(delivery.deadline > Timestamp::now() && delivery.installed(session))
+    Ok(delivery.deadline > Timestamp::now() && delivery.installed(host.cookie(), session))
 }
 
 /// The keyed completion a session commits with: its delivery sealed for a

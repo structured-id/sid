@@ -430,7 +430,8 @@ impl<'a> Passwords<'a> {
         replacement.id = sid_core::models::SessionId::generate();
         replacement.created_at = jiff::Timestamp::now();
         replacement.last_activity_at = None;
-        let credential = sid_authn::sign_in_delivery::BrowserCredential::bind(&mut replacement);
+        let credential =
+            sid_authn::sign_in_delivery::BrowserCredential::bind(&mut replacement, cookie);
         let end = SessionEnd::new(
             sid_core::models::RevocationReason::UserRequested,
             browser.caller.profile_id.to_string(),

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The installation session cookie's domain scope, applied where the HTTP
-//! port hands calls to the services. The services set, read and
-//! clear one host-only cookie; this edge widens it to the base domain when
-//! the administrator chose every subdomain, and removes a widened copy the
-//! narrower scope no longer admits. A selected-subdomain scope keeps the
-//! host-only cookie on every host: a list or a pattern cannot be put in
-//! `Set-Cookie` (RFC 6265 §4.1.2.3), so no parent-domain cookie is emitted.
+//! The domain scope of the installation's session cookies, applied where the
+//! HTTP port hands calls to the services. The services set, read and clear
+//! one host-only cookie per issuer; this edge widens each, under its own
+//! name, to the base domain when the administrator chose every subdomain,
+//! and removes a widened copy the narrower scope no longer admits. A
+//! selected-subdomain scope keeps the host-only cookies on every host: a list
+//! or a pattern cannot be put in `Set-Cookie` (RFC 6265 §4.1.2.3), so no
+//! parent-domain cookie is emitted.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,11 +18,13 @@ use tonic::client::GrpcService;
 use tonic::codegen::http::{self, HeaderValue, header};
 use tower::Service;
 
-/// `inner` with the installation cookie scoped as the settings say.
+/// `inner` with its issuers' session cookies scoped as the settings say.
 #[derive(Clone)]
 pub struct CookieScopeEdge<S> {
     inner: S,
     web: Arc<WebSettingsAdmin>,
+    /// The base issuer's cookie, as configured; any other issuer's is known
+    /// by its name.
     cookie: BrowserCookie,
 }
 
@@ -66,9 +69,13 @@ where
                     None
                 }
             };
-            let mut stale = false;
+            let mut stale = Vec::new();
             if let (true, Some((widened, _))) = (sent, &scope) {
-                stale = present_as_scoped(request.headers_mut(), &cookie, *widened) && !widened;
+                for presented in presented_sessions(request.headers(), &cookie) {
+                    if present_as_scoped(request.headers_mut(), &presented, *widened) && !widened {
+                        stale.push(presented);
+                    }
+                }
             }
             let mut response = GrpcService::call(&mut inner, request)
                 .await
@@ -76,12 +83,15 @@ where
             let Some((_, base)) = scope else {
                 return Ok(response);
             };
-            if sets(response.headers(), &cookie) {
+            let issued = set_sessions(response.headers(), &cookie);
+            if !issued.is_empty() {
                 // A cookie being issued follows the settings read now: a
                 // scope narrowed a moment ago never receives a widened one.
                 match web.in_force().await {
                     Ok(now) if now.cookie_scope == CookieScope::AllSubdomains => {
-                        widen(response.headers_mut(), &cookie, now.base_domain());
+                        for cookie in &issued {
+                            widen(response.headers_mut(), cookie, now.base_domain());
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -89,7 +99,7 @@ where
                     }
                 }
             }
-            if stale {
+            for cookie in &stale {
                 append(response.headers_mut(), &cookie.clear_for_domain(&base));
             }
             Ok(response)
@@ -119,21 +129,58 @@ fn present_as_scoped(headers: &mut http::HeaderMap, cookie: &BrowserCookie, wide
     true
 }
 
-/// Whether the response sets or clears the installation cookie.
-fn sets(headers: &http::HeaderMap, cookie: &BrowserCookie) -> bool {
-    headers
+/// The session cookies among the cookie names `names`, each once: the base
+/// issuer's `base` and every other issuer's, host-only or widened.
+fn sessions<'a>(names: impl Iterator<Item = &'a str>, base: &BrowserCookie) -> Vec<BrowserCookie> {
+    let widened_base = base.domain_name();
+    let mut found = Vec::new();
+    for name in names {
+        let cookie = if name == base.name() || name == widened_base {
+            base.clone()
+        } else if let Some(cookie) = BrowserCookie::of_issuer_named(name) {
+            cookie
+        } else {
+            continue;
+        };
+        if !found.contains(&cookie) {
+            found.push(cookie);
+        }
+    }
+    found
+}
+
+/// The issuers' session cookies the request presents.
+fn presented_sessions(headers: &http::HeaderMap, base: &BrowserCookie) -> Vec<BrowserCookie> {
+    let names = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(cookie_name);
+    sessions(names, base)
+}
+
+/// The issuers' session cookies the response sets or clears.
+fn set_sessions(headers: &http::HeaderMap, base: &BrowserCookie) -> Vec<BrowserCookie> {
+    let names = headers
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|v| named(v, cookie.name()))
+        .filter_map(cookie_name);
+    sessions(names, base)
+}
+
+/// The name in a cookie pair, or in a `Set-Cookie` value starting with one.
+fn cookie_name(pair: &str) -> Option<&str> {
+    pair.split_once('=').map(|(name, _)| name.trim())
 }
 
 fn named(set: &str, name: &str) -> bool {
-    set.split_once('=').is_some_and(|(n, _)| n.trim() == name)
+    cookie_name(set) == Some(name)
 }
 
-/// Each `Set-Cookie` of the installation cookie widened to `base`, with the
-/// host-only copy removed so a browser keeps one value for the session.
+/// Each `Set-Cookie` of `cookie` widened to `base`, with the host-only copy
+/// removed so a browser keeps one value for the session.
 fn widen(headers: &mut http::HeaderMap, cookie: &BrowserCookie, base: &str) {
     let all: Vec<HeaderValue> = headers
         .get_all(header::SET_COOKIE)

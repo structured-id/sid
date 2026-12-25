@@ -121,7 +121,7 @@ impl PendingSignInHost for Host {
                 Timestamp::now() + jiff::SignedDuration::from_hours(1),
             )
         });
-        let credential = BrowserCredential::bind(&mut session);
+        let credential = BrowserCredential::bind(&mut session, &BrowserCookie::default());
         if let Some(csrf) = completion.pending.browser_csrf {
             session.browser_csrf = Some(csrf);
         }
@@ -253,7 +253,7 @@ async fn pending_kept(
         AuthLevel::Basic,
         vec!["pwd".to_string()],
     );
-    BrowserCredential::bind(&mut session);
+    BrowserCredential::bind(&mut session, &BrowserCookie::default());
     assert!(
         h.proofs
             .keep(&session, Some(&fence), requires_anomaly_step_up)
@@ -759,7 +759,7 @@ async fn a_stale_recovery_spend_is_verified_again() {
         .0;
     let mut elsewhere =
         Session::new_awaiting_second_factor(owner, None, AuthLevel::Basic, vec!["pwd".to_string()]);
-    BrowserCredential::bind(&mut elsewhere);
+    BrowserCredential::bind(&mut elsewhere, &BrowserCookie::default());
     h.store
         .create_session_atomic(&elsewhere, 0, None, other.into_context(ctx()))
         .await
@@ -814,11 +814,11 @@ async fn a_recovery_code_binds_a_passkey_only_for_the_context_that_spent_it() {
     let owner = first.profile_id;
     let mut second =
         Session::new_awaiting_second_factor(owner, None, AuthLevel::Basic, vec!["pwd".to_string()]);
-    BrowserCredential::bind(&mut second);
+    BrowserCredential::bind(&mut second, &BrowserCookie::default());
     let (set, ceremonies) = recovery_codes(&h, owner, &["AAAA-1111", "BBBB-2222"]).await;
     let mut third =
         Session::new_awaiting_second_factor(owner, None, AuthLevel::Basic, vec!["pwd".to_string()]);
-    BrowserCredential::bind(&mut third);
+    BrowserCredential::bind(&mut third, &BrowserCookie::default());
     for context in [&second, &third] {
         assert!(
             h.proofs

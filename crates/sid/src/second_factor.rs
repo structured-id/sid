@@ -1518,7 +1518,8 @@ impl SecondFactors {
         if elevated.browser_secret_hash != Some(replaced) {
             return Err(SecondFactorError::ChangedConcurrently);
         }
-        let credential = sid_authn::sign_in_delivery::BrowserCredential::bind(&mut elevated);
+        let credential =
+            sid_authn::sign_in_delivery::BrowserCredential::bind(&mut elevated, sign_in.cookie());
         let rotation = sid_core::models::BrowserRotation {
             replaced,
             secret_hash: elevated
@@ -1672,7 +1673,8 @@ impl SecondFactors {
         )
         .await
         .map_err(|e| internal("open the stepped-up cookie", e))?;
-        Ok(delivery.deadline > jiff::Timestamp::now() && delivery.installed(session))
+        Ok(delivery.deadline > jiff::Timestamp::now()
+            && delivery.installed(sign_in.cookie(), session))
     }
 
     /// The sealing context of the browser step-up the page holding the CSRF

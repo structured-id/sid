@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The IdP browser session: a sign-in ceremony the sign-in page runs sets the
-//! `__Host-sid_session` cookie, whose secret only the browser holds and whose
-//! hash the session stores, and nothing else; a native client gets the access
-//! token in `authorization` metadata and no cookie; any other browser request
-//! is refused.
+//! issuer's `__Host-sid_session-<handle>` cookie, whose secret only the
+//! browser holds and whose hash the session stores, and nothing else; a
+//! native client gets the access token in `authorization` metadata and no
+//! cookie; any other browser request is refused.
 
 mod common;
 
@@ -51,10 +51,8 @@ async fn sign_in_page_ceremony_sets_the_session_cookie() {
     let cookies = set_cookies(&response);
     assert_eq!(cookies.len(), 1, "{cookies:?}");
     let cookie = &cookies[0];
-    assert!(
-        cookie.starts_with(&format!("{DEFAULT_COOKIE_NAME}=")),
-        "{cookie}"
-    );
+    let name = format!("{DEFAULT_COOKIE_NAME}-{}", svc.issuer.handle);
+    assert!(cookie.starts_with(&format!("{name}=")), "{cookie}");
     assert!(
         cookie.contains("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age="),
         "{cookie}"
@@ -63,13 +61,18 @@ async fn sign_in_page_ceremony_sets_the_session_cookie() {
     let max_age: i64 = cookie.rsplit("Max-Age=").next().unwrap().parse().unwrap();
     assert!(max_age > 23 * 3600 && max_age <= 24 * 3600, "{max_age}");
 
-    let secret = BrowserCookie::default()
+    let secret = svc
+        .auth
+        .browser_cookie()
         .secret([cookie.split(';').next().unwrap()])
         .unwrap();
     let body = response.into_inner();
     let session_id = sid_ids_proto::required(body.session_id.as_ref()).unwrap();
     let session = svc.storage.get_session(session_id).await.unwrap().unwrap();
-    assert_eq!(session.browser_secret_hash, Some(secret.hash()));
+    assert_eq!(
+        session.browser_secret_hash,
+        Some(svc.auth.browser_cookie().session_hash(&secret))
+    );
     let value = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
     assert_ne!(session_id.to_string(), value);
     assert!(
@@ -103,7 +106,10 @@ async fn sign_in_sets_the_authoritys_configured_cookie() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(session.browser_secret_hash, Some(secret.hash()));
+    assert_eq!(
+        session.browser_secret_hash,
+        Some(configured.session_hash(&secret))
+    );
 }
 
 /// A native client (no `Origin`) gets its access token in `authorization`

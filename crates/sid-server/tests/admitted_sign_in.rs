@@ -27,6 +27,20 @@ async fn storage() -> (
     common::own_pg_installation().await
 }
 
+/// The issuer each sign-in completes at: the same one on every call, as a
+/// repeated return names it.
+fn issuer() -> sid_core::models::OidcIssuer {
+    let handle = sid_core::models::IssuerHandle::parse("c33049901234268c3b5523658a5fb92b").unwrap();
+    sid_core::models::OidcIssuer {
+        id: sid_core::models::IssuerId::generate(),
+        canonical_url: format!("https://sid.example.com/i/{handle}"),
+        handle,
+        authority: sid_core::models::IssuerAuthority::Local,
+        recipient_org: common::test_org(),
+        created_at: Timestamp::now(),
+    }
+}
+
 /// The authority over `storage` under a policy requiring `min_acr`.
 fn authority(
     storage: Arc<dyn StorageBackend>,
@@ -101,6 +115,7 @@ async fn sufficient_evidence_signs_in_with_the_cookie() {
         .insert("user-agent", "test-agent".parse().unwrap());
     let signed_in = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -115,7 +130,8 @@ async fn sufficient_evidence_signs_in_with_the_cookie() {
     let sid_authn::sign_in_delivery::Delivery::Cookie(cookie) = &signed_in.delivery else {
         panic!("the browser gets its cookie");
     };
-    assert!(cookie.starts_with("__Host-sid_session="), "{cookie}");
+    let own = sid_authn::browser_session::BrowserCookie::for_issuer(&issuer().handle);
+    assert!(cookie.starts_with(&format!("{}=", own.name())), "{cookie}");
 
     let sessions = storage.list_sessions(&profile.id).await.unwrap();
     let session = sessions
@@ -143,6 +159,7 @@ async fn insufficient_evidence_is_refused() {
         .unwrap();
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -175,6 +192,7 @@ async fn a_sign_in_for_no_application_is_weighed_by_the_organization() {
         .unwrap();
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -201,6 +219,7 @@ async fn a_sign_in_for_no_application_is_weighed_by_the_organization() {
     .unwrap();
     let signed_in = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -240,6 +259,7 @@ async fn an_elevated_policy_needs_the_window_of_the_real_authentication() {
     .unwrap();
     let signed_in = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -269,6 +289,7 @@ async fn an_elevated_policy_needs_the_window_of_the_real_authentication() {
     .unwrap();
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -311,6 +332,7 @@ async fn a_suspended_profile_is_not_signed_in() {
     .unwrap();
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -376,6 +398,7 @@ async fn a_repeated_operation_gets_the_same_session_again() {
 
     let first = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -389,6 +412,7 @@ async fn a_repeated_operation_gets_the_same_session_again() {
         .signed_in;
     let again = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -513,8 +537,10 @@ async fn a_lost_response_keeps_the_disclosure_with_the_same_session() {
     );
     let op = operation();
     let authentication = basic();
+    let issuer = issuer();
     let complete = |disclosure| {
         auth.complete_admitted_sign_in(
+            &issuer,
             &request,
             &record.profile,
             record.assignment,
@@ -544,6 +570,7 @@ async fn a_lost_response_keeps_the_disclosure_with_the_same_session() {
     let newer = presented(2, false, &[("phone_number", "+380507654321")]);
     let other = operation();
     auth.complete_admitted_sign_in(
+        &issuer,
         &request,
         &record.profile,
         record.assignment,
@@ -590,6 +617,7 @@ async fn a_lost_whole_replacement_completes_the_part_received_first() {
         let request = &request;
         async move {
             auth.complete_admitted_sign_in(
+                &issuer(),
                 request,
                 &record.profile,
                 record.assignment,
@@ -654,6 +682,7 @@ async fn the_retained_delivery_ends_with_its_operation() {
     let op = operation();
     let deadline = Timestamp::now() + Duration::from_mins(10);
     auth.complete_admitted_sign_in(
+        &issuer(),
         &tonic::Request::new(()),
         &profile,
         assigned(storage.as_ref(), &profile).await,
@@ -692,6 +721,7 @@ async fn a_retired_or_foreign_assignment_admits_nothing() {
     let foreign = assigned(storage.as_ref(), &other).await;
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             foreign,
@@ -721,6 +751,7 @@ async fn a_retired_or_foreign_assignment_admits_nothing() {
     );
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             read,
@@ -750,6 +781,7 @@ async fn a_repeat_after_the_assignment_was_retired_is_refused() {
     let deadline = Timestamp::now() + Duration::from_mins(10);
     let read = assigned(storage.as_ref(), &profile).await;
     auth.complete_admitted_sign_in(
+        &issuer(),
         &tonic::Request::new(()),
         &profile,
         read,
@@ -772,6 +804,7 @@ async fn a_repeat_after_the_assignment_was_retired_is_refused() {
     );
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             read,
@@ -809,6 +842,7 @@ async fn a_repeat_under_a_relinked_assignment_is_refused() {
         .find(|p| p.principal_type == sid_core::models::PrincipalType::FederatedSubject)
         .expect("the Profile's federated subject");
     auth.complete_admitted_sign_in(
+        &issuer(),
         &tonic::Request::new(()),
         &profile,
         read,
@@ -844,6 +878,7 @@ async fn a_repeat_under_a_relinked_assignment_is_refused() {
 
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &tonic::Request::new(()),
             &profile,
             relinked,
@@ -873,8 +908,10 @@ async fn concurrent_repeats_commit_one_session() {
     let request = tonic::Request::new(());
     let authentication = basic();
     let assignment = assigned(storage.as_ref(), &profile).await;
+    let issuer = issuer();
     let (a, b) = tokio::join!(
         auth.complete_admitted_sign_in(
+            &issuer,
             &request,
             &profile,
             assignment,
@@ -884,6 +921,7 @@ async fn concurrent_repeats_commit_one_session() {
             Some(completion(&op, deadline))
         ),
         auth.complete_admitted_sign_in(
+            &issuer,
             &request,
             &profile,
             assignment,
@@ -913,6 +951,7 @@ async fn a_repeat_for_another_profile_gets_nothing() {
     let deadline = Timestamp::now() + Duration::from_mins(10);
     let request = tonic::Request::new(());
     auth.complete_admitted_sign_in(
+        &issuer(),
         &request,
         &first,
         assigned(storage.as_ref(), &first).await,
@@ -926,6 +965,7 @@ async fn a_repeat_for_another_profile_gets_nothing() {
 
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &other,
             assigned(storage.as_ref(), &other).await,
@@ -975,6 +1015,7 @@ async fn a_sign_in_owes_the_revocation_of_what_it_evicted() {
     let request = tonic::Request::new(());
     let evicted = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -993,6 +1034,7 @@ async fn a_sign_in_owes_the_revocation_of_what_it_evicted() {
     let deadline = Timestamp::now() + Duration::from_mins(10);
     let signed_in = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -1023,6 +1065,7 @@ async fn a_sign_in_owes_the_revocation_of_what_it_evicted() {
         outage.down.store(down, std::sync::atomic::Ordering::SeqCst);
         let again = auth
             .complete_admitted_sign_in(
+                &issuer(),
                 &request,
                 &profile,
                 assigned(storage.as_ref(), &profile).await,
@@ -1054,6 +1097,7 @@ async fn a_repeat_after_a_lockout_is_refused() {
     let deadline = Timestamp::now() + Duration::from_mins(10);
     let request = tonic::Request::new(());
     auth.complete_admitted_sign_in(
+        &issuer(),
         &request,
         &profile,
         assigned(storage.as_ref(), &profile).await,
@@ -1074,6 +1118,7 @@ async fn a_repeat_after_a_lockout_is_refused() {
     }
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile,
             assigned(storage.as_ref(), &profile).await,
@@ -1106,6 +1151,7 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
     let deadline = Timestamp::now() + Duration::from_mins(10);
     let first = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile_a,
             assigned(storage.as_ref(), &profile_a).await,
@@ -1130,6 +1176,7 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
         .unwrap();
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile_a,
             assigned(storage.as_ref(), &profile_a).await,
@@ -1158,6 +1205,7 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
     let profile_b = profile(storage.as_ref()).await;
     let op = operation();
     auth.complete_admitted_sign_in(
+        &issuer(),
         &request,
         &profile_b,
         assigned(storage.as_ref(), &profile_b).await,
@@ -1181,6 +1229,7 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
     );
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile_b,
             assigned(storage.as_ref(), &profile_b).await,
@@ -1204,6 +1253,7 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
     let op = operation();
     let soon = Timestamp::now() + Duration::from_millis(800);
     auth.complete_admitted_sign_in(
+        &issuer(),
         &request,
         &profile_c,
         assigned(storage.as_ref(), &profile_c).await,
@@ -1217,6 +1267,7 @@ async fn an_ended_suspended_or_late_operation_is_not_delivered_again() {
     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     let refused = auth
         .complete_admitted_sign_in(
+            &issuer(),
             &request,
             &profile_c,
             assigned(storage.as_ref(), &profile_c).await,

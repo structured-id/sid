@@ -241,15 +241,15 @@ async fn password_first_factor(
         .await?)
 }
 
-/// The secret in the session cookie a browser sign-in delivered.
-fn cookie_secret(
+/// The session the cookie a browser sign-in delivered presents.
+fn cookie_session(
     delivery: sid_authn::sign_in_delivery::Delivery,
-) -> Result<sid_authn::browser_session::BrowserSecret, Failure> {
+) -> Result<sid_core::models::BrowserSecretHash, Failure> {
     let sid_authn::sign_in_delivery::Delivery::Cookie(set) = delivery else {
         return Err("a browser sign-in delivers a session cookie".into());
     };
     sid_authn::browser_session::BrowserCookie::default()
-        .secret([set.as_str()])
+        .presented_session([set.as_str()])
         .ok_or_else(|| "the session cookie holds its secret".into())
 }
 
@@ -654,13 +654,13 @@ impl Served {
         })
     }
 
-    /// `principal` signed in with `password` in a browser: the secret its
-    /// session cookie holds.
+    /// `principal` signed in with `password` in a browser: the session its
+    /// cookie presents.
     async fn browser_sign_in(
         &self,
         principal: &str,
         password: &[u8],
-    ) -> Result<sid_authn::browser_session::BrowserSecret, Failure> {
+    ) -> Result<sid_core::models::BrowserSecretHash, Failure> {
         let policy = sid_authn::login_policy::FixedLoginPolicy::of(&SecurityPolicy::ce_default());
         let signed_in = password_first_factor(
             &self.sign_in,
@@ -670,18 +670,18 @@ impl Served {
             sid_authn::sign_in_delivery::CeremonyClient::Browser,
         )
         .await?;
-        cookie_secret(signed_in.signed_in.delivery)
+        cookie_session(signed_in.signed_in.delivery)
     }
 
-    /// The caller the session cookie `secret` stands for, as the host's
+    /// The caller of the session `presented` by its cookie, as the host's
     /// browser adapter admits it after its Origin and CSRF checks.
     async fn admitted(
         &self,
-        secret: &sid_authn::browser_session::BrowserSecret,
+        presented: &sid_core::models::BrowserSecretHash,
     ) -> Result<sid_authn::caller::BrowserCaller, sid_authn::caller::BrowserSessionRefusal> {
         sid_authn::caller::authenticate_browser_session(
             self.installation.storage.as_ref(),
-            secret,
+            presented,
             None::<[&str; 0]>,
         )
         .await
@@ -825,7 +825,7 @@ impl Served {
             .change_finish_replacing_sessions(zkpp.clone(), &browser, &cookie, finish.clone())
             .await?
             .ok_or("the change commits once")?;
-        let fresh = cookie_secret(continued.delivery)?;
+        let fresh = cookie_session(continued.delivery)?;
         check(
             self.admitted(&changing).await.is_err(),
             "the changing browser's old cookie opens no session after the change",

@@ -19,7 +19,7 @@ async fn stored(
     store: &SqliteBackend,
     mut session: Session<ProfileId>,
 ) -> (Session<ProfileId>, String) {
-    let credential = BrowserCredential::bind(&mut session);
+    let credential = BrowserCredential::bind(&mut session, &BrowserCookie::default());
     store
         .create_session_atomic(&session, 0, None, ctx())
         .await
@@ -125,7 +125,7 @@ async fn a_cookie_no_session_holds_names_its_completed_context() {
     .unwrap();
     match found {
         BrowserFactor::Completed(CompletedContext::Browser { secret: hash, csrf }) => {
-            assert_eq!(hash, secret.hash());
+            assert_eq!(hash, BrowserCookie::default().session_hash(&secret));
             assert_eq!(csrf, "token");
         }
         _ => panic!("the completed context"),

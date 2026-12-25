@@ -13,6 +13,11 @@
 //! 3. `GET <host>/session/complete?grant=<key>`: the host takes the grant
 //!    once, checks its correlation cookie and sets the session cookie there.
 //!
+//! These paths move the base issuer's session. Steps 1 and 2 below an
+//! issuer's path (`/i/{handle}/session/establish`) move that issuer's, read
+//! from its own cookie; the grant names the issuer, so step 3 sets the same
+//! cookie on the host.
+//!
 //! The grant is useless to whoever sees its key: completing it needs the
 //! correlation cookie of the browser that started step 1, so neither a
 //! leaked key nor a key minted from another browser's session establishes
@@ -30,6 +35,7 @@ use sid::web_settings::{InForce, WebSettingsAdmin};
 use sid_authn::browser_session::{BrowserCookie, BrowserSecret};
 use sid_authn::challenge_store::ChallengeStore;
 use sid_core::models::CookieScope;
+use sid_core::models::oidc_issuer::IssuerHandle;
 use sid_keys::KeyManager;
 use sid_plugin::storage::StorageBackend;
 use structured_proxy::hooks::{ExtraRoute, ExtraRouteHandler, RouteRequest, RouteResponse};
@@ -55,6 +61,9 @@ const GRANT_FOR: Duration = Duration::from_secs(60);
 struct Grant {
     /// The session cookie's value: the session's secret, sealed at rest.
     secret: String,
+    /// The issuer the session is of; none for the base issuer reached at the
+    /// root.
+    issuer: Option<IssuerHandle>,
     /// The host it was granted to, lowercase.
     host: String,
     /// The hash of the correlation cookie that started it.
@@ -65,7 +74,8 @@ struct Grant {
     return_path: String,
 }
 
-/// The three routes, sharing their state.
+/// The three routes, the first two also below an issuer's path, sharing
+/// their state. `cookie` is the base issuer's.
 pub fn routes(
     web: Arc<WebSettingsAdmin>,
     storage: Arc<dyn StorageBackend>,
@@ -78,10 +88,13 @@ pub fn routes(
         storage,
         cookie,
     });
+    let addressed = |path: &str| format!("/i/{{issuer_handle}}{path}");
     [
-        (ESTABLISH_PATH, Phase::Establish),
-        (GRANT_PATH, Phase::Grant),
-        (COMPLETE_PATH, Phase::Complete),
+        (ESTABLISH_PATH.to_owned(), Phase::Establish),
+        (addressed(ESTABLISH_PATH), Phase::Establish),
+        (GRANT_PATH.to_owned(), Phase::Grant),
+        (addressed(GRANT_PATH), Phase::Grant),
+        (COMPLETE_PATH.to_owned(), Phase::Complete),
     ]
     .into_iter()
     .map(|(path, phase)| {
@@ -146,6 +159,11 @@ impl ExtraRouteHandler for Step {
 }
 
 impl Establishment {
+    /// The session cookie of `issuer`, the base issuer's for none.
+    fn cookie_of(&self, issuer: Option<&IssuerHandle>) -> BrowserCookie {
+        issuer.map_or_else(|| self.cookie.clone(), BrowserCookie::for_issuer)
+    }
+
     /// Step 1, on a selected host: a correlation cookie, then the base host.
     fn establish(
         &self,
@@ -156,11 +174,15 @@ impl Establishment {
         if !selected(settings, host) {
             return Err(StatusCode::NOT_FOUND);
         }
+        let issuer = addressed_issuer(request)?;
         let return_path = local_path(query(request, "return").as_deref())?;
         let nonce = BrowserSecret::generate();
         let correlation = digest(nonce.encode().as_str());
         let mut grant = settings.public_url.clone();
-        grant.set_path(GRANT_PATH);
+        match &issuer {
+            Some(handle) => grant.set_path(&format!("/i/{handle}{GRANT_PATH}")),
+            None => grant.set_path(GRANT_PATH),
+        }
         grant
             .query_pairs_mut()
             .append_pair("host", host)
@@ -189,6 +211,8 @@ impl Establishment {
         if !host.eq_ignore_ascii_case(settings.base_domain()) {
             return Err(StatusCode::NOT_FOUND);
         }
+        let issuer = addressed_issuer(request)?;
+        let cookie = self.cookie_of(issuer.as_ref());
         let target = query(request, "host")
             .map(|h| h.to_ascii_lowercase())
             .ok_or(StatusCode::BAD_REQUEST)?;
@@ -202,14 +226,14 @@ impl Establishment {
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok());
-        let Some(secret) = self.cookie.secret(cookies) else {
+        let Some(secret) = cookie.secret(cookies) else {
             return sign_in(settings);
         };
         // The same admission as a browser call of the installation's API:
         // a live session past every sign-in step.
         let session = match sid_authn::caller::authenticate_browser_session(
             self.storage.as_ref(),
-            &secret,
+            &cookie.session_hash(&secret),
             None::<std::iter::Empty<&str>>,
         )
         .await
@@ -224,6 +248,7 @@ impl Establishment {
         let key = BrowserSecret::generate().encode().to_string();
         let grant = Grant {
             secret: secret.encode().to_string(),
+            issuer,
             host: target.clone(),
             correlation,
             expires_at: session.expires_at,
@@ -283,7 +308,8 @@ impl Establishment {
             return Err(StatusCode::FORBIDDEN);
         }
         let mut response = see_other(&grant.return_path)?;
-        set_cookie(&mut response, &self.cookie.set(&secret, left))?;
+        let cookie = self.cookie_of(grant.issuer.as_ref());
+        set_cookie(&mut response, &cookie.set(&secret, left))?;
         set_cookie(
             &mut response,
             &format!("{CORRELATION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"),
@@ -295,6 +321,18 @@ impl Establishment {
 /// Whether `host` is a sibling the selected scope admits (not the base).
 fn selected(settings: &InForce, host: &str) -> bool {
     !host.eq_ignore_ascii_case(settings.base_domain()) && settings.admits(host)
+}
+
+/// The issuer whose path the request came through, none at the root. A
+/// segment that is no handle names no issuer.
+fn addressed_issuer(request: &RouteRequest) -> Result<Option<IssuerHandle>, StatusCode> {
+    let Some(rest) = request.uri.path().strip_prefix("/i/") else {
+        return Ok(None);
+    };
+    let handle = rest.split_once('/').map_or(rest, |(handle, _)| handle);
+    IssuerHandle::parse(handle)
+        .map(Some)
+        .map_err(|_| StatusCode::NOT_FOUND)
 }
 
 /// The host the browser asked for, lowercase, without its port.

@@ -17,9 +17,10 @@ impl SignIn {
         token: &str,
         client_ip: Option<IpAddr>,
     ) -> Result<String, CaptchaSolveError> {
-        self.captcha_gate
+        self.shared
+            .captcha_gate
             .solve(
-                self.captcha_provider.as_ref(),
+                self.shared.captcha_provider.as_ref(),
                 challenge_id,
                 token,
                 client_ip,

@@ -330,7 +330,7 @@ impl SignIn {
                 .deliver_admitted(login_policy, delivery, &session, client_id, assignment)
                 .await?;
             return completion
-                .keep_disclosure(self.storage.as_ref(), profile.id, signed_in)
+                .keep_disclosure(self.shared.storage.as_ref(), profile.id, signed_in)
                 .await;
         }
         // A return whose held answer was lost commits no new session: a
@@ -407,7 +407,7 @@ impl SignIn {
         // The delivery lives no longer than the operation; the commit bounds
         // it by the session it stores.
         let retained = RetainedSignIn {
-            keys: self.keys.as_ref(),
+            keys: self.shared.keys.as_ref(),
             namespace: ADMITTED_NAMESPACE,
             method: ADMITTED_METHOD,
             completion_key: completion.key()?,
@@ -435,7 +435,7 @@ impl SignIn {
                 {
                     Ok(Some(signed_in)) => {
                         completion
-                            .keep_disclosure(self.storage.as_ref(), profile.id, signed_in)
+                            .keep_disclosure(self.shared.storage.as_ref(), profile.id, signed_in)
                             .await
                     }
                     Ok(None) | Err(_) => Err(fenced(refused)),
@@ -445,7 +445,7 @@ impl SignIn {
         };
         completion
             .keep_disclosure(
-                self.storage.as_ref(),
+                self.shared.storage.as_ref(),
                 profile.id,
                 FirstFactorSignedIn::signed_in(signed_in),
             )
@@ -495,6 +495,7 @@ impl SignIn {
         // Kept for as long as the context lives, with that step-up; a
         // completion that finds none completes nothing.
         if !self
+            .shared
             .first_factor_proofs
             .keep_admitted(
                 &pending,
@@ -509,7 +510,7 @@ impl SignIn {
         // The delivery lives no longer than the operation, nor than the
         // pending sign-in it delivers.
         let retained = RetainedSignIn {
-            keys: self.keys.as_ref(),
+            keys: self.shared.keys.as_ref(),
             namespace: ADMITTED_NAMESPACE,
             method: ADMITTED_METHOD,
             completion_key: completion.key()?,
@@ -634,7 +635,7 @@ impl SignIn {
         use sid_core::models::CredentialType;
         use sid_plugin::CredentialStore;
         let now = Timestamp::now();
-        let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
+        let credentials: &dyn CredentialStore<Owner = ProfileId> = self.shared.storage.as_ref();
         let mut factors = Vec::new();
         for passkey in credentials
             .get_credentials_by_profile(owner, Some(CredentialType::WebAuthn))
@@ -682,15 +683,16 @@ impl SignIn {
         let policy = NativePolicy::from_session_policy(&self.policy.session)
             .map_err(|e| internal("read the native session policy", e))?;
         let refreshed = sid_authn::native_session::refresh(
-            self.storage.as_ref(),
-            self.keys.as_ref(),
+            self.shared.storage.as_ref(),
+            self.shared.keys.as_ref(),
             proofs,
-            &self.revocation,
+            &self.shared.revocation,
             request,
             policy,
         )
         .await?;
         let profile = self
+            .shared
             .storage
             .get_profile(refreshed.session.profile_id)
             .await?
@@ -703,7 +705,10 @@ impl SignIn {
     /// The sealing context of an admitted sign-in's delivery: its operation
     /// at this issuer.
     fn admitted_context(&self, completion: &AdmittedCompletion<'_>) -> String {
-        format!("admitted-sign-in:{}:{}", self.issuer, completion.operation)
+        format!(
+            "admitted-sign-in:{}:{}",
+            self.shared.issuer, completion.operation
+        )
     }
 
     /// The sign-in `completion` already committed for `assignment`'s
@@ -738,6 +743,7 @@ impl SignIn {
         let key = OperationKey::parse(operation)
             .map_err(|e| internal("the admitted sign-in's operation reference", e))?;
         Ok(self
+            .shared
             .storage
             .get_operation_result(ADMITTED_NAMESPACE, &key)
             .await?
@@ -750,6 +756,7 @@ impl SignIn {
         assignment: PrincipalAssignmentFence,
     ) -> Result<Option<(RetainedDelivery, Session)>, SignInError> {
         let Some(record) = self
+            .shared
             .storage
             .get_operation_result(ADMITTED_NAMESPACE, &completion.key()?)
             .await?
@@ -765,7 +772,7 @@ impl SignIn {
             return Err(SignInError::AuthenticationFailed);
         }
         let delivery = RetainedDelivery::open(
-            self.keys.as_ref(),
+            self.shared.keys.as_ref(),
             &self.admitted_context(completion),
             &record.completion.result,
         )
@@ -778,12 +785,14 @@ impl SignIn {
         // revocations) committed with it as owed work, so the same session
         // is delivered again from the moment it committed.
         let session = self
+            .shared
             .storage
             .get_session(delivery.session_id)
             .await?
             .filter(|session| !session.is_expired() && session.profile_id == assignment.profile)
             .ok_or(SignInError::AuthenticationFailed)?;
-        self.storage
+        self.shared
+            .storage
             .get_profile(session.profile_id)
             .await?
             .filter(|profile| profile.status.can_authenticate())
@@ -808,6 +817,7 @@ impl SignIn {
         assignment: PrincipalAssignmentFence,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         let current = self
+            .shared
             .storage
             .get_principal(assignment.principal)
             .await?

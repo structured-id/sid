@@ -73,6 +73,20 @@ impl BrowserCookie {
         }
     }
 
+    /// The cookie of the issuer whose session cookie, host-only or widened to
+    /// a domain, is named `name`; none for any other cookie's name.
+    pub fn of_issuer_named(name: &str) -> Option<Self> {
+        let rest = name
+            .strip_prefix(HOST_PREFIX)
+            .or_else(|| name.strip_prefix(SECURE_PREFIX))?;
+        let handle = rest
+            .strip_prefix(DEFAULT_COOKIE_NAME.strip_prefix(HOST_PREFIX)?)?
+            .strip_prefix('-')?;
+        sid_core::models::IssuerHandle::parse(handle)
+            .ok()
+            .map(|handle| Self::for_issuer(&handle))
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -111,6 +125,29 @@ impl BrowserCookie {
             }
         }
         BrowserSecret::decode(found?)
+    }
+
+    /// The hash a session signed in with this cookie stores in place of
+    /// `secret`: domain-separated by the cookie, so the secret names the
+    /// session only at the issuer it was issued for, whatever name it is
+    /// presented under.
+    pub fn session_hash(&self, secret: &BrowserSecret) -> BrowserSecretHash {
+        let mut hash = Sha256::new();
+        hash.update(b"sid browser session\0");
+        hash.update(self.name.as_bytes());
+        hash.update(b"\0");
+        hash.update(secret.0.as_ref());
+        BrowserSecretHash::from_bytes(hash.finalize().into())
+    }
+
+    /// The hash of the session the `Cookie` request header values `headers`
+    /// present at this cookie's issuer (see [`secret`](Self::secret)).
+    pub fn presented_session<'a>(
+        &self,
+        headers: impl IntoIterator<Item = &'a str>,
+    ) -> Option<BrowserSecretHash> {
+        self.secret(headers)
+            .map(|secret| self.session_hash(&secret))
     }
 
     /// The `Set-Cookie` value that removes this cookie; its attributes match
@@ -214,7 +251,8 @@ impl BrowserSecret {
         Self(bytes)
     }
 
-    /// The hash a session stores in place of the secret.
+    /// The hash a ceremony context stores in place of its secret. A session
+    /// stores [`BrowserCookie::session_hash`] instead.
     pub fn hash(&self) -> BrowserSecretHash {
         BrowserSecretHash::from_bytes(Sha256::digest(self.0.as_ref()).into())
     }

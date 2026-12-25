@@ -197,7 +197,11 @@ impl OidcProviderServiceImpl {
 
         let client_id = pending.client_id().to_string();
         let chosen = pending.sign_in();
-        match self.auth.browser_authorize(&metadata, pending).await {
+        match self
+            .auth
+            .browser_authorize(&metadata, &issuer, pending)
+            .await
+        {
             Ok(BrowserAuthorization::Answer(response)) => {
                 // An answer means the core established the client and URI.
                 let (key, value) = match response.result {
@@ -322,7 +326,7 @@ impl OidcProviderServiceImpl {
                 let mut answer = returned(return_to, "Signed out");
                 answer.metadata_mut().insert(
                     "set-cookie",
-                    self.auth.browser_cookie().clear().parse().map_err(|e| {
+                    self.auth.cleared_cookie(&issuer).parse().map_err(|e| {
                         sid_infra::grpc_error::refuse::internal("encode session cookie", e)
                     })?,
                 );

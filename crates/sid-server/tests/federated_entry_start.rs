@@ -185,16 +185,17 @@ async fn installed(enrolled: bool) -> Installed {
     });
     let http = sid_plugin::client_builder().unwrap().build().unwrap();
     let ceremonies: Arc<dyn sid_plugin::CeremonyStateStore> = storage.clone();
-    let (entry_keys, cookie) = (keys.clone(), auth.browser_cookie().clone());
-    let entries: sid_server::grpc::federated_entry_service::Entries = Arc::new(move |trusted| {
-        sid_authn::federated_entry::FederatedEntry::new(
-            trusted,
-            http.clone(),
-            ceremonies.clone(),
-            entry_keys.clone(),
-            cookie.clone(),
-        )
-    });
+    let entry_keys = keys.clone();
+    let entries: sid_server::grpc::federated_entry_service::Entries =
+        Arc::new(move |trusted, issuer| {
+            sid_authn::federated_entry::FederatedEntry::new(
+                trusted,
+                http.clone(),
+                ceremonies.clone(),
+                entry_keys.clone(),
+                sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle),
+            )
+        });
     let svc =
         FederatedEntryServiceImpl::new(entries, connections, storage.clone(), auth, recipient)
             .with_host_continuations(vec![HOST])

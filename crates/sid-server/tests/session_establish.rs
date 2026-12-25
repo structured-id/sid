@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use common::mock_storage::MockStorage;
 use sid_authn::browser_session::{BrowserCookie, BrowserSecret};
+use sid_core::models::oidc_issuer::IssuerHandle;
 use sid_core::models::{AuditEntry, CookieScope, ProfileId, Session, WebSettings};
 use sid_plugin::StorageBackend;
 use tonic::codegen::http::{self, StatusCode, header};
@@ -46,15 +47,21 @@ fn selected() -> CookieScope {
     }
 }
 
-/// A signed-in browser: its stored session and the cookie secret.
+/// A browser signed in at the base issuer: its stored session's secret.
 async fn signed_in(storage: &MockStorage) -> BrowserSecret {
+    signed_in_with(storage, &BrowserCookie::default()).await
+}
+
+/// A browser signed in at the issuer of `cookie`: its stored session's
+/// secret.
+async fn signed_in_with(storage: &MockStorage, cookie: &BrowserCookie) -> BrowserSecret {
     let secret = BrowserSecret::generate();
     let mut session = Session::new(
         ProfileId::generate(),
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(cookie.session_hash(&secret));
     storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await
@@ -162,6 +169,72 @@ async fn a_selected_host_establishes_its_own_cookie() {
         set_pair(&third, "__Host-sid_establish").as_deref(),
         Some("__Host-sid_establish=")
     );
+}
+
+// A browser signed in at two issuers of the installation establishes, through
+// one issuer's path, that issuer's session on the selected host: its own
+// cookie there, and the base issuer's neither handed over nor set. Bug
+// prevented: every issuer but the base one left signed out on the selected
+// hosts, or the base issuer's session handed over in its place.
+#[tokio::test]
+async fn an_addressed_issuer_establishes_its_own_session() {
+    let storage = Arc::new(MockStorage::new());
+    with_scope(&storage, selected()).await;
+    let base = signed_in(&storage).await;
+    let handle = IssuerHandle::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let cookie = BrowserCookie::for_issuer(&handle);
+    let secret = signed_in_with(&storage, &cookie).await;
+    let app = router(storage);
+
+    let start = format!("/i/{handle}/session/establish?return=/home");
+    let first = get(&app, APP, &start, None).await;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let grant = location(&first);
+    assert_eq!(grant.host_str(), Some(BASE));
+    assert_eq!(grant.path(), format!("/i/{handle}/session/grant"));
+    let correlation = set_pair(&first, "__Host-sid_establish").unwrap();
+
+    let both = format!(
+        "__Host-sid_session={}; {}={}",
+        base.encode().as_str(),
+        cookie.name(),
+        secret.encode().as_str()
+    );
+    let path = format!("{}?{}", grant.path(), grant.query().unwrap());
+    let second = get(&app, BASE, &path, Some(&both)).await;
+    let complete = location(&second);
+    assert_eq!(complete.host_str(), Some(APP));
+
+    let path = format!("{}?{}", complete.path(), complete.query().unwrap());
+    let third = get(&app, APP, &path, Some(&correlation)).await;
+    assert_eq!(third.status(), StatusCode::SEE_OTHER);
+    assert_eq!(third.headers()[header::LOCATION], "/home");
+    let set = set_pair(&third, cookie.name()).unwrap();
+    let read = cookie.secret([set.as_str()]).unwrap();
+    assert_eq!(read.hash(), secret.hash());
+    assert!(set_pair(&third, "__Host-sid_session").is_none());
+}
+
+// A browser holding only the base issuer's session is granted nothing at
+// another issuer's path, and a path segment that is no handle names no
+// issuer. Bug prevented: one issuer's session establishing another's.
+#[tokio::test]
+async fn an_issuers_path_grants_no_other_issuers_session() {
+    let storage = Arc::new(MockStorage::new());
+    with_scope(&storage, selected()).await;
+    let base = signed_in(&storage).await;
+    let app = router(storage);
+    let handle = "0123456789abcdef0123456789abcdef";
+    let session = format!("__Host-sid_session={}", base.encode().as_str());
+    let path = format!("/i/{handle}/session/grant?host={APP}&correlation=x&return=/");
+    let answer = get(&app, BASE, &path, Some(&session)).await;
+    assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        location(&answer).as_str(),
+        "https://sid.example.com/account/"
+    );
+    let none = get(&app, APP, "/i/nohandle/session/establish", None).await;
+    assert_eq!(none.status(), StatusCode::NOT_FOUND);
 }
 
 // A grant completed without the correlation cookie of the browser that

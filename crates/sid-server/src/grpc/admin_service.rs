@@ -159,7 +159,7 @@ impl AdminService for AdminServiceImpl {
             .map_err(refusal)?;
         let opened = if created.enrolls {
             self.ceremonies
-                .open_work_enrollment(created.account, caller.profile_id)
+                .open_work_enrollment(&request, created.account, caller.profile_id)
                 .await?
         } else {
             None
