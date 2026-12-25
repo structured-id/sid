@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.115](https://github.com/structured-id/sid/compare/v0.2.114...v0.2.115) - 2026-12-25
+
+### Added
+
+- *(core)* catalogue the work agreement fact ([#1238](https://github.com/structured-id/sid/pull/1238))
+- *(storage)* release access in a host transaction ([#1235](https://github.com/structured-id/sid/pull/1235))
+
 ## [0.2.114](https://github.com/structured-id/sid/compare/v0.2.113...v0.2.114) - 2026-12-25
 
 ### Fixed
