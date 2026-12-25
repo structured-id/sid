@@ -587,6 +587,11 @@ pub mod event_types {
     /// sign it in know it by. Owed to the platform, which reconciles the
     /// holder's association with the Work.
     pub const ORG_WORK_HELD: &str = "sid.organization.work_held.v1";
+    /// A hosted organization's site offered an agreement on one of its Works
+    /// to a holder, or withdrew one: the site, the agreement's proposal and
+    /// revision, and which of the two. Owed to the platform, which keeps the
+    /// holder's side of it.
+    pub const ORG_WORK_AGREEMENT: &str = "sid.organization.work_agreement.v1";
 
     // Principal contestation
     /// A second profile has bound this principal — all existing holders are notified.
@@ -691,7 +696,12 @@ pub mod event_types {
 
     /// Facts of the private SaaS platform; an identity runtime never
     /// publishes them.
-    pub const PLATFORM_FACTS: &[&str] = &[ORG_TRIAL_ACTIVATED, SITE_PLACEMENT, ORG_WORK_HELD];
+    pub const PLATFORM_FACTS: &[&str] = &[
+        ORG_TRIAL_ACTIVATED,
+        SITE_PLACEMENT,
+        ORG_WORK_HELD,
+        ORG_WORK_AGREEMENT,
+    ];
 }
 
 /// Whether the type pattern `pattern` (exact, `prefix.*` or `prefix.>`)
